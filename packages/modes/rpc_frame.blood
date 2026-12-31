@@ -1,0 +1,183 @@
+/// What goes over the wire in RPC mode: one JSON value per line, never more than a mebibyte.
+/// A larger event is shortened; with protocol 2 every larger frame travels whole, in pieces.
+namespace omp.modes
+
+/// The longest line, its line feed included.
+pub const FRAME_MAX: u64 = 1048576
+/// The largest frame protocol 2 takes apart, and the longest line a client may send.
+pub const WHOLE_MAX: u64 = 67108864
+priv const PIECE: u64 = 262144
+priv const TOO_LONG: str = "RPC frame exceeded the transport limit"
+
+/// How much one try to shorten a frame leaves.
+priv struct Cut { text: u64, items: u64, fields: u64 }
+
+priv const CUTS: [Cut; 7] = [
+    Cut { text: 262144, items: 512, fields: 512 }
+    Cut { text: 65536, items: 256, fields: 256 }
+    Cut { text: 16384, items: 128, fields: 128 }
+    Cut { text: 4096, items: 64, fields: 64 }
+    Cut { text: 1024, items: 32, fields: 32 }
+    Cut { text: 256, items: 8, fields: 16 }
+    Cut { text: 64, items: 1, fields: 8 }
+]
+
+/// UTF-16 units, which is what JavaScript clients count.
+priv fn units(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 0x80 || b >= 0xc0 { n += if b >= 0xf0 { 2 } else { 1 } }
+    }
+    n
+}
+
+priv fn short_text(text: str, cap: u64) -> str {
+    if text.len() <= cap { return text.clone() }
+    let all = units(text)
+    if all <= cap { return text.clone() }
+    let want = if cap > 80 { cap - 80 } else { 0 }
+    let end: u64 = 0
+    let kept: u64 = 0
+    while end < text.len() {
+        let b = text.byte(end)
+        let wide: u64 = if b >= 0xf0 { 2 } else { 1 }
+        if kept + wide > want { break }
+        kept += wide
+        end += if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+    }
+    "${text[0..end]}\n…[${all - kept} chars elided for RPC frame]"
+}
+
+priv fn short(v: std.json.Value, cut: Cut) -> std.json.Value {
+    match v {
+        .Str(s) => .Str(short_text(s, cut.text)),
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                if i >= cut.items {
+                    out.push(.Str("…[${items.len() - i} items elided for RPC frame]"))
+                    break
+                }
+                out.push(short(items[i], cut))
+            }
+            omp.core.list(move out)
+        },
+        .Object { .. } => {
+            let o = omp.core.Obj.new()
+            let n: u64 = 0
+            omp.core.each_field(v) { k, x =>
+                if n < cut.fields { o.put(k, short(x, cut)) }
+                n += 1
+            }
+            if n > cut.fields { o.uint("rpcFrameElidedKeys", n - cut.fields) }
+            omp.core.Obj.done(move o)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// What is sent in place of a frame that cannot be made to fit.
+priv fn stand_in(frame: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    let kind = omp.core.text_or(frame, "type", "")
+    match kind {
+        "response" => {
+            if omp.core.text_at(frame, "id") is .Some(id) { o.text("id", short_text(id, 1024)) }
+            o.text("type", kind)
+            o.text("command", short_text(omp.core.text_or(frame, "command", "unknown"), 1024))
+            o.flag("success", false)
+            o.text("error", "RPC response exceeded the transport limit")
+        },
+        "agent_end" => {
+            o.text("type", kind)
+            o.list("messages", [])
+            o.uint("messageCount", omp.core.uint_at(frame, "messageCount") ?? 0)
+        },
+        _ => {
+            o.text("type", "rpc_frame_error")
+            if !kind.is_empty() { o.text("originalType", short_text(kind, 1024)) }
+            o.text("error", TOO_LONG)
+        },
+    }
+    omp.core.Obj.done(move o)
+}
+
+/// Turns frames into lines. It remembers which messages the client has, to leave them out of a long `agent_end`.
+pub struct FrameWriter {
+    whole: bool = false
+    pieces: u64 = 0
+    sent: Vec<str> = []
+}
+
+pub fn FrameWriter.new() -> FrameWriter { FrameWriter {} }
+
+/// From here on frames of up to 64 MiB arrive whole.
+pub fn FrameWriter.use_pieces(mut w: FrameWriter) { w.whole = true }
+
+/// The end of a run without the messages the client has already.
+priv fn FrameWriter.without_sent(w: FrameWriter, frame: std.json.Value) -> std.json.Value {
+    if omp.core.text_or(frame, "type", "") != "agent_end" { return frame.clone() }
+    let all = omp.core.items_at(frame, "messages")
+    let known: u64 = 0
+    while known < all.len() && known < w.sent.len() && json_line(all[known]) == w.sent[known] { known += 1 }
+    let rest: Vec<std.json.Value> = []
+    for i in known..all.len() { rest.push(all[i].clone()) }
+    let o = omp.core.Obj.new()
+    omp.core.each_field(frame) { k, v => o.put(k, v.clone()) }
+    o.list("messages", move rest)
+    o.uint("messageCount", all.len())
+    omp.core.Obj.done(move o)
+}
+
+/// The one line for a frame that is too long as it is.
+priv fn FrameWriter.shortened(w: FrameWriter, frame: std.json.Value) -> std.json.Value {
+    if omp.core.text_or(frame, "type", "") == "response" { return stand_in(frame) }
+    let rest = w.without_sent(frame)
+    if json_line(rest).len() < FRAME_MAX { return rest }
+    for cut in CUTS {
+        let less = short(rest, cut)
+        if json_line(less).len() < FRAME_MAX { return less }
+    }
+    stand_in(rest)
+}
+
+priv fn FrameWriter.in_pieces(mut w: FrameWriter, line: str) -> Vec<str> {
+    w.pieces += 1
+    let raw = std.bytes.of_str(line)
+    let count = (raw.len() + PIECE - 1) / PIECE
+    let out: Vec<str> = []
+    for i in 0..count {
+        let end = if (i + 1) * PIECE < raw.len() { (i + 1) * PIECE } else { raw.len() }
+        let o = omp.core.Obj.new()
+        o.text("type", "rpc_chunk")
+        o.text("chunkId", "rpc-${w.pieces}")
+        o.uint("index", i)
+        o.uint("count", count)
+        o.uint("byteLength", raw.len())
+        o.text("data", std.enc.base64_str(raw.view_of()[i * PIECE..end], .Standard))
+        out.push(omp.core.Obj.encode(move o))
+    }
+    out
+}
+
+/// The lines of one frame, without their line feeds. They belong together: nothing may be written in between.
+pub fn FrameWriter.lines(mut w: FrameWriter, frame: std.json.Value) -> Vec<str> {
+    let kind = omp.core.text_or(frame, "type", "")
+    if kind == "agent_start" { w.sent = [] }
+    let line = json_line(frame)
+    let out: Vec<str> = []
+    let seen = omp.core.at(frame, "message")
+    if line.len() < FRAME_MAX { out.push(move line) } else if w.whole {
+        let rest = w.without_sent(frame)
+        let text = json_line(rest)
+        if text.len() < FRAME_MAX { out.push(move text) } else if text.len() <= WHOLE_MAX { out = w.in_pieces(text) } else { out.push(json_line(stand_in(rest))) }
+    } else {
+        let less = w.shortened(frame)
+        seen = omp.core.at(less, "message")
+        out.push(json_line(less))
+    }
+    if kind == "message_end" && seen is .Some(m) { w.sent.push(json_line(m)) }
+    if kind == "agent_end" && omp.core.flag_at(frame, "willContinue") != .Some(true) { w.sent = [] }
+    out
+}
