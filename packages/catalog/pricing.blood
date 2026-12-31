@@ -1,0 +1,109 @@
+/// What a request cost. Mirrors the pricing half of `models.ts`: the card due at the request's own time, the tier for long prompts,
+/// the discount outside peak hours, and the two lifetimes of cache writes.
+namespace omp.catalog
+
+priv const DAY: i64 = 86400000
+
+/// One card of the model: its own, or the dated one due at `at`.
+priv fn rates_at(cost: std.json.Value, at: i64) -> std.json.Value { due_card(effective_rates(cost), at) ?? cost.clone() }
+
+priv fn rates_for(cost: std.json.Value, prompt: u64, at: i64) -> std.json.Value {
+    let rates = rates_at(cost, at)
+    let .Some(long) = omp.core.at(rates, "longContext") else { return rates }
+    let threshold = number_at(long, "inputThreshold") ?? 0.0
+    let n = prompt.to_f64()
+    if n > threshold || (n == threshold && (omp.core.flag_at(long, "inputThresholdInclusive") ?? false)) { long } else { rates }
+}
+
+/// Floor division for times before 1970.
+priv fn day_of(at: i64) -> i64 { if at >= 0 { at / DAY } else { 0 - (DAY - 1 - at) / DAY } }
+
+priv fn is_peak(schedule: std.json.Value, at: i64) -> bool {
+    let day = day_of(at)
+    let weekday = (((day + 4) % 7) + 7) % 7
+    let minute = (at - day * DAY) / 60000
+    for w in omp.core.items_at(schedule, "peakWindows") {
+        if minute < int_at(w, "startMinute") || minute >= int_at(w, "endMinute") { continue }
+        for d in omp.core.items_at(w, "weekdays") { if d.as_i64() == .Some(weekday) { return true } }
+    }
+    false
+}
+
+priv fn discount(cost: std.json.Value, at: i64) -> f64 {
+    let .Some(schedule) = omp.core.at(cost, "timeBased") else { return 1.0 }
+    if is_peak(schedule, at) { 1.0 } else { number_at(schedule, "offPeakMultiplier") ?? 1.0 }
+}
+
+/// Prices the usage of one request that was sent at `at` (Unix milliseconds). `extra` is the message's `usage_carry`; tokens of an
+/// orchestrating model and the lifetimes of cache writes are read from there.
+pub fn cost(m: omp.core.Model, u: omp.core.Usage, extra: Vec<(str, std.json.Value)>, at: i64) -> omp.core.Cost {
+    let helper = omp.core.field(extra, "orchestration") ?? .Null
+    let card = omp.core.at(m.raw, "cost") ?? card_of(m.price)
+    let input = u.input + count_at(helper, "input")
+    let cache_read = u.cache_read + count_at(helper, "cacheRead")
+    let rates = price_of(rates_for(card, input + cache_read + u.cache_write, at))
+    let times = discount(card, at)
+    let out = omp.core.Cost {
+        input: rates.input / 1000000.0 * input.to_f64() * times,
+        output: rates.output / 1000000.0 * (u.output + count_at(helper, "output")).to_f64() * times,
+        cache_read: rates.cache_read / 1000000.0 * cache_read.to_f64() * times,
+        cache_write: cache_write_cost(rates, u.cache_write, omp.core.field(extra, "cttl")) * times,
+    }
+    out.total = out.input + out.output + out.cache_read + out.cache_write
+    out
+}
+
+priv fn count_at(v: std.json.Value, key: str) -> u64 { omp.core.uint_at(v, key) ?? 0 }
+
+priv fn card_of(p: omp.core.Price) -> std.json.Value {
+    let out = Fields {}
+    out.push("input", decimal(p.input))
+    out.push("output", decimal(p.output))
+    out.push("cacheRead", decimal(p.cache_read))
+    out.push("cacheWrite", decimal(p.cache_write))
+    out.done()
+}
+
+/// Writes that live for an hour cost twice the input rate. What the breakdown does not cover is billed at the ordinary rate.
+priv fn cache_write_cost(rates: omp.core.Price, written: u64, lifetimes: Option<std.json.Value>) -> f64 {
+    let short = rates.cache_write / 1000000.0
+    let .Some(t) = lifetimes else { return short * written.to_f64() }
+    let five = omp.core.uint_at(t, "ephemeral5m") ?? 0
+    let hour = omp.core.uint_at(t, "ephemeral1h") ?? 0
+    let rest = if written > five + hour { written - five - hour } else { 0 }
+    short * (five + rest).to_f64() + rates.input * 2.0 / 1000000.0 * hour.to_f64()
+}
+
+/// The ordinary card in force at `at`, for display.
+pub fn price_at(m: omp.core.Model, at: i64) -> omp.core.Price { price_of(rates_at(omp.core.at(m.raw, "cost") ?? card_of(m.price), at)) }
+
+/// `fixed`, `free`, `included`, `variable` or `unknown`. A model without a price is never called free.
+pub fn pricing_status(m: omp.core.Model, at: i64) -> str {
+    let p = price_at(m, at)
+    if p.input != 0.0 || p.output != 0.0 || p.cache_read != 0.0 || p.cache_write != 0.0 { "fixed" } else { omp.core.text_or(m.raw, "pricingStatus", "unknown") }
+}
+
+/// Whether the model is at its peak price now, or nothing when its price does not follow the time of day.
+pub fn peak_now(m: omp.core.Model, at: i64) -> Option<bool> {
+    let schedule = omp.core.at(omp.core.at(m.raw, "cost") ?? .Null, "timeBased") ?? return .None
+    if omp.core.items_at(schedule, "peakWindows").is_empty() && number_at(schedule, "offPeakMultiplier") == .Some(1.0) { return .None }
+    .Some(is_peak(schedule, at))
+}
+
+/// When the peak price next begins or ends, within a week.
+pub fn next_peak_change(m: omp.core.Model, at: i64) -> Option<i64> {
+    let schedule = omp.core.at(omp.core.at(m.raw, "cost") ?? .Null, "timeBased") ?? return .None
+    let next: Option<i64> = .None
+    for offset in 0..8 {
+        let day = day_of(at) + offset.to_i64()
+        for w in omp.core.items_at(schedule, "peakWindows") {
+            for key in ["startMinute", "endMinute"] {
+                let edge = day * DAY + int_at(w, key) * 60000
+                let sooner = match next { .Some(n) => edge < n, .None => true }
+                // Windows that touch or overlap hide an edge.
+                if edge > at && edge <= at + 7 * DAY && sooner && is_peak(schedule, edge - 1) != is_peak(schedule, edge) { next = .Some(edge) }
+            }
+        }
+    }
+    next
+}
