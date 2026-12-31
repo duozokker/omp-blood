@@ -1,0 +1,248 @@
+/// Goals: an objective the agent works on over many turns, with a token budget. The session file holds the state, as
+/// `mode_change` entries; the `goal` tool changes it and the loop books what it costs.
+namespace omp.agent
+
+pub struct Goal {
+    pub id: str
+    pub objective: str
+    /// `active`, `paused`, `budget-limited`, `complete` or `dropped`.
+    pub status: str
+    pub budget: Option<u64> = .None
+    pub used: u64 = 0
+    pub seconds: u64 = 0
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+pub fn Goal.to_json(g: Goal) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("id", g.id)
+    o.text("objective", g.objective)
+    o.text("status", g.status)
+    if g.budget is .Some(n) { o.uint("tokenBudget", n) }
+    o.uint("tokensUsed", g.used)
+    o.uint("timeUsedSeconds", g.seconds)
+    o.int("createdAt", g.created_at)
+    o.int("updatedAt", g.updated_at)
+    omp.core.Obj.done(move o)
+}
+
+priv fn goal_from(v: std.json.Value) -> Option<Goal> {
+    .Some(Goal {
+        id: omp.core.text_at(v, "id")?, objective: omp.core.text_at(v, "objective")?, status: omp.core.text_at(v, "status")?
+        budget: omp.core.uint_at(v, "tokenBudget"), used: omp.core.uint_at(v, "tokensUsed")?, seconds: omp.core.uint_at(v, "timeUsedSeconds")?
+        created_at: omp.core.uint_at(v, "createdAt")?.to_i64(), updated_at: omp.core.uint_at(v, "updatedAt")?.to_i64()
+    })
+}
+
+/// The goal of the session, running or paused.
+pub fn goal_now() -> Option<Goal> needs { omp.core.Session } {
+    let entries = omp.core.Session.branch()
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].kind != "mode_change" { continue }
+        let mode = omp.core.text_or(entries[i].body, "mode", "")
+        if mode != "goal" && mode != "goal_paused" { return .None }
+        return goal_from(omp.core.at(omp.core.at(entries[i].body, "data") ?? .Null, "goal") ?? .Null)
+    }
+    .None
+}
+
+priv fn Goal.runs(g: Goal) -> bool { g.status == "active" || g.status == "budget-limited" }
+priv fn Goal.spent(g: Goal) -> bool { match g.budget { .Some(n) => g.used >= n, .None => false } }
+
+/// Stores a changed goal and tells everybody. A dropped goal is the end of the mode.
+priv fn keep_goal(g: Goal) needs { omp.core.Session, omp.core.Front } {
+    let mode = match g.status { "dropped" => "none", "paused" => "goal_paused", _ => "goal" }
+    let data = omp.core.Obj.new()
+    data.put("goal", g.to_json())
+    let fields: Vec<(str, std.json.Value)> = [("mode", .Str(mode.clone()))]
+    if mode != "none" { fields.push(("data", omp.core.Obj.done(move data))) }
+    let _ = omp.core.Session.append("mode_change", fields)
+    let state = omp.core.Obj.new()
+    state.flag("enabled", g.runs())
+    state.text("mode", if g.status == "complete" { "exiting" } else { "active" })
+    if g.status == "complete" { state.text("reason", "completed") }
+    state.put("goal", g.to_json())
+    let event = omp.core.Obj.new()
+    event.put("goal", g.to_json())
+    event.put("state", omp.core.Obj.done(move state))
+    omp.core.Front.emit(.Other { kind: "goal_updated", data: omp.core.Obj.done(move event) })
+}
+
+priv fn filled(template: str, g: Goal) -> str {
+    let budget = match g.budget { .Some(n) => "$n", .None => "none" }
+    let left = match g.budget { .Some(n) => "${n.saturating_sub(g.used)}", .None => "unbounded" }
+    template.replace("{{tokensUsed}}", "${g.used}").replace("{{tokenBudget}}", budget).replace("{{remainingTokens}}", left)
+        .replace("{{timeUsedSeconds}}", "${g.seconds}").replace("{{objective}}", for_xml(g.objective))
+}
+
+priv fn for_xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// What the model is told of an active goal with every prompt.
+priv fn goal_context(with_todos: bool) -> Option<omp.core.Message> needs { omp.core.Session, std.sys.Clock } {
+    let g = goal_now() ?? return .None
+    if g.status != "active" { return .None }
+    let text = filled(GOAL_ACTIVE, g)
+    let lines: Vec<str> = []
+    let done: u64 = 0
+    let all: u64 = 0
+    if with_todos {
+        for p in todo_list() {
+            if p.tasks.is_empty() { continue }
+            lines.push("- ${on_one_line(p.name)}")
+            for t in p.tasks {
+                all += 1
+                if !unfinished(t) { done += 1 }
+                lines.push("  - [${t.status}] ${on_one_line(t.content)}")
+            }
+        }
+    }
+    if all > 0 {
+        let head = GOAL_TODOS.split("{% for phase in phases %}")[0].replace("{{closed}}", "$done").replace("{{total}}", "$all").replace("{{open}}", "${all - done}")
+        text = "$text\n$head${std.text.join(lines, "\n")}\n</todo_context>"
+    }
+    .Some(hidden_note("goal-mode-context", text, "agent"))
+}
+
+priv fn on_one_line(text: str) -> str { for_xml(text).replace("\r\n", "\\n").replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t") }
+
+/// The message that keeps an active goal going after a run. `last` is what the run before did, for `goal_pace`: two runs
+/// without a tool call, or with the very same ones, are no progress, and the goal waits for the person.
+pub fn goal_prompt(was_continuation: bool, last: str, activity: str) -> Option<omp.core.Message> needs { omp.core.Session, std.sys.Clock } {
+    if was_continuation && (activity.is_empty() || activity == last) { return .None }
+    let g = goal_now() ?? return .None
+    if g.status != "active" { return .None }
+    .Some(hidden_note("goal-continuation", filled(GOAL_CONTINUE, g), "agent"))
+}
+
+/// What a run did, in a form that can be compared.
+pub fn goal_pace(messages: Vec<omp.core.Message>) -> str {
+    let parts: Vec<str> = []
+    for m in messages {
+        for c in m.calls() { parts.push("${c.name} ${canonical(c.arguments, "", false)}") }
+        if m.role == .ToolResult { parts.push("${m.tool} ${m.is_error} ${m.text()}") }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Books an answer on the goal it was given for. Crossing the budget tells the model to wrap up.
+priv fn book_goal(mut l: Loop, answer: omp.core.Message) needs { omp.core.Session, omp.core.Front, std.sys.Clock } {
+    let .Some(g) = goal_now() else { return }
+    if !g.runs() { return }
+    let now = now_ms()
+    let since = if l.goal == g.id { l.goal_at } else { g.updated_at }
+    let secs = std.num.max(0, (now - since) / 1_000)
+    let tokens = answer.usage.input + answer.usage.cache_write + answer.usage.output
+    l.goal = g.id.clone()
+    l.goal_at = since + secs * 1_000
+    if tokens == 0 { return }
+    g.used += tokens
+    g.seconds += secs.to_u64()
+    g.updated_at = now
+    let over = g.status == "active" && g.spent()
+    if over { g.status = "budget-limited" }
+    keep_goal(g)
+    if over && answer.calls().any({ c => c.name != "goal" }) { l.steer.push(hidden_note("goal-budget-limit", filled(GOAL_SPENT, g), "agent")) }
+}
+
+/// A goal stops when the person interrupts it, and when its session is opened again.
+pub fn pause_goal() needs { omp.core.Session, omp.core.Front, std.sys.Clock } {
+    let .Some(g) = goal_now() else { return }
+    if g.status != "active" { return }
+    g.status = "paused"
+    g.updated_at = now_ms()
+    keep_goal(g)
+}
+
+pub fn goal_specs(_ctx: omp.core.ToolContext) -> Vec<omp.core.ToolSpec> needs { omp.core.Settings } {
+    if !omp.core.setting_flag("goal.enabled", true) { return [] }
+    let schema = r#"{"type":"object","properties":{"op":{"enum":["create","get","complete","pause","resume","drop"],"description":"goal operation"},"objective":{"type":"string","description":"goal objective"},"token_budget":{"type":"integer","description":"token budget"}},"required":["op"],"additionalProperties":false}"#
+    [omp.core.ToolSpec { name: "goal", description: GOAL_TOOL, parameters: std.json.Value.parse(schema) ?? .Null }]
+}
+
+pub fn goal_risk(call: omp.core.ToolCall) -> omp.core.Risk { omp.core.Risk.of(if omp.core.text_or(call.arguments, "op", "") == "get" { .Read } else { .Write }) }
+
+pub fn goal_call(call: omp.core.ToolCall) -> omp.core.ToolResult needs { omp.core.Session, omp.core.Front, std.sys.Clock, std.sys.Random } {
+    let op = omp.core.text_or(call.arguments, "op", "")
+    match change_goal(op, call.arguments) {
+        .Err(why) => omp.core.ToolResult.error(why),
+        .Ok(found) => goal_report(op, found),
+    }
+}
+
+priv fn change_goal(op: str, args: std.json.Value) -> Result<Option<Goal>, str> needs { omp.core.Session, omp.core.Front, std.sys.Clock, std.sys.Random } {
+    let old = goal_now()
+    if op == "get" { return .Ok(old) }
+    let now = now_ms()
+    if op == "create" {
+        let objective = omp.core.text_or(args, "objective", "").trim().clone()
+        if objective.is_empty() { return .Err("objective is required when op=create") }
+        let budget = omp.core.uint_at(args, "token_budget")
+        if budget == .Some(0) || (budget is .None && omp.core.at(args, "token_budget") is .Some(_)) { return .Err("token_budget must be a positive integer when provided") }
+        if old is .Some(g) && g.status != "complete" { return .Err("cannot create a new goal because this session already has a goal") }
+        let g = Goal { id: random_hex(8), objective, status: "active", budget, created_at: now, updated_at: now }
+        keep_goal(g)
+        return .Ok(.Some(g))
+    }
+    let .Some(g) = old else {
+        return match op { "resume" => .Err("No paused goal."), "complete" => .Err("cannot complete goal because no goal is active"), _ => .Ok(.None) }
+    }
+    match op {
+        "resume" => {
+            if g.status == "complete" { return .Err("Goal is already complete.") }
+            g.status = if g.spent() { "budget-limited" } else { "active" }
+        },
+        "complete" => {
+            if g.status == "complete" { return .Err("goal is already complete") }
+            g.status = "complete"
+        },
+        "drop" => g.status = "dropped",
+        _ => if g.runs() { g.status = "paused" },
+    }
+    g.updated_at = now
+    keep_goal(g)
+    .Ok(.Some(g))
+}
+
+/// Gives a goal another budget, or none. A goal that had run out goes on when the new one is larger.
+pub fn set_goal_budget(budget: Option<u64>) -> Option<Goal> needs { omp.core.Session, omp.core.Front, std.sys.Clock } {
+    let g = goal_now() ?? return .None
+    g.budget = budget
+    if g.runs() { g.status = if g.spent() { "budget-limited" } else { "active" } }
+    g.updated_at = now_ms()
+    keep_goal(g)
+    .Some(g)
+}
+
+priv fn goal_report(op: str, found: Option<Goal>) -> omp.core.ToolResult {
+    let details = omp.core.Obj.new()
+    details.text("op", op)
+    let .Some(g) = found else {
+        details.null("goal")
+        details.null("remainingTokens")
+        details.null("completionBudgetReport")
+        return omp.core.ToolResult { content: [omp.core.Block.text("No active goal.")], details: .Some(omp.core.Obj.done(move details)) }
+    }
+    let text = "Goal: ${g.objective}\nStatus: ${g.status}\nTokens: ${g.used} used"
+    details.put("goal", g.to_json())
+    match g.budget {
+        .Some(n) => {
+            text = "$text / $n budget\nRemaining tokens: ${n.saturating_sub(g.used)}"
+            details.uint("remainingTokens", n.saturating_sub(g.used))
+        },
+        .None => details.null("remainingTokens"),
+    }
+    let parts: Vec<str> = []
+    if op == "complete" {
+        if g.budget is .Some(n) { parts.push("tokens used: ${g.used} of $n") }
+        if g.seconds > 0 { parts.push("time used: ${g.seconds} seconds") }
+    }
+    if parts.is_empty() { details.null("completionBudgetReport") } else {
+        let report = "Goal achieved. Report final budget usage to the user: ${std.text.join(parts, "; ")}."
+        text = "$text\n\n$report"
+        details.text("completionBudgetReport", report)
+    }
+    omp.core.ToolResult { content: [omp.core.Block.text(text)], details: .Some(omp.core.Obj.done(move details)) }
+}

@@ -1,0 +1,127 @@
+/// Keeps the model at its todo list: a reminder when it stops with work left, a nudge when it forgets to tick things off.
+namespace omp.agent
+
+const NUDGE_AFTER: u64 = 12
+
+priv struct TodoWatch {
+    reminded: u64 = 0
+    /// The last reminder has not led to a tool call yet.
+    waiting: bool = false
+    changes: u64 = 0
+    nudged: u64 = 0
+    /// The model paused its goal in this run, so it meant to stop.
+    parked: bool = false
+}
+
+pub struct TodoTask { pub content: str, pub status: str }
+pub struct TodoPhase { pub name: str, pub tasks: Vec<TodoTask> }
+
+priv fn unfinished(t: TodoTask) -> bool { t.status == "pending" || t.status == "in_progress" }
+
+/// The list as the todo tool or the person left it last.
+pub fn todo_list() -> Vec<TodoPhase> needs { omp.core.Session } {
+    let entries = omp.core.Session.branch()
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        let e = entries[i].clone()
+        if e.kind == "custom" && omp.core.text_or(e.body, "customType", "") == "user_todo_edit" {
+            if phases_in(omp.core.at(e.body, "data") ?? .Null) is .Some(list) { return list.clone() }
+        }
+        if e.kind != "message" { continue }
+        let m = omp.core.at(e.body, "message") ?? .Null
+        if omp.core.text_or(m, "role", "") != "toolResult" || omp.core.text_or(m, "toolName", "") != "todo" || omp.core.flag_at(m, "isError") == .Some(true) { continue }
+        let details = omp.core.at(m, "details") ?? .Null
+        if omp.core.text_or(details, "op", "") == "view" { continue }
+        if phases_in(details) is .Some(list) { return list.clone() }
+    }
+    []
+}
+
+priv fn phases_in(data: std.json.Value) -> Option<Vec<TodoPhase>> {
+    let .Some(.List(_)) = omp.core.at(data, "phases") else { return .None }
+    let out: Vec<TodoPhase> = []
+    for p in omp.core.items_at(data, "phases") {
+        let tasks: Vec<TodoTask> = []
+        for t in omp.core.items_at(p, "tasks") { tasks.push(TodoTask { content: omp.core.text_or(t, "content", ""), status: omp.core.text_or(t, "status", "pending") }) }
+        out.push(TodoPhase { name: omp.core.text_or(p, "name", ""), tasks })
+    }
+    .Some(out)
+}
+
+priv fn todo_results(mut w: TodoWatch, results: Vec<omp.core.Message>) {
+    for m in results {
+        if m.tool == "todo" {
+            w.changes = 0
+            let details = m.details ?? .Null
+            if !m.is_error && phases_in(details) is .Some(_) && omp.core.text_or(details, "op", "") != "view" { w.nudged = 0 }
+        } else if !m.is_error && ["bash", "eval", "edit", "write", "ast_edit"].any({ t => t == m.tool }) { w.changes += 1 }
+        if m.tool == "goal" && !m.is_error { w.parked = omp.core.text_or(m.details ?? .Null, "op", "") == "pause" }
+        w.waiting = false
+    }
+}
+
+priv fn todos_watched(l: Loop) -> bool needs { omp.core.Settings } {
+    omp.core.setting_flag("todo.enabled", true) && omp.core.setting_flag("todo.reminders", true) && l.specs.any({ s => s.name == "todo" })
+}
+
+/// A word in the middle of long work, when the list has not been touched for a while.
+priv fn todo_nudge(mut l: Loop) -> Option<omp.core.Message> needs { omp.core.Settings, omp.core.Session, std.sys.Clock } {
+    let mode = omp.core.setting_text("todo.midRunNudges", "capped")
+    if mode == "off" || (mode == "capped" && l.todos.nudged >= 2) { return .None }
+    let after = NUDGE_AFTER
+    if mode == "backoff" { for _ in 0..std.num.min(l.todos.nudged, 4) { after *= 2 } }
+    if l.todos.changes < after || !todos_watched(l) { return .None }
+    let left: u64 = 0
+    for p in todo_list() { for t in p.tasks { if unfinished(t) { left += 1 } } }
+    if left == 0 { return .None }
+    l.todos.changes = 0
+    l.todos.nudged += 1
+    let text = TODO_NUDGE.replace("{{incompleteCount}}", "$left").replace("{{ \"s\" if plural }}", plural(left)).replace("{{toolRefs.todo}}", "todo")
+    .Some(hidden_note("mid-run-todo-nudge", text, "agent"))
+}
+
+/// The model stopped with work left on its list. `true` when it was told to go on.
+priv fn remind_of_todos(mut l: Loop) -> bool needs { omp.core.Settings, omp.core.Front, omp.core.Session, std.sys.Clock } {
+    let m = l.rows[l.rows.len() - 1].clone()
+    if m.role != .Assistant || m.stop == .Error || m.stop == .Aborted || !m.calls().is_empty() || l.todos.waiting || l.todos.parked || l.o.single { return false }
+    if goal_now() is .Some(g) && g.status == "budget-limited" { return false }
+    if !todos_watched(l) {
+        l.todos.reminded = 0
+        return false
+    }
+    let most = omp.core.setting_uint("todo.remindersMax", 3)
+    if l.todos.reminded >= most { return false }
+    let lines: Vec<str> = []
+    let left: Vec<std.json.Value> = []
+    for p in todo_list() {
+        if !p.tasks.any({ t => unfinished(t) }) { continue }
+        lines.push("- ${p.name}")
+        for t in p.tasks {
+            if !unfinished(t) { continue }
+            lines.push("  - ${t.content}")
+            let o = omp.core.Obj.new()
+            o.text("content", t.content)
+            o.text("status", t.status)
+            left.push(omp.core.Obj.done(move o))
+        }
+    }
+    if left.is_empty() {
+        l.todos.reminded = 0
+        return false
+    }
+    if asks_the_person(m.text()) { return false }
+    l.todos.reminded += 1
+    l.todos.changes = 0
+    l.todos.waiting = true
+    let text = "<system-reminder>\nYou stopped with ${left.len()} incomplete todo item(s):\n${std.text.join(lines, "\n")}\n\nPlease continue working on these tasks or mark them complete if finished.\n(Reminder ${l.todos.reminded}/$most)\n</system-reminder>"
+    let data = omp.core.Obj.new()
+    data.list("todos", move left)
+    data.uint("attempt", l.todos.reminded)
+    data.uint("maxAttempts", most)
+    omp.core.Front.emit(.Other { kind: "todo_reminder", data: omp.core.Obj.done(move data) })
+    let note = omp.core.Message { role: .Developer, content: [omp.core.Block.text(text)], timestamp: now_ms(), carry: [("attribution", .Str("agent"))] }
+    let _ = store(note)
+    l.rows.push(note)
+    true
+}
