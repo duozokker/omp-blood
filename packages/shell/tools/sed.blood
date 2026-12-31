@@ -1,0 +1,489 @@
+/// `sed`: `crates/builtins/src/sed.rs`. `--debug` goes to the system's program.
+namespace omp.shell.tools
+
+/// Where lines go to: the output, a file of `w`, or the new text of a file under `-i`.
+priv struct SedOut { path: str, fd: i32, buf: std.bytes.Bytes, open: bool = false }
+
+/// A file of `R`, read line by line.
+priv struct SedSource { path: str, input: Option<Input> }
+
+priv struct Sed {
+    script: SedScript
+    silent: bool
+    separate: bool
+    in_place: Option<str>
+    links: bool
+    posix: bool
+    unbuffered: bool
+    mark: u8
+    wrap: u64
+    space: std.bytes.Bytes
+    hold: std.bytes.Bytes
+    line: u64 = 0
+    /// The line in work had no end mark.
+    open: bool = false
+    hold_open: bool = false
+    last_pattern: Option<u64> = .None
+    later: Vec<(u8, str)>
+    outs: Vec<SedOut>
+    sources: Vec<SedSource>
+    files: Vec<str>
+    next_file: u64 = 0
+    name: str = "-"
+    input: Option<Input> = .None
+    /// A line read ahead, to know whether another follows.
+    ahead: Option<(std.bytes.Bytes, bool)> = .None
+    quit: Option<u8> = .None
+}
+
+priv fn sed(mut h: Host, args: Vec<str>) needs { Machine } fails { Quit } {
+    let o = h.options(args, Grammar {
+        short: "abe:Ef:i::l:nrsuz"
+        long: "quiet=n silent=n expression:=e file:=f in-place?=i line-length:=l regexp-extended=E separate=s null-data=z posix=posix unbuffered=u follow-symlinks=links sandbox=sandbox debug=debug binary=b version=version"
+    })?
+    if o.has("debug") { if h.io.defer { fail Quit.Defer }; fail h.fatal("not ported yet: --debug", 1) }
+    if o.has("version") { h.line("sed (GNU sed) 4.9"); return }
+    let files = o.rest.clone()
+    let script = SedScript { commands: [], patterns: [] }
+    let blocks: Vec<u64> = []
+    let extended = o.has("E") || o.has("r")
+    let pieces: Vec<(str, str)> = []
+    let number: u64 = 0
+    for x in o.list {
+        if x.key == "e" {
+            number += 1
+            // `-e 'a\' -e text` is one piece.
+            if !pieces.is_empty() && pieces[pieces.len() - 1].1.ends_with("\\") { let last = pieces.len() - 1; pieces[last].1.push("\n${x.value}") }
+            else { pieces.push(("-e expression #$number, char ", x.value.clone())) }
+        }
+        if x.key == "f" {
+            let input = h.open(x.value) ?? { fail h.fatal("couldn't open file ${x.value}: No such file or directory", 4) }
+            pieces.push(("file ${x.value} line ", std.text.from_utf8_lossy(input.rest().view_of())))
+            input.close()
+        }
+    }
+    if !o.has("e") && !o.has("f") {
+        if files.is_empty() { h.warn_raw("Usage: sed [OPTION]... {script-only-if-no-other-script} [input-file]...\n\n"); fail Quit.Code { code: 1 } }
+        pieces.push(("-e expression #1, char ", files.remove(0) ?? ""))
+    }
+    for (place, text) in pieces {
+        let r = SedReader { text: text.clone(), extended, posix: o.has("posix"), sandbox: o.has("sandbox") }
+        if (try sed_read(mut r, mut script, mut blocks)) is .Err(e) {
+            let at = if place.starts_with("file") { std.bytes.count_byte(text[0..std.num.min(e.at, text.len())], '\n') + 1 } else { e.at }
+            fail h.fatal("$place$at: ${e.why}", 1)
+        }
+    }
+    if !blocks.is_empty() { fail h.fatal("-e expression #1, char 0: unmatched `{'", 1) }
+    if sed_link(mut script) is .Some(why) { fail h.fatal(why, 4) }
+    let in_place = o.get("i")
+    if files.is_empty() { if in_place is .Some(_) { fail h.fatal("no input files", 4) }; files.push("-") }
+    let w = Sed {
+        silent: o.has("n") || script.silent, script: move script, separate: o.has("s") || in_place is .Some(_), in_place, links: o.has("links"), posix: o.has("posix"), unbuffered: o.has("u")
+        mark: if o.has("z") { 0 } else { '\n' }, wrap: match o.get("l") { .Some(t) => std.num.parse_u64(t) ?? { fail h.fatal("invalid line length: $t", 1) }, .None => 70 }
+        space: std.bytes.Bytes.new(), hold: std.bytes.Bytes.new(), later: [], outs: [SedOut { path: "", fd: h.io.stdout, buf: std.bytes.Bytes.new() }], sources: [], files
+    }
+    // Files of `w` exist from the start.
+    for i in 0..w.script.commands.len() { if w.script.commands[i].name is 'w' | 'W' || (w.script.commands[i].name == 's' && !w.script.commands[i].text.is_empty()) { let _ = sed_file(mut h, mut w, w.script.commands[i].text.clone())? } }
+    while w.quit is .None && !h.tick() && sed_next(mut h, mut w) {
+        sed_cycle(mut h, mut w)?
+        if w.unbuffered { h.flush() }
+    }
+    sed_close(mut h, mut w)
+    if w.input is .Some(_) { if std.mem.replace(mut w.input, Option.None) is .Some(rest) { let own = rest; own.close() } }
+    for k in 1..w.outs.len() { sed_flush(mut h, mut w, k); if w.outs[k].fd > 2 { std.sys.close_raw(w.outs[k].fd) } }
+    if w.quit is .Some(code) && h.code == 0 { h.code = code }
+}
+
+/// The number of the output for a file name; opens it the first time.
+priv fn sed_file(mut h: Host, mut w: Sed, path: str) -> u64 needs { Machine } fails { Quit } {
+    if path == "/dev/stdout" { return 0 }
+    for k in 1..w.outs.len() { if w.outs[k].path == path { return k } }
+    let fd = if path == "/dev/stderr" { h.io.stderr } else {
+        match (try h.open_out(path, std.os.O_CREAT | std.os.O_TRUNC)) { .Ok(fd) => fd, .Err(e) => fail h.fatal("couldn't open file $path: ${errno_text(e)}", 4) }
+    }
+    w.outs.push(SedOut { path: path.clone(), fd, buf: std.bytes.Bytes.new() })
+    w.outs.len() - 1
+}
+
+priv fn sed_flush(mut h: Host, mut w: Sed, k: u64) needs { std.os.Libc } {
+    let bytes = std.mem.replace(mut w.outs[k].buf, std.bytes.Bytes.new())
+    if bytes.is_empty() { return }
+    if (try write_fd(w.outs[k].fd, bytes.view_of(), -1)) is .Err(e) { h.error("couldn't write to ${w.outs[k].path}: ${errno_text(e)}") }
+}
+
+/// Writes text; what lacked its line end gets it now that more follows.
+priv fn sed_put(mut h: Host, mut w: Sed, k: u64, text: [u8], ended: bool) needs { std.os.Libc } {
+    let plain = k == 0 && w.in_place is .None
+    if w.outs[k].open { if plain { h.byte(w.mark) } else { w.outs[k].buf.push_byte(w.mark) } }
+    w.outs[k].open = !ended
+    if plain { h.put(text); if ended { h.byte(w.mark) }; return }
+    w.outs[k].buf.push_bytes(text)
+    if ended { w.outs[k].buf.push_byte(w.mark) }
+    // Files of `w` can be read again while the script runs.
+    if k > 0 { sed_flush(mut h, mut w, k) }
+}
+
+priv fn sed_raw(mut h: Host, mut w: Sed, text: [u8]) needs { std.os.Libc } {
+    if text.is_empty() { return }
+    let ended = text[text.len - 1] == w.mark
+    sed_put(mut h, mut w, 0, if ended { text[0..text.len - 1] } else { text }, ended)
+}
+
+/// Ends the file in work; under `-i` its new text takes its place.
+priv fn sed_close(mut h: Host, mut w: Sed) needs { Machine } {
+    let .Some(suffix) = w.in_place else { return }
+    if w.name == "-" { return }
+    let path = w.name.clone()
+    w.name = "-"
+    let text = std.mem.replace(mut w.outs[0].buf, std.bytes.Bytes.new())
+    w.outs[0].open = false
+    if w.links { path = canonical(h, path, .All, true) ?? path }
+    let st = h.stat(path, true) ?? { return }
+    let temp = join(dir_name(path), "sed${random_text(6)}")
+    let fd = match (try std.os.open_bytes(h.path(temp), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)) {
+        .Ok(fd) => std.os.into_raw(move fd),
+        .Err(e) => { h.error("couldn't open temporary file $temp: ${errno_text(e)}"); h.code = 4; return },
+    }
+    let done = try write_fd(fd, text.view_of(), -1)
+    let _ = try std.os.fchmod(fd, (std.sys.stat_mode(st) & 0o7777).to_u32())
+    std.sys.close_raw(fd)
+    if done is .Err(e) { h.error("couldn't write to $temp: ${errno_text(e)}"); h.code = 4; let _ = try std.os.unlink_bytes(h.path(temp)); return }
+    if !suffix.is_empty() {
+        let base = base_name(path)
+        let kept = if suffix.contains("*") { suffix.replace("*", base) } else { "$base$suffix" }
+        if !kept.contains("/") { kept = join(dir_name(path), kept) }
+        if (try std.os.rename_bytes(h.path(path), h.path(kept))) is .Err(e) { h.error("cannot rename $path: ${errno_text(e)}"); h.code = 4 }
+    }
+    if (try std.os.rename_bytes(h.path(temp), h.path(path))) is .Err(e) { h.error("cannot rename $temp: ${errno_text(e)}"); h.code = 4 }
+}
+
+/// Reads one line ahead, going on to the next file when `cross` allows it. False when there is none.
+priv fn sed_fill(mut h: Host, mut w: Sed, cross: bool) -> bool needs { Machine } {
+    if w.ahead is .Some(_) { return true }
+    loop {
+        if w.input is .Some(_) {
+            let row = std.bytes.Bytes.new()
+            let more = false
+            let open = false
+            let input = std.mem.replace(mut w.input, Option.None)
+            if input is .Some(_) {
+                let own = std.mem.replace(mut input, Option.None) ?? { return false }
+                more = own.record(w.mark, mut row)
+                open = own.open
+                if !more && own.failed is .Some(why) { h.error("couldn't read ${w.name}: $why"); h.code = 4 }
+                w.input = .Some(move own)
+            }
+            if more { w.ahead = .Some((move row, open)); return true }
+        }
+        if !cross || w.next_file >= w.files.len() { return false }
+        sed_close(mut h, mut w)
+        let path = w.files[w.next_file].clone()
+        w.next_file += 1
+        if path != "-" && (try h.stat(path, true)) is .Ok(st) && is_dir(st) {
+            if w.in_place is .Some(_) { h.error("couldn't edit $path: not a regular file"); h.code = 4 } else { h.error("read error on $path: Is a directory"); h.code = 4 }
+            continue
+        }
+        match (try h.open(path)) {
+            .Ok(i) => { w.input = .Some(move i); w.name = path; if w.separate { w.line = 0; for i in 0..w.script.commands.len() { w.script.commands[i].active = false } } },
+            .Err(e) => { h.error("can't read $path: ${errno_text(e)}"); h.code = 2; w.input = .None },
+        }
+    }
+}
+
+priv fn sed_is_last(mut h: Host, mut w: Sed) -> bool needs { Machine } { if w.separate { !sed_fill(mut h, mut w, false) } else { !sed_fill(mut h, mut w, true) } }
+
+/// Takes the next line into the pattern space.
+priv fn sed_next(mut h: Host, mut w: Sed) -> bool needs { Machine } {
+    if !sed_fill(mut h, mut w, true) { return false }
+    if std.mem.replace(mut w.ahead, Option.None) is .Some((line, open)) { w.space = line; w.open = open; w.line += 1 }
+    true
+}
+
+priv fn sed_address(mut h: Host, mut w: Sed, a: SedAddr) -> bool needs { Machine } fails { Quit } {
+    match a {
+        .Line(n) => w.line == n,
+        .Step { first, step } => if step == 0 { w.line == first } else { w.line >= first && (w.line - first) % step == 0 },
+        .Last => sed_is_last(mut h, mut w),
+        .Match(p) => { let k = sed_which(mut h, mut w, p)?; w.script.patterns[k].matches(w.space.view_of()) },
+        _ => false,
+    }
+}
+
+/// The pattern meant; an empty one is the last that was used.
+priv fn sed_which(mut h: Host, mut w: Sed, p: Option<u64>) -> u64 needs { std.os.Libc } fails { Quit } {
+    if p is .Some(k) { w.last_pattern = .Some(k); return k }
+    w.last_pattern ?? { fail h.fatal("-e expression #1, char 0: no previous regular expression", 1) }
+}
+
+/// Whether the command is meant for this line.
+priv fn sed_applies(mut h: Host, mut w: Sed, i: u64) -> bool needs { Machine } fails { Quit } {
+    let .Some(from) = w.script.commands[i].from.clone() else { return !w.script.commands[i].not }
+    let not = w.script.commands[i].not
+    let .Some(to) = w.script.commands[i].to.clone() else { return sed_address(mut h, mut w, from)? != not }
+    if !w.script.commands[i].active {
+        // `0,/re/` may already end at the first line.
+        let zero = from is .Zero && w.line == 1
+        if !zero && !sed_address(mut h, mut w, from)? { return not }
+        let until: u64 = match to { .Line(n) => n, .Plus(n) => w.line + n, .Multiple(n) => if n == 0 { w.line } else { (w.line / n + 1) * n }, _ => 0 }
+        w.script.commands[i].until = until
+        w.script.commands[i].active = match to { .Match(_) | .Last => true, _ => until > w.line }
+        if zero && sed_address(mut h, mut w, to)? { w.script.commands[i].active = false }
+        if to is .Last && sed_is_last(mut h, mut w) { w.script.commands[i].active = false }
+        return !not
+    }
+    match to {
+        .Match(_) | .Last => if sed_address(mut h, mut w, to)? { w.script.commands[i].active = false },
+        _ => {
+            let until = w.script.commands[i].until
+            if w.line >= until { w.script.commands[i].active = false }
+            // A range that ended before this line is only its first line.
+            if w.line > until { return sed_applies(mut h, mut w, i)? }
+        },
+    }
+    !not
+}
+
+priv fn sed_print(mut h: Host, mut w: Sed) needs { std.os.Libc } { let text = w.space.view_of().to_vec(); let ended = !w.open; sed_put(mut h, mut w, 0, text, ended) }
+
+/// What `a`, `r` and `R` put behind the line.
+priv fn sed_finish_line(mut h: Host, mut w: Sed) needs { Machine } {
+    let later = std.mem.replace(mut w.later, [])
+    for (kind, text) in later {
+        if kind == 'a' { sed_raw(mut h, mut w, text); continue }
+        if kind == 'R' { sed_put(mut h, mut w, 0, text, true); continue }
+        let input = match (try h.open(if text == "/dev/stdin" { "-" } else { text })) { .Ok(i) => i, .Err(_) => continue }
+        let all = input.rest()
+        input.close()
+        sed_raw(mut h, mut w, all.view_of())
+    }
+}
+
+/// Runs the script on the line in the pattern space.
+priv fn sed_cycle(mut h: Host, mut w: Sed) needs { Machine } fails { Quit } {
+    let i: u64 = 0
+    let changed = false
+    while i < w.script.commands.len() {
+        if h.tick() { return }
+        let name = w.script.commands[i].name
+        if name == ':' { i += 1; continue }
+        if !sed_applies(mut h, mut w, i)? { i = if name == '{' { w.script.commands[i].target } else { i + 1 }; continue }
+        let here = i
+        i += 1
+        match name {
+            '=' => sed_put(mut h, mut w, 0, "${w.line}", true),
+            'd' => { sed_finish_line(mut h, mut w); return },
+            'D' => {
+                match std.bytes.find_byte_opt(w.space.view_of(), '\n') {
+                    .None => { sed_finish_line(mut h, mut w); return },
+                    .Some(at) => {
+                        w.space.consume(at + 1)
+                        sed_finish_line(mut h, mut w)
+                        i = 0
+                        changed = false
+                    },
+                }
+            },
+            'p' => sed_print(mut h, mut w),
+            'P' => { let text = w.space.view_of(); let end = std.bytes.find_byte_opt(text, '\n') ?? text.len; let line = text[0..end].to_vec(); sed_put(mut h, mut w, 0, line, true) },
+            'h' => { w.hold.clear(); w.hold.push_bytes(w.space.view_of()); w.hold_open = w.open },
+            'H' => { w.hold.push_byte('\n'); w.hold.push_bytes(w.space.view_of()) },
+            'g' => { w.space.clear(); w.space.push_bytes(w.hold.view_of()); w.open = w.hold_open },
+            'G' => { w.space.push_byte('\n'); w.space.push_bytes(w.hold.view_of()); w.open = w.hold_open },
+            'x' => { let old = std.mem.replace(mut w.space, std.bytes.Bytes.new()); w.space = std.mem.replace(mut w.hold, move old); let open = w.open; w.open = w.hold_open; w.hold_open = open },
+            'z' => w.space.clear(),
+            'F' => { let shown = w.name.clone(); sed_put(mut h, mut w, 0, shown, true) },
+            'n' => {
+                if !sed_fill(mut h, mut w, !w.separate) && (w.posix || !sed_fill(mut h, mut w, true)) { if !w.posix { break }; w.quit = .Some(0); return }
+                if !w.silent { sed_print(mut h, mut w) }
+                sed_finish_line(mut h, mut w)
+                if !sed_next(mut h, mut w) { return }
+            },
+            'N' => {
+                if !sed_fill(mut h, mut w, !w.separate) {
+                    if w.posix { sed_finish_line(mut h, mut w); return }
+                    break
+                }
+                let old = std.mem.replace(mut w.space, std.bytes.Bytes.new())
+                sed_finish_line(mut h, mut w)
+                let _ = sed_next(mut h, mut w)
+                old.push_byte('\n')
+                old.push_bytes(w.space.view_of())
+                w.space = old
+            },
+            'a' => w.later.push(('a', w.script.commands[here].text.clone())),
+            'i' => { let text = w.script.commands[here].text.clone(); sed_raw(mut h, mut w, text) },
+            'c' => {
+                let c: view SedCommand = w.script.commands[here]
+                if c.to is .None || c.not || !c.active { let text = c.text.clone(); sed_raw(mut h, mut w, text) }
+                sed_finish_line(mut h, mut w)
+                return
+            },
+            'r' => w.later.push(('r', w.script.commands[here].text.clone())),
+            'R' => { let path = w.script.commands[here].text.clone(); if sed_source(h, mut w, path) is .Some(line) { w.later.push(('R', line)) } },
+            'w' | 'W' => {
+                let k = sed_file(mut h, mut w, w.script.commands[here].text.clone())?
+                let text = w.space.view_of()
+                let line = text[0..if name == 'W' { std.bytes.find_byte_opt(text, '\n') ?? text.len } else { text.len }].to_vec()
+                let ended = name == 'W' || !w.open
+                sed_put(mut h, mut w, k, line, ended)
+            },
+            'l' => { let row = sed_visible(w.space.view_of(), w.script.commands[here].number ?? w.wrap); sed_put(mut h, mut w, 0, row, true) },
+            'q' => { w.quit = .Some((w.script.commands[here].number ?? 0).to_u8()); break },
+            'Q' => { w.quit = .Some((w.script.commands[here].number ?? 0).to_u8()); return },
+            'b' => i = w.script.commands[here].target,
+            't' => if changed { changed = false; i = w.script.commands[here].target },
+            'T' => if changed { changed = false } else { i = w.script.commands[here].target },
+            'y' => sed_map(mut w, here),
+            's' => if sed_replace(mut h, mut w, here)? { changed = true },
+            'e' => {
+                let text = w.script.commands[here].text.clone()
+                if text.is_empty() { let out = sed_run(mut h, std.text.from_utf8_lossy(w.space.view_of())); w.space.clear(); w.space.push_bytes(if out.ends_with("\n") { out[0..out.len() - 1] } else { out[0..out.len()] }) }
+                else { let out = sed_run(mut h, text); sed_raw(mut h, mut w, out) }
+            },
+            _ => (),
+        }
+    }
+    if !w.silent { sed_print(mut h, mut w) }
+    sed_finish_line(mut h, mut w)
+}
+
+/// The next line of a file of `R`.
+priv fn sed_source(h: Host, mut w: Sed, path: str) -> Option<str> needs { std.os.Libc } {
+    let k = w.sources.len()
+    for i in 0..w.sources.len() { if w.sources[i].path == path { k = i } }
+    if k == w.sources.len() { w.sources.push(SedSource { path: path.clone(), input: match move (try h.open(path)) { .Ok(i) => .Some(move i), .Err(_) => .None } }) }
+    let own = std.mem.replace(mut w.sources[k].input, Option.None) ?? { return .None }
+    let line = own.text_line()
+    w.sources[k].input = .Some(move own)
+    line
+}
+
+/// The output of a shell command, for `e`.
+priv fn sed_run(mut h: Host, command: str) -> str needs { Machine } {
+    h.flush()
+    let temp = "/tmp/sed${random_text(10)}"
+    let fd = match (try std.os.open_bytes(temp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)) { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => return "" }
+    let io = h.io.clone()
+    io.stdout = fd
+    let _ = try outside(["sh", "-c", command.clone()], io)
+    std.sys.close_raw(fd)
+    let out = std.text.from_utf8_lossy(std.sys.Fs.read(temp) ?? [])
+    let _ = try std.os.unlink_bytes(temp)
+    out
+}
+
+priv fn sed_map(mut w: Sed, at: u64) {
+    let out = std.bytes.Bytes.new()
+    let text = std.text.from_utf8_lossy(w.space.view_of())
+    for c in text.chars() {
+        let u: u32 = c
+        for (a, b) in w.script.commands[at].map { if a == u { u = b; break } }
+        out.push_bytes(std.text.from_scalar(u))
+    }
+    w.space = out
+}
+
+/// The `s` command; true when something was replaced.
+priv fn sed_replace(mut h: Host, mut w: Sed, at: u64) -> bool needs { Machine } fails { Quit } {
+    let k = sed_which(mut h, mut w, w.script.commands[at].pattern)?
+    let out = std.bytes.Bytes.new()
+    let hit = false
+    {
+        let c: view SedCommand = w.script.commands[at]
+        let text = w.space.view_of()
+        let first = c.number ?? 1
+        let count: u64 = 0
+        let from: u64 = 0
+        let done: u64 = 0
+        // Whether a match that was not empty ends at `from`.
+        let behind = false
+        let simple = true
+        for p in c.parts { if !(p is .Text(_)) { simple = false } }
+        while from <= text.len {
+            let groups: Vec<Option<Span>> = if simple { [w.script.patterns[k].find(text, from)] } else { w.script.patterns[k].groups(text, from) ?? [] }
+            if groups.is_empty() { break }
+            let m = groups[0] ?? break
+            // An empty match right behind the last one does not count.
+            if m.hi == m.lo && behind && m.lo == from {
+                behind = false
+                if from >= text.len { break }
+                let next = from + std.num.max(1, char_len(text, from))
+                out.push_bytes(text[done..next])
+                done = next
+                from = next
+                if w.script.patterns[k].find(text, from) is .None { break }
+                continue
+            }
+            count += 1
+            if count >= first {
+                out.push_bytes(text[done..m.lo])
+                sed_fill_in(mut out, c.parts, text, groups)
+                done = m.hi
+                hit = true
+                if !c.global { break }
+            }
+            behind = m.hi > m.lo
+            if behind { from = m.hi } else {
+                if m.hi >= text.len { break }
+                let next = m.hi + std.num.max(1, char_len(text, m.hi))
+                if done < next { out.push_bytes(text[done..next]); done = next }
+                from = next
+            }
+        }
+        out.push_bytes(text[done..text.len])
+    }
+    if !hit { return false }
+    w.space = out
+    if w.script.commands[at].execute { let made = sed_run(mut h, std.text.from_utf8_lossy(w.space.view_of())); w.space.clear(); w.space.push_bytes(if made.ends_with("\n") { made[0..made.len() - 1] } else { made[0..made.len()] }) }
+    if w.script.commands[at].print { sed_print(mut h, mut w) }
+    if !w.script.commands[at].text.is_empty() {
+        let file = sed_file(mut h, mut w, w.script.commands[at].text.clone())?
+        let line = w.space.view_of().to_vec()
+        sed_put(mut h, mut w, file, line, true)
+    }
+    true
+}
+
+/// Bytes of the character at `at`.
+pub fn char_len(text: [u8], at: u64) -> u64 {
+    let c = text[at]
+    let n: u64 = if c < 0x80 { 1 } else if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+    if at + n > text.len { return 1 }
+    for i in 1..n { if text[at + i] & 0xc0 != 0x80 { return 1 } }
+    n
+}
+
+priv fn sed_fill_in(mut out: std.bytes.Bytes, parts: Vec<SedPart>, text: [u8], groups: Vec<Option<Span>>) {
+    let long: u8 = 0
+    let once: u8 = 0
+    for p in parts {
+        let piece = std.bytes.Bytes.new()
+        match p {
+            .Case(c) => { if c is 'l' | 'u' { once = c } else { long = if c == 'E' { 0 } else { c }; once = 0 }; continue },
+            .Text(t) => piece.push_bytes(t),
+            .Group(n) => if n < groups.len() { if groups[n] is .Some(g) { piece.push_bytes(text[g.lo..g.hi]) } },
+        }
+        if long == 0 && once == 0 { out.push_bytes(piece.view_of()); continue }
+        for c in std.text.from_utf8_lossy(piece.view_of()).chars() {
+            let one = std.text.from_scalar(c)
+            let how = if once != 0 { once } else { long }
+            once = 0
+            out.push_bytes(match how { 'U' | 'u' => one.upper(), 'L' | 'l' => one.lower(), _ => one })
+        }
+    }
+}
+
+/// The `l` command: everything visible, folded at `wrap` columns.
+priv fn sed_visible(text: [u8], wrap: u64) -> str {
+    let out = ""
+    let width: u64 = 0
+    for i in 0..text.len {
+        let c = text[i]
+        let one = match c { 92 => "\\\\", 7 => "\\a", 8 => "\\b", 12 => "\\f", 10 => "\\n", 13 => "\\r", 9 => "\\t", 11 => "\\v", _ => if c >= 32 && c < 127 { std.text.from_scalar(c.to_u32()) } else { "\\${octal(c.to_u64(), 3)}" } }
+        if wrap > 1 && width + one.len() > wrap - 1 { out.push("\\\n"); width = 0 }
+        out.push(one)
+        width += one.len()
+    }
+    out.push("$$")
+    out
+}

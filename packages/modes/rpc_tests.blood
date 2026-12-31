@@ -1,0 +1,347 @@
+namespace omp.modes
+
+/// An agent that does what the user's words say.
+priv layer Played(link: RpcLink, heard: std.sync.Shared<std.sync.Mutex<str>>): Host needs { omp.core.Front, omp.core.Session, std.sys.Clock } {
+    fn admit(input: Input) -> Admitted fails { HostError } {
+        match input.text {
+            "/local" => .Local,
+            "/turn" => {
+                link.push(Queued { messages: [omp.core.Message.user("from a command", 1)] }, false)
+                .LocalTurn
+            },
+            "/bad" => fail refused("no such thing"),
+            _ => .Turn { messages: [omp.core.Message.user(input.text, 1)] },
+        }
+    }
+    fn run(messages: Vec<omp.core.Message>) {
+        omp.core.Front.emit(.AgentStart)
+        let words = "nothing"
+        for m in messages { words = m.text() }
+        for m in messages { let _ = omp.core.append_message(m) }
+        let last = omp.core.Message { role: .Assistant, content: [] }
+        match words {
+            "wait" => {
+                let more: Vec<omp.core.Message> = []
+                while !omp.core.Front.stopped() && more.is_empty() {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    more = omp.core.Front.take_steering()
+                }
+                if more.is_empty() { last.stop = .Aborted } else { words = "steered: ${more[0].text()}" }
+            },
+            "fail" => {
+                last.stop = .Error
+                last.error = .Some("overloaded")
+            },
+            "approve" => {
+                let call = omp.core.ToolCall { id: "c1", name: "bash", arguments: std.json.Value.parse(r#"{"command":"ls"}"#) ?? .Null }
+                let said = omp.core.Front.approve(omp.core.ApprovalPrompt { call, risk: omp.core.Risk { tier: .Exec, lines: ["Command: ls"] }, lasting: ["bash"] })
+                words = "approval ${if said.approval == .Always { "always" } else { "other" }}"
+            },
+            "tool" => {
+                let call = omp.core.ToolCall { id: "c2", name: "lamp", arguments: std.json.Value.parse(r#"{"on":true}"#) ?? .Null }
+                let result = link.call_tool(call)
+                words = "tool ${result.is_error} ${result.to_message(call, 0).text()}"
+            },
+            "page" => {
+                words = match (try link.read_uri("db://1")) { .Ok(page) => "page ${page.content} ${page.kind} ${page.immutable}", .Err(why) => why.message.clone() }
+                if (try link.write_uri("db://1", "new")) is .Err(why) { words.push(" then ${why.message}") }
+            },
+            "ask" => {
+                let picked = omp.core.Front.select("Which?", [omp.core.Choice { label: "a", detail: " first " }, omp.core.Choice { label: "b" }])
+                let sure = omp.core.Front.confirm("Sure?", "Really")
+                let name = omp.core.Front.input("Name", "")
+                words = "asked ${picked ?? 9} $sure ${name ?? "nobody"}"
+            },
+            _ => {},
+        }
+        last.content = [omp.core.Block.text(words)]
+        let _ = omp.core.append_message(last)
+        omp.core.Front.emit(.AgentEnd { messages: [last] })
+    }
+    fn call(command: str, args: std.json.Value) -> std.json.Value fails { HostError } {
+        std.sync.Shared.with_mutex(heard) { mut h => h.push("$command ") }
+        match command {
+            "get_state" => std.json.Value.parse(r#"{"thinkingLevel":"high"}"#) ?? .Null,
+            "get_available_commands" => std.json.Value.parse(r#"{"commands":[{"name":"compact","source":"builtin"}]}"#) ?? .Null,
+            "new_session" => {
+                link.end_turn()
+                std.json.Value.parse(r#"{"cancelled":false}"#) ?? .Null
+            },
+            "bash" => {
+                std.sys.Clock.sleep(std.time.millis(60))
+                std.json.Value.parse(r#"{"output":"done"}"#) ?? .Null
+            },
+            "set_host_tools" | "abort_bash" | "resume" => .Null,
+            _ => fail refused("not ported yet: $command ${args.is_object()}"),
+        }
+    }
+    fn transient(answer: omp.core.Message) -> bool { answer.error == .Some("overloaded") }
+}
+
+/// Plays the steps against the server: everything it wrote, what the host was asked, and stderr.
+priv fn talk(steps: Vec<(str, str)>) -> (str, str, str) needs { std.sys.Clock, std.tasks.Tasks } {
+    let typist = std.sync.Shared.new_mutex<Typist>(Typist { steps: steps.clone() })
+    let heard = std.sync.Shared.new_mutex<str>("")
+    let log = std.sync.Shared.new_mutex<Vec<omp.core.Entry>>([])
+    let link = RpcLink.new()
+    let code: u8 = 9
+    provide { omp.core.Session.Memory(log), omp.core.Settings.None } {
+        provide { Client(typist), Front.Rpc(link) } {
+            provide { Played(link, heard) } { code = serve_rpc(link) }
+        }
+    }
+    let wrote = std.sync.Shared.with_mutex(typist) { mut t => "${t.wrote}\nexit $code" }
+    let errors = std.sync.Shared.with_mutex(typist) { mut t => t.errors.clone() }
+    let calls = std.sync.Shared.with_mutex(heard) { mut h => h.clone() }
+    typist.release_mutex()
+    heard.release_mutex()
+    log.release_mutex()
+    RpcLink.release(move link)
+    (wrote, calls, errors)
+}
+
+/// The first part that does not come after the ones before it, with what came instead; empty when all do.
+priv fn missing(text: str, parts: Vec<str>) -> str {
+    let rest = text.clone()
+    for p in parts {
+        let .Ok(cut) = try rest.split_once(p) else {
+            // The line that comes closest, by its first words.
+            let start = p[0..std.text.floor_char_boundary(p, if p.len() < 40 { p.len() } else { 40 })]
+            for line in rest.split("\n") { if line.contains(start) { return line.clone() } }
+            return "none of: $p"
+        }
+        rest = cut.after.clone()
+    }
+    ""
+}
+
+test "ready comes first, bad lines and unknown commands do not end the loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (out, _, _) = talk([
+            ("available_commands_update", "{nope")
+            ("Failed to parse", r#"{"id":"a","type":"dance"}"#)
+            ("Unknown command", r#"{"id":"b","type":"set_label"}"#)
+            ("entryId must", r#"{"id":"c","type":"negotiate_protocol","protocolVersion":3}"#)
+            ("version: 3", r#"{"id":"d","type":"negotiate_protocol","protocolVersion":2}"#)
+            ("\"protocolVersion\":2}", "")
+        ])
+        assert out.starts_with(r#"{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}"#)
+        assert missing(out, [
+            r#"{"type":"available_commands_update","commands":[{"name":"compact","source":"builtin"}]}"#
+            r#"{"type":"response","command":"parse","success":false,"error":"Failed to parse command: JSON Parse error"#
+            r#"{"id":"a","type":"response","command":"dance","success":false,"error":"Unknown command: dance"}"#
+            r#"{"id":"b","type":"response","command":"set_label","success":false,"error":"entryId must be a string"}"#
+            r#"{"id":"c","type":"response","command":"negotiate_protocol","success":false,"error":"Unsupported RPC protocol version: 3"}"#
+            r#"{"id":"d","type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}"#
+            "exit 0"
+        ]) == ""
+    }
+}
+
+test "a prompt is answered, runs, has its result, and the session settles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (out, _, _) = talk([
+            ("available_commands_update", r#"{"id":"p1","type":"prompt","message":"hi"}"#)
+            ("session_settled", r#"{"id":"p2","type":"prompt","message":"fail"}"#)
+            (r#""status":"error""#, r#"{"id":"p3","type":"prompt","message":"/local"}"#)
+            (r#""agentInvoked":false"#, r#"{"id":"p4","type":"prompt","message":"/bad"}"#)
+            ("no such thing", r#"{"id":"p5","type":"prompt","message":"/turn"}"#)
+            (r#"_result","id":"p5""#, r#"{"id":"m","type":"get_messages_page","limit":1}"#)
+            ("totalMessages", "")
+        ])
+        assert missing(out, [
+            r#"{"id":"p1","type":"response","command":"prompt","success":true}"#
+            r#"{"type":"agent_end""#
+            r#"{"type":"prompt_result","id":"p1","agentInvoked":true,"status":"completed","sessionSettled":true}"#
+            r#"{"type":"session_settled"}"#
+            r#"{"type":"prompt_result","id":"p2","agentInvoked":true,"status":"error","sessionSettled":true,"error":{"message":"overloaded","retryable":true}}"#
+            r#"{"id":"p3","type":"response","command":"prompt","success":true,"data":{"agentInvoked":false}}"#
+            r#"{"id":"p4","type":"response","command":"prompt","success":false,"error":"no such thing"}"#
+            r#"{"id":"p5","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}"#
+            r#"{"type":"prompt_result","id":"p5","agentInvoked":true,"status":"completed""#
+            r#""totalMessages":6}"#
+        ]) == ""
+        assert !out.contains(r#"_result","id":"p3""#) && !out.contains(r#"_result","id":"p4""#)
+    }
+}
+
+test "the queue: steer, follow up, take back, abort" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (out, _, _) = talk([
+            ("available_commands_update", r#"{"id":"p1","type":"prompt","message":"wait"}"#)
+            ("agent_start", r#"{"id":"p2","type":"prompt","message":"later"}"#)
+            ("Agent is already processing", r#"{"id":"f1","type":"follow_up","message":"one"}"#)
+            (r#""id":"f1""#, r#"{"id":"p3","type":"prompt","message":"two","streamingBehavior":"followUp"}"#)
+            (r#""id":"p3""#, r#"{"id":"s","type":"get_state"}"#)
+            ("thinkingLevel", r#"{"id":"r","type":"remove_queued_message","message":"two","queue":"followUp"}"#)
+            (r#"_result","id":"p3""#, r#"{"id":"r2","type":"remove_queued_message","message":"two","queue":"followUp"}"#)
+            (r#""removed":false"#, r#"{"id":"pr","type":"promote_queued_message","message":"one"}"#)
+            (r#"_result","id":"p1""#, r#"{"id":"p4","type":"prompt","message":"wait"}"#)
+            (r#""id":"p4""#, r#"{"id":"f2","type":"follow_up","message":"draft"}"#)
+            (r#""id":"f2""#, r#"{"id":"ab","type":"abort_and_restore_queue"}"#)
+            (r#"_result","id":"p4""#, r#"{"id":"p5","type":"abort_and_prompt","message":"new"}"#)
+            (r#"_result","id":"p5""#, "")
+        ])
+        assert missing(out, [
+            r#"{"id":"p2","type":"response","command":"prompt","success":false,"error":"Agent is already processing."#
+            r#"{"type":"queue_update","steering":[],"followUp":["one"]}"#
+            r#"{"id":"f1","type":"response","command":"follow_up","success":true}"#
+            r#"{"type":"queue_update","steering":[],"followUp":["one","two"]}"#
+            r#""isStreaming":true"#, r#""queuedMessageCount":2"#, r#""isSettled":false"#, r#""followUp":["one","two"]"#
+            r#"{"id":"r","type":"response","command":"remove_queued_message","success":true,"data":{"removed":true}}"#
+            r#"{"type":"prompt_result","id":"p3","agentInvoked":true,"status":"aborted""#
+            "steered: one", r#"{"type":"prompt_result","id":"p1","agentInvoked":true,"status":"completed""#
+            r#""data":{"steering":[],"followUp":[{"text":"draft"}]}}"#
+            r#"{"id":"p5","type":"response","command":"abort_and_prompt","success":true}"#
+            r#"{"type":"prompt_result","id":"p5","agentInvoked":true,"status":"completed""#
+        ]) == ""
+        assert out.contains(r#"{"type":"prompt_result","id":"p4","agentInvoked":true,"status":"aborted""#)
+    }
+}
+
+test "after a plain abort queued messages wait for the next words" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (out, _, _) = talk([
+            ("available_commands_update", r#"{"id":"p1","type":"prompt","message":"wait"}"#)
+            ("agent_start", r#"{"id":"f1","type":"follow_up","message":"held"}"#)
+            (r#""id":"f1""#, r#"{"id":"ab","type":"abort"}"#)
+            (r#""command":"abort""#, r#"{"id":"s","type":"get_state"}"#)
+            ("thinkingLevel", r#"{"id":"p2","type":"prompt","message":"go"}"#)
+            ("session_settled", "")
+        ])
+        assert missing(out, [r#""id":"s""#, r#""isStreaming":false"#, r#""queuedMessageCount":1"#, r#""text":"go""#, r#"{"type":"queue_update","steering":[],"followUp":[]}"#, r#""text":"held""#, "session_settled"]) == ""
+    }
+}
+
+test "approvals and host tools are asked of the client, and an abort takes them back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (out, _, _) = talk([
+            ("available_commands_update", r#"{"id":"t","type":"set_host_tools","tools":[{"name":"lamp","description":"A lamp","parameters":{"type":"object"}}]}"#)
+            ("toolNames", r#"{"id":"p1","type":"prompt","message":"approve"}"#)
+            ("0000000000000001", r#"{"type":"extension_ui_response","id":"0000000000000001","value":"Always Approve"}"#)
+            ("session_settled", r#"{"id":"p2","type":"prompt","message":"tool"}"#)
+            ("host_tool_call", r#"{"type":"host_tool_update","id":"0000000000000002","partialResult":{"content":[{"type":"text","text":"half"}]}}"#)
+            ("tool_execution_update", r#"{"type":"host_tool_result","id":"0000000000000002","result":{"content":[{"type":"text","text":"lit"}]}}"#)
+            ("tool false lit", r#"{"id":"p3","type":"prompt","message":"tool"}"#)
+            ("0000000000000003", r#"{"id":"ab","type":"abort"}"#)
+            ("host_tool_cancel", "")
+        ])
+        assert missing(out, [
+            r#"{"id":"t","type":"response","command":"set_host_tools","success":true,"data":{"toolNames":["lamp"]}}"#
+            r#"{"type":"extension_ui_request","id":"0000000000000001","method":"select","title":"Allow tool: bash\nCommand: ls","options":["Approve","Always Approve","Approve Once","Deny"],"approval":true,"toolCallId":"c1"}"#
+            "approval always"
+            r#"{"type":"host_tool_call","id":"0000000000000002","toolCallId":"c2","toolName":"lamp","arguments":{"on":true}}"#
+            r#""partialResult":{"content":[{"type":"text","text":"half"}]"#
+            "tool false lit"
+            r#"{"type":"host_tool_cancel","id":"0000000000000004","targetId":"0000000000000003"}"#
+        ]) == ""
+    }
+}
+
+test "pages of the client's schemes, and the plain dialogs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (out, _, _) = talk([
+            ("available_commands_update", r#"{"id":"u","type":"set_host_uri_schemes","schemes":[{"scheme":"db","writable":true,"immutable":true}]}"#)
+            (r#""schemes":["db"]"#, r#"{"id":"p1","type":"prompt","message":"page"}"#)
+            ("0000000000000001", r#"{"type":"host_uri_result","id":"0000000000000001","content":"row"}"#)
+            ("0000000000000002", r#"{"type":"host_uri_result","id":"0000000000000002","isError":true}"#)
+            ("session_settled", r#"{"id":"p2","type":"prompt","message":"ask"}"#)
+            ("0000000000000003", r#"{"type":"extension_ui_response","id":"0000000000000003","value":"b"}"#)
+            ("0000000000000004", r#"{"type":"extension_ui_response","id":"0000000000000004","confirmed":true}"#)
+            ("0000000000000005", r#"{"type":"extension_ui_response","id":"0000000000000005","cancelled":true}"#)
+            ("asked", "")
+        ])
+        assert missing(out, [
+            r#"{"type":"host_uri_request","id":"0000000000000001","operation":"read","url":"db://1"}"#
+            r#"{"type":"host_uri_request","id":"0000000000000002","operation":"write","url":"db://1","content":"new"}"#
+            "page row text/plain true then Host URI write failed for db://1"
+            r#"{"type":"extension_ui_request","id":"0000000000000003","method":"select","title":"Which?","options":["a","b"],"optionDetails":[{"description":"first"},{}]}"#
+            r#"{"type":"extension_ui_request","id":"0000000000000004","method":"confirm","title":"Sure?","message":"Really"}"#
+            r#"{"type":"extension_ui_request","id":"0000000000000005","method":"input","title":"Name"}"#
+            "asked 1 true nobody"
+        ]) == ""
+    }
+}
+
+test "queued messages can be delivered at once, and the end of input closes open questions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (out, _, _) = talk([
+            ("available_commands_update", r#"{"id":"p1","type":"prompt","message":"wait"}"#)
+            ("agent_start", r#"{"id":"f1","type":"follow_up","message":"now"}"#)
+            (r#""id":"f1""#, r#"{"id":"dl","type":"abort_and_deliver_queue"}"#)
+            ("session_settled", r#"{"id":"p2","type":"prompt","message":"tool"}"#)
+            ("host_tool_call", "")
+        ])
+        assert missing(out, [r#"{"type":"prompt_result","id":"p1","agentInvoked":true,"status":"aborted""#, r#""text":"now""#, "tool true RPC client disconnected before host tool execution completed", "exit 0"]) == ""
+        assert out.contains(r#"{"id":"dl","type":"response","command":"abort_and_deliver_queue","success":true,"data":{"aborted":true}}"#)
+    }
+}
+
+test "bash runs beside other commands, a new session ends the old prompts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (out, calls, _) = talk([
+            ("available_commands_update", "{\"id\":\"b\",\"type\":\"bash\",\"command\":\"sleep\"}\n{\"id\":\"x\",\"type\":\"abort_bash\"}")
+            (r#""output":"done""#, r#"{"id":"p1","type":"prompt","message":"wait"}"#)
+            ("agent_start", r#"{"id":"c","type":"clear_context"}"#)
+            ("session_busy", r#"{"id":"n","type":"new_session"}"#)
+            (r#"_result","id":"p1""#, "")
+        ])
+        assert missing(out, [
+            r#"{"id":"x","type":"response","command":"abort_bash","success":true}"#, r#"{"id":"b","type":"response","command":"bash""#
+            r#""error":"Cannot clear the context while session maintenance or user work is still running","code":"session_busy"}"#
+            r#""status":"aborted""#
+        ]) == ""
+        assert calls.contains("new_session get_available_commands")
+    }
+}
+
+test "schemes of the client are checked" {
+    for (text, want) in [
+        (r#"{"schemes":[{}]}"#, "Host URI scheme must be a non-empty string")
+        (r#"{"schemes":[{"scheme":"9x"}]}"#, "Host URI scheme contains invalid characters: 9x")
+        (r#"{"schemes":[{"scheme":"Skill"}]}"#, "Host URI scheme is reserved by OMP: skill://")
+    ] { assert (try host_schemes(std.json.Value.parse(text)?)) is .Err(e) && e.message == want }
+    let good = host_schemes(std.json.Value.parse(r#"{"schemes":[{"scheme":" DB "},{"scheme":"db","writable":true}]}"#)?)?
+    assert good.len() == 1 && good[0].scheme == "db" && good[0].writable
+    for (text, want) in [
+        (r#"{"tools":[{}]}"#, "Host tool at index 0 must provide a non-empty name")
+        (r#"{"tools":[{"name":"a"}]}"#, "Host tool \"a\" must provide a non-empty description")
+        (r#"{"tools":[{"name":"a","description":"b"}]}"#, "Host tool \"a\" must provide a JSON Schema object")
+    ] { assert (try host_tools(std.json.Value.parse(text)?)) is .Err(e) && e.message == want }
+}
+
+/// Commands and upstream's own answers to them, recorded from version 19.9.1.
+priv const RECORDED: [(str, str); 22] = [
+    (r#"{"id":"a","type":"dance"}"#, r#"{"id":"a","type":"response","command":"dance","success":false,"error":"Unknown command: dance"}"#)
+    (r#"{"id":7,"type":"set_label"}"#, r#"{"id":7,"type":"response","command":"set_label","success":false,"error":"entryId must be a string"}"#)
+    (r#"{"id":"c","type":"negotiate_protocol","protocolVersion":3}"#, r#"{"id":"c","type":"response","command":"negotiate_protocol","success":false,"error":"Unsupported RPC protocol version: 3"}"#)
+    (r#"{"id":"c2","type":"negotiate_protocol","protocolVersion":"x"}"#, r#"{"id":"c2","type":"response","command":"negotiate_protocol","success":false,"error":"Unsupported RPC protocol version: x"}"#)
+    (r#"{"id":"d","type":"set_event_filter","events":[""]}"#, r#"{"id":"d","type":"response","command":"set_event_filter","success":false,"error":"events must be null or an array of non-empty event type strings"}"#)
+    (r#"{"id":"e","type":"set_event_filter","events":["turn_end"],"messageUpdates":"delta"}"#, r#"{"id":"e","type":"response","command":"set_event_filter","success":true,"data":{"events":["turn_end"],"messageUpdates":"delta"}}"#)
+    (r#"{"id":"g","type":"get_messages_page","limit":0}"#, r#"{"id":"g","type":"response","command":"get_messages_page","success":false,"error":"RPC message page limit must be between 1 and 256"}"#)
+    (r#"{"id":"h","type":"get_messages_page"}"#, r#"{"id":"h","type":"response","command":"get_messages_page","success":true,"data":{"messages":[],"totalMessages":0}}"#)
+    (r#"{"id":"i","type":"remove_queued_message","message":"a","queue":"x"}"#, r#"{"id":"i","type":"response","command":"remove_queued_message","success":false,"error":"queue must be \"steering\" or \"followUp\""}"#)
+    (r#"{"id":"j","type":"remove_queued_message","message":"a","queue":"steering"}"#, r#"{"id":"j","type":"response","command":"remove_queued_message","success":true,"data":{"removed":false}}"#)
+    (r#"{"id":"k","type":"promote_queued_message","message":"a"}"#, r#"{"id":"k","type":"response","command":"promote_queued_message","success":true,"data":{"promoted":false}}"#)
+    (r#"{"id":"l","type":"abort"}"#, r#"{"id":"l","type":"response","command":"abort","success":true}"#)
+    (r#"{"id":"m","type":"abort_and_restore_queue"}"#, r#"{"id":"m","type":"response","command":"abort_and_restore_queue","success":true,"data":{"steering":[],"followUp":[]}}"#)
+    (r#"{"id":"n","type":"abort_and_deliver_queue"}"#, r#"{"id":"n","type":"response","command":"abort_and_deliver_queue","success":true,"data":{"aborted":false}}"#)
+    (r#"{"id":"p","type":"set_host_tools","tools":[{"name":"lamp","description":"d","parameters":{"type":"object"}}]}"#, r#"{"id":"p","type":"response","command":"set_host_tools","success":true,"data":{"toolNames":["lamp"]}}"#)
+    (r#"{"id":"q","type":"set_host_uri_schemes","schemes":[{"scheme":"skill"}]}"#, r#"{"id":"q","type":"response","command":"set_host_uri_schemes","success":false,"error":"Host URI scheme is reserved by OMP: skill://"}"#)
+    (r#"{"id":"r","type":"set_host_uri_schemes","schemes":[{"scheme":"db"}]}"#, r#"{"id":"r","type":"response","command":"set_host_uri_schemes","success":true,"data":{"schemes":["db"]}}"#)
+    (r#"{"id":"s","type":"set_steering_mode","mode":"all"}"#, r#"{"id":"s","type":"response","command":"set_steering_mode","success":true}"#)
+    (r#"{"id":"t","type":"switch_session"}"#, r#"{"id":"t","type":"response","command":"switch_session","success":false,"error":"sessionPath or sessionId is required"}"#)
+    (r#"{"id":"u","type":"prompt","message":"  "}"#, r#"{"id":"u","type":"response","command":"prompt","success":true,"data":{"agentInvoked":false}}"#)
+    (r#"{"id":"x","type":"get_messages"}"#, r#"{"id":"x","type":"response","command":"get_messages","success":true,"data":{"messages":[]}}"#)
+    (r#"5"#, r#"{"type":"response","success":false,"error":"Unknown command: undefined"}"#)
+]
+
+test "the protocol answers what upstream answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let lines = ""
+        for (ask, _) in RECORDED { lines.push("$ask\n") }
+        lines.push(r#"{"id":"end","type":"get_messages"}"#)
+        let (out, _, _) = talk([("available_commands_update", lines), (r#"{"id":"end""#, "")])
+        for (_, want) in RECORDED { assert missing(out, [want.clone()]) == "" }
+    }
+}
