@@ -2,6 +2,46 @@
 
 The `omp` program routes argv through a lazy command table (`launch` is the default) and, for `launch`/`acp`, through a second flag parser that extensions can widen; the same session is then driven by one of five front ends: interactive TUI, print text, JSON lines, RPC/rpc-ui (stdin/stdout JSON lines) or ACP (JSON-RPC over stdio). Around it sit the subcommands (auth, models, config, gc, update, completions and so on), the SDK factory `createAgentSession` that every front end calls, live session sharing (`collab` plus the `wire` types and the browser guest), terminal streaming, the per-user daemon that hosts shared services, and the `utils` package (directories, `.env`, logger, templates, frontmatter, KDL). A port must get right first: argv routing and flag parsing (a mistyped flag or subcommand must never become a paid prompt), the directory and profile rules every other package resolves paths with, print/JSON output and exit codes that scripts depend on, the RPC and ACP frame shapes, and the prompt template engine.
 
+## Contracts
+
+- **Argv**: first non-flag token matching a command or alias dispatches it; anything else is `launch` with the words as prompt. Exit codes: 0 ok, 1 failure, 2 usage, 3 cost cap (print), 4 no `--output-schema` result, 129/130/143 SIGHUP/SIGINT/SIGTERM.
+- **JSON mode**: line 1 is the session header `{type:"session",version,id,title?,timestamp,cwd,…}`, then one session event per line with `message`/`partial` removed from `message_update`, `providerPayload` removed everywhere, `agent_end{messages,isTerminal,yielded,awaitingAsyncWork?}`.
+- **RPC**: LF-delimited JSON. `ready{protocolVersion:1,supportedProtocolVersions:[1,2],maxFrameBytes:1048576,maxReassembledFrameBytes:67108864,…}`; request `{id?,type,…}`; reply `{id?,type:"response",command,success,data?|error,code?}`; events as in JSON mode; side channels `extension_ui_request/response`, `host_tool_call/update/result/cancel`, `host_uri_request/result/cancel`, `rpc_chunk{chunkId,index,count,byteLength,data}` (v2). Command list: docs/rpc.md.
+- **ACP**: JSON-RPC 2.0, one object per line on stdio (`initialize`, `authenticate`, `session/new|load|resume|fork|list|close|prompt|cancel|set_mode|set_config_option|set_title`, `session/update`, client `fs/*`, `terminal/*`, `session/request_permission`).
+- **Collab**: relay `wss://host/r/<roomId>`; binary envelope = 4-byte peer id + AES-256-GCM sealed JSON frame; `COLLAB_PROTO=3`. Host frames `welcome, snapshot-chunk, entry, event, state, bus, agents, ui-request, ui-request-end, transcript, bye, error`; guest frames `hello, prompt, abort, agent-cmd, fetch-transcript, ui-response`; link secret = 32-byte key (+16-byte write token). Types: packages/wire/src/index.ts.
+- **Stream / recording**: screen frames `resize, history, viewport, patch, reset` (+`hello`, `paused` locally); `.ompcast` = header `{"ompcast":1,cols,rows,title,createdAt}` + `[ms,frame]` lines.
+- **Daemon**: socket in the daemon dir, token hello, `{id,op,…}` → `{id,ok,result|error}`; state in `daemon.db`, `token`, `daemon.lock`, `handover.json`.
+- **auth export**: `{version:1,credentials:[{provider,credential:{type:"api_key",key,source?}|{type:"oauth",access,refresh,expires,…}}]}`.
+- **Config keys** (default): `startup.checkUpdate` (true), `update.auto` (false), `update.channel` (stable), `share.serverUrl` (https://my.omp.sh/s), `share.store` (blob), `share.redactSecrets` (true), `collab.relayUrl` (wss://my.omp.sh), `collab.webUrl` (""), `collab.displayName` (""), `collab.autoStart` (off), `stream.serverUrl` (https://live.omp.sh), `stream.redactPatterns` ([]).
+- **Folders**: `~/.omp` (`PI_CONFIG_DIR`), `~/.omp/agent` (`PI_CODING_AGENT_DIR`), `~/.omp/profiles/<name>/agent`, `<cwd>/.omp`, optional XDG `omp/` roots; every package resolves paths through this one resolver.
+
+## Reuse
+
+Blood (`$S/blood`):
+
+- `std/cli` (derive parser, `help.blood`, `complete.blood`; subcommand aliases, hidden commands): check it against upstream's error texts, extension flags and prompt-vs-subcommand rule before adopting it for `launch`.
+- `std/json` (`framer.blood`, `writer.blood`) for JSON lines; `pkg/jsonrpc` (`server.blood`) for ACP.
+- `std/sys/process.blood`, `std/sys/signals`, `std/sys/env.blood`, `std/sys/fs`, `std/os/unix.blood` (local sockets), `std/ws`, `pkg/http` (client and WebSocket).
+- `pkg/log` (`file.blood`, `format.blood`), `pkg/config` (`dotenv/lib.blood`), `pkg/yaml` (frontmatter), `pkg/toml`, `pkg/semver` (update), `pkg/diff`, `pkg/walk`, `pkg/pty`, `pkg/schedule`, `pkg/crypto/aes_gcm`, `pkg/ansi`, `pkg/terminal/sanitize.blood`, `pkg/bsqlite` (daemon.db), `pkg/qr` not present (collab QR needs own code).
+- No template-engine or KDL package was found.
+
+Sister port (`packages/`, all `hermes.*`):
+
+- `acp/` (`serve.blood`, `wire.blood`, `tools.blood`, `replay.blood`, `commands.blood`, `content.blood`): a working ACP server; reshape to omp's methods, updates and texts.
+- `rpc/` (`transport.blood`, `dispatch.blood`, `ring.blood`): stdio/socket framing and command dispatch; its protocol differs from omp's RPC.
+- `cli/` (`parse.blood`, `slash.blood`, `completion_data.blood`, `setup*.blood`, `run.blood`).
+- `config/dotenv.blood` (python-dotenv rules, not Bun's: check expansion and precedence), `ops/update.blood`, `ops/logs.blood`, `ops/service.blood`, `terminal/proc.blood`, `terminal/jobs.blood`, `terminal/output.blood` (supervised processes).
+
+## Assets
+
+Paths below `packages/coding-agent/src/`; copy verbatim.
+
+- `prompts/system/acp-plan-not-approved.md` (442 B), `rpc-plan-not-approved.md` (392 B), `plan-mode-approved.md` (911 B), `mcp-tool-command-guidance.md` (509 B), `autolearn-capture-refused.md` (153 B), `prompts/tools/lsp-late-diagnostic.md` (352 B): imported by the files of this area.
+- `prompts/bench/{cache-prefix-chunk,cache-prefix,cache-suffix,chat,generation,prefill-instruction}.md` (712 B together), `prompts/dry-balance-bench.md` (371 B), `prompts/judge/git-stage.json` (2072 B).
+- `THIRD-PARTY-NOTICES.txt` (package root of coding-agent and natives), printed by the licences flag.
+- `packages/collab-web/` (`src` 560 KB, `public` 784 KB, `index.html`): a browser program; its built output is served by the relay, not by the binary. `bun run gen:export-viewer` and `gen:tool-views` produce assets used by HTML export.
+- Help texts: `cli/command-help.ts`, `commands/launch-help.ts`, `cli/help-extra.ts` (strings to carry over verbatim).
+
 ## Rows
 
 ### Argv routing
