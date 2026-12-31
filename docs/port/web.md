@@ -390,3 +390,62 @@ Paths starting with `@` are below `packages/coding-agent/src/`; other paths are 
 
 ### text to speech and speech mode
 
+- [ ] WEB (P2) `omp say [text]` / `--file` (not both: "error: pass either text or --file, not both"), `--voice`, `--speed` 0.8–1.3, `--model`, `--out` WAV; no speakable text → "error: nothing speakable in the input"; download progress on stderr; prints `spoke|saved … (voice, model, Ns, …)`. @commands/say.ts:27
+- [ ] WEB (P2) Settings `tts.localVoice` (default `harper`), `tts.localSpeed` 1, `speech.enabled` false, `speech.cloud` false, `speech.mode` all|assistant|yield (`assistant`), `speech.enhanced` false, `speech.voice`, `speech.speed`. @tts/settings.ts:14
+- [ ] WEB (P2) Local TTS is Phonon 31M (English, 12 voices), files fetched from pinned Hugging Face revisions and verified by sha256 on first use. @tts/models.ts:17
+- [ ] WEB (P2) With `speech.enabled`, streamed assistant text is spoken as it arrives (`all` adds thinking; `yield` speaks only the final message); buffered text is spoken after 1 s of stall. @tts/vocalizer.ts:1
+- [ ] WEB (P2) Speakable transform: code fences and tables dropped, heading/bullet markers stripped, links speak their label, bare URLs their host, deep paths their basename, markup removed; segments without letters or digits are silent. @tts/speakable.ts:1
+- [ ] WEB (P2) Segmentation: emit at sentence end (abbreviations excluded); first segment ≥12 chars may cut at a clause after 40, forced at 140; later minimum 24, soft clause cut at 160, hard cap 280; queued segments are batched up to ~400 chars per synthesis. @tts/speakable.ts:12
+- [ ] WEB (P2) A new turn, a sent message or Esc/Ctrl+C stops playback and synthesis at once; dictation ducks volume to 0.25; utterances never overlap; synthesis errors never fail the turn. @tts/vocalizer.ts:108
+- [ ] WEB (P2) The `ask` tool's questions are spoken when vocalization is on. @tools/ask.ts:666
+- [ ] WEB (P3) `speech.enhanced` rewrites blocks to spoken prose with the `tiny` role (6 s timeout, 1536 tokens, 4000-char blocks, 2 in flight, ≥400-char coalescing); failure falls back to mechanical cleanup. @tts/speech-enhancer.ts:1
+- [ ] WEB (P3) `speech.cloud` uses an explicitly configured cloud `speech` model returning WAV; a permanently failing model is skipped for 5 min; offline admits only the session provider. @tts/vocalizer.ts:14
+- [ ] WEB (P2) The shell `say` builtin uses the session speech chain when set up (`-v` voice, `-r` words/min over 175, clamped), else falls back to the system `say`. @tts/shell-speech.ts:48
+- [ ] WEB (P3) Local speech and recognition run in one warm worker owned by the daemon (binary frames, f32 audio), killed on daemon stop. @stt/asr-protocol.ts:1
+
+### speech to text (dictation)
+
+- [ ] WEB (P2) Settings `stt.enabled` false, `stt.language` "en" (empty = auto-detect), `stt.submitTrigger` never. @stt/settings.ts:9
+- [ ] WEB (P2) Holding space (`app.stt.pushToTalk`) records and release stops; a tap types a space; only while `stt.enabled`; `app.stt.toggle` is unbound by default. @config/keybindings/app-keybindings.ts:374
+- [ ] WEB (P2) Warnings "Speech-to-text is disabled. Enable it in settings: stt.enabled", "End live mode before using push-to-talk speech input.", "Transcription in progress...", "No speech detected.". @modes/interactive-mode.ts:7967
+- [ ] WEB (P2) While recording the caret becomes a hue-cycling mic glyph, grey while transcribing; assistant speech ducks. @stt/push-to-talk.ts:20
+- [ ] WEB (P2) Text is inserted at the cursor; streaming models show a volatile partial preview replaced by committed phrases, joined with natural spacing. @stt/stt-controller.ts:331
+- [ ] WEB (P2) Submit triggers: `release` (≥2 words), `release-complete` (ends in . ? ! … 。？！), `say-submit` (last word containing "submit", which is stripped). @stt/submit-trigger.ts:30
+- [ ] WEB (P2) Default dictation model `fluid-speech-pro`; also whisper-base/small/large-v3-turbo, parakeet-tdt-0.6b-v2, gigaam-multilingual-v2, nemotron-streaming-en-0.6b; `modelRoles.dictation` selects; unknown → "Dictation model <m> not found; using the built-in local model". @stt/models.ts:1
+- [ ] WEB (P2) First use downloads the model into the tiny-models cache with 0–100 progress; `.part` files mean not cached. @stt/downloader.ts:1
+- [ ] WEB (P2) 16 kHz mono; Silero VAD endpointing: pre-roll 240 ms, tail 120 ms, onset lookback 500 ms, partials every 450 ms, forced cut window 20 s. @stt/endpointer.ts:1
+- [ ] WEB (P3) Whisper with empty language detects it from the audio in the same decode pass. @stt/whisper-language.ts:1
+- [ ] WEB (P2) A cloud dictation model records the whole utterance and sends one WAV `dictation.wav`; offline mode refuses other providers ("No dictation model matches the active session provider in offline mode.", "Unsupported speech-to-text API: <api>"). @stt/stt-controller.ts:157
+- [ ] WEB (P2) Stop while capture is still starting cancels it; mic errors end recording with a warning and clear the preview. @stt/stt-controller.ts:130
+- [ ] WEB (P3) RPC `dictation_start` is offered only when `stt.enabled` (and a matching model offline). modes/rpc/rpc-types.ts:234
+
+### live voice mode
+
+- [ ] WEB (P2) `/live` and `ctrl+l` (`app.live.toggle`) start/stop a voice call; blockers are shown as warnings. @slash-commands/builtin-control.ts:145
+- [ ] WEB (P2) Settings `live.provider` auto|codex|stencil|…, `live.model`, `live.voice` "", `live.inputDevice`, `live.outputDevice`, `echoCancellation`/`noiseSuppression`/`autoGain` true, `live.endpoint`, `live.apiKey`, `live.sleepPrevention` off|idle|display, `live.idleStopMinutes` 10. @live/settings.ts:16
+- [ ] WEB (P2) `auto` = Codex with a Codex login, else Stencil Cloud with a Stencil credential, else an error naming both. @live/transport.ts:1
+- [ ] WEB (P2) Codex transport: SDP offer posted to `/codex/realtime/calls?intent=quicksilver&architecture=avas` (originator "Codex Desktop"), sideband WebSocket with 5 connect attempts of 15 s; model `gpt-live-1.1-codex`; context sent in 500-byte chunks. @live/transport.ts:1
+- [ ] WEB (P2) Stencil GPT-Live: `/v1/live/sessions` `session.start` → `session.created` SDP answer, 30 s start timeout. @live/transport.ts:1
+- [ ] WEB (P3) Grok Voice on Stencil: one WebSocket `/v1/realtime` carrying events and Opus audio, takes turns, local devices only. @live/voice-transport.ts:1
+- [ ] WEB (P2) Instructions come from `live/prompts/live-instructions.md` with `{firstName, username}`; the voice hands repository work to the session through delegations; answers return as "Agent Final Message", background news as "Agent Update". @live/prompts/live-instructions.md:1
+- [ ] WEB (P2) Delegation context is 12 turns/2000 chars; seed history 10 turns (600 each, 4000 total); reconnect carries 40 turns/12,000 chars. @live/controller.ts:1
+- [ ] WEB (P2) A quiet call stops after `live.idleStopMinutes` (speech, replies, barge-in, requests count as use; an open agent run holds at most 3 periods; 15 s speech grace). @live/controller.ts:1
+- [ ] WEB (P2) Call panel: phases (connecting, listening, speaking, muted …), mute, levels, voice-model picker (disabled rows explain "Needs a Stencil account: /login stencil" / "Needs this machine's microphone and speaker"); switching model or device reconnects the call. @live/models.ts:1
+- [ ] WEB (P2) `live.voice` offers the Codex voices (fathom="Arbor" … arrullo), and the account's voice list is fetched from `/settings/voices?voice_mode=wingman`. @live/voices.ts:3
+- [ ] WEB (P2) Assistant speech is detected from output level >0.015, released after 400 ms. @live/output-activity.ts:1
+- [ ] WEB (P3) `live.endpoint` sends calls to a custom server (bearer `live.apiKey`: literal, env name or `!command`; "live.apiKey resolved to no key: …"; ≤5 redirects) which picks the model. @live/transport.ts:1
+- [ ] WEB (P3) Codex calls carry a CBOR device attestation header when the macOS ChatGPT app is present. @live/attestation.ts:1
+- [ ] WEB (P3) On a Tern pane a remote viewer may host mic, speaker and WebRTC peer (`live-offer` 15 s, queries 5 s, fallback to host if it ends). @live/remote-audio.ts:1
+- [ ] WEB (P3) Extensions can start a live session with their own WebRTC peer (`sdpOffer`). @modes/interactive-mode.ts:8064
+- [ ] WEB (P3) Live usage and cost are recorded in the session. @live/usage-cost.ts:1
+
+### native audio (crates/voice)
+
+- [ ] WEB (P2) Capture and playback expose mono f32 at the requested rate over PulseAudio/ALSA (Linux), CoreAudio (macOS), WASAPI (Windows), with device listing and ids; unsupported platforms error. crates/voice/src/audio.rs:1
+- [ ] WEB (P2) Playback: gain, drain-on-end, immediate clear with 5 ms fade, underrun counting; capture period 20–50 ms; opening never blocks the caller. crates/voice/src/audio.rs:1
+- [ ] WEB (P2) Live peer: WebRTC with Opus, echo cancellation, noise suppression and auto gain on the host microphone. crates/voice/src/live.rs:1
+- [ ] WEB (P3) Jitter buffer holds a target depth by stretching or trimming only silence (below -50 dBFS, pauses ≥120 ms). crates/voice/src/audio.rs:1
+- [ ] WEB (P3) Loopback capture of system output per platform and audio debug dumps. crates/voice/src/loopback.rs:1
+
+### github tool
+
