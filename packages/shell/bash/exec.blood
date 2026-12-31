@@ -1,0 +1,512 @@
+/// Runs the syntax tree: lists, pipelines, compound commands, subshells.
+namespace omp.shell.bash
+
+/// What a shell of its own runs.
+pub enum Work { Script(Script), Node(Node), Item(Item), Text(str) }
+
+/// A forked shell on its way to a thread.
+pub linear struct Stage { pub sh: Shell, pub c: Control, pub work: Work, pub keep: bool }
+
+/// A copy of the shell with descriptors and an id of its own, as `fork` makes it.
+pub fn Shell.fork(sh: Shell, c: Control) -> Shell needs { Machine } {
+    let k = sh.clone()
+    k.slots = []
+    for s in sh.slots { if (try twin(s.real)) is .Ok(real) { k.slots.push(Slot { fd: s.fd, real }) } }
+    k.own_id = c.open()
+    k.depth += 1
+    k.jobs = []
+    k.lent = []
+    k.in_trap = false
+    // Ignored signals stay ignored; what a trap would run belongs to the parent.
+    k.traps.retain { t => t.action.is_empty() || (t.signal == "ERR" && sh.on(ERRTRACE)) || ((t.signal == "DEBUG" || t.signal == "RETURN") && sh.on(FUNCTRACE)) }
+    k
+}
+
+/// Runs a forked shell to its end: its exit trap, its descriptors, its status.
+pub fn run_stage(move s: Stage) -> u8 needs { Machine } {
+    let Stage { sh, c, work, keep } = move s
+    let done = try sh.work(c, work)
+    let status = match done {
+        .Ok(()) => sh.status,
+        .Err(.Stop(signal)) => (128 + signal).to_u8(),
+        .Err(_) => sh.status,
+    }
+    if sh.trap_for("EXIT") is .Some(_) {
+        if done is .Err(.Stop(_)) { c.revive() }
+        sh.status = status
+        status = sh.leave(c)
+    }
+    if sh.launched is .None || !sh.detach { sh.hang_up() }
+    c.close(sh.own_id, status, keep)
+    c.drop()
+    status
+}
+
+pub fn start_stage(move s: Stage) -> std.sys.Thread<u8> needs { Machine } {
+    let s = move s
+    loop {
+        match std.sys.Thread.spawn(move s, run_stage) {
+            .Ok(t) => return move t,
+            .Err(e) => {
+                // Too many threads right now, as `fork` fails for bash: it tries again too.
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                s = move arg
+                std.time.sleep(std.time.millis(50))
+            },
+        }
+    }
+}
+
+pub fn Shell.work(mut sh: Shell, c: Control, w: Work) needs { Machine } fails { Flow } {
+    match w {
+        .Script(s) => sh.top(c, s)?,
+        .Node(n) => sh.node(c, n)?,
+        .Item(i) => sh.and_or(c, i)?,
+        .Text(t) => sh.run_text(c, t, "")?,
+    }
+}
+
+/// Runs a script whose lines stand alone: an error that ends a line goes on with the next one.
+pub fn Shell.top(mut sh: Shell, c: Control, s: Script) needs { Machine } fails { Flow } {
+    let i = 0u64
+    while i < s.items.len() {
+        let done = try sh.item(c, s.items[i])
+        if done is .Err(.Discard) {
+            if sh.on(ERREXIT) && sh.excused == 0 { fail .Exit }
+            let group = s.items[i].group
+            while i < s.items.len() && s.items[i].group == group { i += 1 }
+            continue
+        }
+        done?
+        i += 1
+    }
+}
+
+pub fn Shell.script(mut sh: Shell, c: Control, s: Script) needs { Machine } fails { Flow } { for i in s.items { sh.item(c, i)? } }
+
+/// Ends the shell when a signal says so, and runs the traps of signals that came.
+pub fn Shell.look_up(mut sh: Shell, c: Control) needs { Machine } fails { Flow } {
+    if !c.has_arrived() { return }
+    let signal = c.stopped()
+    if signal != 0 { fail .Stop(signal) }
+    for n in c.arrived() { sh.run_trap(c, signal_name(n))? }
+}
+
+pub fn Shell.item(mut sh: Shell, c: Control, i: Item) needs { Machine } fails { Flow } {
+    sh.look_up(c)?
+    if sh.on(NOEXEC) { return }
+    if i.background {
+        sh.background(c, i)?
+        return
+    }
+    sh.and_or(c, i)?
+}
+
+pub fn Shell.and_or(mut sh: Shell, c: Control, i: Item) needs { Machine } fails { Flow } {
+    if i.rest.is_empty() { return sh.pipeline(c, i.first)? }
+    let before = sh.excused
+    sh.excused += 1
+    let run = try {
+        sh.pipeline(c, i.first)?
+        for k in 0..i.rest.len() {
+            if (sh.status == 0) != i.rest[k].0 { continue }
+            if k + 1 == i.rest.len() { sh.excused = before }
+            sh.pipeline(c, i.rest[k].1)?
+        }
+    }
+    sh.excused = before
+    run?
+}
+
+/// Runs a list whose result is only looked at.
+pub fn Shell.check(mut sh: Shell, c: Control, s: Script) -> bool needs { Machine } fails { Flow } {
+    let before = sh.excused
+    sh.excused += 1
+    let run = try sh.script(c, s)
+    sh.excused = before
+    run?
+    sh.status == 0
+}
+
+pub fn Shell.pipeline(mut sh: Shell, c: Control, l: Pipeline) needs { Machine } fails { Flow } {
+    let started = if l.timed > 0 { std.sys.Clock.now() } else { 0 }
+    let used: (u64, u64) = if l.timed > 0 { child_times() } else { (0, 0) }
+    let before = sh.excused
+    if l.negated { sh.excused += 1 }
+    let run = try {
+        if l.nodes.len() == 1 {
+            sh.node(c, l.nodes[0])?
+            if !(l.nodes[0].command is .Simple { .. } | .Group(_)) || sh.pipe_status.len() != 1 { sh.pipe_status = [sh.status] }
+        } else if l.nodes.len() > 1 { sh.stages(c, l)? } else { sh.status = 0 }
+    }
+    sh.excused = before
+    if l.timed > 0 { sh.tell_time(l.timed == 2, std.sys.Clock.now() - started, used) }
+    run?
+    if l.negated {
+        sh.status = if sh.status == 0 { 1 } else { 0 }
+        return
+    }
+    if sh.status == 0 || sh.excused > 0 { return }
+    let judged = l.nodes.len() != 1 || (l.nodes[0].command is .Simple { .. } | .Subshell(_) | .Arith(_) | .Test(_))
+    if !judged { return }
+    let status = sh.status
+    sh.run_trap(c, "ERR")?
+    sh.status = status
+    if sh.on(ERREXIT) { fail .Exit }
+}
+
+/// All stages of a pipeline at once, each in a shell of its own.
+pub fn Shell.stages(mut sh: Shell, c: Control, l: Pipeline) needs { Machine } fails { Flow } {
+    let threads: Vec<std.sys.Thread<u8>> = Vec.new_linear()
+    let input: Option<i32> = .None
+    let statuses: Vec<u8> = []
+    let flow: Option<Flow> = .None
+    for i in 0..l.nodes.len() {
+        let last = i + 1 == l.nodes.len()
+        if last && sh.shopt("lastpipe") && !sh.on(MONITOR) {
+            let old = sh.swap(0, input)
+            if (try sh.node(c, l.nodes[i])) is .Err(f) { flow = .Some(f) }
+            sh.connect(0, old)
+            statuses.push(sh.status)
+            break
+        }
+        let k = sh.fork(c)
+        if input is .Some(fd) { k.connect(0, .Some(fd)) }
+        if !last {
+            let pair = pipe_raw() ?? std.sys.PipePair { read: -1, write: -1 }
+            input = .Some(pair.read)
+            k.connect(1, .Some(pair.write))
+            if l.nodes[i].both { k.connect(2, (try twin(pair.write)).ok()) }
+        }
+        let hand = c.of(k.own_id)
+        let stage = Stage { sh: move k, c: move hand, work: .Node(l.nodes[i].clone()), keep: false }
+        // The last one can run right here.
+        if last { statuses.push(run_stage(move stage)) } else { threads.push_linear(start_stage(move stage)) }
+    }
+    let early: Vec<u8> = []
+    threads.drain_with { move t => early.push(std.sys.Thread.join(move t)) }
+    early.append_copy(statuses)
+    sh.status = early[early.len() - 1]
+    if sh.on(PIPEFAIL) {
+        sh.status = 0
+        for s in early { if s != 0 { sh.status = s } }
+    }
+    sh.pipe_status = move early
+    if flow is .Some(f) { fail f }
+    sh.look_up(c)?
+}
+
+/// Runs one command with its redirections.
+pub fn Shell.node(mut sh: Shell, c: Control, n: Node) needs { Machine } fails { Flow } {
+    if n.line > 0 { sh.line = n.line }
+    if n.command is .Simple { assigns, args } { return sh.simple(c, assigns, args, n.redirects)? }
+    let lent = sh.lent.len()
+    let .Some(undo) = sh.redirect(c, n.redirects)? else {
+        sh.give_back(lent)
+        return
+    }
+    let run = try sh.compound(c, n.command)
+    sh.undo(move undo)
+    sh.give_back(lent)
+    run?
+}
+
+pub fn Shell.compound(mut sh: Shell, c: Control, command: Command) needs { Machine } fails { Flow } {
+    match command {
+        .Simple { .. } => {},
+        .Group(s) => sh.script(c, s)?,
+        .Subshell(s) => {
+            let k = sh.fork(c)
+            let hand = c.of(k.own_id)
+            sh.status = run_stage(Stage { sh: move k, c: move hand, work: .Script(s.clone()), keep: false })
+            sh.look_up(c)?
+        },
+        .If { arms, other } => {
+            for a in arms {
+                if sh.check(c, a.check)? {
+                    sh.status = 0
+                    return sh.script(c, a.body)?
+                }
+            }
+            sh.status = 0
+            if other is .Some(s) { sh.script(c, s)? }
+        },
+        .Loop { until, check, body } => {
+            let last = 0u8
+            let run = try {
+                sh.loops += 1
+                while sh.check(c, check)? != until {
+                    if sh.turn_of(c, body)? { break }
+                    last = sh.status
+                }
+            }
+            sh.loops -= 1
+            run?
+            sh.status = if sh.status != 0 && last == 0 { 0 } else { last }
+        },
+        .For { name, words, body, select } => sh.for_loop(c, name, words, body, select)?,
+        .ForArith { start, check, step, body } => {
+            let last = 0u8
+            let run = try {
+                sh.loops += 1
+                let _ = sh.arith_word(c, start)?
+                while check.parts.is_empty() || sh.arith_word(c, check)? != 0 {
+                    sh.look_up(c)?
+                    let stop = sh.turn_of(c, body)?
+                    last = sh.status
+                    if stop { break }
+                    let _ = sh.arith_word(c, step)?
+                }
+            }
+            sh.loops -= 1
+            run?
+            sh.status = last
+        },
+        .Case { subject, arms } => sh.case_of(c, subject, arms)?,
+        .Test(cond) => {
+            sh.trace_test(c, cond)?
+            match (try sh.cond(c, cond)) {
+                .Ok(yes) => sh.status = if yes { 0 } else { 1 },
+                .Err(.Failed(status)) => sh.status = status,
+                .Err(.Flow(f)) => fail f,
+            }
+        },
+        .Arith(w) => {
+            let text = sh.one(c, w)?
+            if sh.on(XTRACE) { sh.trace(c, "(( $text ))")? }
+            match (try sh.math(text)) {
+                .Ok(v) => sh.status = if v != 0 { 0 } else { 1 },
+                .Err(e) => {
+                    let unbound = e.unbound
+                    let flow = sh.math_failed(e, "((: ")
+                    if unbound { fail flow }
+                    sh.status = 1
+                },
+            }
+        },
+        .Function { name, body, text } => {
+            if sh.functions.get_view(name) is .Some(old) && old.readonly {
+                let _ = sh.failed("$name: readonly function")
+                return
+            }
+            sh.functions.insert(name.clone(), Function { body: body[0].clone(), text: text.clone(), file: if sh.file == "bash" { "environment" } else { sh.file.clone() }, line: sh.line })
+            sh.status = 0
+        },
+    }
+}
+
+pub fn Shell.arith_word(mut sh: Shell, c: Control, w: Word) -> i64 needs { Machine } fails { Flow } {
+    let text = sh.one(c, w)?
+    if sh.on(XTRACE) && !text.trim().is_empty() { sh.trace(c, "(( $text ))")? }
+    match (try sh.math(text)) { .Ok(v) => v, .Err(e) => fail sh.math_failed(e, "((: ") }
+}
+
+/// One turn of a loop. True when `break` ended the loop.
+pub fn Shell.turn_of(mut sh: Shell, c: Control, body: Script) -> bool needs { Machine } fails { Flow } {
+    match (try sh.script(c, body)) {
+        .Ok(()) => false,
+        .Err(.Break(n)) => {
+            sh.status = 0
+            if n > 1 { fail .Break(n - 1) }
+            true
+        },
+        .Err(.Continue(n)) => {
+            sh.status = 0
+            if n > 1 { fail .Continue(n - 1) }
+            false
+        },
+        .Err(f) => fail f,
+    }
+}
+
+pub fn Shell.for_loop(mut sh: Shell, c: Control, name: str, words: Option<Vec<Word>>, body: Script, select: bool) needs { Machine } fails { Flow } {
+    let items: Vec<str> = []
+    match words { .Some(ws) => for w in ws { items.append_move(sh.fields(c, w)?) }, .None => items = sh.args.clone() }
+    if !is_name(name) {
+        let _ = sh.failed("`$name': not a valid identifier")
+        if sh.on(POSIX) { fail .Exit }
+        return
+    }
+    if select { return sh.select_loop(c, name, items, body)? }
+    sh.status = 0
+    let shown: Vec<str> = []
+    if sh.on(XTRACE) { if words is .Some(ws) { for w in ws { shown.push(w.text.clone()) } } }
+    let run = try {
+        sh.loops += 1
+        for item in items {
+            sh.look_up(c)?
+            if sh.on(XTRACE) { sh.trace(c, "for $name in ${if words is .Some(_) { std.text.join(shown, " ") } else { "\"$@\"" }}")? }
+            sh.assign(name, .None, item, false)?
+            if sh.turn_of(c, body)? { break }
+        }
+    }
+    sh.loops -= 1
+    run?
+}
+
+/// `select`: the menu goes to the error stream, the answer comes from the input.
+pub fn Shell.select_loop(mut sh: Shell, c: Control, name: str, items: Vec<str>, body: Script) needs { Machine } fails { Flow } {
+    if items.is_empty() { return }
+    let show = true
+    let run = try {
+        sh.loops += 1
+        loop {
+            if show {
+                let width = "${items.len()}".len()
+                for i in 0..items.len() {
+                    let n = ""
+                    n.push_pad_start("${i + 1}", width, SPACE)
+                    sh.scold("$n) ${items[i]}\n")
+                }
+            }
+            sh.scold(sh.text("PS3") ?? "#? ")
+            let .Some(line) = sh.read_line(c)? else {
+                sh.scold("\n")
+                sh.status = 1
+                break
+            }
+            sh.set("REPLY", line)
+            show = line.trim().is_empty()
+            if show { continue }
+            let n = std.text.parse_u64(line.trim()) ?? 0
+            sh.assign(name, .None, if n >= 1 && n <= items.len() { items[n - 1].clone() } else { "" }, false)?
+            if sh.turn_of(c, body)? { break }
+        }
+    }
+    sh.loops -= 1
+    run?
+}
+
+pub fn Shell.case_of(mut sh: Shell, c: Control, subject: Word, arms: Vec<CaseArm>) needs { Machine } fails { Flow } {
+    let text = sh.one(c, subject)?
+    if sh.on(XTRACE) { sh.trace(c, "case ${trace_word(text)} in")? }
+    let into = false
+    sh.status = 0
+    for a in arms {
+        if !into {
+            for p in a.patterns {
+                if Pattern.compile(sh.pattern(c, p)?, sh.shopt("nocasematch")).matches(text) {
+                    into = true
+                    break
+                }
+            }
+            if !into { continue }
+        }
+        sh.status = 0
+        sh.script(c, a.body)?
+        match a.after {
+            .Stop => return,
+            .FallThrough => {},
+            .TestNext => into = false,
+        }
+    }
+}
+
+priv linear struct Drain { fd: i32, c: Control }
+
+priv fn drain_stage(move d: Drain) -> Vec<u8> needs { Machine } {
+    let Drain { fd, c } = move d
+    let out = c.drain(fd)
+    std.sys.close_raw(fd)
+    c.drop()
+    out
+}
+
+/// What a command prints, without the line ends at its end.
+pub fn Shell.substitute(mut sh: Shell, c: Control, body: Script, here: bool, reply: bool) -> str needs { Machine } fails { Flow } {
+    if !here && only_file(body) is .Some(r) {
+        let undo = sh.redirect(c, [r])? ?? {
+            sh.substituted = .Some(1)
+            return ""
+        }
+        let bytes = c.drain(sh.real(0) ?? -1)
+        sh.undo(move undo)
+        sh.substituted = .Some(0)
+        sh.status = 0
+        return sh.trimmed(bytes)
+    }
+    if reply {
+        sh.scopes.push(Scope { vars: Map.new() })
+        sh.scopes[sh.scopes.len() - 1].vars.insert("REPLY", Var {})
+        let run = try sh.script(c, body)
+        let text = sh.text_or("REPLY", "")
+        let _ = sh.scopes.pop() ?? Scope { vars: Map.new() }
+        if run is .Err(f) && !(f is .Return) { fail f }
+        return text
+    }
+    let pair = pipe_raw() ?? {
+        let _ = sh.failed("cannot make pipe for command substitution")
+        fail .Discard
+    }
+    let reader = Drain { fd: pair.read, c: c.of(c.unit) }
+    let thread = match std.sys.Thread.spawn(move reader, drain_stage) {
+        .Ok(t) => move t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Drain { fd, c: hand } = move arg
+            hand.drop()
+            std.sys.close_raw(fd)
+            std.sys.close_raw(pair.write)
+            let _ = sh.failed("fork: Resource temporarily unavailable")
+            fail .Discard
+        },
+    }
+    let flow: Option<Flow> = .None
+    if here {
+        let old = sh.swap(1, .Some(pair.write))
+        if (try sh.script(c, body)) is .Err(f) && !(f is .Return) { flow = .Some(f) }
+        sh.connect(1, old)
+    } else {
+        let k = sh.fork(c)
+        if !sh.shopt("inherit_errexit") && !sh.on(POSIX) { k.turn(ERREXIT, false) }
+        k.connect(1, .Some(pair.write))
+        let hand = c.of(k.own_id)
+        sh.status = run_stage(Stage { sh: move k, c: move hand, work: .Script(body.clone()), keep: false })
+    }
+    let bytes = std.sys.Thread.join(move thread)
+    if flow is .Some(f) { fail f }
+    sh.look_up(c)?
+    sh.substituted = .Some(sh.status)
+    sh.trimmed(bytes)
+}
+
+/// `$(<file)`.
+priv fn only_file(s: Script) -> Option<Redirect> {
+    if s.items.len() != 1 || !s.items[0].rest.is_empty() || s.items[0].background || s.items[0].first.nodes.len() != 1 { return .None }
+    let n = s.items[0].first.nodes[0]
+    if n.command is .Simple { assigns, args } {
+        if assigns.is_empty() && args.is_empty() && n.redirects.len() == 1 && n.redirects[0].kind is .In { return .Some(n.redirects[0].clone()) }
+    }
+    .None
+}
+
+pub fn Shell.trimmed(sh: Shell, bytes: Vec<u8>) -> str needs { Machine } {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == '\n' { end -= 1 }
+    if std.bytes.find_byte_opt(bytes[0..end], 0) is .Some(_) {
+        sh.complain("warning: command substitution: ignored null byte in input")
+        let clean: Vec<u8> = []
+        for b in bytes[0..end] { if b != 0 { clean.push(b) } }
+        while !clean.is_empty() && clean[clean.len() - 1] == '\n' { let _ = clean.pop() ?? 0 }
+        return text_of(clean)
+    }
+    text_of(bytes[0..end])
+}
+
+/// Parses and runs text: `eval`, a trap, a sourced file. `what` stands in the messages of mistakes, as in `eval: `.
+pub fn Shell.run_text(mut sh: Shell, c: Control, text: str, what: str, base: u64 = 0) needs { Machine } fails { Flow } {
+    let aliases = if sh.shopt("expand_aliases") { sh.aliases.clone() } else { Map.new() }
+    let got = parse(text, aliases, base)
+    if got.unsupported is .Some(name) {
+        let _ = sh.failed("not ported yet: $name", 2)
+        return
+    }
+    for w in got.warnings { for m in w.messages { sh.scold("${sh.file}: ${what}line ${w.line}: $m\n") } }
+    sh.status = 0
+    sh.top(c, got.script)?
+    if got.error is .Some(e) {
+        for m in e.messages { sh.scold("${sh.file}: ${what}line ${e.line}: $m\n") }
+        if e.last is .Some(l) { sh.scold("${sh.file}: ${what}line ${l.0}: ${l.1}\n") }
+        sh.status = 2
+    }
+}

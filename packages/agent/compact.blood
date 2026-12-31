@@ -1,0 +1,254 @@
+/// Compaction: when the conversation outgrows its limit, the methods of `compaction.methodOrder` try one after the other to shrink it.
+namespace omp.agent
+
+@derive(Copy, Eq, Show)
+priv enum Cause { Threshold, Overflow, Incomplete }
+
+priv fn Cause.name(c: Cause) -> str { match c { .Threshold => "threshold", .Overflow => "overflow", .Incomplete => "incomplete" } }
+
+const FIXED_TOO_LARGE: str = "Compaction cannot create headroom. The system prompt and always-sent tool schemas alone exceed the recovery band; reduce fixed context or adjust compaction.modelThresholds."
+const NEXT_METHOD: str = "; trying the next preferred compaction method."
+
+/// What the event stream calls a method.
+priv fn action_of(method: str) -> str { if method == "soft" { "context-full" } else { method.clone() } }
+
+priv fn stuck_text(remedy: str) -> str {
+    "Compaction freed too little context to make progress. The most recent turn alone is too large to reduce further; $remedy or switch to a larger-context model."
+}
+
+priv fn warn(text: str) needs { omp.core.Front } { omp.core.Front.emit(.Notice { level: .Warning, text: text.clone(), source: "compaction" }) }
+
+priv fn emit_start(cause: str, method: str) needs { omp.core.Front } {
+    let o = omp.core.Obj.new()
+    o.text("reason", cause)
+    o.text("action", action_of(method))
+    omp.core.Front.emit(.Other { kind: "auto_compaction_start", data: omp.core.Obj.done(move o) })
+}
+
+priv struct Finish { result: Option<std.json.Value> = .None, aborted: bool = false, will_retry: bool = false, skipped: bool = false, error: str = "" }
+
+priv fn emit_end(method: str, f: Finish) needs { omp.core.Front } {
+    let o = omp.core.Obj.new()
+    o.text("action", action_of(method))
+    if f.result is .Some(v) { o.put("result", v.clone()) }
+    o.flag("aborted", f.aborted)
+    o.flag("willRetry", f.will_retry)
+    if f.skipped { o.flag("skipped", true) }
+    if !f.error.is_empty() { o.text("errorMessage", f.error) }
+    omp.core.Front.emit(.Other { kind: "auto_compaction_end", data: omp.core.Obj.done(move o) })
+}
+
+/// System prompt and tool schemas: what no compaction can shrink.
+priv fn fixed_tokens(o: Options, specs: Vec<omp.core.ToolSpec>) -> u64 {
+    let sum: u64 = 0
+    for s in o.system { sum += omp.core.token_estimate(s) }
+    for t in specs { sum += omp.core.token_estimate(t.name) + omp.core.token_estimate(t.description) + omp.core.token_estimate(t.parameters.encode()) }
+    sum
+}
+
+priv fn used(l: Loop) -> u64 { context_tokens(l.rows, l.fixed) }
+
+/// 1234 as `1.2K`, 45678 as `46K`.
+priv fn short_number(n: u64) -> str {
+    if n < 1_000 { return "$n" }
+    let (unit, name): (u64, str) = if n < 999_500 { (1_000, "K") } else { (1_000_000, "M") }
+    if n >= unit * 10 { return "${(n + unit / 2) / unit}$name" }
+    let tenths = (n * 10 + unit / 2) / unit
+    if tenths % 10 == 0 { "${tenths / 10}$name" } else { "${tenths / 10}.${tenths % 10}$name" }
+}
+
+/// Compacts when the context, with `pending` tokens about to join it, is over the limit.
+priv fn maintain(mut l: Loop, pending: u64)
+    needs { omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let lim = limits()
+    let window = l.o.model.context_window
+    if !lim.on || window == 0 || omp.core.Front.stopped() { return }
+    let ceiling = trigger_of(lim, window)
+    let size = used(l) + pending
+    let failed = "compaction failed ${l.o.model.key()} $ceiling"
+    if size <= ceiling {
+        Memo.forget(failed)
+        return
+    }
+    if l.fixed > band_of(lim, window) {
+        if Memo.first("fixed context too large") { warn(FIXED_TOO_LARGE) }
+    } else {
+        Memo.forget("fixed context too large")
+        if shrink(mut l, lim, .Threshold, pending) { Memo.forget(failed) }
+        size = used(l) + pending
+    }
+    if size <= ceiling || omp.core.Front.stopped() || !Memo.first(failed) { return }
+    warn("Compaction failed: context is still ~${short_number(size)} tokens, over the ${short_number(ceiling)}-token ceiling. omp tries again at the end of each turn, and starts no goal or other follow-up turns until it succeeds.")
+}
+
+/// Whether a method can run at all for this cause. Others are passed over without a word.
+priv fn usable(method: str, cause: Cause, model: omp.core.Model) -> bool {
+    match method {
+        "handoff" => cause != .Overflow && omp.core.text_or(model.raw, "sideTurnCache", "always") == "always",
+        "smolscan" | "soft" => true,
+        _ => false,
+    }
+}
+
+/// Walks the methods. `true` when the conversation is small enough to go on.
+priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
+    needs { omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let window = l.o.model.context_window
+    let retry = cause != .Threshold
+    for i in 0..lim.order.len() {
+        let method = lim.order[i].clone()
+        if !usable(method, cause, l.o.model) { continue }
+        let more = i + 1 < lim.order.len()
+        emit_start(cause.name(), method)
+        if method == "smolscan" {
+            let why = if role_model("smol") is .None { "smolscan requires a configured @smol model" } else { "not ported yet: smolscan" }
+            emit_end(method, Finish { skipped: true, error: "Auto-smolscan failed ($why); trying the next method." })
+            continue
+        }
+        let .Some(c) = cut(omp.core.Session.branch(), lim, window) else {
+            emit_end(method, Finish { skipped: true })
+            warn(stuck_text("shrink it (e.g. clear large tool output)"))
+            return false
+        }
+        let written = if method == "handoff" { hand_off(l, c, HANDOFF_FOCUS) } else { summarize_with(l, lim, c, "") }
+        match written {
+            .Stopped => {
+                emit_end(method, Finish { aborted: true })
+                return false
+            },
+            .Failed { why, .. } => {
+                let text = match cause {
+                    .Overflow => "Context overflow recovery failed: $why",
+                    .Incomplete => "Incomplete response recovery failed: $why",
+                    .Threshold => "Auto-compaction failed: $why",
+                }
+                if method == "handoff" && why.is_empty() { text = "Auto-handoff returned no document" }
+                if more { text.push(NEXT_METHOD) }
+                emit_end(method, Finish { error: text })
+            },
+            .Done { summary } => {
+                let before = used(l) + pending
+                let after = projected(l, c, summary)
+                if after >= before {
+                    let text = "${action_of(method)} compaction would not reduce context${if more { NEXT_METHOD } else { "." }}"
+                    warn(text)
+                    emit_end(method, Finish { skipped: !more, error: text })
+                    continue
+                }
+                let result = commit(mut l, c, summary, method, before - pending, after)
+                if retry && !l.rows.is_empty() && l.rows[l.rows.len() - 1].role == .Assistant { l.rows.truncate(l.rows.len() - 1) }
+                let fits = if retry { used(l) <= budget_of(lim, window) } else { used(l) + pending <= band_of(lim, window) }
+                emit_end(method, Finish { result: .Some(result), will_retry: retry })
+                if !fits { warn(stuck_text("clear large tool output")) }
+                return fits
+            },
+        }
+    }
+    false
+}
+
+/// The size of the next request after this compaction.
+priv fn projected(l: Loop, c: Cut, s: Summary) -> u64 {
+    let sum = l.fixed + omp.core.token_estimate(COMPACTED) + omp.core.token_estimate(s.text)
+    for m in c.recent { sum += message_tokens(m) }
+    sum
+}
+
+/// Stores the compaction and reads the conversation back as the session now has it.
+priv fn commit(mut l: Loop, c: Cut, s: Summary, method: str, before: u64, after: u64) -> std.json.Value needs { omp.core.Session } {
+    let fields: Vec<(str, std.json.Value)> = [("summary", .Str(s.text.clone()))]
+    if s.short is .Some(t) { fields.push(("shortSummary", .Str(t.clone()))) }
+    fields.push(("firstKeptEntryId", .Str(c.kept.clone())))
+    fields.push(("tokensBefore", std.json.Value.from_u64(before)))
+    let shown = fields.clone()
+    shown.push(("details", file_details(c.files)))
+    fields.push(("tokensAfter", std.json.Value.from_u64(after)))
+    fields.push(("method", .Str(method.clone())))
+    fields.push(("details", file_details(c.files)))
+    let _ = omp.core.Session.append("compaction", fields)
+    l.rows = omp.core.Session.messages()
+    let o = omp.core.Obj.new()
+    for (k, v) in shown { o.put(k, v.clone()) }
+    omp.core.Obj.done(move o)
+}
+
+/// The active model first, then the models of the other roles.
+priv fn writers(l: Loop, lim: Limits, focus: str) -> Vec<Writer> needs { omp.core.Settings, Routes } {
+    let models: Vec<omp.core.Model> = [l.o.model.clone()]
+    for role in ["default", "smol", "slow", "vision", "plan", "designer", "commit", "task", "advisor"] {
+        let .Some(s) = role_model(role) else { continue }
+        if models.any({ m => m.key() == s.key }) { continue }
+        let .Some(m) = Routes.find(s.key) else { continue }
+        if !omp.core.setting_flag("offline", false) || m.provider == l.o.model.provider { models.push(m.clone()) }
+    }
+    let out: Vec<Writer> = []
+    for m in models {
+        let effort: Option<omp.core.Effort> = if l.o.no_reasoning || !m.reasoning { .None } else { .Some(l.o.effort ?? .High) }
+        out.push(Writer {
+            model: m.clone(), effort, session_id: l.o.context.session_id.clone(), reserve: reserve_of(lim, m.context_window), most: lim.summary_tokens
+            focus: focus.clone(), method: "soft"
+        })
+    }
+    out
+}
+
+/// A summary by the first model that manages one.
+priv fn summarize_with(l: Loop, lim: Limits, c: Cut, focus: str) -> Written
+    needs { omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let list = writers(l, lim, focus)
+    let out: Written = .Failed { why: "Compaction failed: no available model", failure: omp.core.Failure { kind: .ModelNotFound, final: true } }
+    let retries = if omp.core.setting_flag("retry.enabled", true) { omp.core.setting_uint("retry.maxRetries", 10) } else { 0 }
+    let base = omp.core.setting_uint("retry.baseDelayMs", 500)
+    let cap = omp.core.setting_uint("retry.maxDelayMs", 300_000)
+    for i in 0..list.len() {
+        let attempt: u64 = 0
+        loop {
+            match summarize(list[i], c) {
+                .Done { summary } => return .Done { summary },
+                .Stopped => return .Stopped,
+                .Failed { why, failure } => {
+                    let error = if failure.kind == .Auth {
+                        let p = l.o.model.provider.clone()
+                        "Compaction requires usable credentials for ${l.o.model.key()}. Configure $p credentials or assign an authenticated fallback role such as modelRoles.smol."
+                    } else { why.clone() }
+                    out = .Failed { why: error, failure: failure.clone() }
+                    let delay = base
+                    for _ in 0..attempt { if delay < cap { delay *= 2 } }
+                    delay = std.num.max(delay, failure.retry_after_ms ?? 0)
+                    let most = if i + 1 < list.len() { 30_000 } else { cap }
+                    let hopeless = failure.final || failure.kind == .Timeout || !is_transient(failure.kind) || attempt >= retries
+                    if hopeless || (most > 0 && delay > most) { break }
+                    attempt += 1
+                    if !waited(delay) { return .Stopped }
+                },
+            }
+        }
+    }
+    out
+}
+
+/// The model itself writes down where it stands: one more request on the live conversation, so that the provider's cache serves it.
+priv fn hand_off(l: Loop, c: Cut, focus: str) -> Written needs { omp.core.Llm, omp.core.Front, omp.core.Session, std.sys.Clock, std.tasks.Tasks } {
+    let req = request_of(l)
+    let prompt = handoff_prompt(focus)
+    req.messages.push(omp.core.Message { role: .User, content: [omp.core.Block.text(prompt)], timestamp: now_ms(), carry: [("attribution", .Str("agent"))] })
+    req.tool_choice = .None
+    req.force_tool = .None
+    match told(ask_aside(req, "compaction:handoff"), "Handoff generation failed") {
+        .Stopped => .Stopped,
+        .Failed { why, failure } => .Failed { why, failure },
+        .Text { text } => {
+            let whole = text.split("\n").any({ line => line.trim_end() == "## Goal" })
+            if whole { .Done { summary: Summary { text: with_files(c.files, text) } } } else { .Failed { why: "", failure: omp.core.Failure { kind: .Malformed, final: true } } }
+        },
+    }
+}
+
+priv fn handoff_prompt(focus: str) -> str {
+    let at = (try WRITE_HANDOFF.find("{% if additionalFocus %}")).ok() ?? WRITE_HANDOFF.len()
+    let base = WRITE_HANDOFF[0..at].clone().trim_end()
+    if focus.is_empty() { base } else { "$base\n\n<instruction>\nAdditional focus: $focus\n</instruction>" }
+}

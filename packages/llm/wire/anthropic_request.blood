@@ -1,0 +1,378 @@
+/// The body of an Anthropic Messages request, with the fields in upstream's order.
+namespace omp.llm.wire
+
+/// What a later attempt leaves out because the endpoint refused it.
+pub struct AnthropicCuts {
+    pub strict: bool = false
+    pub thinking_history: bool = false
+    pub unsigned_thinking: bool = false
+    pub fast: bool = false
+    pub cache: bool = false
+    pub cache_ttl: bool = false
+    pub block_binding: bool = false
+    pub betas: Vec<str> = []
+}
+
+/// How this request thinks, once effort, budget and token limit agree.
+pub struct AnthropicPlan {
+    pub thinks: bool = false
+    pub budget: u64 = 0
+    pub effort: str = ""
+    pub max_tokens: u64
+    pub model: str
+    /// The `thinking` field.
+    pub thinking: Option<omp.llm.Node> = .None
+    /// `output_config.effort`.
+    pub sent_effort: str = ""
+}
+
+/// Room for the answer behind the thinking.
+priv const ANSWER_ROOM: u64 = 4_000
+priv const UNKNOWN_MAX: u64 = 64_000
+priv const LEAST_BUDGET: u64 = 1_024
+
+pub fn is_claude_api(url: str) -> bool { url_host(url) == "api.anthropic.com" }
+
+pub fn url_host(url: str) -> str {
+    let rest = std.text.ascii_lower_str(url)
+    for scheme in ["https://", "http://"] { if rest.starts_with(scheme) { rest = rest[scheme.len()..].clone() } }
+    let end = rest.len()
+    for i in 0..rest.len() { if end == rest.len() && (rest.byte(i) == '/' || rest.byte(i) == ':' || rest.byte(i) == '?') { end = i } }
+    rest[0..end].clone()
+}
+
+priv fn is_vertex(url: str) -> bool { url.contains(":rawPredict") || url.contains(":streamRawPredict") }
+
+pub fn anthropic_url(m: omp.core.Model) -> str {
+    let url = if m.base_url.trim().is_empty() { "https://api.anthropic.com" } else { m.base_url.trim().clone() }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    if url.ends_with("/v1") { url[0..url.len() - 3].clone() } else { url }
+}
+
+priv fn default_budget(e: omp.core.Effort) -> i64 {
+    match e { .Minimal => 1_024, .Low => 4_096, .Medium => 8_192, .High => 16_384, _ => 32_768 }
+}
+
+priv fn is_adaptive(m: omp.core.Model) -> bool { omp.llm.thinking_mode(m) == "anthropic-adaptive" && !omp.llm.quirk(m, "disableAdaptiveThinking") }
+
+/// Rows whose every effort is called "adaptive" take no effort at all.
+priv fn is_tag_only(m: omp.core.Model) -> bool {
+    let map = omp.core.at(omp.llm.thinking_of(m), "effortMap") ?? return false
+    let efforts = omp.llm.efforts_of(m)
+    omp.llm.thinking_mode(m) == "anthropic-adaptive" && !efforts.is_empty() && efforts.all({ e => omp.core.text_or(map, e, "") == "adaptive" })
+}
+
+priv fn is_adaptive_only(m: omp.core.Model) -> bool { is_adaptive(m) && !is_tag_only(m) }
+
+/// `any`, `tool`, `none` or nothing, which leaves the choice to the model.
+priv fn wanted_choice(req: omp.core.ModelRequest) -> str {
+    if req.force_tool is .Some(_) { return "tool" }
+    match req.tool_choice { .Required => "any", .None => "none", .Auto => "" }
+}
+
+pub fn anthropic_plan(config: omp.llm.LlmConfig, req: omp.core.ModelRequest) -> Result<AnthropicPlan, str> {
+    let m = req.model
+    let ceiling = if m.max_tokens == 0 { UNKNOWN_MAX } else { m.max_tokens }
+    let asked = omp.llm.asked_effort(req)
+    let plan = AnthropicPlan { max_tokens: std.num.min(ceiling, req.max_tokens ?? ceiling), model: omp.llm.wire_model(m, .None) }
+    if !m.reasoning { return .Ok(plan) }
+    if asked is .Some(e) {
+        let budget = omp.llm.budget_for(req, e) ?? default_budget(e)
+        if budget > 0 { enable(config, req, e, budget.to_u64(), ceiling, mut plan)? }
+    }
+    choose_thinking(req, mut plan)
+    .Ok(plan)
+}
+
+/// Thinking spends the same tokens as the answer, so its share comes on top of what the caller asked for.
+priv fn enable(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, e: omp.core.Effort, wanted: u64, ceiling: u64, mut plan: AnthropicPlan) -> Result<(), str> {
+    let m = req.model
+    let mode = omp.llm.thinking_mode(m)
+    let effort = ""
+    if omp.llm.is_one(mode, ["anthropic-adaptive", "anthropic-budget-effort"]) {
+        match omp.llm.anthropic_effort(m, e) { .Ok(name) => effort = name.clone(), .Err(why) => return .Err(why.clone()) }
+    }
+    let total = match req.max_tokens { .Some(n) => std.num.min(n + wanted, ceiling), .None => ceiling }
+    let budget = wanted
+    if mode != "anthropic-adaptive" {
+        let room = if config.no_interleaved_thinking { total } else { ceiling }
+        if room < budget + ANSWER_ROOM { budget = if room > ANSWER_ROOM { room - ANSWER_ROOM } else { 0 } }
+        if budget < LEAST_BUDGET { return .Ok(()) }
+        plan.budget = budget
+    }
+    plan.thinks = true
+    plan.effort = effort
+    plan.max_tokens = total
+    plan.model = omp.llm.wire_model(m, .Some(e))
+    .Ok(())
+}
+
+priv fn thinking_field(kind: str) -> omp.llm.Node {
+    let n = omp.llm.Node {}
+    n.set("type", .Str(kind.clone()))
+    n
+}
+
+/// How the thinking comes back: summarized, unless the caller wants less or a model offers titles or progress notes.
+priv fn display_of(req: omp.core.ModelRequest) -> std.json.Value {
+    let kind = if omp.llm.option_on(req, "hideThinkingSummary") { "omitted" }
+        else if omp.llm.option_on(req, "thinkingTitles") { if omp.llm.quirk(req.model, "supportsThinkingDisplayTitles") { "titles" } else { "summarized" } }
+        else if omp.llm.option_on(req, "thinkingProgressUpdates") && omp.llm.quirk(req.model, "supportsThinkingDisplayUpdates") { "updates" }
+        else { "summarized" }
+    .Str(kind.clone())
+}
+
+priv fn adaptive_field(req: omp.core.ModelRequest) -> omp.llm.Node {
+    let n = thinking_field("adaptive")
+    if omp.core.flag_at(omp.llm.thinking_of(req.model), "supportsDisplay") == .Some(true) { n.set("display", display_of(req)) }
+    n
+}
+
+priv fn choose_thinking(req: omp.core.ModelRequest, mut plan: AnthropicPlan) {
+    let m = req.model
+    if !plan.thinks {
+        let off = omp.llm.quirk_text(m, "disabledThinking")
+        if off.is_empty() && !omp.llm.quirk(m, "requiresThinkingEnabled") {
+            off = if omp.llm.quirk(m, "supportsBetweenToolsThinking") { "between-tools" } else if is_adaptive_only(m) { "low-effort" } else { "disabled" }
+        }
+        match off {
+            "between-tools" => plan.thinking = .Some(thinking_field("between_tools")),
+            "omit" => {},
+            "low-effort" => plan.sent_effort = "low",
+            "adaptive" => plan.thinking = .Some(adaptive_field(req)),
+            "disabled" => plan.thinking = .Some(thinking_field("disabled")),
+            _ => {},
+        }
+        if !off.is_empty() { return }
+    }
+    let effort = if is_tag_only(m) || plan.effort == "adaptive" { "" } else { plan.effort.clone() }
+    if is_adaptive(m) {
+        plan.thinking = .Some(adaptive_field(req))
+        plan.sent_effort = effort
+        return
+    }
+    let n = thinking_field("enabled")
+    n.set("budget_tokens", std.json.Value.from_u64(if plan.budget == 0 { LEAST_BUDGET } else { plan.budget }))
+    if omp.core.flag_at(omp.llm.thinking_of(m), "supportsDisplay") != .Some(false) { n.set("display", display_of(req)) }
+    plan.thinking = .Some(n)
+    if omp.llm.thinking_mode(m) == "anthropic-budget-effort" { plan.sent_effort = effort }
+}
+
+priv fn thinking_kind(plan: AnthropicPlan) -> str { match plan.thinking { .Some(n) => n.text("type") ?? "", .None => "" } }
+
+/// Whether a turn opens with reasoning; `.None` when it is empty.
+priv fn opens_thinking(m: omp.core.Message) -> Option<bool> {
+    for b in m.content { if !is_kind(b, "fallback") { return .Some(is_reasoning(b)) } }
+    .None
+}
+
+/// Some hosts refuse old thinking once the conversation stopped opening its turns with it.
+priv fn lost_thinking(messages: Vec<omp.core.Message>) -> bool {
+    let has_answer = false
+    let leads = false
+    let last_user: Option<u64> = .None
+    for i in 0..messages.len() {
+        if messages[i].role == .User { last_user = .Some(i) }
+        if messages[i].role != .Assistant || messages[i].content.is_empty() { continue }
+        has_answer = true
+        if opens_thinking(messages[i]) == .Some(true) { leads = true }
+    }
+    if has_answer && !leads { return true }
+    let next = (last_user ?? return false) + 1
+    next < messages.len() && messages[next].role == .Assistant && opens_thinking(messages[next]) == .Some(false)
+}
+
+/// The mark of a cache breakpoint, or `.None` when this request caches nothing.
+pub fn cache_control(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, cuts: AnthropicCuts) -> Option<std.json.Value> {
+    let wish = omp.llm.cache_wish(config, req, "short")
+    if cuts.cache || wish == "none" { return .None }
+    let o = omp.core.Obj.new()
+    o.text("type", "ephemeral")
+    if wish == "long" && !cuts.cache_ttl && omp.llm.quirk(req.model, "supportsLongCacheRetention") { o.text("ttl", "1h") }
+    .Some(omp.core.Obj.done(move o))
+}
+
+pub fn sends_fast(req: omp.core.ModelRequest) -> bool {
+    req.model.provider != "stencil" && (omp.llm.quirk(req.model, "fastMode") || omp.llm.quirk(req.model, "firstPartyProvider") && req.service_tier == .Some("priority"))
+}
+
+/// Claude refuses the whole request over one parameter name.
+priv fn is_served(m: omp.core.Model, schema: std.json.Value) -> bool {
+    if omp.llm.lineage(m) != "anthropic" { return true }
+    let ok = true
+    if omp.core.at(schema, "properties") is .Some(p) {
+        omp.core.each_field(p) { name, _ => if name.is_empty() || name.len() > 64 || !is_plain(name) { ok = false } }
+    }
+    ok
+}
+
+priv fn is_plain(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn takes_eager_input(m: omp.core.Model) -> bool {
+    omp.llm.quirk(m, "supportsEagerToolInputStreaming") && (is_claude_api(anthropic_url(m)) || !omp.llm.quirk(m, "officialEndpoint"))
+}
+
+priv fn anthropic_tools(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, cuts: AnthropicCuts) -> Vec<std.json.Value> {
+    let m = req.model
+    let out: Vec<std.json.Value> = []
+    let budget = StrictBudget.of(m)
+    for tool in req.tools {
+        let raw = omp.llm.wire_schema(tool.parameters)
+        let schema = anthropic_schema(raw)
+        if !is_served(m, schema) { continue }
+        let strict: Option<std.json.Value> = .None
+        if !config.no_strict && !cuts.strict && !omp.llm.quirk(m, "disableStrictTools") { strict = strict_schema(tool, raw, schema, mut budget) }
+        let o = omp.core.Obj.new()
+        o.text("name", wire_tool_name(m, tool.name))
+        o.text("description", tool.description)
+        o.put("input_schema", strict.clone() ?? schema)
+        // `yield` ends the turn; its input has to be whole.
+        if takes_eager_input(m) { o.flag("eager_input_streaming", tool.name != "yield") }
+        if strict is .Some(_) { o.flag("strict", true) }
+        out.push(omp.core.Obj.done(move o))
+    }
+    out
+}
+
+/// `messages` is the replayable history.
+pub fn anthropic_body(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, messages: Vec<omp.core.Message>, cuts: AnthropicCuts) -> Result<std.json.Value, str> {
+    let m = req.model
+    let plan = match anthropic_plan(config, req) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    if !cuts.block_binding { bind_blocks(m, mut plan) }
+    let drops = cuts.thinking_history
+    if omp.llm.quirk(m, "stripThinkingHistory") {
+        if thinking_kind(plan) == "disabled" { drops = true }
+        if thinking_kind(plan) == "enabled" && lost_thinking(messages) {
+            drops = true
+            plan.thinking = .None
+        }
+    }
+    let kind = thinking_kind(plan)
+    let thinks = kind == "adaptive" || kind == "enabled"
+    let fallbacks = usable_fallbacks(req)
+    let turns = match anthropic_turns(req, messages, AnthropicReplay { thinks, drops_thinking: drops, demotes_unsigned: cuts.unsigned_thinking, has_fallbacks: !fallbacks.is_empty() }) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let choice = wanted_choice(req)
+    let hides_tools = choice == "none" && !omp.llm.quirk_unless_off(m, "supportsNoneToolChoice")
+    if hides_tools { choice = "" }
+    if omp.llm.is_one(choice, ["any", "tool"]) && !omp.llm.quirk(m, "supportsForcedToolChoice") { choice = "auto" }
+    let is_forced = omp.llm.is_one(choice, ["any", "tool"])
+    if is_forced {
+        plan.thinking = .None
+        plan.sent_effort = if is_adaptive_only(m) { "low" } else { "" }
+    }
+    fit_budget(m, mut plan)?
+
+    let control = cache_control(config, req, cuts)
+    let system = system_blocks(req.system, control)
+    let tools: Vec<std.json.Value> = if hides_tools { [] } else { anthropic_tools(config, req, cuts) }
+    if control is .Some(c) {
+        let used: u64 = if system.is_empty() { 0 } else { 1 }
+        if !tools.is_empty() {
+            tools[tools.len() - 1] = mark(tools[tools.len() - 1], c)
+            used += 1
+        }
+        mark_turns(mut turns, c, used)
+    }
+
+    let o = omp.core.Obj.new()
+    o.text("model", plan.model)
+    o.list("messages", turns.map({ t => t.to_json() }))
+    if !system.is_empty() { o.list("system", system) }
+    if !hides_tools && !req.tools.is_empty() { o.list("tools", tools) }
+    if omp.llm.option_text(req, "userId") != "" {
+        let user = omp.core.Obj.new()
+        user.text("user_id", omp.llm.option_text(req, "userId"))
+        o.put("metadata", omp.core.Obj.done(move user))
+    }
+    o.put("max_tokens", std.json.Value.from_u64(plan.max_tokens))
+    if plan.thinking is .Some(n) { o.put("thinking", n.clone().done()) }
+    // Without this some hosts strip the thinking that is sent back to them.
+    if thinks && !is_forced && omp.llm.quirk_unless_off(m, "supportsContextManagement") && !is_vertex(anthropic_url(m)) { o.put("context_management", keep_thinking()) }
+    let output = omp.llm.Node {}
+    if plan.sent_effort != "" && omp.llm.quirk(m, "supportsOutputEffort") { output.set("effort", .Str(plan.sent_effort.clone())) }
+    if omp.llm.option(req, "taskBudget") is .Some(b) { output.set("task_budget", b.clone()) }
+    if !output.fields.is_empty() { o.put("output_config", (move output).done()) }
+    if !fallbacks.is_empty() { o.list("fallbacks", fallbacks) }
+    o.flag("stream", true)
+    if omp.llm.quirk(m, "supportsSamplingParams") && (kind.is_empty() || kind == "disabled") { put_sampling(mut o, req) }
+    let stops: Vec<str> = []
+    for s in req.stop { if stops.len() < 4 { stops.push(s.clone()) } }
+    if !stops.is_empty() { o.put("stop_sequences", omp.core.list(stops.map({ x => std.json.Value.Str(x.clone()) }))) }
+    if sends_fast(req) && !cuts.fast { o.text("speed", "fast") }
+    if choice != "" {
+        let c = omp.core.Obj.new()
+        c.text("type", choice)
+        if choice == "tool" { c.text("name", wire_tool_name(m, req.force_tool ?? "")) }
+        o.put("tool_choice", omp.core.Obj.done(move c))
+    }
+    omp.llm.put_extra_fields(mut o, req)
+    .Ok(omp.core.Obj.done(move o))
+}
+
+priv fn put_sampling(mut o: omp.core.Obj, req: omp.core.ModelRequest) {
+    if req.temperature is .Some(t) { o.put("temperature", std.json.Value.from_f64(t)) }
+    if req.top_p is .Some(p) { o.put("top_p", std.json.Value.from_f64(p)) }
+    if omp.llm.option(req, "topK") is .Some(k) { o.put("top_k", k.clone()) }
+}
+
+/// Lets the server drop a thinking block that no longer fits its prefix, instead of refusing the request.
+priv fn bind_blocks(m: omp.core.Model, mut plan: AnthropicPlan) {
+    if !omp.llm.quirk(m, "supportsThinkingBindingControls") || omp.core.flag_at(omp.llm.thinking_of(m), "prefixBinding") != .Some(true) { return }
+    if plan.thinking is .None && omp.llm.thinking_mode(m) == "anthropic-adaptive" && !(!plan.thinks && omp.llm.quirk_text(m, "disabledThinking") == "omit") {
+        plan.thinking = .Some(thinking_field("adaptive"))
+    }
+    let .Some(n) = plan.thinking.clone() else { return }
+    if !omp.llm.is_one(n.text("type") ?? "", ["adaptive", "enabled"]) { return }
+    let rule = omp.core.Obj.new()
+    rule.text("prefix_mismatch_behavior", "drop_block")
+    n.set("block_binding", omp.core.Obj.done(move rule))
+    plan.thinking = .Some(n)
+}
+
+priv fn keep_thinking() -> std.json.Value {
+    let edit = omp.core.Obj.new()
+    edit.text("type", "clear_thinking_20251015")
+    edit.text("keep", "all")
+    let o = omp.core.Obj.new()
+    o.list("edits", [omp.core.Obj.done(move edit)])
+    omp.core.Obj.done(move o)
+}
+
+/// Fallback models as the caller lists them; without the effort where the endpoint knows none.
+priv fn usable_fallbacks(req: omp.core.ModelRequest) -> Vec<std.json.Value> {
+    let list = match omp.llm.option(req, "fallbacks") { .Some(v) => omp.llm.list_of(v) ?? [], .None => [] }
+    if omp.llm.quirk(req.model, "supportsOutputEffort") { return list }
+    let out: Vec<std.json.Value> = []
+    for entry in list {
+        let n = omp.llm.Node.of(entry) ?? continue
+        if n.get("output_config") is .Some(config) {
+            let kept = omp.llm.Node.of(config) ?? omp.llm.Node {}
+            kept.drop("effort")
+            if kept.fields.is_empty() { n.drop("output_config") } else { n.set("output_config", (move kept).done()) }
+        }
+        out.push((move n).done())
+    }
+    out
+}
+
+/// A budget needs room for the answer behind it.
+priv fn fit_budget(m: omp.core.Model, mut plan: AnthropicPlan) -> Result<(), str> {
+    let .Some(n) = plan.thinking.clone() else { return .Ok(()) }
+    if n.text("type") != .Some("enabled") { return .Ok(()) }
+    let ceiling = if m.max_tokens == 0 { UNKNOWN_MAX } else { m.max_tokens }
+    let budget = std.num.max(plan.budget, LEAST_BUDGET)
+    plan.max_tokens = std.num.min(std.num.max(plan.max_tokens, budget + ANSWER_ROOM), ceiling)
+    if plan.max_tokens <= ANSWER_ROOM { return .Err("Anthropic thinking budget requires max_tokens greater than $ANSWER_ROOM; got ${plan.max_tokens}") }
+    n.set("budget_tokens", std.json.Value.from_u64(std.num.min(budget, plan.max_tokens - ANSWER_ROOM)))
+    plan.thinking = .Some(n)
+    .Ok(())
+}

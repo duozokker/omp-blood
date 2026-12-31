@@ -1,0 +1,222 @@
+/// `omp -p` and `omp --mode json`: prompts in, the answer or a line per event out, then the exit code.
+///
+///     provide { omp.modes.Front.Print(json) } {
+///         let code = omp.modes.print(job, { p => run the prompt }, { name, args => run the command }, { => servers }, { => close the session })
+///     }
+namespace omp.modes
+
+pub struct Job {
+    /// Events as JSON lines instead of the answer.
+    pub json: bool = false
+    /// The header line of the session file; JSON mode writes it first.
+    pub header: Option<std.json.Value> = .None
+    /// Stdin and files with the first words; see `omp.cli.first_prompt`.
+    pub first: Option<Prompt> = .None
+    pub messages: Vec<str> = []
+    pub thoughts: bool = false
+    /// `--output-schema`: only the checked result is printed.
+    pub schema: bool = false
+    /// `OMP_MCP_REQUIRE_READY`.
+    pub strict_servers: bool = false
+    /// How long `servers` waited, in milliseconds.
+    pub server_wait: u64 = 0
+    /// `plan.defaultOnStartup` is on in a fresh session without `--plan-yolo`.
+    pub plan_ignored: bool = false
+}
+
+pub struct Prompt {
+    pub text: str
+    pub blocks: Vec<omp.core.Block> = []
+    /// Where the typed words begin. A `/skill:<name>` is only looked for from here on.
+    pub command_start: u64 = 0
+}
+
+/// What a run came to, all of its background work included.
+pub struct Turn {
+    /// The last answer. None: no model was asked.
+    pub answer: Option<omp.core.Message> = .None
+    /// `--max-cost` refused a request.
+    pub capped: bool = false
+    /// `--max-time` ended the wait for background work.
+    pub expired: bool = false
+    /// A signal is taking the process down; it has its own exit code.
+    pub signalled: bool = false
+    pub result: Checked = .No
+}
+
+/// The `yield` of an `--output-schema` run.
+pub enum Checked {
+    /// It never came.
+    No,
+    /// `warning` says how a permissive result breaks the schema, or is empty.
+    Data { json: std.json.Value, warning: str },
+    Refused { reason: str },
+}
+
+/// What `/compact`, `/handoff`, `/retry` or `/mcp reauth` did.
+pub struct CommandEnd {
+    pub failed: bool = false
+    /// The turn it started.
+    pub turn: Option<Turn> = .None
+}
+
+/// An MCP server without tools for this run. Without `error` it was too slow.
+pub struct Unready { pub name: str, pub error: Option<str> = .None }
+
+pub const SILENT_ABORT: str = "__omp.silent_abort__"
+priv const PLAN_NOTE: str = "Note: plan.defaultOnStartup is ignored in print mode (no interactive surface to review the plan). Use --plan-yolo for a headless plan flow."
+
+/// What the terminal shows of a run without a screen. Nobody can answer, so nothing is approved.
+pub layer Front.Print(json: bool): omp.core.Front needs { std.sys.Stdio } {
+    fn emit(event: omp.core.Event) {
+        if json {
+            std.sys.Stdio.write_out(std.bytes.of_str("${json_line(printed_event(event))}\n").view_of()) ?? ()
+            return
+        }
+        match event {
+            .Notice { text, source, .. } => {
+                if source == "cost-gate" { std.sys.Stdio.eprintln(text) }
+                if ["auth", "Hindsight", "Mnemopi", "spotlight"].any({ s => s == source }) { std.sys.Stdio.eprintln("Warning: $text") }
+            },
+            .Other { kind, data } if kind == "auto_retry_start" => {
+                let of = "${omp.core.uint_at(data, "attempt") ?? 0}/${omp.core.uint_at(data, "maxAttempts") ?? 0}"
+                std.sys.Stdio.eprintln("Retrying ($of): ${single_line(omp.core.text_or(data, "errorMessage", ""))}")
+            },
+            _ => {},
+        }
+    }
+    fn approve(_prompt: omp.core.ApprovalPrompt) -> omp.core.ApprovalAnswer { omp.core.ApprovalAnswer { approval: .Deny } }
+}
+
+priv fn write(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) ?? () }
+
+/// Whether print mode runs `/name args` itself. Every other slash text goes to the model.
+priv fn is_local(name: str, args: str) -> bool {
+    match name {
+        "compact" | "handoff" | "retry" => true,
+        "mcp" => std.text.ascii_lower_str(args.replace("\t", " ").split(" ")[0]) == "reauth",
+        _ => false,
+    }
+}
+
+/// Which servers are missing, each told once.
+priv struct Watch { missing: Vec<str> = [], told: Vec<str> = [], stale: bool = true, refused: bool = false, working: bool = false }
+
+priv fn look(mut w: Watch, job: Job, servers: || -> Vec<Unready>) needs { std.sys.Stdio } {
+    if !w.stale { return }
+    w.stale = false
+    w.missing = []
+    for s in servers() {
+        let name = single_line(s.name)
+        w.missing.push(name.clone())
+        if w.told.contains(name) { continue }
+        w.told.push(name.clone())
+        let what = match s.error {
+            .Some(e) => "failed to connect: ${single_line(e)}",
+            .None => "not ready${if job.server_wait > 0 { " after ${job.server_wait}ms" } else { "" }}",
+        }
+        std.sys.Stdio.eprintln("Warning: MCP server \"$name\" $what; its tools are unavailable for this run.")
+    }
+}
+
+/// Before a model is asked: false when a server that must be there is not.
+priv fn may_ask(mut w: Watch, job: Job, servers: || -> Vec<Unready>) -> bool needs { std.sys.Stdio } {
+    look(mut w, job, servers)
+    if job.strict_servers && !w.missing.is_empty() {
+        if !w.refused { std.sys.Stdio.eprintln("Error: MCP servers not ready: ${std.text.join(w.missing, ", ")}") }
+        w.refused = true
+        return false
+    }
+    if !job.json && !w.working { std.sys.Stdio.eprintln("Working...") }
+    w.working = true
+    true
+}
+
+priv fn show_answer(m: omp.core.Message, thoughts: bool) needs { std.sys.Stdio } {
+    for b in m.content {
+        match b {
+            .Text { text, .. } => write("${sanitize(text)}\n"),
+            .Thinking { text, carry, .. } => {
+                // Narration that the provider sent as thinking is part of the answer.
+                let narrated = omp.core.field(carry, "narration") is .Some(.Bool(true))
+                if narrated || (thoughts && !text.trim().is_empty()) { write("${sanitize(text)}\n") }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Prints the checked result; false when there is none.
+priv fn show_result(r: Checked, json: bool) -> bool needs { std.sys.Stdio } {
+    match r {
+        .Data { json: data, warning } => {
+            if !warning.is_empty() { std.sys.Stdio.eprintln("Warning: the result does not match --output-schema: ${single_line(warning)}") }
+            if !json { write("${data.encode()}\n") }
+            true
+        },
+        .Refused { reason } => { std.sys.Stdio.eprintln("Error: ${single_line(reason)}"); false },
+        .No => { std.sys.Stdio.eprintln("Error: the run ended without a yield result."); false },
+    }
+}
+
+/// Runs every prompt in order and answers the exit code: 0, 1 for a failed run, 3 for `--max-cost`, 4 without a valid result of
+/// `--output-schema`. `close` ends the session and answers why its file could not be written, if it could not.
+pub fn print(job: Job, run: (Prompt) -> Turn, command: (str, str) -> CommandEnd, servers: || -> Vec<Unready>, close: || -> Option<str>) -> u8
+    needs { std.sys.Stdio }
+{
+    if job.json { if job.header is .Some(h) { write("${json_line(h)}\n") } }
+    if job.plan_ignored { std.sys.Stdio.eprintln(PLAN_NOTE) }
+    let w = Watch {}
+    let last = Turn {}
+    let command_failed = false
+    if job.first is .Some(p) { if may_ask(mut w, job, servers) { last = run(p) } }
+    for text in job.messages {
+        if w.refused { break }
+        if slash_command(text) is .Some((name, args)) && is_local(name, args) {
+            if name != "retry" || may_ask(mut w, job, servers) {
+                let end = command(name, args)
+                if end.failed { command_failed = true }
+                if end.turn is .Some(t) { last = t.clone() }
+            }
+            // It may have repaired a server.
+            w.stale = true
+            continue
+        }
+        if may_ask(mut w, job, servers) { last = run(Prompt { text: text.clone() }) }
+    }
+    if job.strict_servers && last.answer is .None && !w.refused {
+        look(mut w, job, servers)
+        if !w.missing.is_empty() {
+            std.sys.Stdio.eprintln("Error: MCP servers not ready: ${std.text.join(w.missing, ", ")}")
+            w.refused = true
+        }
+    }
+    if last.expired { std.sys.Stdio.eprintln("Error: --max-time reached before the run ended; unfinished holding jobs were cancelled.") }
+    let capped = last.capped && !w.refused
+    let failure = if w.refused || capped || last.signalled { "" } else { failure_of(last.answer) }
+    let answered = failure.is_empty() && !w.refused && !last.expired && !capped
+    let no_result = false
+    if answered {
+        if job.schema && !last.signalled { no_result = !show_result(last.result, job.json) }
+        if !job.json { if last.answer is .Some(m) {
+            // An error that did not end the turn.
+            if m.error is .Some(e) && m.stop != .Error && m.stop != .Aborted { std.sys.Stdio.eprintln(sanitize(e)) }
+            if !job.schema { show_answer(m, job.thoughts) }
+        } }
+    }
+    let lost = close()
+    if lost is .Some(why) { std.sys.Stdio.eprintln("Session persistence is still failing at shutdown: ${single_line(why)}. The session transcript is not durable; unsaved entries are lost.") }
+    if !failure.is_empty() && !job.json { std.sys.Stdio.eprintln(failure) }
+    if no_result { return 4 }
+    if !failure.is_empty() || lost is .Some(_) || w.refused || command_failed || last.expired { return 1 }
+    if capped { 3 } else { 0 }
+}
+
+/// Why the last answer is a failure, or empty.
+priv fn failure_of(answer: Option<omp.core.Message>) -> str {
+    let .Some(m) = answer else { return "" }
+    if m.stop != .Error && m.stop != .Aborted { return "" }
+    let why = m.error.clone() ?? ""
+    if why == SILENT_ABORT { return "" }
+    if why.is_empty() { "Request ${m.stop.name()}" } else { sanitize(why) }
+}
