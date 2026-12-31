@@ -663,3 +663,190 @@
 - [ ] APP-540 (P2) After an update that changed a default, only users with an own value are asked: keep `Your setting` or take the new default; the answer is not asked again. packages/coding-agent/src/modes/default-changes.ts:1, packages/coding-agent/src/ui/setup/scenes/changed-default.tsx:52
 - [ ] APP-541 (P2) Users who took over configuration from other agents are asked once per tool whether to keep it as links, copies or not at all; conflicts and what cannot be kept are named. packages/coding-agent/src/modes/foreign-config-migration.ts:1, packages/coding-agent/src/modes/foreign-config-migration.ts:452
 
+### Terminal title and status reports
+
+- [ ] APP-542 (P1) The terminal title reads `π > <label>` when idle, `π <spinner> <label>` while working and `π ! <label>` while waiting on the user; the label is the session name, else the folder; `tui.titleState` off gives `π: <label>`. packages/coding-agent/src/utils/title-generator.ts:970
+- [ ] APP-543 (P1) Titles made by the model or a user lose their control characters before they reach the terminal. packages/coding-agent/src/utils/title-generator.ts:659
+- [ ] APP-544 (P1) A completion notification says `Complete` (`completion.notify`, default on), a question `Waiting for input` (`ask.notify`, default on); the error one `Stopped with error` is off by default (`error.notify`). packages/coding-agent/src/modes/controllers/event-controller.ts:3984, packages/coding-agent/src/tools/ask.ts:522, packages/coding-agent/src/modes/settings.ts:1956
+- [ ] APP-545 (P2) Title spinner styles are `centered` (default), `braille`, `pulse`, `dots`, `line`, each one column wide; under WSL, in VS Code and with `tui.spinnerInterval` 0 the working sign is a still `:`. packages/coding-agent/src/utils/title-generator.ts:877, packages/coding-agent/src/utils/title-generator.ts:885
+- [ ] APP-546 (P2) `tui.titlePrefix` goes before the title with a space; a title set by an extension is shown as it is until the session is renamed or the extension sets an empty one. packages/coding-agent/src/utils/title-generator.ts:844, packages/coding-agent/src/utils/title-generator.ts:1017
+- [ ] APP-547 (P2) After teardown started, no late timer writes a title or restarts the spinner. packages/coding-agent/src/utils/title-generator.ts:922
+- [ ] APP-548 (P2) In a Tern terminal the title is the session name (else `omp`), with ` · #<n>` for the branch's pull request. packages/coding-agent/src/utils/title-generator.ts:1007
+- [ ] APP-549 (P2) The run state is reported as OSC 7501 (`terminal.programStatus`, default on): idle, working, blocked (permission or question), done, error, with a message of at most 2048 bytes; it is removed on exit and when switched off. packages/coding-agent/src/utils/run-status.ts:52, packages/coding-agent/src/utils/run-status.ts:301
+- [ ] APP-550 (P2) Running background jobs are reported as child records `jobs/<id>`, at most 32, with title (192 bytes) and progress; an ended job's record is removed. packages/coding-agent/src/utils/run-status.ts:58, packages/coding-agent/src/utils/run-status.ts:187
+- [ ] APP-551 (P2) Dialogs the user opened (a paste, a command) do not report the run as blocked; those the agent opened do. packages/coding-agent/src/utils/run-status.ts:27
+- [ ] APP-552 (P2) User messages carry OSC 133 prompt marks, except while a confirmed OSC 7501 receiver holds a working or blocked record. packages/coding-agent/src/utils/run-status.ts:216
+- [ ] APP-553 (P2) A bash console that waits for typed input reports blocked and notifies `Console waiting for input` (`pty.notify`), unless the user typed there a moment ago. packages/coding-agent/src/tools/bash-interactive.ts:75
+- [ ] APP-554 (P3) In Tern the session file is told as user variable `omp_session_file` and the folder as OSC 7. packages/coding-agent/src/utils/title-generator.ts:767, packages/coding-agent/src/utils/title-generator.ts:809
+- [ ] APP-555 (P3) In Warp (`WARP_CLI_AGENT_PROTOCOL_VERSION` 1 or more) stop, failure, approval and question events go out as OSC 777 `warp://cli-agent` JSON, wrapped for tmux, with query and reply cut to 200 characters. packages/coding-agent/src/modes/warp-events.ts:10, packages/coding-agent/test/modes/warp-events.test.ts:1
+
+### First frame and shutdown
+
+- [ ] APP-556 (P1) The composer is drawn before the program finished loading, from settings, theme, terminal background and status bar remembered in `cache/composer.db` of the agent folder; a missing or damaged cache only loses the preview. packages/coding-agent/src/modes/interactive/startup-cache.ts:1, packages/coding-agent/src/modes/interactive/startup-cache.ts:190
+- [ ] APP-557 (P1) In that first frame Ctrl+C clears the draft, then exits with code 130, and Ctrl+D leaves; keys and pastes typed there reach the real composer. packages/coding-agent/src/modes/startup-composer.ts:129, packages/coding-agent/src/modes/interactive/frame.tsx:578
+- [ ] APP-558 (P1) Shutdown saves the draft (an empty one clears the stored draft), then ends the session, once, however often it is asked for. packages/coding-agent/src/modes/session-teardown.ts:1, packages/coding-agent/src/modes/session-teardown.ts:24
+- [ ] APP-559 (P2) The preview is redrawn with the real settings once they load; command line config overlays that change a first-frame setting skip the cached one. packages/coding-agent/src/modes/startup-frame.ts:78, packages/coding-agent/src/modes/startup-composer.ts:55
+- [ ] APP-560 (P2) A click on the previewed status bar is replayed when the session is ready. packages/coding-agent/src/modes/interactive/frame.tsx:570
+- [ ] APP-561 (P2) A store that still fails at shutdown says `Session persistence is still failing at shutdown: <detail>. The session transcript is not durable; unsaved entries are lost.` on stderr. packages/coding-agent/src/modes/persistence-failure.ts:19
+- [ ] APP-562 (P2) A session file held or changed by another process is left alone, and the session goes on in a new file whose name is told. packages/coding-agent/src/modes/persistence-failure.ts:50
+- [ ] APP-563 (P2) Resuming a session that went on in another file opens the one with the newest turn and says so. packages/coding-agent/src/modes/persistence-failure.ts:73
+
+### Status bar data
+
+- [ ] APP-564 (P1) Git facts are read again after runs and commands, at most every 5 s; a skipped read is made up later. packages/coding-agent/src/modes/interactive/status-line.ts:52, packages/coding-agent/src/modes/interactive/status-line.ts:880
+- [ ] APP-565 (P1) While a reply streams, tokens and speed refresh at most every 100 ms. packages/coding-agent/src/modes/interactive/status-line.ts:59
+- [ ] APP-566 (P1) Active time counts only time a run worked, per viewed session. packages/coding-agent/src/modes/interactive/status-line.ts:94, packages/coding-agent/src/modes/interactive/status-line.ts:156
+- [ ] APP-567 (P2) A branch's pull request is looked up at most once a minute and never for the default branch. packages/coding-agent/src/modes/interactive/status-line.ts:61, packages/coding-agent/src/modes/interactive/status-line.ts:927
+- [ ] APP-568 (P2) Account usage is fetched 1.5 s after start with a 2 s limit, again after a failed turn, and a failed fetch keeps the last value. packages/coding-agent/src/modes/interactive/status-line.ts:55, packages/coding-agent/src/modes/interactive/status-line.ts:1016, packages/coding-agent/src/modes/interactive/status-line.ts:1073
+- [ ] APP-569 (P2) The usage segment shows the active account's 5-hour, daily, 7-day or monthly windows, and purchased credits only while requests spend them. packages/coding-agent/src/modes/interactive/status-quota.ts:1, packages/coding-agent/src/modes/interactive/status-quota.ts:205
+- [ ] APP-570 (P2) The cost includes subagents and changes by itself when a tariff changes; the `cache` marker turns cold when the warm entry lapses. packages/coding-agent/src/modes/interactive/status-line.ts:574, packages/coding-agent/src/modes/interactive/status-line.ts:583
+- [ ] APP-571 (P2) Status texts from extensions keep only colours and simple styles, on one line, and cannot change the bar's own colours. packages/coding-agent/src/modes/view-model/chrome/shared.ts:19, packages/coding-agent/src/modes/view-model/chrome/shared.ts:163
+- [ ] APP-572 (P2) The composer border takes the colour of the input mode, then the Vim mode, the session accent, then the thinking level. packages/coding-agent/src/modes/interactive/border-color.ts:1
+- [ ] APP-573 (P3) An unplanned Codex usage reset can be celebrated with fireworks (`tui.codexResetFireworks`, default off). packages/coding-agent/src/modes/view-model/overlays/codex-reset-fireworks.ts:15, packages/coding-agent/src/modes/settings.ts:742
+
+### Transcript rebuild and streaming
+
+- [ ] APP-574 (P1) Resuming draws the transcript in portions of 32 messages or 8 ms, so typing works meanwhile; a replay overtaken by a newer one is dropped. packages/coding-agent/src/modes/utils/ui-helpers.ts:131, packages/coding-agent/src/modes/utils/ui-helpers.ts:350
+- [ ] APP-575 (P1) A rebuilt transcript looks as it did live: same grouping of reads, last `todo` card, turn totals, one card per job with its latest state. packages/coding-agent/src/modes/utils/ui-helpers.ts:566, packages/coding-agent/src/modes/utils/ui-helpers.ts:995
+- [ ] APP-576 (P1) Calls without a stored result show as ended with the turn's error; during a running turn they stay open and get their result. packages/coding-agent/src/modes/utils/ui-helpers.ts:871, packages/coding-agent/src/modes/utils/ui-helpers.ts:1074
+- [ ] APP-577 (P1) With `display.smoothStreaming` text appears at 30 steps a second, at least 3 characters each, catching up within about 8 steps, and never splits a character. packages/coding-agent/src/modes/controllers/streaming-reveal.ts:9
+- [ ] APP-578 (P1) Text before a tool call is shown in full before the tool's card appears. packages/coding-agent/src/modes/controllers/streaming-reveal.ts:212
+- [ ] APP-579 (P2) Streamed tool arguments are revealed at the same pace, decoded from incomplete JSON; the final arguments replace them at once. packages/coding-agent/src/modes/controllers/tool-args-reveal.ts:351, packages/coding-agent/src/modes/controllers/tool-args-reveal.ts:415
+- [ ] APP-580 (P2) Status lines with the same key replace each other while nothing else came after them. packages/coding-agent/src/modes/utils/ui-helpers.ts:366, packages/coding-agent/src/modes/utils/ui-helpers.ts:375
+- [ ] APP-581 (P2) A wait run keeps the newest 200 output lines per job. packages/coding-agent/src/modes/utils/displaceable.ts:36
+
+### Viewing a subagent
+
+- [ ] APP-582 (P1) Opening an agent shows its transcript, status and live output in the main view; input goes to it, and Esc or the return key leads back to the main session. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:78, packages/coding-agent/src/modes/controllers/session-focus-controller.ts:144
+- [ ] APP-583 (P2) A viewed agent that ends hands the view to its parent agent if that is live, else to the main session, with a message naming the state. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:195, packages/coding-agent/src/modes/controllers/session-focus-controller.ts:214
+- [ ] APP-584 (P2) Of several requests to open an agent only the newest wins, also when an earlier one had to wake its agent first. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:88
+- [ ] APP-585 (P2) Refusals: `Viewing agents is unavailable in a collab session.`, `Agent <id> runs outside this session: open its transcript in the Agent Hub.` packages/coding-agent/src/modes/controllers/session-focus-controller.ts:80
+
+### Command details: MCP, SSH, todo, local files, move
+
+- [ ] APP-586 (P1) `/mcp list` groups servers by user, project, mounted, disabled and discovered, with connection state, process id and why one was skipped or replaced; none: `No MCP servers configured.` packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:683
+- [ ] APP-587 (P1) Bare `/todo` lists the viewed session's todos, else `No todos. Use /todo append <task> to start one.` packages/coding-agent/src/modes/controllers/todo-command-controller.ts:125
+- [ ] APP-588 (P2) `/mcp add <name> [--scope project|user] [--url <url> --transport http|sse] [--token <token>] [-- <command...>]` adds without the wizard; default scope is project; errors `Use either --url or -- <command...>, not both.`, `--token requires --url (HTTP/SSE transport).` packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:236, packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:298
+- [ ] APP-589 (P2) Adding a remote server that wants a login starts the browser login; the address is shown and copied to the clipboard. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:363, packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:495
+- [ ] APP-590 (P2) `/mcp test <name>` connects anew, lists server version and tools, can be stopped with Esc, and adds a tip that fits the error. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:92, packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:809
+- [ ] APP-591 (P2) `/mcp enable` and `disable` say `Server "<name>" is already enabled.` when nothing changes; servers from other tools' files are switched in the user's own list, not in those files. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:924
+- [ ] APP-592 (P2) `/mcp unauth` removes a login (`No stored OAuth auth to remove for "<name>".`), `/mcp reauth` renews it, `/mcp reconnect` keeps the user's tool choice. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:981, packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:1070
+- [ ] APP-593 (P2) `/ssh add` checks its options: `Invalid --port value. Must be an integer between 1 and 65535.`, `--host is required. …`; default scope is project. packages/coding-agent/src/modes/controllers/ssh-command-controller.ts:134, packages/coding-agent/src/modes/controllers/ssh-command-controller.ts:186
+- [ ] APP-594 (P2) `/ssh list` shows user level, project level and discovered hosts, else `No SSH hosts configured.` packages/coding-agent/src/modes/controllers/ssh-command-controller.ts:235
+- [ ] APP-595 (P2) `/todo start`, `done`, `drop` and `rm` match a task or phase loosely by text; without text `done`, `drop` and `rm` apply to all. packages/coding-agent/src/modes/controllers/todo-command-controller.ts:234, packages/coding-agent/src/modes/controllers/todo-command-controller.ts:261
+- [ ] APP-596 (P2) `/todo edit` opens the list as Markdown in the editor, `export` and `import` use `TODO.md` by default. packages/coding-agent/src/modes/controllers/todo-command-controller.ts:26, packages/coding-agent/src/modes/controllers/todo-command-controller.ts:345
+- [ ] APP-597 (P2) After a manual change the agent is told the new list; after a removal also that it must not add the entries again. packages/coding-agent/src/modes/controllers/todo-command-controller.ts:45
+- [ ] APP-598 (P2) `/local` opens only files inside the session's local folder, also through links: `Local file not found: <url>`, `No local:// files in this session yet.`, `No editor configured. Set $VISUAL or $EDITOR environment variable.` packages/coding-agent/src/modes/local-file-editor.ts:30, packages/coding-agent/src/modes/local-file-editor.ts:106
+- [ ] APP-599 (P2) The move dialog suggests folders for `~`, absolute and relative paths; hidden folders only after a dot is typed. packages/coding-agent/src/modes/move-directory-source.ts:44, packages/coding-agent/src/modes/move-directory-source.ts:80
+- [ ] APP-600 (P2) `/skill:<name>` sends the skill as the user's message with the text behind it; an unreadable skill says `Failed to load skill: <error>`. packages/coding-agent/src/modes/skill-command.ts:96, packages/coding-agent/src/modes/skill-command.ts:212
+
+### Loop limits and conditions
+
+- [ ] APP-601 (P2) `/loop` reads a count (`10`), a duration (`10m`, `1h30m`, `10 minutes`) or none; errors `Loop count must be a positive integer.`, `Loop duration must be positive.`, `Loop duration unit must be seconds, minutes, or hours.` packages/coding-agent/src/modes/loop-limit.ts:80, packages/coding-agent/src/modes/loop-limit.ts:147
+- [ ] APP-602 (P2) `--while '<cmd>'` goes on while the command succeeds, `--until` while it fails; both at once: `Use only one of --while or --until.` packages/coding-agent/src/modes/loop-limit.ts:35, packages/coding-agent/src/modes/loop-limit.ts:128
+- [ ] APP-603 (P2) Exit code 0 and 1 answer the condition; any other code, no code or a timeout (`loop.conditionTimeoutMs`, 30 s) ends loop mode and shows the reason. packages/coding-agent/src/modes/loop-condition.ts:119, packages/coding-agent/src/modes/loop-condition.ts:145
+- [ ] APP-604 (P2) Condition commands run in a shell of their own, so a `cd` there changes nothing for the agent. packages/coding-agent/src/modes/loop-condition.ts:49
+
+### Words with a meaning in a prompt
+
+- [ ] APP-605 (P1) `ultrathink`, `orchestrate`, `workflowz`, `chillax` and `jevify` as whole words outside code and tags add a hidden notice and glow in the composer and in the sent prompt; each has its own switch. packages/coding-agent/src/modes/magic-keywords.ts:87, packages/coding-agent/src/modes/view-model/prompt/markdown-prose.ts:3
+- [ ] APP-606 (P2) `orchestrate` needs the `task` tool, `workflowz` also `eval`, `jevify` `eval`; without them the word does nothing. packages/coding-agent/src/modes/magic-keywords.ts:111, packages/coding-agent/src/modes/magic-keywords.ts:121
+- [ ] APP-607 (P2) `ultrathink` asks for the highest automatic thinking, `chillax` for the lowest effort. packages/coding-agent/src/modes/magic-keywords.ts:88, packages/coding-agent/src/modes/magic-keywords.ts:98
+- [ ] APP-608 (P2) `+500k`, `+2m` or `+1000` as a word sets a token budget for the turn; a trailing `!` makes it a hard limit. packages/coding-agent/src/modes/turn-budget.ts:1, packages/coding-agent/src/modes/turn-budget.ts:13
+
+### Suggestions while typing
+
+- [ ] APP-609 (P1) After a finished turn the active model guesses the user's next message and shows it as ghost text in the empty composer (`composer.predictions`, default on); Tab or Right takes it over, nothing is sent. packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts:70, packages/coding-agent/src/modes/settings.ts:1637
+- [ ] APP-610 (P2) The guess is dropped by a new message, another session, a draft or after 15 s without an answer (`composer.predictionTimeoutMs`, at least 1000); none is made while a subagent is viewed. packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts:173, packages/coding-agent/src/modes/settings.ts:1667
+- [ ] APP-611 (P2) `composer.predictionAlternatives` asks for up to four guesses and shows the first that fits what is typed. packages/coding-agent/src/modes/settings.ts:1651
+- [ ] APP-612 (P2) The last guess comes back after a resume without a new request, and its cost is recorded in the session. packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts:101, packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts:318
+- [ ] APP-613 (P2) An empty composer hints `←← to see <n> running agents` and, before the first message, the key for thinking effort; a hint stops after three uses of its key. packages/coding-agent/src/modes/view-model/prompt/composer-hints.ts:39
+- [ ] APP-614 (P2) Pasted paths are recognised plain, quoted, shell-escaped or as `file://`, several at once. packages/coding-agent/src/modes/view-model/prompt/custom-editor.ts:132
+- [ ] APP-615 (P2) Removing an image marker from the draft drops that image, and the rest are renumbered from 1. packages/coding-agent/src/modes/view-model/prompt/composer-attachments.ts:51
+- [ ] APP-616 (P3) macOS spelling help gives up on an answer after 2 s and switches itself off after a failure. packages/coding-agent/src/modes/view-model/prompt/macos-spelling.ts:61, packages/coding-agent/src/modes/view-model/prompt/macos-spelling.ts:360
+
+### Side work: /tan, /omfg, /cleanse
+
+- [ ] APP-617 (P2) `/tan <work>` runs a copy of the conversation in the background under a short model-made name (at most 32 characters, 30 s, else a random one) and reports back when done. packages/coding-agent/src/modes/controllers/tan-command-controller.ts:39, packages/coding-agent/src/modes/controllers/tan-command-controller.ts:526
+- [ ] APP-618 (P2) Refusals: `Usage: /tan <work>`, `No active model available for /tan.`, `Background jobs are disabled; enable async jobs to use /tan.`, `/tan requires a persisted session.` packages/coding-agent/src/modes/controllers/tan-command-controller.ts:147
+- [ ] APP-619 (P2) A finished `/tan` agent stays in the agent hub; its costs count only its own work, and its report opens as `agent://<id>`. packages/coding-agent/src/modes/controllers/tan-command-controller.ts:101, packages/coding-agent/src/modes/controllers/tan-command-controller.ts:254, packages/coding-agent/src/modes/controllers/tan-command-controller.ts:487
+- [ ] APP-620 (P2) `/omfg <complaint>` lets the model write a rule against what went wrong, tests it on earlier replies, tries at most 3 times and then offers project, global or `Amend with feedback…`. packages/coding-agent/src/modes/controllers/omfg-controller.ts:37, packages/coding-agent/src/modes/controllers/omfg-controller.ts:224
+- [ ] APP-621 (P2) A rule that matched nothing asks `Couldn't confirm this rule matches the conversation. Save anyway?`; an existing file asks `Overwrite TTSR rule?`. packages/coding-agent/src/modes/controllers/omfg-controller.ts:115, packages/coding-agent/src/modes/controllers/omfg-controller.ts:254
+- [ ] APP-622 (P2) A saved rule works at once in the running session. packages/coding-agent/src/modes/controllers/omfg-controller.ts:267
+- [ ] APP-623 (P2) `/cleanse [request] [--all] [--tests] [-n <agents>] [-m <model>]` offers the project's checkers or an own request and runs one at a time; Esc stops a run, then closes the panel. packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts:28, packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts:40
+
+### Side answers while the agent works
+
+- [ ] APP-624 (P2) With `steeringTarget: aside` (default `steer`) a message sent during a run is answered at once in its own card; Enter twice sends it to the agent directly. packages/coding-agent/src/modes/settings.ts:1280, packages/coding-agent/src/modes/controllers/btw-controller.ts:783
+- [ ] APP-625 (P2) If the side answer finds the message matters for the work, it steers the agent with it; if the run ends first, the agent gets the message as the user's own. packages/coding-agent/src/modes/controllers/btw-controller.ts:854, packages/coding-agent/src/modes/controllers/btw-controller.ts:1390
+- [ ] APP-626 (P2) Aside cards fold when the final reply arrives or a question opens, and in long runs after 4 more turns and 2 minutes; one the user opened stays open. packages/coding-agent/src/modes/controllers/btw-controller.ts:116, packages/coding-agent/src/modes/controllers/btw-controller.ts:873, packages/coding-agent/src/modes/controllers/btw-controller.ts:880
+- [ ] APP-627 (P2) `/btw` may offer a drafted message for the main session (`btw.inject`, default on); it is sent once per answer, and a failed send stays ready for another try. packages/coding-agent/src/modes/controllers/btw-controller.ts:584, packages/coding-agent/src/modes/controllers/btw-controller.ts:1376
+- [ ] APP-628 (P2) Branching a side answer into the chat is refused with the reason, for example `a turn is still running` or `only main-session answers can be branched`. packages/coding-agent/src/modes/controllers/btw-controller.ts:460
+- [ ] APP-629 (P2) A session change waits until side answers are saved; if that fails the change stops and the unsaved answer is shown. packages/coding-agent/src/modes/controllers/btw-controller.ts:1670
+- [ ] APP-630 (P2) An answer for a session out of view says `/btw answer ready in <agent>`. packages/coding-agent/src/modes/controllers/btw-controller.ts:2209
+
+### Dialogs of extensions and questions
+
+- [ ] APP-631 (P1) One dialog at a time takes the composer's place; the next waits, and an aborted one never appears. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:213, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:2015
+- [ ] APP-632 (P1) While a question stands above the composer, sending a plain message skips it, after the notice `Sending your message skips these questions`. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:130, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:905
+- [ ] APP-633 (P2) A dialog is mirrored to collab guests; the first answer wins and closes the other. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:804
+- [ ] APP-634 (P2) Before a pay-per-use or reserved account is used it asks `Coding-plan reserve reached`; No keeps the current plan. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:379
+- [ ] APP-635 (P2) Extensions can set widgets above or below the composer, status texts, titles, own views and raw key listeners; all are taken down when the session changes. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:520, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:1846
+- [ ] APP-636 (P2) An extension that throws while drawing or listening shows `Extension <name> failed to render: <error>` and never breaks typing. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:326, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:568
+
+### Extension list
+
+- [ ] APP-637 (P2) `/extensions` lists skills, rules, tools, extension modules, MCP servers, prompts, commands, hooks and context files with their source, and says which layer set or shadowed an entry. packages/coding-agent/src/modes/components/extensions/state-manager.ts:104, packages/coding-agent/src/modes/components/extensions/dashboard-runtime.ts:48
+- [ ] APP-638 (P2) Switching an MCP server there connects or disconnects it at once, as `/mcp enable` does. packages/coding-agent/src/modes/components/extensions/mcp-runtime.ts:36
+
+### Background jobs: widgets and captions
+
+- [ ] APP-639 (P2) A background command older than 15 s with at least 3 lines gets a widget described once by the `widget` model role; from then on the numbers come from its output without the model (`async.widgets`, default on). packages/coding-agent/src/job-widgets/registry.ts:42, packages/coding-agent/src/job-widgets/registry.ts:52
+- [ ] APP-640 (P2) Until then, and when the model declines, the job shows its newest output line. packages/coding-agent/src/job-widgets/registry.ts:71, packages/coding-agent/src/job-widgets/runtime.ts:639
+- [ ] APP-641 (P2) A widget has a title (48 characters), at most 12 rules and 4 blocks of the kinds spark, bars, meter, stat, grid and text. packages/coding-agent/src/job-widgets/spec.ts:157, packages/coding-agent/src/job-widgets/spec.ts:777
+- [ ] APP-642 (P2) A description is checked against sample lines and refused when no rule matches, a field is unknown, or a total or target appears nowhere in the job; one retry with the reason, at most 3 requests per job. packages/coding-agent/src/job-widgets/spec.ts:315, packages/coding-agent/src/job-widgets/registry.ts:34
+- [ ] APP-643 (P2) After 200 lines without a match and 90 s without new data the widget is described anew. packages/coding-agent/src/job-widgets/registry.ts:36, packages/coding-agent/src/job-widgets/registry.ts:294
+- [ ] APP-644 (P2) Secrets are removed from output samples before they are sent to the model. packages/coding-agent/src/job-widgets/author.ts:49
+- [ ] APP-645 (P2) Numbers print with at most 2 decimals and `12.3k` from 10000 on, trends as `▲ 15%` or `▼ 3.2%`. packages/coding-agent/src/job-widgets/format.ts:8, packages/coding-agent/src/job-widgets/format.ts:44
+- [ ] APP-646 (P2) A long or combined shell command gets one plain sentence saying what it does (at most 200 characters); a simple one up to 60 characters gets none. packages/coding-agent/src/job-widgets/caption.ts:26, packages/coding-agent/src/job-widgets/caption.ts:33
+
+### Agent activity feed
+
+- [ ] APP-647 (P2) The feed reads the last 256 KB of each agent's transcript, then only what is new; a rewritten file is read anew; at most 256 entries per agent stay. packages/coding-agent/src/activity/index.ts:56, packages/coding-agent/src/activity/index.ts:59, packages/coding-agent/src/activity/index.ts:442
+- [ ] APP-648 (P2) An entry names the call by its intent, else by a short text such as `Read resource`, `Search text`, `Run command`. packages/coding-agent/src/modes/view-model/overlays/agent-activity.ts:52, packages/coding-agent/src/modes/view-model/overlays/agent-activity.ts:96
+
+### Fleet: threads, receipts, tangents, tray
+
+- [ ] APP-649 (P2) A background agent or job that settles leaves a receipt in the main transcript with its result and edit totals, kept in the session file as `fleet-receipt`; `/tan` agents get a card of their own instead. packages/coding-agent/src/modes/fleet-threads.ts:655, packages/coding-agent/src/ui/fleet/types.ts:63
+- [ ] APP-650 (P2) An agent or job unfolds inside the transcript as a thread with View, Stop turn, Kill and Fold; a job's console follows its output twice a second. packages/coding-agent/src/ui/fleet/thread.tsx:48, packages/coding-agent/src/modes/fleet-threads.ts:58
+- [ ] APP-651 (P2) `agent://<id>` and `proc://<id>` in replies become chips with the item's state that open it; inside links, code with more text, and longer addresses they stay text. packages/coding-agent/src/modes/fleet-threads.ts:173, packages/coding-agent/src/modes/fleet-threads.ts:185
+- [ ] APP-652 (P2) A `/tan` card shows about three lines of what the agent writes; at most 2 running cards stay open; one can be talked to from the composer, and Esc returns to the main agent. packages/coding-agent/src/modes/tangents.ts:31, packages/coding-agent/src/modes/tangents.ts:250
+- [ ] APP-653 (P3) In a terminal with a tray, agents show as cards over the composer: failed first, then running, then done; finished ones join into `<n> done`. packages/coding-agent/src/modes/tray.ts:1031, packages/coding-agent/src/modes/tray.ts:1085
+- [ ] APP-654 (P3) A tray card offers open, steer, change model, stop, kill, retry and dismiss; stop ends only the current turn, kill ends the agent, retry tells the new run why the last failed. packages/coding-agent/src/modes/tray.ts:1481
+- [ ] APP-655 (P3) The Tape shows what each agent and job did over time, at most 400 spans each, with the live edge moving every second. packages/coding-agent/src/modes/tray.ts:79, packages/coding-agent/src/modes/tray.ts:1256
+
+### Live voice
+
+- [ ] APP-656 (P3) `/live` runs a voice call that hands coding requests to the agent and speaks its answers; the same command ends it; a second start says `A live session is already active`. packages/coding-agent/src/modes/controllers/live-command-controller.ts:92, packages/coding-agent/src/modes/controllers/live-command-controller.ts:165
+- [ ] APP-657 (P3) `live.provider: auto` takes a Codex login, else a Stencil account; without either it names both logins; `live.endpoint` uses an own server and gets only its own key. packages/coding-agent/src/live/transport.ts:79, packages/coding-agent/src/live/transport.ts:291
+- [ ] APP-658 (P3) The call starts with up to 10 earlier turns (4000 characters), and each request to the agent carries up to 12 spoken turns (2000 characters). packages/coding-agent/src/live/controller.ts:61, packages/coding-agent/src/live/controller.ts:64
+- [ ] APP-659 (P3) Speaking over the voice cuts it off, and only the part that was heard is kept in the transcript. packages/coding-agent/src/live/controller.ts:906
+- [ ] APP-660 (P3) A request spoken during a run steers it; its answer is spoken once, and the newest answer covers older open requests. packages/coding-agent/src/live/controller.ts:950, packages/coding-agent/src/live/controller.ts:1209
+- [ ] APP-661 (P3) Microphone, speaker and voice model can change during a call, which reconnects with the conversation so far (40 turns, 12000 characters). packages/coding-agent/src/live/controller.ts:70, packages/coding-agent/src/live/controller.ts:470
+- [ ] APP-662 (P3) Audio of a remote Tern viewer that goes away moves to this machine, or the call ends with the reason. packages/coding-agent/src/live/controller.ts:715
+- [ ] APP-663 (P3) A call without speech or work ends after `live.idleStopMinutes` (10; 0 never): `Live call ended after <n> minutes without speech or agent work`. packages/coding-agent/src/live/settings.ts:210, packages/coding-agent/src/modes/controllers/live-command-controller.ts:420
+- [ ] APP-664 (P3) A refused Stencil call says why by status: sign-in, no pass, account not served, too many calls, busy. packages/coding-agent/src/live/public-protocol.ts:113
+- [ ] APP-665 (P3) An unknown voice lists the available ones: `Live voice "<name>" is not available. Account picker voices: …`. packages/coding-agent/src/live/voices.ts:64
+- [ ] APP-666 (P3) Grok Voice calls carry Opus audio over their own socket and use only this machine's microphone and speaker. packages/coding-agent/src/live/voice-protocol.ts:53, packages/coding-agent/src/live/controller.ts:57
+
+### Spotlight experiment
+
+- [ ] APP-667 (P3) `spotlight.experiment.enabled` (default off) shortens tool results to the lines ranked as relevant and shows every cut with the line range to read. packages/coding-agent/src/spotlight/settings.ts:14, packages/coding-agent/src/spotlight/shape/shape.ts:430
+- [ ] APP-668 (P3) Results over 3900 characters are cut to about 3000 (searches over 2600 to 2000); a cut that saves under 100 tokens (reads 250) is dropped. packages/coding-agent/src/spotlight/shape/shape.ts:115, packages/coding-agent/src/spotlight/shape/shape.ts:148
+- [ ] APP-669 (P3) Long source files show as an outline with folded bodies, long documents as headings with the best sections, test runs as failures plus summary, data dumps in a compact lossless form. packages/coding-agent/src/spotlight/shape/outline.ts:1, packages/coding-agent/src/spotlight/shape/docs.ts:1, packages/coding-agent/src/spotlight/shape/test-runs.ts:1, packages/coding-agent/src/spotlight/shape/compact.ts:1
+- [ ] APP-670 (P3) Lines still in the model's context collapse to a marker from 4 in a row; asking again for hidden lines shows them whole. packages/coding-agent/src/spotlight/shape/shape.ts:104, packages/coding-agent/src/spotlight/shape/shape.ts:121
+- [ ] APP-671 (P3) Instruction files, `agent://`, `local://`, `skill://` and `rule://` reads, and single pull requests or issues are shown whole the first time. packages/coding-agent/src/spotlight/shape/shape.ts:199, packages/coding-agent/src/spotlight/shape/shape.ts:206
+- [ ] APP-672 (P3) The full output is saved and named in the result, and every shaped result is written to the session as `spotlight:shape`; a failure in shaping leaves the result unchanged. packages/coding-agent/src/spotlight/index.ts:289, packages/coding-agent/src/spotlight/index.ts:177
+- [ ] APP-673 (P3) Without a Stencil login, or when the account is refused, one warning is shown and fixed rules cut instead; a refusal holds 6 hours, one about payment is rechecked every minute. packages/coding-agent/src/spotlight/session.ts:74, packages/coding-agent/src/spotlight/client.ts:15, packages/coding-agent/src/spotlight/client.ts:21
+- [ ] APP-674 (P3) 5 % of cuts are withheld at random and 15 % are made without ranking, to compare results. packages/coding-agent/src/spotlight/settings.ts:40, packages/coding-agent/src/spotlight/settings.ts:52
+
