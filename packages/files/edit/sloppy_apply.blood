@@ -1,0 +1,407 @@
+/// Applies the operations of one file in `sloppy` mode. An operation that fails is rejected alone, and the others still apply.
+namespace omp.files.edit
+
+/// Leads a payload that did not parse, so that the model sends it whole again.
+pub const PARSE_FAILURE_NOTICE: str = "No operations were applied — the payload did not parse; re-send the full corrected payload."
+/// Leads the rejected operations of a file when others of the payload applied.
+pub const PARTIAL_NOTICE: str = "Rejected the operations below; the payload's other operations were applied. Re-send only the rejected operations — the applied ones are already in place."
+
+/// What an apply is for: the real one, the last preview of complete arguments, or a preview while they arrive.
+@derive(Copy, Eq)
+pub enum Pass { Stage, Preview, Streaming }
+
+/// How often this payload has changed nothing in a row, this time included.
+@derive(Copy)
+pub struct Repeats { pub count: u64 = 1, pub stop: bool = false }
+
+pub struct Applied {
+    /// The new text, or nothing when no operation changed it.
+    pub text: Option<str> = .None
+    pub notes: Vec<str> = []
+    /// Why operations were rejected.
+    pub rejected: Option<EditError> = .None
+    /// An operation turned out to change nothing, which counts as a repeat of the payload.
+    pub idle: bool = false
+}
+
+/// A change of bytes `from..to`, wanted by one operation.
+@derive(Eq)
+priv struct Splice { from: u64, to: u64, text: str, number: u64 }
+
+/// What applies to every operation of one file.
+priv struct Job { path: str, pass: Pass, repeats: Repeats }
+
+priv struct Numbered { number: u64, text: str }
+priv struct Rejected { number: u64, error: EditError }
+
+priv struct Plan {
+    splices: Vec<Splice> = []
+    notes: Vec<Numbered> = []
+    /// Where the last match starts, for the message about an edit that changes nothing.
+    last: u64 = 0
+    rejected: Vec<Rejected> = []
+    /// Operations whose result the file already shows.
+    applied: Vec<Numbered> = []
+    idle: bool = false
+}
+
+/// Drops the `…` at the edges of the new text that repeat open edges of the old one: they stand for nothing.
+priv fn without_edge_gaps(text: str, p: Pattern, inner: u64) -> str {
+    let out = text.clone()
+    if p.open_start {
+        let at = out.len() - js_trim_start(out).len()
+        if std.text.matches_at(out, at, GAP) {
+            let behind = at + GAP.len()
+            let end = line_to(out, behind)
+            let cut = if is_blank(out[behind..end]) { "${out[0..line_from(out, at)]}${after(out, std.num.min(end + 1, out.len()))}" } else { "${out[0..at]}${after(out, behind)}" }
+            if !is_blank(cut) { out = cut }
+        }
+    }
+    if p.open_end && std.text.count(out, GAP) > inner {
+        let end = js_trim_end(out).len()
+        if out[0..end].ends_with(GAP) {
+            let at = end - GAP.len()
+            let line = line_from(out, at)
+            let cut = out[0..at].clone()
+            if is_blank(out[line..at]) { cut = if line > 0 { out[0..line - if out[0..line].ends_with("\r\n") { 2 } else { 1 }].clone() } else { "" } }
+            if !is_blank(cut) { out = cut }
+        }
+    }
+    out
+}
+
+/// The new text with each `…` replaced by what it stood for in the file.
+priv fn render_new(text: str, m: Match, p: Pattern, number: u64) -> str fails { EditError } {
+    let new = without_edge_gaps(text, p, m.gaps.len())
+    let out = ""
+    let used: u64 = 0
+    let from: u64 = 0
+    while (try new.find_from(GAP, from)) is .Ok(at) {
+        out.push(new[from..at])
+        let behind = at + GAP.len()
+        let end = line_to(new, behind)
+        let alone = js_trim(new[line_from(new, at)..end]) == GAP
+        if used >= m.gaps.len() {
+            if alone { fail match_error("Operation $number: the new side has a whole-line $GAP with no old-side gap to re-emit. Spell out the elided lines or include a matching gap on the old side.") }
+            out.push(GAP)
+        } else if m.gaps[used].contains("\n") && !alone && !is_blank(new[behind..end]) { out.push(GAP) }
+        else {
+            out.push(m.gaps[used])
+            used += 1
+        }
+        from = behind
+    }
+    out.push(new[from..new.len()])
+    out
+}
+
+/// A deletion that leaves only blanks of its lines takes the lines whole.
+priv fn whole_lines(content: str, from: u64, to: u64) -> (u64, u64) {
+    let first = line_from(content, from)
+    let last = line_to(content, to)
+    if indent_len(content[first..from]) != from - first || indent_len(content[to..last]) != last - to { return (from, to) }
+    (first, std.num.min(last + 1, content.len()))
+}
+
+priv fn no_change(job: Job, number: Option<u64>, matches: Option<u64>, content: str, at: u64) -> EditError {
+    let base = "Edits to ${job.path} made no change."
+    if number is .Some(n) {
+        base = "Operation $n makes no change to ${job.path}."
+        if matches is .Some(m) { base = "Operation $n (@@:repn) matched $m occurrences but all make no change to ${job.path}." }
+    }
+    if job.repeats.stop { base = "STOP: identical no-op repeated ${job.repeats.count} times for ${job.path}. Re-read current code and send a changed payload, or move on." }
+    if job.pass == .Streaming { return rejected("no_change", base) }
+    rejected("no_change", "$base\nYour rewrite normalized to text identical to these lines. Indentation-only changes are applied verbatim; adjust the authored @@:rep if another whitespace change was intended.\nCurrent file content near the closest match (no re-read needed):\n${numbered_lines(content, at)}")
+}
+
+/// Where inserted lines go: before the first matched line, or after the last one and ahead of its line end.
+priv fn insertion_point(content: str, m: Match, action: Action) -> u64 {
+    if action == .Before { return line_from(content, m.from) }
+    if m.to > 0 && content.byte(m.to - 1) == '\n' { m.to - 1 } else { line_to(content, m.to) }
+}
+
+/// Says that the file already shows this edit: its old text is gone and its new text stands there once.
+priv fn already_applied(h: Hay, op: Operation, number: u64, path: str) -> Option<str> {
+    if op.action != .Replace || op.all || op.delete || op.find.contains(GAP) || op.text.contains(GAP) { return .None }
+    let new = Norm.of(op.text).text.clone()
+    let old = Norm.of(op.find).text.clone()
+    if new.len() < 12 || !has_word(new) || old.contains(new) || h.norm.text.contains(old) { return .None }
+    let spots = spots_of(h.norm.text, new)
+    if spots.len() != 1 { return .None }
+    let line = line_number(h.content, h.norm.start(spots[0].from, 0))
+    .Some("Operation $number is already applied: its old text is not in $path, and its new text is, at line $line. Nothing changed for it.")
+}
+
+/// Whether every row starts with a space or `mark`, and whether one starts with `mark`.
+priv fn diff_shape(text: str, mark: u8) -> (bool, bool) {
+    let marked = false
+    for row in text.split("\n") {
+        if row.is_empty() || row.byte(0) == ' ' { continue }
+        if row.byte(0) != mark { return (false, false) }
+        marked = true
+    }
+    (true, marked)
+}
+
+priv fn without_marks(text: str) -> str { std.text.join(text.split("\n").map({ r => if r.is_empty() { "" } else { after(r, std.text.decode_char(r, 0).len) } }), "\n") }
+
+/// The operation without the marks of a unified diff, when it is shaped like a hunk.
+priv fn unmarked(op: Operation) -> Option<Operation> {
+    if op.action != .Replace { return .None }
+    let (old_fits, old_marked) = diff_shape(op.find, '-')
+    let (new_fits, new_marked) = if op.delete { (true, false) } else { diff_shape(op.text, '+') }
+    if !old_fits || !new_fits || !(old_marked || new_marked) { return .None }
+    let find = without_marks(op.find)
+    if is_blank(find) { return .None }
+    .Some(Operation { find, text: if op.delete { "" } else { without_marks(op.text) }, all: op.all, delete: op.delete })
+}
+
+/// Locates the operations at `indices` in one text and plans their changes.
+priv fn plan_operations(content: str, ops: Vec<Operation>, indices: Vec<u64>, job: Job, written: Vec<Span>) -> Plan {
+    let h = Hay.of(content, job.pass == .Streaming, written)
+    let plan = Plan {}
+    for index in indices {
+        let number = index + 1
+        let op = ops[index].clone()
+        let located = try locate_operation(h, op, number, job.path)
+        let exact = match located { .Ok((_, found)) => found.all({ m => !m.fuzzy }), .Err(_) => false }
+        if !exact {
+            if unmarked(op) is .Some(bare) {
+                let retry = try locate_operation(h, bare, number, job.path)
+                if retry is .Ok(_) {
+                    op = bare.clone()
+                    located = move retry
+                }
+            }
+        }
+        match located {
+            .Ok((pattern, found)) => {
+                let kept = plan.splices.len()
+                let last = plan.last
+                if (try plan_one(h, op, number, pattern, found, job, mut plan)) is .Err(error) {
+                    plan.splices.truncate(kept)
+                    plan.last = last
+                    plan.rejected.push(Rejected { number, error: error.clone() })
+                }
+            },
+            .Err(error) => match already_applied(h, op, number, job.path) {
+                .Some(text) => plan.applied.push(Numbered { number, text }),
+                .None => plan.rejected.push(Rejected { number, error }),
+            },
+        }
+    }
+    plan
+}
+
+/// Where a replacement starts. New text that states an indentation replaces the line's own instead of adding to it.
+priv fn replacement_start(content: str, op: Operation, p: Pattern, m: Match, new: str) -> u64 {
+    if indent_len(new) == 0 || p.open_start { return m.from }
+    let line = line_from(content, m.from)
+    if indent_len(content[line..m.from]) != m.from - line { return m.from }
+    if indent_len(op.find) == 0 || indent_len(content[m.from..m.to]) == 0 { line } else { m.from }
+}
+
+priv fn plan_one(h: Hay, op: Operation, number: u64, p: Pattern, found: Vec<Match>, job: Job, mut plan: Plan) fails { EditError } {
+    let content = h.content
+    let stage = job.pass == .Stage
+    let changes: u64 = 0
+    let deleted: u64 = 0
+    // Lines a deletion cut inside, and lines a replacement rewrote in part.
+    let trimmed: Vec<str> = []
+    let partial: Vec<str> = []
+    let order = found.clone()
+    if op.all { order.reverse() }
+    for m in order {
+        plan.last = m.from
+        if op.action != .Replace {
+            let at = insertion_point(content, m, op.action)
+            let body = op.text[0..op.text.len() - 1]
+            plan.splices.push(Splice { from: at, to: at, text: if op.action == .Before { "$body\n" } else { "\n$body" }, number })
+            changes += 1
+            continue
+        }
+        let new = if !m.literal && op.text.contains(GAP) { render_new(op.text, m, p, number)? } else { op.text.clone() }
+        let (from, to) = if op.delete { whole_lines(content, m.from, m.to) } else { (replacement_start(content, op, p, m, new), m.to) }
+        // New text that restates the old asks for no change, also where the file spells it differently.
+        if (!op.delete && op.text == op.find) || content[from..to] == new { continue }
+        plan.splices.push(Splice { from, to, text: new, number })
+        changes += 1
+        if !stage { continue }
+        if op.delete {
+            if (from == 0 || content.byte(from - 1) == '\n') && (to == content.len() || content.byte(to - 1) == '\n') { deleted += count_newlines(content[m.from..m.to], m.to - m.from) + 1 }
+            else { trimmed.push("${line_number(content, from)}") }
+        } else if !op.all && !covers_lines(content, m.from, m.to) { partial.push("${line_number(content, m.from)}") }
+    }
+    if deleted > 0 { plan.notes.push(Numbered { number, text: "Note: operation $number deleted $deleted line(s)." }) }
+    if !trimmed.is_empty() {
+        plan.notes.push(Numbered { number, text: "Note: operation $number matched only part of line ${std.text.join(trimmed, ", ")}, so it deleted that text and kept the rest of the line." })
+    }
+    if changes == 0 {
+        plan.idle = true
+        fail no_change(job, .Some(number), if op.all { .Some(found.len()) } else { .None }, content, order[0].from)
+    }
+    if !partial.is_empty() {
+        plan.notes.push(Numbered { number, text: "Note: operation $number replaced only part of line ${std.text.join(partial, ", ")}; the rest of that line is unchanged." })
+    }
+    if stage {
+        if order.find_index({ m => m.fuzzy }) is .Some(i) {
+            let m = order[i]
+            plan.notes.push(Numbered { number, text: "Note: operation $number matched line ${line_number(content, m.from)} only approximately; the file read ${shown_fragment(content[m.from..m.to])}, not the Find's text." })
+        }
+    }
+}
+
+/// A deletion around another change: the change then replaces the deleted span.
+priv fn absorbed(content: str, outer: Splice, inner: Splice) -> Option<Splice> {
+    if !outer.text.is_empty() || inner.text.is_empty() || inner.from < outer.from || inner.to > outer.to { return .None }
+    let ended = outer.to > 0 && content.byte(outer.to - 1) == '\n' && !inner.text.ends_with("\n")
+    .Some(Splice { from: outer.from, to: outer.to, text: if ended { "${inner.text}\n" } else { inner.text.clone() }, number: inner.number })
+}
+
+/// One change that stands for two overlapping ones, when they agree.
+priv fn reconciled(content: str, a: Splice, b: Splice, absorb: bool) -> Option<Splice> {
+    if absorb {
+        if absorbed(content, a, b) is .Some(s) { return .Some(s) }
+        if absorbed(content, b, a) is .Some(s) { return .Some(s) }
+    }
+    let from = std.num.min(a.from, b.from)
+    let to = std.num.max(a.to, b.to)
+    let first = "${content[from..a.from]}${a.text}${content[a.to..to]}"
+    if first != "${content[from..b.from]}${b.text}${content[b.to..to]}" { return .None }
+    .Some(Splice { from, to, text: first, number: a.number })
+}
+
+/// Which operation waits, and for which earlier one.
+@derive(Copy)
+priv struct Waiting { later: u64, earlier: u64 }
+
+/// Joins sorted changes into separate ones. The first two operations that overlap without agreeing come back as a pair.
+priv fn merge_splices(content: str, all: Vec<Splice>, waiting: Vec<Waiting>) -> Result<Vec<Splice>, Waiting> {
+    let out: Vec<Splice> = []
+    for now in all {
+        if waiting.any({ w => w.later == now.number }) { continue }
+        if out.is_empty() {
+            out.push(now.clone())
+            continue
+        }
+        let before = out[out.len() - 1].clone()
+        if now.from >= before.to && !(now.from == before.from && now.to == now.from && before.to == before.from) {
+            out.push(now.clone())
+            continue
+        }
+        // An operation with several changes is not one replacement a deletion can absorb.
+        let single = all.count({ s => s.number == before.number }) == 1 && all.count({ s => s.number == now.number }) == 1
+        if reconciled(content, before, now, single) is .Some(s) { out[out.len() - 1] = s.clone() }
+        else if before.number != now.number { return .Err(Waiting { later: std.num.max(before.number, now.number), earlier: std.num.min(before.number, now.number) }) }
+    }
+    .Ok(out)
+}
+
+/// Joins messages, each once, under the class of the first.
+pub fn join_errors(errors: Vec<EditError>) -> Option<EditError> {
+    if errors.is_empty() { return .None }
+    let messages: Vec<str> = []
+    for e in errors { if !messages.contains(e.message) { messages.push(e.message.clone()) } }
+    .Some(EditError { kind: errors[0].kind.clone(), message: std.text.join(messages, "\n\n") })
+}
+
+priv fn overlap_note(w: Waiting) -> str {
+    "Note: operation ${w.later} overlaps operation ${w.earlier}, so it was located in the file as operation ${w.earlier} left it."
+}
+
+/// Puts the note about an overlap before the failure of an operation that waited.
+priv fn with_overlap(error: EditError, number: u64, waited: Vec<Waiting>) -> EditError {
+    match waited.find({ w => w.later == number }) {
+        .Some(w) => EditError { kind: if is_rejection(error) { error.kind.clone() } else { "no_match" }, message: "${overlap_note(w)}\n${error.message}" },
+        .None => error.clone(),
+    }
+}
+
+/// Only named checks keep their class once a message is rewritten.
+priv fn is_rejection(e: EditError) -> bool { e.kind == "no_change" || e.kind == "file_not_found" }
+
+priv struct Report { number: u64, error: EditError, waited: Vec<Waiting> }
+
+/// Applies changes that do not overlap and moves the spans written before along with them.
+priv fn splice_all(mut text: str, all: Vec<Splice>, mut written: Vec<Span>) {
+    let out = ""
+    let from: u64 = 0
+    let moved: Vec<Span> = []
+    for w in written {
+        let shift: i64 = 0
+        for s in all { if s.to <= w.from { shift += s.text.len().to_i64() - (s.to - s.from).to_i64() } }
+        moved.push(Span { from: (w.from.to_i64() + shift).to_u64(), to: (w.to.to_i64() + shift).to_u64() })
+    }
+    for s in all {
+        out.push(text[from..s.from])
+        moved.push(Span { from: out.len(), to: out.len() + s.text.len() })
+        out.push(s.text)
+        from = s.to
+    }
+    out.push(text[from..text.len()])
+    text = out
+    written = moved
+}
+
+/// Applies every operation of `input` that finds its place.
+///
+/// All operations match the original text. One that overlaps an earlier one without agreeing waits and is located again in the result,
+/// so overlapping operations apply in their order. Fails only when the payload does not parse.
+pub fn apply_sloppy(content: str, input: str, path: str, pass: Pass, repeats: Repeats) -> Applied fails { EditError } {
+    let ops = parse_operations(input, path, pass == .Streaming)?
+    let job = Job { path: path.clone(), pass, repeats }
+    let text = content.clone()
+    let notes: Vec<Numbered> = []
+    let reports: Vec<Report> = []
+    let already: Vec<Numbered> = []
+    let last: Option<u64> = .None
+    let idle = false
+    let pending: Vec<u64> = Vec.from_fn(ops.len(), { i => i })
+    let waited: Vec<Waiting> = []
+    let written: Vec<Span> = []
+    while !pending.is_empty() {
+        let plan = plan_operations(text, ops, pending, job, written)
+        idle = idle || plan.idle
+        for r in plan.rejected { reports.push(Report { number: r.number, error: r.error.clone(), waited: waited.clone() }) }
+        already.append_cloned(plan.applied)
+        if last is .None { last = .Some(plan.last) }
+        plan.splices.sort_by({ a, b => a.from.cmp(b.from).then(a.to.cmp(b.to)) })
+        let waiting: Vec<Waiting> = []
+        let merged: Vec<Splice> = []
+        loop {
+            match merge_splices(text, plan.splices, waiting) {
+                .Ok(m) => {
+                    merged = m
+                    break
+                },
+                .Err(w) => waiting.push(w),
+            }
+        }
+        splice_all(mut text, merged, mut written)
+        for n in plan.notes { if !waiting.any({ w => w.later == n.number }) && !reports.any({ r => r.number == n.number }) { notes.push(n.clone()) } }
+        for w in waited {
+            if !waiting.any({ x => x.later == w.later }) && !reports.any({ r => r.number == w.later }) { notes.push(Numbered { number: w.later, text: overlap_note(w) }) }
+        }
+        waiting.sort_by({ a, b => a.later.cmp(b.later) })
+        pending = waiting.map({ w => w.later - 1 })
+        waited = waiting
+    }
+    reports.sort_by({ a, b => a.number.cmp(b.number) })
+    if text == content {
+        for n in already { reports.push(Report { number: n.number, error: rejected("no_change", n.text), waited: [] }) }
+        reports.sort_by({ a, b => a.number.cmp(b.number) })
+        let why = join_errors(reports.map({ r => with_overlap(r.error, r.number, r.waited) }))
+        if why is .None { idle = true }
+        return Applied { rejected: .Some(why ?? no_change(job, .None, .None, content, last ?? 0)), idle }
+    }
+    if pass != .Stage { return Applied { text: .Some(text), idle } }
+    // The file has changed: each failure is explained again from the text as written.
+    let errors: Vec<EditError> = []
+    for r in reports {
+        let again = plan_operations(text, ops, [r.number - 1], job, [])
+        errors.push(with_overlap(if again.rejected.is_empty() { r.error.clone() } else { again.rejected[0].error.clone() }, r.number, r.waited))
+    }
+    let lines = notes.map({ n => n.text.clone() })
+    for n in already { lines.push("Note: operation${after(n.text, 9)}") }
+    Applied { text: .Some(text), notes: lines, rejected: join_errors(errors), idle }
+}
