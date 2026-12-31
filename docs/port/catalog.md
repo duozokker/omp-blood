@@ -57,7 +57,7 @@ Paths are below upstream `packages/catalog/src`.
 - [ ] CAT-004 (P1) A `provider/x` selector whose prefix is a known provider (in the pool, a catalog provider, or a discovery provider) never falls back to substring matching or to a sibling id: `anthropic/claude-haiku-5-5` does not resolve to `claude-haiku-4-5`. packages/coding-agent/src/config/model-resolver.ts:956
 - [ ] CAT-005 (P1) A `provider/id` whose provider bundles that id but lacks it in the pool (no credentials, disabled) is not re-bound to another provider's flat id `provider/id` (e.g. OpenRouter); custom providers with no bundled models are exempt. packages/coding-agent/src/config/model-resolver.ts:830
 - [ ] CAT-006 (P1) A trailing `:<level>` sets thinking: `off minimal low medium high xhigh max persistent inherit auto`; a literal model id wins over the suffix split (`glm-4.7:max` stays a model). packages/coding-agent/src/config/model-selector.ts:47
-- [ ] CAT-007 (P1) Level names accept unambiguous prefixes of 2+ characters (`xhi`→xhigh, `med`→medium, `hi`→high); one letter never matches. packages/coding-agent/src/thinking/levels.ts:82
+- [x] CAT-007 (P1) Level names accept unambiguous prefixes of 2+ characters (`xhi`→xhigh, `med`→medium, `hi`→high); one letter never matches. packages/coding-agent/src/thinking/levels.ts:82
 - [ ] CAT-008 (P1) An invalid `:suffix` on a non-literal pattern resolves the prefix with warning `Invalid thinking level "<suffix>" in pattern "<pattern>". Using default instead.`; CLI `--model` resolution disables this fallback. packages/coding-agent/src/config/model-resolver.ts:1107
 - [ ] CAT-009 (P2) A valid `:level` is stripped before a fuzzy match is accepted (`kimi-for-coding:high` must not match `kimi-for-coding-highspeed`), except when the fuzzy hit's id itself ends in `:<level>`. packages/coding-agent/src/config/model-resolver.ts:1107
 - [ ] CAT-010 (P2) Retired effort-tier variant ids (provider-qualified or bare, incl. `X-thinking`→`X`) resolve to the collapsed logical model; for bare aliases, providers that declared the alias win. packages/coding-agent/src/config/model-resolver.ts:884
@@ -140,12 +140,12 @@ Paths are below upstream `packages/catalog/src`.
 
 ### Thinking level policy
 
-- [ ] CAT-072 (P1) A new session's level is: the default role's explicit `:level`; else the model's `thinking.defaultLevel`; else `defaultThinkingLevel` (`auto`/`persistent` settings win over the model default). packages/coding-agent/src/thinking/levels.ts:201
-- [ ] CAT-073 (P1) A requested level is clamped to the model's supported efforts; `off` on a model that requires effort becomes its lowest effort. packages/coding-agent/src/thinking/levels.ts:157
+- [x] CAT-072 (P1) A new session's level is: the default role's explicit `:level`; else the model's `thinking.defaultLevel`; else `defaultThinkingLevel` (`auto`/`persistent` settings win over the model default). packages/coding-agent/src/thinking/levels.ts:201
+- [x] CAT-073 (P1) A requested level is clamped to the model's supported efforts; `off` on a model that requires effort becomes its lowest effort. packages/coding-agent/src/thinking/levels.ts:157
 - [ ] CAT-074 (P1) Level changes are journaled as thinking-level entries (with `configured: "auto"` in auto mode), emit `thinking_level_changed`, and only persist a non-off level to `defaultThinkingLevel` when asked. packages/coding-agent/src/session/model-controls.ts:690
 - [ ] CAT-075 (P2) `auto` classifies each user turn (4 s timeout) into an effort never below `low` (unless the model has nothing higher), clamped to the model and ceiling; on failure the last or provisional level stays; `ultrathink` forces the highest. packages/coding-agent/src/session/model-controls.ts:780
 - [ ] CAT-076 (P2) `task.maxEffort`/`task.maxEffortByModel` cap automatic and agent-chosen levels (not explicit user choices); unsatisfiable: `<provider>/<id> has no supported thinking effort at or below task.maxEffort=<e>`. packages/coding-agent/src/thinking/levels.ts:497
-- [ ] CAT-077 (P2) Task `effort` `lo`/`med`/`hi` maps to the lowest, lower-middle, highest non-persistent effort; models without an effort surface keep the default. packages/coding-agent/src/thinking/levels.ts:362
+- [x] CAT-077 (P2) Task `effort` `lo`/`med`/`hi` maps to the lowest, lower-middle, highest non-persistent effort; models without an effort surface keep the default. packages/coding-agent/src/thinking/levels.ts:362
 - [ ] CAT-078 (P3) `chillax` in a prompt lowers effort to the model floor only on per-message-effort models. packages/coding-agent/src/session/model-controls.ts:850
 
 ### Model presets
@@ -297,34 +297,34 @@ Paths are below upstream `packages/catalog/src`.
 
 ### Pricing
 
-- [ ] CAT-199 (P1) Request cost is per-million rates times input, output, cacheRead and cacheWrite tokens, including orchestration tokens, with total as their sum. packages/catalog/src/models.ts:238
-- [ ] CAT-200 (P1) Long-context rates apply when input+cacheRead+cacheWrite exceeds the threshold (or equals it when marked inclusive). packages/catalog/src/models.ts:158
-- [ ] CAT-201 (P1) Pricing status is "fixed" when any rate is non-zero, else the row's free, included, variable or unknown; a missing price is never shown as free. packages/catalog/src/models.ts:140
-- [ ] CAT-202 (P2) With a TTL breakdown, 5-minute cache writes bill at the cacheWrite rate, 1-hour writes at twice the input rate and any unattributed remainder at the cacheWrite rate. packages/catalog/src/models.ts:276
-- [ ] CAT-203 (P2) A time-based schedule bills off-peak (outside the UTC weekday/minute windows) at offPeakMultiplier; dated effectiveRates select the latest card at the request time. packages/catalog/src/models.ts:180
-- [ ] CAT-204 (P2) Whether a row is peak or off-peak and the next transition within a week can be queried for display. packages/catalog/src/models.ts:203
-- [ ] CAT-205 (P2) Rule corrections apply to every upstream row: cost-patch overwrites, cost-fallback only fills an all-zero price, long-context tiers may be multipliers of the corrected base, cache-read-at-input-rate and cache-write-rate derive rates. packages/catalog/src/build.ts:178
-- [ ] CAT-206 (P2) Rule limits apply likewise: limits-patch, max-tokens fallback and ceiling, context-window floor, input modalities. packages/catalog/src/build.ts:323
+- [x] CAT-199 (P1) Request cost is per-million rates times input, output, cacheRead and cacheWrite tokens, including orchestration tokens, with total as their sum. packages/catalog/src/models.ts:238
+- [x] CAT-200 (P1) Long-context rates apply when input+cacheRead+cacheWrite exceeds the threshold (or equals it when marked inclusive). packages/catalog/src/models.ts:158
+- [x] CAT-201 (P1) Pricing status is "fixed" when any rate is non-zero, else the row's free, included, variable or unknown; a missing price is never shown as free. packages/catalog/src/models.ts:140
+- [x] CAT-202 (P2) With a TTL breakdown, 5-minute cache writes bill at the cacheWrite rate, 1-hour writes at twice the input rate and any unattributed remainder at the cacheWrite rate. packages/catalog/src/models.ts:276
+- [x] CAT-203 (P2) A time-based schedule bills off-peak (outside the UTC weekday/minute windows) at offPeakMultiplier; dated effectiveRates select the latest card at the request time. packages/catalog/src/models.ts:180
+- [x] CAT-204 (P2) Whether a row is peak or off-peak and the next transition within a week can be queried for display. packages/catalog/src/models.ts:203
+- [x] CAT-205 (P2) Rule corrections apply to every upstream row: cost-patch overwrites, cost-fallback only fills an all-zero price, long-context tiers may be multipliers of the corrected base, cache-read-at-input-rate and cache-write-rate derive rates. packages/catalog/src/build.ts:178
+- [x] CAT-206 (P2) Rule limits apply likewise: limits-patch, max-tokens fallback and ceiling, context-window floor, input modalities. packages/catalog/src/build.ts:323
 - [ ] CAT-207 (P3) Invalid schedules are rejected with `Invalid time-based-cost …` errors (duplicate effective-from, bad weekdays, negative rates). packages/catalog/src/pricing.ts:55
 
 ### Building a model record and thinking metadata
 
-- [ ] CAT-208 (P1) Every discovered, custom or overridden spec passes one builder that classifies identity, resolves thinking and compat from the rules, cleans the name and picks a tokenizer. packages/catalog/src/build.ts:464
-- [ ] CAT-209 (P1) Model identity (class, family, revision) comes from the taxonomy rules by ranked matchers (exact > bounded > namespace > prefix > glob, then token length); unmatched ids are class "unknown"; equal ties are errors. packages/catalog/src/compat/taxonomy.ts:453
-- [ ] CAT-210 (P1) Compat flags and thinking ladders are resolved from the KDL cascade; declaration and file order never break ties, and unknown directives are errors at compile time. packages/catalog/src/compat/cascade.ts:565
-- [ ] CAT-211 (P1) Effort levels are minimal, low, medium, high, xhigh, max, plus the opt-in persistent, which is never chosen automatically. packages/catalog/src/effort.ts:2
-- [ ] CAT-212 (P1) A non-reasoning model supports no efforts and any requested level resolves to none. packages/catalog/src/model-thinking.ts:71
-- [ ] CAT-213 (P1) An unsupported effort follows the model's effortMap alias when that targets a served tier unchanged, else steps down to the nearest lower tier, else up to the lowest. packages/catalog/src/model-thinking.ts:100
-- [ ] CAT-214 (P1) The wire model id is thinking.effortRouting[effort or "off"], else requestModelId, else id. packages/catalog/src/model-thinking.ts:225
+- [x] CAT-208 (P1) Every discovered, custom or overridden spec passes one builder that classifies identity, resolves thinking and compat from the rules, cleans the name and picks a tokenizer. packages/catalog/src/build.ts:464
+- [x] CAT-209 (P1) Model identity (class, family, revision) comes from the taxonomy rules by ranked matchers (exact > bounded > namespace > prefix > glob, then token length); unmatched ids are class "unknown"; equal ties are errors. packages/catalog/src/compat/taxonomy.ts:453
+- [x] CAT-210 (P1) Compat flags and thinking ladders are resolved from the KDL cascade; declaration and file order never break ties, and unknown directives are errors at compile time. packages/catalog/src/compat/cascade.ts:565
+- [x] CAT-211 (P1) Effort levels are minimal, low, medium, high, xhigh, max, plus the opt-in persistent, which is never chosen automatically. packages/catalog/src/effort.ts:2
+- [x] CAT-212 (P1) A non-reasoning model supports no efforts and any requested level resolves to none. packages/catalog/src/model-thinking.ts:71
+- [x] CAT-213 (P1) An unsupported effort follows the model's effortMap alias when that targets a served tier unchanged, else steps down to the nearest lower tier, else up to the lowest. packages/catalog/src/model-thinking.ts:100
+- [x] CAT-214 (P1) The wire model id is thinking.effortRouting[effort or "off"], else requestModelId, else id. packages/catalog/src/model-thinking.ts:225
 - [ ] CAT-215 (P1) Suffix collapse merges `-thinking`, `-low`…`-max` and reviewed variant families into one logical model with per-effort wire routing, keeping retired ids and aliases selectable. packages/catalog/src/compat/collapse.ts:1113
-- [ ] CAT-216 (P2) Persistent on a model without it uses the model's default level if served, else nothing. packages/catalog/src/model-thinking.ts:85
-- [ ] CAT-217 (P2) Asking a model for an unsupported effort explicitly fails with `Model <p>/<id> does not support thinking` or `Thinking effort <e> is not supported by <p>/<id>. Supported efforts: …`. packages/catalog/src/model-thinking.ts:152
-- [ ] CAT-218 (P2) Models with an unverified ladder send no reasoning or disable fields unless an effort was chosen. packages/catalog/src/model-thinking.ts:55
-- [ ] CAT-219 (P2) Models that require an effort default to the tier routed to their default wire id, else the lowest tier. packages/catalog/src/model-thinking.ts:252
-- [ ] CAT-220 (P2) Default Google thinking budgets are minimal 1024, low 4096, medium 8192, high 16384, xhigh 24575, max 32768; for thinkingLevel APIs max maps to HIGH and minimal to LOW when both route to one wire id. packages/catalog/src/model-thinking.ts:13
-- [ ] CAT-221 (P2) Anthropic adaptive effort has no minimal tier; it is sent as low. packages/catalog/src/model-thinking.ts:209
-- [ ] CAT-222 (P2) Host-specific behaviour is chosen by provider id or a case-insensitive substring of the base URL, so proxies with the upstream host in the path are recognised. packages/catalog/src/hosts.ts:30
-- [ ] CAT-223 (P2) OpenAI computer use is on by default only for direct api.openai.com or Azure endpoints and models of revision 5.4 or later; an explicit setting wins. packages/catalog/src/build.ts:416
+- [x] CAT-216 (P2) Persistent on a model without it uses the model's default level if served, else nothing. packages/catalog/src/model-thinking.ts:85
+- [x] CAT-217 (P2) Asking a model for an unsupported effort explicitly fails with `Model <p>/<id> does not support thinking` or `Thinking effort <e> is not supported by <p>/<id>. Supported efforts: …`. packages/catalog/src/model-thinking.ts:152
+- [x] CAT-218 (P2) Models with an unverified ladder send no reasoning or disable fields unless an effort was chosen. packages/catalog/src/model-thinking.ts:55
+- [x] CAT-219 (P2) Models that require an effort default to the tier routed to their default wire id, else the lowest tier. packages/catalog/src/model-thinking.ts:252
+- [x] CAT-220 (P2) Default Google thinking budgets are minimal 1024, low 4096, medium 8192, high 16384, xhigh 24575, max 32768; for thinkingLevel APIs max maps to HIGH and minimal to LOW when both route to one wire id. packages/catalog/src/model-thinking.ts:13
+- [x] CAT-221 (P2) Anthropic adaptive effort has no minimal tier; it is sent as low. packages/catalog/src/model-thinking.ts:209
+- [x] CAT-222 (P2) Host-specific behaviour is chosen by provider id or a case-insensitive substring of the base URL, so proxies with the upstream host in the path are recognised. packages/catalog/src/hosts.ts:30
+- [x] CAT-223 (P2) OpenAI computer use is on by default only for direct api.openai.com or Azure endpoints and models of revision 5.4 or later; an explicit setting wins. packages/catalog/src/build.ts:416
 - [ ] CAT-224 (P2) Two models are the same only if provider and id match; a gateway model pinned to a single upstream also compares the pin. packages/catalog/src/models.ts:324
 
 ### Discovery protocols
@@ -432,7 +432,7 @@ Paths are below upstream `packages/catalog/src`.
 - [ ] CAT-319 (P2) Each role has a rule-owned default model chain used when the role is unconfigured. packages/catalog/src/compat/behavior.ts:198
 - [ ] CAT-320 (P2) Rules supply quota tier and its labels, plan requirements, pricing peers and the retry-reset timezone per provider. packages/catalog/src/compat/behavior.ts:48
 - [ ] CAT-321 (P2) Endpoint type (gateway kind) of a configured or extension provider is probed from /models and a few root URLs with a 3 s limit each, cached in models.db per provider and base URL, never for disabled providers, and applied to its models. packages/coding-agent/src/config/model-registry.ts:1349
-- [ ] CAT-322 (P2) Each model gets a tokenizer by id and provider for token counting, unless its spec names one. packages/catalog/src/model-tokenizer.ts:89
+- [x] CAT-322 (P2) Each model gets a tokenizer by id and provider for token counting, unless its spec names one. packages/catalog/src/model-tokenizer.ts:89
 - [ ] CAT-323 (P2) Image limits and token costs (count budget, decoder, request size) are rule-owned per model and host. packages/catalog/src/compat/image-tokenization.ts:1
 - [ ] CAT-324 (P2) A detected endpoint type is remembered for 7 days and "no match" for 1 day; an unreachable host is not cached. packages/catalog/src/compat/endpoint-detection.ts:57
 - [ ] CAT-325 (P2) Endpoint types are vllm, sglang, dynamo, lmdeploy, mlx-lm, tabbyapi, localai, tensorrt-llm, mistral.rs, koboldcpp, xinference, llama.cpp, lm-studio, ollama, litellm and openrouter, each with its own thinking wire shape; aliases such as aphrodite, nim or llamafile map to the closest with a warning. docs/models.md:189
