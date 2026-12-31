@@ -1,0 +1,296 @@
+/// Stream rules in the turn loop: feeds them the stream, and says to the model what they found.
+namespace omp.agent
+
+const RULE_NOTE: str = "ttsr-injection"
+const RULE_PAUSE_MS: i64 = 50
+
+/// What the rules heard in one answer.
+priv struct Heard {
+    watch: Watch
+    /// Matches that ended the answer, and the call they were found in.
+    stop: Vec<Match> = []
+    stop_call: str = ""
+    /// Matches in prose or thoughts the answer went on after.
+    later: Vec<Match> = []
+    /// Matches in calls that run nevertheless.
+    calls: Vec<(str, Match)> = []
+    /// Calls that arrived whole.
+    ended: Vec<str> = []
+}
+
+/// The rules for the next answer.
+priv fn hearing(l: Loop) -> Heard needs { omp.core.Settings } {
+    let rules: Vec<Watched> = []
+    if !omp.core.setting_flag("ttsr.enabled", true) { return Heard { watch: Watch { rules, policy: rule_policy(l.memory) } } }
+    // A notice on its way already counts as given.
+    for w in l.watched { if !l.followers.any({ f => f.rules.contains(w.rule.name) }) { rules.push(w.clone()) } }
+    Heard { watch: Watch { rules, policy: rule_policy(l.memory) } }
+}
+
+/// A path as rules may name it: as written, absolute, and from the working folder.
+priv fn path_names(path: str, cwd: str) -> Vec<str> {
+    let p = path.trim().replace("\\", "/")
+    if p.is_empty() { return [] }
+    let whole = std.path.normalize(if p.starts_with("/") { p.clone() } else { std.path.join(cwd, p) })
+    let out: Vec<str> = [p.clone()]
+    if p.starts_with("./") { out.push(p[2..p.len()].clone()) }
+    out.push(whole.clone())
+    if whole.starts_with("$cwd/") { out.push(whole[cwd.len() + 1..whole.len()].clone()) }
+    out
+}
+
+/// Every argument whose name says it is a path.
+priv fn argument_paths(args: std.json.Value, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    omp.core.each_field(args) { k, v =>
+        let key = std.text.ascii_lower_str(k)
+        if v is .Str(s) && key.ends_with("path") { out.append_move(path_names(s, cwd)) }
+        if v is .List(items) && key.ends_with("paths") { for i in 0..items.len() { if items[i] is .Str(s) { out.append_move(path_names(s, cwd)) } } }
+    }
+    out
+}
+
+/// The source text a call brings into files, as path and text, for rules that watch code. `[]` means the call's arguments are read
+/// as they are. The program's layer adds the edit tool.
+pub shareable service Sources default Sources.Write {
+    fn written(call: omp.core.ToolCall) -> Vec<(str, str)> { written_by_write(call) }
+}
+
+/// Knows the `write` tool only.
+pub layer Sources.Write: Sources {}
+
+pub fn written_by_write(call: omp.core.ToolCall) -> Vec<(str, str)> {
+    if call.name != "write" { return [] }
+    let .Some(text) = omp.core.text_at(call.arguments, "content") else { return [] }
+    [(omp.core.text_or(call.arguments, "path", ""), text)]
+}
+
+priv fn hear_call(mut h: Heard, o: Options, call: omp.core.ToolCall, done: bool) -> bool needs { Sources } {
+    let files = Sources.written(call)
+    let key = "call:${call.id}"
+    for (path, text) in files {
+        let out = Output { source: .Tool, tool: call.name.clone(), call: call.id.clone(), paths: path_names(path, o.context.cwd) }
+        if act_on(mut h, read_on(mut h.watch, out, "$key#$path", text.clone(), true, done), out) { return true }
+    }
+    if !files.is_empty() { return false }
+    let out = Output { source: .Tool, tool: call.name.clone(), call: call.id.clone(), paths: argument_paths(call.arguments, o.context.cwd) }
+    act_on(mut h, read_on(mut h.watch, out, key, call.arguments.encode(), true, done), out)
+}
+
+/// Takes in one event. `true` ends the answer.
+priv fn hear(mut h: Heard, o: Options, e: omp.core.StreamEvent, sofar: omp.core.Message) -> bool needs { Sources } {
+    if h.watch.rules.is_empty() { return false }
+    match e {
+        .Start => {
+            h.watch.buffers = []
+            h.ended = []
+            false
+        },
+        .TextDelta { delta, .. } => hear_prose(mut h, .Text, delta, false),
+        .TextEnd(_) => hear_prose(mut h, .Text, "", true),
+        .ThinkingDelta { delta, .. } => hear_prose(mut h, .Thinking, delta, false),
+        .ThinkingEnd(_) => hear_prose(mut h, .Thinking, "", true),
+        .CallDelta { index, delta } => {
+            // Looked at when a line is complete: a path or a line of source is settled only then.
+            if !delta.contains("\n") && !delta.contains("\\n") { return false }
+            match sofar.content.get_view(index) { .Some(.Call(call)) => hear_call(mut h, o, call, false), _ => false }
+        },
+        .CallEnd { call, .. } => {
+            h.ended.push(call.id.clone())
+            hear_call(mut h, o, call, true)
+        },
+        _ => false,
+    }
+}
+
+priv fn hear_prose(mut h: Heard, source: Stream, more: str, done: bool) -> bool {
+    let out = Output { source }
+    act_on(mut h, read_on(mut h.watch, out, if source == .Text { "text" } else { "thinking" }, more, false, done), out)
+}
+
+/// Sorts matches by what follows from them. `true` ends the answer.
+priv fn act_on(mut h: Heard, found: Vec<Match>, out: Output) -> bool {
+    if found.is_empty() { return false }
+    let stops = found.any({ m => interrupts(h.watch.policy, m.rule, out.source) })
+    if out.source == .Tool && !stops {
+        for m in found {
+            let taken = h.later.any({ x => x.rule.name == m.rule.name }) || h.calls.any({ x =>
+                let (_, other) = x
+                other.rule.name == m.rule.name
+            })
+            if !taken { h.calls.push((out.call.clone(), m.clone())) }
+        }
+        return false
+    }
+    // Prose is answered whether the call runs or not, so it takes the rule over.
+    h.calls.retain({ x =>
+        let (_, other) = x
+        !found.any({ m => m.rule.name == other.rule.name })
+    })
+    if stops {
+        let first = found.clone()
+        for m in h.later { if !first.any({ x => x.rule.name == m.rule.name }) { first.insert(0, m.clone()) ?? () } }
+        h.stop = first
+        h.stop_call = out.call.clone()
+        return true
+    }
+    for m in found { if !h.later.any({ x => x.rule.name == m.rule.name }) { h.later.push(m.clone()) } }
+    false
+}
+
+/// A provider that leaves out the end of a block has its rules read here; nothing is interrupted any more.
+priv fn hear_out(mut h: Heard, o: Options, m: omp.core.Message) needs { Sources } {
+    h.watch.policy.interrupt = "never"
+    let _ = hear_prose(mut h, .Text, "", true)
+    let _ = hear_prose(mut h, .Thinking, "", true)
+    for c in m.calls() { if !h.ended.contains(c.id) { let _ = hear_call(mut h, o, c, true) } }
+}
+
+priv fn reason_of(found: Vec<Match>) -> str {
+    let names: Vec<str> = []
+    for m in found { names.push(m.rule.name.clone()) }
+    "TTSR matched rule${if names.len() == 1 { "" } else { "s" }}: ${std.text.join(names, ", ")}"
+}
+
+priv fn shown_path(o: Options, path: str) -> str {
+    let root = "${o.context.cwd}/"
+    if path.starts_with(root) { return path[root.len()..path.len()].clone() }
+    if !o.home.is_empty() && path.starts_with("${o.home}/") { "~${path[o.home.len()..path.len()]}" } else { path.clone() }
+}
+
+priv fn rule_texts(name: str, o: Options, found: Vec<Match>) -> str {
+    let parts: Vec<str> = []
+    for m in found {
+        let matched: std.json.Value = if m.excerpt.is_empty() { .Null } else { .Str(without_harness_tags(std.json.Value.Str(m.excerpt.clone()).encode())) }
+        parts.push(worded("system/$name", [
+            ("name", .Str(m.rule.name.clone())), ("path", .Str(shown_path(o, m.rule.path))), ("matched", matched), ("content", .Str(m.rule.content.clone()))
+            ("builtin", .Bool(m.rule.provider == omp.prompt.BUILTIN_RULES))
+        ]))
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// Text of a model cannot open or close a block that only the harness writes.
+priv fn without_harness_tags(text: str) -> str {
+    let .Some(re) = compiled(r"<(?=\s*/?\s*(?:irc|system-[a-z][a-z-]*)(?![\w-]))", true) else { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while re.find_at(text, at) is .Some(s) {
+        out.push("${text[at..s.lo]}&lt;")
+        at = s.hi
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// The hidden message that carries rules to the model.
+priv fn rule_note(name: str, o: Options, found: Vec<Match>) -> omp.core.Message needs { std.sys.Clock } {
+    let m = hidden_note(RULE_NOTE, rule_texts(name, o, found), "agent")
+    let names: Vec<std.json.Value> = []
+    let words: Vec<(str, std.json.Value)> = []
+    for x in found {
+        names.push(.Str(x.rule.name.clone()))
+        if !x.excerpt.is_empty() { words.push((x.rule.name.clone(), .Str(x.excerpt.clone()))) }
+    }
+    m.details = .Some(json_of([("rules", omp.core.list(move names)), ("matched", json_of(words))]))
+    m
+}
+
+/// A notice that waits until the model is done.
+priv struct Follower { rules: Vec<str>, note: omp.core.Message }
+
+/// Remembers that the rules spoke, here and in the session.
+priv fn tell(mut l: Loop, names: Vec<str>) needs { omp.core.Session } {
+    let list: Vec<std.json.Value> = []
+    for n in names {
+        note_told(mut l.memory, n, l.memory.turns)
+        list.push(.Str(n.clone()))
+    }
+    if !list.is_empty() { let _ = omp.core.Session.append("ttsr_injection", [("injectedRules", omp.core.list(move list))]) }
+}
+
+priv fn names_of(found: Vec<Match>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in found { out.push(m.rule.name.clone()) }
+    out
+}
+
+priv fn announce(found: Vec<Match>) needs { omp.core.Front } {
+    if found.is_empty() { return }
+    let rules: Vec<std.json.Value> = []
+    for m in found {
+        let o = omp.core.Obj.new()
+        o.text("name", m.rule.name)
+        o.text("path", m.rule.path)
+        o.text("content", m.rule.content)
+        for (key, words) in [("globs", m.rule.globs.clone()), ("condition", m.rule.condition.clone()), ("scope", m.rule.scope.clone())] {
+            if words.is_empty() { continue }
+            let all: Vec<std.json.Value> = []
+            for w in words { all.push(.Str(w.clone())) }
+            o.list(key, move all)
+        }
+        for (key, word) in [("description", m.rule.description.clone()), ("interruptMode", m.rule.interrupt.clone()), ("repeatMode", m.rule.repeat.clone())] { if !word.is_empty() { o.text(key, word) } }
+        rules.push(omp.core.Obj.done(move o))
+    }
+    omp.core.Front.emit(.Other { kind: "ttsr_triggered", data: json_of([("rules", omp.core.list(move rules))]) })
+}
+
+/// What the finished answer leaves behind: reminders for its calls, a notice for later, or the reason it was ended for.
+priv fn heed(mut l: Loop, move h: Heard, m: omp.core.Message) needs { omp.core.Front, Sources, std.sys.Clock } {
+    l.stopped_by = []
+    l.reminders = []
+    if !h.stop.is_empty() {
+        l.stopped_by = h.stop.clone()
+        l.stopped_call = h.stop_call.clone()
+        return
+    }
+    if m.stop == .Error || m.stop == .Aborted { return }
+    if h.watch.rules.is_empty() { return }
+    hear_out(mut h, l.o, m)
+    l.reminders = h.calls.clone()
+    for (_, x) in h.calls { announce([x.clone()]) }
+    if !h.later.is_empty() { l.followers.push(Follower { rules: names_of(h.later), note: rule_note("ttsr-prose-notice", l.o, h.later) }) }
+}
+
+/// One message for the model behind the results of the calls a rule found fault with.
+priv fn remind_of_rules(mut l: Loop, results: Vec<omp.core.Message>) needs { omp.core.Front, omp.core.Session, std.sys.Clock } {
+    let found: Vec<Match> = []
+    for r in results { for (id, m) in l.reminders { if id == r.call_id { found.push(m.clone()) } } }
+    l.reminders = []
+    if found.is_empty() { return }
+    tell(mut l, names_of(found))
+    let m = omp.core.Message {
+        role: .Developer, content: [omp.core.Block.text(rule_texts("ttsr-tool-reminder", l.o, found))], timestamp: now_ms(), carry: [("attribution", .Str("agent"))]
+    }
+    keep(mut l, m)
+    publish(m)
+}
+
+/// After a rule ended an answer: throws the answer away and puts the rule in its place. `false` when the person stopped the run meanwhile.
+priv fn start_over(mut l: Loop) -> bool needs { omp.core.Settings, omp.core.Front, omp.core.Session, std.sys.Clock, std.tasks.Tasks } {
+    let found = l.stopped_by.clone()
+    l.stopped_by = []
+    std.tasks.sleep(std.time.millis(RULE_PAUSE_MS)) ?? ()
+    if omp.core.Front.stopped() { return false }
+    if omp.core.setting_text("ttsr.contextMode", "discard") != "keep" { l.rows.truncate(l.answer_at) }
+    let note = rule_note("ttsr-interrupt", l.o, found)
+    let _ = store(note)
+    l.rows.push(note)
+    tell(mut l, names_of(found))
+    true
+}
+
+/// The memory of a session: what `Memo` kept, and rules a resumed session file names.
+priv fn recalled_rules() -> RuleMemory needs { Memo, omp.core.Session } {
+    let memory = Memo.rules()
+    for e in omp.core.Session.branch() {
+        if e.kind != "ttsr_injection" { continue }
+        for v in omp.core.items_at(e.body, "injectedRules") {
+            let .Str(name) = v else { continue }
+            let known = false
+            for (n, _) in memory.told { if n == name { known = true } }
+            if !known { memory.told.push((name.clone(), 0)) }
+        }
+    }
+    memory
+}
