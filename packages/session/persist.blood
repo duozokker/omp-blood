@@ -1,0 +1,333 @@
+/// What an entry looks like in the file: large images move to the blob store, very long texts are cut, signed content
+/// stays byte for byte. `stored` is the way out, `restored` the way back in.
+namespace omp.session
+
+/// JavaScript characters (UTF-16 units) one text may have in a session file.
+const MAX_TEXT: u64 = 500000
+pub const CUT_NOTICE: str = "\n\n[Session persistence truncated large content]"
+/// Shorter base64 stays in the line.
+const MIN_BLOB: u64 = 1024
+
+/// The length of a text as JavaScript counts it.
+pub fn js_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0xF0 { n += 2 } else { if (b & 0xC0) != 0x80 { n += 1 } }
+    }
+    n
+}
+
+/// The byte offset after `units` JavaScript characters, never inside a character.
+pub fn js_offset(s: str, units: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let width: u64 = if b >= 0xF0 { 4 } else { if b >= 0xE0 { 3 } else { if b >= 0xC0 { 2 } else { 1 } } }
+        n += if width == 4 { 2 } else { 1 }
+        if n > units { return i }
+        i += width
+    }
+    s.len()
+}
+
+priv fn too_long(s: str) -> bool { s.len() > MAX_TEXT && js_len(s) > MAX_TEXT }
+
+priv fn cut_text(s: str) -> str { "${s[0..js_offset(s, MAX_TEXT - CUT_NOTICE.len())]}$CUT_NOTICE" }
+
+priv fn kind_of(v: std.json.Value) -> str { omp.core.text_or(v, "type", "") }
+
+priv fn filled(v: std.json.Value, key: str) -> bool { !omp.core.text_or(v, key, "").is_empty() }
+
+/// An image or audio payload at a place where its base64 belongs into the blob store.
+priv fn is_media(v: std.json.Value, key: str) -> bool {
+    let .Some(_) = omp.core.text_at(v, "data") else { return false }
+    let kind = kind_of(v)
+    let block = kind == "image" || kind == "audio"
+    let mime = std.text.ascii_lower_str(omp.core.text_or(v, "mimeType", ""))
+    if !block && !mime.starts_with("image/") && !mime.starts_with("audio/") { return false }
+    match key {
+        "content" => block,
+        "preview" => kind == "image",
+        "images" | "audios" | "frames" => true,
+        _ => false,
+    }
+}
+
+priv fn is_media_url(key: str, s: str) -> bool {
+    if !s.contains(";base64,") { return false }
+    (key == "image_url" && s.starts_with("data:image/")) || (key == "audio_url" && s.starts_with("data:audio/"))
+}
+
+/// Anthropic checks the history of its own search tools byte for byte.
+priv fn is_server_tool(v: std.json.Value) -> bool {
+    let .Some(b) = omp.core.at(v, "block") else { return false }
+    match kind_of(b) {
+        "server_tool_use" => {
+            let name = omp.core.text_or(b, "name", "")
+            (name == "web_search" || name == "tool_search_tool_regex" || name == "tool_search_tool_bm25") && filled(b, "id")
+        },
+        "web_search_tool_result" | "tool_search_tool_result" => filled(b, "tool_use_id") && b.get_view("content") is .Some(_),
+        _ => false,
+    }
+}
+
+/// Signed or encrypted content: any change breaks its replay.
+priv fn is_sealed(v: std.json.Value, key: str) -> bool {
+    if key == "anthropicCompaction" && omp.core.text_at(v, "content") is .Some(_) { return true }
+    match kind_of(v) {
+        "anthropicServerTool" => is_server_tool(v),
+        "anthropicCompaction" | "cursorHistory" => true,
+        "thinking" => filled(v, "thinkingSignature"),
+        "text" => filled(v, "textSignature"),
+        "toolCall" => filled(v, "thoughtSignature"),
+        "redactedThinking" => filled(v, "data"),
+        "reasoning" => filled(v, "encrypted_content"),
+        _ => false,
+    }
+}
+
+/// Whether `walk` would change anything. Nearly every entry is clean and is written as it is.
+priv fn is_dirty(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Str(s) => {
+            if s.len() < MIN_BLOB { return is_media_url(key, s) }
+            is_media_url(key, s) || (too_long(s) && !key.ends_with("Signature"))
+        },
+        .List(items) => {
+            for i in 0..items.len() { if is_dirty(items[i], key) { return true } }
+            false
+        },
+        .Object { keys, values } => {
+            if kind_of(v) == "image_generation_call" && large_data(omp.core.text_or(v, "result", "")) { return true }
+            if is_media(v, key) && large_data(omp.core.text_or(v, "data", "")) { return true }
+            if is_sealed(v, key) { return false }
+            for i in 0..keys.len() {
+                if keys.get(i) == "jsonlEvents" || is_dirty(values.get(i), keys.get(i)) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn large_data(s: str) -> bool { s.len() >= MIN_BLOB && !is_blob_ref(s) }
+
+/// The object with one field replaced.
+pub fn with_field(v: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(v) { k, x => o.put(k, x.clone()) }
+    o.put(key, move value)
+    omp.core.Obj.done(move o)
+}
+
+pub fn without_field(v: std.json.Value, key: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(v) { k, x => if k != key { o.put(k, x.clone()) } }
+    omp.core.Obj.done(move o)
+}
+
+priv fn walk(v: std.json.Value, key: str, blobs: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_dirty(v, key) { return v.clone() }
+    match v {
+        .Str(s) => {
+            if is_media_url(key, s) { return .Str(put_blob(blobs, std.bytes.of_str(s), "")?) }
+            .Str(cut_text(s))
+        },
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(walk(items[i], key, blobs)?) }
+            omp.core.list(move out)
+        },
+        .Object { keys, values } => {
+            if kind_of(v) == "image_generation_call" {
+                let result = omp.core.text_or(v, "result", "")
+                if large_data(result) { return with_field(v, "result", .Str(put_base64(blobs, result, "")?)) }
+            }
+            if is_media(v, key) {
+                let data = omp.core.text_or(v, "data", "")
+                if large_data(data) { return with_field(v, "data", .Str(put_base64(blobs, data, omp.core.text_or(v, "mimeType", ""))?)) }
+            }
+            let o = omp.core.Obj.new()
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if k == "jsonlEvents" { continue }
+                if key == "preserveData" && k == "snapcompact" { o.put(k, archive(values.get(i), blobs)?) } else { o.put(k, walk(values.get(i), k, blobs)?) }
+            }
+            let out = omp.core.Obj.done(move o)
+            // A cut file text brings its own line count along.
+            if omp.core.text_at(out, "content") is .Some(text) {
+                if omp.core.uint_at(out, "lineCount") is .Some(_) { return with_field(out, "lineCount", std.json.Value.from_u64(text.split("\n").len())) }
+            }
+            out
+        },
+        _ => v.clone(),
+    }
+}
+
+/// A snapcompact archive: its frames move out, its text stays whole, because the next compaction draws from it.
+priv fn archive(v: std.json.Value, blobs: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = v.clone()
+    if omp.core.at(v, "frames") is .Some(frames) { out = with_field(out, "frames", walk(frames, "frames", blobs)?) }
+    if omp.core.at(v, "withoutThinking") is .Some(view_of) {
+        if omp.core.at(view_of, "archive") is .Some(inner) { out = with_field(out, "withoutThinking", with_field(view_of, "archive", archive(inner, blobs)?)) }
+    }
+    out
+}
+
+/// Drops what a line would say twice: signatures the provider payload repeats, MCP results that went to an artifact,
+/// live widgets of waiting jobs.
+priv fn slim(message: std.json.Value) -> std.json.Value {
+    let role = omp.core.text_or(message, "role", "")
+    if role == "assistant" {
+        let payload = omp.core.at(message, "providerPayload") ?? .Null
+        return if kind_of(payload) == "openaiResponsesHistory" { drop_repeated_signatures(message, omp.core.items_at(payload, "items")) } else { message.clone() }
+    }
+    if role != "toolResult" { return message.clone() }
+    let .Some(details) = omp.core.at(message, "details") else { return message.clone() }
+    let spilled = omp.core.at(omp.core.at(details, "meta") ?? .Null, "truncation") ?? .Null
+    if omp.core.text_at(details, "serverName") is .Some(_) && omp.core.text_at(details, "mcpToolName") is .Some(_) && filled(spilled, "artifactId") {
+        return with_field(message, "details", without_field(details, "structuredContent"))
+    }
+    if omp.core.text_or(message, "toolName", "") == "wait" && omp.core.at(details, "jobs") is .Some(_) {
+        let jobs: Vec<std.json.Value> = []
+        for j in omp.core.items_at(details, "jobs") { jobs.push(if kind_of(j) == "bash" { without_field(j, "widget") } else { j.clone() }) }
+        return with_field(message, "details", with_field(details, "jobs", omp.core.list(move jobs)))
+    }
+    message.clone()
+}
+
+priv fn drop_repeated_signatures(message: std.json.Value, items: Vec<std.json.Value>) -> std.json.Value {
+    let seals: Vec<str> = []
+    let ids: Vec<str> = []
+    for i in items {
+        if kind_of(i) != "reasoning" { continue }
+        if filled(i, "encrypted_content") { seals.push(omp.core.text_or(i, "encrypted_content", "")) }
+        if filled(i, "id") { ids.push(omp.core.text_or(i, "id", "")) }
+    }
+    if seals.is_empty() && ids.is_empty() { return message.clone() }
+    let content: Vec<std.json.Value> = []
+    for b in omp.core.items_at(message, "content") {
+        let item = std.json.Value.parse(omp.core.text_or(b, "thinkingSignature", "")) ?? .Null
+        let repeated = kind_of(b) == "thinking" && kind_of(item) == "reasoning" && (if filled(item, "encrypted_content") {
+            seals.contains(omp.core.text_or(item, "encrypted_content", ""))
+        } else { filled(item, "id") && ids.contains(omp.core.text_or(item, "id", "")) })
+        content.push(if repeated { without_field(b, "thinkingSignature") } else { b.clone() })
+    }
+    with_field(message, "content", omp.core.list(move content))
+}
+
+/// Cursor repeats all records of a turn in each of its messages: large ones become references.
+priv fn stow_records(message: std.json.Value, blobs: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let payload = omp.core.at(message, "providerPayload") ?? .Null
+    if kind_of(payload) != "cursorHistory" { return message.clone() }
+    let records: Vec<std.json.Value> = []
+    for r in omp.core.items_at(payload, "records") {
+        match r {
+            .Str(s) if large_data(s) => records.push(.Str(put_blob(blobs, std.bytes.of_str(s), "")?)),
+            _ => records.push(r.clone()),
+        }
+    }
+    with_field(message, "providerPayload", with_field(payload, "records", omp.core.list(move records)))
+}
+
+/// Encrypted items of OpenAI's own compaction keep their bytes, everything around them follows the usual rules.
+priv fn remote_compaction(state: std.json.Value, blobs: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let o = omp.core.Obj.new()
+    if state is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if k == "replacementHistory" && v is .List(_) {
+                let items: Vec<std.json.Value> = []
+                for x in omp.core.items_at(state, k) { items.push(if is_encrypted(x) { x.clone() } else { walk(x, k, blobs)? }) }
+                o.list(k, move items)
+            } else { o.put(k, if k == "compactionItem" && is_encrypted(v) { v.clone() } else { walk(v, k, blobs)? }) }
+        }
+    }
+    omp.core.Obj.done(move o)
+}
+
+priv fn is_encrypted(v: std.json.Value) -> bool {
+    let kind = kind_of(v)
+    (kind == "compaction" || kind == "compaction_summary") && filled(v, "encrypted_content")
+}
+
+/// The entry as its line holds it.
+pub fn stored(entry: std.json.Value, blobs: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = kind_of(entry)
+    if kind == "custom" && omp.core.text_or(entry, "customType", "") == "shake-delta-v1" { return entry.clone() }
+    if kind == "message" {
+        let .Some(m) = omp.core.at(entry, "message") else { return walk(entry, "", blobs)? }
+        return walk(with_field(entry, "message", stow_records(slim(m), blobs)?), "", blobs)?
+    }
+    let preserved = omp.core.at(entry, "preserveData") ?? .Null
+    if kind == "compaction" && omp.core.at(preserved, "openaiRemoteCompaction") is .Some(state) {
+        if state is .Object { .. } {
+            let kept = walk(with_field(entry, "preserveData", .Null), "", blobs)?
+            let rest = walk(without_field(preserved, "openaiRemoteCompaction"), "preserveData", blobs)?
+            return with_field(kept, "preserveData", with_field(rest, "openaiRemoteCompaction", remote_compaction(state, blobs)?))
+        }
+    }
+    walk(entry, "", blobs)?
+}
+
+priv fn has_ref(v: std.json.Value) -> bool {
+    match v {
+        .Str(s) => is_blob_ref(s),
+        .List(items) => {
+            for i in 0..items.len() { if has_ref(items[i]) { return true } }
+            false
+        },
+        .Object { values, .. } => {
+            for i in 0..values.len() { if has_ref(values.get(i)) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn fill(v: std.json.Value, key: str, blobs: str) -> std.json.Value needs { std.sys.Fs } {
+    if !has_ref(v) { return v.clone() }
+    match v {
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(fill(items[i], key, blobs)) }
+            omp.core.list(move out)
+        },
+        .Object { keys, values } => {
+            // Frames stay references until somebody draws them.
+            if key != "frames" && is_media(v, key) { return with_field(v, "data", .Str(base64_of(blobs, omp.core.text_or(v, "data", "")))) }
+            let kind = kind_of(v)
+            let o = omp.core.Obj.new()
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let x = values.get(i)
+                match x {
+                    .Str(s) if k == "result" && kind == "image_generation_call" => o.text(k, base64_of(blobs, s)),
+                    .Str(s) if k == "image_url" || k == "audio_url" => o.text(k, text_of(blobs, s)),
+                    _ => if k == "providerPayload" && kind_of(x) == "cursorHistory" {
+                        if records_of(x, blobs) is .Some(payload) { o.put(k, payload.clone()) }
+                    } else { o.put(k, fill(x, k, blobs)) },
+                }
+            }
+            omp.core.Obj.done(move o)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// A Cursor payload with its records back, or nothing when one is gone: then the turn is rebuilt from its content.
+priv fn records_of(payload: std.json.Value, blobs: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for r in omp.core.items_at(payload, "records") {
+        let text = text_of(blobs, r.as_str() ?? "")
+        if is_blob_ref(text) { return .None }
+        out.push(.Str(text))
+    }
+    .Some(with_field(payload, "records", omp.core.list(move out)))
+}
+
+/// The entry as the program uses it, with its images back in place.
+pub fn restored(entry: std.json.Value, blobs: str) -> std.json.Value needs { std.sys.Fs } { fill(entry, "", blobs) }
