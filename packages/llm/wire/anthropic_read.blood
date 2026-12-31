@@ -1,0 +1,323 @@
+/// Reads the events of an Anthropic answer into a `Draft`.
+namespace omp.llm.wire
+
+priv struct OpenBlock {
+    index: u64
+    /// Place in the message; blocks nobody needs have none.
+    place: Option<u64>
+    kind: str
+    /// The signature came in deltas; one from the block's start is replaced by them.
+    is_signed: bool = false
+    /// Input of a tool the server runs itself.
+    input: str = ""
+}
+
+pub struct AnthropicReading {
+    pub draft: omp.llm.Draft
+    priv open: Vec<OpenBlock> = []
+    priv closed: Vec<u64> = []
+    pub has_begun: bool = false
+    /// A second `message_start` came: a proxy reconnected and repeats itself.
+    priv is_spliced: bool = false
+    /// A stop reason or `message_stop` arrived.
+    pub has_ended: bool = false
+    pub is_stopped: bool = false
+    /// A block began, so that a repeat could show things twice.
+    pub has_block: bool = false
+    pub has_content: bool = false
+    pub refusal: Option<omp.llm.Trouble> = .None
+    /// The request allowed other models to step in.
+    priv has_fallbacks: bool
+    priv has_titles: bool
+}
+
+pub fn AnthropicReading.new(req: omp.core.ModelRequest, body: std.json.Value) -> AnthropicReading needs { std.sys.Clock } {
+    let thinking = omp.core.at(body, "thinking") ?? .Null
+    AnthropicReading {
+        draft: omp.llm.Draft.new(req.model), has_fallbacks: omp.core.at(body, "fallbacks") is .Some(_)
+        has_titles: omp.core.text_or(thinking, "display", "") == "titles"
+    }
+}
+
+/// An envelope that breaks the protocol; another attempt may bring a whole one.
+priv fn broken(what: str) -> omp.llm.Trouble { omp.llm.cut_off("Anthropic stream envelope error: $what") }
+
+/// Pings and empty deltas keep a connection open but are no progress.
+pub fn is_anthropic_progress(v: std.json.Value) -> bool {
+    if kind_of(v) == "ping" { return false }
+    let d = omp.core.at(v, "delta") ?? return true
+    match kind_of(d) {
+        "text_delta" => omp.core.text_or(d, "text", "") != "",
+        "thinking_delta" => omp.core.text_or(d, "thinking", "") != "",
+        "input_json_delta" => omp.core.text_or(d, "partial_json", "") != "",
+        _ => true,
+    }
+}
+
+/// An `error` event as the HTTP refusal it stands for.
+priv fn stream_error(data: str, v: std.json.Value, has_begun: bool) -> omp.llm.Trouble {
+    let e = omp.core.at(v, "error") ?? .Null
+    let kind = omp.core.text_or(e, "type", "")
+    let message = omp.core.text_or(e, "message", "")
+    let text = if message.is_empty() { data.clone() } else if kind.is_empty() { "Anthropic stream error: $message" } else { "Anthropic stream error ($kind): $message" }
+    let status: u64 = match kind { "rate_limit_error" => 429, "overloaded_error" => 529, _ => 0 }
+    let t = omp.llm.text_trouble(text, kind)
+    if status > 0 {
+        t.failure.kind = omp.llm.classify(status, kind, text)
+        t.failure.status = status
+        t.is_transient = t.failure.kind != .Billing
+    }
+    if !has_begun || status == 429 || !t.is_transient { return t }
+    let code = omp.core.text_or(e, "code", "")
+    let where_ = "${if kind.is_empty() { "" } else { "type=$kind" }}${if code.is_empty() { "" } else { " code=$code" }}".trim().clone()
+    broken("error frame received before message_stop${if where_.is_empty() { "" } else { " ($where_)" }}: ${if message.is_empty() { data } else { message }}")
+}
+
+pub fn AnthropicReading.take(mut r: AnthropicReading, data: str, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    let v = match (try std.json.Value.parse(data)) { .Ok(x) => x, .Err(_) => return }
+    let kind = kind_of(v)
+    if kind == "error" { fail stream_error(data, v, r.has_begun) }
+    if !omp.llm.is_one(kind, ["message_start", "message_delta", "message_stop", "content_block_start", "content_block_delta", "content_block_stop"]) { return }
+    if kind == "message_start" {
+        if r.has_begun {
+            r.is_spliced = true
+            return
+        }
+        r.has_begun = true
+        let m = omp.core.at(v, "message") ?? .Null
+        if omp.core.text_at(m, "id") is .Some(id) { r.draft.message.put_extra("responseId", .Str(id)) }
+        if omp.core.at(m, "usage") is .Some(u) { r.count(u) }
+        return
+    }
+    if !r.has_begun { fail broken("received $kind before message_start") }
+    if kind == "message_stop" {
+        r.has_ended = true
+        r.is_stopped = true
+        return
+    }
+    if r.has_ended { return }
+    let index = omp.core.uint_at(v, "index") ?? 0
+    match kind {
+        "content_block_start" => r.start(index, omp.core.at(v, "content_block") ?? .Null, on),
+        "content_block_delta" => r.delta(index, omp.core.at(v, "delta") ?? .Null, on),
+        "content_block_stop" => r.stop(index, on),
+        _ => r.message_delta(v),
+    }
+}
+
+priv fn AnthropicReading.at(r: AnthropicReading, index: u64) -> Option<u64> { omp.llm.index_where(r.open, { o => o.index == index }) }
+
+priv fn AnthropicReading.start(mut r: AnthropicReading, index: u64, b: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if r.at(index) is .Some(_) { return }
+    let kind = kind_of(b)
+    if kind.is_empty() { return }
+    if r.is_spliced && r.closed.contains(index) {
+        r.open.push(OpenBlock { index, place: .None, kind: "ignored" })
+        return
+    }
+    r.has_block = true
+    if !omp.llm.is_one(kind, ["fallback", "compaction"]) { r.has_content = true }
+    let place: Option<u64> = match kind {
+        "text" => .Some(r.draft.open_text(on)),
+        "thinking" => .Some(r.start_thinking(b, on)),
+        "redacted_thinking" => .Some(r.put_other("redactedThinking", [("data", omp.core.at(b, "data") ?? .Null)])),
+        "tool_use" => .Some(r.start_call(b, on)),
+        "fallback" => r.switch_model(b),
+        "server_tool_use" | "web_search_tool_result" | "tool_search_tool_result" => .Some(r.put_other("anthropicServerTool", [("block", b.clone())])),
+        _ => .None,
+    }
+    r.open.push(OpenBlock { index, place, kind })
+}
+
+priv fn AnthropicReading.put_other(mut r: AnthropicReading, kind: str, fields: Vec<(str, std.json.Value)>) -> u64 needs { std.sys.Clock } {
+    let o = omp.core.Obj.new()
+    o.text("type", kind)
+    for (k, v) in fields { o.put(k, v.clone()) }
+    r.draft.put(.Other(omp.core.Obj.done(move o)))
+}
+
+priv fn AnthropicReading.start_thinking(mut r: AnthropicReading, b: std.json.Value, on: omp.core.StreamEvent -> bool) -> u64 needs { std.sys.Clock } {
+    let place = r.draft.open_thinking(on)
+    r.draft.sign(place, omp.core.text_or(b, "signature", ""))
+    if r.has_titles { r.draft.note(place, "titles", .Bool(true)) }
+    r.draft.add(on, place, omp.core.text_or(b, "thinking", ""))
+    place
+}
+
+priv fn AnthropicReading.start_call(mut r: AnthropicReading, b: std.json.Value, on: omp.core.StreamEvent -> bool) -> u64 needs { std.sys.Clock } {
+    let place = r.draft.open_call(on, omp.core.text_or(b, "id", ""), omp.core.text_or(b, "name", ""))
+    // Some hosts put the whole input here and send no deltas.
+    if omp.core.at(b, "input") is .Some(input) { r.draft.set_arguments(place, input.encode()) }
+    place
+}
+
+/// The server handed over to another model.
+priv fn AnthropicReading.switch_model(mut r: AnthropicReading, b: std.json.Value) -> Option<u64> needs { std.sys.Clock } {
+    let from = omp.core.at(b, "from") ?? return .None
+    let to = omp.core.at(b, "to") ?? return .None
+    let name = omp.core.text_or(to, "model", "")
+    if name.is_empty() { return .None }
+    if r.has_fallbacks { r.draft.message.model = name }
+    .Some(r.put_other("fallback", [("from", from), ("to", to)]))
+}
+
+priv fn AnthropicReading.delta(mut r: AnthropicReading, index: u64, d: std.json.Value, on: omp.core.StreamEvent -> bool) {
+    let at = r.at(index) ?? return
+    let place = r.open[at].place ?? return
+    let block = r.open[at].kind.clone()
+    match kind_of(d) {
+        "text_delta" if block == "text" => r.draft.add(on, place, omp.core.text_or(d, "text", "")),
+        "thinking_delta" if block == "thinking" => r.draft.add(on, place, omp.core.text_or(d, "thinking", "")),
+        "signature_delta" if block == "thinking" => {
+            let piece = omp.core.text_or(d, "signature", "")
+            let old = match r.draft.message.content[place] { .Thinking { signature: .Some(s), .. } if r.open[at].is_signed => s.clone(), _ => "" }
+            r.draft.sign(place, "$old$piece")
+            r.open[at].is_signed = true
+        },
+        "input_json_delta" => {
+            let piece = omp.core.text_or(d, "partial_json", "")
+            if block == "server_tool_use" { r.open[at].input.push(piece) }
+            if block == "tool_use" {
+                // The placeholder from the block's start gives way to the first piece.
+                if !r.open[at].is_signed && !piece.is_empty() {
+                    r.draft.set_arguments(place, "")
+                    r.open[at].is_signed = true
+                }
+                r.draft.add(on, place, piece)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn AnthropicReading.stop(mut r: AnthropicReading, index: u64, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let at = r.at(index) ?? return
+    r.finish_block(at, on)
+    r.closed.push(index)
+    r.open = r.open.filter({ o => o.index != index })
+}
+
+priv fn AnthropicReading.finish_block(mut r: AnthropicReading, at: u64, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let place = r.open[at].place ?? return
+    let input = r.open[at].input.clone()
+    match r.draft.message.content[place].clone() {
+        .Thinking { text, signature, carry } => {
+            if without_tags(text) is .Some(bare) { r.draft.message.content[place] = .Thinking { text: bare, signature: .None, carry: carry.clone() } }
+            else { r.read_signature(place, signature ?? "") }
+        },
+        .Other(v) if !input.is_empty() => {
+            let n = omp.llm.Node.of(omp.core.at(v, "block") ?? .Null) ?? omp.llm.Node {}
+            n.set("input", omp.llm.parse_arguments(input))
+            let o = omp.core.Obj.new()
+            o.text("type", "anthropicServerTool")
+            o.put("block", (move n).done())
+            r.draft.message.content[place] = .Other(omp.core.Obj.done(move o))
+        },
+        _ => {},
+    }
+    r.draft.close(on, place)
+}
+
+/// Some proxies wrap the thinking in tags; its signature cannot hold then.
+priv fn without_tags(text: str) -> Option<str> {
+    let inner = text.trim().clone()
+    let is_wrapped = false
+    while inner.starts_with("<thinking>") && inner.ends_with("</thinking>") && inner.len() >= 21 {
+        inner = inner[10..inner.len() - 11].trim().clone()
+        is_wrapped = true
+    }
+    if is_wrapped { .Some(inner) } else { .None }
+}
+
+/// Blocks still open when the answer ended are closed as they are.
+pub fn AnthropicReading.finish(mut r: AnthropicReading, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    for at in 0..r.open.len() { r.finish_block(at, on) }
+    r.open = []
+    drop_declined(mut r.draft.message)
+}
+
+/// Reasoning and calls of a model that then refused do not belong to the turn.
+priv fn drop_declined(mut m: omp.core.Message) {
+    let boundary: u64 = 0
+    for i in 0..m.content.len() { if is_kind(m.content[i], "fallback") { boundary = i } }
+    if boundary == 0 { return }
+    let kept: Vec<omp.core.Block> = []
+    for i in 0..m.content.len() { if !(i < boundary && (is_reasoning(m.content[i]) || m.content[i] is .Call(_))) { kept.push(m.content[i].clone()) } }
+    m.content = kept
+}
+
+priv fn AnthropicReading.message_delta(mut r: AnthropicReading, v: std.json.Value) {
+    let d = omp.core.at(v, "delta") ?? .Null
+    let reason = omp.core.text_or(d, "stop_reason", "")
+    if !reason.is_empty() {
+        r.has_ended = true
+        r.draft.message.stop = match reason {
+            "tool_use" => .ToolUse,
+            "max_tokens" | "model_context_window_exceeded" | "server_timeout" => .Length,
+            "refusal" | "sensitive" | "schema_enforcement_failed" => .Error,
+            _ => .Stop,
+        }
+        if reason == "pause_turn" { r.draft.message.put_extra("stopDetails", typed("pause_turn")) }
+        if r.draft.message.stop == .Error { r.refuse(reason, omp.core.at(d, "stop_details") ?? .Null) }
+    }
+    if omp.core.at(v, "usage") is .Some(u) { r.count(u) }
+}
+
+priv fn typed(kind: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", kind)
+    omp.core.Obj.done(move o)
+}
+
+priv fn AnthropicReading.refuse(mut r: AnthropicReading, reason: str, details: std.json.Value) {
+    r.draft.message.put_extra("stopDetails", if details is .Null { typed(reason) } else { details.clone() })
+    let why = omp.core.text_or(details, "explanation", "").trim().clone()
+    let category = omp.core.text_or(details, "category", "")
+    let label = if category.is_empty() { "Refusal" } else { "Refusal ($category)" }
+    let text = if kind_of(details) == "refusal" { if why.is_empty() { label } else { "$label: $why" } } else {
+        match reason {
+            "refusal" => "Refusal (no details provided)",
+            "sensitive" => "Content flagged by safety filters",
+            _ => "The model's output did not match a strict tool schema (schema_enforcement_failed)",
+        }
+    }
+    let t = omp.llm.Trouble.of(if reason == "schema_enforcement_failed" { .Malformed } else { .Refused }, text)
+    t.failure.final = reason != "schema_enforcement_failed"
+    r.refusal = .Some(t)
+}
+
+/// Numbers that are there replace the old ones; `message_delta` only repeats some.
+priv fn AnthropicReading.count(mut r: AnthropicReading, u: std.json.Value) {
+    let use_ = r.draft.message.usage
+    use_.input = omp.core.uint_at(u, "input_tokens") ?? use_.input
+    use_.output = omp.core.uint_at(u, "output_tokens") ?? use_.output
+    use_.cache_read = omp.core.uint_at(u, "cache_read_input_tokens") ?? use_.cache_read
+    use_.cache_write = omp.core.uint_at(u, "cache_creation_input_tokens") ?? use_.cache_write
+    if omp.core.at(u, "output_tokens_details") is .Some(d) {
+        for key in ["reasoning_tokens", "thinking_tokens"] { if omp.core.uint_at(d, key) is .Some(n) { use_.reasoning = .Some(n) } }
+    }
+    r.draft.message.usage = use_
+    if omp.core.at(u, "cache_creation") is .Some(c) { r.carry_usage("cttl", c, [("ephemeral_5m_input_tokens", "ephemeral5m"), ("ephemeral_1h_input_tokens", "ephemeral1h")]) }
+    if omp.core.at(u, "server_tool_use") is .Some(s) { r.carry_usage("server", s, [("web_search_requests", "webSearch"), ("web_fetch_requests", "webFetch")]) }
+}
+
+priv fn AnthropicReading.carry_usage(mut r: AnthropicReading, key: str, from: std.json.Value, names: Vec<(str, str)>) {
+    let o = omp.core.Obj.new()
+    let any = false
+    for (theirs, ours) in names {
+        let n = omp.core.uint_at(from, theirs) ?? 0
+        if n > 0 {
+            o.put(ours, std.json.Value.from_u64(n))
+            any = true
+        }
+    }
+    r.draft.message.usage_carry = r.draft.message.usage_carry.filter({ f => f.0 != key })
+    if any { r.draft.message.usage_carry.push((key.clone(), omp.core.Obj.done(move o))) }
+}
+
+/// The signature names the model that thought, and marks thinking that is really prose for the reader.
+priv fn AnthropicReading.read_signature(mut r: AnthropicReading, place: u64, signature: str) {
+    let (model, kind) = signature_facts(signature)
+    if !model.is_empty() && r.draft.message.extra("upstreamModel") is .None { r.draft.message.put_extra("upstreamModel", .Str(model)) }
+    if !r.has_titles && kind == "narration" { r.draft.note(place, "narration", .Bool(true)) }
+}
