@@ -1,0 +1,177 @@
+/// Models on Amazon Bedrock (`bedrock-converse-stream`): one signed or token-bearing request, answered in binary frames.
+namespace omp.llm.wire
+
+priv const CONVERSE_ATTEMPTS: u64 = 5
+
+/// The zone in an ARN of Bedrock, or an empty text.
+priv fn converse_arn_zone(id: str) -> str {
+    let parts = id.split(":")
+    if parts.len() > 3 && parts[0] == "arn" && parts[2] == "bedrock" { parts[3].clone() } else { "" }
+}
+
+/// `us.`, `eu.` … before a model id name the zones that may serve it.
+priv fn converse_serves(zone: str, group: str) -> bool {
+    match group {
+        "us-gov" => zone.starts_with("us-gov-"),
+        "us" => zone.starts_with("us-") && !zone.starts_with("us-gov-"),
+        "eu" => zone.starts_with("eu-"),
+        "apac" => zone.starts_with("ap-"),
+        "au" => zone == "ap-southeast-2" || zone == "ap-southeast-4",
+        "jp" => zone == "ap-northeast-1" || zone == "ap-northeast-3",
+        _ => false,
+    }
+}
+
+priv fn converse_home_zone(group: str) -> str {
+    match group { "us" => "us-east-1", "us-gov" => "us-gov-west-1", "eu" => "eu-west-1", "apac" => "ap-southeast-1", "au" => "ap-southeast-2", "jp" => "ap-northeast-1", _ => "" }
+}
+
+/// The zone in AWS's own address, or an empty text for a gateway.
+priv fn converse_host_zone(host: str) -> str {
+    if !host.starts_with("bedrock-runtime.") || !host.ends_with(".amazonaws.com") || host.len() <= 30 { return "" }
+    let zone = host[16..host.len() - 14].clone()
+    if zone.contains(".") { "" } else { zone }
+}
+
+/// `ambient` is the zone of the environment. It gives way when it cannot serve the model.
+priv fn converse_zone(req: omp.core.ModelRequest, ambient: str) -> str {
+    let id = wire_id(req.model)
+    let asked = first_of(omp.llm.option_text(req, "region"), converse_arn_zone(id))
+    if !asked.is_empty() { return asked }
+    let guard_zone = converse_arn_zone(converse_setting(req, "guardrailIdentifier"))
+    let group = id.split(".")[0].clone()
+    let home = converse_home_zone(group)
+    if !home.is_empty() {
+        if converse_serves(ambient, group) { return ambient.clone() }
+        return if converse_serves(guard_zone, group) { guard_zone } else { home }
+    }
+    let own = match (try std.url.parse(req.model.base_url)) { .Ok(u) => converse_host_zone(u.host), .Err(_) => "" }
+    first_of(ambient, first_of(guard_zone, first_of(own, "us-east-1")))
+}
+
+/// The address split as signing needs it.
+priv struct ConverseTarget { origin: str, host: str, path: str, query: str, zone: str }
+
+priv fn converse_url(t: ConverseTarget) -> str { "${t.origin}${t.path}${if t.query.is_empty() { "" } else { "?${t.query}" }}" }
+
+/// A configured address is used as it is, path and query included; only AWS's own host moves to the zone.
+priv fn converse_target(req: omp.core.ModelRequest, zone: str) -> ConverseTarget {
+    let home = "bedrock-runtime.$zone.amazonaws.com"
+    let base = if req.model.base_url.is_empty() { "https://$home" } else { req.model.base_url.clone() }
+    let (address, query) = match (try base.split_once("?")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (base, "") }
+    let (scheme, rest) = match (try address.split_once("://")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => ("https", address) }
+    let (host, prefix) = match (try rest.split_once("/")) { .Ok(p) => (p.before.clone(), "/${p.after}"), .Err(_) => (rest, "") }
+    while prefix.ends_with("/") { prefix = prefix[0..prefix.len() - 1].clone() }
+    if !converse_host_zone(host).is_empty() { host = home }
+    ConverseTarget { origin: "$scheme://$host", host, path: "$prefix/model/${aws_escape(wire_id(req.model))}/converse-stream", query, zone: zone.clone() }
+}
+
+/// Headers a caller may not set: the signature covers them, or the client computes them.
+priv const CONVERSE_OWN: [str; 8] = ["host", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token", "content-type", "accept", "authorization", "content-length"]
+
+priv fn converse_headers(env: AwsEnv, cache: std.sync.Shared<std.sync.Mutex<AwsKeyCache>>, req: omp.core.ModelRequest, target: ConverseTarget, body: str) -> Vec<(str, str)>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { omp.llm.Trouble }
+{
+    let out: Vec<(str, str)> = [("user-agent", "omp/${omp.core.VERSION}")]
+    for (name, value) in own_headers(req) {
+        let field = std.text.ascii_lower_str(name)
+        if CONVERSE_OWN.any({ h => h == field }) { continue }
+        out.retain({ h => h.0 != field })
+        out.push((field, value.clone()))
+    }
+    out.push(("content-type", "application/json"))
+    out.push(("accept", "application/vnd.amazon.eventstream"))
+    let given = secret_of(req)
+    let token = if given.is_empty() || given.starts_with("<") { env.get("AWS_BEARER_TOKEN_BEDROCK") } else { given }
+    if !token.is_empty() {
+        out.push(("authorization", "Bearer $token"))
+        return out
+    }
+    let keys = if env.flag("AWS_BEDROCK_SKIP_AUTH") { AwsKeys { id: "dummy-access-key", secret: "dummy-secret-key" } } else {
+        match (try aws_keys(env, omp.llm.option_text(req, "profile"), target.zone, cache)) {
+            .Ok(k) => k,
+            .Err(e) => fail omp.llm.Trouble.of(.Auth, e.message),
+        }
+    }
+    let asked = AwsRequest {
+        host: target.host.clone(), path: target.path.clone(), query: target.query.clone(), headers: out.clone(), body: body.clone()
+        zone: target.zone.clone(), service: "bedrock"
+    }
+    for h in aws_sign(asked, keys, std.sys.Clock.wall()) { out.push(h.clone()) }
+    out
+}
+
+pub fn bedrock_stream(config: omp.llm.LlmConfig, env: AwsEnv, cache: std.sync.Shared<std.sync.Mutex<AwsKeyCache>>, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
+{
+    let zone = converse_zone(req, env.ambient_zone(omp.llm.option_text(req, "profile")))
+    let target = converse_target(req, zone)
+    let messages = omp.llm.replayable(req, { id => omp.llm.plain_call_id(id) })
+    let made = match (try converse_body(req, messages, req.tools.map({ t => omp.llm.wire_schema(t.parameters) }), env.flag("AWS_BEDROCK_FORCE_CACHE"))) {
+        .Ok(b) => b,
+        .Err(t) => return t.reply(req.model, omp.llm.now_ms()),
+    }
+    let a = ConverseAnswer.new(req.model, made.has_placeholder)
+    match (try a.read(config, env, cache, req, target, made.body, on)) {
+        .Ok(_) => {
+            whole_reply(a.draft.clone(), req.model, on)
+        },
+        .Err(t) => {
+            let reply = broken_reply(a.draft.clone(), t, req.model, on)
+            // Encrypted reasoning that was cut off cannot be replayed.
+            reply.message.content.retain({ b => !(b is .Other { .. }) })
+            reply
+        },
+    }
+}
+
+priv fn ConverseAnswer.read(mut a: ConverseAnswer, config: omp.llm.LlmConfig, env: AwsEnv, cache: std.sync.Shared<std.sync.Mutex<AwsKeyCache>>, req: omp.core.ModelRequest, target: ConverseTarget, body: std.json.Value, on: omp.core.StreamEvent -> bool)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
+    fails { omp.llm.Trouble }
+{
+    let s = open_converse(config, env, cache, req, target, body, on)?
+    let done = try a.read_frames(mut s, on)
+    s.close()
+    done?
+    a.finish(on)?
+}
+
+priv fn ConverseAnswer.read_frames(mut a: ConverseAnswer, mut s: AwsStream, on: omp.core.StreamEvent -> bool) needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble } {
+    while s.next()? is .Some(frame) {
+        s.progress()
+        a.push(frame, on)?
+        if a.draft.is_stopped { fail omp.llm.aborted() }
+    }
+}
+
+priv fn open_converse(config: omp.llm.LlmConfig, env: AwsEnv, cache: std.sync.Shared<std.sync.Mutex<AwsKeyCache>>, req: omp.core.ModelRequest, target: ConverseTarget, body: std.json.Value, on: omp.core.StreamEvent -> bool) -> AwsStream
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
+    fails { omp.llm.Trouble }
+{
+    let text = body.encode()
+    let is_bare = false
+    loop (n: u64 = 1) {
+        let headers = converse_headers(env, cache, req, target, text)?
+        match (try AwsStream.open(omp.llm.json_post(converse_url(target), headers, text)?, omp.llm.Patience { first_ms: config.first_event_ms, idle_ms: config.idle_ms })) {
+            .Ok(s) => return s,
+            .Err(t) => {
+                if t.failure.status == 401 || t.failure.status == 403 { AwsKeyCache.forget(cache) }
+                if !is_bare && t.failure.status == 400 && converse_is_binding_refusal(t.message) && omp.llm.option_text(req, "anthropicPrefixMismatchBehavior") != "error" {
+                    is_bare = true
+                    text = converse_without_reasoning(body).encode()
+                    continue(n)
+                }
+                let delay: Option<u64> = if n < CONVERSE_ATTEMPTS { omp.llm.retry_delay(config, t, n) } else { .None }
+                let .Some(ms) = delay else { fail worded(t, "Bedrock HTTP ${t.failure.status}: ") }
+                if !omp.llm.pause(t, n, ms, on) { fail omp.llm.aborted() }
+                continue(n + 1)
+            },
+        }
+    }
+}
+
+priv fn converse_is_binding_refusal(message: str) -> bool {
+    omp.llm.says(message, r"invalid\s+`?signature`?\s+in\s+`?thinking`?") && omp.llm.says(message, r"bound to a different conversation|prefix_mismatch_behavior")
+        && !omp.llm.says(message, r"\bcompaction_[a-z_]+\b")
+}
