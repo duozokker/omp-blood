@@ -110,7 +110,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 ### Refresh engine
 
 - [ ] AUTH-050 (P1) Declarative refresh POSTs grant_type=refresh_token, refresh_token, client_id, scope; a 400 `invalid_scope` retries once without scope; a required field missing fails `<p> credentials are missing refresh; sign in again`. packages/ai/src/registry/engine/refresh.ts:64
-- [ ] AUTH-051 (P1) A 400/401 whose error code is listed in `dead-grant` (and description not excepted) marks the failure definitive (credential disabled); network errors and timeouts (`Timed out waiting for <url>`) are transient. packages/ai/src/registry/engine/common.ts:248
+- [x] AUTH-051 (P1) A 400/401 whose error code is listed in `dead-grant` (and description not excepted) marks the failure definitive (credential disabled); network errors and timeouts (`Timed out waiting for <url>`) are transient. packages/ai/src/registry/engine/common.ts:248
 - [ ] AUTH-052 (P2) Codex refresh sends `refresh_reason` = `unauthorized_recovery` after an auth error, else `proactive_expiry`; 15 s timeout. packages/ai/src/registry/engine/refresh.ts:35
 
 ### Anthropic and OpenAI Codex login
@@ -162,18 +162,18 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [ ] AUTH-091 (P1) Credentials live in SQLite `~/.omp/agent/agent.db` (XDG-aware data path); dir created 0700, file chmod 0600, WAL, synchronous=NORMAL, busy_timeout from the DB setting. packages/ai/src/auth/sqlite-credential-store.ts:717
 - [ ] AUTH-092 (P1) Table auth_credentials(id, provider, credential_type api_key\|oauth, data JSON, salt, disabled_cause, identity_key, created_at, updated_at); api_key data `{\"key\"}` plus `\"source\":\"login\"` for /login keys; oauth data is every credential field except type. packages/ai/src/auth/sqlite-credential-store.ts:191
 - [ ] AUTH-093 (P1) Schema version 9 in auth_schema_version(id=1); older stores (v0 with a `disabled` column onward) migrate in transactions without losing rows; a newer version only warns. packages/ai/src/auth/sqlite-credential-store.ts:155
-- [ ] AUTH-094 (P1) Delete is soft: disabled_cause set (`deleted by user`, `deduplicated duplicate credential`, a refresh error …); empty cause becomes `disabled`; active queries skip disabled rows. packages/ai/src/auth/sqlite-credential-store.ts:251
-- [ ] AUTH-095 (P1) OAuth identity key: org-scoped providers `email:<e>\|org:<o>` (else account/project base, else org); others `account:` then `email:` then `project:`; email lower-cased; identifiers also read from JWT claims of access/refresh. packages/ai/src/auth/sqlite-credential-store.ts:294
-- [ ] AUTH-096 (P1) Logging in again with the same identity updates the existing row (and purges superseded disabled rows) instead of adding one; API keys match on exact key (token part for alibaba-token-plan, otari, cloudflare-*). packages/ai/src/auth/sqlite-credential-store.ts:323
-- [ ] AUTH-097 (P1) Same email in two orgs of an org-scoped provider stays two accounts; an org-less legacy row is upgraded by a login that carries the org. packages/ai/src/auth/sqlite-credential-store.ts:323
+- [x] AUTH-094 (P1) Delete is soft: disabled_cause set (`deleted by user`, `deduplicated duplicate credential`, a refresh error …); empty cause becomes `disabled`; active queries skip disabled rows. packages/ai/src/auth/sqlite-credential-store.ts:251
+- [x] AUTH-095 (P1) OAuth identity key: org-scoped providers `email:<e>\|org:<o>` (else account/project base, else org); others `account:` then `email:` then `project:`; email lower-cased; identifiers also read from JWT claims of access/refresh. packages/ai/src/auth/sqlite-credential-store.ts:294
+- [x] AUTH-096 (P1) Logging in again with the same identity updates the existing row (and purges superseded disabled rows) instead of adding one; API keys match on exact key (token part for alibaba-token-plan, otari, cloudflare-*). packages/ai/src/auth/sqlite-credential-store.ts:323
+- [x] AUTH-097 (P1) Same email in two orgs of an org-scoped provider stays two accounts; an org-less legacy row is upgraded by a login that carries the org. packages/ai/src/auth/sqlite-credential-store.ts:323
 - [ ] AUTH-098 (P1) At load, duplicate OAuth rows of one identity are pruned keeping the newest. packages/ai/src/auth/pool.ts:471
 - [ ] AUTH-099 (P2) Migration v7→v8 splits provider `singularityapi` into -dev (keys starting `sk-sapi-`) and -tech. packages/ai/src/auth/sqlite-credential-store.ts:1795
 - [ ] AUTH-100 (P2) A corrupt agent.db is preserved aside and recreated, salvaging readable credential and local-provider rows. packages/ai/src/auth/sqlite-credential-store.ts:1066
 - [ ] AUTH-101 (P2) Other processes' writes are noticed via data_version and a trigger-maintained auth_change_revision, and the in-memory pool reloads. packages/ai/src/auth/pool.ts:189
-- [ ] AUTH-102 (P2) Tables auth_credential_blocks(credential_id, provider_key `<provider>:<type>`, block_scope, blocked_until_ms) keep the later of two expiries; expired rows are swept. packages/ai/src/auth/sqlite-credential-store.ts:1370
-- [ ] AUTH-103 (P2) Table auth_credential_refresh_leases(credential_id, owner, expires_at_ms) is a cross-process refresh lock, taken over only once expired. packages/ai/src/auth/sqlite-credential-store.ts:1160
+- [x] AUTH-102 (P2) Tables auth_credential_blocks(credential_id, provider_key `<provider>:<type>`, block_scope, blocked_until_ms) keep the later of two expiries; expired rows are swept. packages/ai/src/auth/sqlite-credential-store.ts:1370
+- [x] AUTH-103 (P2) Table auth_credential_refresh_leases(credential_id, owner, expires_at_ms) is a cross-process refresh lock, taken over only once expired. packages/ai/src/auth/sqlite-credential-store.ts:1160
 - [ ] AUTH-104 (P2) The same file holds cache(key,value,expires_at), usage_history, clients, client_usage and auth_broker_local_providers tables. packages/ai/src/auth/sqlite-credential-store.ts:1197
-- [ ] AUTH-105 (P2) Sealing: AES-256-GCM, per-row 16-byte salt, key+nonce by HKDF-SHA256 info `omp credential v1`, data = base64(ciphertext+tag); master key 32 bytes in the OS vault (service `sh.omp.agent`, name `credential-key`). packages/ai/src/auth/credential-cipher.ts:55
+- [x] AUTH-105 (P2) Sealing: AES-256-GCM, per-row 16-byte salt, key+nonce by HKDF-SHA256 info `omp credential v1`, data = base64(ciphertext+tag); master key 32 bytes in the OS vault (service `sh.omp.agent`, name `credential-key`). packages/ai/src/auth/credential-cipher.ts:55
 - [ ] AUTH-106 (P2) `auth.encrypt` (env OMP_AUTH_ENCRYPT): unset keeps the store's mode, fresh stores encrypt only when the vault answers without prompting (never over SSH, CI or Linux without display); false unseals; no vault leaves plaintext. packages/ai/src/auth/sqlite-credential-store.ts:769
 - [ ] AUTH-107 (P2) Sealed rows that cannot be opened are skipped with a warning (different master key: log in again; vault locked: unlock), retried every 5 s; a request then fails with a sealed-credential error instead of \"no key\". packages/ai/src/auth/sqlite-credential-store.ts:992
 - [ ] AUTH-108 (P2) Disabled events are logged, delivered to listeners and buffered (max 32) until the first subscriber. packages/ai/src/auth/pool.ts:599
@@ -183,11 +183,11 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### API key resolution
 
-- [ ] AUTH-112 (P1) Order: --api-key runtime override; models.yml apiKey; OAuth account; /login API key; config fallback key; environment variable; other stored API key. packages/ai/src/auth/cascade.ts:540
+- [x] AUTH-112 (P1) Order: --api-key runtime override; models.yml apiKey; OAuth account; /login API key; config fallback key; environment variable; other stored API key. packages/ai/src/auth/cascade.ts:540
 - [ ] AUTH-113 (P1) Env fallback per provider: the rule's `env` names, else the model catalogue's envVars; anthropic uses ANTHROPIC_OAUTH_TOKEN then ANTHROPIC_API_KEY (ANTHROPIC_FOUNDRY_API_KEY first in Foundry mode). packages/ai/src/env-api-key.ts:1
 - [ ] AUTH-114 (P1) An env value named in a config apiKey is substituted: the configured string is looked up as an environment variable, else used literally. packages/ai/src/auth/cascade.ts:42
 - [ ] AUTH-115 (P1) A keyless fallback credential (llama-cpp-local, lm-studio-local, vllm-local) counts as no authentication for source selection but the provider still works. packages/ai/src/auth/cascade.ts:204
-- [ ] AUTH-116 (P1) The source description reads `runtime override (--api-key)`, `config override (models.yml)`, `local store · oauth #<id> (<email>)`, `provider config (fallback)`, `env (over local store)`. packages/ai/src/auth/cascade.ts:724
+- [x] AUTH-116 (P1) The source description reads `runtime override (--api-key)`, `config override (models.yml)`, `local store · oauth #<id> (<email>)`, `provider config (fallback)`, `env (over local store)`. packages/ai/src/auth/cascade.ts:724
 - [ ] AUTH-117 (P2) Google Vertex: GOOGLE_CLOUD_API_KEY, else `<authenticated>` when ADC file, project and location env vars all exist. packages/ai/src/registry/hooks/env.ts:1
 - [ ] AUTH-118 (P2) AWS providers report `<authenticated>` for access keys, bearer token, web identity, container credentials, EC2 instance role or a configured profile (re-probed when the files change); AWS_BEDROCK_SKIP_AUTH short-circuits Bedrock. packages/ai/src/registry/aws.ts:1
 - [ ] AUTH-119 (P2) A session restricted to an OAuth account pool never uses runtime/config keys: `No API key for provider: <p> (session <s> is restricted …)`. packages/ai/src/auth/cascade.ts:560
@@ -239,15 +239,15 @@ Tables that live in code and must be carried over as data: usage provider list a
 ### OAuth token refresh
 
 - [ ] AUTH-152 (P1) Tokens refresh before use 60 s ahead of expiry (provider window-ms overrides: Anthropic and Google AI Ultra 300 s) and the new token is saved to the store. packages/ai/src/auth/refresh.ts:49
-- [ ] AUTH-153 (P1) Concurrent refreshes of one credential share one exchange in a process; across processes a store lease (15 s TTL, renewed every 5 s, polled every 50 ms) lets one refresh and others adopt the result. packages/ai/src/auth/refresh.ts:71
-- [ ] AUTH-154 (P1) Saving is compare-and-set on the old data, so a re-login or another process's rotation is never overwritten. packages/ai/src/auth/refresh.ts:543
-- [ ] AUTH-155 (P1) A definitive failure (dead grant) disables the row with cause `oauth refresh failed: <error>` and notifies; a transient failure keeps the still-valid token and retries after 10 s; refresh-failure block lasts 5 min. packages/ai/src/auth/refresh.ts:686
+- [x] AUTH-153 (P1) Concurrent refreshes of one credential share one exchange in a process; across processes a store lease (15 s TTL, renewed every 5 s, polled every 50 ms) lets one refresh and others adopt the result. packages/ai/src/auth/refresh.ts:71
+- [x] AUTH-154 (P1) Saving is compare-and-set on the old data, so a re-login or another process's rotation is never overwritten. packages/ai/src/auth/refresh.ts:543
+- [x] AUTH-155 (P1) A definitive failure (dead grant) disables the row with cause `oauth refresh failed: <error>` and notifies; a transient failure keeps the still-valid token and retries after 10 s; refresh-failure block lasts 5 min. packages/ai/src/auth/refresh.ts:686
 - [ ] AUTH-156 (P1) A credential disabled automatically shows `<Login name> account <email> was signed out automatically. Run /login to sign in again.` (only for OAuth-login providers). packages/coding-agent/src/session/credential-disabled-notice.ts:14
 - [ ] AUTH-157 (P2) Callers wait at most 10 s (`OAuth token refresh timed out for provider: <p>`) but the exchange runs up to 60 s and is still persisted. packages/ai/src/auth/refresh.ts:77
 - [ ] AUTH-158 (P2) A recovery refresh within 5 min of this token's minting reuses it instead of exchanging. packages/ai/src/auth/refresh.ts:70
 - [ ] AUTH-159 (P2) Saving an exchanged token retries a busy store for up to 60 s; shutdown waits for refreshes in flight (up to 125 s). packages/ai/src/auth/refresh.ts:92
-- [ ] AUTH-160 (P2) A rejected refresh token after taking over a stalled refresher's lease does not disable the login. packages/ai/src/auth/refresh.ts:812
-- [ ] AUTH-161 (P2) After refresh the stored organization/residency fields carry over only while the organization is unchanged; a known grant end only moves earlier. packages/ai/src/auth/refresh.ts:543
+- [x] AUTH-160 (P2) A rejected refresh token after taking over a stalled refresher's lease does not disable the login. packages/ai/src/auth/refresh.ts:812
+- [x] AUTH-161 (P2) After refresh the stored organization/residency fields carry over only while the organization is unchanged; a known grant end only moves earlier. packages/ai/src/auth/refresh.ts:543
 - [ ] AUTH-162 (P2) 3, 2 and 1 days before an Anthropic grant ends (refreshExpires, else authorized+30 d), once per day: `<Provider> login for <account> expires in <duration>. Run /login <id> to renew it.` packages/coding-agent/src/session/login-expiry.ts:30
 
 ### Usage limits: service and cache

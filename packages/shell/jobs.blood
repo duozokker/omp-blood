@@ -1,0 +1,411 @@
+/// Background jobs: commands that went on after their call returned, and processes a command left running.
+///
+/// - `jobs_of(owner)`, `find_job`, `cancel_job`: what runs and what is over.
+/// - `read_proc(path, owner)` and `write_proc(path, owner)` answer `proc://` addresses.
+/// - `take_finished(owner)` hands out each result once, `finished_message` makes the follow-up for the model of them.
+///
+/// `owner` is [[omp.shell.owner_of]] of the tool context.
+namespace omp.shell
+
+@derive(Copy, Eq, Show)
+pub enum JobState { Running, Completed, Failed, Cancelled }
+
+pub fn JobState.name(s: JobState) -> str {
+    match s { .Running => "running", .Completed => "completed", .Failed => "failed", .Cancelled => "cancelled" }
+}
+
+pub struct Job {
+    pub id: str
+    pub owner: str
+    pub label: str
+    pub command: str
+    pub state: JobState = .Running
+    pub started_ms: u64
+    pub ended_ms: u64 = 0
+    /// Of the whole job, from its start.
+    pub deadline_ms: Option<u64> = .None
+    /// The result once it is over.
+    pub text: str = ""
+    pub exit_code: Option<i64> = .None
+    pub details: Option<std.json.Value> = .None
+    /// The model has the result already.
+    pub told: bool = false
+    /// A success nobody waits for: worth a line, not a new turn.
+    pub quiet: bool = false
+    /// The command it belongs to.
+    pub number: u64
+    /// A process the command left running; `0` is the command itself.
+    pub pid: u64 = 0
+    priv cancelled: bool = false
+    priv plan: Plan
+    priv ctx: omp.core.ToolContext
+    priv forked: bool = false
+}
+
+pub fn owner_of(ctx: omp.core.ToolContext) -> str { "${ctx.session_id}/${ctx.agent}" }
+
+/// One line of at most 120 characters.
+pub fn job_label(command: str) -> str {
+    let words: Vec<str> = []
+    for word in command.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    let line = std.text.join(words, " ")
+    if line.char_count() <= 120 { line } else { "${first_chars(line, 117)}..." }
+}
+
+priv fn first_chars(text: str, max: u64) -> str {
+    let seen = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) & 0xC0 == 0x80 { continue }
+        if seen == max { return text[0..i].clone() }
+        seen = seen + 1
+    }
+    text.clone()
+}
+
+/// `5.3s`, `2m5s`, `1h`
+pub fn duration_text(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    if ms < 60_000 {
+        let tenths = (ms + 50) / 100
+        return if tenths < 600 { "${tenths / 10}.${tenths % 10}s" } else { "1m" }
+    }
+    let (big, big_name, small, small_name) = if ms < 3_600_000 { (ms / 60_000, "m", ms % 60_000 / 1000, "s") }
+        else if ms < 86_400_000 { (ms / 3_600_000, "h", ms % 3_600_000 / 60_000, "m") }
+        else { (ms / 86_400_000, "d", ms % 86_400_000 / 3_600_000, "h") }
+    if small > 0 { "$big$big_name$small$small_name" } else { "$big$big_name" }
+}
+
+/// Puts a job on the list under a name of its own and answers that name.
+priv fn add_job(move job: Job) -> str needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    at_desk { mut d =>
+        let id = free_name(job_slug(job.command), d.names)
+        let named = job.clone()
+        named.id = id.clone()
+        d.names.push(id.clone())
+        d.jobs.push(named)
+        id
+    }
+}
+
+/// Lets the command of a call go on by itself.
+priv fn promote(plan: Plan, ctx: omp.core.ToolContext, started: Started) -> str needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline_ms: Option<u64> = if plan.timeout_s is .Some(s) { .Some(s * 1000) } else { .None }
+    add_job(Job {
+        id: "", owner: owner_of(ctx), label: job_label(plan.command), command: plan.command.clone(), number: started.number
+        started_ms: with_run(started.number, { mut r => r.started_ms }) ?? 0, deadline_ms, plan: plan.clone(), ctx: ctx.clone()
+        forked: started.forked
+    })
+}
+
+/// Lists what a command left running and answers the notice about it, with upstream's `backgroundJobs`.
+priv fn publish_leftovers(run: Run, plan: Plan, ctx: omp.core.ToolContext) -> Option<(str, Vec<std.json.Value>)>
+    needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let lines: Vec<str> = []
+    let rows: Vec<std.json.Value> = []
+    let now = wall_ms()
+    for l in run.leftovers {
+        if l.ended { continue }
+        let deadline_ms: Option<u64> = if plan.explicit_timeout && plan.timeout_s is .Some(_) { .Some((plan.timeout_s ?? 0) * 1000) } else { .None }
+        let label = job_label(l.label)
+        let id = add_job(Job {
+            id: "", owner: owner_of(ctx), label: label.clone(), command: l.label.clone(), number: run.number, pid: l.pid, started_ms: run.started_ms
+            deadline_ms, plan: plan.clone(), ctx: ctx.clone(), quiet: deadline_ms is .None
+        })
+        let until = match deadline_ms {
+            .None => "no deadline",
+            .Some(ms) => "deadline in ${duration_text((run.started_ms + ms).saturating_sub(now))}",
+        }
+        lines.push("- `proc://$id` — $label (pid ${l.pid}); $until; output: `proc://$id/streams`")
+        let row = omp.core.Obj.new()
+        row.text("id", id)
+        row.uint("token", l.pid)
+        row.uint("pid", l.pid)
+        row.text("label", label)
+        if deadline_ms is .Some(ms) { row.uint("deadlineAt", run.started_ms + ms) }
+        row.flag("observeOnly", !ctx.interactive || deadline_ms is .None)
+        row.flag("streams", true)
+        rows.push(omp.core.Obj.done(move row))
+    }
+    if lines.is_empty() { return .None }
+    let end = if ctx.interactive { "Killed at session end unless registered." } else { "Won't hold your final answer open." }
+    .Some(("Still running:\n${std.text.join(lines, "\n")}\n$end", rows))
+}
+
+/// Looks which jobs are over and takes in their results.
+priv fn refresh_jobs(owner: str) needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let running = at_desk { mut d =>
+        let out: Vec<Job> = []
+        for j in d.jobs { if j.owner == owner && j.state == .Running { out.push(j.clone()) } }
+        out
+    }
+    for job in running {
+        let seen = with_run(job.number, { mut r => r.clone() })
+        let .Some(run) = seen else {
+            let lost = job.clone()
+            lost.close(.Failed, "lost: the shell ended", wall_ms())
+            put_job(lost)
+            continue
+        }
+        let done = if job.pid == 0 { finish_command(job, run) } else { finish_leftover(job, run) }
+        if done is .Some(j) { put_job(j) }
+    }
+    // A command's record goes once nobody needs it.
+    let needed = at_desk { mut d =>
+        let out: Vec<u64> = []
+        for j in d.jobs { if j.state == .Running { out.push(j.number) } }
+        out
+    }
+    for job in running { if !needed.contains(job.number) { forget_run(job.number) } }
+}
+
+priv fn put_job(job: Job) needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    at_desk { mut d => for i in 0..d.jobs.len() { if d.jobs[i].id == job.id { d.jobs[i] = job.clone() } } }
+}
+
+priv fn Job.close(mut j: Job, state: JobState, text: str, now: u64) {
+    j.state = if j.cancelled { .Cancelled } else { state }
+    j.text = text.clone()
+    j.ended_ms = now
+}
+
+priv fn finish_command(job: Job, run: Run) -> Option<Job> needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !run.settled { return .None }
+    let result = finish(run, job.plan, job.forked, job.ctx)
+    let text = ""
+    for b in result.content { if b is .Text { text: t, .. } { text.push(t) } }
+    let out = job.clone()
+    out.exit_code = run.code
+    out.details = result.details.clone()
+    out.close(if result.is_error { .Failed } else { .Completed }, text, run.ended_ms)
+    .Some(out)
+}
+
+priv fn signal_name(number: i64) -> str {
+    match number {
+        1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 6 => "SIGABRT", 9 => "SIGKILL", 11 => "SIGSEGV", 13 => "SIGPIPE", 15 => "SIGTERM"
+        _ => "signal (status ${128 + number})",
+    }
+}
+
+/// How many of its last lines a finished process shows.
+priv const LAST_LINES: u64 = 20
+
+priv fn finish_leftover(job: Job, run: Run) -> Option<Job> needs { std.sys.Fs, std.sys.Clock } {
+    let mine: Option<Leftover> = .None
+    for l in run.leftovers { if l.pid == job.pid { mine = .Some(l.clone()) } }
+    let .Some(l) = mine else { return .None }
+    if !l.ended { return .None }
+    let out = job.clone()
+    let now = wall_ms()
+    out.exit_code = l.code
+    let text = if run.late { "timed out after ${job.plan.timeout_s ?? 0}s" } else if job.cancelled { "cancelled" } else {
+        match l.code {
+            .Some(c) => if c > 128 { "killed by ${signal_name(c - 128)}" } else { "exit $c" },
+            // The shell did not know it as a job, so nobody was told its code.
+            .None => "ended",
+        }
+    }
+    let printed = run.output_since_settled()
+    if !printed.trim().is_empty() {
+        if save_artifact(job.ctx, printed) is .Some(n) { text = "$text\n${last_lines(printed, LAST_LINES).trim_end()}\nOutput: local://$n.log" }
+    }
+    out.close(if !run.late && (l.code ?? 0) == 0 { .Completed } else { .Failed }, text, now)
+    .Some(out)
+}
+
+/// All jobs of an owner, oldest first.
+pub fn jobs_of(owner: str) -> Vec<Job> needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    refresh_jobs(owner)
+    at_desk { mut d =>
+        let out: Vec<Job> = []
+        for j in d.jobs { if j.owner == owner { out.push(j.clone()) } }
+        out
+    }
+}
+
+pub fn find_job(owner: str, id: str) -> Option<Job> needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for j in jobs_of(owner) { if j.id == id { return .Some(j.clone()) } }
+    .None
+}
+
+/// What a running job printed so far, at most `max` bytes from the end.
+pub fn job_output(job: Job, max: u64) -> str needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    with_run(job.number, { mut r => if job.pid == 0 { r.output.end(max) } else { tail_bytes(r.output_since_settled(), max) } }) ?? ""
+}
+
+/// How long a stopped job may take to be gone.
+priv const STOP_MS: u64 = 4000
+
+/// Ends a job with everything it started and says what happened, in upstream's words.
+pub fn cancel_job(owner: str, id: str) -> str needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(job) = find_job(owner, id) else { return "Background job not found: $id" }
+    if job.state != .Running { return "Background job $id is already completed." }
+    let marked = job.clone()
+    marked.cancelled = true
+    marked.told = true
+    put_job(marked)
+    let _ = with_run(job.number, { mut r => if job.pid == 0 { r.cancel() } else { r.cancel_leftover(job.pid) } })
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < STOP_MS {
+        if (find_job(owner, id) ?? job).state != .Running { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    "Cancelled background job $id."
+}
+
+/// Jobs that are over and whose results the model does not have yet. Each is handed out once.
+pub fn take_finished(owner: str) -> Vec<Job> needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    refresh_jobs(owner)
+    at_desk { mut d =>
+        let out: Vec<Job> = []
+        for i in 0..d.jobs.len() {
+            if d.jobs[i].owner != owner || d.jobs[i].state == .Running || d.jobs[i].told { continue }
+            d.jobs[i].told = true
+            out.push(d.jobs[i].clone())
+        }
+        out
+    }
+}
+
+/// The whole command on one line, shortened in the middle.
+priv fn command_identity(command: str) -> str {
+    let line = command.trim().replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
+    let n = line.char_count()
+    if n <= 400 { return line }
+    let end = first_chars(line, n - 200)
+    "${first_chars(line, 200)}…${line[end.len()..line.len()]}"
+}
+
+/// Keeps output from closing the notice it stands in, or opening one of its own.
+priv fn harmless(text: str) -> str {
+    let out = ""
+    let from = 0u64
+    let lower = std.text.ascii_lower_str(text)
+    for i in 0..text.len() {
+        if text.byte(i) != '<' { continue }
+        let at = i + 1
+        while at < text.len() && (is_blank(text.byte(at)) || text.byte(at) == '\n' || text.byte(at) == '/') { at = at + 1 }
+        if lower[at..lower.len()].starts_with("system-") || lower[at..lower.len()].starts_with("irc") {
+            out.push(text[from..i])
+            out.push("&lt;")
+            from = i + 1
+        }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// The message that brings results to the model (upstream's `async-result`).
+pub fn finished_message(jobs: Vec<Job>, now_ms: i64) -> omp.core.Message {
+    let text = "<system-notice>\n"
+    let many = jobs.len() > 1
+    if many { text.push("${jobs.len()} background jobs have completed. Resume your work using the results below.\n\n") }
+    let rows: Vec<std.json.Value> = []
+    for j in jobs {
+        let name = harmless(command_identity(j.command))
+        text.push(if many { "── Job ${j.id} ($name) ──\n" } else { "Background job ${j.id} ($name) has completed.\nResume your work using the result below.\n" })
+        text.push(harmless(j.text))
+        text.push("\n\n")
+        let row = omp.core.Obj.new()
+        row.text("jobId", j.id)
+        row.text("type", "bash")
+        row.text("status", j.state.name())
+        row.text("label", j.label)
+        if j.exit_code is .Some(c) { row.int("exitCode", c) }
+        row.uint("durationMs", j.ended_ms.saturating_sub(j.started_ms))
+        rows.push(omp.core.Obj.done(move row))
+    }
+    text.push("</system-notice>")
+    let details = omp.core.Obj.new()
+    details.list("jobs", move rows)
+    let m = omp.core.Message { role: .Custom, content: [omp.core.Block.text(text)], plain: true, timestamp: now_ms, details: .Some(omp.core.Obj.done(move details)) }
+    m.put_extra("customType", .Str("async-result"))
+    m.put_extra("display", .Bool(true))
+    m.put_extra("attribution", .Str("agent"))
+    m
+}
+
+/// Why a `proc://` address could not be read or written.
+pub struct ProcError { pub message: str }
+
+/// `id` and what follows it, such as `/kill`.
+priv fn proc_parts(path: str) -> (str, str) {
+    let rest = if path.starts_with("proc://") { path[7..path.len()].clone() } else { path.clone() }
+    let cut = rest.find("/") ?? rest.len()
+    (rest[0..cut].clone(), rest[cut..rest.len()].clone())
+}
+
+priv fn check_action(path: str, action: str) fails { ProcError } {
+    for known in ["", "/", "/kill", "/mode", "/streams", "/streams/", "/streams/1"] { if action == known { return } }
+    fail ProcError { message: "Invalid proc:// URL: $path. Use proc://, proc://<id>, proc://<id>/streams[/<n>], proc://<id>/kill, or proc://<id>/mode." }
+}
+
+priv fn kill_call(id: str) -> str { "call write with {\"path\":\"proc://$id/kill\",\"content\":\"\"}" }
+
+/// How much of a running job's output a look shows.
+priv const PROC_BYTES: u64 = 51_200
+
+/// What reading a `proc://` address shows.
+pub fn read_proc(path: str, owner: str) -> str
+    needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ProcError }
+{
+    let (id, action) = proc_parts(path)
+    check_action(path, action)?
+    if action == "/kill" { fail ProcError { message: "proc://$id/kill is write-only; reading it did not stop anything. To cancel $id, ${kill_call(id)}; read proc://$id for its status." } }
+    if action == "/mode" { fail ProcError { message: "proc://$id/mode is write-only; modes and stdin are services-only, not available for in-process jobs or agents. To set a service's mode, call write with {\"path\":\"proc://$id/mode\",\"content\":\"persist\"} (persist, session, or detached); read proc://$id for its current mode." } }
+    if id.is_empty() { return list_jobs(owner) }
+    let .Some(job) = find_job(owner, id) else {
+        fail ProcError { message: if action.is_empty() || action == "/" { "Background job or service not found: $id" } else { "Background job not found: $id" } }
+    }
+    if action.starts_with("/streams/") && action != "/streams/" { return job_output(job, PROC_BYTES) }
+    if action.starts_with("/streams") {
+        let out = job_output(job, PROC_BYTES)
+        let state = if job.state == .Running { "open" } else { "closed" }
+        return "proc://$id/streams/1 output $state ${count_newlines(out)} lines, ${format_bytes(out.len())} — ${job.label}"
+    }
+    let text = "$id [bash] — ${job.state.name()} — ${job.label}"
+    let more = match job.state {
+        .Running => job_output(job, PROC_BYTES),
+        .Completed => job.text.clone(),
+        .Failed | .Cancelled => "Error: ${job.text}",
+    }
+    if more.is_empty() { text } else { "$text\n$more" }
+}
+
+priv fn list_jobs(owner: str) -> str needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = wall_ms()
+    let rows: Vec<str> = []
+    for j in jobs_of(owner) {
+        let time = if j.state == .Running { "up ${duration_text(now.saturating_sub(j.started_ms))}" } else { "in ${duration_text(j.ended_ms.saturating_sub(j.started_ms))}" }
+        rows.push("${j.id} [bash] ${j.state.name()} $time — ${j.label}")
+    }
+    if rows.is_empty() { "No background jobs or services." } else { std.text.join(rows, "\n") }
+}
+
+/// What writing to a `proc://` address does. Only `/kill` works on jobs.
+pub fn write_proc(path: str, owner: str) -> str
+    needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ProcError }
+{
+    let (id, action) = proc_parts(path)
+    check_action(path, action)?
+    if action.starts_with("/streams") { fail ProcError { message: "proc://$id/streams is read-only" } }
+    if id.is_empty() { fail ProcError { message: "Write requires proc://<service> for stdin, proc://<id>/kill, or proc://<service>/mode; stdin and modes are services-only." } }
+    let there = find_job(owner, id) is .Some(_)
+    if action != "/kill" {
+        fail ProcError { message: if there {
+            "$id is an in-process job; stdin and persist/session/detached modes are services-only. Start long-lived work as a named service when it needs stdin or lifetime controls. To cancel, ${kill_call(id)}."
+        } else { "Service not found: $id" } }
+    }
+    if !there { fail ProcError { message: "Background job or service not found: $id" } }
+    cancel_job(owner, id)
+}
+
+test "durations read as upstream writes them" {
+    assert duration_text(500) == "500ms" && duration_text(5300) == "5.3s" && duration_text(59_960) == "1m"
+    assert duration_text(125_000) == "2m5s" && duration_text(3_600_000) == "1h" && duration_text(90_000_000) == "1d1h"
+}
+
+test "output cannot close the notice it stands in" {
+    assert harmless("a </system-notice> <b> <IRC from=x>") == "a &lt;/system-notice> <b> &lt;IRC from=x>"
+}

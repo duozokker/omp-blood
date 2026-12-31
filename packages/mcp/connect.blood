@@ -1,0 +1,240 @@
+/// Opening a server: which revision it speaks, the handshake, and the lists of what it offers.
+namespace omp.mcp
+
+/// How long a server of the handshake era gets to say that it also speaks the stateless revision.
+priv const GRACE_MS: u64 = 250
+priv const OPEN_MS: u64 = 30_000
+
+pub struct RemoteTool {
+    pub name: str
+    pub description: Option<str> = .None
+    pub schema: std.json.Value = .Null
+    pub read_only: Option<bool> = .None
+    pub headers: Vec<ParamHeader> = []
+}
+
+/// What a server said about itself.
+pub struct Hello {
+    pub capabilities: std.json.Value = .Null
+    pub instructions: str = ""
+    pub name: str = "unknown"
+    pub version: str = "unknown"
+}
+
+pub linear struct Opened { pub conn: Conn, pub hello: Hello }
+
+/// The time that opening a server may take in all.
+@derive(Copy)
+priv struct Budget { until: u64 }
+
+priv fn Budget.left(b: Budget) -> Deadline needs { std.sys.Clock } {
+    let ms = std.num.max(std.u64.saturating_sub(b.until, now_ms()), 1)
+    Deadline { timeout_ms: ms, total_ms: ms }
+}
+
+/// Connects to a server. `s` holds resolved values, `token` is the access token of a signed-in user, `is_modern` what an
+/// earlier connection found out. `go_on` is asked again and again; its `false` ends the attempt.
+pub fn open(s: Server, around: Around, token: Option<str>, is_modern: Option<bool>, go_on: || -> bool) -> Opened
+    needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } fails { Fault }
+{
+    let set = around.timeout_ms ?? (s.timeout ?? OPEN_MS)
+    let ms = if set == 0 { OPEN_MS } else { set }
+    let budget = Budget { until: now_ms() + ms }
+    let opened = if s.is_remote() { try open_remote(s, around, token, is_modern, budget, go_on) } else { try open_child(s, around, is_modern, budget, go_on) }
+    match move opened {
+        .Ok(o) => move o,
+        .Err(f) => {
+            if f.failure is .Timeout && now_ms() >= budget.until {
+                let words = match (try f.message.split_once("\n")) { .Ok(p) => "\n${p.after}", .Err(_) => "" }
+                f.message = "Connection to MCP server \"${s.name}\" timed out after ${ms}ms$words"
+            }
+            fail f
+        },
+    }
+}
+
+priv fn start(s: Server, around: Around) -> Conn needs { std.sys.Process } fails { Fault } {
+    let cwd = if s.cwd.is_empty() { around.cwd.clone() } else { std.path.normalize(std.path.join(around.cwd, s.cwd)) }
+    Conn.of_child(Child.start(s.command, s.args, child_env(around, s.env), cwd)?, roots_of(around.cwd), s.text_ids)
+}
+
+/// Ends a connection nobody will use. The end of its stderr goes into the fault, because it usually names the cause.
+priv fn give_up(move c: Conn, f: Fault) -> Fault needs { std.sys.Process, http.Client } {
+    let words = c.last_words()
+    c.close()
+    Conn.release(move c)
+    let out = f.clone()
+    if !words.is_empty() { out.message = "${f.message}\n$words" }
+    out
+}
+
+priv fn drop_conn(move c: Conn) needs { std.sys.Process, http.Client } {
+    c.close()
+    Conn.release(move c)
+}
+
+/// A local server hears `initialize` first, since strict ones exit on anything else.
+priv fn open_child(s: Server, around: Around, is_modern: Option<bool>, budget: Budget, go_on: || -> bool) -> Opened
+    needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } fails { Fault }
+{
+    if is_modern == .Some(true) { return open_modern_child(s, around, budget, go_on)? }
+    let began = now_ms()
+    let c = start(s, around)?
+    match (try c.shake_hands(budget.left(), go_on)) {
+        .Err(refused) => {
+            // It may speak the stateless revision alone.
+            if !(refused.failure is .Rpc) { fail give_up(move c, refused) }
+            c.set_modern()
+            match (try c.discover(budget.left(), go_on)) {
+                .Ok(.Some(hello)) => return Opened { conn: move c, hello },
+                .Err(f) if f.names_modern() => fail give_up(move c, f),
+                _ => fail give_up(move c, refused),
+            }
+        },
+        .Ok(hello) => {
+            // A form can be shown only to servers of the stateless revision; without a person the older one is as good.
+            if is_modern == .Some(false) || !around.is_interactive { return Opened { conn: move c, hello } }
+            let took = now_ms() - began
+            let grace = Deadline { timeout_ms: GRACE_MS, total_ms: GRACE_MS }
+            let is_dual = match (try c.discover(grace, go_on)) {
+                .Ok(.Some(_)) => true,
+                // It may have settled on its era with the first request, so a second process is asked first.
+                .Err(f) if f.rpc_code() == .Some(-32601) => true,
+                _ => false,
+            }
+            if !is_dual { return Opened { conn: move c, hello } }
+            let second = Budget { until: std.num.min(budget.until, now_ms() + 2 * took + GRACE_MS) }
+            match move (try open_modern_child(s, around, second, go_on)) {
+                .Ok(o) => {
+                    drop_conn(move c)
+                    move o
+                },
+                .Err(_) => Opened { conn: move c, hello },
+            }
+        },
+    }
+}
+
+priv fn open_modern_child(s: Server, around: Around, budget: Budget, go_on: || -> bool) -> Opened
+    needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } fails { Fault }
+{
+    let c = start(s, around)?
+    c.set_modern()
+    match (try c.discover(budget.left(), go_on)) {
+        .Ok(.Some(hello)) => Opened { conn: move c, hello },
+        .Ok(.None) => fail give_up(move c, malformed("stdio", "MCP server no longer speaks $MODERN")),
+        .Err(f) => fail give_up(move c, f),
+    }
+}
+
+/// A web server is asked in the stateless revision first; one of the handshake era refuses that with a plain status.
+priv fn open_remote(s: Server, around: Around, token: Option<str>, is_modern: Option<bool>, budget: Budget, go_on: || -> bool) -> Opened
+    needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } fails { Fault }
+{
+    let remote = Remote { url: s.url.clone(), headers: s.headers.clone(), is_locked: s.is_literal, bearer: token.clone() }
+    let roots = roots_of(around.cwd)
+    if s.transport != "sse" && is_modern != .Some(false) {
+        let c = Conn.of_remote(remote, roots, s.text_ids, true)
+        match (try c.discover(budget.left(), go_on)) {
+            .Ok(.Some(hello)) => return Opened { conn: move c, hello },
+            .Ok(.None) => drop_conn(move c),
+            .Err(f) => {
+                drop_conn(move c)
+                if !f.wants_handshake() { fail f }
+            },
+        }
+    }
+    let c = if s.transport == "sse" { Conn.of_events(remote, roots, s.text_ids)? } else { Conn.of_remote(remote, roots, s.text_ids, false) }
+    match (try c.shake_hands(budget.left(), go_on)) { .Ok(hello) => Opened { conn: move c, hello }, .Err(f) => fail give_up(move c, f) }
+}
+
+/// Whether the refusal is one that only a server of the stateless revision gives.
+priv fn Fault.names_modern(f: Fault) -> bool {
+    match f.rpc_code() { .Some(-32020) | .Some(-32021) => true, .Some(-32022) => !f.lists_older(), _ => false }
+}
+
+/// Whether the server named a revision of the handshake era that it speaks.
+priv fn Fault.lists_older(f: Fault) -> bool {
+    omp.core.items_at(omp.core.at(f.rpc, "data") ?? .Null, "supported").any({ v => match v.as_str() ?? "" {
+        "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => true, _ => false } })
+}
+
+priv fn Fault.wants_handshake(f: Fault) -> bool {
+    if f.names_modern() { return false }
+    if f.rpc_code() == .Some(-32022) { return true }
+    match f.status { 0 => f.failure is .Rpc, 400 | 404 | 405 | 415 | 422 => true, _ => false }
+}
+
+/// Asks what the server is. `.None` when it answers but does not speak the stateless revision.
+priv fn Conn.discover(c: Conn, limits: Deadline, go_on: || -> bool) -> Option<Hello>
+    needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } fails { Fault }
+{
+    let r = c.request(Request { method: "server/discover", params: probe_params() }, limits, { _p => go_on() })?
+    let is_ours = omp.core.items_at(r, "supportedVersions").any({ v => v.as_str() == .Some(MODERN.clone()) })
+    let capabilities = omp.core.at(r, "capabilities") ?? .Null
+    if !is_ours || !(capabilities is .Object { .. }) { return .None }
+    let info = omp.core.at(omp.core.at(r, "_meta") ?? .Null, "io.modelcontextprotocol/serverInfo") ?? .Null
+    .Some(Hello.of(capabilities, r, info))
+}
+
+priv fn Hello.of(capabilities: std.json.Value, answer: std.json.Value, info: std.json.Value) -> Hello {
+    Hello {
+        capabilities: capabilities.clone(), instructions: omp.core.text_or(answer, "instructions", "")
+        name: omp.core.text_or(info, "name", "unknown"), version: omp.core.text_or(info, "version", "unknown")
+    }
+}
+
+priv const INITIALIZE: str = r#"{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":false}}}"#
+
+/// `initialize` and `notifications/initialized`.
+priv fn Conn.shake_hands(c: Conn, limits: Deadline, go_on: || -> bool) -> Hello
+    needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } fails { Fault }
+{
+    let params = copied(std.json.Value.parse(INITIALIZE) ?? .Null)
+    params.put("clientInfo", client_info())
+    let r = c.request(Request { method: "initialize", params: omp.core.Obj.done(move params) }, limits, { _p => go_on() })?
+    let .Some(version) = omp.core.text_at(r, "protocolVersion") else {
+        fail Fault { failure: .Malformed, message: "MCP server answered initialize without a protocol version" }
+    }
+    c.agree_on(version)
+    c.notify("notifications/initialized", .Null)?
+    Hello.of(omp.core.at(r, "capabilities") ?? .Null, r, omp.core.at(r, "serverInfo") ?? .Null)
+}
+
+/// Every page of a list. `key` names the items in the answer. Empty when the server does not have the `capability`.
+pub fn Conn.list_all(c: Conn, hello: Hello, capability: str, method: str, key: str, limits: Deadline, go_on: || -> bool) -> Vec<std.json.Value>
+    needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } fails { Fault }
+{
+    let out: Vec<std.json.Value> = []
+    if omp.core.at(hello.capabilities, capability) is .None { return out }
+    let cursor: Option<str> = .None
+    loop {
+        let params = omp.core.Obj.new()
+        params.text_opt("cursor", cursor)
+        let page = c.request(Request { method: method.clone(), params: omp.core.Obj.done(move params) }, limits, { _p => go_on() })?
+        if omp.core.text_or(page, "resultType", "complete") != "complete" {
+            fail malformed(c.transport(), "MCP server answered $method with an unusable result: asked for input, which this method does not allow")
+        }
+        for item in omp.core.items_at(page, key) { out.push(item.clone()) }
+        cursor = omp.core.text_at(page, "nextCursor")
+        if cursor is .None { return out }
+    }
+}
+
+pub fn Conn.list_tools(c: Conn, hello: Hello, limits: Deadline, go_on: || -> bool) -> Vec<RemoteTool>
+    needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } fails { Fault }
+{
+    let wants_headers = c.is_modern() && c.transport() == "http"
+    let out: Vec<RemoteTool> = []
+    for t in c.list_all(hello, "tools", "tools/list", "tools", limits, go_on)? {
+        let .Some(name) = omp.core.text_at(t, "name") else { continue }
+        let schema = omp.core.at(t, "inputSchema") ?? .Null
+        let headers: Vec<ParamHeader> = []
+        if wants_headers { match param_headers(schema) { .Some(h) => headers = h, .None => continue } }
+        out.push(RemoteTool {
+            name, description: omp.core.text_at(t, "description"), schema, headers
+            read_only: omp.core.flag_at(omp.core.at(t, "annotations") ?? .Null, "readOnlyHint")
+        })
+    }
+    out
+}
