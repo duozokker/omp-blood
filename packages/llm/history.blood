@@ -1,0 +1,194 @@
+/// The conversation as one model accepts it. Mirrors upstream's `transform-messages.ts`.
+namespace omp.llm
+
+/// Marks a text block that was another model's thinking. Never sent.
+pub const DEMOTED: str = "__demoted"
+/// Marks thinking of the same weights on another host that replays in the native field. Never sent.
+pub const CARRIED: str = "__carried"
+/// Marks a user message the port wrote. Prompt caching does not count it as a turn.
+pub const SYNTHETIC: str = "__synthetic"
+
+pub const MAX_CALL_ID: u64 = 64
+
+priv fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' }
+
+pub fn index_where<T>(items: Vec<T>, matches: T -> bool) -> Option<u64> {
+    for i in 0..items.len() { if matches(items[i]) { return .Some(i) } }
+    .None
+}
+
+/// Replaces what strict providers refuse in a call id and cuts it to 64 characters.
+pub fn plain_call_id(id: str) -> str {
+    let out = ""
+    for i in 0..id.len() {
+        if out.len() >= MAX_CALL_ID { break }
+        let c = id.byte(i)
+        if is_word(c) { out.push_byte(c) } else {
+            // One mark per UTF-16 unit, as upstream cuts and replaces.
+            if c < 128 || c >= 192 { out.push("_") }
+            if c >= 240 && out.len() < MAX_CALL_ID { out.push("_") }
+        }
+    }
+    out
+}
+
+pub fn has_mark(carry: Vec<(str, std.json.Value)>, key: str) -> bool { omp.core.field(carry, key) is .Some(.Bool(true)) }
+
+pub fn is_responses(api: str) -> bool { api == "openai-responses" || api == "openai-codex-responses" || api == "azure-openai-responses" }
+
+/// The first half of a `call_id|item_id`.
+pub fn call_half(id: str) -> str {
+    match (try id.find("|")).ok() { .Some(i) if i > 0 => id[0..i].clone(), _ => id.clone() }
+}
+
+/// The history for `req.model`: calls it could not declare are gone, foreign reasoning is text or dropped, ids fit, and
+/// every call is followed by exactly one result. `rename` gives the wire's form of a foreign call id.
+pub fn replayable(req: omp.core.ModelRequest, rename: str -> str) -> Vec<omp.core.Message> needs { std.sys.Clock } {
+    let messages = without_malformed_calls(req)
+    let gone: Vec<bool> = []
+    for m in messages { gone.push(m.role == .Assistant && is_truncated_thought(m)) }
+    let seen = Origins {}
+    let names = Renames {}
+    let latest = latest_assistant(messages)
+    let stale = stale_prefixes(req.model, messages)
+    for i in 0..messages.len() {
+        match messages[i].role {
+            .ToolResult => if names.of(messages[i].call_id) is .Some(id) { messages[i].call_id = id },
+            .Assistant => {
+                let turn = turn_of(req, messages[i], i == latest, stale[i])
+                messages[i].content = turn.replay(req.model, messages[i], mut names, rename)
+                seen.record(messages[i])
+            },
+            _ => {},
+        }
+    }
+    let paired = pair_results(req.model, unique_calls(move messages, seen), gone, seen)
+    let split = if quirk(req.model, "splitToolCalls") { split_calls(move paired) } else { paired }
+    if quirk(req.model, "foldUserAfterToolResult") { fold_user_text(move split) } else { split }
+}
+
+/// Ids that were changed, so that the results follow.
+pub struct Renames {
+    priv exact: Map<str, str> = Map.new()
+    priv halves: Map<str, str> = Map.new()
+}
+
+priv fn Renames.of(r: Renames, id: str) -> Option<str> {
+    if r.exact.lookup(id) is .Some(x) { return .Some(x) }
+    if id.contains("|") { r.halves.lookup(call_half(id)) } else { .None }
+}
+
+priv fn name_fits(m: omp.core.Model, name: str) -> bool {
+    let google = m.api.starts_with("google-") || m.provider == "google" || m.provider == "google-vertex"
+    if name.is_empty() || name.len() > (if m.provider == "muse-code" { 64 } else { 128 }) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let leads = is_word(c) && c != '-' && !(c >= '0' && c <= '9')
+        if leads || is_word(c) && !(google && i == 0) { continue }
+        if google && i > 0 && (c == '.' || c == ':') { continue }
+        return false
+    }
+    true
+}
+
+priv fn is_malformed(req: omp.core.ModelRequest, call: omp.core.ToolCall) -> bool {
+    if call.id.trim().is_empty() { return true }
+    if lineage(req.model) == "gemini" && omp.core.at(call.arguments, "__parseError") is .Some(_) { return true }
+    if !call.name.trim().is_empty() && req.tools.any({ t => t.name == call.name }) { return false }
+    !name_fits(req.model, call.name)
+}
+
+/// Drops calls the provider would refuse, and their results. A result belongs to the oldest open call with its id.
+priv fn without_malformed_calls(req: omp.core.ModelRequest) -> Vec<omp.core.Message> {
+    let out: Vec<omp.core.Message> = []
+    let open: Vec<(str, bool)> = []
+    for m in req.messages {
+        match m.role {
+            .Assistant => {
+                open = []
+                let copy = m.clone()
+                copy.content = []
+                for b in m.content {
+                    if b is .Call(call) {
+                        let bad = is_malformed(req, call)
+                        open.push((call.id.clone(), bad))
+                        if bad { continue }
+                    }
+                    copy.content.push(b.clone())
+                }
+                if copy.content.is_empty() && !m.content.is_empty() { continue }
+                if copy.content.len() < m.content.len() { drop_envelopes(mut copy.content) }
+                out.push(move copy)
+            },
+            .ToolResult => {
+                let at = index_where(open) { o => o.0 == m.call_id }
+                if at is .Some(i) {
+                    let bad = open[i].1
+                    let _ = try open.remove(i)
+                    if bad { continue }
+                }
+                out.push(m.clone())
+            },
+            _ => {
+                open = []
+                out.push(m.clone())
+            },
+        }
+    }
+    out
+}
+
+/// A chat-completions envelope covers the whole turn; once a call changed, only the name of the reasoning field stays.
+pub fn drop_envelopes(mut content: Vec<omp.core.Block>) {
+    for i in 0..content.len() {
+        let bare = match content[i] {
+            .Thinking { text, signature: .Some(s), carry } => match envelope_field(s) {
+                .Some(field) => omp.core.Block.Thinking { text: text.clone(), signature: field, carry: carry.clone() },
+                .None => continue,
+            },
+            _ => continue,
+        }
+        content[i] = bare
+    }
+}
+
+/// The reasoning field an envelope names; `.None` when the signature is no envelope.
+priv fn envelope_field(signature: str) -> Option<Option<str>> {
+    if !signature.starts_with("{") { return .None }
+    match try std.json.Value.parse(signature) {
+        .Ok(v) if omp.core.at(v, "reasoningDetails") is .Some(_) || omp.core.at(v, "reasoningOpaque") is .Some(_) => .Some(omp.core.text_at(v, "field")),
+        _ => .None,
+    }
+}
+
+priv fn is_cut(m: omp.core.Message) -> bool { m.stop == .Length || m.stop == .Error || m.stop == .Aborted }
+
+/// A turn that was cut off before it said or did anything.
+priv fn is_truncated_thought(m: omp.core.Message) -> bool {
+    is_cut(m) && !m.content.any({ b => b is .Text { .. } || b is .Call(_) })
+}
+
+priv fn latest_assistant(messages: Vec<omp.core.Message>) -> u64 {
+    let at = messages.len()
+    for i in 0..messages.len() { if messages[i].role == .Assistant && !is_truncated_thought(messages[i]) { at = i } }
+    at
+}
+
+priv fn time_at(m: omp.core.Message, key: str) -> i64 { match m.extra(key) { .Some(v) => v.as_i64() ?? -1, .None => -1 } }
+
+/// Turns whose signed thinking lost its prefix because earlier history was rewritten after them.
+priv fn stale_prefixes(model: omp.core.Model, messages: Vec<omp.core.Message>) -> Vec<bool> {
+    let bound = match omp.core.at(model.raw, "thinking") { .Some(t) => omp.core.flag_at(t, "prefixBinding") ?? false, .None => false }
+    let out: Vec<bool> = []
+    let latest: i64 = -1
+    for m in messages {
+        out.push(bound && m.role == .Assistant && m.timestamp <= latest)
+        let keys: Vec<str> = match m.role {
+            .User if time_at(m, "historyRewriteAt") >= 0 => ["historyRewriteAt", "shakeRewriteAt"],
+            .ToolResult => ["prunedAt", "compactedAt", "shakeRewriteAt"],
+            _ => ["shakeRewriteAt"],
+        }
+        for k in keys { latest = std.num.max(latest, time_at(m, k)) }
+    }
+    out
+}
