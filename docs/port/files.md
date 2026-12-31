@@ -351,41 +351,456 @@
 - [ ] FILE-264 (P2) An operation whose new text is already there (12 characters or more, once, old text gone) is reported as `Operation N is already applied: …`. crates/edit/src/modes/sloppy/apply.rs:1625
 - [ ] FILE-265 (P2) Line endings of the file (LF, CRLF) and a missing final line break are kept. crates/edit/src/modes/sloppy/mod.rs:55, crates/edit/src/text.rs:1
 
+### Edit: replace mode
+
+- [ ] FILE-266 (P2) `edit.mode: replace` gives the model a tool that swaps `old_string` for `new_string` in one file, or a batch in `edits`; the prompt text is `replace.md` copied verbatim. crates/edit/src/modes/replace.rs:216
+- [ ] FILE-267 (P2) A replace that yields the same text fails with "Edits to <p> resulted in no changes being made." (kind `no_change`). crates/edit/src/modes/replace.rs:216
+- [ ] FILE-268 (P2) Several matches without `replace_all` fail with "Found N occurrences in <p> (showing first 5 of N):", numbered previews (5 lines of context, 80 characters per line, at most 5 matches) and "Add more context lines to disambiguate." crates/edit/src/fuzzy.rs:1252, crates/edit/src/fuzzy.rs:18
+- [ ] FILE-269 (P2) A miss with fuzzy matching on says "Could not find a close enough match in <p>." and shows "Closest match (87% similar) at line N:" with a `-`/`+` pair and "Closest match was below the 95% similarity threshold." crates/edit/src/fuzzy.rs:1202
+- [ ] FILE-270 (P2) A miss with fuzzy matching off says "Could not find the exact text in <p>. The old text must match exactly including all whitespace and newlines."; if a high-confidence match exists it adds "Fuzzy matching is disabled. Enable 'Edit fuzzy match' in settings to accept high-confidence matches." crates/edit/src/fuzzy.rs:1202
+- [ ] FILE-271 (P2) Two or more high-confidence fuzzy matches are refused with "Found N high-confidence matches. Provide more context to make it unique." crates/edit/src/fuzzy.rs:1202
+- [ ] FILE-272 (P2) A fuzzy match is taken at similarity 0.95 or more by default (`edit.fuzzyThreshold`), and a single dominant one at 0.97 or more when it leads the next by at least 0.08. crates/edit/src/fuzzy.rs:18, crates/edit/src/fuzzy.rs:705
+- [ ] FILE-273 (P2) The indentation of the new text is shifted to the indentation of the text that really matched when the match was not exact. crates/edit/src/text.rs:408
+- [ ] FILE-274 (P2) Comparison folds typographic characters: dashes to `-`, curly quotes to straight ones, odd spaces to a space, `≠` to `!=`, `½` to `1/2`, zero-width characters to nothing. crates/edit/src/text.rs:284, packages/coding-agent/src/edit/normalize.ts:27
+
+### Edit: patch mode
+
+- [ ] FILE-275 (P2) `edit.mode: patch` takes a path, an `op` (`create`, `delete`, `update`, default `update`), an optional rename and a diff; any other op fails with "Invalid patch operation: X". crates/edit/src/modes/patch.rs:57
+- [ ] FILE-276 (P2) Hunks start with `@@` or `@@ anchor`; rows start with space, `+` or `-`. A nested anchor may be written as several lines or as space-separated names and is resolved from the outside in. crates/edit/src/modes/patch.rs:734
+- [ ] FILE-277 (P2) Old lines are located in this order: exact, without trailing blanks, trimmed, without comment prefix, Unicode-folded, prefix, substring, fuzzy, dominant fuzzy, character-level. The first strategy with a hit wins. crates/edit/src/modes/patch.rs:538
+- [ ] FILE-278 (P2) If no strategy hits, the hunk is retried in reduced shapes: common context trimmed, duplicate rows removed, collapsed, single line. crates/edit/src/modes/patch.rs:494
+- [ ] FILE-279 (P2) Several equal places are settled by the line hint of the hunk header when one lies within 200 lines of it; otherwise "Found N matches for the text in <p>…" is returned. crates/edit/src/modes/patch.rs:36, crates/edit/src/modes/patch.rs:1182, crates/edit/src/modes/patch.rs:1209
+- [ ] FILE-280 (P2) A missing anchor fails with "Failed to find context '…' in <p>"; an ambiguous one with "Found N matches for context '…' in <p>." and the matching strategy. crates/edit/src/modes/patch.rs:1043
+- [ ] FILE-281 (P2) Missing old lines fail with "Failed to find expected lines in <p>:", the lines, and "Closest match (N% similar) near line L:". crates/edit/src/modes/patch.rs:1218
+- [ ] FILE-282 (P2) A line hint of 0 fails with "Line hint 0 is out of range for <p> (line numbers start at 1)"; an insertion hint past the end names the valid range. crates/edit/src/modes/patch.rs:978, crates/edit/src/modes/patch.rs:1061
+- [ ] FILE-283 (P2) A hunk whose old row is only part of a file line is refused with "Refusing partial-line match in <p> at line L: the file line also contains …". crates/edit/src/modes/patch.rs:955
+- [ ] FILE-284 (P2) Two hunks that touch the same lines fail with "Overlapping hunks detected in <p> at lines a and b…". crates/edit/src/modes/patch.rs:1323
+- [ ] FILE-285 (P2) Loose matches are reported as warnings: "Dominant fuzzy match selected in <p> near line L (N% similar)." and "Inexact match in <p> near line L: matched via X strategy…". crates/edit/src/modes/patch.rs:1234, crates/edit/src/modes/patch.rs:1247
+- [ ] FILE-286 (P2) A hunk without old rows is inserted after its anchor, at its line hint, or at the end of the file. crates/edit/src/modes/patch.rs:1057
+- [ ] FILE-287 (P2) New rows are re-indented to the file (tabs to spaces or back, common offset) when the match was found with other indentation. crates/edit/src/modes/patch.rs:152
+- [ ] FILE-288 (P2) `create` writes the diff text with one final newline and may overwrite an existing file in patch mode. crates/edit/src/modes/patch.rs:1798, crates/edit/src/modes/patch.rs:2036
+- [ ] FILE-289 (P2) `update` on a missing file fails with "File not found: X"; an update diff without hunks with "Diff contains no hunks"; an empty path with "Patch path is required"; no effect at all with "No files were modified." crates/edit/src/modes/patch.rs:1827, crates/edit/src/modes/patch.rs:1858, crates/edit/src/modes/patch.rs:2021, crates/edit/src/modes/patch.rs:2028
+- [ ] FILE-290 (P2) A rename to the same path fails with "rename path is the same as source path"; onto an existing file with "Cannot rename A to B: destination already exists." crates/edit/src/modes/patch.rs:1641, crates/edit/src/modes/patch.rs:1644
+- [ ] FILE-291 (P2) An update keeps whether the file ended with a newline. crates/edit/src/modes/patch.rs:1623
+- [ ] FILE-292 (P2) A file that is not valid UTF-8 can still be deleted. crates/edit/src/modes/patch.rs:1831
+- [ ] FILE-293 (P2) Several entries for one file are applied in order, each on the result of the one before, and answered as one result. crates/edit/src/modes/patch.rs:2040
+- [ ] FILE-294 (P2) Pasted wrappers and git metadata (`diff --git`, `index`, `---`, `+++`, mode and rename lines, `*** …` markers) around a diff are ignored. crates/edit/src/diff_string.rs:21, crates/edit/src/diff_string.rs:847
+
+### Edit: apply_patch mode
+
+- [ ] FILE-295 (P2) `edit.mode: apply_patch` takes one text between `*** Begin Patch` and `*** End Patch` with `*** Add File:`, `*** Update File:` (optional `*** Move to:`) and `*** Delete File:` sections; on models with free-form tools the Lark grammar `apply_patch.lark` is sent. crates/edit/src/modes/apply_patch.rs:121
+- [ ] FILE-296 (P2) A shell heredoc wrapper (`<<EOF` … `EOF`, also quoted) around the envelope is removed first. crates/edit/src/modes/apply_patch.rs:121
+- [ ] FILE-297 (P2) A missing envelope fails with "The first line of the patch must be '*** Begin Patch'" or "The last line of the patch must be '*** End Patch'". crates/edit/src/modes/apply_patch.rs:135, crates/edit/src/modes/apply_patch.rs:142
+- [ ] FILE-298 (P2) "Line N: Update file hunk for path 'p' is empty" is returned for an update without rows, unless it only moves the file. crates/edit/src/modes/apply_patch.rs:207, crates/edit/src/modes/apply_patch.rs:218
+- [ ] FILE-299 (P2) An unknown header line fails with "Line N: '…' is not a valid hunk header. Valid hunk headers: …". crates/edit/src/modes/apply_patch.rs:233
+- [ ] FILE-300 (P2) Adding a file that exists fails with "Cannot create p: file already exists. Use *** Update File to modify it in place." crates/edit/src/modes/apply_patch.rs:471, crates/edit/src/modes/patch.rs:1781
+- [ ] FILE-301 (P2) Later sections see the results of earlier ones (add then update, move then update) before anything is written to disk. crates/edit/src/modes/apply_patch.rs:320
+- [ ] FILE-302 (P2) Rows are matched only exactly, without trailing blanks, trimmed or Unicode-folded, in file order; `*** End of File` prefers the place at the end. crates/edit/src/modes/patch.rs:1336
+- [ ] FILE-303 (P2) A mismatch names the hunk as "(hunk i of n)", shows "Closest match near line L, k of n lines differ:" with up to 3 expected/actual rows, or "They match at line L, before this hunk's search starts…" when the hunks are out of order. crates/edit/src/modes/patch.rs:1413
+- [ ] FILE-304 (P2) With several files an error starts with the file it belongs to; success reads "Success. Updated the following files:" with `A`, `M` or `D` and the path per line. crates/edit/src/modes/apply_patch.rs:255, crates/edit/src/modes/apply_patch.rs:304
+- [ ] FILE-305 (P3) While the patch streams in, the raw hunks are shown per file as a preview. crates/edit/src/modes/apply_patch.rs:507
+
+### Edit: files and safety
+
+- [ ] FILE-306 (P1) All targets of a call are computed first and written afterwards; one failing file means nothing is written. crates/edit/src/session.rs:343
+- [ ] FILE-307 (P1) The result shows `[path]` (or `[path#TAG]` in hashline mode) and the changed region as `line:text` rows with new line numbers; removed lines are counted but not shown. Runs of added lines are cut to 20 rows with `…`. crates/edit/src/session.rs:137, crates/edit/src/session.rs:521, crates/edit/src/diff_string.rs:744
+- [ ] FILE-308 (P1) A deletion answers "Deleted <p>", a rename adds "Moved to <p>", warnings follow under "Warnings:", several files are separated by a blank line. crates/edit/src/session.rs:526, crates/edit/src/session.rs:542, crates/edit/src/session.rs:569, crates/edit/src/session.rs:132
+- [ ] FILE-309 (P1) The byte-order mark and the line ending of the file (decided by the first line break) are kept; matching is done on LF text. crates/edit/src/files.rs:52, packages/coding-agent/src/edit/normalize.ts:4
+- [ ] FILE-310 (P1) A directory, socket, device or pipe is refused with "Cannot edit 'p': it is a <kind>, not a regular file or directory." crates/edit/src/files.rs:238
+- [ ] FILE-311 (P1) A path that does not exist is recovered when exactly one file in the working folder ends with the given path; otherwise the miss is reported. crates/edit/src/path_policy.rs:523
+- [ ] FILE-312 (P1) Paths are cleaned before use: leading `@` or `:`, odd Unicode spaces, `file://` with percent codes, `~`, and a pasted `[path#TAG]` header are understood. crates/edit/src/path_policy.rs:294, crates/edit/src/path_policy.rs:359
+- [ ] FILE-313 (P2) A path that looks like an unknown URL scheme fails with "Unknown URI-like edit target 'X'. Did you mean 'Y'? Prefix the path with './' to edit it as a filesystem path." crates/edit/src/path_policy.rs:282
+- [ ] FILE-314 (P2) An internal URL without a file behind it fails with "No local file backs <url>". crates/edit/src/path_policy.rs:52
+- [ ] FILE-315 (P2) With `edit.blockAutoGenerated` on, generated files are refused with "Cannot modify auto-generated file: <p>" and the marker that was found. File names: `zz_generated.*`, `*_pb2.py`, `*_pb2_grpc.py`, `*.swagger.json`, `*.pb.{go,cc,h,c}`, `*.gen.{go,ts,js,py}`. crates/edit/src/path_policy.rs:261, crates/edit/src/path_policy.rs:566, packages/coding-agent/src/edit/settings.ts:149
+- [ ] FILE-316 (P2) Generated files are also recognised by a comment in the first 40 lines or 1024 bytes: `@generated`, "code generated by", "do not edit", "this file was automatically generated", "generated by" plus one of 19 known tools. crates/edit/src/path_policy.rs:593, crates/edit/src/path_policy.rs:694, crates/edit/src/path_policy.rs:753
+- [ ] FILE-317 (P2) When the written file differs from what the edit produced (a formatter ran), the result warns about it so that the model re-reads. crates/edit/src/session.rs:600
+- [ ] FILE-318 (P2) Edit arguments cut off in transit are refused with "Edit arguments were incomplete" and nothing is written. crates/edit/src/session.rs:352
+- [ ] FILE-319 (P2) Every failed edit carries a machine-readable kind: parse, apply, invalid_utf8, no_match, plan_mode, unresolved_url, io, write_failed, stale_tag, unknown_tag, other_file_tag, missing_tag, header_only, unseen_lines, out_of_range, ambiguous_boundary, no_change, file_not_found. crates/edit/src/error.rs:98
+- [ ] FILE-320 (P2) In sloppy, hashline and magic mode one call may only touch files of one repository; otherwise "Nothing was edited: `x` is outside the repository of `y`, the first file of this call. If you meant to edit it, use a separate edit call. …". packages/coding-agent/src/edit/payload-scope.ts:73
+- [ ] FILE-321 (P2) Editing a file in another worktree of the session's repository adds "Edited worktree: <branch> (session: <branch>)"; moves say "moved A → B", "moved to B" or "moved from A". packages/coding-agent/src/edit/checkout-notice.ts:79
+- [ ] FILE-322 (P3) A remote text resource (for example over `ssh://`) is edited through a local copy under the temp folder `omp-remote-edit/<hash>/<name>` and written back through its handler. packages/coding-agent/src/edit/remote-mirror.ts:58
+
+### Edit: snapshot store
+
+- [ ] FILE-323 (P2) A session keeps text versions for edits: 256 paths, 4 versions per path, 64 issued tags per path, 64 MiB in total, files up to 4 MiB with their text, tags for files up to 64 MiB. crates/edit/src/store.rs:15
+- [ ] FILE-324 (P2) Read, search and edit results record which lines the model has seen; a new version of the file inherits the seen lines that did not shift. crates/edit/src/store.rs:734
+- [ ] FILE-325 (P2) A move carries the stored versions of the file to the new path. crates/edit/src/store.rs:592
+- [ ] FILE-326 (P2) The third identical edit without effect on one file is refused instead of answered softly. crates/edit/src/store.rs:41, crates/edit/src/modes/hashline/patcher.rs:75
+
+### Edit: diffs
+
+- [ ] FILE-327 (P1) The diff shown to the user has rows `+N|text`, `-N|text`, ` N|text`; removed and context rows carry old line numbers, added rows new ones. Two context lines surround a change, a blank row marks a gap. crates/edit/src/diff_string.rs:79, crates/edit/src/diff_string.rs:276
+- [ ] FILE-328 (P2) The diff also shows the opening or closing line of the block around a change, found by syntax tree or, without a grammar, by scanning brackets outside strings and comments. crates/edit/src/diff_string.rs:188, crates/edit/src/diff_string.rs:466, crates/edit/src/diff_string.rs:529
+- [ ] FILE-329 (P2) The unified form uses 3 context lines, `@@ -a,b +c,d @@` headers with numbered rows, and "\ No newline at end of file". crates/edit/src/diff_string.rs:389
+
+### Edit: hashline format
+
+- [ ] FILE-330 (P2) `edit.mode: hashline` takes a text of sections `[PATH#TAG]` with ops below; the tag is the 4-digit hex tag printed by `read`, `grep` or the last edit. Prompt `hashline.md`, grammar `hashline.lark`; a short prompt `hashline-compact.md` exists. crates/edit/src/modes/hashline/mod.rs:68, crates/edit/src/modes/hashline/tokenizer.rs:568
+- [ ] FILE-331 (P2) `PUT N.=M:` replaces lines N to M with the following `+` rows; `PUT N:` or `PUT N.=N:` one line. Line numbers always mean the file as it was read, not shifted by earlier hunks. crates/edit/src/modes/hashline/tokenizer.rs:433, crates/edit/src/modes/hashline/apply.rs:1145
+- [ ] FILE-332 (P2) `PUT <N:` inserts before N, `PUT >N:` after N, `PUT <1:` at the top, `PUT >$:` at the end (before the final newline). crates/edit/src/modes/hashline/tokenizer.rs:433, crates/edit/src/modes/hashline/apply.rs:1222
+- [ ] FILE-333 (P2) `PUT N*:` replaces the syntax block that starts on line N, `PUT >N*:` inserts after it, `CUT N*` deletes it. crates/edit/src/modes/hashline/block.rs:109
+- [ ] FILE-334 (P2) `CUT N.=M` deletes lines and keeps them in a register; `CUT N.=M @name` in a named one (1 to 64 letters, digits, `_`, `-`). crates/edit/src/modes/hashline/tokenizer.rs:391, crates/edit/src/modes/hashline/clipboard.rs:107
+- [ ] FILE-335 (P2) `PUT <N @name`, `PUT >N @name`, `PUT N.=M @name` and `PUT N* @name` paste a register; `PUT >N` without colon pastes the unnamed one. crates/edit/src/modes/hashline/parser.rs:516, crates/edit/src/modes/hashline/clipboard.rs:146
+- [ ] FILE-336 (P2) Named registers survive between calls and work across files; the unnamed one is cleared after each call. crates/edit/src/store.rs:60, crates/edit/src/modes/hashline/messages.rs:755
+- [ ] FILE-337 (P2) `REM` deletes the file, `MV DEST` renames it after the other ops of its section; quotes around the destination are removed. crates/edit/src/modes/hashline/tokenizer.rs:511
+- [ ] FILE-338 (P2) `*** Begin Patch` / `*** End Patch` around the text are optional; everything after `*** End Patch` or `*** Abort` is ignored. crates/edit/src/modes/hashline/input.rs:389, crates/edit/src/modes/hashline/input.rs:455
+- [ ] FILE-339 (P2) Range separators are lenient: `5-9`, `5..9`, `5…9`, `5 9` and `5.=9` mean the same. crates/edit/src/modes/hashline/tokenizer.rs:352
+- [ ] FILE-340 (P2) Sections of the same file are merged into one; different tags for the same file fail with "Conflicting hashline snapshot tags for <p>: #A and #B. Re-read the file and retry with one current header." crates/edit/src/modes/hashline/input.rs:506
+- [ ] FILE-341 (P2) `CUT` or register pastes in a file whose sections alternate with another file's are refused (they would run in another order). crates/edit/src/modes/hashline/messages.rs:818
+- [ ] FILE-342 (P2) An absolute path below the working folder is shortened to a relative one; `Update File:`-like labels and `*` before the path are dropped. crates/edit/src/modes/hashline/input.rs:282, crates/edit/src/modes/hashline/input.rs:61
+
+### Edit: hashline repairs
+
+- [ ] FILE-343 (P2) Body rows without `+` are accepted with the warning "Auto-prefixed bare body row(s) with `+`. Body rows must be `+TEXT` literal lines." crates/edit/src/modes/hashline/parser.rs:365, crates/edit/src/modes/hashline/messages.rs:222
+- [ ] FILE-344 (P2) A pasted row `N:TEXT` outside a hunk replaces line N with a warning; the same number twice is refused. crates/edit/src/modes/hashline/parser.rs:413, crates/edit/src/modes/hashline/messages.rs:245
+- [ ] FILE-345 (P2) A bare `N.=M:` counts as `PUT N.=M:` with a warning; an empty `PUT N.=M:` deletes with a warning; a colon after `CUT` is ignored with a warning. crates/edit/src/modes/hashline/parser.rs:401, crates/edit/src/modes/hashline/messages.rs:279, crates/edit/src/modes/hashline/messages.rs:287
+- [ ] FILE-346 (P2) `-old` rows next to `+new` rows are dropped with a warning; `- item` list rows are kept as text with a warning; only `-` rows are refused. crates/edit/src/modes/hashline/parser.rs:542
+- [ ] FILE-347 (P2) Copied elision rows from `read` output are skipped with a warning. crates/edit/src/modes/hashline/parser.rs:365, crates/edit/src/modes/hashline/prefixes.rs:97
+- [ ] FILE-348 (P2) A `+` row that is itself a valid op is written as text and reported in a warning. crates/edit/src/modes/hashline/messages.rs:269
+- [ ] FILE-349 (P2) Two hunks for exactly the same range keep the last one with a warning; other overlaps fail with "anchor line N is already targeted by another hunk on line M. …". crates/edit/src/modes/hashline/parser.rs:623
+- [ ] FILE-350 (P2) A range that ends before it starts is refused with an explanation, a corrected count form and, if a block starts there, the block form. crates/edit/src/modes/hashline/messages.rs:168
+- [ ] FILE-351 (P2) `apply_patch` markers, unified-diff headers and headers without a verb are refused with the matching hashline form in the text. crates/edit/src/modes/hashline/parser.rs:805
+- [ ] FILE-352 (P2) A range over 100,000 lines is refused. crates/edit/src/modes/hashline/parser.rs:26
+
+### Edit: hashline tags and seen lines
+
+- [ ] FILE-353 (P2) A header without ops fails with "Edit rejected for <p>: no ops follow the header; …" and the current tag; a header without tag with "the header needs this file's current tag, #X". crates/edit/src/modes/hashline/mismatch.rs:277, crates/edit/src/modes/hashline/mismatch.rs:153
+- [ ] FILE-354 (P2) A tag never issued fails with "hash #X is not from this session."; a stale one with "file changed between read and edit.", the current tag, moved lines as `12-14→15-17`, changed and removed lines, and the current rows around the anchors marked `*`. crates/edit/src/modes/hashline/mismatch.rs:101
+- [ ] FILE-355 (P2) A tag issued for another file is refused with the name of that file. crates/edit/src/modes/hashline/mismatch.rs:311
+- [ ] FILE-356 (P2) A stale tag still applies when the anchored lines are unchanged and can be mapped to the current file; the result warns "Recovered from a stale file hash …" or "Recovered by remapping stale line anchors …". crates/edit/src/modes/hashline/recovery.rs:587, crates/edit/src/modes/hashline/messages.rs:873
+- [ ] FILE-357 (P2) Recovery is refused when the lines now sit in another block, when the body fits the lines at the old numbers better, or when the result no longer parses. crates/edit/src/modes/hashline/recovery.rs:418, crates/edit/src/modes/hashline/recovery.rs:522, crates/edit/src/modes/hashline/recovery.rs:630
+- [ ] FILE-358 (P2) Edits only at the top or end of the file apply despite a stale tag, with a warning. crates/edit/src/modes/hashline/patcher.rs:792
+- [ ] FILE-359 (P2) A path that does not exist is corrected when a file of the same name was read under that tag, with a warning. crates/edit/src/modes/hashline/patcher.rs:868
+- [ ] FILE-360 (P2) With `edit.enforceSeenLines` (default true) an edit of lines the model was never shown is refused; the answer shows those lines (up to 40, with 2 lines around) and counts them as read, so the same edit works when sent again. crates/edit/src/modes/hashline/patcher.rs:524, crates/edit/src/modes/hashline/messages.rs:972
+- [ ] FILE-361 (P2) Lines wider than the display limit count as unseen until they were read with `:raw`. crates/edit/src/modes/hashline/patcher.rs:496, crates/edit/src/modes/hashline/messages.rs:954
+- [ ] FILE-362 (P2) An edit without effect answers with the text "… parsed and applied cleanly, but produced no change …"; the third time with "STOP. …" as an error. crates/edit/src/modes/hashline/patcher.rs:65, crates/edit/src/modes/hashline/patcher.rs:75
+
+### Edit: hashline boundaries
+
+- [ ] FILE-363 (P2) A body that repeats the lines just outside its range is refused when it would duplicate or lose lines; the text names the lines and the range to use instead. crates/edit/src/modes/hashline/apply.rs:418, crates/edit/src/modes/hashline/apply.rs:1359
+- [ ] FILE-364 (P2) If the file parsed before and would not after the edit, and one small change of the range makes it parse, the edit is refused with that range ("Edit rejected: the file parses now but would not after this edit as written"). crates/edit/src/modes/hashline/apply.rs:807, crates/edit/src/modes/hashline/messages.rs:646
+- [ ] FILE-365 (P2) An insertion that breaks the file but fits past the closing brackets, inside the block or after it is refused with the line to use. crates/edit/src/modes/hashline/apply.rs:984
+- [ ] FILE-366 (P2) If no better reading exists the edit is applied with a warning naming the first syntax error near the edited lines. crates/edit/src/modes/hashline/apply.rs:1324, crates/edit/src/modes/hashline/messages.rs:698
+- [ ] FILE-367 (P2) A block op on a line that starts no block fails with the reason (blank, closing line, no grammar, embedded script), the next or enclosing block and the lines around; after-block inserts fall back to a plain insert with a warning. crates/edit/src/modes/hashline/block.rs:129, crates/edit/src/modes/hashline/messages.rs:338
+- [ ] FILE-368 (P2) A block op on a one-line statement is refused and names the plain form and the enclosing block. crates/edit/src/modes/hashline/messages.rs:1071
+- [ ] FILE-369 (P2) Successful block ops add a line such as "PUT 5*: → resolved lines 5-12 (8 lines)". crates/edit/src/modes/hashline/patcher.rs:843
+- [ ] FILE-370 (P2) An empty named register pastes nothing with a warning at a gap and is an error over a range; two pending unnamed cuts make an unnamed paste ambiguous and an error. crates/edit/src/modes/hashline/clipboard.rs:56
+- [ ] FILE-371 (P2) A line beyond the end fails with "Line N does not exist (file has M lines)". crates/edit/src/modes/hashline/apply.rs:117
+
+### Edit: notebooks
+
+- [ ] FILE-372 (P2) An `.ipynb` file is edited as text with one marker line per cell, `# %% [code] cell:0`; the edited text is turned back into cells. crates/edit/src/notebook.rs:182, crates/edit/src/notebook.rs:279
+- [ ] FILE-373 (P2) A marker with a known cell number keeps that cell's metadata, id and outputs; a marker without number or with a used one makes a new cell (with a fresh id from nbformat 4.5 on). crates/edit/src/notebook.rs:303, crates/edit/src/notebook.rs:334
+- [ ] FILE-374 (P2) A cell changed to markdown or raw loses `outputs` and `execution_count`; one changed to code gets empty ones. crates/edit/src/notebook.rs:321
+- [ ] FILE-375 (P2) Source lines that look like a marker are escaped with an extra `%` and restored on save. crates/edit/src/notebook.rs:105, crates/edit/src/notebook.rs:122
+- [ ] FILE-376 (P2) Notebooks are written with one-space indentation in JavaScript's JSON number and string form. crates/edit/src/notebook.rs:523, crates/edit/src/notebook.rs:383
+- [ ] FILE-377 (P2) Text without a leading marker fails with "Invalid notebook editable representation for <p>: expected first line to be …"; broken notebooks name the reason and the cell. crates/edit/src/notebook.rs:19
+
+### Edit: magic mode
+
+- [ ] FILE-378 (P3) `edit.mode: magic` takes `# path` lines followed by a description of the change; a second model (`edit.magic.model`, else the `smol` role) makes the change in a draft with `replace`, `read` and `search`. packages/coding-agent/src/edit/magic.ts:108, packages/coding-agent/src/edit/magic.ts:367
+- [ ] FILE-379 (P3) The second model gets at most 12 turns, 120 s and 16,384 output tokens; it must answer `DONE`, or `CANNOT: <reason>`, which fails with "No change was made to <p>: <reason>". packages/coding-agent/src/edit/magic.ts:55, packages/coding-agent/src/edit/magic.ts:295
+- [ ] FILE-380 (P3) A draft that no longer parses while the file did is sent back to the second model for repair instead of being written. packages/coding-agent/src/edit/magic.ts:301
+- [ ] FILE-381 (P3) Several files run at the same time, are written one after the other, and a failed one is reported as "[path] not applied: <reason>" while the others stand. packages/coding-agent/src/edit/magic.ts:513
+- [ ] FILE-382 (P3) Large files are shown to the second model in excerpts around the names, quotes and line numbers of the description. packages/coding-agent/src/edit/magic-view.ts:93
+
+### Edit: after the write
+
+- [ ] FILE-383 (P2) With `edit.autoRepair.enabled` (default false) an edit that breaks the syntax is repaired by the `smol` model: 2 attempts, 20 s, a region of up to 150 lines; the result says "Note: <p> stopped parsing after this edit; an automatic syntax repair (<model>) was applied on top:" with the diff. packages/coding-agent/src/edit/auto-repair.ts:358, packages/coding-agent/src/edit/index.ts:952
+- [ ] FILE-384 (P2) In an editor session over ACP, writes go through the editor unless the target is an internal URL, a sandbox file or the plan; if the disk stays unchanged the tool says "write through the editor appeared successful but file content did not change on disk: <p>". packages/coding-agent/src/tools/acp-bridge.ts:10, packages/coding-agent/src/tools/acp-bridge.ts:78
+- [ ] FILE-385 (P2) Files changed by a shell command are shown as change cards: new files as writes, others as diffs; at most 32 cards, 64 KiB each ("… (truncated)"), 256 KiB together, moves paired by content. packages/coding-agent/src/tools/file-changes.ts:23, packages/coding-agent/src/tools/file-changes.ts:108
+- [ ] FILE-386 (P3) The repair is not written if the file changed or vanished meanwhile, or if it only undoes the edit. packages/coding-agent/src/edit/auto-repair.ts:323, packages/coding-agent/src/edit/auto-repair.ts:449
+- [ ] FILE-387 (P3) With `edit.blackbox.enabled` (default false) every edit that breaks the syntax is appended to `edit-blackbox.jsonl` in the agent folder with before, after, model, mode and arguments. packages/coding-agent/src/edit/blackbox.ts:25
+
+### Tool interceptor
+
+- [ ] FILE-388 (P2) `toolInterceptor.enabled` (default false) blocks tool calls by rules: tool name globs plus a regular expression on the arguments, or a `question` that a model answers within 3 s; if the model fails the call goes through. packages/coding-agent/src/tools/tool-interceptor.ts:237, packages/coding-agent/src/tools/settings.ts:545
+- [ ] FILE-389 (P2) A blocked call returns the rule's message plus " (Suggested tool: `x`)" or "Use the `x` tool instead."; a rule only applies when its suggested tool is available. packages/coding-agent/src/tools/tool-interceptor.ts:120, packages/coding-agent/src/tools/tool-interceptor.ts:141
+
+### grep: call and scope
+
+- [ ] FILE-390 (P1) Tool `grep` takes `pattern` (required), `path`, `case` (default true: case-sensitive), `gitignore` (default true), `skip`; a wrong `skip` fails with "Skip must be a non-negative number", an empty pattern with "Pattern must not be empty". packages/coding-agent/src/tools/grep.ts:72, packages/coding-agent/src/tools/grep.ts:561
+- [ ] FILE-391 (P1) `path` is a list separated by `;` of files, folders, globs or URLs; without it the working folder is searched. Hidden files are searched too. packages/coding-agent/src/tools/grep.ts:571, packages/coding-agent/src/tools/grep.ts:740
+- [ ] FILE-392 (P1) A bare glob `*.ts` matches at any depth, `dir/*.ts` only direct children, `dir/**/*.ts` recursively. crates/xfs/src/glob.rs:1, packages/coding-agent/src/prompts/tools/grep.md:3
+- [ ] FILE-393 (P1) An entry `!glob` excludes files and folders below the searched paths, unless a file of that literal name exists. packages/coding-agent/src/tools/search-exclusions.ts:23, packages/coding-agent/src/tools/search-exclusions.ts:58
+- [ ] FILE-394 (P1) Missing paths among several are skipped with "Skipped missing paths: a, b"; if all are missing the call fails with "Path not found: …; list each target in the semicolon-delimited `path`". packages/coding-agent/src/tools/grep.ts:673, packages/coding-agent/src/tools/grep.ts:1077
+- [ ] FILE-395 (P1) Searching the file system root is refused with the text of `root-search-refused.md`. packages/coding-agent/src/prompts/tools/root-search-refused.md:1
+- [ ] FILE-396 (P2) A line range on one file (`src/foo.ts:50-100`) limits matches and context to it; on a folder "Line-range selector requires a single file: x is a directory", on a glob "Line-range selector requires a single file, not a glob: x". packages/coding-agent/src/tools/grep.ts:250, packages/coding-agent/src/tools/grep.ts:658
+- [ ] FILE-397 (P2) A member of an archive (`x.zip:dir/a.txt`) is searched as text; binary, non-UTF-8 or unreadable members are listed as skipped, and the call fails if nothing else is left. packages/coding-agent/src/tools/grep.ts:290, packages/coding-agent/src/tools/grep.ts:604
+- [ ] FILE-398 (P2) A web address in `path` is fetched like `read` does and its text searched; internal URLs are searched through their files or rendered text. packages/coding-agent/src/tools/grep.ts:626, packages/coding-agent/src/tools/grep.ts:161
+- [ ] FILE-399 (P2) Jupyter notebooks are searched in their cell text form, with the line numbers `read` shows. packages/coding-agent/src/tools/grep.ts:832
+
+### grep: patterns
+
+- [ ] FILE-400 (P1) Patterns use Rust regular expressions; if that fails to compile, PCRE2 is used (look-around, back-references). crates/xfs/src/grep/engine.rs:135
+- [ ] FILE-401 (P1) `{` and `}` that are no repetition are taken literally, so `interface{}` or `${x}` work unescaped. crates/xfs/src/grep/engine.rs:231
+- [ ] FILE-402 (P2) Unbalanced parentheses are escaped and tried again; a pattern still invalid is searched as plain text with the note "[Invalid regex (<reason>); searched as literal text]". crates/xfs/src/grep/engine.rs:151, packages/coding-agent/src/tools/grep.ts:1079
+- [ ] FILE-403 (P2) A pattern containing a newline or `\n` switches to multi-line matching. packages/coding-agent/src/tools/grep.ts:618
+- [ ] FILE-404 (P2) `^` and `$` match at line ends in both engines; PCRE2 works in Unicode mode. crates/xfs/src/grep/engine.rs:175, crates/xfs/src/grep/engine.rs:195
+
+### grep: limits and output
+
+- [ ] FILE-405 (P1) Results of a folder search are grouped as a path tree: `# dir/`, `## file.ts`, then rows `*12:text` for matches and ` 11:text` for context; a gap is `...`. Without edit tags the separator is `|`. packages/coding-agent/src/tools/grouped-file-output.ts:42, packages/coding-agent/src/tools/match-line-format.ts:5, packages/coding-agent/src/tools/grep.ts:1210
+- [ ] FILE-406 (P1) With edit tags on, the file line ends in `#TAG` (single file: `[path#TAG]`), and the shown lines count as seen for later edits. packages/coding-agent/src/tools/grep.ts:1158, packages/coding-agent/src/tools/grouped-file-output.ts:112, packages/coding-agent/src/tools/grep.ts:1349
+- [ ] FILE-407 (P1) A page shows 20 files; more give "Showing files 1-20 of N. Use skip=20 for the next page, or narrow paths/pattern." packages/coding-agent/src/tools/grep.ts:84, packages/coding-agent/src/tools/grep.ts:1017
+- [ ] FILE-408 (P1) At most 10 matches per file in a multi-file search and 50 in one file; the notice names the files cut and how to see more. packages/coding-agent/src/tools/grep.ts:87, packages/coding-agent/src/tools/grep.ts:1256
+- [ ] FILE-409 (P1) No match answers "No matches found"; a page past the end "No more results (N files total; skip=M is past the end)". packages/coding-agent/src/tools/grep.ts:1098
+- [ ] FILE-410 (P2) If only ignored files match, the answer adds "Gitignored files match (e.g. x); pass `gitignore: false` to search them." (extra check limited to 5 s). packages/coding-agent/src/tools/grep.ts:1110
+- [ ] FILE-411 (P2) At most 2,000 matches are collected; the file count then ends in `+`. packages/coding-agent/src/tools/grep.ts:95, packages/coding-agent/src/tools/grep.ts:991
+- [ ] FILE-412 (P2) Of a file over 4 MiB only the first 4 MiB are searched, after all other files; a multi-line search says so. crates/xfs/src/grep/mod.rs:18, packages/coding-agent/src/tools/grep.ts:1028
+- [ ] FILE-413 (P2) Files with a zero byte in the first 64 KiB are skipped in folder searches and listed as "Binary files also match (name one as `path` to search it as text): …"; a file named directly is always searched as text. crates/xfs/src/grep/mod.rs:9, packages/coding-agent/src/tools/grep.ts:1062
+- [ ] FILE-414 (P2) Long lines are cut to a window around the first match, with ` [col N]` appended. crates/xfs/src/grep/render.rs:1, packages/coding-agent/src/tools/grep.ts:1230
+- [ ] FILE-415 (P2) A search over 30 s fails with "Grep timed out after 30s; narrow paths or pattern, or scope with `glob` first". packages/coding-agent/src/tools/grep.ts:105, packages/coding-agent/src/tools/grep.ts:822
+- [ ] FILE-416 (P2) Text over the byte limit is cut from the end; the notices always fit. packages/coding-agent/src/tools/grep.ts:1280
+- [ ] FILE-417 (P2) `grep.contextBefore` and `grep.contextAfter` (default 0) add context lines. packages/coding-agent/src/tools/grep.ts:613, packages/coding-agent/src/tools/settings.ts:733
+- [ ] FILE-418 (P2) Results come in path order and are the same on every run. crates/xfs/src/grep/mod.rs:14
+
+### glob
+
+- [ ] FILE-419 (P1) Tool `glob` takes `path`, `hidden` (default true), `gitignore` (default true), `limit` (default and maximum 200); an unknown argument fails with "glob has no `x` argument; put the glob in `path`". packages/coding-agent/src/tools/glob.ts:39, packages/coding-agent/src/tools/glob.ts:220, packages/coding-agent/src/tools/glob.ts:326
+- [ ] FILE-420 (P1) Results are newest first, printed as a tree grouped by folder; folders end in `/`. packages/coding-agent/src/tools/glob.ts:381, packages/coding-agent/src/tools/glob.ts:700
+- [ ] FILE-421 (P1) Nothing found answers "No files found matching pattern". packages/coding-agent/src/tools/glob.ts:369
+- [ ] FILE-422 (P1) A missing path fails with "Path not found: x"; several missing with "None of the N paths exist:" and a list; some missing are noted as skipped. packages/coding-agent/src/tools/glob.ts:295, packages/coding-agent/src/tools/glob.ts:541
+- [ ] FILE-423 (P1) `node_modules` is skipped unless the pattern or path names it; `.git` appears only when a pattern segment names it. packages/coding-agent/src/tools/glob.ts:635, crates/natives/src/glob.rs:8
+- [ ] FILE-424 (P2) A `pattern` argument that models send by habit is accepted and joined with `path`. packages/coding-agent/src/tools/glob.ts:49, packages/coding-agent/src/tools/glob.ts:227
+- [ ] FILE-425 (P2) After 5 s the matches so far are returned with a note that they are incomplete; without any, the text says that this is no proof of absence. packages/coding-agent/src/tools/glob.ts:54, packages/coding-agent/src/tools/glob.ts:98
+- [ ] FILE-426 (P2) `{a,b}` alternates, `{rule}*.md` without comma is literal, `[*]` matches a star, backslashes become `/`. crates/xfs/src/glob.rs:7, packages/coding-agent/src/prompts/tools/glob.md:3
+- [ ] FILE-427 (P2) Globs separated by spaces are split when each starts like a glob or a folder; the answer mentions the split if nothing was found. packages/coding-agent/src/tools/glob.ts:345
+- [ ] FILE-428 (P2) A trailing `/` returns folders only. packages/coding-agent/src/tools/glob.ts:479
+- [ ] FILE-429 (P2) While searching, matches appear in the interface every 200 ms at most. packages/coding-agent/src/tools/glob.ts:568
+- [ ] FILE-430 (P2) A listing cut at the limit says so and, at the maximum, suggests narrowing instead of a larger limit. packages/coding-agent/src/tools/glob.ts:403
+
+### Ignore rules and walking
+
+- [ ] FILE-431 (P1) `.ignore` beats `.gitignore` beats `.git/info/exclude` beats git's global excludes; per kind the nearest folder with a matching rule decides, and within a file the last matching line. crates/xfs/src/ignore.rs:5
+- [ ] FILE-432 (P1) `.gitignore` also works outside a repository; the exclude file and the global file only inside one. crates/xfs/src/ignore.rs:14
+- [ ] FILE-433 (P1) Glob syntax: `?` one byte, `*` without `/`, leading `**/`, trailing `/**`, middle `/**/`, classes with `!` or `^`, `{a,b}` with empty alternatives, `\c` literal. crates/xfs/src/pattern.rs:1
+- [ ] FILE-434 (P2) Ignore files of parent folders up to the repository root apply too, except rules that would ignore the search root itself. crates/xfs/src/ignore.rs:17
+- [ ] FILE-435 (P2) In a linked worktree or submodule the exclude file of the real git folder is used. crates/xfs/src/ignore.rs:5
+- [ ] FILE-436 (P2) Folder listings are reused between searches only while the folder's times and inode are unchanged and older than 50 ms; at most 64 MiB; never on network mounts. crates/xfs/src/walk/cache.rs:1
+- [ ] FILE-437 (P2) Network mounts below a local search root are reported but not entered. crates/xfs/src/walk/tree.rs:14
+- [ ] FILE-438 (P2) Cancelling a call stops the walk and the scan. crates/xfs/src/walk/mod.rs:9, crates/xfs/src/grep/mod.rs:20
+
+### ast_grep
+
+- [ ] FILE-439 (P2) Tool `ast_grep` (`astGrep.enabled`, default false) searches with a code pattern `pat`, optional `lang`, `path`, `skip`; `$NAME` is one node, `$$$NAME` any number, the same name twice must be equal code. packages/coding-agent/src/tools/ast-grep.ts:121, packages/coding-agent/src/prompts/tools/ast-grep.md:6
+- [ ] FILE-440 (P2) Matches print with line numbers like grep, plus `meta: NAME=value` rows; past the limit "Result limit reached; narrow path or use skip=N for the next page." packages/coding-agent/src/tools/ast-grep.ts:289, packages/coding-agent/src/tools/ast-grep.ts:326
+- [ ] FILE-441 (P2) Without a match but with parse problems the answer is "No matches found. Parse issues mean the query may be mis-scoped; narrow `path` before concluding absence." and the problems. packages/coding-agent/src/tools/ast-grep.ts:256
+- [ ] FILE-442 (P2) An empty pattern fails with "`pat` must be a non-empty pattern". packages/coding-agent/src/tools/ast-grep.ts:190
+
+### ast_edit
+
+- [ ] FILE-443 (P2) Tool `ast_edit` (`astEdit.enabled`, default true) takes `ops` of `pat`/`out` and `paths`; it only shows a proposal, which the model then applies or discards with `resolve <reason>` or `reject <reason>`. packages/coding-agent/src/tools/ast-edit.ts:175, packages/coding-agent/src/tools/ast-edit.ts:460, packages/coding-agent/src/prompts/tools/ast-edit.md:9
+- [ ] FILE-444 (P2) The proposal starts with a pending notice and lists the first line (120 characters) before and after each change under "file (N replacements)". packages/coding-agent/src/tools/ast-edit.ts:397, packages/coding-agent/src/tools/ast-edit.ts:575
+- [ ] FILE-445 (P2) Applying answers "Applied N replacements in M files." with new edit tags; if files changed meanwhile it is an error "Preview is stale / no longer matches; …". packages/coding-agent/src/tools/ast-edit.ts:546, packages/coding-agent/src/tools/ast-edit.ts:568
+- [ ] FILE-446 (P2) No match answers "No replacements made"; two ops with one pattern fail with "Duplicate rewrite pattern: x"; web addresses are refused. packages/coding-agent/src/tools/ast-edit.ts:287, packages/coding-agent/src/tools/ast-edit.ts:307, packages/coding-agent/src/tools/ast-edit.ts:366
+- [ ] FILE-447 (P2) At most 1,000 files are changed per call (`PI_MAX_AST_FILES`); beyond "Limit reached; narrow paths." packages/coding-agent/src/tools/ast-edit.ts:292, packages/coding-agent/src/tools/ast-edit.ts:449
+- [ ] FILE-448 (P2) Each file is parsed in its own language; a pattern changes only files in which it parses. packages/coding-agent/src/prompts/tools/ast-edit.md:1
+
+### Syntax trees
+
+- [ ] FILE-449 (P1) Syntax-aware features know 57 languages by file extension, name or alias; without a grammar the plain behaviour is used. crates/ast/src/language/mod.rs:331, crates/ast/src/language/mod.rs:723
+- [ ] FILE-450 (P2) Common grammars are built in; the others are downloaded once as WebAssembly from a fixed release and checked; if one is missing the tool names the language. crates/ast/src/language/mod.rs:508, crates/ast/src/language/wasm_grammars.rs:1, packages/coding-agent/src/tools/ast-grep.ts:254
+- [ ] FILE-451 (P2) The structural summary folds bodies of 4 lines or more and comments of 6 or more, then unfolds level by level towards a target number of visible lines with a hard ceiling of twice that. crates/ast/src/summary.rs:22, crates/ast/src/summary.rs:107
+- [ ] FILE-452 (P2) A block starts at its opening line; a Rust attribute or doc comment and a first decorator include the item below; a closing line resolves to nothing. crates/ast/src/block.rs:1
+- [ ] FILE-453 (P2) Parsed trees are kept for 12 files and 64 MiB at most, so repeated reads and edits of a large file stay fast. crates/ast/src/parse_cache.rs:1
+
+### File watching and change tracking
+
+- [ ] FILE-454 (P2) Folder watching reports created, changed, renamed and removed files in batches; a watched file survives being replaced or deleted and created again. crates/xfs/src/watch/mod.rs:15
+- [ ] FILE-455 (P2) On Linux new subfolders are watched as they appear; after a queue overflow everything is scanned again. crates/xfs/src/watch/inotify.rs:1
+- [ ] FILE-456 (P2) A command's file changes are found by comparing text before and after: files up to 4 MiB, 1,024 files, 32 MiB per command; temporary files that were created and removed are not reported. crates/vfs/src/changes.rs:1, crates/vfs/src/changes.rs:41
+- [ ] FILE-457 (P3) Polling is available for file systems without notifications. crates/xfs/src/watch/poll.rs:1
+
+### Internal URLs: addressing
+
+- [ ] FILE-458 (P1) `read`, `write`, `grep`, `glob`, `edit` and shell commands accept `scheme://…` addresses besides paths; the scheme is case-insensitive, one-letter schemes (drive letters) and names with dots are not schemes. packages/coding-agent/src/internal-urls/parse.ts:36
+- [ ] FILE-459 (P1) An unknown scheme answers "Unknown protocol: x://" and a second line "Supported: …" with every registered scheme. packages/coding-agent/src/internal-urls/router.ts:523
+- [ ] FILE-460 (P1) Writing to a scheme without a write handler answers "x:// URLs are read-only for write; use the protocol-specific tool for mutations." packages/coding-agent/src/internal-urls/router.ts:543
+- [ ] FILE-461 (P1) A trailing line selector (`:10-20`, `:raw`) is split off only for schemes that declare line selectors; `mcp://` takes the whole text as the address. packages/coding-agent/src/internal-urls/router.ts:291, packages/coding-agent/src/internal-urls/mcp-protocol.ts:242
+- [ ] FILE-462 (P1) A tool that addresses whole files refuses a selector: "<tool> does not accept the trailing selector ":N" — it addresses a whole file. Remove ":N", or if the filename truly ends with it, percent-encode the ":" as %3A." packages/coding-agent/src/internal-urls/router.ts:292
+- [ ] FILE-463 (P1) The system prompt lists only the schemes usable in this session (for example `ssh://` only when `ssh` is installed, `issue://` and `pr://` only when `gh` is available), each with its own short text. packages/coding-agent/src/internal-urls/router.ts:461, packages/coding-agent/src/internal-urls/ssh-protocol.ts:416, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:489
+- [ ] FILE-464 (P1) `..` in a file-backed address is refused: "Path traversal (..) is not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:73
+- [ ] FILE-465 (P1) A symbolic link that leads out of the scheme's root is refused: "x:// URL escapes x root: …", for reading and for creating. packages/coding-agent/src/internal-urls/filesystem-resource.ts:88
+- [ ] FILE-466 (P2) The host part keeps its upper and lower case and is percent-decoded. packages/coding-agent/src/internal-urls/parse.ts:92
+- [ ] FILE-467 (P2) A selector on a device address (`proc://`, …) is refused with the text "…on a device URL. Remove it." packages/coding-agent/src/internal-urls/router.ts:289
+- [ ] FILE-468 (P2) An action that needs a real file on an address without one answers "Cannot <action> x:// URL: no local file backs <url>. Use `read <url>` to inspect it." packages/coding-agent/src/internal-urls/router.ts:352
+- [ ] FILE-469 (P2) `local:/x` with one slash and `<cwd>/local://x` are understood as `local://x`. packages/coding-agent/src/internal-urls/router.ts:216
+- [ ] FILE-470 (P2) A scheme without a handler that an MCP server offers as a resource address is read through that server; `file`, `http` and `https` never are. packages/coding-agent/src/internal-urls/router.ts:480
+- [ ] FILE-471 (P2) A shell command that mentions addresses needs the highest read permission among their schemes (`ssh://` reads count as exec). packages/coding-agent/src/internal-urls/router.ts:449, packages/coding-agent/src/internal-urls/ssh-protocol.ts:357
+- [ ] FILE-472 (P2) Path parts in file-backed addresses may not be absolute: "Absolute paths are not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:63
+- [ ] FILE-473 (P2) Creating a file through a symlink loop, through a file used as a folder, or through a dangling symlink is refused with its own message. packages/coding-agent/src/internal-urls/filesystem-resource.ts:171, packages/coding-agent/src/internal-urls/filesystem-resource.ts:173, packages/coding-agent/src/internal-urls/filesystem-resource.ts:183
+- [ ] FILE-474 (P2) Built-in shell commands see addresses as files and report normal errors: EINVAL, EISDIR, EBADF, ENOTSUP, EXDEV, ENOTDIR, ELOOP. packages/coding-agent/src/internal-urls/url-filesystem.ts:94
+- [ ] FILE-475 (P2) Typing an address in the prompt completes per scheme (skills, agents, hosts, local files, …) with a description each. packages/coding-agent/src/internal-urls/router.ts:263, packages/coding-agent/src/internal-urls/skill-protocol.ts:402
+
+### local:// artifacts
+
+- [ ] FILE-476 (P1) `local://<name>` is a file in the session's shared artifact folder; subagents of the session see the same files. Reading and writing need only the read permission. packages/coding-agent/src/internal-urls/local-protocol.ts:338
+- [ ] FILE-477 (P1) Bare `local://` lists "# Local" with "Root: …" and "N files available:" as links, newest first; an empty folder shows "(empty)". packages/coding-agent/src/internal-urls/local-protocol.ts:172, packages/coding-agent/src/internal-urls/local-protocol.ts:259
+- [ ] FILE-478 (P1) A missing file answers "Local file not found: <url>". packages/coding-agent/src/internal-urls/local-protocol.ts:375
+- [ ] FILE-479 (P1) `local://<N>.log` opens a spilled tool output and is paged with `:N-M` or `:raw:N-M`; its long lines are not cut. packages/coding-agent/src/internal-urls/local-protocol.ts:78
+- [ ] FILE-480 (P2) The list carries the note "Use write path local://<file> to persist large intermediate artifacts across turns." packages/coding-agent/src/internal-urls/local-protocol.ts:338
+- [ ] FILE-481 (P2) A binary or non-UTF-8 file and a text over 1 MiB each give a message naming the type or size instead of content. packages/coding-agent/src/internal-urls/local-protocol.ts:66, packages/coding-agent/src/internal-urls/local-protocol.ts:124
+- [ ] FILE-482 (P2) Without a session the answer is "No session - local:// unavailable". packages/coding-agent/src/internal-urls/local-protocol.ts:508
+- [ ] FILE-483 (P2) A bad percent escape is reported as invalid URL encoding. packages/coding-agent/src/internal-urls/local-protocol.ts:216
+- [ ] FILE-484 (P2) Forking or resuming into another session copies the artifacts along. packages/coding-agent/src/internal-urls/local-protocol.ts:271
+
+### agent:// messages and outputs
+
+- [ ] FILE-485 (P1) `agent://<id>` shows a finished agent's output; for a running agent it shows status and progress instead. packages/coding-agent/src/internal-urls/agent-protocol.ts:223, packages/coding-agent/src/internal-urls/agent-protocol.ts:633
+- [ ] FILE-486 (P1) Writing to `agent://<id>` sends that agent a message; empty content answers "agent:// messages require non-empty content." packages/coding-agent/src/internal-urls/agent-protocol.ts:456
+- [ ] FILE-487 (P1) A message to an agent that has not started answers "Queued for X (not started yet; delivered when it starts)." packages/coding-agent/src/internal-urls/agent-protocol.ts:468
+- [ ] FILE-488 (P1) An unknown id answers "Not found: X" with "Did you mean: …" for close ids, else "List agents with history://". packages/coding-agent/src/internal-urls/agent-protocol.ts:223
+- [ ] FILE-489 (P2) `agent://<id>/<path>` picks a value out of JSON output by key or array index; a miss adds the note "JSON path not found", other output answers "Output X is not valid JSON: …". packages/coding-agent/src/internal-urls/agent-protocol.ts:688, packages/coding-agent/src/internal-urls/agent-protocol.ts:668
+- [ ] FILE-490 (P2) An output replaced by a later run is shown under a banner that says so. packages/coding-agent/src/internal-urls/agent-protocol.ts:637
+- [ ] FILE-491 (P2) `agent://parent` is the caller's parent agent. packages/coding-agent/src/internal-urls/agent-protocol.ts:277
+- [ ] FILE-492 (P2) `agent://all` can only be written and reaches every agent. packages/coding-agent/src/internal-urls/agent-protocol.ts:492
+- [ ] FILE-493 (P2) `agent://peers` lists other running omp instances (`?all`, `?json`); `agent://<pid>/<id>` addresses an agent in one of them. packages/coding-agent/src/internal-urls/agent-protocol.ts:513
+- [ ] FILE-494 (P2) Writing `agent://<id>/model` or `/effort` changes model or effort, only for the caller itself or its direct child. packages/coding-agent/src/internal-urls/agent-protocol.ts:296, packages/coding-agent/src/internal-urls/agent-protocol.ts:421
+- [ ] FILE-495 (P2) In plan mode those two writes are refused. packages/coding-agent/src/internal-urls/agent-protocol.ts:426
+
+### proc:// jobs and services
+
+- [ ] FILE-496 (P1) Bare `proc://` lists background jobs, agents and services, or "No background jobs or services." packages/coding-agent/src/internal-urls/proc-protocol.ts:404
+- [ ] FILE-497 (P1) `proc://<id>` shows status and output of one job; unknown: "Background job or service not found: X". packages/coding-agent/src/internal-urls/proc-protocol.ts:461
+- [ ] FILE-498 (P1) Writing `proc://<id>/kill` with empty content cancels a job or agent and stops a service ("Stopped …"). packages/coding-agent/src/internal-urls/proc-protocol.ts:504
+- [ ] FILE-499 (P2) Writing text to `proc://<service>` goes to its stdin ("Sent input to …"); empty content is Enter. Jobs take no input. packages/coding-agent/src/internal-urls/proc-protocol.ts:523
+- [ ] FILE-500 (P2) `proc://<id>/streams` lists a shell job's pipes and redirected files, `/streams/<n>` reads what stream n carried so far. packages/coding-agent/src/prompts/internal-urls/proc-reference.md:1
+- [ ] FILE-501 (P2) Writing `proc://<service>/mode` sets `persist`, `session` or `detached`; anything else: "Service mode must be persist, session, or detached". packages/coding-agent/src/internal-urls/proc-protocol.ts:512
+- [ ] FILE-502 (P2) Reading `/kill` or `/mode` is an error that says nothing was done. packages/coding-agent/src/internal-urls/proc-protocol.ts:85
+- [ ] FILE-503 (P2) An id that fits several entries is reported as ambiguous; an evicted finished job gets its own explanation. packages/coding-agent/src/internal-urls/proc-protocol.ts:412, packages/coding-agent/src/internal-urls/proc-protocol.ts:458
+
+### cfg:// settings
+
+- [ ] FILE-504 (P1) Bare `cfg://` prints the settings tree with choices, default and the first sentence of each description as comments; secrets are redacted. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
+- [ ] FILE-505 (P2) `cfg://<key>` shows type, default, source, current values and the description. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
+- [ ] FILE-506 (P2) An unknown key answers "Unknown setting: X…" with close names and "Read cfg:// for the full tree." packages/coding-agent/src/internal-urls/cfg-protocol.ts:219
+- [ ] FILE-507 (P2) Writing `cfg://<key>` changes the setting for this session, `cfg://<key>/save` for good. packages/coding-agent/src/internal-urls/cfg-protocol.ts:379
+- [ ] FILE-508 (P2) Every write needs the user's approval and works only in a top-level interactive session; no answer in time is reported as a timeout. packages/coding-agent/src/internal-urls/cfg-protocol.ts:385, packages/coding-agent/src/internal-urls/cfg-protocol.ts:543
+- [ ] FILE-509 (P2) Writing a whole namespace is refused; a record setting takes a JSON patch in which null removes a key. packages/coding-agent/src/internal-urls/cfg-protocol.ts:436, packages/coding-agent/src/internal-urls/cfg-protocol.ts:165
+- [ ] FILE-510 (P2) The result says unchanged, declined or applied, and warns when an environment variable hides the new value. packages/coding-agent/src/internal-urls/cfg-protocol.ts:501
+
+### skill://, rule://, omp://, help://
+
+- [ ] FILE-511 (P1) `skill://<name>` returns the skill's main file, `skill://<name>/<path>` a file in its folder, a folder path its listing. packages/coding-agent/src/internal-urls/skill-protocol.ts:112, packages/coding-agent/src/internal-urls/skill-protocol.ts:281
+- [ ] FILE-512 (P1) Skill texts are returned whole, never cut by the read limits. packages/coding-agent/src/internal-urls/skill-protocol.ts:315
+- [ ] FILE-513 (P1) Unknown skill: "Unknown skill: X" and "Available: a, b" (or "none"). packages/coding-agent/src/internal-urls/skill-protocol.ts:93
+- [ ] FILE-514 (P2) No name: "skill:// URL requires a skill name: skill://<name>". packages/coding-agent/src/internal-urls/skill-protocol.ts:74
+- [ ] FILE-515 (P2) A namespaced skill `<ns>/<name>` is matched before a skill called `<ns>` with a path. packages/coding-agent/src/internal-urls/skill-protocol.ts:85
+- [ ] FILE-516 (P2) A missing file answers "File not found: <path>"; a path out of the folder "Path traversal is not allowed"; a link out "skill:// path resolves outside the plugin root: …" (or "skill root"). packages/coding-agent/src/internal-urls/skill-protocol.ts:279, packages/coding-agent/src/internal-urls/skill-protocol.ts:120, packages/coding-agent/src/internal-urls/skill-protocol.ts:133
+- [ ] FILE-517 (P2) A skill added, moved or replaced on disk during the session is found by looking again before the error is given. packages/coding-agent/src/internal-urls/skill-protocol.ts:228, packages/coding-agent/src/internal-urls/skill-protocol.ts:265
+- [ ] FILE-518 (P2) In Markdown files of a plugin skill the plugin-root placeholder is replaced by the real folder. packages/coding-agent/src/internal-urls/skill-protocol.ts:293
+- [ ] FILE-519 (P2) An unknown skill name is also looked up as an exact MCP resource, with a bounded wait for servers still starting. packages/coding-agent/src/internal-urls/skill-protocol.ts:355
+- [ ] FILE-520 (P2) `rule://<name>` returns a rule; unknown: "Unknown rule: X" and "Available: …". packages/coding-agent/src/internal-urls/rule-protocol.ts:37
+- [ ] FILE-521 (P2) `omp://` lists the built-in documentation, `omp://<file>` shows one; unknown: "Documentation file not found: X". packages/coding-agent/src/internal-urls/omp-protocol.ts:145
+- [ ] FILE-522 (P2) `help://<tool>` and `help://<tool>/<topic>` show the long help of a tool; unknown names give an error with the valid ones. packages/coding-agent/src/internal-urls/help-protocol.ts:37
+
+### history:// and session:// transcripts
+
+- [ ] FILE-523 (P1) `history://<id>` shows an agent's transcript in Markdown, numbered by user turn: full user and agent text, one line per tool call, no thinking, no results. packages/coding-agent/src/internal-urls/history-protocol.ts:813
+- [ ] FILE-524 (P1) Bare `history://` is a table "id, status, kind, parent, last activity" headed "# Agents", then "Read a transcript with `read history://<id>`."; empty: "No agents registered." packages/coding-agent/src/internal-urls/history-protocol.ts:901
+- [ ] FILE-525 (P2) Ids match exactly first, then without regard to case; unknown: "Unknown agent: X", "Known agents: …", "List all with history://". packages/coding-agent/src/internal-urls/history-protocol.ts:697, packages/coding-agent/src/internal-urls/history-protocol.ts:784
+- [ ] FILE-526 (P2) Transcripts on disk without a live agent are listed as "on disk" and can be read; advisors are never listed. packages/coding-agent/src/internal-urls/history-protocol.ts:898, packages/coding-agent/src/internal-urls/history-protocol.ts:683
+- [ ] FILE-527 (P2) `?detail=` takes one level, `kind:level` pairs, or both (`brief,user:full`); anything else gives an error that lists levels and kinds. packages/coding-agent/src/internal-urls/history-protocol.ts:183
+- [ ] FILE-528 (P2) `?budget=N` compacts the transcript to N characters; too small or not a number: "history:// budget must be a whole number of characters, at least …". packages/coding-agent/src/internal-urls/history-protocol.ts:190
+- [ ] FILE-529 (P2) `?turns=` takes a turn or a range, negative from the end; else "history:// turns takes a turn or a range like 3,5 or -3,-1; got …". packages/coding-agent/src/internal-urls/history-protocol.ts:198
+- [ ] FILE-530 (P2) A running agent without a file shows "No transcript has been written yet." and "Started Ns ago." packages/coding-agent/src/internal-urls/history-protocol.ts:798
+- [ ] FILE-531 (P2) An agent whose session is gone answers "Agent X has no transcript: session is gone and no session file was retained". packages/coding-agent/src/internal-urls/history-protocol.ts:810
+- [ ] FILE-532 (P2) `history://current/full` shows the caller's own uncompacted branch, only with `compaction.experimentalContextManagement`; else an error naming that setting. packages/coding-agent/src/internal-urls/history-protocol.ts:705
+- [ ] FILE-533 (P2) Bare `session://` lists this project's recent sessions, `session://<id>` (a unique start is enough) shows one, with the same query options; unknown and ambiguous ids are errors. packages/coding-agent/src/internal-urls/session-protocol.ts:93, packages/coding-agent/src/internal-urls/session-protocol.ts:102
+- [ ] FILE-534 (P3) `history://current/archive` shows the SnapCompact archive or "…: no SnapCompact archive on the caller's own live session". packages/coding-agent/src/internal-urls/history-protocol.ts:745
+
+### mcp://
+
+- [ ] FILE-535 (P1) `mcp://<uri>` reads a resource from the connected server that offers it and notes "MCP server: <name>". packages/coding-agent/src/internal-urls/mcp-protocol.ts:220
+- [ ] FILE-536 (P1) Bare `mcp://` lists resources and templates of all servers under "MCP resources (read one with mcp://<uri>; fill a template's {placeholders} first):", or "(none)". packages/coding-agent/src/internal-urls/mcp-protocol.ts:141
+- [ ] FILE-537 (P2) An exact address wins; else the template with the most literal characters, then fewest placeholders, then server order. packages/coding-agent/src/internal-urls/mcp-protocol.ts:80
+- [ ] FILE-538 (P2) If nothing matches, servers still connecting are awaited once before the error 'No MCP server has resource "X".' with the available list. packages/coding-agent/src/internal-urls/mcp-protocol.ts:127, packages/coding-agent/src/internal-urls/mcp-protocol.ts:271
+- [ ] FILE-539 (P2) Several text parts are joined with "---" lines; binary parts show "[Binary content: <type>, base64 length N]"; a single binary part is decoded like a file; nothing: "(empty resource)". packages/coding-agent/src/internal-urls/mcp-protocol.ts:210, packages/coding-agent/src/internal-urls/mcp-protocol.ts:195
+- [ ] FILE-540 (P2) Failures: "MCP resource read error: …", 'Server "X" returned no content for "Y".', "No MCP manager available. MCP servers may not be configured.", "This agent has no MCP servers (`mcp: none`)." packages/coding-agent/src/internal-urls/mcp-protocol.ts:186, packages/coding-agent/src/internal-urls/mcp-protocol.ts:190, packages/coding-agent/src/internal-urls/mcp-protocol.ts:263, packages/coding-agent/src/internal-urls/mcp-protocol.ts:257
+
+### memory:// and attachment://
+
+- [ ] FILE-541 (P2) `memory://root` shows the project's memory summary, `memory://root/<path>` a file below it, `memory://<id>` one memory. packages/coding-agent/src/internal-urls/memory-protocol.ts:80
+- [ ] FILE-542 (P2) Missing: "Memory file not found…"; an unknown namespace names the valid ones; with the hindsight backend a text points to its own tools. packages/coding-agent/src/internal-urls/memory-protocol.ts:470, packages/coding-agent/src/internal-urls/memory-protocol.ts:80, packages/coding-agent/src/internal-urls/memory-protocol.ts:407
+- [ ] FILE-543 (P2) `attachment://<N>` is the Nth image the user attached and can be read again later. packages/coding-agent/src/internal-urls/attachment-protocol.ts:29
+
+### git://
+
+- [ ] FILE-544 (P2) Bare `git://` shows HEAD, working tree counts, operation in progress, local branches (at most 20, the current one always included), worktrees when more than one, tags and recent commits; cut lists end with "… (+N more)". packages/coding-agent/src/internal-urls/git-protocol.ts:360, packages/coding-agent/src/internal-urls/git-protocol.ts:396
+- [ ] FILE-545 (P2) `git://status` groups files as Unmerged, Staged, Unstaged, Untracked and shows ahead/behind; `?untracked=no|normal|all`, repeatable `?path=`. packages/coding-agent/src/prompts/internal-urls/git-reference.md:3
+- [ ] FILE-546 (P2) `git://log[/<rev>|<a..b>]` lists commits; `?limit=` 1 to 200, default 30, `?path=`, `?grep=`. packages/coding-agent/src/prompts/internal-urls/git-reference.md:4
+- [ ] FILE-547 (P2) `git://diff` with `/staged`, `/unstaged`, `<base>`, `<a..b>` or `<a...b>` (merge base) prints "Files changed: N (+A -R)", per-file counts and the patch; `?stat=1` leaves the patch out. packages/coding-agent/src/internal-urls/git-protocol.ts:309, packages/coding-agent/src/prompts/internal-urls/git-reference.md:5
+- [ ] FILE-548 (P2) A patch above 64 KiB goes to `local://<N>.log`: "Full patch (<size>, N lines) saved to `…`."; without a session only the counts and "[Patch exceeds 64 KiB; stats only. Append ?path=<path> to scope.]". packages/coding-agent/src/internal-urls/git-protocol.ts:488, packages/coding-agent/src/internal-urls/git-protocol.ts:505
+- [ ] FILE-549 (P2) Above 64 MiB: "[Patch exceeds 64 MiB; stats only.]"; huge files are listed as "(skipped: exceeds diff input limit)", binary ones as "(binary)". packages/coding-agent/src/internal-urls/git-protocol.ts:520, packages/coding-agent/src/internal-urls/git-protocol.ts:298
+- [ ] FILE-550 (P2) `git://commit/<rev>` shows sha, author, date, parents, message, counts and patch; a bad revision: "Git commit 'X' could not be resolved: …". packages/coding-agent/src/internal-urls/git-protocol.ts:313, packages/coding-agent/src/internal-urls/git-protocol.ts:560
+- [ ] FILE-551 (P2) `git://branch/<name>` shows tip, ahead/behind against the default branch and recent commits; `git://tag/<name>` the target commit and other tags on it. packages/coding-agent/src/prompts/internal-urls/git-reference.md:7
+- [ ] FILE-552 (P2) `git://show/<rev>:<path>` reads a file or folder of a revision without checkout; line and JSON selectors, images and PDFs work as for local files. packages/coding-agent/src/prompts/internal-urls/git-reference.md:9
+
+### issue://, pr://, mr://
+
+- [ ] FILE-553 (P2) `issue://<N>` and `pr://<N>` show an item of the current repository with comments (`?comments=0` or `false` without); `<owner>/<repo>/<N>` and a leading host address others. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:235, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:162
+- [ ] FILE-554 (P2) Bare or `<owner>/<repo>` lists items: `state` (default `open`), `limit` (default 30, capped at 100), `author`, `label`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:77, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:107
+- [ ] FILE-555 (P2) List errors: "Unsupported pr:// list parameter 'X'. Supported: …" (paging words add that lists do not paginate), "Invalid pr:// list state 'X'. Expected one of: …", "Invalid pr:// list limit 'X'. Expected a positive integer (max 100)." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:95, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:105, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:115
+- [ ] FILE-556 (P2) A cut list ends with "More than N matches; list truncated." and how to narrow; no match prints "_No matches._". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:382
+- [ ] FILE-557 (P2) `merged` is a valid state only for pull requests. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:100
+- [ ] FILE-558 (P2) `pr://<N>/diff` lists changed files, `/diff/<i>` one file (from 1), `/diff/all` everything; `?at=<generation>` pins a cached snapshot, an expired one is an error that says to run /review again. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:244, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:439
+- [ ] FILE-559 (P2) Items come from a cache with a note on their age; if the refresh fails the text starts with "> WARNING: Live GitHub refresh failed; this pr content is cached and may be stale." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:424
+- [ ] FILE-560 (P2) Failures are prefixed "issue:// resolution failed: …", "pr:// listing failed: …", "pr:// diff resolution failed: …"; without a default repository the text says to use `<owner>/<repo>`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:533, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:555, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:287
+- [ ] FILE-561 (P2) `mr://` does the same for GitLab, also with `?reviewer=`, `?source_branch=` on lists and `?comments=0&unresolved=1` on one item. packages/coding-agent/src/prompts/internal-urls/mr-reference.md:1
+
+### ssh://
+
+- [ ] FILE-562 (P2) `ssh://host/<path>` reads a remote UTF-8 text up to 1 MiB, lists a folder, and `write` replaces a file; both need the exec permission. packages/coding-agent/src/internal-urls/ssh-protocol.ts:357, packages/coding-agent/src/internal-urls/ssh-protocol.ts:463
+- [ ] FILE-563 (P2) Bare `ssh://` lists hosts from `ssh.json` and `~/.ssh/config` with address and description; none: "No SSH hosts are configured. …". packages/coding-agent/src/internal-urls/ssh-protocol.ts:190
+- [ ] FILE-564 (P2) `/~/x` is below the remote home; `/~user` is refused; a query, a fragment or a missing path each give an error that says how to encode it. packages/coding-agent/src/internal-urls/ssh-protocol.ts:101, packages/coding-agent/src/internal-urls/ssh-protocol.ts:77, packages/coding-agent/src/internal-urls/ssh-protocol.ts:97
+- [ ] FILE-565 (P2) Refused with their own texts: a password in the address, port 0, empty port, empty user, malformed authority. packages/coding-agent/src/internal-urls/ssh-protocol.ts:243, packages/coding-agent/src/internal-urls/ssh-protocol.ts:251, packages/coding-agent/src/internal-urls/ssh-protocol.ts:269, packages/coding-agent/src/internal-urls/ssh-protocol.ts:287
+- [ ] FILE-566 (P2) User or port may not be overridden for a configured host that sets its own connection data. packages/coding-agent/src/internal-urls/ssh-protocol.ts:312
+- [ ] FILE-567 (P2) Binary files, devices and files above 1 MiB are refused with a hint to `bash` or sshfs. packages/coding-agent/src/internal-urls/ssh-protocol.ts:454, packages/coding-agent/src/internal-urls/ssh-protocol.ts:469
+- [ ] FILE-568 (P2) `edit` changes existing remote files only: symbolic links, folders and special files are refused, and a file changed since it was fetched is a conflict, checked by checksum. packages/coding-agent/src/internal-urls/ssh-protocol.ts:160, packages/coding-agent/src/internal-urls/ssh-protocol.ts:167
+
+### vault:// and security://
+
+- [ ] FILE-569 (P3) `vault://` lists Obsidian vaults, `vault://<vault>` shows one, `vault://_/<path>` is the active vault; files can be read, written and edited. Off unless `vault.enabled`. packages/coding-agent/src/internal-urls/vault-protocol.ts:206, packages/coding-agent/src/internal-urls/vault-protocol.ts:623
+- [ ] FILE-570 (P3) `?op=` runs a query on a file (outline, backlinks, links, tags, properties, tasks, wordcount, history, base) or on the vault (search, daily, daily-path, tags, tag, tasks, orphans, unresolved, deadends, bases, bookmarks, recents, templates, aliases, properties, property). packages/coding-agent/src/internal-urls/vault-protocol.ts:449, packages/coding-agent/src/internal-urls/vault-protocol.ts:64
+- [ ] FILE-571 (P3) An unknown query answers "Unsupported vault:// file op: X" or "Unsupported vault:// vault op: X"; a cancelled one "obsidian command cancelled". packages/coding-agent/src/internal-urls/vault-protocol.ts:189, packages/coding-agent/src/internal-urls/vault-protocol.ts:235
+- [ ] FILE-572 (P3) `security://scans/…` shows stored security scans, their findings and reports, read-only. packages/coding-agent/src/internal-urls/security-protocol.ts:131
+
 ### approval: modes and policies
 
-- [ ] FILE-266 (P1) `tools.approvalMode` is `yolo` by default; the others are `write`, `always-ask` and `always-ask-cached`; an unknown value counts as `yolo`, a call without settings as `always-ask`. packages/coding-agent/src/tools/settings.ts:451, packages/coding-agent/src/tools/approval.ts:117
-- [ ] FILE-267 (P1) Each call has a tier read, write or exec; `yolo` runs all, `write` runs read and write, `always-ask` runs only read without asking. packages/coding-agent/src/tools/approval.ts:213, packages/coding-agent/src/tools/approval.ts:547
-- [ ] FILE-268 (P1) `--auto-approve` style contexts force `yolo` but still honour `deny` entries of `tools.approval`. packages/coding-agent/src/tools/approval.ts:117, packages/coding-agent/src/tools/approval.ts:484
-- [ ] FILE-269 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
-- [ ] FILE-270 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
-- [ ] FILE-271 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
-- [ ] FILE-272 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
-- [ ] FILE-273 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
+- [ ] FILE-573 (P1) `tools.approvalMode` is `yolo` by default; the others are `write`, `always-ask` and `always-ask-cached`; an unknown value counts as `yolo`, a call without settings as `always-ask`. packages/coding-agent/src/tools/settings.ts:451, packages/coding-agent/src/tools/approval.ts:117
+- [ ] FILE-574 (P1) Each call has a tier read, write or exec; `yolo` runs all, `write` runs read and write, `always-ask` runs only read without asking. packages/coding-agent/src/tools/approval.ts:213, packages/coding-agent/src/tools/approval.ts:547
+- [ ] FILE-575 (P1) `--auto-approve` style contexts force `yolo` but still honour `deny` entries of `tools.approval`. packages/coding-agent/src/tools/approval.ts:117, packages/coding-agent/src/tools/approval.ts:484
+- [ ] FILE-576 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
+- [ ] FILE-577 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
+- [ ] FILE-578 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
+- [ ] FILE-579 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
+- [ ] FILE-580 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
 
 ### approval: restricted folders
 
-- [ ] FILE-274 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
-- [ ] FILE-275 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
-- [ ] FILE-276 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
-- [ ] FILE-277 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
+- [ ] FILE-581 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
+- [ ] FILE-582 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
+- [ ] FILE-583 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
+- [ ] FILE-584 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
 
 ### approval: remembered answers
 
-- [ ] FILE-278 (P2) In `always-ask-cached` a call runs when all its targets were approved before, by file or folder and for the same or a higher tier; a new target asks with `target not yet approved`; reads without targets run. packages/coding-agent/src/tools/approval.ts:241, packages/coding-agent/src/tools/approval.ts:253
-- [ ] FILE-279 (P2) "Always" answers are kept in `approval-cache.db` in the agent folder, table `grants(key, tool, approved_at)`, key `<tier>\0<path>`; others live until the session ends. packages/coding-agent/src/tools/approval-cache.ts:8, packages/coding-agent/src/tools/approval-cache.ts:20, packages/coding-agent/src/tools/approval-cache.ts:69
-- [ ] FILE-280 (P2) A folder answer covers its direct files only; a recursive search is remembered as its own kind of key. packages/coding-agent/src/tools/approval.ts:229, packages/coding-agent/src/tools/approval-targets.ts:26
-- [ ] FILE-281 (P2) Public web URLs are not asked per target; localhost, private, link-local and shared address ranges and names without a dot are. packages/coding-agent/src/tools/approval-targets.ts:36
-- [ ] FILE-282 (P2) Clearing the approvals empties the database and all sessions of that agent folder. packages/coding-agent/src/tools/approval-cache.ts:153
+- [ ] FILE-585 (P2) In `always-ask-cached` a call runs when all its targets were approved before, by file or folder and for the same or a higher tier; a new target asks with `target not yet approved`; reads without targets run. packages/coding-agent/src/tools/approval.ts:241, packages/coding-agent/src/tools/approval.ts:253
+- [ ] FILE-586 (P2) "Always" answers are kept in `approval-cache.db` in the agent folder, table `grants(key, tool, approved_at)`, key `<tier>\0<path>`; others live until the session ends. packages/coding-agent/src/tools/approval-cache.ts:8, packages/coding-agent/src/tools/approval-cache.ts:20, packages/coding-agent/src/tools/approval-cache.ts:69
+- [ ] FILE-587 (P2) A folder answer covers its direct files only; a recursive search is remembered as its own kind of key. packages/coding-agent/src/tools/approval.ts:229, packages/coding-agent/src/tools/approval-targets.ts:26
+- [ ] FILE-588 (P2) Public web URLs are not asked per target; localhost, private, link-local and shared address ranges and names without a dot are. packages/coding-agent/src/tools/approval-targets.ts:36
+- [ ] FILE-589 (P2) Clearing the approvals empties the database and all sessions of that agent folder. packages/coding-agent/src/tools/approval-cache.ts:153
 
 ### approval: the question
 
-- [ ] FILE-283 (P1) The question reads `Allow tool: <name>`, for MCP tools `Origin: MCP server tool`, then `Reason: …` and the tool's details, else `Arguments:` with the values as indented text. packages/coding-agent/src/tools/approval.ts:761, packages/coding-agent/src/tools/approval.ts:749
-- [ ] FILE-284 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
-- [ ] FILE-285 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143
-- [ ] FILE-286 (P2) Grant labels: `Approve Directory: <path>`, `Always Approve Directory: <path>`, `Approve File`, `Always Approve File`, or `Approve`/`Always Approve` when the target is no file. packages/coding-agent/src/tools/approval.ts:894
-- [ ] FILE-287 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
-- [ ] FILE-288 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
-- [ ] FILE-289 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
-- [ ] FILE-290 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
-- [ ] FILE-291 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
-- [ ] FILE-292 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
+- [ ] FILE-590 (P1) The question reads `Allow tool: <name>`, for MCP tools `Origin: MCP server tool`, then `Reason: …` and the tool's details, else `Arguments:` with the values as indented text. packages/coding-agent/src/tools/approval.ts:761, packages/coding-agent/src/tools/approval.ts:749
+- [ ] FILE-591 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
+- [ ] FILE-592 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143
+- [ ] FILE-593 (P2) Grant labels: `Approve Directory: <path>`, `Always Approve Directory: <path>`, `Approve File`, `Always Approve File`, or `Approve`/`Always Approve` when the target is no file. packages/coding-agent/src/tools/approval.ts:894
+- [ ] FILE-594 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
+- [ ] FILE-595 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
+- [ ] FILE-596 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
+- [ ] FILE-597 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
+- [ ] FILE-598 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
+- [ ] FILE-599 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
