@@ -1,0 +1,313 @@
+/// The conversation as Anthropic messages.
+namespace omp.llm.wire
+
+/// One wire message and what prompt caching has to know about it.
+pub struct AnthropicTurn {
+    pub role: str
+    /// Plain text or content blocks.
+    pub text: Option<str> = .None
+    pub blocks: Vec<std.json.Value> = []
+    /// A person wrote it; caching counts these turns.
+    pub is_conversational: bool = false
+    /// Sent with this one request only.
+    pub is_passing: bool = false
+    /// Came in as the agent's own message and may become a `system` turn.
+    pub is_developer: bool = false
+}
+
+/// How this request treats old thinking.
+pub struct AnthropicReplay {
+    pub thinks: bool = false
+    pub drops_thinking: bool = false
+    /// The endpoint refused unsigned thinking earlier.
+    pub demotes_unsigned: bool = false
+    pub has_fallbacks: bool = false
+}
+
+pub fn AnthropicTurn.to_json(t: AnthropicTurn) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("role", t.role)
+    match t.text { .Some(s) => o.text("content", s), .None => o.list("content", t.blocks.clone()) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn text_block(text: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", "text")
+    o.text("text", text)
+    omp.core.Obj.done(move o)
+}
+
+pub fn kind_of(block: std.json.Value) -> str { omp.core.text_or(block, "type", "") }
+
+priv fn image_type(mime: str) -> Option<str> {
+    let kind = std.text.ascii_lower_str(mime.trim())
+    if kind == "image/jpg" { return .Some("image/jpeg") }
+    if omp.llm.is_one(kind, ["image/jpeg", "image/png", "image/gif", "image/webp"]) { .Some(kind) } else { .None }
+}
+
+priv fn image_block(data: str, mime: str, carry: Vec<(str, std.json.Value)>) -> Option<std.json.Value> {
+    let source = omp.core.Obj.new()
+    let file = omp.core.field(carry, "providerFile") ?? .Null
+    if omp.core.text_or(file, "provider", "") == "anthropic" && omp.core.text_or(file, "id", "") != "" {
+        source.text("type", "file")
+        source.text("file_id", omp.core.text_or(file, "id", ""))
+    } else {
+        match omp.core.field(carry, "url") {
+            .Some(.Str(url)) if !url.is_empty() => {
+                source.text("type", "url")
+                source.text("url", url)
+            },
+            _ => {
+                let kind = image_type(mime) ?? return .None
+                source.text("type", "base64")
+                source.text("media_type", kind)
+                source.text("data", data)
+            },
+        }
+    }
+    let o = omp.core.Obj.new()
+    o.text("type", "image")
+    o.put("source", omp.core.Obj.done(move source))
+    .Some(omp.core.Obj.done(move o))
+}
+
+/// Text and images of a user or tool message. `.Err` when the newest turn holds a picture no Claude reads.
+priv fn content_blocks(m: omp.core.Model, content: Vec<omp.core.Block>, is_newest: bool) -> Result<(Option<str>, Vec<std.json.Value>), str> {
+    let out: Vec<std.json.Value> = []
+    let texts: Vec<str> = []
+    let has_image = false
+    for b in omp.llm.seen_blocks(content) {
+        match b {
+            .Text { text, .. } => {
+                if text.trim().is_empty() { continue }
+                texts.push(text.clone())
+                out.push(text_block(text))
+            },
+            .Image { data, mime, carry } => {
+                if !m.images {
+                    texts.push(omp.llm.NO_VISION.clone())
+                    continue
+                }
+                match image_block(data, mime, carry) {
+                    .Some(block) => {
+                        has_image = true
+                        out.push(block.clone())
+                    },
+                    .None => {
+                        if is_newest { return .Err("$mime attachments are not supported here; send JPEG, PNG, GIF or WebP images instead") }
+                        out.push(text_block("[unsupported image: $mime]"))
+                    },
+                }
+            },
+            _ => {},
+        }
+    }
+    if !m.images { return .Ok((.Some(std.text.join(texts, "\n")), [])) }
+    if has_image && texts.is_empty() { out = after_first(text_block("(see attached image)"), move out) }
+    .Ok((.None, out))
+}
+
+priv fn result_block(m: omp.core.Model, msg: omp.core.Message, mut hoisted: Vec<std.json.Value>) -> std.json.Value {
+    let none: (Option<str>, Vec<std.json.Value>) = (.None, [])
+    let (text, blocks) = match content_blocks(m, msg.content, false) { .Ok(x) => x.clone(), .Err(_) => none }
+    // Anthropic refuses pictures inside an error; they follow behind the results.
+    if msg.is_error {
+        for b in blocks { if kind_of(b) == "image" { hoisted.push(b.clone()) } }
+        blocks = blocks.filter({ b => kind_of(b) != "image" })
+    }
+    let o = omp.core.Obj.new()
+    o.text("type", "tool_result")
+    o.text("tool_use_id", msg.call_id)
+    if text is .None && !blocks.is_empty() { o.list("content", blocks) } else {
+        let plain = text ?? ""
+        o.text("content", if msg.is_error && plain.trim().is_empty() { "Tool failed with no output." } else { plain })
+    }
+    o.flag("is_error", msg.is_error)
+    if omp.llm.quirk(m, "requiresToolResultId") { o.text("id", msg.call_id) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn after_first(first: std.json.Value, move rest: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = [first.clone()]
+    for r in move rest { out.push(move r) }
+    out
+}
+
+/// Without its marker a turn that another model finished keeps only the last reasoning.
+priv fn collapse_fallback(content: Vec<omp.core.Block>) -> Vec<omp.core.Block> {
+    let segments: u64 = 0
+    let last: u64 = 0
+    for b in content {
+        if is_kind(b, "fallback") { segments += 1 }
+        if is_reasoning(b) { last = segments }
+    }
+    if segments == 0 { return content.clone() }
+    let at: u64 = 0
+    let out: Vec<omp.core.Block> = []
+    for b in content {
+        if is_kind(b, "fallback") {
+            at += 1
+            continue
+        }
+        if !is_reasoning(b) || at == last { out.push(b.clone()) }
+    }
+    out
+}
+
+pub fn is_kind(b: omp.core.Block, kind: str) -> bool { match b { .Other(v) => kind_of(v) == kind, _ => false } }
+priv fn is_reasoning(b: omp.core.Block) -> bool { b is .Thinking { .. } || is_kind(b, "redactedThinking") }
+
+pub fn wire_tool_name(m: omp.core.Model, name: str) -> str { if omp.llm.quirk(m, "escapeBuiltinToolNames") { "_$name" } else { name.clone() } }
+
+priv fn thinking_block(text: str, signature: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", "thinking")
+    o.text("thinking", text)
+    o.text("signature", signature)
+    omp.core.Obj.done(move o)
+}
+
+priv fn assistant_blocks(req: omp.core.ModelRequest, msg: omp.core.Message, how: AnthropicReplay) -> Vec<std.json.Value> {
+    let m = req.model
+    let keeps_marker = how.has_fallbacks && omp.llm.quirk(m, "officialEndpoint")
+    let content = if keeps_marker { msg.content.clone() } else { collapse_fallback(msg.content) }
+    let has_signed = content.any({ b => match b { .Thinking { signature: .Some(s), .. } => !s.trim().is_empty(), _ => false } })
+    let omits = omp.llm.option_on(req, "omitDemotedReasoning")
+    let out: Vec<std.json.Value> = []
+    let calls: Vec<std.json.Value> = []
+    for b in content {
+        match b {
+            .Text { text, carry } => if !text.trim().is_empty() && !(omits && omp.llm.has_mark(carry, omp.llm.DEMOTED)) { out.push(text_block(text)) },
+            .Thinking { text, signature, .. } => {
+                if how.drops_thinking { continue }
+                let sig = signature ?? ""
+                if !sig.trim().is_empty() {
+                    out.push(thinking_block(text, sig))
+                    continue
+                }
+                if text.trim().is_empty() { continue }
+                if !has_signed && omp.llm.quirk(m, "replayUnsignedThinking") && !how.demotes_unsigned { out.push(thinking_block(text, "")) } else {
+                    if has_signed || !omits { out.push(text_block(omp.llm.thinking_as_text(m, text))) }
+                }
+            },
+            .Call(call) => {
+                let o = omp.core.Obj.new()
+                o.text("type", "tool_use")
+                o.text("id", call.id)
+                o.text("name", wire_tool_name(m, call.name))
+                o.put("input", call.arguments.clone())
+                calls.push(omp.core.Obj.done(move o))
+            },
+            .Other(v) => match kind_of(v) {
+                "redactedThinking" => if !how.drops_thinking && omp.core.text_or(v, "data", "").trim() != "" {
+                    let o = omp.core.Obj.new()
+                    o.text("type", "redacted_thinking")
+                    o.text("data", omp.core.text_or(v, "data", ""))
+                    out.push(omp.core.Obj.done(move o))
+                },
+                "anthropicServerTool" => if omp.core.at(v, "block") is .Some(block) { out.push(block.clone()) },
+                "fallback" => {
+                    let o = omp.core.Obj.new()
+                    o.text("type", "fallback")
+                    o.put("from", omp.core.at(v, "from") ?? .Null)
+                    o.put("to", omp.core.at(v, "to") ?? .Null)
+                    out.push(omp.core.Obj.done(move o))
+                },
+                _ => {},
+            },
+            .Image { .. } => {},
+        }
+    }
+    // Anything behind a call is refused, so the calls go last.
+    for c in calls { out.push(c.clone()) }
+    if out.is_empty() { return out }
+    if how.thinks && !how.drops_thinking && omp.llm.quirk(m, "requiresThinkingPresence") && !out.any({ b => kind_of(b) == "thinking" }) {
+        out = after_first(thinking_block("(no reasoning was returned for this turn)", ""), move out)
+    }
+    out
+}
+
+priv fn is_set(m: omp.core.Message, key: str) -> bool { m.extra(key) is .Some(.Bool(true)) }
+priv fn is_by(m: omp.core.Message, who: str) -> bool { m.extra("attribution") is .Some(.Str(x)) && x == who }
+
+/// The user message still waiting for an answer: only there does a picture nobody can read stop the request.
+priv fn unanswered(messages: Vec<omp.core.Message>) -> u64 {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let m = messages[i]
+        if m.role == .Assistant { break }
+        if m.role == .User || m.role == .Developer && (is_set(m, "synthetic") || is_by(m, "user")) { return i }
+    }
+    messages.len()
+}
+
+/// `messages` must come from `omp.llm.replayable`.
+pub fn anthropic_turns(req: omp.core.ModelRequest, messages: Vec<omp.core.Message>, how: AnthropicReplay) -> Result<Vec<AnthropicTurn>, str> {
+    let out: Vec<AnthropicTurn> = []
+    let newest = unanswered(messages)
+    let i: u64 = 0
+    while i < messages.len() {
+        let msg = messages[i]
+        i += 1
+        match msg.role {
+            .Assistant => {
+                let blocks = assistant_blocks(req, msg, how)
+                if !blocks.is_empty() { out.push(AnthropicTurn { role: "assistant", blocks: move blocks }) }
+            },
+            .ToolResult => {
+                let hoisted: Vec<std.json.Value> = []
+                let blocks: Vec<std.json.Value> = [result_block(req.model, msg, mut hoisted)]
+                while i < messages.len() && messages[i].role == .ToolResult {
+                    blocks.push(result_block(req.model, messages[i], mut hoisted))
+                    i += 1
+                }
+                if !hoisted.is_empty() {
+                    blocks.push(text_block("Attached image(s) from the tool result(s) above:"))
+                    for h in hoisted { blocks.push(h.clone()) }
+                }
+                out.push(AnthropicTurn { role: "user", blocks: move blocks })
+            },
+            _ => {
+                let plain: (Option<str>, Vec<std.json.Value>) = (.Some(msg.text()), [])
+                let (text, blocks) = if msg.plain { plain } else {
+                    match content_blocks(req.model, msg.content, i - 1 == newest) { .Ok(x) => x.clone(), .Err(e) => return .Err(e) }
+                }
+                if (text ?? "").trim().is_empty() && blocks.is_empty() { continue }
+                let by_agent = is_set(msg, "synthetic") || is_set(msg, omp.llm.SYNTHETIC) || is_by(msg, "agent")
+                out.push(AnthropicTurn {
+                    role: "user", text, blocks
+                    is_conversational: msg.role == .User && !by_agent, is_developer: msg.role == .Developer && !is_by(msg, "user")
+                    is_passing: is_set(msg, "perCall")
+                })
+            },
+        }
+    }
+    if omp.llm.quirk(req.model, "supportsMidConversationSystem") { raise_developer_turns(mut out) }
+    .Ok(with_nudges(move out))
+}
+
+/// A developer message may speak as `system` right behind a user turn when the assistant answers next.
+priv fn raise_developer_turns(mut turns: Vec<AnthropicTurn>) {
+    let i = turns.len()
+    while i > 0 {
+        i -= 1
+        if !turns[i].is_developer || i == 0 || turns[i - 1].role != "user" { continue }
+        if i + 1 < turns.len() && turns[i + 1].role != "assistant" { continue }
+        if turns[i].blocks.all({ b => kind_of(b) == "text" }) { turns[i].role = "system" }
+    }
+}
+
+/// Two assistant turns in a row, or one at the end, get a word from the user.
+priv fn with_nudges(move turns: Vec<AnthropicTurn>) -> Vec<AnthropicTurn> {
+    let out: Vec<AnthropicTurn> = []
+    for t in move turns {
+        if t.role == "assistant" && out.len() > 0 && out[out.len() - 1].role == "assistant" { out.push(nudge()) }
+        out.push(move t)
+    }
+    if out.len() > 0 && out[out.len() - 1].role == "assistant" { out.push(nudge()) }
+    out
+}
+
+priv fn nudge() -> AnthropicTurn { AnthropicTurn { role: "user", text: .Some("Continue.") } }

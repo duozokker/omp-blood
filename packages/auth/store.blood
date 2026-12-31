@@ -1,0 +1,266 @@
+/// `agent.db`: logins, their blocks and leases, and the cache. Every function runs one statement or one transaction.
+namespace omp.auth
+
+/// Until when a login is not to be used for `scope` (`""` is everything).
+pub struct Block { pub login: i64, pub provider_key: str, pub scope: str, pub until_ms: i64 }
+
+priv fn t(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn n(i: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(i) }
+priv fn t_opt(s: Option<str>) -> bsqlite.OwnedVal { match s { .Some(x) => bsqlite.OwnedVal.text(x), .None => .Null } }
+
+priv fn epoch() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Opens the file, makes it private to its owner and brings the auth tables up to date.
+priv fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".") catch { _ => fail bsqlite.Error.Io }
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)) {
+        .Ok(fd) => std.sys.Fs.close(move fd) catch { _ => fail bsqlite.Error.Io },
+        .Err(e) => if !(e.kind is .Exists) { fail bsqlite.Error.Io },
+    }
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    if schema_version(mut db)? != SCHEMA_VERSION { upgrade(mut db)? }
+    move db
+}
+
+priv fn schema_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_schema_version'")?.is_empty() { return 0 }
+    let rows = db.query("SELECT version FROM auth_schema_version WHERE id = 1")?
+    if rows.is_empty() { 0 } else { rows.rows[0].vals[0].as_i64() ?? 0 }
+}
+
+/// Creates what is missing. A file of a newer omp keeps its version, and older rows get the columns that came later.
+priv fn upgrade(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let before = schema_version(mut db)?
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let columns: Vec<str> = []
+        for row in tx.query("PRAGMA table_info(auth_credentials)")?.rows { columns.push(row.vals[1].as_str() ?? "") }
+        if !columns.is_empty() {
+            for name in ["salt", "disabled_cause", "identity_key"] {
+                if !columns.contains(name) { let _ = tx.exec("ALTER TABLE auth_credentials ADD COLUMN $name TEXT DEFAULT NULL")? }
+            }
+            if columns.contains("disabled") && !columns.contains("disabled_cause") {
+                let _ = tx.exec("UPDATE auth_credentials SET disabled_cause = 'disabled' WHERE disabled = 1")?
+            }
+        }
+        let _ = tx.exec(SCHEMA)?
+        if before < SCHEMA_VERSION { let _ = tx.exec_params("INSERT OR REPLACE INTO auth_schema_version(id, version) VALUES (1, ?)", [n(SCHEMA_VERSION)])? }
+    })?
+}
+
+priv const COLUMNS: str = "id, provider, credential_type, data, salt, disabled_cause, identity_key, updated_at"
+
+/// A row as stored, still sealed when `salt` is there.
+priv struct Row { login: Login, data: str, salt: Option<str> }
+
+priv fn read_rows(mut db: bsqlite.Database, rest: str, args: Vec<bsqlite.OwnedVal>) -> Vec<Row> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Row> = []
+    for row in db.query_params("SELECT $COLUMNS FROM auth_credentials $rest", args.view_of())?.rows {
+        let v = row.vals
+        out.push(Row {
+            login: Login {
+                id: v[0].as_i64() ?? 0, provider: v[1].as_str() ?? "", kind: if (v[2].as_str() ?? "") == "api_key" { .Key } else { .OAuth }
+                data: .Null, disabled: v[5].as_str(), identity: v[6].as_str(), updated_at: v[7].as_i64() ?? 0
+            }
+            data: v[3].as_str() ?? "", salt: v[4].as_str()
+        })
+    }
+    out
+}
+
+/// The row opened. `data` stays `.Null` when it is sealed under a key this machine does not hold, or damaged.
+priv fn opened(r: Row, key: Option<MasterKey>) -> Login {
+    let text = match (r.salt, key) {
+        (.None, _) => r.data.clone(),
+        (.Some(salt), .Some(k)) => k.open(Sealed { data: r.data.clone(), salt: salt.clone() }) ?? "",
+        _ => "",
+    }
+    let l = r.login.clone()
+    l.data = std.json.Value.parse(text) ?? .Null
+    if !(l.data is .Object { .. }) || l.kind == .Key && l.text("key") is .None { l.data = .Null }
+    if l.identity is .None { l.identity = identity_key(l) }
+    l
+}
+
+priv fn read_logins(mut db: bsqlite.Database, key: Option<MasterKey>, provider: str, is_disabled: bool) -> Vec<Login> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = if is_disabled { "disabled_cause IS NOT NULL" } else { "disabled_cause IS NULL" }
+    let rows = if provider.is_empty() { read_rows(mut db, "WHERE $state ORDER BY id", [])? } else { read_rows(mut db, "WHERE provider = ? AND $state ORDER BY id", [t(provider)])? }
+    let out: Vec<Login> = []
+    for r in rows { out.push(opened(r, key)) }
+    out
+}
+
+/// The `data` and `salt` columns of a login about to be written.
+priv struct Text { data: str, salt: Option<str> }
+
+priv fn text_for(l: Login, key: Option<MasterKey>, seals: bool) -> Text needs { std.sys.Random } fails { AuthError } {
+    if seals && key is .Some(k) {
+        let s = k.seal(l.data.encode())?
+        return Text { data: s.data, salt: .Some(s.salt) }
+    }
+    Text { data: l.data.encode(), salt: .None }
+}
+
+priv fn insert_row(mut db: bsqlite.Database, l: Login, text: Text) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = epoch()
+    let _ = db.exec_params("INSERT INTO auth_credentials (provider, credential_type, data, salt, identity_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [t(l.provider), t(kind_text(l.kind)), t(text.data), t_opt(text.salt), t_opt(identity_key(l)), n(now), n(now)])?
+    // Triggers write other tables, so the id is read from the row itself.
+    let rows = db.query_params("SELECT max(id) FROM auth_credentials WHERE provider = ?", [t(l.provider)])?
+    rows.rows[0].vals[0].as_i64() ?? 0
+}
+
+priv fn write_row(mut db: bsqlite.Database, l: Login, text: Text, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE auth_credentials SET credential_type = ?, data = ?, salt = ?, identity_key = ?, updated_at = ? WHERE id = ?",
+        [t(kind_text(l.kind)), t(text.data), t_opt(text.salt), t_opt(identity_key(l)), n(epoch()), n(id)])?
+}
+
+priv fn disable_row(mut db: bsqlite.Database, id: i64, cause: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let why = if cause.trim().is_empty() { "disabled" } else { cause.trim() }
+    db.exec_params("UPDATE auth_credentials SET disabled_cause = ?, updated_at = ? WHERE id = ? AND disabled_cause IS NULL", [t(why), n(epoch()), n(id)])? > 0
+}
+
+/// Adds a login, or renews the row of the same account. An OAuth login retires the provider's plain keys.
+priv fn upsert(mut db: bsqlite.Database, key: Option<MasterKey>, l: Login, text: Text) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> i64 {
+        let target: i64 = 0
+        for old in read_logins(mut tx, key, l.provider, false)? {
+            if l.kind == .OAuth && old.kind == .Key { let _ = disable_row(mut tx, old.id, "replaced by oauth login")? }
+            if old.data is .Null || !replaces(old, l) { continue }
+            if target == 0 {
+                target = old.id
+                write_row(mut tx, l, text, old.id)?
+            } else { let _ = disable_row(mut tx, old.id, "replaced by newer credential")? }
+        }
+        if target == 0 { target = insert_row(mut tx, l, text)? }
+        purge(mut tx, key, l.provider)?
+        target
+    })?
+}
+
+/// Makes `logins` the only ones of the provider. Accounts that stay keep their id.
+priv fn replace_rows(mut db: bsqlite.Database, key: Option<MasterKey>, provider: str, logins: Vec<Login>, texts: Vec<Text>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let olds = read_logins(mut tx, key, provider, false)?
+        let kept: Vec<i64> = []
+        let is_anonymous = false
+        for i in 0..logins.len() {
+            let l = logins[i]
+            if l.kind == .OAuth && identity_key(l) is .None { is_anonymous = true }
+            let found: i64 = 0
+            for old in olds { if found == 0 && !kept.contains(old.id) && !(old.data is .Null) && replaces(old, l) { found = old.id } }
+            if found == 0 { let _ = insert_row(mut tx, l, texts[i])? } else {
+                kept.push(found)
+                write_row(mut tx, l, texts[i], found)?
+            }
+        }
+        for old in olds { if !kept.contains(old.id) { let _ = disable_row(mut tx, old.id, "replaced by newer credential")? } }
+        purge(mut tx, key, provider)?
+        // The set is complete, so an anonymous login replaces the anonymous ones before it.
+        if is_anonymous {
+            for old in read_logins(mut tx, key, provider, true)? { if old.kind == .OAuth && old.identity is .None { remove_row(mut tx, old.id)? } }
+        }
+    })?
+}
+
+priv fn remove_row(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM auth_credentials WHERE id = ?", [n(id)])?
+}
+
+/// Deletes disabled rows whose account has an active login again. The others stay for `omp auth` to show.
+priv fn purge(mut db: bsqlite.Database, key: Option<MasterKey>, provider: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let active = read_logins(mut db, key, provider, false)?
+    for old in read_logins(mut db, key, provider, true)? {
+        let is_superseded = active.any({ a =>
+            if a.data is .Null { false } else if a.kind == .Key { old.kind == .Key } else {
+                old.kind == .OAuth && (a.identity is .Some(_) && a.identity == old.identity || !(old.data is .Null) && replaces(old, a))
+            }
+        })
+        if is_superseded { remove_row(mut db, old.id)? }
+    }
+}
+
+/// Equal whatever the order of the keys.
+priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Object { keys: ka, values: va }, .Object { keys: kb, .. }) => {
+            if ka.len() != kb.len() { return false }
+            for i in 0..ka.len() {
+                let .Some(other) = b.get_view(ka.get(i)) else { return false }
+                if !same_json(va.get(i), other) { return false }
+            }
+            true
+        },
+        _ => a.encode() == b.encode(),
+    }
+}
+
+/// The row if it is active, still holds `expected`, and `owner` (when given) holds its lease.
+priv fn unchanged(mut db: bsqlite.Database, key: Option<MasterKey>, id: i64, expected: std.json.Value, owner: str) -> Option<Login> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = read_rows(mut db, "WHERE id = ? AND disabled_cause IS NULL", [n(id)])?
+    if rows.is_empty() { return .None }
+    let l = opened(rows[0], key)
+    if !same_json(l.data, expected) { return .None }
+    if !owner.is_empty() && db.query_params("SELECT 1 FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ? AND expires_at_ms > ?",
+        [n(id), t(owner), n(now_ms().to_i64())])?.is_empty() { return .None }
+    .Some(l)
+}
+
+/// Renews a row only if nobody else changed it since `expected` was read.
+priv fn swap_row(mut db: bsqlite.Database, key: Option<MasterKey>, id: i64, expected: std.json.Value, new: Login, text: Text, owner: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let .Some(l) = unchanged(mut tx, key, id, expected, owner)? else { return false }
+        // The same bytes again would only make every other process reload.
+        if same_json(l.data, new.data) { return true }
+        l.data = new.data.clone()
+        write_row(mut tx, l, text, id)?
+        purge(mut tx, key, l.provider)?
+        true
+    })?
+}
+
+/// Takes the lease on renewing a login if it is free, has run out or is ours already.
+priv fn take_lease(mut db: bsqlite.Database, id: i64, owner: str, until_ms: i64) -> Lease needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = now_ms().to_i64()
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Lease {
+        let held = tx.query_params("SELECT owner, expires_at_ms FROM auth_credential_refresh_leases WHERE credential_id = ?", [n(id)])?
+        let is_stalled = false
+        if !held.is_empty() && (held.rows[0].vals[0].as_str() ?? "") != owner {
+            let ended = held.rows[0].vals[1].as_i64() ?? 0
+            if ended > now { return .Refused }
+            is_stalled = now - ended < STALLED_MS
+        }
+        let _ = tx.exec_params("""
+            INSERT INTO auth_credential_refresh_leases (credential_id, owner, expires_at_ms, updated_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT(credential_id) DO UPDATE SET owner = excluded.owner, expires_at_ms = excluded.expires_at_ms, updated_at = excluded.updated_at
+            """, [n(id), t(owner), n(until_ms), n(epoch())])?
+        .Taken { stalled: is_stalled }
+    })?
+}
+
+priv fn put_block(mut db: bsqlite.Database, b: Block) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if b.provider_key == "openai-codex:oauth" && b.scope == "shared" {
+        for meter in ["chat", "spark"] { put_block(mut db, Block { scope: meter.clone(), ..b.clone() })? }
+        return
+    }
+    let _ = db.exec_params("""
+        INSERT INTO auth_credential_blocks (credential_id, provider_key, block_scope, blocked_until_ms, updated_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(credential_id, provider_key, block_scope) DO UPDATE SET
+            blocked_until_ms = MAX(blocked_until_ms, excluded.blocked_until_ms), updated_at = excluded.updated_at
+        """, [n(b.login), t(b.provider_key), t(b.scope), n(b.until_ms), n(epoch())])?
+}
+
+/// The blocks that still hold.
+priv fn read_blocks(mut db: bsqlite.Database, provider_key: str) -> Vec<Block> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let out: Vec<Block> = []
+    let rows = db.query_params("SELECT credential_id, block_scope, blocked_until_ms FROM auth_credential_blocks WHERE provider_key = ? AND blocked_until_ms > ? ORDER BY credential_id, block_scope",
+        [t(provider_key), n(now_ms().to_i64())])?
+    for r in rows.rows { out.push(Block { login: r.vals[0].as_i64() ?? 0, provider_key: provider_key.clone(), scope: r.vals[1].as_str() ?? "", until_ms: r.vals[2].as_i64() ?? 0 }) }
+    out
+}

@@ -1,0 +1,141 @@
+/// Signing in to model providers.
+///
+/// How to call it. The app provides `omp.auth.Book.File(path, key, seals)` once; everything else is plain functions over it:
+/// - `credential_for(provider, session, model)` answers what a request signs in with, renewed if it was about to run out.
+///   Nothing means that no source has a key; `AuthError` means that there is a login but it cannot be used now.
+/// - After a refusal `next_credential(..)` renews the same login once or moves the session to another one.
+/// - `--api-key` goes in with `set_runtime_key`, `apiKey` of `models.yml` with `set_config_key`.
+/// - `key_source(provider, session)` says in words where the key comes from.
+/// Tests provide `Book.File` in a temp folder and `http.Client.Stub`.
+namespace omp.auth
+
+pub fn set_runtime_key(provider: str, key: str) needs { Book } { Book.memory({ mut m => m.runtime.insert(provider.clone(), key.clone()) }) }
+
+/// `text` as `models.yml` has it. `is_fallback` ranks it below stored logins.
+pub fn set_config_key(provider: str, text: str, is_fallback: bool) needs { Book } {
+    Book.memory({ mut m => if is_fallback { m.fallback.insert(provider.clone(), text.clone()) } else { m.config.insert(provider.clone(), text.clone()) } })
+}
+
+/// Forgets every key of `models.yml`, before it is read again.
+pub fn clear_config_keys() needs { Book } { Book.memory({ mut m => m.config = Map.new(); m.fallback = Map.new() }) }
+
+@derive(Copy)
+priv enum Fixed { Runtime, Config, Fallback }
+
+priv fn fixed_key(provider: str, from: Fixed) -> Option<str> needs { Book } {
+    let out: Option<str> = .None
+    Book.memory({ mut m => out = (try (match from { .Runtime => m.runtime, .Config => m.config, .Fallback => m.fallback }).get(provider)).ok() })
+    out
+}
+
+priv fn plain(key: str) -> omp.core.Credential { omp.core.Credential { token: std.Redacted.new(key.clone()) } }
+
+priv fn of_stored_key(l: Login, key: str) -> omp.core.Credential { omp.core.Credential { token: std.Redacted.new(key.clone()), id: .Some(l.id) } }
+
+/// The login as a request carries it: the access token, or a JSON object for providers that need more than a token.
+priv fn of_login(l: Login) -> omp.core.Credential {
+    let token = l.access()
+    let is_structured = match policy(l.provider) { .Some(p) => p.text("apiKeyFormat") == .Some("structured"), .None => false }
+    if is_structured {
+        let o = omp.core.Obj.new()
+        for (name, key) in [("apiEndpoint", "apiEndpoint"), ("token", "access"), ("enterpriseUrl", "enterpriseUrl"), ("projectId", "projectId"),
+            ("refreshToken", "refresh"), ("expiresAt", "expires"), ("email", "email"), ("accountId", "accountId"), ("tokenBasedBilling", "tokenBasedBilling")] {
+            if omp.core.at(l.data, key) is .Some(v) { o.put(name, v.clone()) }
+        }
+        token = omp.core.Obj.encode(move o)
+    }
+    omp.core.Credential { token: std.Redacted.new(token), is_oauth: true, account: l.text("accountId"), id: .Some(l.id) }
+}
+
+/// What a request to `provider` signs in with. `session` keeps its login over many requests; `""` spreads them over all.
+/// Order: `--api-key`, `models.yml`, an OAuth login, a key from `/login`, the fallback key of `models.yml`, the environment, any other stored key.
+pub fn credential_for(provider: str, session: str, model: str) -> Option<omp.core.Credential>
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthError }
+{
+    if disabled_reason(provider) is .Some(_) { return .None }
+    if fixed_key(provider, .Runtime) is .Some(key) { return .Some(plain(key)) }
+    if fixed_key(provider, .Config) is .Some(text) { return match config_key(text) { .Some(key) => .Some(plain(key)), .None => .None } }
+    let trouble: Option<AuthError> = .None
+    match try oauth_for(provider, session, model) {
+        .Ok(.Some(l)) => {
+            pin_login(provider, session, l, false)
+            return .Some(of_login(l))
+        },
+        .Ok(.None) => {},
+        .Err(e) => trouble = .Some(e),
+    }
+    let marker = keyless_marker(provider)
+    if stored_key(provider, session, model, { l => l.is_from_login() && (marker.is_empty() || l.key() != marker) }) is .Some(c) { return .Some(c) }
+    if fixed_key(provider, .Fallback) is .Some(text) { return match config_key(text) { .Some(key) => .Some(plain(key)), .None => .None } }
+    if env_key(provider) is .Some(key) { return .Some(plain(key)) }
+    if env_token(provider) is .Some(key) { return .Some(omp.core.Credential { token: std.Redacted.new(key), is_oauth: true }) }
+    if stored_key(provider, session, model, { l => !l.is_from_login() }) is .Some(c) { return .Some(c) }
+    if trouble is .Some(e) { fail e }
+    if Book.is_sealed(provider) { fail sealed_error(provider) }
+    .None
+}
+
+priv fn sealed_error(provider: str) -> AuthError {
+    AuthError.of("The stored $provider login is encrypted and its key could not be read from the OS credential vault. Unlock the vault, or run /login $provider to sign in again.")
+}
+
+/// An access token given by the environment, such as `XAI_OAUTH_TOKEN`.
+priv fn env_token(provider: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(p) = policy(provider) else { return .None }
+    for name in omp.core.items_at(p.rule, "oauthTokenEnv") { if env(name.as_str() ?? "") is .Some(v) { return .Some(v) } }
+    .None
+}
+
+priv fn stored_key(provider: str, session: str, model: str, wanted: (Login) -> bool) -> Option<omp.core.Credential>
+    needs { Book, std.sys.Env, std.sys.Process, std.sys.Clock }
+{
+    for l in candidates(provider, .Key, session, model, false, wanted) {
+        let .Some(key) = config_key(l.key()) else { continue }
+        pin_login(provider, session, l, false)
+        return .Some(of_stored_key(l, key))
+    }
+    .None
+}
+
+/// The first login of the row that works, renewed if need be. The failure of one that may work later is reported when none does.
+priv fn oauth_for(provider: str, session: str, model: str) -> Option<Login>
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthError }
+{
+    let trouble: Option<AuthError> = .None
+    for l in candidates(provider, .OAuth, session, model, false, { _ => true }) {
+        match try renew(l, "") {
+            .Ok(fresh) => return .Some(fresh),
+            .Err(e) => {
+                if e.definitive == .Some(true) { continue }
+                Book.block(Block { login: l.id, provider_key: "$provider:oauth", scope: "oauth-refresh-failure", until_ms: now_ms().to_i64() + 300_000 })
+                trouble = .Some(e)
+            },
+        }
+    }
+    if trouble is .Some(e) { fail e }
+    .None
+}
+
+/// Where the key of a provider comes from, in upstream's words. For people only.
+pub fn key_source(provider: str, session: str) -> Option<str> needs { Book, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if disabled_reason(provider) is .Some(_) { return .None }
+    if fixed_key(provider, .Runtime) is .Some(_) { return .Some("runtime override (--api-key)") }
+    if fixed_key(provider, .Config) is .Some(_) { return .Some("config override (models.yml)") }
+    let all = Book.logins(provider, false)
+    let marker = keyless_marker(provider)
+    let pinned = pinned_login(provider, session) ?? 0
+    if source_in(all, pinned, { l => l.kind == .OAuth }) is .Some(s) { return .Some(s) }
+    if source_in(all, pinned, { l => l.is_from_login() && (marker.is_empty() || l.key() != marker) }) is .Some(s) { return .Some(s) }
+    if fixed_key(provider, .Fallback) is .Some(_) { return .Some("provider config (fallback)") }
+    if env_key(provider) is .Some(_) { return .Some("env (over local store)") }
+    source_in(all, pinned, { l => l.kind == .Key && !l.is_from_login() })
+}
+
+priv fn source_in(all: Vec<Login>, pinned: i64, wanted: (Login) -> bool) -> Option<str> {
+    let found: Option<Login> = .None
+    for l in all { if wanted(l) && (found is .None || l.id == pinned) { found = .Some(l.clone()) } }
+    let .Some(l) = found else { return .None }
+    let who = "cred ${l.id}"
+    if l.kind == .OAuth { for key in ["projectId", "accountId", "email"] { if l.text(key) is .Some(v) { who = v } } }
+    .Some("local store · ${kind_text(l.kind)} #${l.id} ($who)")
+}

@@ -1,0 +1,279 @@
+/// How much a conversation may hold, and where it is cut when it holds too much.
+namespace omp.agent
+
+const RESERVE: u64 = 16_384
+/// A larger window compacts here as well: every request reads the whole context again.
+const TRIGGER_CEILING: u64 = 690_000
+
+/// `compaction.*` of the settings.
+priv struct Limits {
+    on: bool
+    order: Vec<str>
+    reserve: Option<u64>
+    keep: u64
+    trigger_tokens: u64
+    trigger_percent: f64
+    summary_tokens: u64
+}
+
+priv fn limits() -> Limits needs { omp.core.Settings } {
+    let order: Vec<str> = []
+    match omp.core.Settings.value("compaction.methodOrder") {
+        .Some(.List(items)) => for i in 0..items.len() { if items[i] is .Str(s) { if !order.contains(s) { order.push(s.clone()) } } },
+        _ => for s in ["remote", "handoff", "snapcompact", "spotlight", "shake", "smolscan", "soft"] { order.push(s.clone()) },
+    }
+    let number = omp.core.Settings.value("compaction.reserveTokens") ?? .Null
+    Limits {
+        on: omp.core.setting_flag("compaction.enabled", true) && !order.is_empty(), order
+        reserve: number.as_u64()
+        keep: omp.core.setting_uint("compaction.keepRecentTokens", 20_000)
+        trigger_tokens: omp.core.setting_uint("compaction.thresholdTokens", 0)
+        trigger_percent: (omp.core.Settings.value("compaction.thresholdPercent") ?? .Null).as_f64() ?? 0.0
+        summary_tokens: omp.core.setting_uint("compaction.summaryMaxTokens", 0)
+    }
+}
+
+/// Room for the summary request and its answer.
+priv fn reserve_of(l: Limits, window: u64) -> u64 { std.num.max(window * 15 / 100, l.reserve ?? RESERVE) }
+
+/// The part of the window a prompt must leave free. The default reserve gives way in a small window.
+priv fn kept_free(l: Limits, window: u64) -> u64 {
+    let share = std.num.max(1, window * 15 / 100)
+    let wanted = reserve_of(l, window)
+    if (l.reserve is .None && wanted >= window.saturating_sub(share)) || wanted >= window { share } else { wanted }
+}
+
+priv fn budget_of(l: Limits, window: u64) -> u64 { std.num.min(window.saturating_sub(1), window.saturating_sub(kept_free(l, window))) }
+
+/// More context than this is compacted.
+priv fn trigger_of(l: Limits, window: u64) -> u64 {
+    if l.trigger_tokens > 0 { return if l.trigger_tokens >= window { budget_of(l, window) } else { l.trigger_tokens } }
+    if l.trigger_percent > 0.0 {
+        let percent = if l.trigger_percent < 1.0 { 1.0 } else if l.trigger_percent > 99.0 { 99.0 } else { l.trigger_percent }
+        return (window.to_f64() * (percent / 100.0)).to_u64()
+    }
+    std.num.min(budget_of(l, window), TRIGGER_CEILING)
+}
+
+/// Compaction worked when it lands below this: just under the trigger it would start again at once.
+priv fn band_of(l: Limits, window: u64) -> u64 { trigger_of(l, window) * 4 / 5 }
+
+priv struct Cut {
+    /// The first entry that stays, and the rows from there on.
+    kept: str
+    recent: Vec<omp.core.Message>
+    history: Vec<omp.core.Message> = []
+    /// The beginning of a turn that is cut in two.
+    prefix: Vec<omp.core.Message> = []
+    previous: Option<str> = .None
+    files: Touched
+}
+
+/// The row an entry adds to the conversation.
+priv fn entry_row(e: omp.core.Entry) -> Option<omp.core.Message> {
+    if omp.core.flag_at(e.body, "excludeFromContext") == .Some(true) { return .None }
+    if e.kind == "message" {
+        let m = omp.core.Message.from_json(omp.core.at(e.body, "message") ?? .Null) ?? return .None
+        return if (m.extra("excludeFromContext") ?? .Null).as_bool() == .Some(true) { .None } else { .Some(m) }
+    }
+    let role = match e.kind { "custom_message" => "custom", "branch_summary" => "branchSummary", _ => return .None }
+    let o = omp.core.Obj.new()
+    o.text("role", role)
+    for key in ["customType", "content", "display", "details", "attribution", "summary", "fromId"] { if omp.core.at(e.body, key) is .Some(v) { o.put(key, v.clone()) } }
+    omp.core.Message.from_json(omp.core.Obj.done(move o))
+}
+
+priv fn starts_turn(m: omp.core.Message) -> bool {
+    match m.role { .User | .BashExecution | .PythonExecution | .BranchSummary | .Custom => true, _ => false }
+}
+
+/// Splits the conversation. The newest rows stay: as many whole groups as fit, a model's calls always with their results,
+/// and at least the last group. `.None` when nothing would be left to summarize.
+priv fn cut(entries: Vec<omp.core.Entry>, l: Limits, window: u64) -> Option<Cut> {
+    if entries.is_empty() || entries[entries.len() - 1].kind == "compaction" { return .None }
+    let start: u64 = 0
+    let last: Option<u64> = .None
+    for i in 0..entries.len() {
+        if entries[i].kind == "reset_boundary" {
+            start = i + 1
+            last = .None
+        } else if entries[i].kind == "compaction" { last = .Some(i) }
+    }
+    let previous: Option<str> = .None
+    let files = Touched {}
+    let since = start
+    if last is .Some(at) {
+        let body = entries[at].body.clone()
+        previous = omp.core.text_at(body, "summary")
+        start = at + 1
+        since = at + 1
+        let kept = omp.core.text_or(body, "firstKeptEntryId", "")
+        for i in 0..at { if entries[i].id == kept { start = i } }
+        if omp.core.flag_at(body, "fromExtension") != .Some(true) { files.recall(omp.core.at(body, "details") ?? .Null) }
+    }
+    let ids: Vec<str> = []
+    let rows: Vec<omp.core.Message> = []
+    let reported: u64 = 0
+    for i in start..entries.len() {
+        let .Some(m) = entry_row(entries[i]) else { continue }
+        if i >= since && m.role == .Assistant && counts(m) { reported = m.usage.input + m.usage.cache_read + m.usage.cache_write }
+        ids.push(entries[i].id.clone())
+        rows.push(m.clone())
+    }
+    let first = cut_at(rows, kept_tokens(rows, l, window, reported)) ?? return .None
+    let turn = first
+    if !starts_turn(rows[first]) {
+        while turn > 0 && !starts_turn(rows[turn]) { turn -= 1 }
+        if !starts_turn(rows[turn]) { turn = first }
+    }
+    if first == 0 { return .None }
+    files.note(rows, first)
+    .Some(Cut { kept: ids[first].clone(), recent: span(rows, first, rows.len()), history: span(rows, 0, turn), prefix: span(rows, turn, first), previous, files })
+}
+
+priv fn span(rows: Vec<omp.core.Message>, from: u64, to: u64) -> Vec<omp.core.Message> {
+    let out: Vec<omp.core.Message> = []
+    for i in from..to { out.push(rows[i].clone()) }
+    out
+}
+
+/// What stays must land in the band together with the summary, and the provider may count more than the estimate does.
+priv fn kept_tokens(rows: Vec<omp.core.Message>, l: Limits, window: u64, reported: u64) -> u64 {
+    let keep = l.keep
+    if window > 0 {
+        let band = band_of(l, window)
+        let floor = std.num.min(kept_free(l, window), l.reserve ?? RESERVE)
+        keep = std.num.min(keep, std.num.max(1, if band > floor { band - floor } else { band / 2 }))
+    }
+    let own: u64 = 0
+    for m in rows { own += message_tokens(m) }
+    if own > 0 && reported > own { std.num.max(1, keep * own / reported) } else { keep }
+}
+
+/// The first row that stays.
+priv fn cut_at(rows: Vec<omp.core.Message>, keep: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let sum: u64 = 0
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        sum += message_tokens(rows[i])
+        if rows[i].role == .ToolResult || rows[i].role == .Developer || rows[i].role == .FileMention { continue }
+        if best is .Some(_) && sum > keep { break }
+        best = .Some(i)
+    }
+    best
+}
+
+/// The files the model read and changed.
+priv struct Touched { read: Vec<str> = [], changed: Vec<str> = [] }
+
+priv fn add_new(mut list: Vec<str>, x: str) { if !x.contains("://") && !list.contains(x) { list.push(x.clone()) } }
+
+/// Takes over what an earlier summary recorded.
+priv fn Touched.recall(mut t: Touched, details: std.json.Value) {
+    for v in omp.core.items_at(details, "readFiles") { if v is .Str(s) { add_new(mut t.read, s) } }
+    for v in omp.core.items_at(details, "modifiedFiles") { if v is .Str(s) { add_new(mut t.changed, s) } }
+}
+
+/// The calls of the first `end` rows. What a tool says about its files wins over the arguments.
+priv fn Touched.note(mut t: Touched, rows: Vec<omp.core.Message>, end: u64) {
+    for i in 0..end {
+        for c in rows[i].calls() {
+            if c.name != "read" && c.name != "write" && c.name != "edit" { continue }
+            let details: std.json.Value = .Null
+            for m in rows { if m.role == .ToolResult && m.call_id == c.id { details = m.details.clone() ?? .Null } }
+            let edited = if c.name == "edit" { omp.core.items_at(details, "editedPaths") } else { [] }
+            for v in edited { if v is .Str(s) { add_new(mut t.changed, s) } }
+            let path = omp.core.text_or(c.arguments, "path", "")
+            if !edited.is_empty() || path.is_empty() { continue }
+            if c.name == "read" { add_new(mut t.read, omp.core.text_or(omp.core.at(details, "readTarget") ?? .Null, "path", bare_path(path))) } else { add_new(mut t.changed, path) }
+        }
+    }
+}
+
+/// A path without the lines a `read` asked for (`a.txt:5-9`).
+priv fn bare_path(path: str) -> str {
+    let at = (try path.rfind(":")).ok() ?? return path.clone()
+    let tail = path[at + 1..path.len()].clone()
+    if at > 1 && (tail == "raw" || (!tail.is_empty() && std.text.skip_bytes(tail, 0, { b => (b >= 48 && b <= 57) || b == 44 || b == 45 || b == 43 }) == tail.len())) { bare_path(path[0..at].clone()) } else { path.clone() }
+}
+
+/// Files only read, and files changed, each sorted.
+priv fn Touched.lists(t: Touched) -> (Vec<str>, Vec<str>) {
+    let read: Vec<str> = []
+    for f in t.read { if !t.changed.contains(f) { read.push(f.clone()) } }
+    let changed = t.changed.clone()
+    read.sort()
+    changed.sort()
+    (read, changed)
+}
+
+priv fn file_details(t: Touched) -> std.json.Value {
+    let (read, changed) = t.lists()
+    let o = omp.core.Obj.new()
+    o.list("readFiles", omp.core.texts(read))
+    o.list("modifiedFiles", omp.core.texts(changed))
+    omp.core.Obj.done(move o)
+}
+
+const LISTED_FILES: u64 = 20
+
+/// The summary with one fresh `<files>` list at its end.
+priv fn with_files(t: Touched, summary: str) -> str {
+    let text = summary.clone()
+    for tag in ["files", "read-files", "modified-files"] { text = without_tag(text, tag) }
+    text = text.trim_end()
+    let (read, changed) = t.lists()
+    let all = read.clone()
+    all.append_cloned(changed)
+    if all.is_empty() { return text }
+    all.sort()
+    let shown: Vec<(Vec<str>, str)> = []
+    for i in 0..std.num.min(all.len(), LISTED_FILES) {
+        let mode = if !changed.contains(all[i]) { "Read" } else if t.read.contains(all[i]) { "RW" } else { "Write" }
+        shown.push((all[i].split("/"), mode))
+    }
+    let lines: Vec<str> = []
+    grouped(shown, 1, mut lines)
+    if all.len() > LISTED_FILES { lines.push("[…${all.len() - LISTED_FILES} files elided…]") }
+    let files = "<files>\n${std.text.join(lines, "\n")}\n</files>"
+    if text.is_empty() { files } else { "$text\n\n$files" }
+}
+
+/// Paths under the headings of their folders; a folder with nothing but one folder in it shares its heading.
+priv fn grouped(list: Vec<(Vec<str>, str)>, depth: u64, mut out: Vec<str>) {
+    let folders: Vec<str> = []
+    for (parts, mode) in list {
+        if parts.len() == 1 { out.push("${parts[0]} ($mode)") } else if !folders.contains(parts[0]) { folders.push(parts[0].clone()) }
+    }
+    for folder in folders {
+        let inside: Vec<(Vec<str>, str)> = []
+        for (parts, mode) in list { if parts.len() > 1 && parts[0] == folder { inside.push((tail_of(parts), mode.clone())) } }
+        let title = folder.clone()
+        while inside.all({ x => x.0.len() > 1 && x.0[0] == inside[0].0[0] }) {
+            title.push("/")
+            title.push(inside[0].0[0])
+            let deeper: Vec<(Vec<str>, str)> = []
+            for (parts, mode) in inside { deeper.push((tail_of(parts), mode.clone())) }
+            inside = deeper
+        }
+        out.push("${std.text.repeat("#", depth)} $title/")
+        grouped(inside, depth + 1, mut out)
+    }
+}
+
+priv fn tail_of(parts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..parts.len() { out.push(parts[i].clone()) }
+    out
+}
+
+priv fn without_tag(text: str, tag: str) -> str {
+    let out = text.clone()
+    loop {
+        let from = (try out.find("<$tag>")).ok() ?? return out
+        let to = (try out.find_from("</$tag>", from)).ok() ?? return out
+        out = "${out[0..from]}${out[to + tag.len() + 3..out.len()].clone().trim_start()}"
+    }
+}
