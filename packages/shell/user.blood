@@ -1,0 +1,153 @@
+/// Commands a person runs in the session with `!`, and with `!!` for their eyes only.
+///
+/// They share the agent's shell but keep the person's locale. The result is a `bashExecution` message: append it to the
+/// session, or keep it until the running turn is over. `omp.agent` turns it into text for the model.
+namespace omp.shell
+
+pub struct UserRun {
+    pub message: omp.core.Message
+    /// Upstream's result object, as `--mode rpc` answers it.
+    pub result: std.json.Value
+    /// Where the session should go after a lasting `cd` (see [[omp.shell.is_lasting_cd]]).
+    pub folder: Option<str> = .None
+}
+
+/// What a `!` command needs besides its text.
+pub struct UserOrder {
+    pub command: str
+    /// `!!`: the model never sees it. `.None` leaves the field out, as RPC clients do that do not say.
+    pub excluded: Option<bool> = .None
+}
+
+/// Runs the command to its end. `show` gets new output about ten times a second; `stopped` says when the person gave up.
+pub fn user_command(order: UserOrder, ctx: omp.core.ToolContext, show: |str| -> (), stopped: || -> bool) -> UserRun
+    needs {
+        Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads
+    } fails { std.sys.IoError }
+{
+    let cap = max_timeout()
+    let timeout_s = if cap > 0 { std.num.min(DEFAULT_TIMEOUT_S, cap) } else { DEFAULT_TIMEOUT_S }
+    let started = start_run(Order {
+        command: order.command.clone(), cwd: ctx.cwd.clone(), owner: owner_of(ctx), env: ["PI_SESSION_ID=${ctx.session_id}"]
+        timeout_ms: .Some(timeout_s * 1000), own_locale: true
+    })?
+    let seen = 0u64
+    let shown_at = wall_ms()
+    loop {
+        let settled = with_run(started.number, { mut r => r.settled }) ?? true
+        if !settled && stopped() { let _ = with_run(started.number, { mut r => r.cancel() }) }
+        if settled || wall_ms() - shown_at >= UPDATE_MS {
+            let news = with_run(started.number, { mut r => (r.output.end(r.output.bytes - seen), r.output.bytes) }) ?? ("", seen)
+            if news.1 > seen { show(news.0) }
+            seen = news.1
+            shown_at = wall_ms()
+        }
+        if settled { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let .Some(run) = with_run(started.number, { mut r => r.clone() }) else { return lost_run(order) }
+    if !run.has_leftovers() { forget_when_over(started.number) }
+    recorded(order, ctx, run, timeout_s)
+}
+
+/// The record of a command whose shell is gone, which only happens while the program ends.
+priv fn lost_run(order: UserOrder) -> UserRun needs { std.sys.Clock } {
+    UserRun { message: execution_message(order, "", .None, true, .None), result: .Null }
+}
+
+priv fn recorded(order: UserOrder, ctx: omp.core.ToolContext, run: Run, timeout_s: u64) -> UserRun needs { omp.core.Settings, std.sys.Fs, std.sys.Clock } {
+    let limits = OutputLimits.of_settings()
+    let whole = plain_syntax_errors(run.output.text(), run.command)
+    let artifact = if needs_artifact(whole, limits) { save_artifact(ctx, whole) } else { Option<str>.None }
+    let shown = shorten(whole, limits, artifact, run.output.dropped())
+    let output = match run.ending {
+        .Exited => shown.text.clone(),
+        .Cancelled => "[cancelled]\n${shown.text}",
+        .TimedOut => "[timed out after ${timeout_s}s]\n${shown.text}",
+    }
+    let code: Option<i64> = if run.ending == .Exited { Option<i64>.Some(run.code ?? 0) } else { Option<i64>.None }
+    let moved = !run.end_cwd.is_empty() && run.end_cwd != run.cwd
+    let goes = moved && code == .Some(0) && run.end_cwd.starts_with("/") && is_lasting_cd(run.command)
+    UserRun {
+        message: execution_message(order, output, code, code is .None, shown.meta)
+        result: result_object(run, output, code, moved, shown.meta, artifact)
+        folder: if goes { .Some(run.end_cwd.clone()) } else { .None }
+    }
+}
+
+priv fn truncation(meta: Option<std.json.Value>) -> Option<std.json.Value> { omp.core.at(meta ?? .Null, "truncation") }
+
+priv fn execution_message(order: UserOrder, output: str, code: Option<i64>, cancelled: bool, meta: Option<std.json.Value>) -> omp.core.Message needs { std.sys.Clock } {
+    let o = omp.core.Obj.new()
+    o.text("role", "bashExecution")
+    o.text("command", order.command)
+    o.text("output", output)
+    if code is .Some(n) { o.int("exitCode", n) }
+    o.flag("cancelled", cancelled)
+    o.flag("truncated", truncation(meta) is .Some)
+    if meta is .Some(m) { o.put("meta", m.clone()) }
+    o.uint("timestamp", wall_ms())
+    if order.excluded is .Some(yes) { o.flag("excludeFromContext", yes) }
+    omp.core.Message.from_json(omp.core.Obj.done(move o)) ?? omp.core.Message { role: .BashExecution }
+}
+
+priv fn result_object(run: Run, output: str, code: Option<i64>, moved: bool, meta: Option<std.json.Value>, artifact: Option<str>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    if code is .Some(n) { o.int("exitCode", n) }
+    o.flag("cancelled", code is .None)
+    if run.ending == .TimedOut { o.flag("timedOut", true) }
+    if code is .Some {
+        o.text("workingDir", run.end_cwd)
+        if moved { o.flag("movedCwd", true) }
+        if run.errexit { o.flag("errexit", true) }
+        if run.exited { o.flag("exited", true) }
+    }
+    o.text("output", output)
+    let cut = truncation(meta)
+    o.flag("truncated", cut is .Some)
+    o.uint("totalLines", run.output.newlines + 1)
+    o.uint("totalBytes", run.output.bytes)
+    o.uint("outputLines", omp.core.uint_at(cut ?? .Null, "outputLines") ?? run.output.newlines + 1)
+    o.uint("outputBytes", omp.core.uint_at(cut ?? .Null, "outputBytes") ?? output.len())
+    if cut is .Some(t) {
+        o.uint("elidedBytes", omp.core.uint_at(t, "elidedBytes") ?? 0)
+        o.uint("elidedLines", omp.core.uint_at(t, "elidedLines") ?? 0)
+    }
+    o.text_opt("artifactId", artifact)
+    omp.core.Obj.done(move o)
+}
+
+/// Whether the command is nothing but a `cd` to one plain folder. After such a command the session moves there. While the
+/// agent works, refuse it: `Wait for the current response to finish or abort it before changing directories.`
+pub fn is_lasting_cd(command: str) -> bool {
+    if command.contains("\n") || command.contains("\r") { return false }
+    let line = command.trim().clone()
+    if line == "cd" { return true }
+    if !line.starts_with("cd ") && !line.starts_with("cd\t") { return false }
+    let rest = line[2..line.len()].trim().clone()
+    let ended = rest == "--" || rest.starts_with("-- ") || rest.starts_with("--\t")
+    if ended { rest = rest[2..rest.len()].trim_start().clone() }
+    if rest.is_empty() { return true }
+    let target = rest.clone()
+    let quote = rest.byte(0)
+    let quoted = quote == '"' || quote == '\''
+    if quoted {
+        if rest.len() < 2 || rest.byte(rest.len() - 1) != quote { return false }
+        target = rest[1..rest.len() - 1].clone()
+        for c in std.bytes.of_str(target) { if c == quote || (quote == '"' && (c == '\\' || c == '$' || c == '`')) { return false } }
+    } else {
+        for word in rest.split_whitespace() { if word != rest { return false } }
+        for c in "\\ $$ ` ; & | < > ( ) { } * ? [ ] ! # \" '".split(" ") { if rest.contains(c) { return false } }
+    }
+    if target.is_empty() || is_stack_entry(target) { return false }
+    if !ended && target.starts_with("-") && target != "-" { return false }
+    quoted || !target.starts_with("~") || target == "~" || target.starts_with("~/")
+}
+
+test "which cd moves the session (upstream's cases)" {
+    for yes in ["cd", " cd child ", "cd\tchild", "cd -", "cd --", "cd -- -P", "cd \"#note\"", "cd \"two words\"", "cd '~/literal'", "cd ~", "cd ~/x"] { assert is_lasting_cd(yes) }
+    for no in [
+        "cd +1", "cd \"+1\"", "cd -- -1", "cd -- '+2'", "cd\npwd", "cd\rpwd", "cd -P", "cd -L /tmp", "cd #note", "cd child && pwd", "cd two words"
+        "cd \"\"", "cd ~other", "echo cd child", "cd $$x", "cd \"$$x\"", "cdx"
+    ] { assert !is_lasting_cd(no) }
+}
