@@ -1,0 +1,210 @@
+/// Gemini over the Gemini API (`google-generative-ai`) and over Vertex AI (`google-vertex`).
+///
+/// Both send the same body to `:streamGenerateContent`; they differ in address, sign-in and a few fields.
+namespace omp.llm.wire
+
+/// Where a request goes and how it signs in.
+priv struct GoogleTarget {
+    url: str
+    /// Tried once when `url` answers 404: some models exist only in Vertex's global zone.
+    fallback: Option<str> = .None
+    headers: Vec<(str, str)>
+}
+
+priv const GEMINI_BASE: str = "https://generativelanguage.googleapis.com/v1beta"
+/// Vertex serves answers longer than one segment only under this version.
+priv const VERTEX_VERSION: str = "v1beta1"
+priv const EMPTY_RETRIES: u64 = 2
+/// Attempts for a later segment: failing it would throw away everything before.
+priv const RESUME_ATTEMPTS: u64 = 4
+
+pub fn google_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    let key = secret_of(req)
+    if key.is_empty() { return refuse(req.model, .Auth, "Google Generative AI requires an API key (GEMINI_API_KEY or options.apiKey).") }
+    let body = match google_body(req, req.messages, req.tools.map({ t => t.parameters.clone() })) { .Ok(b) => b, .Err(e) => return refuse(req.model, .BadRequest, e) }
+    let base = if req.model.base_url.trim().is_empty() { GEMINI_BASE.clone() } else { req.model.base_url.trim().clone() }
+    let headers: Vec<(str, str)> = [("x-goog-api-key", key)]
+    for h in own_headers(req) { headers.push(h.clone()) }
+    run_google(config, req, GoogleTarget { url: "$base/models/${wire_id(req.model)}:streamGenerateContent?alt=sse", headers }, omp.core.Obj.done(move body), on)
+}
+
+pub fn vertex_stream(config: omp.llm.LlmConfig, google: GoogleEnv, tokens: std.sync.Shared<std.sync.Mutex<VertexTokens>>, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
+{
+    let body = match google_body(req, req.messages, req.tools.map({ t => t.parameters.clone() })) { .Ok(b) => b, .Err(e) => return refuse(req.model, .BadRequest, e) }
+    let off: Vec<std.json.Value> = []
+    for category in ["HATE_SPEECH", "DANGEROUS_CONTENT", "SEXUALLY_EXPLICIT", "HARASSMENT"] {
+        let o = omp.core.Obj.new()
+        o.text("category", "HARM_CATEGORY_$category")
+        o.text("threshold", "OFF")
+        off.push(omp.core.Obj.done(move o))
+    }
+    body.list("safetySettings", off)
+    match (try vertex_target(google, tokens, req)) {
+        .Ok(target) => run_google(config, req, target, omp.core.Obj.done(move body), on),
+        .Err(e) => refuse(req.model, .Auth, e.message),
+    }
+}
+
+/// The part of the address that names the zone's machines.
+pub fn vertex_host(zone: str) -> str {
+    match zone { "global" => "aiplatform.googleapis.com", "eu" | "us" => "aiplatform.$zone.rep.googleapis.com", _ => "$zone-aiplatform.googleapis.com" }
+}
+
+priv fn option_text(req: omp.core.ModelRequest, key: str) -> str { carried_text(req.options, key) ?? "" }
+
+/// The first text that says something.
+priv fn first_of(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+priv fn vertex_target(google: GoogleEnv, tokens: std.sync.Shared<std.sync.Mutex<VertexTokens>>, req: omp.core.ModelRequest) -> GoogleTarget
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
+    fails { GoogleAuthError }
+{
+    let headers = own_headers(req)
+    // Vertex reads the tier from a header and knows no other than this.
+    if req.service_tier == .Some("priority") { headers.push(("X-Vertex-AI-LLM-Shared-Request-Type", "priority")) }
+    let chosen = option_text(req, "location")
+    let zone = first_of(chosen, google.location)
+    let project = first_of(option_text(req, "project"), google.project)
+    let model = "publishers/google/models/${wire_id(req.model)}:streamGenerateContent?alt=sse"
+    let given = secret_of(req)
+    // `<authenticated>` and `N/A` stand for a sign-in without a key.
+    let key = if given.is_empty() || given.starts_with("<") || given == "N/A" { google.api_key.clone() } else { given }
+    if key.is_empty() {
+        if project.is_empty() { fail GoogleAuthError { message: "Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT/GCP_PROJECT/GCLOUD_PROJECT or pass project in options." } }
+        if zone.is_empty() { fail GoogleAuthError { message: "Vertex AI requires a location. Set GOOGLE_VERTEX_LOCATION/GOOGLE_CLOUD_LOCATION/VERTEX_LOCATION or pass location in options." } }
+        headers.push(("Authorization", "Bearer ${vertex_token(google, tokens)?}"))
+        return GoogleTarget { url: vertex_url(project, zone, model), headers }
+    }
+    headers.push(("x-goog-api-key", key))
+    if zone.is_empty() { zone = "global" }
+    // A zone someone chose for this request is meant; one from the environment must not break a model that only exists globally.
+    let fallback: Option<str> = if chosen.is_empty() && zone != "global" { .Some(vertex_url(project, "global", model)) } else { .None }
+    GoogleTarget { url: vertex_url(project, zone, model), fallback, headers }
+}
+
+/// Without a project the key decides where the request runs.
+priv fn vertex_url(project: str, zone: str, model: str) -> str {
+    let place = if project.is_empty() { "" } else { "projects/$project/locations/$zone/" }
+    "https://${vertex_host(zone)}/$VERTEX_VERSION/$place$model"
+}
+
+priv fn run_google(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, target: GoogleTarget, body: std.json.Value, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    let accepts_empty = omp.core.field(req.options, "acceptEmptyResponse") is .Some(.Bool(true))
+    let empties: u64 = 0
+    let has_failed = false
+    let has_started = false
+    loop {
+        let a = GoogleAnswer.new(req.model)
+        match (try a.read(config, target, body, on, mut has_started)) {
+            .Ok(_) => {
+                if a.draft.message.stop != .Stop || !a.is_empty() || accepts_empty {
+                    a.draft.settle(req.model.price)
+                    return omp.core.Reply { message: a.draft.message.clone() }
+                }
+                let t = omp.llm.Trouble.of(.EmptyAnswer, "Google API returned an empty response (finishReason STOP with no content) after ${EMPTY_RETRIES + 1} attempts")
+                if empties == EMPTY_RETRIES { return omp.llm.Draft.fail(a.draft.clone(), t, req.model.price) }
+                empties += 1
+                if !omp.llm.pause(t, empties, 500 << (empties - 1), on) { return omp.llm.Draft.fail(a.draft.clone(), omp.llm.aborted(), req.model.price) }
+            },
+            .Err(t) => {
+                let delay: Option<u64> = if has_failed || a.draft.is_shown || t.failure.status == 429 { .None } else { omp.llm.retry_delay(config, t, 1) }
+                let .Some(ms) = delay else { return omp.llm.Draft.fail(a.draft.clone(), t, req.model.price) }
+                has_failed = true
+                if !omp.llm.pause(t, 1, ms, on) { return omp.llm.Draft.fail(a.draft.clone(), omp.llm.aborted(), req.model.price) }
+            },
+        }
+    }
+}
+
+/// Reads all segments of one answer.
+priv fn GoogleAnswer.read(mut a: GoogleAnswer, config: omp.llm.LlmConfig, target: GoogleTarget, body: std.json.Value, on: omp.core.StreamEvent -> bool, mut has_started: bool)
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { omp.llm.Trouble }
+{
+    let request = body.encode()
+    let attempts: u64 = 1
+    loop {
+        let s = open_google(config, target, request, attempts, on)?
+        if !has_started { a.draft.start(on) }
+        has_started = true
+        let done = try a.read_segment(mut s, on)
+        s.close()
+        done?
+        let .Some(token) = a.resume.clone() else { break () }
+        a.next_segment()
+        let next = omp.core.Obj.new()
+        omp.core.each_field(body) { k, v => next.put(k, v.clone()) }
+        next.text("continuationToken", token)
+        request = omp.core.Obj.encode(move next)
+        attempts = RESUME_ATTEMPTS
+    }
+    a.finish(on)?
+}
+
+priv fn GoogleAnswer.read_segment(mut a: GoogleAnswer, mut s: omp.llm.EventStream, on: omp.core.StreamEvent -> bool) needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble } {
+    while s.next()? is .Some(event) {
+        if event.data.trim().is_empty() || event.data == "[DONE]" { continue }
+        let chunk = std.json.Value.parse(event.data) ?? fail omp.llm.cut_off("Google API sent a chunk that is not JSON")
+        s.progress()
+        a.push(chunk, on)?
+        if a.draft.is_stopped { fail omp.llm.aborted() }
+    }
+}
+
+priv fn open_google(config: omp.llm.LlmConfig, target: GoogleTarget, body: str, attempts: u64, on: omp.core.StreamEvent -> bool) -> omp.llm.EventStream
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { omp.llm.Trouble }
+{
+    let patience = omp.llm.Patience { first_ms: config.first_event_ms, idle_ms: config.idle_ms }
+    let url = target.url.clone()
+    loop (n: u64 = 1) {
+        match (try omp.llm.EventStream.open(omp.llm.json_post(url, target.headers, body)?, patience)) {
+            .Ok(s) => return s,
+            .Err(t) => {
+                if t.failure.status == 404 && target.fallback is .Some(other) {
+                    if url != other {
+                        url = other.clone()
+                        continue(n)
+                    }
+                }
+                let delay: Option<u64> = if n < attempts { omp.llm.retry_delay(config, t, n) } else { .None }
+                let .Some(ms) = delay else { fail worded(t, "Google API error (${t.failure.status}): ") }
+                if !omp.llm.pause(t, n, ms, on) { fail omp.llm.aborted() }
+                continue(n + 1)
+            },
+        }
+    }
+}
+
+/// The trouble in the words this API's errors begin with, in place of the bare status.
+priv fn worded(t: omp.llm.Trouble, prefix: str) -> omp.llm.Trouble {
+    let out = t.clone()
+    let bare = "${t.failure.status} "
+    if t.failure.status > 0 && t.message.starts_with(bare) { out.message = "$prefix${t.message[bare.len()..t.message.len()]}" }
+    out
+}
+
+priv fn refuse(model: omp.core.Model, kind: omp.core.FailureKind, message: str) -> omp.core.Reply needs { std.sys.Clock } {
+    let t = omp.llm.Trouble.of(kind, message)
+    t.failure.final = kind != .Auth
+    t.reply(model, omp.llm.now_ms())
+}
+
+/// The key or token of the request, or an empty text.
+priv fn secret_of(req: omp.core.ModelRequest) -> str { match req.credential { .Some(c) => c.token.expose().to_owned(), .None => "" } }
+
+/// The id that goes over the wire.
+priv fn wire_id(model: omp.core.Model) -> str { model.request_id.clone() ?? model.id.clone() }
+
+/// Headers of the model, of the credential and of the request, in that order.
+priv fn own_headers(req: omp.core.ModelRequest) -> Vec<(str, str)> {
+    let out = req.model.headers.clone()
+    if req.credential is .Some(c) { for h in c.headers { out.push(h.clone()) } }
+    for h in req.headers { out.push(h.clone()) }
+    out
+}

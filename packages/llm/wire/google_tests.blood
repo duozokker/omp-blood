@@ -1,0 +1,269 @@
+namespace omp.llm.wire
+
+/// Answers one request after the other from a list; the last answer repeats. For the tests of every wire here.
+priv struct Scripted { replies: Vec<(u16, str)>, next: u64 = 0 }
+
+priv layer InTurn(script: std.sync.Shared<std.sync.Mutex<Scripted>>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (status, body) = std.sync.Shared.with_mutex(script) { mut s =>
+            let reply = s.replies[std.num.min(s.next, s.replies.len() - 1)].clone()
+            s.next += 1
+            reply
+        }
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, body: std.bytes.of_str(body) }))
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+priv fn script_of(replies: Vec<(u16, str)>) -> std.sync.Shared<std.sync.Mutex<Scripted>> { std.sync.Shared.new_mutex<Scripted>(Scripted { replies: replies.clone() }) }
+
+/// Server-sent events, one per line of `data`.
+priv fn sse_of(data: str) -> str {
+    let out = ""
+    for line in data.lines() { if !line.trim().is_empty() { out.push("data: ${line.trim()}\n\n") } }
+    out
+}
+
+/// What the caller saw, one word or text per event.
+priv fn event_word(e: omp.core.StreamEvent) -> str {
+    match e {
+        .Start => "start",
+        .TextStart { index } => "text$index",
+        .ThinkingStart { index } => "think$index",
+        .TextDelta { delta, .. } | .ThinkingDelta { delta, .. } | .CallDelta { delta, .. } => delta.clone(),
+        .TextEnd { .. } | .ThinkingEnd { .. } => "end",
+        .CallStart { name, .. } => "call $name",
+        .CallEnd { call, .. } => "=${call.arguments.encode()}",
+        .ImageEnd { .. } => "image",
+        .Retry { delay_ms, .. } => "wait $delay_ms",
+    }
+}
+
+/// The blocks of a message as `kind:text`.
+priv fn blocks_of(m: omp.core.Message) -> str {
+    let out: Vec<str> = []
+    for b in m.content {
+        out.push(match b {
+            .Text { text, .. } => "text:$text",
+            .Thinking { text, signature, .. } => "think:$text${if signature is .Some(s) { "/$s" } else { "" }}",
+            .Call(c) => "call:${c.name}${c.arguments.encode()}",
+            .Image { mime, .. } => "image:$mime",
+            .Other(v) => v.encode(),
+        })
+    }
+    std.text.join(out, "|")
+}
+
+priv fn gemini_flash(id: str) -> omp.core.Model {
+    omp.core.Model { id: id.clone(), name: id.clone(), api: "google-generative-ai", provider: "google", max_tokens: 65_536, price: omp.core.Price { input: 1.0, output: 2.0 } }
+}
+
+priv fn ask(model: omp.core.Model) -> omp.core.ModelRequest {
+    omp.core.ModelRequest { model: model.clone(), messages: [omp.core.Message.user("hi", 1)], credential: .Some(omp.core.Credential { token: std.Redacted.new("k") }) }
+}
+
+/// Reads chunks, one JSON text per line, without a connection.
+priv fn read_chunks(chunks: str, mut seen: Vec<str>) -> GoogleAnswer needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    let a = GoogleAnswer.new(gemini_flash("g"))
+    for line in chunks.lines() {
+        if line.trim().is_empty() { continue }
+        let v = std.json.Value.parse(line) ?? .Null
+        a.push(v, { e =>
+            seen.push(event_word(e))
+            true
+        })?
+    }
+    a.finish({ e =>
+        seen.push(event_word(e))
+        true
+    })?
+    a
+}
+
+test "gemini: thoughts, signatures and text become blocks" {
+    provide { std.sys.Clock.Fixed } {
+        let seen: Vec<str> = []
+        let a = read_chunks(r#"
+            {"candidates":[{"content":{"parts":[{"text":"Look.\n","thought":true},{"text":"``````thin","thought":true}]}}]}
+            {"candidates":[{"content":{"parts":[{"text":"king\nDone","thought":true,"thoughtSignature":"s1"}]}}]}
+            {"candidates":[{"content":{"parts":[{"text":"Hel"},{"text":"lo"}]}}]}
+            {"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"s2"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":4,"candidatesTokenCount":2,"thoughtsTokenCount":3,"totalTokenCount":15}}
+        "#, mut seen)?
+        assert std.text.join(seen, "|") == "think0|Look.\n|Done|end|text1|Hel|lo|end"
+        assert blocks_of(a.draft.message) == "think:Look.\nDone/s1|text:Hello"
+        assert a.draft.message.content[1].to_json().encode() == r#"{"type":"text","text":"Hello","textSignature":"s2"}"#
+        let u = a.draft.message.usage
+        assert u.input == 6 && u.cache_read == 4 && u.output == 5 && u.reasoning == .Some(3)
+        assert a.draft.message.stop == .Stop
+    }
+}
+
+test "gemini: streamed and whole calls stay apart" {
+    provide { std.sys.Clock.Fixed } {
+        let seen: Vec<str> = []
+        let a = read_chunks(r#"
+            {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","willContinue":true},"thoughtSignature":"s"}]}}]}
+            {"candidates":[{"content":{"parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.path","stringValue":"a"}],"willContinue":true}}]}}]}
+            {"candidates":[{"content":{"parts":[{"functionCall":{}}]}}]}
+            {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","willContinue":true}}]}}]}
+            {"candidates":[{"content":{"parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.path","stringValue":"b"}],"willContinue":true}}]}}]}
+            {"candidates":[{"content":{"parts":[{"functionCall":{"id":"x","name":"ls","args":{"dir":"."}}}]},"finishReason":"STOP"}]}
+        "#, mut seen)?
+        assert blocks_of(a.draft.message) == r#"call:read{"path":"a"}|call:read{"path":"b"}|call:ls{"dir":"."}"#
+        assert std.text.join(seen, "|") == r#"call read|{"path":"a|"}|={"path":"a"}|call read|{"path":"b|"}|={"path":"b"}|call ls|{"dir":"."}|={"dir":"."}"#
+        assert a.draft.message.stop == .ToolUse
+        let calls = a.draft.message.calls()
+        assert calls[2].id == "x" && calls[0].id != calls[1].id && calls[0].id.starts_with("read_")
+        assert omp.core.field(calls[0].carry, "thoughtSignature") is .Some(_)
+    }
+}
+
+/// Why these chunks do not make an answer.
+priv fn complaint(chunks: str) -> omp.llm.Trouble needs { std.sys.Clock } {
+    let seen: Vec<str> = []
+    match (try read_chunks(chunks, mut seen)) { .Ok(_) => omp.llm.Trouble.of(.Malformed, "none"), .Err(t) => t }
+}
+
+test "gemini: what ends an answer badly" {
+    provide { std.sys.Clock.Fixed } {
+        let blocked = complaint(r#"{"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"no"}}"#)
+        assert blocked.message == "Request blocked by Google (SAFETY): no" && blocked.failure.kind == .Refused
+        let quota = complaint(r#"{"error":{"code":429,"message":"used up","status":"RESOURCE_EXHAUSTED","details":[{"reason":"x"}]}}"#)
+        assert quota.message == r#"Google API stream error: used up (RESOURCE_EXHAUSTED) {"error":{"status":"RESOURCE_EXHAUSTED","details":[{"reason":"x"}]}}"#
+        assert quota.failure.status == 429
+        assert complaint(r#"{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}"#).message.contains("without a finish reason")
+        let broken = complaint(r#"{"candidates":[{"finishReason":"MALFORMED_RESPONSE"}]}"#)
+        assert broken.is_transient && broken.message == "Generation failed with finish reason: MALFORMED_RESPONSE"
+        assert complaint(r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"w","partialArgs":[{"jsonPath":"$.a","stringValue":"1"},{"jsonPath":"$.b","numberValue":1},{"jsonPath":"$.a","stringValue":"2"}],"willContinue":true}}]}}]}"#).message.contains("$$.a does not continue")
+    }
+}
+
+priv struct Asked { reply: omp.core.Reply, seen: str, urls: Vec<str>, bodies: Vec<str> }
+
+/// The reply with all requests so far.
+priv fn asked(reply: omp.core.Reply, seen: Vec<str>) -> Asked needs { http.ClientStubCtrl } {
+    let a = Asked { reply: reply.clone(), seen: std.text.join(seen, "|"), urls: [], bodies: [] }
+    for r in http.ClientStubCtrl.requests() {
+        a.urls.push(r.url.clone())
+        a.bodies.push(match r.body { .Text { data } | .Json { data } => data.clone(), _ => "" })
+    }
+    a
+}
+
+/// Sends one request to the Gemini API.
+priv fn ask_gemini(req: omp.core.ModelRequest) -> Asked needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random } {
+    let seen: Vec<str> = []
+    let reply = google_stream(omp.llm.LlmConfig {}, req, { e =>
+        seen.push(event_word(e))
+        true
+    })
+    asked(reply, seen)
+}
+
+priv const EMPTY_STOP: str = r#"{"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"STOP"}]}"#
+priv const HELLO: str = r#"{"candidates":[{"content":{"parts":[{"text":"Hello!"}]},"finishReason":"STOP"}]}"#
+
+test "gemini: an empty answer is asked for again, three times at most" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let script = script_of([(200, sse_of(EMPTY_STOP)), (200, sse_of(HELLO))])
+        defer script.release_mutex()
+        provide { InTurn(script) } {
+            let a = ask_gemini(ask(gemini_flash("g")))
+            assert a.reply.failure is .None && blocks_of(a.reply.message) == "text:Hello!"
+            assert a.seen == "start|wait 500|text0|Hello!|end"
+            assert a.urls[0] == "https://generativelanguage.googleapis.com/v1beta/models/g:streamGenerateContent?alt=sse"
+        }
+        http.ClientStubCtrl.clear_requests()
+        let empty = script_of([(200, sse_of(EMPTY_STOP))])
+        defer empty.release_mutex()
+        provide { InTurn(empty) } {
+            let a = ask_gemini(ask(gemini_flash("g")))
+            assert a.urls.len() == 3 && (a.reply.message.error ?? "").contains("empty response")
+            let silent = ask(gemini_flash("g"))
+            silent.options.push(("acceptEmptyResponse", .Bool(true)))
+            assert ask_gemini(silent).reply.failure is .None
+        }
+    }
+}
+
+test "gemini: a long answer goes on with the token, through a passing outage" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let script = script_of([
+            (200, sse_of(r#"
+                {"candidates":[{"content":{"parts":[{"thought":true,"text":"Counting the "}]}}],"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":40,"totalTokenCount":50}}
+                {"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"CONTINUATION","continuationToken":"tok-1"}],"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":100,"totalTokenCount":110}}
+            "#))
+            (503, "overloaded")
+            (200, sse_of(r#"
+                {"candidates":[{"content":{"parts":[{"thought":true,"text":"residues."}]},"continuationToken":"tok-2a"}],"usageMetadata":{"promptTokenCount":110,"thoughtsTokenCount":30,"totalTokenCount":140}}
+                {"candidates":[{"content":{"parts":[{"text":"42"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":110,"candidatesTokenCount":5,"thoughtsTokenCount":50,"totalTokenCount":165}}
+            "#))
+        ])
+        defer script.release_mutex()
+        provide { InTurn(script) } {
+            let a = ask_gemini(ask(gemini_flash("g")))
+            assert a.reply.failure is .None && blocks_of(a.reply.message) == "think:Counting the residues.|text:42"
+            let u = a.reply.message.usage
+            assert u.input == 120 && u.output == 155 && u.total == 275 && u.reasoning == .Some(150)
+            assert a.reply.message.usage_carry[0].1.as_u64() == .Some(165)
+            assert a.bodies.len() == 3 && a.bodies[1] == a.bodies[2]
+            assert a.bodies[2] == "${a.bodies[0][0..a.bodies[0].len() - 1]},\"continuationToken\":\"tok-1\"}"
+        }
+    }
+}
+
+test "gemini: refusals keep Google's words and a caller can stop" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let script = script_of([(400, r#"{"error":{"code":400,"message":"bad field","status":"INVALID_ARGUMENT"}}"#), (200, sse_of(HELLO))])
+        defer script.release_mutex()
+        provide { InTurn(script) } {
+            let a = ask_gemini(ask(gemini_flash("g")))
+            assert (a.reply.message.error ?? "").starts_with("Google API error (400): bad field") && a.urls.len() == 1
+            let stopped = google_stream(omp.llm.LlmConfig {}, ask(gemini_flash("g")), { e => !(e is .TextDelta { .. }) })
+            assert stopped.message.stop == .Aborted && blocks_of(stopped.message) == "text:Hello!"
+        }
+        let keyless = ask(gemini_flash("g"))
+        keyless.credential = .None
+        assert (google_stream(omp.llm.LlmConfig {}, keyless, { _ => true }).message.error ?? "").contains("GEMINI_API_KEY")
+    }
+}
+
+/// One request to Vertex with a key; the answers are a 404 and then a greeting.
+priv fn ask_vertex(vars: Vec<(str, str)>, zone: str) -> Asked
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, http.ClientStubCtrl }
+    fails { NotFound }
+{
+    let script = script_of([(404, r#"{"error":{"message":"no such model"}}"#), (200, sse_of(HELLO))])
+    defer script.release_mutex()
+    let tokens = VertexTokens.cache()
+    defer tokens.release_mutex()
+    let map = std.sys.EnvMap.from_in(.Exact, vars.view_of()) ?? fail NotFound {}
+    let req = ask(gemini_flash("g"))
+    req.service_tier = .Some("priority")
+    if !zone.is_empty() { req.options.push(("location", .Str(zone.clone()))) }
+    http.ClientStubCtrl.clear_requests()
+    provide { std.sys.Env.Fixed(move map), InTurn(script) } {
+        let google = GoogleEnv.read()
+        asked(vertex_stream(omp.llm.LlmConfig {}, google, tokens, req, { _ => true }), [])
+    }
+}
+
+test "vertex: the global zone stands in for a zone from the environment only" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+            let a = ask_vertex([("GOOGLE_CLOUD_PROJECT", "p"), ("GOOGLE_CLOUD_LOCATION", "europe-west4")], "")?
+            assert a.reply.failure is .None
+            let path = "publishers/google/models/g:streamGenerateContent?alt=sse"
+            assert a.urls[0] == "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/p/locations/europe-west4/$path"
+            assert a.urls[1] == "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/$path"
+            assert a.bodies[0].contains(r#"{"category":"HARM_CATEGORY_HATE_SPEECH","threshold":"OFF"}"#)
+            assert header_of(0, "x-goog-api-key") == "k" && header_of(0, "x-vertex-ai-llm-shared-request-type") == "priority"
+            let chosen = ask_vertex([], "eu")?
+            assert chosen.urls.len() == 1 && chosen.urls[0] == "https://aiplatform.eu.rep.googleapis.com/v1beta1/$path"
+            assert (chosen.reply.message.error ?? "").contains("no such model")
+        }
+    }
+}
