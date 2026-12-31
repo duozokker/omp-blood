@@ -144,35 +144,35 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 ### Print mode (text)
 
-- [ ] CLI-087 (P1) `omp -p "q"` writes only the final assistant text blocks to stdout (sanitized, one line break after each block); exit 0. packages/coding-agent/src/modes/print-mode.ts:792
-- [ ] CLI-088 (P1) `Working...` goes to stderr once before the first model turn. packages/coding-agent/src/modes/print-mode.ts:618
-- [ ] CLI-089 (P1) A final assistant message with stopReason `error`/`aborted` prints its error message (or `Request <reason>`) to stderr after dispose and exits 1; silent aborts and signal-driven aborts do not count. packages/coding-agent/src/modes/print-mode.ts:866
-- [ ] CLI-090 (P1) Positional messages run one after another as separate prompts in one session. packages/coding-agent/src/modes/print-mode.ts:660
+- [x] CLI-087 (P1) `omp -p "q"` writes only the final assistant text blocks to stdout (sanitized, one line break after each block); exit 0. packages/coding-agent/src/modes/print-mode.ts:792
+- [x] CLI-088 (P1) `Working...` goes to stderr once before the first model turn. packages/coding-agent/src/modes/print-mode.ts:618
+- [x] CLI-089 (P1) A final assistant message with stopReason `error`/`aborted` prints its error message (or `Request <reason>`) to stderr after dispose and exits 1; silent aborts and signal-driven aborts do not count. packages/coding-agent/src/modes/print-mode.ts:866
+- [x] CLI-090 (P1) Positional messages run one after another as separate prompts in one session. packages/coding-agent/src/modes/print-mode.ts:660
 - [ ] CLI-091 (P1) The session is persisted (unless `--no-session`) and fully disposed (browser tabs, processes) before exit; stdout is drained so large output is never truncated. packages/coding-agent/src/modes/print-mode.ts:833
 - [ ] CLI-092 (P2) `--print-thoughts` also prints non-empty thinking blocks and forces reasoning summaries even when `omitThinking` is set. packages/coding-agent/src/modes/print-mode.ts:810
-- [ ] CLI-093 (P2) `/compact`, `/handoff`, `/retry` and `/mcp reauth` given as positional arguments run locally (diagnostics on stderr, failure exits 1); other slash text goes to the model; stdin/`@file` text is never dispatched as a command. packages/coding-agent/src/modes/print-mode.ts:390
+- [x] CLI-093 (P2) `/compact`, `/handoff`, `/retry` and `/mcp reauth` given as positional arguments run locally (diagnostics on stderr, failure exits 1); other slash text goes to the model; stdin/`@file` text is never dispatched as a command. packages/coding-agent/src/modes/print-mode.ts:390
 - [ ] CLI-094 (P2) `/skill:<name>` in the positional prompt runs that skill (when `skills.enableSkillCommands`). packages/coding-agent/src/modes/print-mode.ts:635
-- [ ] CLI-095 (P2) Text mode prints to stderr `Retrying (n/max): <error>` for auto retries and `Warning: <message>` for credential-disabled, hindsight, mnemopi and spotlight notices; cost-gate notices print verbatim. packages/coding-agent/src/modes/print-mode.ts:452
-- [ ] CLI-096 (P2) Hitting `--max-cost` ends the run with exit code 3. packages/coding-agent/src/modes/print-mode.ts:49
+- [x] CLI-095 (P2) Text mode prints to stderr `Retrying (n/max): <error>` for auto retries and `Warning: <message>` for credential-disabled, hindsight, mnemopi and spotlight notices; cost-gate notices print verbatim. packages/coding-agent/src/modes/print-mode.ts:452
+- [x] CLI-096 (P2) Hitting `--max-cost` ends the run with exit code 3. packages/coding-agent/src/modes/print-mode.ts:49
 - [ ] CLI-097 (P2) With `async.printWake` (default, forced by `--wait-async`) the process waits for background jobs/child agents and lets their results resume the run; reaching `--max-time` first prints `Error: --max-time reached before the run ended; unfinished holding jobs were cancelled.` and exits 1. packages/coding-agent/src/modes/print-mode.ts:690
-- [ ] CLI-098 (P2) With MCP servers, the first turn waits for startup up to the MCP timeout and warns `Warning: MCP server "x" not ready after <ms>ms; its tools are unavailable for this run.` or `… failed to connect: <error>; …`. packages/coding-agent/src/modes/print-mode.ts:556
-- [ ] CLI-099 (P2) `OMP_MCP_REQUIRE_READY=1` turns unavailable servers into `Error: MCP servers not ready: a, b`, no prompt sent, exit 1. packages/coding-agent/src/modes/print-mode.ts:603
-- [ ] CLI-100 (P2) `plan.defaultOnStartup` is ignored in print mode with `Note: plan.defaultOnStartup is ignored in print mode (no interactive surface to review the plan). Use --plan-yolo for a headless plan flow.` packages/coding-agent/src/modes/print-mode.ts:307
+- [x] CLI-098 (P2) With MCP servers, the first turn waits for startup up to the MCP timeout and warns `Warning: MCP server "x" not ready after <ms>ms; its tools are unavailable for this run.` or `… failed to connect: <error>; …`. packages/coding-agent/src/modes/print-mode.ts:556
+- [x] CLI-099 (P2) `OMP_MCP_REQUIRE_READY=1` turns unavailable servers into `Error: MCP servers not ready: a, b`, no prompt sent, exit 1. packages/coding-agent/src/modes/print-mode.ts:603
+- [x] CLI-100 (P2) `plan.defaultOnStartup` is ignored in print mode with `Note: plan.defaultOnStartup is ignored in print mode (no interactive surface to review the plan). Use --plan-yolo for a headless plan flow.` packages/coding-agent/src/modes/print-mode.ts:307
 - [ ] CLI-101 (P2) Extension failures print `Extension error (<path>): <err>` and `Extension sendMessage|sendUserMessage failed: <msg>` to stderr. packages/coding-agent/src/modes/print-mode.ts:285
 - [ ] CLI-102 (P2) SIGINT/SIGTERM/SIGHUP dispose the session, flush stdout and exit 130/143/129. packages/coding-agent/src/modes/print-mode.ts:230
 - [ ] CLI-103 (P2) Session persistence errors are reported on stderr; if still failing at dispose the run reports lost durability and exits 1. packages/coding-agent/src/modes/print-mode.ts:420
 - [ ] CLI-104 (P2) An advisor is drained before exit (up to 10 min, 30 s after a failed or cost-capped turn). packages/coding-agent/src/modes/print-mode.ts:819
-- [ ] CLI-105 (P3) A run whose inputs were all consumed locally does not reprint the previous answer or reuse its stop reason. packages/coding-agent/src/modes/print-mode.ts:737
+- [x] CLI-105 (P3) A run whose inputs were all consumed locally does not reprint the previous answer or reuse its stop reason. packages/coding-agent/src/modes/print-mode.ts:737
 
 ### JSON mode
 
-- [ ] CLI-106 (P1) `--mode json` first writes the session header line `{"type":"session",version,id,title?,timestamp,cwd,…}`, then one JSON line per session event; no plain text on stdout. packages/coding-agent/src/modes/print-mode.ts:275
+- [x] CLI-106 (P1) `--mode json` first writes the session header line `{"type":"session",version,id,title?,timestamp,cwd,…}`, then one JSON line per session event; no plain text on stdout. packages/coding-agent/src/modes/print-mode.ts:275
 - [ ] CLI-107 (P1) Events use the agent/session event shapes (agent_start, turn_start/end, message_start/update/end, tool_execution_start/update/end, notice, auto_retry_*, compaction_*, …). packages/coding-agent/src/session/agent-session-events.ts:25
-- [ ] CLI-108 (P1) `message_update` lines carry only `{type, assistantMessageEvent}` without `message` and `partial`; `done`/`error` carry only `type` and `reason`. packages/coding-agent/src/modes/print-mode.ts:88
-- [ ] CLI-109 (P1) `providerPayload` is removed from every printed message. packages/coding-agent/src/modes/print-mode.ts:82
-- [ ] CLI-110 (P1) Every stopped model loop is an `agent_end` with `isTerminal`, `yielded` and optional `awaitingAsyncWork`; `agent_pause` never appears on the wire. packages/coding-agent/src/session/loop-end-wire.ts:28
-- [ ] CLI-111 (P2) `tool_stream_update` lines are reduced to `{type, toolCallId, toolName}`. packages/coding-agent/src/modes/print-mode.ts:86
-- [ ] CLI-112 (P2) JSON mode exits 1 on the same terminal failures as text mode (the message stays in the stream). packages/coding-agent/src/modes/print-mode.ts:743
+- [x] CLI-108 (P1) `message_update` lines carry only `{type, assistantMessageEvent}` without `message` and `partial`; `done`/`error` carry only `type` and `reason`. packages/coding-agent/src/modes/print-mode.ts:88
+- [x] CLI-109 (P1) `providerPayload` is removed from every printed message. packages/coding-agent/src/modes/print-mode.ts:82
+- [x] CLI-110 (P1) Every stopped model loop is an `agent_end` with `isTerminal`, `yielded` and optional `awaitingAsyncWork`; `agent_pause` never appears on the wire. packages/coding-agent/src/session/loop-end-wire.ts:28
+- [x] CLI-111 (P2) `tool_stream_update` lines are reduced to `{type, toolCallId, toolName}`. packages/coding-agent/src/modes/print-mode.ts:86
+- [x] CLI-112 (P2) JSON mode exits 1 on the same terminal failures as text mode (the message stays in the stream). packages/coding-agent/src/modes/print-mode.ts:743
 
 ### Structured output (--output-schema)
 
