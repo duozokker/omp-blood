@@ -80,6 +80,8 @@ for (let i = 0; i < TARGETS.length * 12; i++) {
 	};
 	const reply = await streamSimple(whole[model], { systemPrompt: c.system, messages: structuredClone(c.messages), tools: c.tools } as any, { ...c.options, apiKey: "k", fetch } as any).result();
 	for (const m of c.messages) delete m.usage;
+	// Ollama: upstream strips thinking from the history but leaves an empty text behind; the port leaves nothing.
+	for (const m of caught?.body.messages ?? []) if (m.thinking === "") delete m.thinking;
 	Object.assign(c, caught ?? { error: reply.errorMessage });
 	cases.push(c);
 }
