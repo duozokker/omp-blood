@@ -1,0 +1,391 @@
+/// What a command line consists of, as far as approval needs to know: plain commands with their words, the parts of an
+/// `&&` chain, and every command hidden in it. Built on the bash parser, so it sees what bash will see.
+namespace omp.shell
+
+pub struct SimpleCommand {
+    /// The source.
+    pub text: str
+    /// The source without leading assignments.
+    pub bare_text: str
+    /// The names of leading assignments.
+    pub names: Vec<str> = []
+    /// The words without quotes. The first is the program.
+    pub argv: Vec<str> = []
+    /// Which words hold an unquoted `*`, `?` or `[`.
+    pub globs: Vec<u64> = []
+    /// Nothing in it is expanded, except patterns in arguments.
+    pub fixed: bool
+    /// Not even patterns and `~`.
+    pub literal: bool
+}
+
+/// One part of an `&&` chain.
+pub struct Clause {
+    pub text: str
+    pub simple: Option<SimpleCommand> = .None
+    /// It may change the shell for the parts after it.
+    pub stateful: bool = false
+    /// The words of each command of its pipe.
+    pub stages: Vec<Vec<str>> = []
+    pub segments: Vec<str> = []
+}
+
+pub struct Analysis {
+    /// False when bash cannot read the command.
+    pub valid: bool
+    pub control: bool = false
+    pub comment: bool = false
+    /// The command, when it is a single plain one.
+    pub single: Option<SimpleCommand> = .None
+    /// The parts, when it is a chain of `&&` on one line.
+    pub chain: Option<Vec<Clause>> = .None
+    /// Every command in it, nested ones too, in the spellings a rule may name.
+    pub segments: Vec<str> = []
+}
+
+priv fn is_control(b: u8) -> bool { (b < 0x20 && b != '\t') || b == 0x7f }
+
+priv fn has_control(s: str) -> bool { s.find_byte_from(0, is_control) is .Some }
+
+priv struct Decoded { text: str, fixed: bool = true, literal: bool = true, glob: bool = false }
+
+priv struct Decoder { out: str = "", value: bool, fixed: bool = true, literal: bool = true, glob: bool = false, braces: u64 = 0, listing: bool = false }
+
+priv fn Decoder.unquoted(mut d: Decoder, text: str, first: bool) {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\r' || c == '(' { d.fixed = false }
+        if c == '*' || c == '?' || c == '[' || c == ']' { d.glob = true }
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' { d.literal = false }
+        if c == '{' { d.braces += 1 }
+        if d.braces > 0 && (c == ',' || (c == '.' && i + 1 < text.len() && text.byte(i + 1) == '.')) { d.listing = true }
+        if c == '}' && d.braces > 0 {
+            if d.listing { d.fixed = false }
+            d.braces -= 1
+            if d.braces == 0 { d.listing = false }
+        }
+    }
+    if (first && text.starts_with("~")) || (d.value && text.contains("~")) { d.literal = false }
+}
+
+priv fn Decoder.read(mut d: Decoder, parts: Vec<omp.shell.bash.Part>, quoted: bool) {
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Lit(text) => {
+                if !quoted { d.unquoted(text, i == 0) }
+                d.out.push(text)
+            },
+            .Quoted(text) => {
+                if has_control(text) { d.literal = false }
+                d.out.push(text)
+            },
+            .Double(inner) => d.read(inner, true),
+            _ => d.fixed = false,
+        }
+    }
+}
+
+/// `$"…"`, which is translated, and `$'…'` with a zero byte, which ends early, are not the text they show.
+priv fn reads_otherwise(raw: str) -> bool {
+    let i = 0u64
+    while i < raw.len() {
+        let to = skip_piece(raw, i)
+        if raw.matches_at(i, "$$\"") { return true }
+        if raw.matches_at(i, "$$'") && to > i + 2 {
+            let inner = raw[i + 2..to - 1].clone()
+            let (text, _) = omp.shell.bash.unescape(inner, .Dollar)
+            if text.contains("\0") { return true }
+        }
+        i = to
+    }
+    false
+}
+
+/// `value`: the right side of an assignment, where `~` counts everywhere.
+priv fn decode(word: omp.shell.bash.Word, value: bool = false) -> Decoded {
+    let d = Decoder { value }
+    d.read(word.parts, false)
+    if reads_otherwise(word.text) { d.fixed = false }
+    Decoded { text: if d.fixed { d.out.clone() } else { word.text.trim().clone() }, fixed: d.fixed, literal: d.fixed && d.literal, glob: d.glob }
+}
+
+/// The source of an assignment.
+priv fn assign_source(a: omp.shell.bash.Assign) -> str {
+    let index = if a.index is .Some(i) { "[${i.text}]" } else { "" }
+    let op = if a.append { "+=" } else { "=" }
+    let value = match a.value {
+        .Scalar(w) => w.text.clone(),
+        .Array(elements) => "(${std.text.join(elements.map({ e => e.word.text.clone() }), " ")})",
+    }
+    "${a.name}$index$op$value"
+}
+
+priv fn decode_assign(a: omp.shell.bash.Assign) -> Decoded {
+    if a.index is .None && a.value is .Scalar(w) {
+        let d = decode(w, true)
+        return Decoded { text: "${a.name}${if a.append { "+=" } else { "=" }}${d.text}", fixed: d.fixed, literal: d.literal, glob: d.glob }
+    }
+    Decoded { text: assign_source(a), fixed: false, literal: false }
+}
+
+priv fn decode_arg(arg: omp.shell.bash.Arg) -> Decoded { match arg { .Word(w) => decode(w), .Assign(a) => decode_assign(a) } }
+
+/// `text` behind its first `count` words.
+priv fn behind_words(text: str, count: u64) -> str {
+    let i = 0u64
+    for _ in 0..count {
+        while i < text.len() && !" \t".contains(std.text.from_utf8_lossy([text.byte(i)])) { i = skip_piece(text, i) }
+        while i < text.len() && " \t".contains(std.text.from_utf8_lossy([text.byte(i)])) { i += 1 }
+    }
+    text[i..text.len()].clone()
+}
+
+priv fn read_simple(text: str, assigns: Vec<omp.shell.bash.Assign>, args: Vec<omp.shell.bash.Arg>) -> SimpleCommand {
+    let c = SimpleCommand { text: text.clone(), bare_text: behind_words(text, assigns.len()), fixed: true, literal: true }
+    for a in assigns {
+        c.names.push(a.name.clone())
+        let d = decode_assign(a)
+        c.fixed = c.fixed && d.fixed
+        c.literal = c.literal && d.literal
+    }
+    for i in 0..args.len() {
+        let d = decode_arg(args[i])
+        c.fixed = c.fixed && d.fixed && !(d.glob && i == 0)
+        c.literal = c.literal && d.literal
+        if d.glob { c.globs.push(i) }
+        c.argv.push(d.text.clone())
+    }
+    c.literal = c.literal && c.fixed && !c.argv.is_empty() && !c.argv[0].is_empty()
+    c
+}
+
+/// The plain command a pipeline is, unless it is timed, negated or redirected.
+priv fn simple_of(p: omp.shell.bash.Pipeline, text: str) -> Option<SimpleCommand> {
+    if p.nodes.len() != 1 || p.negated || p.timed != 0 || !p.nodes[0].redirects.is_empty() { return .None }
+    match p.nodes[0].command {
+        .Simple { assigns, args } => .Some(read_simple(text, assigns, args)),
+        _ => .None,
+    }
+}
+
+/// The source of each part between `ops`, found by asking the parser whether the text up to there is one whole part.
+priv fn split_source(text: str, ops: [str], whole: |omp.shell.bash.Script| -> bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let op = ""
+        for one in ops { if op.is_empty() && text.matches_at(i, one) { op = one.clone() } }
+        if op.is_empty() || (op == "|" && i > 0 && text.byte(i - 1) == '>') {
+            i = skip_piece(text, i)
+            continue
+        }
+        let part = text[from..i].trim().clone()
+        i += op.len()
+        let read = omp.shell.bash.parse(part, Map.new())
+        if read.error is .None && whole(read.script) {
+            out.push(part)
+            from = i
+        }
+    }
+    out.push(text[from..text.len()].trim().clone())
+    out
+}
+
+priv fn is_one_pipeline(s: omp.shell.bash.Script) -> bool { s.items.len() == 1 && s.items[0].rest.is_empty() && !s.items[0].background }
+
+/// The sources of an item's pipelines; empty when they could not be told apart.
+priv fn pipeline_sources(item: omp.shell.bash.Item) -> Vec<str> {
+    if item.rest.is_empty() { return [item.text.clone()] }
+    let found = split_source(item.text, ["&&", "||"], is_one_pipeline)
+    if found.len() == item.rest.len() + 1 { found } else { [] }
+}
+
+priv fn node_sources(p: omp.shell.bash.Pipeline, text: str) -> Vec<str> {
+    if p.nodes.len() == 1 { return [text.clone()] }
+    let found = split_source(text, ["||", "|&", "|"], { s => is_one_pipeline(s) && s.items[0].first.nodes.len() == 1 })
+    if found.len() == p.nodes.len() { found } else { [] }
+}
+
+priv fn read_clause(p: omp.shell.bash.Pipeline, text: str) -> Clause {
+    let c = Clause { text: text.clone(), simple: simple_of(p, text) }
+    collect_pipeline(p, text, mut c.segments)
+    if c.simple is .Some(s) {
+        if s.fixed && !s.argv.is_empty() { c.stages.push(s.argv.clone()) }
+    } else if !p.negated && p.timed == 0 {
+        for node in p.nodes {
+            let plain: Option<SimpleCommand> = match node.command { .Simple { assigns, args } => .Some(read_simple("", assigns, args)), _ => .None }
+            let words = if plain is .Some(s) && s.fixed && !s.argv.is_empty() && plain_redirects(node.redirects) { s.argv.clone() } else { [] }
+            if words.is_empty() {
+                c.stages = []
+                break
+            }
+            c.stages.push(words)
+        }
+    }
+    c.stateful = c.stages.is_empty()
+    c
+}
+
+priv fn plain_redirects(list: Vec<omp.shell.bash.Redirect>) -> bool {
+    for r in list { if r.name is .Some || r.kind is .Doc || !decode(r.target).fixed { return false } }
+    true
+}
+
+priv fn collect_script(s: omp.shell.bash.Script, mut out: Vec<str>) { for item in s.items { collect_item(item, mut out) } }
+
+priv fn collect_item(item: omp.shell.bash.Item, mut out: Vec<str>) {
+    let sources = pipeline_sources(item)
+    collect_pipeline(item.first, if sources.is_empty() { "" } else { sources[0].clone() }, mut out)
+    for i in 0..item.rest.len() { collect_pipeline(item.rest[i].1, if sources.is_empty() { "" } else { sources[i + 1].clone() }, mut out) }
+}
+
+priv fn collect_pipeline(p: omp.shell.bash.Pipeline, text: str, mut out: Vec<str>) {
+    let sources = if text.is_empty() { [] } else { node_sources(p, text) }
+    for i in 0..p.nodes.len() { collect_node(p.nodes[i], if sources.is_empty() { "" } else { sources[i].clone() }, mut out) }
+}
+
+priv fn add(mut out: Vec<str>, text: str) { if !text.is_empty() { out.push(text.clone()) } }
+
+priv fn collect_simple(assigns: Vec<omp.shell.bash.Assign>, args: Vec<omp.shell.bash.Arg>, mut out: Vec<str>) {
+    let raw: Vec<str> = []
+    let plain: Vec<str> = []
+    for a in assigns {
+        raw.push(assign_source(a))
+        plain.push(decode_assign(a).text.clone())
+        collect_assign(a, mut out)
+    }
+    let words: Vec<str> = []
+    for arg in args {
+        let text = decode_arg(arg).text
+        if !text.is_empty() { words.push(text) }
+        match arg { .Word(w) => collect_word(w, mut out), .Assign(a) => collect_assign(a, mut out) }
+    }
+    let command = std.text.join(words, " ")
+    if !assigns.is_empty() {
+        let read = "${std.text.join(plain, " ")} $command".trim_end()
+        let written = "${std.text.join(raw, " ")} $command".trim_end()
+        out.push(read.clone())
+        if written != read { out.push(written) }
+    }
+    add(mut out, command)
+}
+
+priv fn collect_node(n: omp.shell.bash.Node, text: str, mut out: Vec<str>) {
+    match n.command {
+        .Simple { assigns, args } => {
+            if !n.redirects.is_empty() { add(mut out, text) }
+            collect_simple(assigns, args, mut out)
+        },
+        .Group(s) | .Subshell(s) => collect_script(s, mut out),
+        .If { arms, other } => {
+            for arm in arms {
+                collect_script(arm.check, mut out)
+                collect_script(arm.body, mut out)
+            }
+            if other is .Some(s) { collect_script(s, mut out) }
+        },
+        .Loop { check, body, .. } => {
+            collect_script(check, mut out)
+            collect_script(body, mut out)
+        },
+        .For { words, body, .. } => {
+            for w in words ?? [] { collect_word(w, mut out) }
+            collect_script(body, mut out)
+        },
+        .ForArith { start, check, step, body } => {
+            collect_word(start, mut out)
+            collect_word(check, mut out)
+            collect_word(step, mut out)
+            collect_script(body, mut out)
+        },
+        .Case { subject, arms } => {
+            collect_word(subject, mut out)
+            for arm in arms {
+                for w in arm.patterns { collect_word(w, mut out) }
+                collect_script(arm.body, mut out)
+            }
+        },
+        .Test(cond) => collect_cond(cond, mut out),
+        .Arith(w) => collect_word(w, mut out),
+        .Function { body, .. } => for inner in body { collect_node(inner, "", mut out) },
+    }
+    for r in n.redirects { collect_word(r.target, mut out) }
+}
+
+priv fn collect_cond(c: omp.shell.bash.Cond, mut out: Vec<str>) {
+    match c {
+        .Not(sides) | .And(sides) | .Or(sides) => for s in sides { collect_cond(s, mut out) },
+        .Unary { word, .. } => collect_word(word, mut out),
+        .Binary { left, right, .. } => {
+            collect_word(left, mut out)
+            collect_word(right, mut out)
+        },
+    }
+}
+
+priv fn collect_assign(a: omp.shell.bash.Assign, mut out: Vec<str>) {
+    if a.index is .Some(w) { collect_word(w, mut out) }
+    match a.value {
+        .Scalar(w) => collect_word(w, mut out),
+        .Array(elements) => for e in elements {
+            if e.index is .Some(w) { collect_word(w, mut out) }
+            collect_word(e.word, mut out)
+        },
+    }
+}
+
+priv fn collect_word(w: omp.shell.bash.Word, mut out: Vec<str>) { collect_parts(w.parts, mut out) }
+
+priv fn collect_parts(parts: Vec<omp.shell.bash.Part>, mut out: Vec<str>) {
+    for part in parts {
+        match part {
+            .Lit(_) | .Quoted(_) => (),
+            .Double(inner) => collect_parts(inner, mut out),
+            .Param(p) => collect_param(p, mut out),
+            .Sub { body, .. } | .Process { body, .. } => collect_script(body, mut out),
+            .Arith(w) => collect_word(w, mut out),
+        }
+    }
+}
+
+priv fn collect_param(p: omp.shell.bash.Param, mut out: Vec<str>) {
+    if p.index is .Of(w) { collect_word(w, mut out) }
+    match p.op {
+        .Fallback { word, .. } => collect_word(word, mut out),
+        .Strip { pattern, .. } | .Case { pattern, .. } => collect_word(pattern, mut out),
+        .Replace { pattern, with, .. } => {
+            collect_word(pattern, mut out)
+            collect_word(with, mut out)
+        },
+        .Slice { from, count } => {
+            collect_word(from, mut out)
+            if count is .Some(w) { collect_word(w, mut out) }
+        },
+        .Plain | .Length | .Transform(_) | .Names { .. } | .Keys { .. } | .Bad => (),
+    }
+}
+
+/// Reads `command`. What the parser cannot do yet counts as unreadable, so nothing in it is ever taken for harmless.
+pub fn analyze(command: str) -> Analysis {
+    let read = omp.shell.bash.parse(command, Map.new())
+    if read.error is .Some || read.unsupported is .Some { return Analysis { valid: false, control: has_control(command) } }
+    let a = Analysis { valid: true, control: has_control(command), comment: comment_at(command) is .Some }
+    collect_script(read.script, mut a.segments)
+    if read.script.items.len() != 1 { return a }
+    let item = read.script.items[0]
+    let line = command.trim_bytes({ c => c == ' ' || c == '\t' })
+    let after = if line.starts_with(item.text) { line[item.text.len()..line.len()].trim_start().clone() } else { ";" }
+    if item.background || line.ends_with("\n") || after.contains("\n") || !(after.is_empty() || after.starts_with("#")) { return a }
+    if item.rest.is_empty() {
+        a.single = simple_of(item.first, item.text[0..comment_at(item.text) ?? item.text.len()].trim_end())
+        return a
+    }
+    let sources = pipeline_sources(item)
+    if a.control || sources.is_empty() { return a }
+    for next in item.rest { if !next.0 { return a } }
+    let clauses: Vec<Clause> = [read_clause(item.first, sources[0])]
+    for i in 0..item.rest.len() { clauses.push(read_clause(item.rest[i].1, sources[i + 1])) }
+    a.chain = .Some(clauses)
+    a
+}
