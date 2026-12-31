@@ -1,4 +1,49 @@
-# x
+# Interactive program
+
+The interactive program is what `omp` shows when it is started in a terminal: transcript, composer, status bar, dialogs, full-screen views and slash commands. One host (`interactive-mode.ts`) owns the session and the screen; the event controller turns session events into transcript blocks, the input controller turns keys, pastes and submissions into prompts and actions, the selector and command controllers open menus and reports. Views read plain data and call back; they do not touch the session. Finished blocks go into the terminal's own scrollback and cannot be changed afterwards, so the order in which blocks settle is part of the behaviour. A port must first get right: send, stream, interrupt, tool cards that settle in order, questions and approvals in the composer's place, resume with an identical transcript, and `/model`, `/resume`, `/login`, `/settings`. The terminal toolkit, keys and themes are in `TUI`, command line and other front ends in `CLI`, every settings key with its default in `EXT` (`config-ext.md`).
+
+## Contracts
+
+- **Slash command** (`packages/coding-agent/src/slash-commands/types.ts:24`): `name`, `aliases?`, `description`, `icon?` (default `action`), `allowArgs?`, `allowFileArgs?`, `modelArgument?`, `subcommands?`, `subcommandOptional?`, `inlineHint?`, a live description for the list, one handler for text and ACP, one for the terminal. A handler returns nothing or `{ consumed: true, agentInvoked?, failed? }` (handled) or `{ prompt }` (goes on to the model).
+- **Agent view session** (`packages/coding-agent/src/session/agent-session-handle.ts:338`): the interface a view needs from a session; main session, focused subagent and collab replica all provide it.
+- **Display-only messages in the session file**, by `customType`: `fleet-receipt`, `fleet-sent` (`packages/coding-agent/src/ui/fleet/types.ts:63`), `background-tan-dispatch`, `btw-inject`, `live-delegation`, `live-ended`. A program that reads sessions must keep unknown types.
+- **First-frame cache**: SQLite `<agent dir>/cache/composer.db`, `user_version` 3, table `entries(project, kind, value, PRIMARY KEY(project, kind)) WITHOUT ROWID`, kinds `ui`, `terminal`, `status`; project `""` is the fallback row; a newer or older version is emptied (`packages/coding-agent/src/modes/interactive/startup-cache.ts:35`).
+- **State files**: `seen-defaults.json` (answered changes of defaults, `packages/coding-agent/src/modes/default-changes.ts:5`), `WATCHDOG.yml` per user or project (advisors, `packages/coding-agent/src/ui/overlays/advisor-config/model.ts:31`), `setupVersion` in the settings.
+- **Status bar segments** (`packages/coding-agent/src/config/status-line-schema.ts:2`): `pi status model mode path git pr subagents token_in token_out token_total token_rate cost context_pct context_total time_spent time session hostname cache_read cache_write cache_hit cache session_name usage collab stream vim tree`. Custom default: left `vim model mode path git pr`, right `session_name token_total cost context_pct`.
+- **Terminal sequences written here**: title (OSC 0), OSC 7 folder (Tern), OSC 9;4 progress, OSC 52 clipboard, OSC 133 prompt marks, OSC 777 `warp://cli-agent`, OSC 1337 `omp_session_file`, OSC 7501 `state=…:id=…:app=omp:msg=…` with base64 texts, OSC 7577.
+- **Mentions in a prompt**: `@path[:lines]`, `^model[:effort][:speed]`, `agent://`, `proc://`, `session://`, `git://`, `mcp://`, `ssh://`, `local://`, `[Image #N, WxH]`, `[Video #N]`.
+- **Widget description** of a background job (`packages/coding-agent/src/job-widgets/spec.ts:197`): JSON schema of the forced `respond` tool; at most 12 rules and 4 blocks.
+- **Settings that decide the first session** (defaults): `theme.dark` titanium, `theme.light` light, `symbolPreset` unicode, `composer.shape` band, `statusLine.preset` default, `tui.screen` inline, `tui.resizeScrollback` rebuild, `tui.maxFps` 30, `tui.maxInlineImageColumns` 100, `tui.maxInlineImageRows` 20, `tui.maxInlineImages` 8, `display.toolActivity` detailed, `display.smoothStreaming` true, `steeringMode` and `followUpMode` one-at-a-time, `interruptMode` immediate, `steeringTarget` steer, `doubleEscapeAction` rewind, `treeFilterMode` branches, `autocompleteMaxVisible` 10, `paste.largeMenuThreshold` 100, `paste.autoFileThreshold` 2000, `startup.setupWizard` true, `startup.changelogMode` summary, `marketplace.autoUpdate` notify, `recap.enabled` true after 240 s (`packages/coding-agent/src/modes/settings.ts:80`).
+
+## Reuse
+
+Blood packages (`$S/blood/pkg`):
+
+- `tui` (`app.blood`, `runtime.blood`, `vlist.blood`, `input.blood`, `kit/{dialog,table,feedback,chrome}.blood`): retained cell interface, lists, dialogs, test harness.
+- `terminal` (`host.blood`, `split_scrollback.blood`, `encode.blood`, `sanitize.blood`, `input/`, `caps_replies.blood`): raw terminal, scrollback split, clipboard, key and capability parsing.
+- `vt`, `pty`: `!` commands and consoles; `vt` also reads the screen back in tests.
+- `md` (`stream.blood`, `render_ansi.blood`), `syntax`, `tree_sitter`, `diff`, `mermaid`, `svg`, `image`, `math`: replies, code, diffs, figures, pictures.
+- `fuzzy` (`fuzzy.blood`, `fuzzy_query.blood`): pickers and completion.
+- `git` (`status.blood`, `diff.blood`, `index/`, `diff/lfs.blood`): git view and status bar.
+- `bsqlite`: first-frame cache and history; `yaml`, `toml`, `watch`, `audio`, `regex` as their names say.
+
+Sister port (`packages/`):
+
+- `tui`: `app.blood` (state apart from drawing), `frame.blood`, `run.blood`, `jobs.blood` (wishes as data), `composer.blood`, `editor.blood`, `history.blood`, `transcript.blood`, `rows.blood`, `scrollback.blood`, `markdown.blood`, `prompts.blood` (approval, question, secret), `screens.blood` (pager, sessions, models), `agents.blood`, `rewind.blood`, `images.blood`, `clipboard.blood`, `status.blood`, `theme.blood`, `record.blood` (OSC 7577), `setup.blood`, `goals.blood`, `plugins.blood`, `skills.blood`, `voice.blood`, `wheel.blood`.
+- `cli`: `editor.blood` (external editor), `busy.blood`, `tool_rows.blood`, `session_slash.blood`.
+- `voice`: `call.blood`, `live.blood`, `devices.blood`, `routes.blood` for `/live` and dictation.
+- `goals`: `loop.blood`, `goal.blood`, `judge.blood`; `mcp`: `command.blood`, `oauth.blood`; `terminal`: `jobs.blood`, `notices.blood`; `git`: `run.blood`; `onboarding`: `flow.blood`.
+
+## Assets
+
+Copy verbatim (paths below `packages/coding-agent/src`, bytes):
+
+- `autocomplete/data/emojis.json` 39446; `ui/welcome/tips.txt` 3604; `ui/overlays/panels/snapcompact-sample.md` 660.
+- Tern style sheets: `ui/overlays/pickers/session-graph.css` 6572, `ui/transcript/btw-aside.css` 3984, `ui/setup/scenes/changed-default.css` 1542.
+- `live/prompts/`: `live-instructions.md` 4111, `voice-request.md` 1639, `voice-session.md` 561, `agent-update.md` 240, `voice-delegate-tool.md` 206, `live-ended.md` 181, `agent-final-message.md` 36.
+- `prompts/system/`: `workflow-notice.md` 11112, `jevify-notice.md` 8248, `job-widget-system.md` 5561, `orchestrate-notice.md` 5053, `omfg-user.md` 4442, `title-fork.md` 3183, `title-card.md` 2783, `btw-user.md` 2565, `agent-creation-architect.md` 2504, `title-system.md` 1716, `job-caption-system.md` 1340, `composer-prediction-user.md` 1319, `step-summary.md` 1304, `job-widget-user.md` 1241, `tan-context-switch.md` 938, `tan-name.md` 923, `plan-filename.md` 469, `tan-result.md` 374, `recap-user.md` 333, `title-marker-instruction.md` 317, `manual-continue.md` 238, `job-caption-user.md` 188, `agent-creation-user.md` 129, `chillax-notice.md` 127, `ultrathink-notice.md` 110.
+- `prompts/`: `review-request.md` 3179, `ci-green-request.md` 1516, `ratchet-kickoff.md` 1427, `commit-request.md` 1305, `review-custom-request.md` 753, `review-headless-request.md` 489, `skills/user-invocation.md` 416; `prompts/goals/*.md` (6 files, 5858); `prompts/judge/git-stage.json` 2072; `prompts/spotlight/*.md` (7 files, 1871); `prompts/steering/*.md` (3 files, 333).
+- Tables in code: `SLASH_COMMANDS` specs (`slash-commands/builtin-*.ts`), title spinner frames (`utils/title-generator.ts:877`), changed defaults (`modes/default-changes.ts:91`), setting labels and descriptions (`modes/settings.ts`), key help of the git view (`ui/apps/git/help.tsx:29`), voices (`live/voices.ts:5`), model families (`modes/view-model/overlays/model-frontier.ts:70`).
 
 ## Rows
 
@@ -683,7 +728,7 @@
 ### First frame and shutdown
 
 - [ ] APP-556 (P1) The composer is drawn before the program finished loading, from settings, theme, terminal background and status bar remembered in `cache/composer.db` of the agent folder; a missing or damaged cache only loses the preview. packages/coding-agent/src/modes/interactive/startup-cache.ts:1, packages/coding-agent/src/modes/interactive/startup-cache.ts:190
-- [ ] APP-557 (P1) In that first frame Ctrl+C clears the draft, then exits with code 130, and Ctrl+D leaves; keys and pastes typed there reach the real composer. packages/coding-agent/src/modes/startup-composer.ts:129, packages/coding-agent/src/modes/interactive/frame.tsx:578
+- [ ] APP-557 (P1) In that first frame Ctrl+C clears the draft, then exits with code 130, and Ctrl+D on an empty draft exits with code 0; keys and pastes typed there reach the real composer. packages/coding-agent/src/modes/startup-composer.ts:129, packages/coding-agent/src/modes/interactive/frame.tsx:578
 - [ ] APP-558 (P1) Shutdown saves the draft (an empty one clears the stored draft), then ends the session, once, however often it is asked for. packages/coding-agent/src/modes/session-teardown.ts:1, packages/coding-agent/src/modes/session-teardown.ts:24
 - [ ] APP-559 (P2) The preview is redrawn with the real settings once they load; command line config overlays that change a first-frame setting skip the cached one. packages/coding-agent/src/modes/startup-frame.ts:78, packages/coding-agent/src/modes/startup-composer.ts:55
 - [ ] APP-560 (P2) A click on the previewed status bar is replayed when the session is ready. packages/coding-agent/src/modes/interactive/frame.tsx:570
@@ -717,7 +762,7 @@
 
 ### Viewing a subagent
 
-- [ ] APP-582 (P1) Opening an agent shows its transcript, status and live output in the main view; input goes to it, and Esc or the return key leads back to the main session. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:78, packages/coding-agent/src/modes/controllers/session-focus-controller.ts:144
+- [ ] APP-582 (P1) Opening an agent shows its transcript, status and live output in the main view; input goes to it. Esc clears a draft, on an empty composer it returns to the main session, as does Left twice; Esc never stops the agent. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:78, packages/coding-agent/src/modes/controllers/session-focus-controller.ts:144, packages/coding-agent/src/modes/controllers/input-controller.ts:1344
 - [ ] APP-583 (P2) A viewed agent that ends hands the view to its parent agent if that is live, else to the main session, with a message naming the state. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:195, packages/coding-agent/src/modes/controllers/session-focus-controller.ts:214
 - [ ] APP-584 (P2) Of several requests to open an agent only the newest wins, also when an earlier one had to wake its agent first. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:88
 - [ ] APP-585 (P2) Refusals: `Viewing agents is unavailable in a collab session.`, `Agent <id> runs outside this session: open its transcript in the Agent Hub.` packages/coding-agent/src/modes/controllers/session-focus-controller.ts:80
@@ -777,7 +822,7 @@
 
 ### Side answers while the agent works
 
-- [ ] APP-624 (P2) With `steeringTarget: aside` (default `steer`) a message sent during a run is answered at once in its own card; Enter twice sends it to the agent directly. packages/coding-agent/src/modes/settings.ts:1280, packages/coding-agent/src/modes/controllers/btw-controller.ts:783
+- [ ] APP-624 (P2) With `steeringTarget: aside` (default `steer`) a message sent during a run is answered at once in its own card; a second Enter within 400 ms sends it to the agent instead. packages/coding-agent/src/modes/settings.ts:1280, packages/coding-agent/src/modes/controllers/btw-controller.ts:783
 - [ ] APP-625 (P2) If the side answer finds the message matters for the work, it steers the agent with it; if the run ends first, the agent gets the message as the user's own. packages/coding-agent/src/modes/controllers/btw-controller.ts:854, packages/coding-agent/src/modes/controllers/btw-controller.ts:1390
 - [ ] APP-626 (P2) Aside cards fold when the final reply arrives or a question opens, and in long runs after 4 more turns and 2 minutes; one the user opened stays open. packages/coding-agent/src/modes/controllers/btw-controller.ts:116, packages/coding-agent/src/modes/controllers/btw-controller.ts:873, packages/coding-agent/src/modes/controllers/btw-controller.ts:880
 - [ ] APP-627 (P2) `/btw` may offer a drafted message for the main session (`btw.inject`, default on); it is sent once per answer, and a failed send stays ready for another try. packages/coding-agent/src/modes/controllers/btw-controller.ts:584, packages/coding-agent/src/modes/controllers/btw-controller.ts:1376
@@ -792,7 +837,7 @@
 - [ ] APP-633 (P2) A dialog is mirrored to collab guests; the first answer wins and closes the other. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:804
 - [ ] APP-634 (P2) Before a pay-per-use or reserved account is used it asks `Coding-plan reserve reached`; No keeps the current plan. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:379
 - [ ] APP-635 (P2) Extensions can set widgets above or below the composer, status texts, titles, own views and raw key listeners; all are taken down when the session changes. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:520, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:1846
-- [ ] APP-636 (P2) An extension that throws while drawing or listening shows `Extension <name> failed to render: <error>` and never breaks typing. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:326, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:568
+- [ ] APP-636 (P2) An extension that throws while drawing or listening shows `Extension <what> failed to render: <error>` and never breaks typing. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:326, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:568
 
 ### Extension list
 
@@ -850,3 +895,12 @@
 - [ ] APP-673 (P3) Without a Stencil login, or when the account is refused, one warning is shown and fixed rules cut instead; a refusal holds 6 hours, one about payment is rechecked every minute. packages/coding-agent/src/spotlight/session.ts:74, packages/coding-agent/src/spotlight/client.ts:15, packages/coding-agent/src/spotlight/client.ts:21
 - [ ] APP-674 (P3) 5 % of cuts are withheld at random and 15 % are made without ranking, to compare results. packages/coding-agent/src/spotlight/settings.ts:40, packages/coding-agent/src/spotlight/settings.ts:52
 
+## Gaps
+
+- Source was read as an extract of comments, constants, texts and key handling, with the code itself opened only where the extract was unclear. Rows about pure layout (exact columns, blank rows, truncation points) are therefore thin; compare those with a recorded upstream run.
+- Upstream's tests (about 1100 files below `packages/coding-agent/test`, most of them outside this area) were only searched by name, not read through.
+- `docs/` was not read; the rows follow the code.
+- Not read line by line: `src/live/transport.ts` and `src/live/voice-protocol.ts` (wire details of the voice call), `src/spotlight/shape/window.ts` (how lines are chosen), `src/modes/view-model/overlays/model-frontier.ts` (merging of model names), the DeviceCheck envelope in `src/live/attestation.ts`.
+- Tern-only drawing (roles, style sheets, sheets, tray wire format) is named but not described; its protocol belongs to `TUI`.
+- Settings keys, their environment variables and defaults are rows in `config-ext.md`, not here.
+- Nothing was run; every row comes from reading.

@@ -1,0 +1,88 @@
+/// AWS single sign-on: the token that `aws sso login` left in `~/.aws/sso/cache`, renewed when it is about to end.
+namespace omp.llm.wire
+
+priv struct SsoToken { doc: std.json.Value, path: str }
+
+/// A setting of the profile, else of its `[sso-session]`.
+priv fn AwsShared.sso_setting(s: AwsShared, profile: str, session: str, key: str) -> str {
+    let own = s.get(profile, key)
+    if own.is_empty() && !session.is_empty() { s.config.get("sso-session:$session", key) } else { own }
+}
+
+priv fn single_sign_on(c: AwsChain, profile: str) -> Option<AwsKeys> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { AwsAuthError } {
+    let session = c.shared.get(profile, "sso_session")
+    let start = c.shared.sso_setting(profile, session, "sso_start_url")
+    let zone = c.shared.sso_setting(profile, session, "sso_region")
+    if start.is_empty() || zone.is_empty() { return .None }
+    let cached = find_sso_token(std.path.join(c.env.home, ".aws/sso/cache"), start, session)
+    let access = match cached { .Some(t) => omp.core.text_or(t.doc, "accessToken", ""), .None => "" }
+    let .Some(token) = cached else { fail aws_error("AWS SSO token for $start not found in ~/.aws/sso/cache. Run 'aws sso login' first.") }
+    if access.is_empty() { fail aws_error("AWS SSO token for $start not found in ~/.aws/sso/cache. Run 'aws sso login' first.") }
+    if time_ms(omp.core.text_or(token.doc, "expiresAt", "")) is .Some(ends) {
+        let now = aws_now_ms()
+        if ends <= now + KEY_SKEW_MS {
+            match renew_sso(token, zone) {
+                .Some(fresh) => access = fresh.clone(),
+                .None => if ends <= now { fail aws_error("AWS SSO token for $start has expired. Run 'aws sso login' to refresh.") },
+            }
+        }
+    }
+    let account = aws_escape(c.shared.get(profile, "sso_account_id"))
+    let role = aws_escape(c.shared.get(profile, "sso_role_name"))
+    let url = "https://portal.sso.$zone.amazonaws.com/federation/credentials?account_id=$account&role_name=$role"
+    let (status, body) = aws_fetch(http.ClientRequest.get(url), [("x-amz-sso_bearer_token", access)], 30_000)?
+    if status / 100 != 2 { fail aws_error("AWS SSO GetRoleCredentials failed: $status ${omp.core.clip(body, 200)}") }
+    let .Some(r) = omp.core.at(std.json.Value.parse(body) ?? .Null, "roleCredentials") else { fail aws_error("AWS SSO GetRoleCredentials: missing roleCredentials in response") }
+    .Some(AwsKeys {
+        id: omp.core.text_or(r, "accessKeyId", ""), secret: omp.core.text_or(r, "secretAccessKey", ""), session: omp.core.text_or(r, "sessionToken", "")
+        expires_ms: omp.core.uint_at(r, "expiration")
+    })
+}
+
+/// The AWS CLI names the file after the session or the start address; other programs may name it otherwise.
+priv fn find_sso_token(dir: str, start: str, session: str) -> Option<SsoToken> needs { std.sys.Fs } {
+    let named = "${std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(if session.is_empty() { start } else { session }).view_of()))}.json"
+    let names: Vec<str> = [named.clone()]
+    for e in std.sys.Fs.list(dir) ?? [] { if e.name.ends_with(".json") && e.name != named { names.push(e.name.clone()) } }
+    for name in names {
+        let path = std.path.join(dir, name)
+        let doc = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? continue
+        if omp.core.text_or(doc, "startUrl", "") == start || (!session.is_empty() && name == named) { return .Some(SsoToken { doc, path }) }
+    }
+    .None
+}
+
+/// Trades the refresh token for a new access token and writes it back, so that the AWS CLI goes on with it too.
+priv fn renew_sso(token: SsoToken, zone: str) -> Option<str> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let ask = omp.core.Obj.new()
+    for (name, key) in [("clientId", "clientId"), ("clientSecret", "clientSecret"), ("grantType", ""), ("refreshToken", "refreshToken")] {
+        let value = if key.is_empty() { "refresh_token" } else { omp.core.text_or(token.doc, key, "") }
+        if value.is_empty() { return .None }
+        ask.text(name, value)
+    }
+    if time_ms(omp.core.text_or(token.doc, "registrationExpiresAt", "")) is .Some(ends) { if ends <= aws_now_ms() { return .None } }
+    let request = http.ClientRequest.post("https://oidc.$zone.amazonaws.com/token").with_text_body(omp.core.Obj.encode(move ask))
+    let (status, body) = aws_fetch(request, [("content-type", "application/json")], 30_000) ?? return .None
+    let answer = std.json.Value.parse(body) ?? return .None
+    let access = omp.core.text_or(answer, "accessToken", "")
+    if status / 100 != 2 || access.is_empty() { return .None }
+    let updated = omp.core.Obj.new()
+    omp.core.each_field(token.doc) { k, v => updated.put(k, v.clone()) }
+    updated.text("accessToken", access)
+    let ends = std.time.Timestamp { ns: std.sys.Clock.wall().ns + (omp.core.uint_at(answer, "expiresIn") ?? 0).to_i64() * 1_000_000_000 }
+    updated.text("expiresAt", std.time.format_civil(std.time.utc(ends), "%Y-%m-%dT%H:%M:%SZ"))
+    updated.text("refreshToken", omp.core.text_or(answer, "refreshToken", omp.core.text_or(token.doc, "refreshToken", "")))
+    save_private(token.path, omp.core.Obj.encode(move updated))
+    .Some(access)
+}
+
+/// Replaces the file in one step, readable by its owner only. If it cannot be written the token still serves this run.
+priv fn save_private(path: str, text: str) needs { std.sys.Fs } {
+    let temp = "$path.omp.tmp"
+    let written: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.Truncate, 384)?
+        defer { std.sys.Fs.close(move fd) ?? () }
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    }
+    if written.is_err() || (try std.sys.Fs.rename(temp, path)).is_err() { std.sys.Fs.remove(temp) ?? () }
+}
