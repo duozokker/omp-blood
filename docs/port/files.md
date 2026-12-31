@@ -612,41 +612,195 @@
 - [ ] FILE-456 (P2) A command's file changes are found by comparing text before and after: files up to 4 MiB, 1,024 files, 32 MiB per command; temporary files that were created and removed are not reported. crates/vfs/src/changes.rs:1, crates/vfs/src/changes.rs:41
 - [ ] FILE-457 (P3) Polling is available for file systems without notifications. crates/xfs/src/watch/poll.rs:1
 
+### Internal URLs: addressing
+
+- [ ] FILE-458 (P1) `read`, `write`, `grep`, `glob`, `edit` and shell commands accept `scheme://…` addresses besides paths; the scheme is case-insensitive, one-letter schemes (drive letters) and names with dots are not schemes. packages/coding-agent/src/internal-urls/parse.ts:36
+- [ ] FILE-459 (P1) An unknown scheme answers "Unknown protocol: x://" and a second line "Supported: …" with every registered scheme. packages/coding-agent/src/internal-urls/router.ts:523
+- [ ] FILE-460 (P1) Writing to a scheme without a write handler answers "x:// URLs are read-only for write; use the protocol-specific tool for mutations." packages/coding-agent/src/internal-urls/router.ts:543
+- [ ] FILE-461 (P1) A trailing line selector (`:10-20`, `:raw`) is split off only for schemes that declare line selectors; `mcp://` takes the whole text as the address. packages/coding-agent/src/internal-urls/router.ts:291, packages/coding-agent/src/internal-urls/mcp-protocol.ts:242
+- [ ] FILE-462 (P1) A tool that addresses whole files refuses a selector: "<tool> does not accept the trailing selector ":N" — it addresses a whole file. Remove ":N", or if the filename truly ends with it, percent-encode the ":" as %3A." packages/coding-agent/src/internal-urls/router.ts:292
+- [ ] FILE-463 (P1) The system prompt lists only the schemes usable in this session (for example `ssh://` only when `ssh` is installed, `issue://` and `pr://` only when `gh` is available), each with its own short text. packages/coding-agent/src/internal-urls/router.ts:461, packages/coding-agent/src/internal-urls/ssh-protocol.ts:416, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:489
+- [ ] FILE-464 (P1) `..` in a file-backed address is refused: "Path traversal (..) is not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:73
+- [ ] FILE-465 (P1) A symbolic link that leads out of the scheme's root is refused: "x:// URL escapes x root: …", for reading and for creating. packages/coding-agent/src/internal-urls/filesystem-resource.ts:88
+- [ ] FILE-466 (P2) The host part keeps its upper and lower case and is percent-decoded. packages/coding-agent/src/internal-urls/parse.ts:92
+- [ ] FILE-467 (P2) A selector on a device address (`proc://`, …) is refused with the text "…on a device URL. Remove it." packages/coding-agent/src/internal-urls/router.ts:289
+- [ ] FILE-468 (P2) An action that needs a real file on an address without one answers "Cannot <action> x:// URL: no local file backs <url>. Use `read <url>` to inspect it." packages/coding-agent/src/internal-urls/router.ts:352
+- [ ] FILE-469 (P2) `local:/x` with one slash and `<cwd>/local://x` are understood as `local://x`. packages/coding-agent/src/internal-urls/router.ts:216
+- [ ] FILE-470 (P2) A scheme without a handler that an MCP server offers as a resource address is read through that server; `file`, `http` and `https` never are. packages/coding-agent/src/internal-urls/router.ts:480
+- [ ] FILE-471 (P2) A shell command that mentions addresses needs the highest read permission among their schemes (`ssh://` reads count as exec). packages/coding-agent/src/internal-urls/router.ts:449, packages/coding-agent/src/internal-urls/ssh-protocol.ts:357
+- [ ] FILE-472 (P2) Path parts in file-backed addresses may not be absolute: "Absolute paths are not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:63
+- [ ] FILE-473 (P2) Creating a file through a symlink loop, through a file used as a folder, or through a dangling symlink is refused with its own message. packages/coding-agent/src/internal-urls/filesystem-resource.ts:171, packages/coding-agent/src/internal-urls/filesystem-resource.ts:173, packages/coding-agent/src/internal-urls/filesystem-resource.ts:183
+- [ ] FILE-474 (P2) Built-in shell commands see addresses as files and report normal errors: EINVAL, EISDIR, EBADF, ENOTSUP, EXDEV, ENOTDIR, ELOOP. packages/coding-agent/src/internal-urls/url-filesystem.ts:94
+- [ ] FILE-475 (P2) Typing an address in the prompt completes per scheme (skills, agents, hosts, local files, …) with a description each. packages/coding-agent/src/internal-urls/router.ts:263, packages/coding-agent/src/internal-urls/skill-protocol.ts:402
+
+### local:// artifacts
+
+- [ ] FILE-476 (P1) `local://<name>` is a file in the session's shared artifact folder; subagents of the session see the same files. Reading and writing need only the read permission. packages/coding-agent/src/internal-urls/local-protocol.ts:338
+- [ ] FILE-477 (P1) Bare `local://` lists "# Local" with "Root: …" and "N files available:" as links, newest first; an empty folder shows "(empty)". packages/coding-agent/src/internal-urls/local-protocol.ts:172, packages/coding-agent/src/internal-urls/local-protocol.ts:259
+- [ ] FILE-478 (P1) A missing file answers "Local file not found: <url>". packages/coding-agent/src/internal-urls/local-protocol.ts:375
+- [ ] FILE-479 (P1) `local://<N>.log` opens a spilled tool output and is paged with `:N-M` or `:raw:N-M`; its long lines are not cut. packages/coding-agent/src/internal-urls/local-protocol.ts:78
+- [ ] FILE-480 (P2) The list carries the note "Use write path local://<file> to persist large intermediate artifacts across turns." packages/coding-agent/src/internal-urls/local-protocol.ts:338
+- [ ] FILE-481 (P2) A binary or non-UTF-8 file and a text over 1 MiB each give a message naming the type or size instead of content. packages/coding-agent/src/internal-urls/local-protocol.ts:66, packages/coding-agent/src/internal-urls/local-protocol.ts:124
+- [ ] FILE-482 (P2) Without a session the answer is "No session - local:// unavailable". packages/coding-agent/src/internal-urls/local-protocol.ts:508
+- [ ] FILE-483 (P2) A bad percent escape is reported as invalid URL encoding. packages/coding-agent/src/internal-urls/local-protocol.ts:216
+- [ ] FILE-484 (P2) Forking or resuming into another session copies the artifacts along. packages/coding-agent/src/internal-urls/local-protocol.ts:271
+
+### agent:// messages and outputs
+
+- [ ] FILE-485 (P1) `agent://<id>` shows a finished agent's output; for a running agent it shows status and progress instead. packages/coding-agent/src/internal-urls/agent-protocol.ts:223, packages/coding-agent/src/internal-urls/agent-protocol.ts:633
+- [ ] FILE-486 (P1) Writing to `agent://<id>` sends that agent a message; empty content answers "agent:// messages require non-empty content." packages/coding-agent/src/internal-urls/agent-protocol.ts:456
+- [ ] FILE-487 (P1) A message to an agent that has not started answers "Queued for X (not started yet; delivered when it starts)." packages/coding-agent/src/internal-urls/agent-protocol.ts:468
+- [ ] FILE-488 (P1) An unknown id answers "Not found: X" with "Did you mean: …" for close ids, else "List agents with history://". packages/coding-agent/src/internal-urls/agent-protocol.ts:223
+- [ ] FILE-489 (P2) `agent://<id>/<path>` picks a value out of JSON output by key or array index; a miss adds the note "JSON path not found", other output answers "Output X is not valid JSON: …". packages/coding-agent/src/internal-urls/agent-protocol.ts:688, packages/coding-agent/src/internal-urls/agent-protocol.ts:668
+- [ ] FILE-490 (P2) An output replaced by a later run is shown under a banner that says so. packages/coding-agent/src/internal-urls/agent-protocol.ts:637
+- [ ] FILE-491 (P2) `agent://parent` is the caller's parent agent. packages/coding-agent/src/internal-urls/agent-protocol.ts:277
+- [ ] FILE-492 (P2) `agent://all` can only be written and reaches every agent. packages/coding-agent/src/internal-urls/agent-protocol.ts:492
+- [ ] FILE-493 (P2) `agent://peers` lists other running omp instances (`?all`, `?json`); `agent://<pid>/<id>` addresses an agent in one of them. packages/coding-agent/src/internal-urls/agent-protocol.ts:513
+- [ ] FILE-494 (P2) Writing `agent://<id>/model` or `/effort` changes model or effort, only for the caller itself or its direct child. packages/coding-agent/src/internal-urls/agent-protocol.ts:296, packages/coding-agent/src/internal-urls/agent-protocol.ts:421
+- [ ] FILE-495 (P2) In plan mode those two writes are refused. packages/coding-agent/src/internal-urls/agent-protocol.ts:426
+
+### proc:// jobs and services
+
+- [ ] FILE-496 (P1) Bare `proc://` lists background jobs, agents and services, or "No background jobs or services." packages/coding-agent/src/internal-urls/proc-protocol.ts:404
+- [ ] FILE-497 (P1) `proc://<id>` shows status and output of one job; unknown: "Background job or service not found: X". packages/coding-agent/src/internal-urls/proc-protocol.ts:461
+- [ ] FILE-498 (P1) Writing `proc://<id>/kill` with empty content cancels a job or agent and stops a service ("Stopped …"). packages/coding-agent/src/internal-urls/proc-protocol.ts:504
+- [ ] FILE-499 (P2) Writing text to `proc://<service>` goes to its stdin ("Sent input to …"); empty content is Enter. Jobs take no input. packages/coding-agent/src/internal-urls/proc-protocol.ts:523
+- [ ] FILE-500 (P2) `proc://<id>/streams` lists a shell job's pipes and redirected files, `/streams/<n>` reads what stream n carried so far. packages/coding-agent/src/prompts/internal-urls/proc-reference.md:1
+- [ ] FILE-501 (P2) Writing `proc://<service>/mode` sets `persist`, `session` or `detached`; anything else: "Service mode must be persist, session, or detached". packages/coding-agent/src/internal-urls/proc-protocol.ts:512
+- [ ] FILE-502 (P2) Reading `/kill` or `/mode` is an error that says nothing was done. packages/coding-agent/src/internal-urls/proc-protocol.ts:85
+- [ ] FILE-503 (P2) An id that fits several entries is reported as ambiguous; an evicted finished job gets its own explanation. packages/coding-agent/src/internal-urls/proc-protocol.ts:412, packages/coding-agent/src/internal-urls/proc-protocol.ts:458
+
+### cfg:// settings
+
+- [ ] FILE-504 (P1) Bare `cfg://` prints the settings tree with choices, default and the first sentence of each description as comments; secrets are redacted. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
+- [ ] FILE-505 (P2) `cfg://<key>` shows type, default, source, current values and the description. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
+- [ ] FILE-506 (P2) An unknown key answers "Unknown setting: X…" with close names and "Read cfg:// for the full tree." packages/coding-agent/src/internal-urls/cfg-protocol.ts:219
+- [ ] FILE-507 (P2) Writing `cfg://<key>` changes the setting for this session, `cfg://<key>/save` for good. packages/coding-agent/src/internal-urls/cfg-protocol.ts:379
+- [ ] FILE-508 (P2) Every write needs the user's approval and works only in a top-level interactive session; no answer in time is reported as a timeout. packages/coding-agent/src/internal-urls/cfg-protocol.ts:385, packages/coding-agent/src/internal-urls/cfg-protocol.ts:543
+- [ ] FILE-509 (P2) Writing a whole namespace is refused; a record setting takes a JSON patch in which null removes a key. packages/coding-agent/src/internal-urls/cfg-protocol.ts:436, packages/coding-agent/src/internal-urls/cfg-protocol.ts:165
+- [ ] FILE-510 (P2) The result says unchanged, declined or applied, and warns when an environment variable hides the new value. packages/coding-agent/src/internal-urls/cfg-protocol.ts:501
+
+### skill://, rule://, omp://, help://
+
+- [ ] FILE-511 (P1) `skill://<name>` returns the skill's main file, `skill://<name>/<path>` a file in its folder, a folder path its listing. packages/coding-agent/src/internal-urls/skill-protocol.ts:112, packages/coding-agent/src/internal-urls/skill-protocol.ts:281
+- [ ] FILE-512 (P1) Skill texts are returned whole, never cut by the read limits. packages/coding-agent/src/internal-urls/skill-protocol.ts:315
+- [ ] FILE-513 (P1) Unknown skill: "Unknown skill: X" and "Available: a, b" (or "none"). packages/coding-agent/src/internal-urls/skill-protocol.ts:93
+- [ ] FILE-514 (P2) No name: "skill:// URL requires a skill name: skill://<name>". packages/coding-agent/src/internal-urls/skill-protocol.ts:74
+- [ ] FILE-515 (P2) A namespaced skill `<ns>/<name>` is matched before a skill called `<ns>` with a path. packages/coding-agent/src/internal-urls/skill-protocol.ts:85
+- [ ] FILE-516 (P2) A missing file answers "File not found: <path>"; a path out of the folder "Path traversal is not allowed"; a link out "skill:// path resolves outside the plugin root: …" (or "skill root"). packages/coding-agent/src/internal-urls/skill-protocol.ts:279, packages/coding-agent/src/internal-urls/skill-protocol.ts:120, packages/coding-agent/src/internal-urls/skill-protocol.ts:133
+- [ ] FILE-517 (P2) A skill added, moved or replaced on disk during the session is found by looking again before the error is given. packages/coding-agent/src/internal-urls/skill-protocol.ts:228, packages/coding-agent/src/internal-urls/skill-protocol.ts:265
+- [ ] FILE-518 (P2) In Markdown files of a plugin skill the plugin-root placeholder is replaced by the real folder. packages/coding-agent/src/internal-urls/skill-protocol.ts:293
+- [ ] FILE-519 (P2) An unknown skill name is also looked up as an exact MCP resource, with a bounded wait for servers still starting. packages/coding-agent/src/internal-urls/skill-protocol.ts:355
+- [ ] FILE-520 (P2) `rule://<name>` returns a rule; unknown: "Unknown rule: X" and "Available: …". packages/coding-agent/src/internal-urls/rule-protocol.ts:37
+- [ ] FILE-521 (P2) `omp://` lists the built-in documentation, `omp://<file>` shows one; unknown: "Documentation file not found: X". packages/coding-agent/src/internal-urls/omp-protocol.ts:145
+- [ ] FILE-522 (P2) `help://<tool>` and `help://<tool>/<topic>` show the long help of a tool; unknown names give an error with the valid ones. packages/coding-agent/src/internal-urls/help-protocol.ts:37
+
+### history:// and session:// transcripts
+
+- [ ] FILE-523 (P1) `history://<id>` shows an agent's transcript in Markdown, numbered by user turn: full user and agent text, one line per tool call, no thinking, no results. packages/coding-agent/src/internal-urls/history-protocol.ts:813
+- [ ] FILE-524 (P1) Bare `history://` is a table "id, status, kind, parent, last activity" headed "# Agents", then "Read a transcript with `read history://<id>`."; empty: "No agents registered." packages/coding-agent/src/internal-urls/history-protocol.ts:901
+- [ ] FILE-525 (P2) Ids match exactly first, then without regard to case; unknown: "Unknown agent: X", "Known agents: …", "List all with history://". packages/coding-agent/src/internal-urls/history-protocol.ts:697, packages/coding-agent/src/internal-urls/history-protocol.ts:784
+- [ ] FILE-526 (P2) Transcripts on disk without a live agent are listed as "on disk" and can be read; advisors are never listed. packages/coding-agent/src/internal-urls/history-protocol.ts:898, packages/coding-agent/src/internal-urls/history-protocol.ts:683
+- [ ] FILE-527 (P2) `?detail=` takes one level, `kind:level` pairs, or both (`brief,user:full`); anything else gives an error that lists levels and kinds. packages/coding-agent/src/internal-urls/history-protocol.ts:183
+- [ ] FILE-528 (P2) `?budget=N` compacts the transcript to N characters; too small or not a number: "history:// budget must be a whole number of characters, at least …". packages/coding-agent/src/internal-urls/history-protocol.ts:190
+- [ ] FILE-529 (P2) `?turns=` takes a turn or a range, negative from the end; else "history:// turns takes a turn or a range like 3,5 or -3,-1; got …". packages/coding-agent/src/internal-urls/history-protocol.ts:198
+- [ ] FILE-530 (P2) A running agent without a file shows "No transcript has been written yet." and "Started Ns ago." packages/coding-agent/src/internal-urls/history-protocol.ts:798
+- [ ] FILE-531 (P2) An agent whose session is gone answers "Agent X has no transcript: session is gone and no session file was retained". packages/coding-agent/src/internal-urls/history-protocol.ts:810
+- [ ] FILE-532 (P2) `history://current/full` shows the caller's own uncompacted branch, only with `compaction.experimentalContextManagement`; else an error naming that setting. packages/coding-agent/src/internal-urls/history-protocol.ts:705
+- [ ] FILE-533 (P2) Bare `session://` lists this project's recent sessions, `session://<id>` (a unique start is enough) shows one, with the same query options; unknown and ambiguous ids are errors. packages/coding-agent/src/internal-urls/session-protocol.ts:93, packages/coding-agent/src/internal-urls/session-protocol.ts:102
+- [ ] FILE-534 (P3) `history://current/archive` shows the SnapCompact archive or "…: no SnapCompact archive on the caller's own live session". packages/coding-agent/src/internal-urls/history-protocol.ts:745
+
+### mcp://
+
+- [ ] FILE-535 (P1) `mcp://<uri>` reads a resource from the connected server that offers it and notes "MCP server: <name>". packages/coding-agent/src/internal-urls/mcp-protocol.ts:220
+- [ ] FILE-536 (P1) Bare `mcp://` lists resources and templates of all servers under "MCP resources (read one with mcp://<uri>; fill a template's {placeholders} first):", or "(none)". packages/coding-agent/src/internal-urls/mcp-protocol.ts:141
+- [ ] FILE-537 (P2) An exact address wins; else the template with the most literal characters, then fewest placeholders, then server order. packages/coding-agent/src/internal-urls/mcp-protocol.ts:80
+- [ ] FILE-538 (P2) If nothing matches, servers still connecting are awaited once before the error 'No MCP server has resource "X".' with the available list. packages/coding-agent/src/internal-urls/mcp-protocol.ts:127, packages/coding-agent/src/internal-urls/mcp-protocol.ts:271
+- [ ] FILE-539 (P2) Several text parts are joined with "---" lines; binary parts show "[Binary content: <type>, base64 length N]"; a single binary part is decoded like a file; nothing: "(empty resource)". packages/coding-agent/src/internal-urls/mcp-protocol.ts:210, packages/coding-agent/src/internal-urls/mcp-protocol.ts:195
+- [ ] FILE-540 (P2) Failures: "MCP resource read error: …", 'Server "X" returned no content for "Y".', "No MCP manager available. MCP servers may not be configured.", "This agent has no MCP servers (`mcp: none`)." packages/coding-agent/src/internal-urls/mcp-protocol.ts:186, packages/coding-agent/src/internal-urls/mcp-protocol.ts:190, packages/coding-agent/src/internal-urls/mcp-protocol.ts:263, packages/coding-agent/src/internal-urls/mcp-protocol.ts:257
+
+### memory:// and attachment://
+
+- [ ] FILE-541 (P2) `memory://root` shows the project's memory summary, `memory://root/<path>` a file below it, `memory://<id>` one memory. packages/coding-agent/src/internal-urls/memory-protocol.ts:80
+- [ ] FILE-542 (P2) Missing: "Memory file not found…"; an unknown namespace names the valid ones; with the hindsight backend a text points to its own tools. packages/coding-agent/src/internal-urls/memory-protocol.ts:470, packages/coding-agent/src/internal-urls/memory-protocol.ts:80, packages/coding-agent/src/internal-urls/memory-protocol.ts:407
+- [ ] FILE-543 (P2) `attachment://<N>` is the Nth image the user attached and can be read again later. packages/coding-agent/src/internal-urls/attachment-protocol.ts:29
+
+### git://
+
+- [ ] FILE-544 (P2) Bare `git://` shows HEAD, working tree counts, operation in progress, local branches (at most 20, the current one always included), worktrees when more than one, tags and recent commits; cut lists end with "… (+N more)". packages/coding-agent/src/internal-urls/git-protocol.ts:360, packages/coding-agent/src/internal-urls/git-protocol.ts:396
+- [ ] FILE-545 (P2) `git://status` groups files as Unmerged, Staged, Unstaged, Untracked and shows ahead/behind; `?untracked=no|normal|all`, repeatable `?path=`. packages/coding-agent/src/prompts/internal-urls/git-reference.md:3
+- [ ] FILE-546 (P2) `git://log[/<rev>|<a..b>]` lists commits; `?limit=` 1 to 200, default 30, `?path=`, `?grep=`. packages/coding-agent/src/prompts/internal-urls/git-reference.md:4
+- [ ] FILE-547 (P2) `git://diff` with `/staged`, `/unstaged`, `<base>`, `<a..b>` or `<a...b>` (merge base) prints "Files changed: N (+A -R)", per-file counts and the patch; `?stat=1` leaves the patch out. packages/coding-agent/src/internal-urls/git-protocol.ts:309, packages/coding-agent/src/prompts/internal-urls/git-reference.md:5
+- [ ] FILE-548 (P2) A patch above 64 KiB goes to `local://<N>.log`: "Full patch (<size>, N lines) saved to `…`."; without a session only the counts and "[Patch exceeds 64 KiB; stats only. Append ?path=<path> to scope.]". packages/coding-agent/src/internal-urls/git-protocol.ts:488, packages/coding-agent/src/internal-urls/git-protocol.ts:505
+- [ ] FILE-549 (P2) Above 64 MiB: "[Patch exceeds 64 MiB; stats only.]"; huge files are listed as "(skipped: exceeds diff input limit)", binary ones as "(binary)". packages/coding-agent/src/internal-urls/git-protocol.ts:520, packages/coding-agent/src/internal-urls/git-protocol.ts:298
+- [ ] FILE-550 (P2) `git://commit/<rev>` shows sha, author, date, parents, message, counts and patch; a bad revision: "Git commit 'X' could not be resolved: …". packages/coding-agent/src/internal-urls/git-protocol.ts:313, packages/coding-agent/src/internal-urls/git-protocol.ts:560
+- [ ] FILE-551 (P2) `git://branch/<name>` shows tip, ahead/behind against the default branch and recent commits; `git://tag/<name>` the target commit and other tags on it. packages/coding-agent/src/prompts/internal-urls/git-reference.md:7
+- [ ] FILE-552 (P2) `git://show/<rev>:<path>` reads a file or folder of a revision without checkout; line and JSON selectors, images and PDFs work as for local files. packages/coding-agent/src/prompts/internal-urls/git-reference.md:9
+
+### issue://, pr://, mr://
+
+- [ ] FILE-553 (P2) `issue://<N>` and `pr://<N>` show an item of the current repository with comments (`?comments=0` or `false` without); `<owner>/<repo>/<N>` and a leading host address others. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:235, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:162
+- [ ] FILE-554 (P2) Bare or `<owner>/<repo>` lists items: `state` (default `open`), `limit` (default 30, capped at 100), `author`, `label`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:77, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:107
+- [ ] FILE-555 (P2) List errors: "Unsupported pr:// list parameter 'X'. Supported: …" (paging words add that lists do not paginate), "Invalid pr:// list state 'X'. Expected one of: …", "Invalid pr:// list limit 'X'. Expected a positive integer (max 100)." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:95, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:105, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:115
+- [ ] FILE-556 (P2) A cut list ends with "More than N matches; list truncated." and how to narrow; no match prints "_No matches._". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:382
+- [ ] FILE-557 (P2) `merged` is a valid state only for pull requests. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:100
+- [ ] FILE-558 (P2) `pr://<N>/diff` lists changed files, `/diff/<i>` one file (from 1), `/diff/all` everything; `?at=<generation>` pins a cached snapshot, an expired one is an error that says to run /review again. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:244, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:439
+- [ ] FILE-559 (P2) Items come from a cache with a note on their age; if the refresh fails the text starts with "> WARNING: Live GitHub refresh failed; this pr content is cached and may be stale." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:424
+- [ ] FILE-560 (P2) Failures are prefixed "issue:// resolution failed: …", "pr:// listing failed: …", "pr:// diff resolution failed: …"; without a default repository the text says to use `<owner>/<repo>`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:533, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:555, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:287
+- [ ] FILE-561 (P2) `mr://` does the same for GitLab, also with `?reviewer=`, `?source_branch=` on lists and `?comments=0&unresolved=1` on one item. packages/coding-agent/src/prompts/internal-urls/mr-reference.md:1
+
+### ssh://
+
+- [ ] FILE-562 (P2) `ssh://host/<path>` reads a remote UTF-8 text up to 1 MiB, lists a folder, and `write` replaces a file; both need the exec permission. packages/coding-agent/src/internal-urls/ssh-protocol.ts:357, packages/coding-agent/src/internal-urls/ssh-protocol.ts:463
+- [ ] FILE-563 (P2) Bare `ssh://` lists hosts from `ssh.json` and `~/.ssh/config` with address and description; none: "No SSH hosts are configured. …". packages/coding-agent/src/internal-urls/ssh-protocol.ts:190
+- [ ] FILE-564 (P2) `/~/x` is below the remote home; `/~user` is refused; a query, a fragment or a missing path each give an error that says how to encode it. packages/coding-agent/src/internal-urls/ssh-protocol.ts:101, packages/coding-agent/src/internal-urls/ssh-protocol.ts:77, packages/coding-agent/src/internal-urls/ssh-protocol.ts:97
+- [ ] FILE-565 (P2) Refused with their own texts: a password in the address, port 0, empty port, empty user, malformed authority. packages/coding-agent/src/internal-urls/ssh-protocol.ts:243, packages/coding-agent/src/internal-urls/ssh-protocol.ts:251, packages/coding-agent/src/internal-urls/ssh-protocol.ts:269, packages/coding-agent/src/internal-urls/ssh-protocol.ts:287
+- [ ] FILE-566 (P2) User or port may not be overridden for a configured host that sets its own connection data. packages/coding-agent/src/internal-urls/ssh-protocol.ts:312
+- [ ] FILE-567 (P2) Binary files, devices and files above 1 MiB are refused with a hint to `bash` or sshfs. packages/coding-agent/src/internal-urls/ssh-protocol.ts:454, packages/coding-agent/src/internal-urls/ssh-protocol.ts:469
+- [ ] FILE-568 (P2) `edit` changes existing remote files only: symbolic links, folders and special files are refused, and a file changed since it was fetched is a conflict, checked by checksum. packages/coding-agent/src/internal-urls/ssh-protocol.ts:160, packages/coding-agent/src/internal-urls/ssh-protocol.ts:167
+
+### vault:// and security://
+
+- [ ] FILE-569 (P3) `vault://` lists Obsidian vaults, `vault://<vault>` shows one, `vault://_/<path>` is the active vault; files can be read, written and edited. Off unless `vault.enabled`. packages/coding-agent/src/internal-urls/vault-protocol.ts:206, packages/coding-agent/src/internal-urls/vault-protocol.ts:623
+- [ ] FILE-570 (P3) `?op=` runs a query on a file (outline, backlinks, links, tags, properties, tasks, wordcount, history, base) or on the vault (search, daily, daily-path, tags, tag, tasks, orphans, unresolved, deadends, bases, bookmarks, recents, templates, aliases, properties, property). packages/coding-agent/src/internal-urls/vault-protocol.ts:449, packages/coding-agent/src/internal-urls/vault-protocol.ts:64
+- [ ] FILE-571 (P3) An unknown query answers "Unsupported vault:// file op: X" or "Unsupported vault:// vault op: X"; a cancelled one "obsidian command cancelled". packages/coding-agent/src/internal-urls/vault-protocol.ts:189, packages/coding-agent/src/internal-urls/vault-protocol.ts:235
+- [ ] FILE-572 (P3) `security://scans/…` shows stored security scans, their findings and reports, read-only. packages/coding-agent/src/internal-urls/security-protocol.ts:131
+
 ### approval: modes and policies
 
-- [ ] FILE-458 (P1) `tools.approvalMode` is `yolo` by default; the others are `write`, `always-ask` and `always-ask-cached`; an unknown value counts as `yolo`, a call without settings as `always-ask`. packages/coding-agent/src/tools/settings.ts:451, packages/coding-agent/src/tools/approval.ts:117
-- [ ] FILE-459 (P1) Each call has a tier read, write or exec; `yolo` runs all, `write` runs read and write, `always-ask` runs only read without asking. packages/coding-agent/src/tools/approval.ts:213, packages/coding-agent/src/tools/approval.ts:547
-- [ ] FILE-460 (P1) `--auto-approve` style contexts force `yolo` but still honour `deny` entries of `tools.approval`. packages/coding-agent/src/tools/approval.ts:117, packages/coding-agent/src/tools/approval.ts:484
-- [ ] FILE-461 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
-- [ ] FILE-462 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
-- [ ] FILE-463 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
-- [ ] FILE-464 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
-- [ ] FILE-465 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
+- [ ] FILE-573 (P1) `tools.approvalMode` is `yolo` by default; the others are `write`, `always-ask` and `always-ask-cached`; an unknown value counts as `yolo`, a call without settings as `always-ask`. packages/coding-agent/src/tools/settings.ts:451, packages/coding-agent/src/tools/approval.ts:117
+- [ ] FILE-574 (P1) Each call has a tier read, write or exec; `yolo` runs all, `write` runs read and write, `always-ask` runs only read without asking. packages/coding-agent/src/tools/approval.ts:213, packages/coding-agent/src/tools/approval.ts:547
+- [ ] FILE-575 (P1) `--auto-approve` style contexts force `yolo` but still honour `deny` entries of `tools.approval`. packages/coding-agent/src/tools/approval.ts:117, packages/coding-agent/src/tools/approval.ts:484
+- [ ] FILE-576 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
+- [ ] FILE-577 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
+- [ ] FILE-578 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
+- [ ] FILE-579 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
+- [ ] FILE-580 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
 
 ### approval: restricted folders
 
-- [ ] FILE-466 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
-- [ ] FILE-467 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
-- [ ] FILE-468 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
-- [ ] FILE-469 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
+- [ ] FILE-581 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
+- [ ] FILE-582 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
+- [ ] FILE-583 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
+- [ ] FILE-584 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
 
 ### approval: remembered answers
 
-- [ ] FILE-470 (P2) In `always-ask-cached` a call runs when all its targets were approved before, by file or folder and for the same or a higher tier; a new target asks with `target not yet approved`; reads without targets run. packages/coding-agent/src/tools/approval.ts:241, packages/coding-agent/src/tools/approval.ts:253
-- [ ] FILE-471 (P2) "Always" answers are kept in `approval-cache.db` in the agent folder, table `grants(key, tool, approved_at)`, key `<tier>\0<path>`; others live until the session ends. packages/coding-agent/src/tools/approval-cache.ts:8, packages/coding-agent/src/tools/approval-cache.ts:20, packages/coding-agent/src/tools/approval-cache.ts:69
-- [ ] FILE-472 (P2) A folder answer covers its direct files only; a recursive search is remembered as its own kind of key. packages/coding-agent/src/tools/approval.ts:229, packages/coding-agent/src/tools/approval-targets.ts:26
-- [ ] FILE-473 (P2) Public web URLs are not asked per target; localhost, private, link-local and shared address ranges and names without a dot are. packages/coding-agent/src/tools/approval-targets.ts:36
-- [ ] FILE-474 (P2) Clearing the approvals empties the database and all sessions of that agent folder. packages/coding-agent/src/tools/approval-cache.ts:153
+- [ ] FILE-585 (P2) In `always-ask-cached` a call runs when all its targets were approved before, by file or folder and for the same or a higher tier; a new target asks with `target not yet approved`; reads without targets run. packages/coding-agent/src/tools/approval.ts:241, packages/coding-agent/src/tools/approval.ts:253
+- [ ] FILE-586 (P2) "Always" answers are kept in `approval-cache.db` in the agent folder, table `grants(key, tool, approved_at)`, key `<tier>\0<path>`; others live until the session ends. packages/coding-agent/src/tools/approval-cache.ts:8, packages/coding-agent/src/tools/approval-cache.ts:20, packages/coding-agent/src/tools/approval-cache.ts:69
+- [ ] FILE-587 (P2) A folder answer covers its direct files only; a recursive search is remembered as its own kind of key. packages/coding-agent/src/tools/approval.ts:229, packages/coding-agent/src/tools/approval-targets.ts:26
+- [ ] FILE-588 (P2) Public web URLs are not asked per target; localhost, private, link-local and shared address ranges and names without a dot are. packages/coding-agent/src/tools/approval-targets.ts:36
+- [ ] FILE-589 (P2) Clearing the approvals empties the database and all sessions of that agent folder. packages/coding-agent/src/tools/approval-cache.ts:153
 
 ### approval: the question
 
-- [ ] FILE-475 (P1) The question reads `Allow tool: <name>`, for MCP tools `Origin: MCP server tool`, then `Reason: …` and the tool's details, else `Arguments:` with the values as indented text. packages/coding-agent/src/tools/approval.ts:761, packages/coding-agent/src/tools/approval.ts:749
-- [ ] FILE-476 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
-- [ ] FILE-477 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143
-- [ ] FILE-478 (P2) Grant labels: `Approve Directory: <path>`, `Always Approve Directory: <path>`, `Approve File`, `Always Approve File`, or `Approve`/`Always Approve` when the target is no file. packages/coding-agent/src/tools/approval.ts:894
-- [ ] FILE-479 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
-- [ ] FILE-480 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
-- [ ] FILE-481 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
-- [ ] FILE-482 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
-- [ ] FILE-483 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
-- [ ] FILE-484 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
+- [ ] FILE-590 (P1) The question reads `Allow tool: <name>`, for MCP tools `Origin: MCP server tool`, then `Reason: …` and the tool's details, else `Arguments:` with the values as indented text. packages/coding-agent/src/tools/approval.ts:761, packages/coding-agent/src/tools/approval.ts:749
+- [ ] FILE-591 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
+- [ ] FILE-592 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143
+- [ ] FILE-593 (P2) Grant labels: `Approve Directory: <path>`, `Always Approve Directory: <path>`, `Approve File`, `Always Approve File`, or `Approve`/`Always Approve` when the target is no file. packages/coding-agent/src/tools/approval.ts:894
+- [ ] FILE-594 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
+- [ ] FILE-595 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
+- [ ] FILE-596 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
+- [ ] FILE-597 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
+- [ ] FILE-598 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
+- [ ] FILE-599 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
