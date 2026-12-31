@@ -1,0 +1,190 @@
+/// The engine behind upstream's declared logins: values with environment overrides, templates, token requests, and how an answer becomes a login.
+namespace omp.auth
+
+/// `Date`'s last instant: a login that never runs out.
+priv const NEVER: i64 = 8_640_000_000_000_000
+
+/// Names in `{braces}` and what they stand for.
+priv struct Vars { of: Vec<(str, str)> }
+
+priv fn var_of(v: Vars, name: str) -> str {
+    for (k, x) in v.of { if k == name { return x.clone() } }
+    ""
+}
+
+/// Unknown names become nothing.
+priv fn filled(v: Vars, text: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let from = rest.find("{") ?? { out.push(rest); return out }
+        out.push(rest[0..from])
+        rest = rest[from..rest.len()].clone()
+        let to = rest.find("}") ?? { out.push(rest); return out }
+        let name = rest[1..to].clone()
+        if name.is_empty() || !std.bytes.of_str(name).all({ b => b == 95 || (b >= 97 && b <= 122) }) {
+            out.push("{")
+            rest = rest[1..rest.len()].clone()
+            continue
+        }
+        out.push(var_of(v, name))
+        rest = rest[to + 1..rest.len()].clone()
+    }
+}
+
+/// A value of a rule: the first variable that is set, else what a hook finds, else the literal.
+priv fn rule_value(v: std.json.Value) -> str needs { std.sys.Env, http.Client } fails { AuthError } {
+    for name in omp.core.items_at(v, "env") {
+        let set = (env(name.as_str() ?? "") ?? "").trim()
+        if !set.is_empty() { return set }
+    }
+    if omp.core.text_at(v, "hook") is .Some(hook) {
+        if hook == "xai-token-endpoint" { return xai_token_endpoint()? }
+        fail AuthError.of("auth rules reference unknown value hook \"$hook\"")
+    }
+    let literal = omp.core.text_or(v, "value", "")
+    if omp.core.text_at(v, "encoding") != .Some("base64") { return literal }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(literal).view_of(), .Standard) ?? return ""
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn rule_value_at(v: std.json.Value, key: str) -> str needs { std.sys.Env, http.Client } fails { AuthError } {
+    match omp.core.at(v, key) { .Some(x) => rule_value(x)?, .None => "" }
+}
+
+priv fn no_slash(url: str) -> str {
+    let out = url.clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// Client id, secret and addresses of the provider's login, which its refresh uses too.
+priv fn client_vars(p: Policy) -> Vars needs { std.sys.Env, http.Client } fails { AuthError } {
+    let .Some(login) = omp.core.at(p.rule, "login") else { return Vars { of: [] } }
+    let of: Vec<(str, str)> = []
+    for (name, key) in [("client_id", "clientId"), ("client_secret", "clientSecret"), ("base", "baseUrl"), ("auth", "authUrl")] {
+        let v = rule_value_at(login, key)?
+        if !v.is_empty() { of.push((name.clone(), if name == "base" || name == "auth" { no_slash(v) } else { v })) }
+    }
+    if omp.core.at(login, "callback") is .Some(back) {
+        let to = rule_value_at(back, "redirectUri")?
+        if to.is_empty() { to = "http://${omp.core.text_or(back, "hostname", "")}:${omp.core.uint_at(back, "port") ?? 0}${omp.core.text_or(back, "path", "")}" }
+        of.push(("redirect_uri", to))
+    }
+    Vars { of }
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Exchange, Refresh, Device }
+
+/// One declared token request. `standard` are the parameters of the grant; the rule may switch them off and adds its own.
+priv fn token_call(provider: str, request: std.json.Value, standard: Vec<(str, str)>, vars: Vars, extra: Vec<(str, str)>, dead: std.json.Value, stage: Stage) -> Answer
+    needs { std.sys.Env, http.Client } fails { AuthError }
+{
+    let url = filled(vars, rule_value_at(request, "url")?)
+    let params = omp.core.Obj.new()
+    if omp.core.flag_at(request, "standard") ?? false { for (k, v) in standard { if !v.is_empty() { params.text(k, v) } } }
+    if omp.core.at(request, "params") is .Some(own) {
+        omp.core.each_field(own) { k, v => match v { .Str(s) => params.text(k, filled(vars, s)), _ => params.put(k, v.clone()) } }
+    }
+    let headers = extra.clone()
+    if omp.core.at(request, "headers") is .Some(own) { omp.core.each_field(own) { k, v => headers.push((k.clone(), filled(vars, v.as_str() ?? ""))) } }
+    let body = omp.core.Obj.done(move params)
+    let send: Send = if omp.core.text_at(request, "body") == .Some("json") { .Json { value: body } } else {
+        let fields: Vec<(str, str)> = []
+        omp.core.each_field(body) { k, v => fields.push((k.clone(), scalar(v))) }
+        .Form { fields }
+    }
+    // Where the rule says which refusals end a grant, everything else leaves it alive.
+    let is_judged = !(dead is .Null)
+    let a = match move (try call(.Post, url, headers, send, omp.core.uint_at(request, "timeoutMs") ?? 30_000)) {
+        .Ok(a) => move a,
+        .Err(e) => {
+            let kept: Option<bool> = if is_judged { .Some(false) } else { .None }
+            fail AuthError { message: if e.code == "timeout" { e.message.clone() } else { "$provider ${e.message}" }, code: e.code.clone(), definitive: kept }
+        },
+    }
+    if is_good(a) || stage == .Device { return a }
+    let code = refusal_code(a.body)
+    let what = if stage == .Refresh { "refresh" } else { "exchange" }
+    let verdict: Option<bool> = if is_judged { .Some(ends_grant(dead, a, code)) } else { .None }
+    fail AuthError { message: "$provider token $what failed: ${a.status} ${omp.core.clip(a.text, 500)}", status: a.status, code, definitive: verdict }
+}
+
+/// The error code of RFC 6749; some servers put it into `error.type`.
+priv fn refusal_code(body: std.json.Value) -> str {
+    match omp.core.at(body, "error") { .Some(.Str(s)) => s.clone(), .Some(e) => omp.core.text_or(e, "type", ""), .None => "" }
+}
+
+priv fn ends_grant(dead: std.json.Value, a: Answer, code: str) -> bool {
+    if (a.status != 400 && a.status != 401) || code.is_empty() { return false }
+    if !omp.core.items_at(dead, "codes").any({ c => (c.as_str() ?? "") == code }) { return false }
+    match omp.core.text_at(dead, "exceptDescription") { .Some(but) => omp.core.text_at(a.body, "error_description") != .Some(but), .None => true }
+}
+
+priv fn mapped(map: std.json.Value, key: str, body: std.json.Value, claims: std.json.Value) -> Option<str> {
+    let .Some(field) = omp.core.at(map, key) else { return .None }
+    if omp.core.text_at(field, "path") is .Some(path) {
+        let v = scalar(dig(body, path))
+        if !v.is_empty() { return .Some(v) }
+    }
+    for claim in omp.core.items_at(field, "claim") {
+        let v = match omp.core.at(claims, claim.as_str() ?? "") { .Some(x) => scalar(x), .None => "" }
+        if !v.is_empty() { return .Some(v) }
+    }
+    omp.core.text_at(field, "literal")
+}
+
+/// When the JWT runs out, less `skew_ms`.
+priv fn jwt_expiry(token: str, skew_ms: i64) -> Option<i64> {
+    match omp.core.at(jwt_claims(token), "exp") { .Some(x) => match number(x) { .Some(s) => .Some(s * 1000 - skew_ms), .None => .None }, .None => .None }
+}
+
+/// The login in a token answer, by the rule's `credential` map. `before` keeps its refresh token if the answer brings none.
+priv fn login_of(provider: str, map: std.json.Value, body: std.json.Value, before: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { AuthError } {
+    let access = mapped(map, "access", body, .Null) ?? fail AuthError.of("$provider token response missing access token: ${omp.core.clip(match body { .Str(s) => s.clone(), _ => body.encode() }, 500)}")
+    let claims = jwt_claims(access)
+    let out = omp.core.Obj.new()
+    out.text("access", access)
+    out.text("refresh", mapped(map, "refresh", body, claims) ?? omp.core.text_or(before, "refresh", ""))
+    out.int("expires", expiry_of(provider, omp.core.at(map, "expires") ?? .Null, body, access)?)
+    for key in ["email", "accountId", "orgId", "orgName", "projectId", "apiEndpoint", "enterpriseUrl", "scope"] { out.text_opt(key, mapped(map, key, body, claims)) }
+    if omp.core.text_at(map, "refreshExpiresIn") is .Some(path) {
+        if number(dig(body, path)) is .Some(s) { out.int("refreshExpires", now_ms().to_i64() + s * 1000) }
+    }
+    omp.core.Obj.done(move out)
+}
+
+priv fn expiry_of(provider: str, rule: std.json.Value, body: std.json.Value, access: str) -> i64 needs { std.sys.Clock } fails { AuthError } {
+    let skew = ms_at(rule, "skewMs") ?? 0
+    let path = omp.core.text_or(rule, "path", "")
+    let now = now_ms().to_i64()
+    match omp.core.text_or(rule, "mode", "") {
+        "never" => return NEVER,
+        "jwt" => return jwt_expiry(access, skew) ?? now + (ms_at(rule, "fallbackMs") ?? 3_600_000),
+        "timestamp" => if (try std.time.parse_rfc3339(scalar(dig(body, path)))) is .Ok(t) { return t.ns / 1_000_000 - skew },
+        _ => {
+            if dig(body, path).is_number() && number(dig(body, path)) is .Some(s) {
+                let from: Option<i64> = match omp.core.text_at(rule, "fromPath") { .Some(p) => number(dig(body, p)), .None => .None }
+                return (match from { .Some(f) => f * 1000, .None => now }) + s * 1000 - skew
+            }
+            if ms_at(rule, "fallbackMs") is .Some(ms) { return now + ms }
+        },
+    }
+    fail AuthError.of("$provider token response missing $path")
+}
+
+/// Fills in whose login it is from the rule's userinfo address. A failure changes nothing.
+priv fn with_userinfo(rule: std.json.Value, login: std.json.Value, vars: Vars, extra: Vec<(str, str)>) -> std.json.Value needs { http.Client } {
+    let .Some(info) = omp.core.at(rule, "userinfo") else { return login.clone() }
+    let headers = extra.clone()
+    headers.push(bearer(omp.core.text_or(login, "access", "")))
+    let .Ok(a) = try call(.Get, filled(vars, omp.core.text_or(info, "url", "")), headers, .None) else { return login.clone() }
+    if !is_good(a) { return login.clone() }
+    let fields: Vec<(str, std.json.Value)> = []
+    for key in ["email", "accountId"] {
+        let v = match omp.core.text_at(info, key) { .Some(path) => scalar(dig(a.body, path)), .None => "" }
+        if !v.is_empty() { fields.push((key.clone(), .Str(v))) }
+    }
+    with_fields(login, fields)
+}
