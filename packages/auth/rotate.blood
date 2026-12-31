@@ -1,0 +1,125 @@
+/// What happens after a provider refused a login: the same one renewed, or another one.
+namespace omp.auth
+
+/// The refused request.
+pub struct Refusal {
+    pub provider: str
+    pub session: str = ""
+    pub model: str = ""
+    /// What it was signed with.
+    pub used: omp.core.Credential
+    pub failure: omp.core.Failure
+    pub message: str
+    /// Whether this login was already renewed for the request.
+    pub is_renewed: bool = false
+}
+
+pub enum Next {
+    /// Send again with this. `is_renewed` goes into the next `Refusal`.
+    Send { credential: omp.core.Credential, is_renewed: bool },
+    /// No other login is free. With `retry_at_ms` one is then; 0 means that nobody knows.
+    Wait { retry_at_ms: i64 },
+}
+
+/// The key for sending a refused request again. A 401 renews the same login once; limits, 403 and refused accounts go to the next one at once.
+/// Callers stop after 64 tries or when they get a token they have already sent, unless it came after a wait.
+pub fn next_credential(r: Refusal) -> Next
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthError }
+{
+    // A concurrency cap is not the login's fault.
+    if r.failure.kind != .Auth && r.failure.kind != .Billing && !is_account_policy(r) { return .Wait { retry_at_ms: 0 } }
+    let .Some(id) = r.used.id else {
+        // A command may print a new key.
+        if r.failure.status == 401 && fixed_key(r.provider, .Config) is .Some(text) && text.starts_with("!") && !r.is_renewed {
+            forget_config_key(text)
+            if config_key(text) is .Some(key) && key != r.used.token.expose() { return .Send { credential: plain(key), is_renewed: true } }
+        }
+        return .Wait { retry_at_ms: 0 }
+    }
+    let was_revoked = r.failure.status == 403 && says(r.message, "oauth token has been revoked")
+    let is_dead = says(r.message, "invalidated oauth token")
+    if r.used.is_oauth && !r.is_renewed && !is_dead && (r.failure.status == 401 || was_revoked) {
+        if find_login(r.provider, id) is .Some(l) {
+            match try renew(l, access_of(r.used)) {
+                .Ok(fresh) if fresh.access() != access_of(r.used) => return .Send { credential: of_login(fresh), is_renewed: true },
+                _ => {},
+            }
+        }
+    }
+    let kind: LoginKind = if r.used.is_oauth { .OAuth } else { .Key }
+    let (scope, wait_ms) = block_for(r)
+    let until = now_ms().to_i64() + wait_ms
+    if is_dead { let _ = Book.disable(id, r.message, .Null, "") } else {
+        Book.block(Block { login: id, provider_key: block_key(r.provider, kind), scope, until_ms: until })
+    }
+    if !r.session.is_empty() && r.failure.kind != .Billing { unpin_login(r.provider, r.session) }
+    let other = free_sibling(r, kind, id)
+    if other == 0 {
+        if let_next(r, id)? is .Some(c) { return .Send { credential: c, is_renewed: false } }
+        return .Wait { retry_at_ms: 0 }
+    }
+    let wait = other - now_ms().to_i64() + 25
+    if wait > 5_000 { return .Wait { retry_at_ms: other } }
+    if r.failure.kind != .Billing && !is_account_policy(r) { return .Wait { retry_at_ms: other } }
+    if wait > 0 { std.tasks.sleep(std.time.millis(wait)) ?? fail AuthError.of("Request was aborted") }
+    match credential_for(r.provider, r.session, r.model)? { .Some(c) => .Send { credential: c, is_renewed: false }, .None => .Wait { retry_at_ms: 0 } }
+}
+
+/// The next login if it is another one than the refused.
+priv fn let_next(r: Refusal, refused: i64) -> Option<omp.core.Credential>
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthError }
+{
+    let .Some(c) = credential_for(r.provider, r.session, r.model)? else { return .None }
+    if c.id == .Some(refused) || c.token.expose() == r.used.token.expose() { .None } else { .Some(c) }
+}
+
+/// 0 when another login of the kind is free or there is none, else when the first of them will be.
+priv fn free_sibling(r: Refusal, kind: LoginKind, refused: i64) -> i64 needs { Book } {
+    let blocks = Book.blocks(block_key(r.provider, kind))
+    let soonest: i64 = 0
+    for l in Book.logins(r.provider, false) {
+        if l.kind != kind || l.id == refused { continue }
+        let until = blocked_until(blocks, l.id, r.model)
+        if until == 0 { return 0 }
+        if soonest == 0 || until < soonest { soonest = until }
+    }
+    soonest
+}
+
+/// The access token inside a key that carries more than it.
+priv fn access_of(c: omp.core.Credential) -> str {
+    let token = "${c.token.expose()}"
+    if token.starts_with("{") { omp.core.text_at(std.json.Value.parse(token) ?? .Null, "token") ?? token } else { token }
+}
+
+priv fn says(text: str, words: str) -> bool { std.text.ascii_lower_str(text).contains(words) }
+
+priv fn is_org_refusal(r: Refusal) -> bool {
+    r.provider == "anthropic" && r.used.is_oauth && (r.failure.status == 0 || r.failure.status == 403)
+        && (says(r.message, "oauth_not_allowed_for_organization") || says(r.message, "oauth authentication is currently not allowed for this organization"))
+}
+
+priv fn is_account_policy(r: Refusal) -> bool {
+    says(r.message, "cyber_policy") || says(r.message, "trusted access for cyber") || is_org_refusal(r) || (r.provider == "anthropic" && r.failure.status == 403 && says(r.message, "permission_error"))
+        || is_model_refusal(r)
+}
+
+/// The account may not use this very model. A refusal that names another model says nothing about the login.
+priv fn is_model_refusal(r: Refusal) -> bool {
+    if r.model.is_empty() { return false }
+    let model = std.text.ascii_lower_str(r.model)
+    if r.provider == "openai-codex" { return says(r.message, "'$model' model is not supported when using codex with a chatgpt account") }
+    r.provider == "anthropic" && r.failure.status == 404 && says(r.message, "not_found_error") && says(r.message, "model: $model")
+}
+
+/// What is blocked and for how long.
+priv fn block_for(r: Refusal) -> (str, i64) {
+    if is_org_refusal(r) { return ("oauth-org-policy", 604_800_000) }
+    if is_model_refusal(r) { return ("model-policy:${r.model}", 60_000) }
+    if is_account_policy(r) { return ("account-policy", 60_000) }
+    if r.failure.kind != .Billing { return ("auth", 60_000) }
+    let wait = match r.failure.retry_after_ms { .Some(ms) => ms.to_i64(), .None => 60_000 }
+    if says(r.message, "limit for this model") { return ("model-limit:${r.model}", wait) }
+    if r.provider == "openai-codex" { return (if r.model.contains("spark") { "spark" } else { "chat" }, wait) }
+    ("", wait)
+}
