@@ -1,0 +1,269 @@
+/// Remote servers: Streamable HTTP, and the older transport with one long event stream.
+namespace omp.mcp
+
+priv const EVENT_MAX: u64 = 268_435_456
+priv const REDIRECTS_MAX: u64 = 5
+priv const ACCEPT: str = "application/json, text/event-stream"
+
+/// The address of a server and what its session has settled. Plain data: every request uses a copy.
+pub struct Remote {
+    pub url: str
+    /// Configured headers, credentials included.
+    pub headers: Vec<(str, str)> = []
+    /// Configured headers go only to the configured origin.
+    pub is_locked: bool = false
+    /// The access token of a signed-in user. It wins over a configured `Authorization`.
+    pub bearer: Option<str> = .None
+    pub session: Option<str> = .None
+    /// The version both sides agreed on, sent with every later request.
+    pub version: Option<str> = .None
+}
+
+/// An event stream that is being read.
+pub linear struct Stream {
+    body: http.BodyHandle
+    parser: http.SseParser
+    chunk: Vec<u8>
+    at: u64
+    seen: u64
+    done: bool
+}
+
+pub fn Stream.of(move body: http.BodyHandle) -> Stream {
+    Stream { body: move body, parser: http.SseParser.new(), chunk: [], at: 0, seen: 0, done: false }
+}
+
+pub fn Stream.next(mut s: Stream) -> Option<http.SseEvent> needs { http.Client } fails { Fault } {
+    loop {
+        match (try s.parser.step(s.chunk.view_of(), mut s.at)) {
+            .Ok(.Some(event)) => {
+                s.seen = 0
+                return .Some(event)
+            },
+            .Ok(.None) => {},
+            .Err(_) => fail malformed("http", "The server sent a broken event stream"),
+        }
+        if s.done { return .None }
+        match (try http.Client.read_body(mut s.body, 65_536)) {
+            .Ok(c) => {
+                s.done = c.done
+                s.chunk = c.data
+                s.at = 0
+                s.seen += s.chunk.len()
+                if s.seen > EVENT_MAX { fail malformed("http", "The server's answer is over $EVENT_MAX bytes") }
+            },
+            .Err(e) => fail client_fault(e, .Receive),
+        }
+    }
+}
+
+pub fn Stream.close(move s: Stream) needs { http.Client } {
+    let Stream { body, .. } = move s
+    http.Client.close_body_quiet(move body)
+}
+
+/// A failure of the HTTP client. Only one before the request went out may be repeated.
+pub fn client_fault(e: http.ClientError, stage: Stage) -> Fault {
+    let kind = match e {
+        .Request { kind, .. } => kind,
+        .Response { status, .. } => return Fault { transport: "http", stage: .Decode, failure: .Malformed, message: "The server's answer could not be read", status: status.to_u64() },
+    }
+    match kind {
+        .Connect { detail } => unsent("Unable to connect. Is the computer able to access the url? ($detail)"),
+        .Dns { host, detail } => unsent("Could not resolve $host: $detail"),
+        .Tls { detail, .. } => unsent("TLS failed: $detail"),
+        .Timeout { phase } if phase is .Connect => unsent("Connecting took too long"),
+        .Timeout { .. } => Fault { transport: "http", stage, failure: .Timeout, message: "The server took too long to answer" },
+        .InvalidUrl { detail } => Fault { transport: "http", stage: .Connect, failure: .Unknown, message: "Invalid URL: $detail" },
+        .InvalidHeader { .. } => Fault { transport: "http", stage: .Connect, failure: .Unknown, message: "A configured header has characters HTTP does not allow" },
+        .Insecure | .PrivateAddress { .. } => Fault { transport: "http", stage: .Connect, failure: .Unknown, message: "This address is not allowed for an MCP server" },
+        .Cancelled => aborted(),
+        .Transport { detail } | .BodyRead { detail } => Fault { transport: "http", stage, failure: .Reset, message: "The socket connection was closed unexpectedly ($detail)" },
+        _ => Fault { transport: "http", stage, failure: .Unknown, message: "The server redirected the request somewhere it may not go" },
+    }
+}
+
+priv fn unsent(why: str) -> Fault { Fault { transport: "http", stage: .Connect, failure: .Connect, message: why.clone(), retryable: true } }
+
+pub fn read_text(mut body: http.BodyHandle) -> str needs { http.Client } fails { Fault } {
+    let bytes: Vec<u8> = []
+    loop {
+        let chunk = match (try http.Client.read_body(mut body, 65_536)) { .Ok(c) => c, .Err(e) => fail client_fault(e, .Receive) }
+        bytes.push_bytes(chunk.data.view_of())
+        if bytes.len() > EVENT_MAX { fail malformed("http", "The server's answer is over $EVENT_MAX bytes") }
+        if chunk.done { break }
+    }
+    std.bytes.to_str(bytes.view_of()) ?? ""
+}
+
+/// Adds headers; one of the same name in any case is replaced, so what omp generates always wins.
+priv fn set_headers(mut list: Vec<(str, str)>, more: Vec<(str, str)>) {
+    for m in more {
+        let kept: Vec<(str, str)> = []
+        for h in list { if !std.text.eq_ignore_ascii_case(h.0, m.0) { kept.push(h.clone()) } }
+        kept.push(m.clone())
+        list = kept
+    }
+}
+
+/// Sends one request and follows redirects. The answer may have any status.
+priv fn Remote.send(r: Remote, method: http.Method, start: str, generated: Vec<(str, str)>, body: Option<str>) -> http.OpenedResponse
+    needs { http.Client } fails { Fault }
+{
+    let url = start.clone()
+    let verb = method
+    let text = body.clone()
+    for _ in 0..REDIRECTS_MAX + 1 {
+        let is_home = is_same_origin(r.url, url)
+        let headers: Vec<(str, str)> = []
+        if is_home || !r.is_locked {
+            for h in r.headers {
+                let is_auth = std.text.eq_ignore_ascii_case(h.0, "authorization")
+                if !std.text.eq_ignore_ascii_case(h.0, "mcp-protocol-version") && (is_home || !is_auth) { headers.push(h.clone()) }
+            }
+        }
+        set_headers(mut headers, generated)
+        if is_home && r.bearer is .Some(token) { set_headers(mut headers, [("Authorization", "Bearer $token")]) }
+        let request = http.ClientRequest.new(verb, url)
+        for h in headers {
+            request = match (try request.with_header(h.0, h.1)) {
+                .Ok(next) => next,
+                .Err(_) => fail Fault { transport: "http", stage: .Connect, failure: .Unknown, message: "The header '${h.0}' has characters HTTP does not allow" },
+            }
+        }
+        // Deadlines belong to the caller; a server may stay silent for as long as its work takes.
+        request = request.with_timeout(http.ClientTimeout { connect_ms: 30_000, headers_ms: 0, total_ms: 0, idle_ms: 0 })
+        if text is .Some(t) { request = request.with_json_body(t) }
+        let opened = match move (try http.Client.open(request)) { .Ok(o) => move o, .Err(e) => fail client_fault(e, .Send) }
+        let status = opened.status
+        let to = opened.header("location")
+        if !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) || to is .None { return move opened }
+        http.OpenedResponse.close_quiet(move opened)
+        if status < 307 && text is .Some(_) {
+            if r.is_locked { fail Fault { transport: "http", stage: .Receive, failure: .Unknown, message: "HTTP $status: server redirected a POST request; refusing to follow" } }
+            verb = .Get
+            text = .None
+        }
+        let .Ok(next) = try std.url.resolve(url, to ?? "") else { break }
+        url = next.href()
+    }
+    fail Fault { transport: "http", stage: .Receive, failure: .Unknown, message: "Too many redirects (> $REDIRECTS_MAX) fetching ${r.url}" }
+}
+
+/// Like `send`, but an answer outside 2xx is a fault.
+pub fn Remote.open(r: Remote, method: http.Method, url: str, generated: Vec<(str, str)>, body: Option<str>) -> http.OpenedResponse
+    needs { http.Client } fails { Fault }
+{
+    let opened = r.send(method, url, generated, body)?
+    if opened.is_ok() { return move opened }
+    let status = opened.status.to_u64()
+    let challenge = opened.header("www-authenticate") ?? ""
+    let auth_server = opened.header("mcp-auth-server") ?? ""
+    let trace_id = traced(opened)
+    let (_, _, rest) = http.OpenedResponse.into_parts(move opened)
+    let said = try read_text(mut rest)
+    http.Client.close_body_quiet(move rest)
+    fail refusal(status, said.ok() ?? "", challenge, auth_server, trace_id)
+}
+
+pub fn traced(o: http.OpenedResponse) -> Option<str> {
+    for name in TRACE_HEADERS { if trace_of(o.header(name) ?? "") is .Some(id) { return .Some(id) } }
+    .None
+}
+
+/// The fault for a status outside 2xx. A JSON-RPC error in the body is the server's own word and wins.
+priv fn refusal(status: u64, body: str, challenge: str, auth_server: str, trace_id: Option<str>) -> Fault {
+    let hints: Vec<str> = []
+    if !challenge.is_empty() { hints.push("WWW-Authenticate: $challenge") }
+    if !auth_server.is_empty() { hints.push("Mcp-Auth-Server: $auth_server") }
+    let suffix = if hints.is_empty() { "" } else { " [${std.text.join(hints, "; ")}]" }
+    let f = Fault {
+        transport: "http", stage: .Receive, failure: .Http, message: "HTTP $status: $body$suffix", status, code: .Some("$status"), trace_id: trace_id.clone()
+        retryable: status == 404 || status == 502 || status == 503, challenge: challenge.clone(), auth_server: auth_server.clone()
+    }
+    if status == 401 || status == 403 { return f }
+    let error = omp.core.at(std.json.Value.parse(body) ?? .Null, "error") ?? .Null
+    let said = rpc_fault("http", error, trace_id)
+    if !(said.failure is .Rpc) { return f }
+    said.status = status
+    said
+}
+
+/// The headers of a request to a server that keeps a session.
+pub fn Remote.session_headers(r: Remote) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("Accept", ACCEPT.clone())]
+    if r.session is .Some(id) { out.push(("Mcp-Session-Id", id.clone())) }
+    if r.version is .Some(v) { out.push(("MCP-Protocol-Version", v.clone())) }
+    out
+}
+
+/// The headers of a request to a server of the stateless revision.
+pub fn Request.standard_headers(q: Request) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in q.headers { out.push(h.clone()) }
+    set_headers(mut out, [("Accept", ACCEPT.clone()), ("MCP-Protocol-Version", MODERN.clone()), ("Mcp-Method", q.method.clone())])
+    let named = match q.method { "tools/call" | "prompts/get" => "name", "resources/read" => "uri", _ => "" }
+    if omp.core.text_at(q.params, named) is .Some(name) { set_headers(mut out, [("Mcp-Name", header_value(name))]) }
+    out
+}
+
+/// A value for an `Mcp-Name` or `Mcp-Param-*` header; what a header cannot carry travels as Base64.
+pub fn header_value(text: str) -> str {
+    let is_plain = !(text.starts_with("=?base64?") && text.ends_with("?="))
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let is_edge = i == 0 || i + 1 == text.len()
+        if b > '~' || (b < ' ' && b != '\t') || (is_edge && (b == ' ' || b == '\t')) { is_plain = false }
+    }
+    if is_plain { text.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)}?=" }
+}
+
+pub fn is_same_origin(a: str, b: str) -> bool {
+    match ((try std.url.parse(a)), (try std.url.parse(b))) { (.Ok(x), .Ok(y)) => x.origin() == y.origin(), _ => false }
+}
+
+priv fn origin_of(url: str) -> str { match (try std.url.parse(url)) { .Ok(x) => x.origin(), .Err(_) => url.clone() } }
+
+/// Posts a message that gets no answer.
+pub fn Remote.post_quiet(r: Remote, url: str, frame: str) needs { http.Client } fails { Fault } {
+    http.OpenedResponse.close_quiet(r.open(.Post, url, r.session_headers(), .Some(frame.clone()))?)
+}
+
+/// Opens the event stream of the older transport and answers it with the address requests go to.
+pub fn Remote.open_events(r: Remote) -> (Stream, str) needs { http.Client } fails { Fault } {
+    let opened = r.open(.Get, r.url, [("Accept", "text/event-stream")], .None)?
+    let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+    let stream = Stream.of(move body)
+    match (try endpoint_of(mut stream, r.url)) {
+        .Ok(url) => (move stream, url),
+        .Err(f) => {
+            Stream.close(move stream)
+            fail f
+        },
+    }
+}
+
+priv fn endpoint_of(mut stream: Stream, base: str) -> str needs { http.Client } fails { Fault } {
+    while stream.next()? is .Some(event) {
+        if event.event != "endpoint" { continue }
+        let .Ok(url) = try std.url.resolve(base, event.data.trim()) else { break }
+        let to = url.href()
+        if is_same_origin(base, to) { return to }
+        fail Fault { transport: "http", stage: .Connect, failure: .Unknown, message: "Legacy SSE endpoint origin mismatch: expected ${origin_of(base)}, received ${origin_of(to)}" }
+    }
+    fail Fault { transport: "http", stage: .Connect, failure: .Unknown, message: "Legacy SSE endpoint event not received" }
+}
+
+test "headers carry plain text as it is and everything else as Base64" {
+    assert header_value("get_x") == "get_x" && header_value("") == ""
+    assert header_value("ä") == "=?base64?w6Q=?=" && header_value(" x") == "=?base64?IHg=?="
+    assert header_value("=?base64?eA==?=") == "=?base64?PT9iYXNlNjQ/ZUE9PT89?="
+}
+
+test "a refusal shows its status and how to sign in; a JSON-RPC error in the body wins" {
+    let f = refusal(401, "no", "Bearer realm=\"x\"", "https://a", .None)
+    assert f.message == "HTTP 401: no [WWW-Authenticate: Bearer realm=\"x\"; Mcp-Auth-Server: https://a]" && !f.retryable
+    assert refusal(503, "", "", "", .None).may_retry()
+    let r = refusal(400, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"old"}}"#, "", "", .None)
+    assert r.rpc_code() == .Some(-32022) && r.status == 400
+}
