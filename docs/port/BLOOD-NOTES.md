@@ -1,0 +1,63 @@
+# Blood 0.0.28: what trips people up here
+
+Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only lists traps this repo already hit.
+
+## Language
+
+- No `import`. `namespace a.b` at the top; name things in full (`omp.core.Message`). `pub`/`priv` on every item.
+- Always `let x`, never `let mut x`. Mark `mut`/`move` at the call site: `f(mut x)`, `f(move x)`. Methods take it unmarked.
+- `priv` methods are file-local. No trait objects, no closures stored in fields: use a `service` with layers, or an enum.
+- Failures: `f()?` passes on, `f() ?? fallback` replaces, `match (try f()) { .Ok(x) => .., .Err(e) => .. }` inspects.
+  `catch { e: Type => }` is a syntax error. `(try f()).ok()` gives an `Option`. There is no `.unwrap()`.
+- Lookups raise `NotFound` instead of returning `Option`: `v.get("k")`, `s.split_once(..)`, `s.find(..)`.
+- Closure parameters state their convention when asked: `opt.map({ move x => .. })`.
+- `[a, b]` is a fixed array. For a `Vec` annotate it (`let v: Vec<T> = [..]`) or call `.to_vec()`.
+- `Option.and_then`/`map` move the option. Match on it or `.clone()` when you need it twice.
+- Several errors in one `fails` row each need their own `catch` arm.
+
+## Text and JSON
+
+- `str` appends with `.push(more)`. `std.bytes.Bytes` has `.push_str`.
+- Lower-case ASCII: `std.text.ascii_lower_str(s)`. Length is `.len()`. Cut with `omp.core.clip(s, n)`.
+- JSON: build with `omp.core.Obj`, read with `omp.core.at`, `text_at`, `text_or`, `uint_at`, `flag_at`, `items_at`.
+  `Value.Object` keeps key order.
+
+## System
+
+- Env: `std.sys.Env.var("NAME")` gives an `Option`. Stdout: `std.sys.Stdio.write_out(text) ?? ()`. Stderr: `eprintln`.
+- HTTP: every layer and function says `needs { http.Client }` and nothing below it (`http.Tls`, `HttpStream` and
+  `std.sys.Net` stay out of product code). `app/` provides `http.Client.Reactor(config)` over AWS-LC, one per trust
+  level, so FFI lives in `app/` only. Read server-sent events with `omp.llm.EventStream`.
+  Tests provide `http.Client.Reactor(..)` with `allow_http` and `allow_private_ips` for a loopback server.
+- WebSocket: `needs { omp.net.Sockets }` (`packages/net`): `open`, `next(mut c, wait_ms)`, `send`, `close`. The app answers
+  it with `Sockets.Live` over AWS-LC, tests with `Sockets.Live` over `tls.Unaudited`. Set `local: true` only for a server the user configured.
+- Keep to three `fork`s in one function. With a fourth, `bl check` and the package's tests pass and the build of the program
+  stops with "UseUninit: reading from an uninitialized or already-moved slot". Give one task two jobs, or split the function.
+  The same message comes from a `fork` in a loop that uses a closure parameter or a layer provided in that function. Put the loop in
+  a function that takes the services with `needs`.
+- Inside a turn never `fork` a block that calls a service. The compiler copies everything the block can reach into one packet,
+  once per use: with the layers of a turn that was over 18,000 entries and more than 48 GB while building. Use
+  `omp.core.beside({ => work }, { => watch })`; it hands the work over as one pointer. Only the build of the program shows it.
+- Core services are `shareable`: they may be called from forked tasks, and their layers may only need shareable
+  services. `std.sys.Env` is not one: read the environment before you build the layer, or use `Env.Snapshot`.
+- `std.tasks.PoolTasks` in a test needs `test_caps: [.Scheduler]` in the manifest.
+- Tests use `std.sys.Clock.Fixed` and `std.tasks.Tasks.Deterministic`; loopback servers live in the test file.
+- One `provide` list is sorted by dependencies: a layer that needs `S` gets `S` with every wrapper of that list around it, also a
+  wrapper written after it. A layer that must see the bare `S` goes into an outer `provide` of its own.
+- A test or `main` must `provide` every service it reaches, also one that has a `default` layer.
+- `Dep.caps` must cover everything the dependency declares, its own dependencies included.
+- A package folder without a `.blood` source makes the whole workspace refuse. Add the manifest and a source together.
+- `bsqlite` has FTS5 and WAL, but no recursive CTE, `json_group_*`, right/full join or `ATTACH`.
+
+## Working fast
+
+- `bl check <package>` first, then `bl test -k <name> <file>`. The compiler reports every error at once: fix them in one pass.
+- Look at how Blood's own packages do it before guessing: `grep` the pinned source under `pkg/` and `std/`.
+
+## Limits of the code generator (learned in the sister port)
+
+- `blood check` does not see refusals of the code generator. Only a test that calls the function, or a full build, does.
+- A layer carries the state fields of every layer below it, once per way it is reached. One call may carry 65,536 and nest 64 deep;
+  beyond that a full build says "[solve] unsupported generics" while `check` is green. So: few layers, each with few `needs`, and
+  toolsets are plain functions (see DECISIONS D3), not layers around layers.
+- `std.sys.Host` and an Env or Stdio test layer go into separate `provide`s.
