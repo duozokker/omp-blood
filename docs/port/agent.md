@@ -381,21 +381,21 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 
 ### System prompt
 
-- [ ] AGENT-278 (P1) The system prompt is an ordered block list: instruction block, eval-prelude guidance, then one trailing `<project-context>` footer (workstation, context files with paths, optional workspace tree/roots, nested repo, completion rules, append text); the Anthropic cache breakpoint precedes the footer. packages/coding-agent/src/system-prompt.ts:1219
-- [ ] AGENT-279 (P1) Default block is system-prompt.md rendered with a Jinja-style template language (if/for/set/slot/filters/`??`) over live tool names, skills, rules, internal URLs, personality, settings flags. packages/coding-agent/src/system-prompt.ts:1191
-- [ ] AGENT-280 (P1) Context files (AGENTS.md, CLAUDE.md, one user + one per directory depth) are included with paths, deduplicated when contained in another; subagents drop AGENTS.md. packages/coding-agent/src/system-prompt.ts:345
-- [ ] AGENT-281 (P1) Skills are listed only when a tool can read `skill://`; `hide: true` skills omitted. packages/coding-agent/src/system-prompt.ts:1077
-- [ ] AGENT-282 (P1) Always-apply rules are injected unless already contained in a context file or prompt; other rules are listed for on-demand reading. packages/coding-agent/src/system-prompt.ts:144
-- [ ] AGENT-283 (P2) Environment block lists OS, CPU/memory limits (cgroup-aware wording) and, with `includeModelInPrompt` (true), the model; `includeWorkspaceTree` false. packages/coding-agent/src/system-prompt.ts:184
-- [ ] AGENT-284 (P2) `SYSTEM.md` (project then user) replaces the instruction block via custom-system-prompt.md, keeping skills, rules, secrets; `--system-prompt` wins over discovery. packages/coding-agent/src/system-prompt.ts:268
-- [ ] AGENT-285 (P2) `SYSTEM_TEMPLATE.md`/`--system-prompt-template` is raw template (CLI file strict; discovered empty/invalid falls back with warning); mutually exclusive with `--system-prompt`; literal beats template in a scope. packages/coding-agent/src/system-prompt.ts:796
-- [ ] AGENT-286 (P2) `systemPromptTemplates` setting maps model patterns to template files, only when no other override. packages/coding-agent/src/system-prompt.ts:821
-- [ ] AGENT-287 (P2) `APPEND_SYSTEM.md`/`--append-system-prompt` adds text (file path or literal, `@` imports) at the footer end; after generated memory/MCP text it goes under `## User Instructions`. packages/coding-agent/src/system-prompt.ts:234
-- [ ] AGENT-288 (P2) `personality` default/friendly/pragmatic/none; `PERSONALITY.md` in the agent dir overrides (empty warns); subagents and print runs use none. packages/coding-agent/src/system-prompt.ts:69
-- [ ] AGENT-289 (P2) model-instructions/*.md place per-model text at a named section. packages/coding-agent/src/system-prompt.ts:1194
+- [x] AGENT-278 (P1) The system prompt is an ordered block list: instruction block, eval-prelude guidance, then one trailing `<project-context>` footer (workstation, context files with paths, optional workspace tree/roots, nested repo, completion rules, append text); the Anthropic cache breakpoint precedes the footer. packages/coding-agent/src/system-prompt.ts:1219
+- [x] AGENT-279 (P1) Default block is system-prompt.md rendered with a Jinja-style template language (if/for/set/slot/filters/`??`) over live tool names, skills, rules, internal URLs, personality, settings flags. packages/coding-agent/src/system-prompt.ts:1191
+- [x] AGENT-280 (P1) Context files (AGENTS.md, CLAUDE.md, one user + one per directory depth) are included with paths, deduplicated when contained in another; subagents drop AGENTS.md. packages/coding-agent/src/system-prompt.ts:345
+- [x] AGENT-281 (P1) Skills are listed only when a tool can read `skill://`; `hide: true` skills omitted. packages/coding-agent/src/system-prompt.ts:1077
+- [x] AGENT-282 (P1) Always-apply rules are injected unless already contained in a context file or prompt; other rules are listed for on-demand reading. packages/coding-agent/src/system-prompt.ts:144
+- [x] AGENT-283 (P2) Environment block lists OS, CPU/memory limits (cgroup-aware wording) and, with `includeModelInPrompt` (true), the model; `includeWorkspaceTree` false. packages/coding-agent/src/system-prompt.ts:184
+- [x] AGENT-284 (P2) `SYSTEM.md` (project then user) replaces the instruction block via custom-system-prompt.md, keeping skills, rules, secrets; `--system-prompt` wins over discovery. packages/coding-agent/src/system-prompt.ts:268
+- [x] AGENT-285 (P2) `SYSTEM_TEMPLATE.md`/`--system-prompt-template` is raw template (CLI file strict; discovered empty/invalid falls back with warning); mutually exclusive with `--system-prompt`; literal beats template in a scope. packages/coding-agent/src/system-prompt.ts:796
+- [x] AGENT-286 (P2) `systemPromptTemplates` setting maps model patterns to template files, only when no other override. packages/coding-agent/src/system-prompt.ts:821
+- [x] AGENT-287 (P2) `APPEND_SYSTEM.md`/`--append-system-prompt` adds text (file path or literal, `@` imports) at the footer end; after generated memory/MCP text it goes under `## User Instructions`. packages/coding-agent/src/system-prompt.ts:234
+- [x] AGENT-288 (P2) `personality` default/friendly/pragmatic/none; `PERSONALITY.md` in the agent dir overrides (empty warns); subagents and print runs use none. packages/coding-agent/src/system-prompt.ts:69
+- [x] AGENT-289 (P2) model-instructions/*.md place per-model text at a named section. packages/coding-agent/src/system-prompt.ts:1194
 - [ ] AGENT-290 (P2) Preparation steps share a 5 s deadline; a late step uses a minimal fallback and warns `system prompt preparation steps timed out after 5000ms (…)`. packages/coding-agent/src/system-prompt.ts:869
 - [ ] AGENT-291 (P2) The prompt is rebuilt on tool/model/skill/settings changes and `/reload`, and resent only if it differs (one cache break). packages/coding-agent/src/session/session-tools.ts:2126
-- [ ] AGENT-292 (P3) `TITLE_SYSTEM.md` overrides the title prompt; `NULL_PROMPT=true` sends no system prompt. packages/coding-agent/src/system-prompt.ts:241
+- [x] AGENT-292 (P3) `TITLE_SYSTEM.md` overrides the title prompt; `NULL_PROMPT=true` sends no system prompt. packages/coding-agent/src/system-prompt.ts:241
 
 ### Message conversion and context usage
 
