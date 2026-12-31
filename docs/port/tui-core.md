@@ -36,25 +36,25 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Keybindings: definitions and config file
 
-- [ ] TUI-001 (P1) Editor defaults (action = chords): `tui.editor.cursorUp` up, `cursorDown` down, `cursorLeft` left/ctrl+b, `cursorRight` right/ctrl+f, `cursorWordLeft` alt+left/ctrl+left/alt+b, `cursorWordRight` alt+right/ctrl+right/alt+f, `cursorLineStart` home/ctrl+a, `cursorLineEnd` end/ctrl+e, `pageUp` pageUp, `pageDown` pageDown, `selectAll` super+a. packages/coding-agent/src/config/keybindings/tui-keybindings.ts:10
-- [ ] TUI-002 (P1) Deletion, kill-ring and history defaults: `deleteCharBackward` backspace, `deleteCharForward` delete/ctrl+d, `deleteWordBackward` ctrl+w/alt+backspace/ctrl+backspace/super+alt+backspace, `deleteWordForward` alt+delete/alt+d/ctrl+delete/super+alt+delete/super+alt+d, `deleteToLineStart` ctrl+u, `deleteToLineEnd` ctrl+k, `yank` ctrl+y, `yankPop` alt+y, `undo` ctrl+-/ctrl+_, `redo` ctrl+^/ctrl+shift+6, `jumpForward` ctrl+], `jumpBackward` ctrl+alt+], `spellingSuggestions` ctrl+. packages/coding-agent/src/config/keybindings/tui-keybindings.ts:10
-- [ ] TUI-003 (P1) Input and list defaults: `tui.input.newLine` shift+enter/ctrl+j, `submit` enter, `tab` tab, `copy` ctrl+c; `tui.select.up/down/pageUp/pageDown/confirm` = up/down/pageUp/pageDown/enter, `tui.select.cancel` escape/ctrl+c. packages/coding-agent/src/config/keybindings/tui-keybindings.ts:10
-- [ ] TUI-004 (P1) Session-control defaults: `app.interrupt` escape, `app.clear` ctrl+c, `app.exit` ctrl+d, `app.suspend` ctrl+z, `app.display.reset` alt+l, `app.retry` f5/alt+r, `app.message.followUp` ctrl+q/ctrl+enter, `app.message.dequeue` alt+up/shift+up, `app.approval.approve` ctrl+enter/ctrl+q. packages/coding-agent/src/config/keybindings/app-keybindings.ts:97
-- [ ] TUI-005 (P1) Model and view defaults: `app.thinking.cycle` shift+tab, `app.thinking.toggle` ctrl+t, `app.model.cycleForward` ctrl+p, `cycleBackward` shift+ctrl+p, `app.model.select` alt+m, `selectTemporary` alt+p, `app.tools.expand` ctrl+o, `app.tools.toggleVisibility` ctrl+shift+o, `app.plan.toggle` alt+shift+p, `app.history.search` ctrl+r, `app.editor.external` ctrl+g. packages/coding-agent/src/config/keybindings/app-keybindings.ts:117
-- [ ] TUI-006 (P1) `app.clipboard.pasteImage` defaults depend on the platform: ctrl+v (Linux), plus alt+v on Windows, plus super+v on macOS; `pasteTextRaw` ctrl+shift+v/alt+shift+v; `copyLine` alt+shift+l; `copyPrompt` alt+shift+c. packages/coding-agent/src/config/keybindings/app-keybindings.ts:86
-- [ ] TUI-007 (P1) User bindings are read from `<agent dir>/keybindings.yml`, else `keybindings.yaml`, else legacy `keybindings.json` (JSONC); value is a chord string or a list of strings; other value types are dropped; a file that fails to parse logs a warning and counts as empty. packages/coding-agent/src/config/keybindings/config-file.ts:138
-- [ ] TUI-008 (P1) Chords are case-insensitive and canonicalised to modifier order ctrl+alt+shift+super; `esc`/`return` = `escape`/`enter`; a single uppercase letter means shift+letter; `shift+?` (a shifted symbol) means `?`; `ctrl++` is Ctrl plus the plus key. packages/coding-agent/src/config/keybindings/key-id.ts:165
-- [ ] TUI-009 (P1) A user binding replaces an action's defaults entirely; an empty list unbinds. Unknown action ids are ignored; repeated chords in one list are deduplicated. packages/coding-agent/src/config/keybindings/keybindings.ts:128
-- [ ] TUI-010 (P1) Actions keep a fixed fallback when unbound: interrupt→escape, tools expand→ctrl+o, external editor→ctrl+g, follow-up and approve→ctrl+enter/ctrl+q. packages/coding-agent/src/config/keybindings/matchers.ts:21
-- [ ] TUI-011 (P1) Key releases never trigger an action; auto-repeats do. packages/coding-agent/src/config/keybindings/keybindings.ts:170
-- [ ] TUI-012 (P2) Remaining defaults: `app.ask.hide` alt+h, `app.ask.note` n/alt+n, `app.local.open` alt+g, `app.btw.inject` alt+i, `app.btw.fold` alt+s, `app.agents.hub` alt+a, `app.session.observe` ctrl+s, `app.links.hint` alt+o, `app.stt.pushToTalk` space, `app.live.toggle` ctrl+l, `app.tree.graph` alt+b. packages/coding-agent/src/config/keybindings/app-keybindings.ts:149
-- [ ] TUI-013 (P2) Fullscreen transcript defaults (only with `tui.screen` fullscreen; inline the keys reach the editor): page pageUp/pageDown, previous/next prompt alt+pageUp/alt+pageDown, search alt+/, copy selection alt+c/ctrl+shift+c/super+c, line ctrl+shift+up|ctrl+up and ctrl+shift+down|ctrl+down, top ctrl+home, bottom ctrl+end; half-page and selection-extension actions are unbound. packages/coding-agent/src/config/keybindings/app-keybindings.ts:216
-- [ ] TUI-014 (P2) Session-picker defaults: `app.session.togglePath` ctrl+p, `toggleSort` ctrl+s, `rename` ctrl+r, `delete` backspace/delete, `deleteNoninvasive` ctrl+backspace, `pin` alt+k, `unpin` alt+shift+k, `family` alt+e; `new`, `tree`, `fork`, `resume`, `app.stt.toggle`, `app.tree.previousBranch/nextBranch` unbound. packages/coding-agent/src/config/keybindings/app-keybindings.ts:293
-- [ ] TUI-015 (P2) Old unqualified action names (`interrupt`→`app.interrupt`, `cursorUp`→`tui.editor.cursorUp`, `toggleSessionNamedFilter`→`app.session.togglePath`, full table) are renamed, and a migrated file or a legacy JSON one is written back as YAML in action-definition order with unknown actions last; if writing fails the old file stays the source. packages/coding-agent/src/config/keybindings/config-file.ts:27
-- [ ] TUI-016 (P2) With a named profile the default profile's bindings are merged below the profile's own, action by action; the inherited file is never rewritten. packages/coding-agent/src/config/keybindings/config-file.ts:209
-- [ ] TUI-017 (P2) When the user binds `ctrl+q` or `shift+up` to another action and left follow-up / dequeue at defaults, that chord is removed from follow-up / dequeue. packages/coding-agent/src/config/keybindings/keybindings.ts:32
-- [ ] TUI-018 (P2) A chord the user bound to two or more actions is reported as a conflict (defaults never conflict). packages/coding-agent/src/config/keybindings/keybindings.ts:138
-- [ ] TUI-019 (P2) Lists and dialogs follow the `tui.select.*` and `tui.editor.*` remaps: a remapped key acts as up/down/page/confirm, and the default key it was moved off does nothing. packages/coding-agent/src/config/keybindings/matchers.ts:91
+- [x] TUI-001 (P1) Editor defaults (action = chords): `tui.editor.cursorUp` up, `cursorDown` down, `cursorLeft` left/ctrl+b, `cursorRight` right/ctrl+f, `cursorWordLeft` alt+left/ctrl+left/alt+b, `cursorWordRight` alt+right/ctrl+right/alt+f, `cursorLineStart` home/ctrl+a, `cursorLineEnd` end/ctrl+e, `pageUp` pageUp, `pageDown` pageDown, `selectAll` super+a. packages/coding-agent/src/config/keybindings/tui-keybindings.ts:10
+- [x] TUI-002 (P1) Deletion, kill-ring and history defaults: `deleteCharBackward` backspace, `deleteCharForward` delete/ctrl+d, `deleteWordBackward` ctrl+w/alt+backspace/ctrl+backspace/super+alt+backspace, `deleteWordForward` alt+delete/alt+d/ctrl+delete/super+alt+delete/super+alt+d, `deleteToLineStart` ctrl+u, `deleteToLineEnd` ctrl+k, `yank` ctrl+y, `yankPop` alt+y, `undo` ctrl+-/ctrl+_, `redo` ctrl+^/ctrl+shift+6, `jumpForward` ctrl+], `jumpBackward` ctrl+alt+], `spellingSuggestions` ctrl+. packages/coding-agent/src/config/keybindings/tui-keybindings.ts:10
+- [x] TUI-003 (P1) Input and list defaults: `tui.input.newLine` shift+enter/ctrl+j, `submit` enter, `tab` tab, `copy` ctrl+c; `tui.select.up/down/pageUp/pageDown/confirm` = up/down/pageUp/pageDown/enter, `tui.select.cancel` escape/ctrl+c. packages/coding-agent/src/config/keybindings/tui-keybindings.ts:10
+- [x] TUI-004 (P1) Session-control defaults: `app.interrupt` escape, `app.clear` ctrl+c, `app.exit` ctrl+d, `app.suspend` ctrl+z, `app.display.reset` alt+l, `app.retry` f5/alt+r, `app.message.followUp` ctrl+q/ctrl+enter, `app.message.dequeue` alt+up/shift+up, `app.approval.approve` ctrl+enter/ctrl+q. packages/coding-agent/src/config/keybindings/app-keybindings.ts:97
+- [x] TUI-005 (P1) Model and view defaults: `app.thinking.cycle` shift+tab, `app.thinking.toggle` ctrl+t, `app.model.cycleForward` ctrl+p, `cycleBackward` shift+ctrl+p, `app.model.select` alt+m, `selectTemporary` alt+p, `app.tools.expand` ctrl+o, `app.tools.toggleVisibility` ctrl+shift+o, `app.plan.toggle` alt+shift+p, `app.history.search` ctrl+r, `app.editor.external` ctrl+g. packages/coding-agent/src/config/keybindings/app-keybindings.ts:117
+- [x] TUI-006 (P1) `app.clipboard.pasteImage` defaults depend on the platform: ctrl+v (Linux), plus alt+v on Windows, plus super+v on macOS; `pasteTextRaw` ctrl+shift+v/alt+shift+v; `copyLine` alt+shift+l; `copyPrompt` alt+shift+c. packages/coding-agent/src/config/keybindings/app-keybindings.ts:86
+- [x] TUI-007 (P1) User bindings are read from `<agent dir>/keybindings.yml`, else `keybindings.yaml`, else legacy `keybindings.json` (JSONC); value is a chord string or a list of strings; other value types are dropped; a file that fails to parse logs a warning and counts as empty. packages/coding-agent/src/config/keybindings/config-file.ts:138
+- [x] TUI-008 (P1) Chords are case-insensitive and canonicalised to modifier order ctrl+alt+shift+super; `esc`/`return` = `escape`/`enter`; a single uppercase letter means shift+letter; `shift+?` (a shifted symbol) means `?`; `ctrl++` is Ctrl plus the plus key. packages/coding-agent/src/config/keybindings/key-id.ts:165
+- [x] TUI-009 (P1) A user binding replaces an action's defaults entirely; an empty list unbinds. Unknown action ids are ignored; repeated chords in one list are deduplicated. packages/coding-agent/src/config/keybindings/keybindings.ts:128
+- [x] TUI-010 (P1) Actions keep a fixed fallback when unbound: interrupt→escape, tools expand→ctrl+o, external editor→ctrl+g, follow-up and approve→ctrl+enter/ctrl+q. packages/coding-agent/src/config/keybindings/matchers.ts:21
+- [x] TUI-011 (P1) Key releases never trigger an action; auto-repeats do. packages/coding-agent/src/config/keybindings/keybindings.ts:170
+- [x] TUI-012 (P2) Remaining defaults: `app.ask.hide` alt+h, `app.ask.note` n/alt+n, `app.local.open` alt+g, `app.btw.inject` alt+i, `app.btw.fold` alt+s, `app.agents.hub` alt+a, `app.session.observe` ctrl+s, `app.links.hint` alt+o, `app.stt.pushToTalk` space, `app.live.toggle` ctrl+l, `app.tree.graph` alt+b. packages/coding-agent/src/config/keybindings/app-keybindings.ts:149
+- [x] TUI-013 (P2) Fullscreen transcript defaults (only with `tui.screen` fullscreen; inline the keys reach the editor): page pageUp/pageDown, previous/next prompt alt+pageUp/alt+pageDown, search alt+/, copy selection alt+c/ctrl+shift+c/super+c, line ctrl+shift+up|ctrl+up and ctrl+shift+down|ctrl+down, top ctrl+home, bottom ctrl+end; half-page and selection-extension actions are unbound. packages/coding-agent/src/config/keybindings/app-keybindings.ts:216
+- [x] TUI-014 (P2) Session-picker defaults: `app.session.togglePath` ctrl+p, `toggleSort` ctrl+s, `rename` ctrl+r, `delete` backspace/delete, `deleteNoninvasive` ctrl+backspace, `pin` alt+k, `unpin` alt+shift+k, `family` alt+e; `new`, `tree`, `fork`, `resume`, `app.stt.toggle`, `app.tree.previousBranch/nextBranch` unbound. packages/coding-agent/src/config/keybindings/app-keybindings.ts:293
+- [x] TUI-015 (P2) Old unqualified action names (`interrupt`→`app.interrupt`, `cursorUp`→`tui.editor.cursorUp`, `toggleSessionNamedFilter`→`app.session.togglePath`, full table) are renamed, and a migrated file or a legacy JSON one is written back as YAML in action-definition order with unknown actions last; if writing fails the old file stays the source. packages/coding-agent/src/config/keybindings/config-file.ts:27
+- [x] TUI-016 (P2) With a named profile the default profile's bindings are merged below the profile's own, action by action; the inherited file is never rewritten. packages/coding-agent/src/config/keybindings/config-file.ts:209
+- [x] TUI-017 (P2) When the user binds `ctrl+q` or `shift+up` to another action and left follow-up / dequeue at defaults, that chord is removed from follow-up / dequeue. packages/coding-agent/src/config/keybindings/keybindings.ts:32
+- [x] TUI-018 (P2) A chord the user bound to two or more actions is reported as a conflict (defaults never conflict). packages/coding-agent/src/config/keybindings/keybindings.ts:138
+- [x] TUI-019 (P2) Lists and dialogs follow the `tui.select.*` and `tui.editor.*` remaps: a remapped key acts as up/down/page/confirm, and the default key it was moved off does nothing. packages/coding-agent/src/config/keybindings/matchers.ts:91
 - [ ] TUI-020 (P2) Reloading re-reads both keybinding files and re-applies to widgets without restart. packages/coding-agent/src/config/keybindings/keybindings.ts:117
 
 ### Push-to-talk on a held key
@@ -83,12 +83,12 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Key decoding
 
-- [ ] TUI-039 (P1) Key ids are `ctrl+alt+shift+super+<key>` with names escape, enter, tab, backspace, delete, insert, clear, home, end, pageUp, pageDown, up, down, left, right, space, f1–f34; an uppercase letter is `shift+<lower>` with the typed text kept. packages/tui/src/driver/input/keys.ts:35
+- [x] TUI-039 (P1) Key ids are `ctrl+alt+shift+super+<key>` with names escape, enter, tab, backspace, delete, insert, clear, home, end, pageUp, pageDown, up, down, left, right, space, f1–f34; an uppercase letter is `shift+<lower>` with the typed text kept. packages/tui/src/driver/input/keys.ts:35
 - [ ] TUI-040 (P1) Control bytes: 0x0D and 0x0A = enter, 0x09 tab, 0x7F backspace, 0x00 ctrl+space, 1–26 ctrl+letter, 28–31 ctrl+\ ctrl+] ctrl+^ ctrl+_; C1 characters are dropped. packages/tui/src/driver/input/keys.ts:58
-- [ ] TUI-041 (P1) ESC+key is Alt: alt+backspace, alt+enter, alt+tab, alt+space, ctrl+alt+letter; without kitty `ESC B`/`ESC F` are alt+left/alt+right. packages/tui/src/driver/input/keys.ts:96
-- [ ] TUI-042 (P1) Legacy CSI/SS3 decode arrows, home/end, F1–F12 (`~` numbers 1–34), `CSI Z` = shift+tab, xterm modifier parameter (mask = n−1), lock bits ignored, hyper/meta rejected. packages/tui/src/driver/input/keys.ts:337
+- [x] TUI-041 (P1) ESC+key is Alt: alt+backspace, alt+enter, alt+tab, alt+space, ctrl+alt+letter; without kitty `ESC B`/`ESC F` are alt+left/alt+right. packages/tui/src/driver/input/keys.ts:96
+- [x] TUI-042 (P1) Legacy CSI/SS3 decode arrows, home/end, F1–F12 (`~` numbers 1–34), `CSI Z` = shift+tab, xterm modifier parameter (mask = n−1), lock bits ignored, hyper/meta rejected. packages/tui/src/driver/input/keys.ts:337
 - [ ] TUI-043 (P1) Kitty `CSI code[:shifted[:base]];mods[:event];text u`: event 1 press, 2 repeat, 3 release; associated text wins; Caps Lock uppercases a letter's text; non-ASCII keys with modifiers take the base-layout key; keypad codes type their digit unmodified and navigate when modified; other private-use codes are ignored. packages/tui/src/driver/input/keys.ts:277
-- [ ] TUI-044 (P1) xterm modifyOtherKeys `CSI 27;mods;code~` decodes like CSI-u. packages/tui/src/driver/input/keys.ts:354
+- [x] TUI-044 (P1) xterm modifyOtherKeys `CSI 27;mods;code~` decodes like CSI-u. packages/tui/src/driver/input/keys.ts:354
 - [ ] TUI-045 (P1) Terminal replies never reach the editor: DA1, DA2, kitty flags, DECRPM, color scheme 997, DSR, CPR (only while one is pending), XTWINOPS 4/6/8/48, OSC 4/10/11/12 colors, OSC 99, iTerm cell size, XTVERSION, kitty graphics replies; unrecognized sequences are dropped with a debug log. packages/tui/src/driver/input/replies.ts:166
 - [ ] TUI-046 (P1) Mouse: SGR `CSI <b;x;y M/m` (and legacy X10) gives 0-based row/col, left/middle/right/none, press/release/drag/move, wheel up/down/left/right, shift/alt/ctrl. packages/tui/src/driver/input/mouse.ts:23
 - [ ] TUI-047 (P2) Byte 0x08 is `backspace`, or `ctrl+backspace` where the terminal sends it for that chord (Windows Terminal family). packages/tui/src/driver/input/keys.ts:72
@@ -130,12 +130,12 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Terminal detection and environment variables
 
-- [ ] TUI-080 (P1) The emulator is identified as base, trueColor, kitty, ghostty, wezterm, iterm2, vscode, alacritty, warp, orca, otty, rio, rex, tern, monstar or windowsTerminal from TERM_PROGRAM (`zed`→alacritty), then KITTY_WINDOW_ID, GHOSTTY_RESOURCES_DIR, WEZTERM_PANE, ITERM_SESSION_ID, VSCODE_PID, ALACRITTY_WINDOW_ID, WT_SESSION, LC_TERMINAL, tmux client names, TERM, COLORTERM. packages/tui/src/driver/caps/identity.ts:198
-- [ ] TUI-081 (P1) Each terminal has a profile: image protocol, truecolor, hyperlinks, synchronized output, notification (bell, osc9, osc99), Jamo width, progress keepalive, text sizing, emoji widths, styled underlines; `base` has none of them. packages/tui/src/driver/caps/identity.ts:97
-- [ ] TUI-082 (P1) Multiplexer detection order: herdr, tmux, screen, zellij, cmux, wmux, then TERM `tmux*`/`screen*`, then orca. packages/tui/src/driver/mux/detect.ts:54
-- [ ] TUI-083 (P1) Truecolor when the profile says so, `COLORTERM` is truecolor/24bit, WT_SESSION, or local Windows; else 256 colors if TERM contains `256`, else 16. packages/tui/src/driver/caps/env.ts:160
-- [ ] TUI-084 (P1) Synchronized output is off with `PI_NO_SYNC_OUTPUT=1` or `PI_TUI_SYNC_OUTPUT=0`, on with `PI_FORCE_SYNC_OUTPUT=1`/`PI_TUI_SYNC_OUTPUT=1`; else on for Herdr, off in other multiplexers, on with TERM_FEATURES `Sy`, Windows Terminal, or the profile. packages/tui/src/driver/caps/env.ts:11
-- [ ] TUI-085 (P1) OSC 8 links: `PI_NO_HYPERLINKS=1`/`PI_FORCE_HYPERLINKS=1` override; off in screen, in tmux only with tmux ≥3.4, on in Herdr, else by profile. packages/tui/src/driver/caps/env.ts:18
+- [x] TUI-080 (P1) The emulator is identified as base, trueColor, kitty, ghostty, wezterm, iterm2, vscode, alacritty, warp, orca, otty, rio, rex, tern, monstar or windowsTerminal from TERM_PROGRAM (`zed`→alacritty), then KITTY_WINDOW_ID, GHOSTTY_RESOURCES_DIR, WEZTERM_PANE, ITERM_SESSION_ID, VSCODE_PID, ALACRITTY_WINDOW_ID, WT_SESSION, LC_TERMINAL, tmux client names, TERM, COLORTERM. packages/tui/src/driver/caps/identity.ts:198
+- [x] TUI-081 (P1) Each terminal has a profile: image protocol, truecolor, hyperlinks, synchronized output, notification (bell, osc9, osc99), Jamo width, progress keepalive, text sizing, emoji widths, styled underlines; `base` has none of them. packages/tui/src/driver/caps/identity.ts:97
+- [x] TUI-082 (P1) Multiplexer detection order: herdr, tmux, screen, zellij, cmux, wmux, then TERM `tmux*`/`screen*`, then orca. packages/tui/src/driver/mux/detect.ts:54
+- [x] TUI-083 (P1) Truecolor when the profile says so, `COLORTERM` is truecolor/24bit, WT_SESSION, or local Windows; else 256 colors if TERM contains `256`, else 16. packages/tui/src/driver/caps/env.ts:160
+- [x] TUI-084 (P1) Synchronized output is off with `PI_NO_SYNC_OUTPUT=1` or `PI_TUI_SYNC_OUTPUT=0`, on with `PI_FORCE_SYNC_OUTPUT=1`/`PI_TUI_SYNC_OUTPUT=1`; else on for Herdr, off in other multiplexers, on with TERM_FEATURES `Sy`, Windows Terminal, or the profile. packages/tui/src/driver/caps/env.ts:11
+- [x] TUI-085 (P1) OSC 8 links: `PI_NO_HYPERLINKS=1`/`PI_FORCE_HYPERLINKS=1` override; off in screen, in tmux only with tmux ≥3.4, on in Herdr, else by profile. packages/tui/src/driver/caps/env.ts:18
 - [ ] TUI-086 (P2) `PI_FORCE_IMAGE_PROTOCOL` = kitty|sixel|iterm|iterm2|none|off|0 forces the image protocol; images are off in VS Code, Alacritty, Herdr, Paseo, Warp on Windows/WSL, and kitty under tmux without passthrough. packages/tui/src/driver/caps/env.ts:82
 - [ ] TUI-087 (P2) Before the background reply, dark mode comes from `COLORFGBG` (background 7 or ≥9 means light), else dark. packages/tui/src/driver/caps/env.ts:133
 - [ ] TUI-088 (P2) Background color specs `rgb:`/`rgba:` (1–4 hex digits per channel) and `#RRGGBB` are accepted; dark when relative luminance < 0.5. packages/tui/src/driver/caps/color.ts:17
@@ -160,13 +160,13 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Output writer: inline screen and scrollback
 
-- [ ] TUI-101 (P1) Inline mode draws on the main screen: finished history rows are written once into the terminal's own scrollback (by monotonically increasing batch id), and only the live viewport below is repainted. packages/tui/src/driver/output/writer.ts:809
-- [ ] TUI-102 (P1) Only changed rows are rewritten, reached with relative cursor moves and line feeds past the bottom; rows left over below a shorter frame are erased. packages/tui/src/driver/output/writer.ts:993
+- [x] TUI-101 (P1) Inline mode draws on the main screen: finished history rows are written once into the terminal's own scrollback (by monotonically increasing batch id), and only the live viewport below is repainted. packages/tui/src/driver/output/writer.ts:809
+- [x] TUI-102 (P1) Only changed rows are rewritten, reached with relative cursor moves and line feeds past the bottom; rows left over below a shorter frame are erased. packages/tui/src/driver/output/writer.ts:993
 - [ ] TUI-103 (P1) When history pushes content up or many rows move (≥3 changed, ≥2 of them moved), the writer scrolls with insert/delete-line instead of rewriting. packages/tui/src/driver/output/writer.ts:908
-- [ ] TUI-104 (P1) Each update is wrapped in synchronized output (`CSI ?2026h/l`) when supported; otherwise the cursor is hidden while drawing; autowrap is off around row drawing; nothing is written when nothing changed. packages/tui/src/driver/output/writer.ts:1613
-- [ ] TUI-105 (P1) The viewport is clipped to the screen height from the top; the hardware cursor follows the frame's cursor row/column, clamped to the width, and is hidden when the frame has none. packages/tui/src/driver/output/writer.ts:784
-- [ ] TUI-106 (P1) On start the frame begins at the current cursor row (after a newline if the column is not 0), so the shell's output above is kept. packages/tui/src/driver/output/writer.ts:414
-- [ ] TUI-107 (P1) On stop the last pending frame is flushed, the alternate screen left, the cursor moved below the last content line, autowrap and cursor restored. packages/tui/src/driver/output/writer.ts:631
+- [x] TUI-104 (P1) Each update is wrapped in synchronized output (`CSI ?2026h/l`) when supported; otherwise the cursor is hidden while drawing; autowrap is off around row drawing; nothing is written when nothing changed. packages/tui/src/driver/output/writer.ts:1613
+- [x] TUI-105 (P1) The viewport is clipped to the screen height from the top; the hardware cursor follows the frame's cursor row/column, clamped to the width, and is hidden when the frame has none. packages/tui/src/driver/output/writer.ts:784
+- [x] TUI-106 (P1) On start the frame begins at the current cursor row (after a newline if the column is not 0), so the shell's output above is kept. packages/tui/src/driver/output/writer.ts:414
+- [x] TUI-107 (P1) On stop the last pending frame is flushed, the alternate screen left, the cursor moved below the last content line, autowrap and cursor restored. packages/tui/src/driver/output/writer.ts:631
 - [ ] TUI-108 (P1) Display reset (`alt+l`) clears the screen and scrollback and replays the whole transcript. packages/tui/src/driver/output/writer.ts:517
 - [ ] TUI-109 (P2) Under tmux a synchronized update larger than 16 KiB renews the sync begin at line breaks. packages/tui/src/driver/output/writer.ts:1639
 - [ ] TUI-110 (P2) A replayed history larger than one screen and one budget (4–64 KiB, adapted to measured speed, 8 ms slices) is painted newest screen first, then older rows are streamed into scrollback in chunks between frames; an image is never split across chunks. packages/tui/src/driver/output/writer.ts:1077
@@ -182,7 +182,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Output writer: row normalising
 
-- [ ] TUI-117 (P1) Every row is normalised: tabs expanded, CR/LF removed, cut to the width without ellipsis, SGR reset appended when styles are open and an open OSC 8 link closed; trailing blank cells are erased with `CSI K` unless a background, underline, reverse, strike, overline or link makes them visible. packages/tui/src/driver/output/ansi.ts:44
+- [x] TUI-117 (P1) Every row is normalised: tabs expanded, CR/LF removed, cut to the width without ellipsis, SGR reset appended when styles are open and an open OSC 8 link closed; trailing blank cells are erased with `CSI K` unless a background, underline, reverse, strike, overline or link makes them visible. packages/tui/src/driver/output/ansi.ts:44
 - [ ] TUI-118 (P2) On terminals without synchronized output moved rows are shifted with delete/insert line along the longest common subsequence, so no intermediate screen shows a row twice. packages/tui/src/driver/output/shift.ts:20
 - [ ] TUI-119 (P3) Kitty text sizing (OSC 66) rows cover cells of the rows below; those cells are skipped, not erased. packages/tui/src/driver/output/ansi.ts:216
 
@@ -204,8 +204,8 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-130 (P1) Display width is per grapheme: East Asian wide and emoji 2, combining marks 0, escape sequences 0, tab = tab width; OSC 66 spans count scale × width. packages/tui/src/text/width.ts:102
 - [ ] TUI-131 (P1) Truncation cuts to cells with a `…` (also `...` or nothing), can pad, never splits a grapheme, and keeps the background colour under the ellipsis and padding. packages/tui/src/text/width.ts:271
 - [ ] TUI-132 (P1) Word wrap breaks at spaces, hard-breaks longer words, carries SGR state and OSC 8 links across rows, trims trailing spaces, and handles explicit newlines. crates/natives/src/text.rs:1455
-- [ ] TUI-133 (P1) Untrusted text is stripped of C0/C1 controls and escapes (tab/newline kept); process output keeps only what follows the last `\r` on a line. packages/tui/src/text/sanitize.ts:18
-- [ ] TUI-134 (P1) Home directory paths are shown as `~`, also inside prose, URLs untouched. packages/tui/src/text/sanitize.ts:59
+- [x] TUI-133 (P1) Untrusted text is stripped of C0/C1 controls and escapes (tab/newline kept); process output keeps only what follows the last `\r` on a line. packages/tui/src/text/sanitize.ts:18
+- [x] TUI-134 (P1) Home directory paths are shown as `~`, also inside prose, URLs untouched. packages/tui/src/text/sanitize.ts:59
 - [ ] TUI-135 (P1) OSC 8 hyperlinks are ST-terminated with an optional id to join wrapped parts; text already linked or targets with control bytes are left alone. packages/tui/src/text/osc.ts:19
 - [ ] TUI-136 (P2) Hangul compatibility jamo (U+3131–318E) width follows the terminal profile (1, 2, or platform default: 1 on macOS terminals, else 2); changing it invalidates cached rows. packages/tui/src/text/width.ts:40
 - [ ] TUI-137 (P2) Emoji with VS16 are measured 1 or 2 by the terminal's emoji profile. packages/tui/src/driver/caps/identity.ts:262
@@ -215,23 +215,23 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Syntax highlighting
 
-- [ ] TUI-141 (P1) Code is coloured with 11 theme colours (comment, keyword, function, variable, string, number, type, operator, punctuation, inserted, deleted); an unknown language is shown uncoloured. crates/natives/src/highlight.rs:409
-- [ ] TUI-142 (P1) Language names resolve by the alias table first (ts, js, py, rs, sh, yml, dockerfile, just, …), then grammar name or extension, case-insensitive. crates/natives/src/highlight.rs:244
+- [x] TUI-141 (P1) Code is coloured with 11 theme colours (comment, keyword, function, variable, string, number, type, operator, punctuation, inserted, deleted); an unknown language is shown uncoloured. crates/natives/src/highlight.rs:409
+- [x] TUI-142 (P1) Language names resolve by the alias table first (ts, js, py, rs, sh, yml, dockerfile, just, …), then grammar name or extension, case-insensitive. crates/natives/src/highlight.rs:244
 - [ ] TUI-143 (P2) Streaming code is highlighted incrementally by whole lines with the parser state carried; the result equals highlighting at once, the unfinished last line is previewed without committing. crates/natives/src/highlight.rs:646
-- [ ] TUI-144 (P2) File paths map to a language by extension or special name. packages/tui/src/text/lang.ts:7
+- [x] TUI-144 (P2) File paths map to a language by extension or special name. packages/tui/src/text/lang.ts:7
 
 ### Markdown: blocks
 
-- [ ] TUI-145 (P1) Replies render GFM: paragraphs, headings, fenced and indented code, quotes, nested lists, task items, tables, rules, HTML blocks, math; unknown constructs show their source text wrapped. packages/tui/src/text/markdown/render.ts:203
-- [ ] TUI-146 (P1) Headings: H1 bold underline, H2 bold, H3 bold italic, H4 italic, H5 faint bold, H6 faint italic, all in the heading colour; no `#` marks. packages/tui/src/text/markdown/render.ts:278
-- [ ] TUI-147 (P1) Lists use `- ` or `N. ` (honouring the start number), nested lists indent 2, task items show `[ ]`/`[x]`, continuation lines hang under the text. packages/tui/src/text/markdown/render.ts:1058
-- [ ] TUI-148 (P1) Quotes get a `▏ ` border (theme symbol) and quote colour, kept after nested styles. packages/tui/src/text/markdown/render.ts:1043
-- [ ] TUI-149 (P1) Code blocks show ```` ```lang ```` fence rows in the border colour, body indented 2 (setting), syntax highlighted; in framed mode `╌╌ lang ╌╌` hairlines (ascii `-`) capped at 80 cells; URLs inside code become links when hyperlinks are on. packages/tui/src/text/markdown/render.ts:883
-- [ ] TUI-150 (P1) `diff`/`patch` fences colour headers, hunks, added, removed and note lines, take the file path from the headers or info string, and separate files. packages/tui/src/text/markdown/diff-fence.ts:30
-- [ ] TUI-151 (P1) Tables are box-drawn with alignment; columns take natural width, else shrink toward their longest word (cap 30) and wrap; narrower than one cell per column shows the raw source. packages/tui/src/text/markdown/table.ts:80
+- [x] TUI-145 (P1) Replies render GFM: paragraphs, headings, fenced and indented code, quotes, nested lists, task items, tables, rules, HTML blocks, math; unknown constructs show their source text wrapped. packages/tui/src/text/markdown/render.ts:203
+- [x] TUI-146 (P1) Headings: H1 bold underline, H2 bold, H3 bold italic, H4 italic, H5 faint bold, H6 faint italic, all in the heading colour; no `#` marks. packages/tui/src/text/markdown/render.ts:278
+- [x] TUI-147 (P1) Lists use `- ` or `N. ` (honouring the start number), nested lists indent 2, task items show `[ ]`/`[x]`, continuation lines hang under the text. packages/tui/src/text/markdown/render.ts:1058
+- [x] TUI-148 (P1) Quotes get a `▏ ` border (theme symbol) and quote colour, kept after nested styles. packages/tui/src/text/markdown/render.ts:1043
+- [x] TUI-149 (P1) Code blocks show ```` ```lang ```` fence rows in the border colour, body indented 2 (setting), syntax highlighted; in framed mode `╌╌ lang ╌╌` hairlines (ascii `-`) capped at 80 cells; URLs inside code become links when hyperlinks are on. packages/tui/src/text/markdown/render.ts:883
+- [x] TUI-150 (P1) `diff`/`patch` fences colour headers, hunks, added, removed and note lines, take the file path from the headers or info string, and separate files. packages/tui/src/text/markdown/diff-fence.ts:30
+- [x] TUI-151 (P1) Tables are box-drawn with alignment; columns take natural width, else shrink toward their longest word (cap 30) and wrap; narrower than one cell per column shows the raw source. packages/tui/src/text/markdown/table.ts:80
 - [ ] TUI-152 (P2) `mermaid` fences draw as box art in theme colours, choosing among authored, TD and LR layouts the one that fits the width with fewest rows; a failed render shows the code. packages/tui/src/text/markdown/mermaid.ts:60
-- [ ] TUI-153 (P2) A thematic break is at most 80 cells and uses `═`, `━`, `─` or `—` by the source character. packages/tui/src/text/markdown/render.ts:840
-- [ ] TUI-154 (P2) HTML made only of formatting tags (lists, p, br, code, hr, blockquote) draws as that structure; other HTML shows as written. packages/tui/src/text/markdown/render.ts:252
+- [x] TUI-153 (P2) A thematic break is at most 80 cells and uses `═`, `━`, `─` or `—` by the source character. packages/tui/src/text/markdown/render.ts:840
+- [x] TUI-154 (P2) HTML made only of formatting tags (lists, p, br, code, hr, blockquote) draws as that structure; other HTML shows as written. packages/tui/src/text/markdown/render.ts:252
 - [ ] TUI-155 (P2) `:::note|tip|important|warning|caution|insight [title]` (aliases info, hint, warn, danger, error), GitHub `> [!KIND]` and `<details>` render as callouts with a `┃` bar, icon and tone, or folds with `▾`. packages/tui/src/text/markdown/directives.ts:60
 - [ ] TUI-156 (P2) `:::tabs`/`:::tab`, `:::columns`/`:::column` (side by side if each column ≥30 cells, else tabs), `:::cards`/`:::card` (boxes, two per row if ≥30 each). packages/tui/src/text/markdown/render.ts:419
 - [ ] TUI-157 (P2) `:::steps` (alias timeline) numbers items with done/failed/pending glyphs from `✓ ✗ [x] [ ] ○ [!]`; `:::stats` (metrics) draws value tiles with `→` change and percent; `:::tree` draws a tree. packages/tui/src/text/markdown/render.ts:631
@@ -240,14 +240,14 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Markdown: inline and streaming
 
-- [ ] TUI-160 (P1) Inline: bold, italic, strikethrough (`~~`), code, links, images as text, HTML entities decoded, hard breaks. packages/tui/src/text/markdown/inline.ts:185
-- [ ] TUI-161 (P1) Links are OSC 8 where supported; ` (href)` follows a label that differs from the URL (always when hyperlinks are off); bare URLs autolink, trailing punctuation excluded. packages/tui/src/text/markdown/inline.ts:185
-- [ ] TUI-162 (P1) While streaming, an open link gets `)` and open math is closed speculatively so half-written source does not flash; currency, code and escapes stay literal. packages/tui/src/text/markdown/stream.ts:220
-- [ ] TUI-163 (P1) The unterminated last table row is held or its open cell kept from resizing columns; rows above keep their layout. packages/tui/src/text/markdown/table.ts:80
-- [ ] TUI-164 (P1) Only blocks that can no longer change are committed to scrollback: blocks before the last one separated by a blank line, not a continuable list, open math or unclosed fence; open code fence lines already followed by another line are final. packages/tui/src/text/markdown/render.ts:1270
-- [ ] TUI-165 (P2) Hex colours (6 digits, or 3 with a letter) get a swatch; 7–40 hex commit hashes (with a digit and a letter) become a commit chip link. packages/tui/src/text/markdown/inline.ts:90
+- [x] TUI-160 (P1) Inline: bold, italic, strikethrough (`~~`), code, links, images as text, HTML entities decoded, hard breaks. packages/tui/src/text/markdown/inline.ts:185
+- [x] TUI-161 (P1) Links are OSC 8 where supported; ` (href)` follows a label that differs from the URL (always when hyperlinks are off); bare URLs autolink, trailing punctuation excluded. packages/tui/src/text/markdown/inline.ts:185
+- [x] TUI-162 (P1) While streaming, an open link gets `)` and open math is closed speculatively so half-written source does not flash; currency, code and escapes stay literal. packages/tui/src/text/markdown/stream.ts:220
+- [x] TUI-163 (P1) The unterminated last table row is held or its open cell kept from resizing columns; rows above keep their layout. packages/tui/src/text/markdown/table.ts:80
+- [x] TUI-164 (P1) Only blocks that can no longer change are committed to scrollback: blocks before the last one separated by a blank line, not a continuable list, open math or unclosed fence; open code fence lines already followed by another line are final. packages/tui/src/text/markdown/render.ts:1270
+- [x] TUI-165 (P2) Hex colours (6 digits, or 3 with a letter) get a swatch; 7–40 hex commit hashes (with a digit and a letter) become a commit chip link. packages/tui/src/text/markdown/inline.ts:90
 - [ ] TUI-166 (P2) `path:line[:col]` or `path:line-end` references (a slash or a file extension required) are recognised, also in code spans, and linked. packages/tui/src/text/markdown/location.ts:40
-- [ ] TUI-167 (P2) A lone bare closing fence after prose, followed by a heading and table (Gemini), is dropped in finished documents. packages/tui/src/text/markdown/stream.ts:330
+- [x] TUI-167 (P2) A lone bare closing fence after prose, followed by a heading and table (Gemini), is dropped in finished documents. packages/tui/src/text/markdown/stream.ts:330
 - [ ] TUI-168 (P3) Links whose scheme an extension registered draw the label only, underlined, and are clickable inside the host without being sent to the terminal. packages/tui/src/text/markdown/links.ts:20
 
 ### LaTeX
@@ -259,22 +259,22 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Diffs
 
-- [ ] TUI-173 (P1) Unified and compact diffs render with added/removed colours and word-level changed runs, long rows wrapped with the gutter kept. packages/tui/src/text/diff.ts:149
+- [x] TUI-173 (P1) Unified and compact diffs render with added/removed colours and word-level changed runs, long rows wrapped with the gutter kept. packages/tui/src/text/diff.ts:149
 
 ### Text field: editing
 
 - [ ] TUI-174 (P1) The field wraps by words to its width, a longer word breaks by graphemes, whitespace at a soft break belongs to the row it ends; only changed lines are re-wrapped. packages/tui/src/term/painters/editor.ts:87
-- [ ] TUI-175 (P1) Cursor left/right moves by grapheme; with a selection and no shift it collapses to that side. packages/tui/src/term/widgets/editor.ts:331
-- [ ] TUI-176 (P1) Word motion and word delete treat runs of word chars, CJK, punctuation and blanks separately; an apostrophe or hyphen between word chars stays inside the word. packages/tui/src/term/widgets/editor.ts:67
-- [ ] TUI-177 (P1) Home/End go to the logical line start/end. packages/tui/src/term/widgets/editor.ts:349
-- [ ] TUI-178 (P1) Up/down move by visual row keeping the column across short rows; above the first row goes to line start, below the last to line end; page keys move `min(maxLines, screen page)-1` rows. packages/tui/src/term/widgets/editor.ts:242
-- [ ] TUI-179 (P1) Shift with a motion extends the selection; select-all (super+a) selects everything; typing or delete replaces it. packages/tui/src/term/widgets/editor.ts:291
-- [ ] TUI-180 (P1) Newline: shift+enter, ctrl+j, alt+enter, ctrl+enter or a raw LF Enter (single-line fields ignore it). packages/tui/src/term/widgets/editor.ts:254
-- [ ] TUI-181 (P1) Kill commands (word, to line start/end) push into a kill ring of 60; consecutive kills merge (prepend or append); delete-to-line-start at column 0 joins with the previous line, delete-to-end at line end joins the next. packages/tui/src/term/widgets/editor.ts:144
-- [ ] TUI-182 (P1) Yank inserts the latest kill; yank-pop right after cycles older entries. packages/tui/src/term/widgets/editor.ts:397
-- [ ] TUI-183 (P1) Pasted text has CR/CRLF turned to LF and controls removed; single-line fields turn newlines into spaces. packages/tui/src/term/widgets/editor.ts:456
-- [ ] TUI-184 (P1) A field with a line limit scrolls to keep the caret row visible. packages/tui/src/term/widgets/editor.ts:429
-- [ ] TUI-185 (P1) The caret is an inverse block over its character (or underline), a `▏` bar after the last one; selections are inverse (a selected newline is one blank); ghost text is dim after an end caret; the placeholder is flush right in an empty field; the hardware cursor is placed only when focused. packages/tui/src/term/painters/editor.ts:535
+- [x] TUI-175 (P1) Cursor left/right moves by grapheme; with a selection and no shift it collapses to that side. packages/tui/src/term/widgets/editor.ts:331
+- [x] TUI-176 (P1) Word motion and word delete treat runs of word chars, CJK, punctuation and blanks separately; an apostrophe or hyphen between word chars stays inside the word. packages/tui/src/term/widgets/editor.ts:67
+- [x] TUI-177 (P1) Home/End go to the logical line start/end. packages/tui/src/term/widgets/editor.ts:349
+- [x] TUI-178 (P1) Up/down move by visual row keeping the column across short rows; above the first row goes to line start, below the last to line end; page keys move `min(maxLines, screen page)-1` rows. packages/tui/src/term/widgets/editor.ts:242
+- [x] TUI-179 (P1) Shift with a motion extends the selection; select-all (super+a) selects everything; typing or delete replaces it. packages/tui/src/term/widgets/editor.ts:291
+- [x] TUI-180 (P1) Newline: shift+enter, ctrl+j, alt+enter, ctrl+enter or a raw LF Enter (single-line fields ignore it). packages/tui/src/term/widgets/editor.ts:254
+- [x] TUI-181 (P1) Kill commands (word, to line start/end) push into a kill ring of 60; consecutive kills merge (prepend or append); delete-to-line-start at column 0 joins with the previous line, delete-to-end at line end joins the next. packages/tui/src/term/widgets/editor.ts:144
+- [x] TUI-182 (P1) Yank inserts the latest kill; yank-pop right after cycles older entries. packages/tui/src/term/widgets/editor.ts:397
+- [x] TUI-183 (P1) Pasted text has CR/CRLF turned to LF and controls removed; single-line fields turn newlines into spaces. packages/tui/src/term/widgets/editor.ts:456
+- [x] TUI-184 (P1) A field with a line limit scrolls to keep the caret row visible. packages/tui/src/term/widgets/editor.ts:429
+- [x] TUI-185 (P1) The caret is an inverse block over its character (or underline), a `▏` bar after the last one; selections are inverse (a selected newline is one blank); ghost text is dim after an end caret; the placeholder is flush right in an empty field; the hardware cursor is placed only when focused. packages/tui/src/term/painters/editor.ts:535
 - [ ] TUI-186 (P2) A left click moves the caret to the clicked cell and focuses the field. packages/tui/src/term/widgets/editor.ts:465
 - [ ] TUI-187 (P2) A labelled range shows its label instead of its characters while the caret and selection are outside it and it fits on one row. packages/tui/src/term/painters/editor.ts:486
 
@@ -323,8 +323,8 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Theme files and loading
 
-- [ ] TUI-222 (P1) Built-in themes are `dark`, `light` and the 100 palettes of defaults.json (default slots `theme.dark`=`titanium`, `theme.light`=`light`); they are embedded and not validated at runtime. packages/tui/src/theme/loader.ts:1
-- [ ] TUI-223 (P1) Color depth is truecolor, 256 or 16 from terminal capabilities (`COLORTERM`, `WT_SESSION`, `TERM`, probe replies); hex quantizes to 256, and at 16 to the nearest hue by OKLCH (chroma<0.04 = gray by lightness, L>=0.6 = bright). packages/tui/src/theme/color.ts:17
+- [x] TUI-222 (P1) Built-in themes are `dark`, `light` and the 100 palettes of defaults.json (default slots `theme.dark`=`titanium`, `theme.light`=`light`); they are embedded and not validated at runtime. packages/tui/src/theme/loader.ts:1
+- [x] TUI-223 (P1) Color depth is truecolor, 256 or 16 from terminal capabilities (`COLORTERM`, `WT_SESSION`, `TERM`, probe replies); hex quantizes to 256, and at 16 to the nearest hue by OKLCH (chroma<0.04 = gray by lightness, L>=0.6 = bright). packages/tui/src/theme/color.ts:17
 - [ ] TUI-224 (P1) The slot followed is dark or light by terminal appearance (OSC 11 / mode 2031 / `COLORFGBG`), switching live; choosing a theme sets the slot for the current appearance, preview is temporary and restored on cancel. packages/tui/src/theme/runtime.ts:1
 - [ ] TUI-225 (P1) Changing theme, symbol preset or appearance repaints everything on screen, including already rendered transcript blocks that are redrawn. packages/tui/src/theme/runtime.ts:1
 - [ ] TUI-226 (P2) Custom themes are `<agentDir>/themes/<name>.json` (`~/.omp/agent/themes`, `PI_CODING_AGENT_DIR`, profile dirs); built-ins win name collisions; the list is the sorted union; names with `/` or `\` give `Theme not found: <name>`. packages/tui/src/theme/loader.ts:1
@@ -340,7 +340,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-233 (P1) `symbolPreset` `unicode` (default) | `nerd` | `ascii` picks ~330 glyphs (symbols.json); theme JSON may set `symbols.preset`, `overrides` (unknown keys logged and ignored) and `spinnerFrames` (array or `{status,activity}`); setting beats theme. packages/tui/src/theme/symbols.ts:88
 - [ ] TUI-234 (P1) Loading spinner is `⣾⣽⣻⢿⡿⣟⣯⣷` (ascii `[|] [/] [-] [\]`, nerd circle frames) at about 80 ms; activity spinner `⠙⠸⢰⣠⣄⡆⠇⠋` at about 33 ms. packages/tui/src/theme/data/symbols.json:1
 - [ ] TUI-235 (P1) Box chrome uses rounded corners `╭╮╰╯` with sharp tees/cross; markdown tables use sharp corners; overrides of `boxRound.*` restyle borders. packages/tui/src/theme/symbols.ts:70
-- [ ] TUI-236 (P1) Key labels: modifiers in order ctrl, alt, shift, super, using preset glyphs (mac variants on darwin) joined with `+` after letter labels; named keys (esc, enter, space, tab, arrows…) use glyphs, Home/End/PgUp/PgDn/Ins words; bare single letters stay as written, else uppercased; several keys join with `/`. packages/tui/src/theme/keys.ts:95
+- [x] TUI-236 (P1) Key labels: modifiers in order ctrl, alt, shift, super, using preset glyphs (mac variants on darwin) joined with `+` after letter labels; named keys (esc, enter, space, tab, arrows…) use glyphs, Home/End/PgUp/PgDn/Ins words; bare single letters stay as written, else uppercased; several keys join with `/`. packages/tui/src/theme/keys.ts:95
 - [ ] TUI-237 (P2) Emoji-like glyphs get text presentation: fallback glyph when the terminal draws bare forms wrong, VS16 for wide icon groups; `status.done` equals `status.success` unless overridden. packages/tui/src/theme/symbols.ts:40
 - [ ] TUI-238 (P2) A double-press hint repeats the label (`label label`, or joined by the key joiner for glyphs). packages/tui/src/theme/keys.ts:152
 - [ ] TUI-239 (P2) Shimmer setting `display.shimmer` `classic` (band moving 20 cells/s) | `kitt` (bouncing) | `disabled`, per grapheme in three brightness tiers. packages/tui/src/text/shimmer.ts:53
