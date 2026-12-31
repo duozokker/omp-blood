@@ -2,7 +2,7 @@
 namespace omp.shell.bash
 
 /// What a shell of its own runs.
-pub enum Work { Script(Script), Node(Node), Item(Item), Text(str) }
+pub enum Work { Script(Script), Node(Node), Item(Item), Text(str, str) }
 
 /// A forked shell on its way to a thread.
 pub linear struct Stage { pub sh: Shell, pub c: Control, pub work: Work, pub keep: bool }
@@ -14,7 +14,10 @@ pub fn Shell.fork(sh: Shell, c: Control) -> Shell needs { Machine } {
     for s in sh.slots { if (try twin(s.real)) is .Ok(real) { k.slots.push(Slot { fd: s.fd, real }) } }
     k.own_id = c.open()
     k.depth += 1
+    // `$(jobs)` lists those of the shell above, though they are not its own.
+    k.jobs_above = if sh.jobs.is_empty() { sh.jobs_above.clone() } else { sh.jobs.clone() }
     k.jobs = []
+    k.traps_above = sh.traps.clone()
     k.lent = []
     k.in_trap = false
     // Ignored signals stay ignored; what a trap would run belongs to the parent.
@@ -59,27 +62,39 @@ pub fn start_stage(move s: Stage) -> std.sys.Thread<u8> needs { Machine } {
 
 pub fn Shell.work(mut sh: Shell, c: Control, w: Work) needs { Machine } fails { Flow } {
     match w {
-        .Script(s) => sh.top(c, s)?,
+        .Script(s) => { let _ = sh.top(c, s)? },
         .Node(n) => sh.node(c, n)?,
         .Item(i) => sh.and_or(c, i)?,
-        .Text(t) => sh.run_text(c, t, "")?,
+        .Text(t, what) => sh.run_text(c, t, what)?,
     }
 }
 
-/// Runs a script whose lines stand alone: an error that ends a line goes on with the next one.
-pub fn Shell.top(mut sh: Shell, c: Control, s: Script) needs { Machine } fails { Flow } {
+/// Runs a script whose lines stand alone: an error that ends a line goes on with the next one. Stops in front of the
+/// line at the answered place when the lines behind it have to be read anew, because an alias or option changed.
+pub fn Shell.top(mut sh: Shell, c: Control, s: Script, source: str = "") -> Option<u64> needs { Machine } fails { Flow } {
+    let reading = sh.reading
+    let shown = 0u64
     let i = 0u64
     while i < s.items.len() {
+        let group = s.items[i].group
+        if i == 0 || s.items[i - 1].group != group {
+            if sh.reading != reading && !source.is_empty() { return .Some(group) }
+            if sh.on(VERBOSE) && !source.is_empty() {
+                let end = i
+                while end < s.items.len() && s.items[end].group == group { end += 1 }
+                sh.scold(source[std.num.max(group, shown)..if end < s.items.len() { s.items[end].group } else { source.len() }])
+            }
+        }
         let done = try sh.item(c, s.items[i])
         if done is .Err(.Discard) {
             if sh.on(ERREXIT) && sh.excused == 0 { fail .Exit }
-            let group = s.items[i].group
             while i < s.items.len() && s.items[i].group == group { i += 1 }
             continue
         }
         done?
         i += 1
     }
+    .None
 }
 
 pub fn Shell.script(mut sh: Shell, c: Control, s: Script) needs { Machine } fails { Flow } { for i in s.items { sh.item(c, i)? } }
@@ -329,6 +344,7 @@ pub fn Shell.for_loop(mut sh: Shell, c: Control, name: str, words: Option<Vec<Wo
     }
     if select { return sh.select_loop(c, name, items, body)? }
     sh.status = 0
+    let refers = sh.find(name) is .Some(at) && sh.scopes[at].vars.get_view(name) is .Some(v) && v.reference
     let shown: Vec<str> = []
     if sh.on(XTRACE) { if words is .Some(ws) { for w in ws { shown.push(w.text.clone()) } } }
     let run = try {
@@ -336,7 +352,14 @@ pub fn Shell.for_loop(mut sh: Shell, c: Control, name: str, words: Option<Vec<Wo
         for item in items {
             sh.look_up(c)?
             if sh.on(XTRACE) { sh.trace(c, "for $name in ${if words is .Some(_) { std.text.join(shown, " ") } else { "\"$@\"" }}")? }
-            sh.assign(c, name, .None, item, false)?
+            if refers {
+                // The loop goes through names, and the reference points to each.
+                if !is_name(split_name(item).0) {
+                    let _ = sh.failed("`$item': not a valid identifier")
+                    fail .Discard
+                }
+                sh.change(sh.home(name), name, { mut v => v.value = .Text(item.clone()) }) ?? ()
+            } else { sh.assign(c, name, .None, item, false)? }
             if sh.turn_of(c, body)? { break }
         }
     }
@@ -385,7 +408,7 @@ pub fn Shell.case_of(mut sh: Shell, c: Control, subject: Word, arms: Vec<CaseArm
     for a in arms {
         if !into {
             for p in a.patterns {
-                if Pattern.compile(sh.pattern(c, p)?, sh.shopt("nocasematch")).matches(text) {
+                if sh.compiled(sh.pattern(c, p)?, sh.shopt("nocasematch")).matches(text) {
                     into = true
                     break
                 }
@@ -495,18 +518,33 @@ pub fn Shell.trimmed(sh: Shell, bytes: Vec<u8>) -> str needs { Machine } {
 
 /// Parses and runs text: `eval`, a trap, a sourced file. `what` stands in the messages of mistakes, as in `eval: `.
 pub fn Shell.run_text(mut sh: Shell, c: Control, text: str, what: str, base: u64 = 0) needs { Machine } fails { Flow } {
-    let aliases = if sh.shopt("expand_aliases") { sh.aliases.clone() } else { Map.new() }
-    let got = parse(text, aliases, base)
-    if got.unsupported is .Some(name) {
-        let _ = sh.failed("not ported yet: $name", 2)
+    let rest = text.clone()
+    let lines = base
+    let first = true
+    loop {
+        let reading = sh.reading
+        let aliases = if sh.shopt("expand_aliases") { sh.aliases.clone() } else { Map.new() }
+        let got = parse(rest, aliases, lines, sh.shopt("extglob"))
+        if got.unsupported is .Some(name) {
+            let _ = sh.failed("not ported yet: $name", 2)
+            return
+        }
+        if first { for w in got.warnings { for m in w.messages { sh.scold("${sh.file}: ${what}line ${w.line}: $m\n") } } }
+        // `$?` in the text is still the one before it.
+        if first && got.script.items.is_empty() { sh.status = 0 }
+        first = false
+        let again = sh.top(c, got.script, rest)?
+        if again is .None && !(got.error is .None) && sh.reading != reading { again = .Some(got.rest) }
+        if again is .Some(at) {
+            for i in 0..at { if rest.byte(i) == '\n' { lines += 1 } }
+            rest = rest[at..].clone()
+            continue
+        }
+        if got.error is .Some(e) {
+            for m in e.messages { sh.scold("${sh.file}: ${what}line ${e.line}: $m\n") }
+            if e.last is .Some(l) { sh.scold("${sh.file}: ${what}line ${l.0}: ${l.1}\n") }
+            sh.status = 2
+        }
         return
-    }
-    for w in got.warnings { for m in w.messages { sh.scold("${sh.file}: ${what}line ${w.line}: $m\n") } }
-    sh.status = 0
-    sh.top(c, got.script)?
-    if got.error is .Some(e) {
-        for m in e.messages { sh.scold("${sh.file}: ${what}line ${e.line}: $m\n") }
-        if e.last is .Some(l) { sh.scold("${sh.file}: ${what}line ${l.0}: ${l.1}\n") }
-        sh.status = 2
     }
 }
