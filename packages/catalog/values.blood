@@ -1,0 +1,154 @@
+/// Keys and headers as people write them in `models.yml`: the name of an environment variable, `!command` whose output is the value, or the
+/// value itself. They are resolved when a request goes out, never when the file is read. Mirrors `config/resolve-config-value.ts`.
+namespace omp.catalog
+
+pub shareable service Values default Values.Plain {
+    /// The value to send, if there is one.
+    fn resolve(written: str) -> Option<str>;
+    /// The next question about this command runs it again, for a key the server refused.
+    fn forget(written: str);
+    fn forget_all();
+}
+
+/// Everything stands for itself.
+pub layer Values.Plain: Values {
+    fn resolve(written: str) -> Option<str> { if written == "" { .None } else { .Some(written.clone()) } }
+    fn forget(_written: str) {}
+    fn forget_all() {}
+}
+
+/// What commands gave.
+priv struct Answers {
+    priv known: Map<str, str> = Map.new()
+    /// Failed commands and when they may run again.
+    priv resting: Map<str, i64> = Map.new()
+    /// Grows with every `forget`, so an answer that was under way then is not kept.
+    priv turn: u64 = 0
+}
+
+priv const REST_MS: i64 = 30_000
+priv const COMMAND_NS: u64 = 10_000_000_000
+
+priv fn no_answers() -> std.sync.Mutex<Answers> { std.sync.Mutex.new(Answers {}) }
+priv fn one_at_a_time() -> std.sync.Mutex<bool> { std.sync.Mutex.new(false) }
+
+/// `env` is the environment of the program, `cwd` the project. With `commands: false` no command runs, as for `omp models ls`.
+pub layer Values.Live(env: Map<str, str>, cwd: str, commands: bool): Values needs { std.sys.Process, std.sys.Clock } {
+    let answers: std.sync.Mutex<Answers> = no_answers()
+    let running: std.sync.Mutex<bool> = one_at_a_time()
+    fn resolve(written: str) -> Option<str> {
+        if !written.starts_with("!") {
+            let v = env.get_cloned(written) ?? ""
+            return if v != "" { .Some(v) } else if written == "" { .None } else { .Some(written.clone()) }
+        }
+        if !commands { return .None }
+        let command = written[1..written.len()].trim().clone()
+        // Whoever waits here for the same command finds its answer afterwards.
+        running.with { mut _busy => command_value(answers, command, cwd) }
+    }
+    fn forget(written: str) {
+        if !written.starts_with("!") { return }
+        let command = written[1..written.len()].trim().clone()
+        answers.with { mut a =>
+            a.known.remove(command) ?? ""
+            a.resting.remove(command) ?? 0
+            a.turn += 1
+        }
+    }
+    fn forget_all() {
+        answers.with { mut a =>
+            a.known = Map.new()
+            a.resting = Map.new()
+            a.turn += 1
+        }
+    }
+}
+
+priv fn command_value(answers: std.sync.Mutex<Answers>, command: str, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let (known, rests, turn) = answers.with { mut a => (a.known.get_cloned(command), (a.resting.get_cloned(command) ?? 0) > now, a.turn) }
+    if known is .Some(_) { return known }
+    if rests { return .None }
+    let out = output_of(command, cwd)
+    let done = now_ms()
+    answers.with { mut a =>
+        if a.turn == turn {
+            match out {
+                .Some(v) => a.known.insert(command.clone(), v.clone()),
+                .None => a.resting.insert(command.clone(), done + REST_MS),
+            }
+        }
+    }
+    out
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// What the command prints, without space around it. It has ten seconds; then it ends with everything it started.
+priv fn output_of(command: str, cwd: str) -> Option<str> needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", command.clone()]
+    c.cwd = cwd.clone()
+    c.timeout_ns = COMMAND_NS
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) ?? return .None
+    let done = child.close() ?? return .None
+    let said = done.stdout.trim()
+    if done.status != .Code(0) || said == "" { .None } else { .Some(said.clone()) }
+}
+
+/// The headers to send with a request to this model, later layers over earlier ones.
+pub fn headers_of(m: std.json.Value) -> Vec<(str, str)> needs { Values } {
+    let out: Vec<(str, str)> = []
+    for layer in header_layers(m) {
+        if omp.core.text_at(layer, "bearer") is .Some(key) {
+            if Values.resolve(key) is .Some(v) { put_header(mut out, "Authorization", "Bearer $v") }
+        }
+        let set = omp.core.at(layer, "set") ?? continue
+        entries(set) { name, written =>
+            if Values.resolve(written.as_str() ?? "") is .Some(v) { put_header(mut out, name, v) }
+        }
+    }
+    out
+}
+
+priv fn put_header(mut all: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..all.len() {
+        if all[i].0 == name {
+            all[i] = (name.clone(), value.clone())
+            return
+        }
+    }
+    all.push((name.clone(), value.clone()))
+}
+
+test "a written value is a variable, a command or itself" {
+    provide { std.sys.Host } {
+        provide { Values.Live({ let e: Map<str, str> = Map.new(); e.insert("KEY_NAME", "from env"); e }, "/tmp", true) } {
+            assert Values.resolve("KEY_NAME") == .Some("from env")
+            assert Values.resolve("sk-plain") == .Some("sk-plain")
+            assert Values.resolve("! printf ' out ' ") == .Some("out")
+            assert Values.resolve("!exit 3") is .None && Values.resolve("!true") is .None
+        }
+    }
+}
+
+test "a command runs once until it is forgotten, and rests after a failure" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path().clone()
+        provide { Values.Live(Map.new(), at, true) } {
+            let count = "!echo x >> runs; wc -l < runs"
+            let first = Values.resolve(count) ?? ""
+            assert first == "1" && Values.resolve(count) == .Some("1")
+            Values.forget(count)
+            assert Values.resolve(count) == .Some("2")
+            Values.forget_all()
+            assert Values.resolve(count) == .Some("3")
+            assert Values.resolve("!echo y >> bad; exit 1") is .None && Values.resolve("!echo y >> bad; exit 1") is .None
+            assert std.sys.Fs.read_text("$at/bad")? == "y\n"
+        }
+        provide { Values.Live(Map.new(), at, false) } { assert Values.resolve("!echo no >> bad") is .None }
+        assert std.sys.Fs.read_text("$at/bad")? == "y\n"
+    }
+}
