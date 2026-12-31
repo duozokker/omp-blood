@@ -1,0 +1,262 @@
+namespace omp.auth
+
+/// What the person in front was shown and asked, and what they will answer. `STATE` in a pasted text is the state of the page shown.
+priv struct Desk { shown: Vec<str>, launch: Vec<str>, said: Vec<str>, asked: Vec<str>, answers: Vec<str>, pasted: Vec<str>, is_gone: bool }
+
+priv fn person(answers: Vec<str> = [], pasted: Vec<str> = []) -> std.sync.Shared<std.sync.Mutex<Desk>> {
+    std.sync.Shared.new_mutex(Desk { shown: [], launch: [], said: [], asked: [], answers: answers.clone(), pasted: pasted.clone(), is_gone: false })
+}
+
+priv fn seen(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Desk { std.sync.Shared.with_mutex(desk) { mut d => d.clone() } }
+
+priv fn next_of(mut from: Vec<str>) -> Option<str> { if from.is_empty() { .None } else { (try from.remove(0)).ok() } }
+
+priv layer SignIn.Person(desk: std.sync.Shared<std.sync.Mutex<Desk>>): SignIn {
+    fn show(url: str, launch: Option<str>, instructions: str) {
+        std.sync.Shared.with_mutex(desk) { mut d => d.shown.push(url.clone()); d.launch.push(launch.clone() ?? ""); d.said.push(instructions.clone()) }
+    }
+    fn progress(text: str) { std.sync.Shared.with_mutex(desk) { mut d => d.said.push(text.clone()) } }
+    fn ask(question: Question) -> Option<str> { std.sync.Shared.with_mutex(desk) { mut d => d.asked.push(question.message.clone()); next_of(mut d.answers) } }
+    fn pasted() -> Option<str> {
+        std.sync.Shared.with_mutex(desk) { mut d =>
+            let state = if d.shown.is_empty() { "" } else { param(d.shown[0].split("?")[1].clone(), "state") }
+            let text: Option<str> = next_of(mut d.pasted)
+            match text { .Some(t) => .Some(t.replace("STATE", state)), .None => .None }
+        }
+    }
+    fn stopped() -> bool { std.sync.Shared.with_mutex(desk) { mut d => d.is_gone } }
+}
+
+/// What a sign-in at `provider` brings: the key, the login as JSON, or the reason why not.
+priv fn attempt(desk: std.sync.Shared<std.sync.Mutex<Desk>>, provider: str) -> str
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.tasks.Tasks }
+{
+    let .Some(p) = policy(provider) else { return "no such provider" }
+    let got = provide { SignIn.Person(desk) } { try gain_of(p, omp.core.at(p.rule, "login") ?? .Null) }
+    match got { .Ok(.Key { key }) => key.clone(), .Ok(.Grant { data }) => data.encode(), .Err(e) => e.message.clone() }
+}
+
+/// The whole sign-in, stored.
+priv fn sign_in(desk: std.sync.Shared<std.sync.Mutex<Desk>>, provider: str) -> Result<Option<Login>, AuthError>
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.tasks.Tasks }
+{
+    provide { SignIn.Person(desk) } { try login(provider) }
+}
+
+/// A browser that asks one port for one address and hands back the whole answer.
+priv fn visit(port: u16, target: str) -> str needs { std.sys.Net } {
+    let fd = match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) { .Ok(f) => move f, .Err(_) => return "no connection" }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET $target HTTP/1.1\r\nHost: localhost\r\n\r\n").view_of()) ?? ()
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
+    got.to_str() ?? ""
+}
+
+priv fn status_of(answer: str) -> str { let words = answer.split(" "); if words.len() > 1 { words[1].clone() } else { answer.clone() } }
+
+/// What the page was told, as JSON.
+priv fn page_state(answer: str) -> str {
+    let .Ok(p) = try answer.split_once("id=\"server-state\"") else { return "" }
+    let .Ok(q) = try p.after.split_once(">") else { return "" }
+    q.after.split("</script>")[0].trim()
+}
+
+/// Waits for the page and then sends the browser to each address in turn. `STATE` stands for the state of the sign-in.
+priv fn browse(desk: std.sync.Shared<std.sync.Mutex<Desk>>, targets: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    if targets.is_empty() { return [] }
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while seen(desk).shown.is_empty() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    let now = seen(desk)
+    if now.shown.is_empty() { return ["no page was shown"] }
+    let query = now.shown[0].split("?")[1].clone()
+    let back = param(query, "redirect_uri")
+    if back.is_empty() { back = param(query, "callback_url") }
+    let .Ok(url) = try http.parse_url(back) else { return ["no way back in $query"] }
+    let out: Vec<str> = []
+    for t in targets { out.push(visit(url.port, t.replace("STATE", param(query, "state")))) }
+    out
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn plain_back(port: u16 = 0) -> Back { Back { port, path: "/callback", hostname: "localhost" } }
+
+/// One browser sign-in with the state `st`, and what the browser got.
+priv fn trip(back: Back, desk: std.sync.Shared<std.sync.Mutex<Desk>>, targets: Vec<str>) -> (Result<Landed, AuthError>, Vec<str>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let user = fork { browse(desk, targets) }
+        let got = provide { SignIn.Person(desk) } { try sign_in_at(back, "st", "Do it", { to => "https://login.example.test/go?state=st&redirect_uri=${encoded(to)}" }) }
+        (got, user.join_ok())
+    }
+}
+
+// upstream: callback-server-security.test.ts, callback-server-launch-route.test.ts
+test "only the redirect of this sign-in ends it, and the short address leads to the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let desk = person()
+        defer std.sync.Shared.release_mutex(move desk)
+        let nasty = "%3C%2FScRiPt%3E%3Cscript%20id%3Dinjected%3E%20%24%26%20%24%27"
+        let (got, answers) = trip(plain_back(), desk, [
+            "/launch", "/nope", "/callback?error=access_denied&error_description=$nasty", "/callback", "/callback?code=stolen&state=other", "/callback?code=$nasty&state=STATE",
+        ])
+        let .Ok(landed) = got else { fail NotFound {} }
+        assert landed.code == "</ScRiPt><script id=injected> $& $'" && landed.state == "st"
+        let now = seen(desk)
+        assert landed.redirect.starts_with("http://localhost:") && now.launch[0] == landed.redirect.replace("/callback", "/launch")
+        assert now.said == ["Do it", "Waiting for you to finish in the browser…", "Finishing sign-in…"]
+        let codes: Vec<str> = []
+        for a in answers { codes.push(status_of(a)) }
+        assert codes == ["302", "404", "500", "500", "500", "200"]
+        assert answers[0].contains("\r\nLocation: ${now.shown[0]}\r\n")
+        assert page_state(answers[2]) == "{\"ok\":false,\"error\":\"Authorization failed: \\u003c/ScRiPt>\\u003cscript id=injected> $& $'\"}"
+        assert page_state(answers[3]) == "{\"ok\":false,\"error\":\"Missing authorization code\"}"
+        assert page_state(answers[4]) == "{\"ok\":false,\"error\":\"State mismatch - possible CSRF attack\"}"
+        assert page_state(answers[5]) == "{\"ok\":true,\"code\":\"\\u003c/ScRiPt>\\u003cscript id=injected> $& $'\",\"state\":\"st\"}"
+    }
+}
+
+test "a refused consent ends the sign-in, and its page does not call it a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let desk = person()
+        defer std.sync.Shared.release_mutex(move desk)
+        let (got, answers) = trip(plain_back(), desk, ["/callback?error=access_denied&error_description=User+denied&state=STATE"])
+        let .Err(e) = got else { fail NotFound {} }
+        assert e.message == "Authorization failed: User denied" && e.code == "access_denied"
+        assert status_of(answers[0]) == "200" && page_state(answers[0]) == "{\"ok\":false,\"canceled\":true,\"error\":\"Sign-in canceled. You can close this window.\"}"
+    }
+}
+
+// upstream: callback-server-manual-input.test.ts
+test "what is pasted counts like the redirect when it belongs to this sign-in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for bad in ["http://localhost/callback?state=st", "http://localhost/callback?code=first&state=wrong", "http://127.0.0.1:5/x?error=access_denied&state=other"] {
+            for good in ["http://localhost/callback?code=good&state=st", "code=good&state=st", "good#st", "good"] {
+                let desk = person([], [bad.clone(), good.clone()])
+                defer std.sync.Shared.release_mutex(move desk)
+                let (got, _) = trip(plain_back(), desk, [])
+                assert got is .Ok(landed) && landed.code == "good"
+            }
+        }
+        let desk = person([], ["http://127.0.0.1:5/x?error=access_denied&state=st"])
+        defer std.sync.Shared.release_mutex(move desk)
+        let (got, _) = trip(plain_back(), desk, [])
+        assert got is .Err(e) && e.code == "access_denied"
+    }
+}
+
+test "a way back that no page can take is pasted, and leaving the question ends it at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let back = Back { port: 0, path: "/callback", hostname: "localhost", redirect: "test-oauth://callback", paste_only: true }
+        let desk = person(["code=x&state=wrong", " code=good&state=st "])
+        defer std.sync.Shared.release_mutex(move desk)
+        let (got, _) = trip(back, desk, [])
+        assert got is .Ok(landed) && landed.code == "good" && landed.redirect == "test-oauth://callback"
+        assert seen(desk).said[1] == "Waiting for you to paste the address or code from your browser…" && seen(desk).asked.len() == 2
+        let other = person()
+        defer std.sync.Shared.release_mutex(move other)
+        let (left, _) = trip(back, other, [])
+        assert left is .Err(e) && e.is_cancel() && e.message == "Login cancelled" && seen(other).asked.len() == 1
+    }
+}
+
+// upstream: callback-server-port-fallback.test.ts
+test "a taken port moves the sign-in only where the provider allows it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let taken = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move taken)
+        let other = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move other)
+        let port = std.sys.Net.local_port(taken)?
+        let spare = std.sys.Net.local_port(other)?
+        let say: Vec<(Back, str)> = [
+            (Back { port, path: "/callback", hostname: "localhost", any_port: false }, "OAuth callback port $port is in use. The OAuth provider validates redirect URIs against its registered callback"),
+            (Back { port, path: "/callback", hostname: "localhost", redirect: "http://localhost:$port/callback" }, "OAuth callback port $port is in use, but oauth.redirectUri (http://localhost:$port/callback) requires this exact port."),
+            (Back { port, path: "/callback", hostname: "localhost", redirect: "http://localhost:$port/callback", spare_port: spare }, "OAuth callback ports $port and $spare are in use, but"),
+        ]
+        for (back, want) in say {
+            let desk = person()
+            defer std.sync.Shared.release_mutex(move desk)
+            let (got, _) = trip(back, desk, [])
+            assert got is .Err(e) && e.message.starts_with(want)
+            assert seen(desk).shown.is_empty()
+        }
+        spare = free_port()?
+        let desk = person()
+        defer std.sync.Shared.release_mutex(move desk)
+        let (got, _) = trip(plain_back(port), desk, ["/callback?code=c&state=STATE"])
+        assert got is .Ok(landed) && !landed.redirect.contains(":$port/")
+        assert seen(desk).said[0].starts_with("Preferred port $port unavailable, using port ")
+        let next = person()
+        defer std.sync.Shared.release_mutex(move next)
+        let back = Back { port, path: "/auth/callback", hostname: "localhost", redirect: "http://localhost:$port/auth/callback", any_port: false, spare_port: spare }
+        let (moved, _) = trip(back, next, ["/auth/callback?code=c&state=STATE"])
+        assert moved is .Ok(landed) && landed.redirect == "http://localhost:$spare/auth/callback"
+        assert seen(next).said[0] == "Preferred port $port unavailable, using registered port $spare"
+    }
+}
+
+test "no short address where the way back is another machine, another program or that address itself" {
+    assert launch_url(plain_back(7), 7) == .Some("http://localhost:7/launch")
+    for (path, to) in [("/launch", ""), ("/callback", "http://localhost:14599/launch"), ("/callback", "vscode://gitlab.gitlab-workflow/authentication"), ("/callback", "https://auth.example.com/oauth/callback")] {
+        assert launch_url(Back { port: 7, path: path.clone(), hostname: "localhost", redirect: to.clone() }, 7) is .None
+    }
+}
+
+test "a sign-in nobody finishes ends after five minutes, one that is left ends at once" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let desk = person()
+        defer std.sync.Shared.release_mutex(move desk)
+        let late = provide { SignIn.Person(desk) } { try sign_in_at(plain_back(), "st", "", { to => to.clone() }) }
+        assert late is .Err(e) && e.message == "OAuth callback cancelled: TimeoutError: The operation timed out." && e.is_cancel()
+        assert std.sys.Clock.now() / 1_000_000_000 == 300
+        std.sync.Shared.with_mutex(desk) { mut d => d.is_gone = true }
+        let left = provide { SignIn.Person(desk) } { try sign_in_at(plain_back(), "st", "", { to => to.clone() }) }
+        assert left is .Err(e) && e.message == "Login cancelled"
+    }
+}
+
+// upstream: oauth-callback-port-env.test.ts
+test "variables move the way back, and a tunnel nails it down" {
+    let rule = std.json.Value.parse(r#"{"port":54545,"portEnv":"PI_ANTHROPIC_OAUTH_CALLBACK_PORT","path":"/callback","hostname":"localhost","portFallback":true}"#)?
+    let fixed = std.json.Value.parse(r#"{"port":1455,"path":"/callback","hostname":"localhost","portFallback":false,"fallbackPort":1457}"#)?
+    let own = "PI_ANTHROPIC_OAUTH_CALLBACK_PORT"
+    let tunnel = "OMP_AUTH_BROKER_CALLBACK_PORT"
+    let cases: Vec<(bool, Vec<(str, str)>, str)> = [
+        (true, [], "54545 true 0"), (true, [(own.clone(), "0")], "0 true 0"), (true, [(own.clone(), "54600")], "54600 true 0"),
+        (true, [(own.clone(), "54601"), (tunnel.clone(), "54600")], "54600 false 0"), (false, [], "1455 false 1457"), (false, [(tunnel.clone(), "1455")], "1455 false 0"),
+        (true, [(own.clone(), "70000")], "$own must be a port number between 0 and 65535, got: 70000"), (true, [(own.clone(), "x1")], "$own must be a port number between 0 and 65535, got: x1"),
+    ]
+    for (has_env, vars, want) in cases {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, vars)?), http.Client.Stub(.empty()) } {
+            let got = match try back_of(if has_env { rule } else { fixed }) { .Ok(b) => "${b.port} ${b.any_port} ${b.spare_port}", .Err(e) => e.message.clone() }
+            assert got == want
+        }
+    }
+}
+
+// upstream: oauth-device-code.test.ts
+test "looking for the person's consent keeps the server's pace and ends in time" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let desk = person()
+        defer std.sync.Shared.release_mutex(move desk)
+        provide { SignIn.Person(desk) } {
+            let looks: u64 = 0
+            let done = poll_until(5.0, 60, { => looks += 1; .Ok(if looks == 1 { Look.Pending } else if looks == 2 { Look.SlowDown { wait_ms: 0 } } else { Look.Done { value: .Str("in") } }) })?
+            assert done == .Str("in") && looks == 3 && now_ms() == 15_000
+            let e = try poll_until(5.0, 60, { => .Ok(Look.Failed { message: "authorization denied" }) })
+            assert e is .Err(why) && why.message == "authorization denied"
+            let slow = try poll_until(1.0, 20, { => .Ok(Look.SlowDown { wait_ms: 0 }) })
+            assert slow is .Err(why) && why.message.starts_with("Device flow timed out after one or more slow_down responses.")
+            let began = now_ms()
+            let late = try poll_until(0.0, 3, { => .Ok(Look.Pending) })
+            assert late is .Err(why) && why.message == "Device flow timed out" && now_ms() - began == 3_000
+            let left = try poll_until(5.0, 60, { => std.sync.Shared.with_mutex(desk) { mut d => d.is_gone = true }; .Ok(Look.Done { value: .Null }) })
+            assert left is .Err(why) && why.message == "Login cancelled"
+        }
+    }
+}
