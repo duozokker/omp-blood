@@ -1,0 +1,231 @@
+/// Renewing the access token of an OAuth login, once for all processes that share the store.
+namespace omp.auth
+
+/// How long a lease holds without a sign of life, how long a caller waits for its turn, and after which age a dead holder may no longer save.
+priv const LEASE_MS: i64 = 15_000
+priv const WAIT_MS: i64 = 10_000
+priv const STALLED_MS: i64 = 120_000
+/// The wait after a renewal that failed while the token still works.
+priv const RETRY_MS: i64 = 10_000
+
+@derive(Copy, Eq)
+pub enum Why {
+    /// The token is about to run out.
+    Expiry,
+    /// The provider refused it.
+    Refused,
+}
+
+/// How long before its end a token of the provider is renewed.
+priv fn renewal_window(provider: str) -> i64 {
+    let .Some(p) = policy(provider) else { return 60_000 }
+    match omp.core.at(p.rule, "refresh") { .Some(r) => ms_at(r, "windowMs") ?? 60_000, .None => 60_000 }
+}
+
+/// When the token really runs out. Some providers' logins were stored with a wrong date.
+priv fn real_expiry(l: Login) -> i64 {
+    let .Some(p) = policy(l.provider) else { return l.expires() }
+    if p.text("expiry") != .Some("jwt-or-never") { return l.expires() }
+    jwt_expiry(l.access(), 300_000) ?? NEVER
+}
+
+/// Asks the provider for a new token and answers the renewed login. Stores nothing.
+priv fn exchange(l: Login, why: Why) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { AuthError } {
+    let p = policy(l.provider) ?? fail AuthError.of("Unknown OAuth provider: ${l.provider}")
+    if disabled_reason(l.provider) is .Some(reason) { fail AuthError.of(reason) }
+    if omp.core.at(p.rule, "login") is .None { fail AuthError.of("Unknown OAuth provider: ${l.provider}") }
+    let .Some(rule) = omp.core.at(p.rule, "refresh") else { return l.data.clone() }
+    match omp.core.text_or(rule, "kind", "none") {
+        "none" => l.data.clone(),
+        "hook" => refresh_hook(omp.core.text_or(rule, "hook", ""), l)?,
+        _ => {
+            for field in omp.core.items_at(rule, "require") {
+                let name = field.as_str() ?? ""
+                if omp.core.text_or(l.data, name, "").is_empty() { fail AuthError.of("${l.provider} credentials are missing $name; sign in again") }
+            }
+            requested(p, rule, l, why)?
+        },
+    }
+}
+
+/// The same in a task of its own, where the real environment cannot go.
+priv fn exchange_with(vars: Vec<(str, str)>, l: Login, why: Why) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { AuthError } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, vars) ?? fail AuthError.of("The environment has a name that cannot be used")) } { exchange(l, why)? }
+}
+
+priv fn requested(p: Policy, rule: std.json.Value, l: Login, why: Why) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { AuthError } {
+    let vars = client_vars(p)?
+    vars.of.push(("refresh_token", l.refresh()))
+    vars.of.push(("claude_code_axios_version", AXIOS_VERSION))
+    // OpenAI's words for the two reasons.
+    vars.of.push(("refresh_reason", if why == .Refused { "unauthorized_recovery" } else { "proactive_expiry" }))
+    let scopes: Vec<str> = []
+    for s in omp.core.items_at(rule, "scopes") { scopes.push(s.as_str() ?? "") }
+    let extra = headers_hook(omp.core.text_or(rule, "headersHook", ""))?
+    let request = omp.core.at(rule, "token") ?? .Null
+    let dead = omp.core.at(rule, "deadGrant") ?? .Null
+    let a = match move (try token_call(p.id, request, refresh_params(vars, std.text.join(scopes, " ")), vars, extra, dead, .Refresh)) {
+        .Ok(a) => move a,
+        // A grant older than one of the scopes is refused as a whole. Without `scope` it gives again what it holds.
+        .Err(e) => if e.status == 400 && e.code == "invalid_scope" && !scopes.is_empty() { token_call(p.id, request, refresh_params(vars, ""), vars, extra, dead, .Refresh)? } else { fail e },
+    }
+    let body: std.json.Value = if a.body is .Null { .Str(a.text.clone()) } else { a.body.clone() }
+    let fresh = with_userinfo(rule, login_of(p.id, omp.core.at(rule, "credential") ?? .Null, body, l.data)?, vars, extra)
+    after_grant(omp.core.text_or(rule, "afterRefresh", ""), fresh, body, false, l.data)?
+}
+
+priv fn refresh_params(vars: Vars, scope: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("grant_type", "refresh_token")]
+    for key in ["refresh_token", "client_id", "client_secret"] { out.push((key.clone(), var_of(vars, key))) }
+    out.push(("scope", scope.clone()))
+    out
+}
+
+priv fn refresh_hook(hook: str, l: Login) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { AuthError } {
+    match hook {
+        // GitHub's token is used as it is.
+        "github-copilot" => with_fields(l.data, [("access", .Str(l.refresh())), ("expires", std.json.Value.from_i64(now_ms().to_i64() + 315_576_000_000))]),
+        "cursor" => refresh_cursor(l.data)?,
+        "zai-project-token" => {
+            if l.refresh().is_empty() { fail AuthError { message: "Z.ai credentials predate project tokens; run /login zai-coding-plan again", definitive: .Some(true) } }
+            zai_project_token(l.data, l.refresh())?
+        },
+        other => fail AuthError { message: "not ported yet: token refresh of ${l.provider} ($other)", definitive: .Some(false) },
+    }
+}
+
+/// Whether the sign-in is over, by the provider's own word or else by the text.
+priv fn is_over(e: AuthError) -> bool {
+    if e.definitive is .Some(verdict) { return verdict }
+    let text = std.text.ascii_lower_str(e.message)
+    if has_any(text, ["invalid_grant", "invalid_token", "unauthorized_client"]) || has_word(text, "revoked") { return true }
+    for token in ["refresh token", "refresh_token", "refreshtoken"] {
+        if (try text.find(token)) is .Ok(at) { if text[at..text.len()].contains("expired") { return true } }
+    }
+    has_word(text, "401") && !has_any(text, [
+        "timeout", "timed out", "network", "fetch failed", "econn", "enotfound", "socket hang up", "rate limit", "rate-limit", "ratelimit", "too many requests",
+        "temporar", "unavailable", "forbidden", "permission_denied", "cloudflare", "captcha",
+    ]) && !["408", "425", "429", "500", "502", "503", "504", "520", "522", "524", "529"].any({ n => has_word(text, n) })
+}
+
+priv fn has_any(text: str, words: Vec<str>) -> bool { words.any({ w => text.contains(w) }) }
+
+priv fn is_letter(text: str, i: u64) -> bool {
+    let b = std.bytes.of_str(text)[i]
+    b == 95 || (b >= 48 && b <= 57) || (b >= 97 && b <= 122)
+}
+
+priv fn has_word(text: str, word: str) -> bool {
+    let from: u64 = 0
+    while from + word.len() <= text.len() {
+        let at = (text[from..text.len()].find(word) ?? return false) + from
+        let end = at + word.len()
+        if (at == 0 || !is_letter(text, at - 1)) && (end == text.len() || !is_letter(text, end)) { return true }
+        from = end
+    }
+    false
+}
+
+/// The stored login with what the provider answered. Fields the answer leaves out stay, but the organization's only while it is the same one.
+priv fn merged(old: std.json.Value, new: std.json.Value) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    omp.core.each_field(new) { k, v => if k != "refreshExpires" { fields.push((k.clone(), v.clone())) } }
+    let org = omp.core.text_at(new, "orgId")
+    if org is .Some(id) && omp.core.text_at(old, "orgId") != .Some(id) {
+        for key in ["region", "orgName"] { if omp.core.at(new, key) is .None { fields.push((key.clone(), .Null)) } }
+    }
+    // Only the login says when the grant ends. A refresh may only bring that forward.
+    match (ms_at(old, "refreshExpires"), ms_at(new, "refreshExpires")) {
+        (.Some(a), .Some(b)) if b < a => fields.push(("refreshExpires", std.json.Value.from_i64(b))),
+        _ => {},
+    }
+    with_fields(old, fields)
+}
+
+priv fn find_login(provider: str, id: i64) -> Option<Login> needs { Book } {
+    for l in Book.logins(provider, false) { if l.id == id && l.kind == .OAuth { return .Some(l.clone()) } }
+    .None
+}
+
+/// The login with a token that works for a while. `refused` is the access token the provider has just turned down, or empty.
+/// Fails with `definitive: .Some(true)` when the login was found dead and taken out of use.
+pub fn renew(login: Login, refused: str) -> Login needs { Book, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { AuthError } {
+    let owner = "${std.Uuid.v4() ?? fail AuthError.of("No random numbers")}"
+    let provider = login.provider.clone()
+    let deadline = now_ms().to_i64() + WAIT_MS
+    let took_over = false
+    let l = login.clone()
+    loop {
+        l = find_login(provider, login.id) ?? fail AuthError { message: "The $provider login was removed", definitive: .Some(true) }
+        let is_fresh = real_expiry(l) > now_ms().to_i64() + renewal_window(provider)
+        if is_fresh && l.access() != refused { return l }
+        if refused.is_empty() && real_expiry(l) > now_ms().to_i64() && is_held_back(l) { return l }
+        match Book.lease(l.id, owner, now_ms().to_i64() + LEASE_MS) {
+            .Refused => {},
+            .Taken { stalled } => { took_over = stalled; break },
+        }
+        if now_ms().to_i64() >= deadline { return spared(l, refused, AuthError { message: "OAuth token refresh timed out for provider: $provider", code: "timeout" })? }
+        std.tasks.sleep(std.time.millis(50)) ?? fail AuthError.of("credential refresh aborted")
+    }
+    defer Book.release(l.id, owner)
+    // Somebody may have renewed it between the look and the lease.
+    let now = find_login(provider, l.id) ?? fail AuthError { message: "The $provider login was removed", definitive: .Some(true) }
+    if now.access() != l.access() && real_expiry(now) > now_ms().to_i64() + renewal_window(provider) { return now }
+    l = now
+    let why: Why = if refused.is_empty() { .Expiry } else { .Refused }
+    let vars = std.sys.Env.vars()
+    let answer = omp.core.beside({ => try exchange_with(vars, l, why) }, { =>
+        let _ = try std.tasks.sleep(std.time.millis(200))
+        let _ = Book.lease(l.id, owner, now_ms().to_i64() + LEASE_MS)
+        .None
+    })
+    match answer {
+        .Ok(data) => {
+            let next = l.clone()
+            next.data = merged(l.data, data)
+            if !save_renewed(l, next.data, owner) { return find_login(provider, l.id) ?? fail AuthError { message: "The $provider login was removed", definitive: .Some(true) } }
+            Book.unblock(l.id, "$provider:oauth", "oauth-refresh-failure")
+            next
+        },
+        .Err(e) => {
+            if !is_over(e) { return spared(l, refused, e)? }
+            // The one who held the lease before may have spent this token and still be saving the next.
+            if took_over { return spared(l, refused, AuthError.of("OAuth refresh for $provider waits for a stalled refresher that may still save its token"))? }
+            if Book.disable(l.id, "oauth refresh failed: ${e.message}", l.data, owner) { fail AuthError { definitive: .Some(true), ..e } }
+            let other = find_login(provider, l.id) ?? fail AuthError { definitive: .Some(true), ..e }
+            if other.access() != l.access() { return other }
+            fail e
+        },
+    }
+}
+
+/// The provider has already used up the old refresh token, so a busy store is asked again for a minute.
+priv fn save_renewed(old: Login, data: std.json.Value, owner: str) -> bool needs { Book, std.sys.Clock, std.tasks.Tasks } {
+    let until = now_ms().to_i64() + 60_000
+    let wait: u64 = 50
+    loop {
+        let _ = Book.lease(old.id, owner, now_ms().to_i64() + LEASE_MS)
+        if Book.swap(old.id, old.data, data, owner) { return true }
+        match find_login(old.provider, old.id) { .Some(l) if same_json(l.data, old.data) => {}, _ => return false }
+        if now_ms().to_i64() > until { return false }
+        let .Ok(_) = try std.tasks.sleep(std.time.millis(wait.to_i64())) else { return false }
+        wait = std.num.min(wait * 2, 1_000)
+    }
+}
+
+/// After a renewal that failed for now, a token that still works goes on. A refused one does not.
+priv fn spared(l: Login, refused: str, e: AuthError) -> Login needs { Book, std.sys.Clock } fails { AuthError } {
+    if !refused.is_empty() || real_expiry(l) <= now_ms().to_i64() { fail e.clone() }
+    let id = "${l.id}"
+    let mark = "${now_ms().to_i64() + RETRY_MS} ${l.access()}"
+    Book.memory({ mut m => m.held_back.insert(id.clone(), mark.clone()) })
+    l.clone()
+}
+
+priv fn is_held_back(l: Login) -> bool needs { Book, std.sys.Clock } {
+    let id = "${l.id}"
+    let mark = ""
+    Book.memory({ mut m => mark = m.held_back.get(id) ?? "" })
+    let .Ok(p) = try mark.split_once(" ") else { return false }
+    p.after == l.access() && (std.text.parse_i64(p.before) ?? 0) > now_ms().to_i64()
+}

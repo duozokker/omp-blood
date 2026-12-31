@@ -1,0 +1,162 @@
+namespace omp.auth
+
+priv const OLD_ANTHROPIC: str = r#"{"access":"old","refresh":"r1","expires":1000,"email":"a@example.test","accountId":"u1","orgId":"o1","orgName":"Org","note":"kept"}"#
+
+priv fn body_of(i: u64) -> std.json.Value needs { http.ClientStubCtrl } {
+    let text = match http.ClientStubCtrl.requests()[i].body { .Text { data } => data.clone(), _ => "" }
+    std.json.Value.parse(text) ?? .Str(text)
+}
+
+/// How often a refresh token was sent. After a renewal the account is looked up too.
+priv fn spent() -> u64 needs { http.ClientStubCtrl } { http.ClientStubCtrl.requests().filter({ r => r.url.ends_with("/v1/oauth/token") }).len() }
+
+priv fn seed(provider: str, json: str) -> i64 needs { Book } fails { AuthError } { Book.save(Login.of_oauth(provider, std.json.Value.parse(json) ?? .Null))? }
+
+test "a token about to run out is renewed as the rule says and saved, and unknown fields stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"new","refresh_token":"r2","expires_in":3600}"#)
+            let id = seed("anthropic", OLD_ANTHROPIC)?
+            let c = credential_for("anthropic", "s", "") ?? .None
+            assert c is .Some(x) && "${x.token.expose()}" == "new" && x.is_oauth && x.id == .Some(id) && x.account == .Some("u1")
+            let sent = http.ClientStubCtrl.requests()[0]
+            assert sent.url == "https://platform.claude.com/v1/oauth/token" && sent.headers.get("User-Agent") == .Some("axios/1.15.2")
+            let ask = body_of(0)
+            assert omp.core.text_at(ask, "grant_type") == .Some("refresh_token") && omp.core.text_at(ask, "refresh_token") == .Some("r1")
+            assert omp.core.text_at(ask, "client_id") == .Some("9d1c250a-e61b-44d9-88ed-5944d1962f5e")
+            assert (omp.core.text_at(ask, "scope") ?? "").starts_with("user:profile user:inference")
+            let l = Book.logins("anthropic", false)[0]
+            assert l.id == id && l.refresh() == "r2" && l.text("note") == .Some("kept") && l.text("orgName") == .Some("Org")
+            assert l.expires() > now_ms().to_i64() + 3_500_000
+            // It works now, so nobody is asked again.
+            let _ = credential_for("anthropic", "s", "")?
+            assert spent() == 1
+        }
+    }
+}
+
+test "a dead grant takes the login out of use, a hold of the account does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let id = seed("anthropic", OLD_ANTHROPIC)?
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 400, r#"{"error":"invalid_grant","error_description":"account_on_hold"}"#)
+            let .Err(e) = try credential_for("anthropic", "s", "") else { fail NotFound {} }
+            assert e.definitive == .Some(false) && e.message.starts_with("anthropic token refresh failed: 400 ")
+            assert Book.logins("anthropic", false).len() == 1 && Book.blocks("anthropic:oauth")[0].scope == "oauth-refresh-failure"
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 400, r#"{"error":"invalid_grant"}"#)
+            assert credential_for("anthropic", "s", "")? is .None
+            let gone = Book.logins("anthropic", true)
+            assert gone.len() == 1 && gone[0].id == id && (gone[0].disabled ?? "").starts_with("oauth refresh failed: anthropic token refresh failed: 400")
+        }
+    }
+}
+
+test "a scope the grant never had is left out the second time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let _ = seed("anthropic", OLD_ANTHROPIC)?
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 400, r#"{"error":"invalid_scope"}"#)
+            let r = try credential_for("anthropic", "s", "")
+            assert r is .Err(_) && http.ClientStubCtrl.request_count() == 2
+            assert omp.core.text_at(body_of(0), "scope") is .Some(_) && omp.core.text_at(body_of(1), "scope") is .None
+        }
+    }
+}
+
+test "a token that still works outlives a failed renewal, and the server is left alone for a while" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 503, "busy")
+            let soon = now_ms() + 120_000
+            let _ = seed("anthropic", "{\"access\":\"works\",\"refresh\":\"r1\",\"expires\":$soon,\"email\":\"a@example.test\"}")?
+            for _ in 0..3 {
+                let c = credential_for("anthropic", "s", "")?
+                assert c is .Some(x) && "${x.token.expose()}" == "works"
+            }
+            assert spent() == 1
+        }
+    }
+}
+
+priv fn ask_all(count: u64) -> Vec<str> needs { Book, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let l = Book.logins("anthropic", false)[0]
+    scope {
+        let a = fork { one_renewal(l) }
+        let b = fork { one_renewal(l) }
+        let c = fork { one_renewal(l) }
+        [a.join_ok(), b.join_ok(), c.join_ok()]
+    }
+}
+
+priv fn one_renewal(l: Login) -> str needs { Book, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide { std.sys.Env.Empty } { match try renew(l, "") { .Ok(x) => x.access(), .Err(e) => e.message } }
+}
+
+test "many callers at once spend the refresh token once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"new","refresh_token":"r2","expires_in":3600}"#)
+            let _ = seed("anthropic", OLD_ANTHROPIC)?
+            assert ask_all(3) == ["new", "new", "new"]
+            assert spent() == 1
+        }
+    }
+}
+
+test "when a silent holder may still save its token, a refusal does not end the login" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 400, r#"{"error":"invalid_grant"}"#)
+            let id = seed("anthropic", OLD_ANTHROPIC)?
+            let _ = Book.lease(id, "gone", now_ms().to_i64() - 1_000)
+            let .Err(e) = try renew(Book.logins("anthropic", false)[0], "") else { fail NotFound {} }
+            assert e.message == "OAuth refresh for anthropic waits for a stalled refresher that may still save its token"
+            assert Book.logins("anthropic", false).len() == 1
+        }
+    }
+}
+
+priv fn refusal(used: omp.core.Credential, status: u64, kind: omp.core.FailureKind, message: str) -> Refusal {
+    Refusal { provider: "anthropic", session: "s", used: used.clone(), failure: omp.core.Failure { kind, status }, message: message.clone() }
+}
+
+test "a refused token is renewed once, then the next account takes over, and a limit moves on at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"renewed","refresh_token":"r9","expires_in":3600}"#)
+            let _ = seed("anthropic", r#"{"access":"one","refresh":"r1","expires":8640000000000000,"email":"a@example.test","accountId":"u1"}"#)?
+            let _ = seed("anthropic", r#"{"access":"two","refresh":"r2","expires":8640000000000000,"email":"b@example.test","accountId":"u2"}"#)?
+            let .Some(first) = credential_for("anthropic", "s", "")? else { fail NotFound {} }
+            // The session stays with it.
+            let .Some(again) = credential_for("anthropic", "s", "")? else { fail NotFound {} }
+            assert again.id == first.id
+            let .Send { credential: same, is_renewed } = next_credential(refusal(first, 401, .Auth, "401 unauthorized"))? else { fail NotFound {} }
+            assert is_renewed && same.id == first.id && "${same.token.expose()}" == "renewed"
+            let r = refusal(same, 401, .Auth, "401 unauthorized")
+            r.is_renewed = true
+            let .Send { credential: other, is_renewed: fresh } = next_credential(r)? else { fail NotFound {} }
+            assert !fresh && other.id != first.id
+            // Both are out now: the caller hears when the first one is back.
+            let limit = refusal(other, 429, .Billing, "usage limit reached")
+            limit.failure.retry_after_ms = .Some(3_600_000)
+            let .Wait { retry_at_ms } = next_credential(limit)? else { fail NotFound {} }
+            let wait = retry_at_ms - now_ms().to_i64()
+            assert wait > 50_000 && wait <= 60_000
+        }
+    }
+}
