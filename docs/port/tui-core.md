@@ -89,7 +89,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-042 (P1) Legacy CSI/SS3 decode arrows, home/end, F1–F12 (`~` numbers 1–34), `CSI Z` = shift+tab, xterm modifier parameter (mask = n−1), lock bits ignored, hyper/meta rejected. packages/tui/src/driver/input/keys.ts:337
 - [ ] TUI-043 (P1) Kitty `CSI code[:shifted[:base]];mods[:event];text u`: event 1 press, 2 repeat, 3 release; associated text wins; Caps Lock uppercases a letter's text; non-ASCII keys with modifiers take the base-layout key; keypad codes type their digit unmodified and navigate when modified; other private-use codes are ignored. packages/tui/src/driver/input/keys.ts:277
 - [ ] TUI-044 (P1) xterm modifyOtherKeys `CSI 27;mods;code~` decodes like CSI-u. packages/tui/src/driver/input/keys.ts:354
-- [ ] TUI-045 (P1) Terminal replies never reach the editor: DA1, DA2, kitty flags, DECRPM, color scheme 997, DSR, CPR (only while one is pending), XTWINOPS 4/6/8/48, OSC 4/10/11/12 colors, OSC 99, iTerm cell size, XTVERSION, kitty graphics replies; unrecognized sequences are dropped with a debug log. packages/tui/src/driver/input/replies.ts:291
+- [ ] TUI-045 (P1) Terminal replies never reach the editor: DA1, DA2, kitty flags, DECRPM, color scheme 997, DSR, CPR (only while one is pending), XTWINOPS 4/6/8/48, OSC 4/10/11/12 colors, OSC 99, iTerm cell size, XTVERSION, kitty graphics replies; unrecognized sequences are dropped with a debug log. packages/tui/src/driver/input/replies.ts:166
 - [ ] TUI-046 (P1) Mouse: SGR `CSI <b;x;y M/m` (and legacy X10) gives 0-based row/col, left/middle/right/none, press/release/drag/move, wheel up/down/left/right, shift/alt/ctrl. packages/tui/src/driver/input/mouse.ts:23
 - [ ] TUI-047 (P2) Byte 0x08 is `backspace`, or `ctrl+backspace` where the terminal sends it for that chord (Windows Terminal family). packages/tui/src/driver/input/keys.ts:72
 - [ ] TUI-048 (P2) rxvt forms: `CSI a-e` = shift+arrows, `SS3 a-e` = ctrl+arrows, `CSI n$` shift and `CSI n^` ctrl variants; Linux console `ESC[[A-E` = F1–F5; application keypad `SS3 j-y`, `X`, `M` type digits, operators and Enter. packages/tui/src/driver/input/keys.ts:371
@@ -133,13 +133,13 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-080 (P1) The emulator is identified as base, trueColor, kitty, ghostty, wezterm, iterm2, vscode, alacritty, warp, orca, otty, rio, rex, tern, monstar or windowsTerminal from TERM_PROGRAM (`zed`→alacritty), then KITTY_WINDOW_ID, GHOSTTY_RESOURCES_DIR, WEZTERM_PANE, ITERM_SESSION_ID, VSCODE_PID, ALACRITTY_WINDOW_ID, WT_SESSION, LC_TERMINAL, tmux client names, TERM, COLORTERM. packages/tui/src/driver/caps/identity.ts:198
 - [ ] TUI-081 (P1) Each terminal has a profile: image protocol, truecolor, hyperlinks, synchronized output, notification (bell, osc9, osc99), Jamo width, progress keepalive, text sizing, emoji widths, styled underlines; `base` has none of them. packages/tui/src/driver/caps/identity.ts:97
 - [ ] TUI-082 (P1) Multiplexer detection order: herdr, tmux, screen, zellij, cmux, wmux, then TERM `tmux*`/`screen*`, then orca. packages/tui/src/driver/mux/detect.ts:54
-- [ ] TUI-083 (P1) Truecolor when the profile says so, `COLORTERM` is truecolor/24bit, WT_SESSION, or local Windows; else 256 colors if TERM contains `256`, else 16. packages/tui/src/driver/caps/env.ts:214
-- [ ] TUI-084 (P1) Synchronized output is off with `PI_NO_SYNC_OUTPUT=1` or `PI_TUI_SYNC_OUTPUT=0`, on with `PI_FORCE_SYNC_OUTPUT=1`/`PI_TUI_SYNC_OUTPUT=1`; else on for Herdr, off in other multiplexers, on with TERM_FEATURES `Sy`, Windows Terminal, or the profile. packages/tui/src/driver/caps/env.ts:84
-- [ ] TUI-085 (P1) OSC 8 links: `PI_NO_HYPERLINKS=1`/`PI_FORCE_HYPERLINKS=1` override; off in screen, in tmux only with tmux ≥3.4, on in Herdr, else by profile. packages/tui/src/driver/caps/env.ts:109
-- [ ] TUI-086 (P2) `PI_FORCE_IMAGE_PROTOCOL` = kitty|sixel|iterm|iterm2|none|off|0 forces the image protocol; images are off in VS Code, Alacritty, Herdr, Paseo, Warp on Windows/WSL, and kitty under tmux without passthrough. packages/tui/src/driver/caps/env.ts:125
-- [ ] TUI-087 (P2) Before the background reply, dark mode comes from `COLORFGBG` (background 7 or ≥9 means light), else dark. packages/tui/src/driver/caps/env.ts:187
+- [ ] TUI-083 (P1) Truecolor when the profile says so, `COLORTERM` is truecolor/24bit, WT_SESSION, or local Windows; else 256 colors if TERM contains `256`, else 16. packages/tui/src/driver/caps/env.ts:160
+- [ ] TUI-084 (P1) Synchronized output is off with `PI_NO_SYNC_OUTPUT=1` or `PI_TUI_SYNC_OUTPUT=0`, on with `PI_FORCE_SYNC_OUTPUT=1`/`PI_TUI_SYNC_OUTPUT=1`; else on for Herdr, off in other multiplexers, on with TERM_FEATURES `Sy`, Windows Terminal, or the profile. packages/tui/src/driver/caps/env.ts:11
+- [ ] TUI-085 (P1) OSC 8 links: `PI_NO_HYPERLINKS=1`/`PI_FORCE_HYPERLINKS=1` override; off in screen, in tmux only with tmux ≥3.4, on in Herdr, else by profile. packages/tui/src/driver/caps/env.ts:18
+- [ ] TUI-086 (P2) `PI_FORCE_IMAGE_PROTOCOL` = kitty|sixel|iterm|iterm2|none|off|0 forces the image protocol; images are off in VS Code, Alacritty, Herdr, Paseo, Warp on Windows/WSL, and kitty under tmux without passthrough. packages/tui/src/driver/caps/env.ts:82
+- [ ] TUI-087 (P2) Before the background reply, dark mode comes from `COLORFGBG` (background 7 or ≥9 means light), else dark. packages/tui/src/driver/caps/env.ts:133
 - [ ] TUI-088 (P2) Background color specs `rgb:`/`rgba:` (1–4 hex digits per channel) and `#RRGGBB` are accepted; dark when relative luminance < 0.5. packages/tui/src/driver/caps/color.ts:17
-- [ ] TUI-089 (P3) Italics are off in GNU screen. packages/tui/src/driver/caps/env.ts:200
+- [ ] TUI-089 (P3) Italics are off in GNU screen. packages/tui/src/driver/caps/env.ts:146
 
 ### Notifications
 
@@ -337,12 +337,12 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Symbols, spinners, key labels
 
-- [ ] TUI-233 (P1) `symbolPreset` `unicode` (default) | `nerd` | `ascii` picks ~330 glyphs (symbols.json); theme JSON may set `symbols.preset`, `overrides` (unknown keys logged and ignored) and `spinnerFrames` (array or `{status,activity}`); setting beats theme. packages/tui/src/theme/symbols.ts:226
+- [ ] TUI-233 (P1) `symbolPreset` `unicode` (default) | `nerd` | `ascii` picks ~330 glyphs (symbols.json); theme JSON may set `symbols.preset`, `overrides` (unknown keys logged and ignored) and `spinnerFrames` (array or `{status,activity}`); setting beats theme. packages/tui/src/theme/symbols.ts:88
 - [ ] TUI-234 (P1) Loading spinner is `⣾⣽⣻⢿⡿⣟⣯⣷` (ascii `[|] [/] [-] [\]`, nerd circle frames) at about 80 ms; activity spinner `⠙⠸⢰⣠⣄⡆⠇⠋` at about 33 ms. packages/tui/src/theme/data/symbols.json:1
-- [ ] TUI-235 (P1) Box chrome uses rounded corners `╭╮╰╯` with sharp tees/cross; markdown tables use sharp corners; overrides of `boxRound.*` restyle borders. packages/tui/src/theme/symbols.ts:208
-- [ ] TUI-236 (P1) Key labels: modifiers in order ctrl, alt, shift, super, using preset glyphs (mac variants on darwin) joined with `+` after letter labels; named keys (esc, enter, space, tab, arrows…) use glyphs, Home/End/PgUp/PgDn/Ins words; bare single letters stay as written, else uppercased; several keys join with `/`. packages/tui/src/theme/keys.ts:371
-- [ ] TUI-237 (P2) Emoji-like glyphs get text presentation: fallback glyph when the terminal draws bare forms wrong, VS16 for wide icon groups; `status.done` equals `status.success` unless overridden. packages/tui/src/theme/symbols.ts:178
-- [ ] TUI-238 (P2) A double-press hint repeats the label (`label label`, or joined by the key joiner for glyphs). packages/tui/src/theme/keys.ts:428
+- [ ] TUI-235 (P1) Box chrome uses rounded corners `╭╮╰╯` with sharp tees/cross; markdown tables use sharp corners; overrides of `boxRound.*` restyle borders. packages/tui/src/theme/symbols.ts:70
+- [ ] TUI-236 (P1) Key labels: modifiers in order ctrl, alt, shift, super, using preset glyphs (mac variants on darwin) joined with `+` after letter labels; named keys (esc, enter, space, tab, arrows…) use glyphs, Home/End/PgUp/PgDn/Ins words; bare single letters stay as written, else uppercased; several keys join with `/`. packages/tui/src/theme/keys.ts:95
+- [ ] TUI-237 (P2) Emoji-like glyphs get text presentation: fallback glyph when the terminal draws bare forms wrong, VS16 for wide icon groups; `status.done` equals `status.success` unless overridden. packages/tui/src/theme/symbols.ts:40
+- [ ] TUI-238 (P2) A double-press hint repeats the label (`label label`, or joined by the key joiner for glyphs). packages/tui/src/theme/keys.ts:152
 - [ ] TUI-239 (P2) Shimmer setting `display.shimmer` `classic` (band moving 20 cells/s) | `kitt` (bouncing) | `disabled`, per grapheme in three brightness tiers. packages/tui/src/text/shimmer.ts:53
 - [ ] TUI-240 (P3) A successful Glyph Protocol handshake upgrades a default (not explicitly set) unicode preset to nerd glyphs without saving it. packages/coding-agent/src/ui/theme/service.ts:218
 
@@ -350,42 +350,42 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [ ] TUI-241 (P1) `/hotkeys` prints three markdown tables (Navigation, Editing, Other) built from the live bindings; unbound actions read `Disabled`, and exit rows split delete-forward-or-exit from plain exit when keys differ. packages/coding-agent/src/ui/keys/hotkeys.ts:42
 - [ ] TUI-242 (P1) The table ends with the prefix tokens `#<number>`, `#`, `/`, `!`, `!!`, `$`, `$$` and lists push-to-talk as `Hold <key>` or `(disabled)`. packages/coding-agent/src/ui/keys/hotkeys.ts:123
-- [ ] TUI-243 (P1) On-screen hints use the first bound key (fallbacks enter, escape, ctrl+o), alternatives slash-joined (`F5/⌥R`), and `esc` in tooltips; they follow rebinding at once. packages/coding-agent/src/ui/keys/hints.ts:34
+- [ ] TUI-243 (P1) On-screen hints use the first bound key (fallbacks enter, escape, ctrl+o), alternatives slash-joined (`F5/⌥R`), and `esc` in tooltips; they follow rebinding at once. packages/coding-agent/src/ui/keys/hints.ts:44
 
 ### Welcome banner
 
 - [ ] TUI-244 (P1) Startup shows the `omp` logo (5-row block art with a pink→violet→cyan gradient; 7-step 256 ramp at lower depth), wordmark, `v<version>` and one tip line. packages/coding-agent/src/ui/welcome/logo.ts:1
-- [ ] TUI-245 (P2) First-run intro animates the logo for 3000 ms (2.5 gradient sweeps, 3 shine passes, cubic ease-out); it is skipped on native surfaces and when the start suppresses it. packages/coding-agent/src/ui/welcome/logo.ts:60
+- [ ] TUI-245 (P2) First-run intro animates the logo for 3000 ms (2.5 gradient sweeps, 3 shine passes, cubic ease-out); it is skipped on native surfaces and when the start suppresses it. packages/coding-agent/src/ui/welcome/logo.ts:91
 - [ ] TUI-246 (P2) One random tip from tips.txt; `[NEW]` tips weigh 4× and show a shimmering `New`; `[NO-TERN]` prefix is stripped outside Tern; with the unicode preset 10% of starts show `Please use nerdfont 😭.`. packages/coding-agent/src/ui/welcome/tips.ts:1
-- [ ] TUI-247 (P2) Tip placeholders `{key:…}`, `{keys:a,b}`, `{tap:left}`, `{action:…}` render as key labels and `[text](url)` as hyperlinks. packages/coding-agent/src/ui/welcome/tips.ts:40
-- [ ] TUI-248 (P2) The version line shows update progress: ` → vX 42%`, ` updating…`, ` next launch`, ` update failed`. packages/coding-agent/src/ui/welcome/welcome.tsx:20
+- [ ] TUI-247 (P2) Tip placeholders `{key:…}`, `{keys:a,b}`, `{tap:left}`, `{action:…}` render as key labels and `[text](url)` as hyperlinks. packages/coding-agent/src/ui/welcome/tips.ts:65
+- [ ] TUI-248 (P2) The version line shows update progress: ` → vX 42%`, ` updating…`, ` next launch`, ` update failed`. packages/coding-agent/src/ui/welcome/welcome.tsx:44
 
 ### Status line: segments
 
 - [ ] TUI-249 (P1) `statusLine.preset` `default` = left pi, vim, model, mode, collab, stream, path, git, pr, context_pct, cost; right session_name; separator powerline-thin. packages/coding-agent/src/modes/view-model/status-line/presets.ts:1
-- [ ] TUI-250 (P1) `model` segment: model name without leading `Claude `, `no-model` when none, optional `id`/`full` display, provider prefix and maxLength, then thinking level (` · high`, `auto`, `off`; compact mode leads with the level glyph), advisor glyph by status, fast/ultrafast mark and slow-mode label. packages/coding-agent/src/ui/status/segments.ts:196
-- [ ] TUI-251 (P1) `path` segment: cwd with scratch roots (tmp, ~/tmp, /var/tmp) and ~/Projects, ~/repos, /work prefixes stripped, home shortened, cut from the start with `…` at maxLength 40; worktrees show `project/worktree`; `↳ <repo>` for an active nested repo; it is a file hyperlink. packages/coding-agent/src/ui/status/segments.ts:330
-- [ ] TUI-252 (P1) `git` segment: branch, `*unstaged`, `+staged`, `?untracked` (dirty colour), each switchable; `pr` shows `#N` as a link; hidden outside a repo. packages/coding-agent/src/ui/status/segments.ts:370
-- [ ] TUI-253 (P1) `context_pct`: `12.3%/200K` (`?/200K` before first usage, `N/?` without window) plus auto-compaction mark (pulsing while speculating) and pending-compaction shrink glyph; colour warning/purple/error at 50/70/90% or 150K/270K/500K tokens, whichever is earlier. packages/coding-agent/src/ui/status/format.ts:12
-- [ ] TUI-254 (P1) `cost`: `$0.00`, `S0.00` or `(sub)` for subscriptions, `(+x)` subagents, `↑`/`↓` peak pricing, `★ n` premium requests, `n cr` credits, `[$x]` fork baseline, `+ (adv) $x` advisor; hidden when all zero. packages/coding-agent/src/ui/status/format.ts:60
-- [ ] TUI-255 (P1) `mode` segment shows one of Plan, Prewalk, Goal (with tokens/budget; active/paused/complete/budget-limited/dropped), Vibe, Precise, Loop (`Loop: next prompt repeats`, `3/10`, `1h2m left`, `while: cmd`). packages/coding-agent/src/ui/status/segments.ts:255
-- [ ] TUI-256 (P1) Draft-mode chip: `python`, `shell` (faint when excluded from context), `btw`, or tangent id while composing. packages/coding-agent/src/ui/status/segments.ts:150
-- [ ] TUI-257 (P2) Presets minimal, compact, full, nerd, ascii, custom with their segment lists, separators and options; `custom` uses `leftSegments`/`rightSegments` (default left vim, model, mode, path, git, pr; right session_name, token_total, cost, context_pct); `segmentOptions` merge per segment over the preset. packages/coding-agent/src/ui/status/segments.ts:40
-- [ ] TUI-258 (P2) `pi` segment: logo glyph, animated while a turn runs (timer in seconds), fades at turn edges, profile name beside it; in a focused subagent shows its id in warning. packages/coding-agent/src/ui/status/segments.ts:170
-- [ ] TUI-259 (P2) `token_in/out/total`, `token_rate` (`12.3 tok/s`), `cache_read/write`, `cache_hit` (2 decimals), `cache` warmth (`?` unverified), `subagents`, hidden when zero. packages/coding-agent/src/ui/status/segments.ts:650
-- [ ] TUI-260 (P2) `usage` segment: tier, `5h 40% (2h 5m)`, `1d`, `7d (3d 4h)`, `mo`, `limited 1/3`, paid balance, reset credits `✦ n (m usable) exp 2d`; colour at 50%/80% (Google AI Ultra 80/95). packages/coding-agent/src/ui/status/segments.ts:560
-- [ ] TUI-261 (P2) `time_spent` (active time, hidden under 1 s, ticking while running), `time` (`h:mm` 24h or 12h with am/pm, optional seconds), `session` (first 13 chars of id or `new`), `session_name` (pinned mark), `hostname`. packages/coding-agent/src/ui/status/segments.ts:600
-- [ ] TUI-262 (P2) `tree` (`2/3 · 1 ahead`), `collab[ guest]:n`, `stream` (`● LIVE n`, `● REC`), `vim` (INSERT/NORMAL/VISUAL/V-LINE/REPLACE or icons, `3L`, pending keys; `tui.vimModeDisplay` text/icon/none). packages/coding-agent/src/ui/status/segments.ts:640
-- [ ] TUI-263 (P2) `status` segment shows extension status texts joined by dots. packages/coding-agent/src/ui/status/segments.ts:185
+- [ ] TUI-250 (P1) `model` segment: model name without leading `Claude `, `no-model` when none, optional `id`/`full` display, provider prefix and maxLength, then thinking level (` · high`, `auto`, `off`; compact mode leads with the level glyph), advisor glyph by status, fast/ultrafast mark and slow-mode label. packages/coding-agent/src/ui/status/segments.ts:225
+- [ ] TUI-251 (P1) `path` segment: cwd with scratch roots (tmp, ~/tmp, /var/tmp) and ~/Projects, ~/repos, /work prefixes stripped, home shortened, cut from the start with `…` at maxLength 40; worktrees show `project/worktree`; `↳ <repo>` for an active nested repo; it is a file hyperlink. packages/coding-agent/src/ui/status/segments.ts:407
+- [ ] TUI-252 (P1) `git` segment: branch, `*unstaged`, `+staged`, `?untracked` (dirty colour), each switchable; `pr` shows `#N` as a link; hidden outside a repo. packages/coding-agent/src/ui/status/segments.ts:444
+- [ ] TUI-253 (P1) `context_pct`: `12.3%/200K` (`?/200K` before first usage, `N/?` without window) plus auto-compaction mark (pulsing while speculating) and pending-compaction shrink glyph; colour warning/purple/error at 50/70/90% or 150K/270K/500K tokens, whichever is earlier. packages/coding-agent/src/ui/status/format.ts:25
+- [ ] TUI-254 (P1) `cost`: `$0.00`, `S0.00` or `(sub)` for subscriptions, `(+x)` subagents, `↑`/`↓` peak pricing, `★ n` premium requests, `n cr` credits, `[$x]` fork baseline, `+ (adv) $x` advisor; hidden when all zero. packages/coding-agent/src/ui/status/format.ts:87
+- [ ] TUI-255 (P1) `mode` segment shows one of Plan, Prewalk, Goal (with tokens/budget; active/paused/complete/budget-limited/dropped), Vibe, Precise, Loop (`Loop: next prompt repeats`, `3/10`, `1h2m left`, `while: cmd`). packages/coding-agent/src/ui/status/segments.ts:299
+- [ ] TUI-256 (P1) Draft-mode chip: `python`, `shell` (faint when excluded from context), `btw`, or tangent id while composing. packages/coding-agent/src/ui/status/segments.ts:163
+- [ ] TUI-257 (P2) Presets minimal, compact, full, nerd, ascii, custom with their segment lists, separators and options; `custom` uses `leftSegments`/`rightSegments` (default left vim, model, mode, path, git, pr; right session_name, token_total, cost, context_pct); `segmentOptions` merge per segment over the preset. packages/coding-agent/src/ui/status/segments.ts:44
+- [ ] TUI-258 (P2) `pi` segment: logo glyph, animated while a turn runs (timer in seconds), fades at turn edges, profile name beside it; in a focused subagent shows its id in warning. packages/coding-agent/src/ui/status/segments.ts:183
+- [ ] TUI-259 (P2) `token_in/out/total`, `token_rate` (`12.3 tok/s`), `cache_read/write`, `cache_hit` (2 decimals), `cache` warmth (`?` unverified), `subagents`, hidden when zero. packages/coding-agent/src/ui/status/segments.ts:773
+- [ ] TUI-260 (P2) `usage` segment: tier, `5h 40% (2h 5m)`, `1d`, `7d (3d 4h)`, `mo`, `limited 1/3`, paid balance, reset credits `✦ n (m usable) exp 2d`; colour at 50%/80% (Google AI Ultra 80/95). packages/coding-agent/src/ui/status/segments.ts:601
+- [ ] TUI-261 (P2) `time_spent` (active time, hidden under 1 s, ticking while running), `time` (`h:mm` 24h or 12h with am/pm, optional seconds), `session` (first 13 chars of id or `new`), `session_name` (pinned mark), `hostname`. packages/coding-agent/src/ui/status/segments.ts:818
+- [ ] TUI-262 (P2) `tree` (`2/3 · 1 ahead`), `collab[ guest]:n`, `stream` (`● LIVE n`, `● REC`), `vim` (INSERT/NORMAL/VISUAL/V-LINE/REPLACE or icons, `3L`, pending keys; `tui.vimModeDisplay` text/icon/none). packages/coding-agent/src/ui/status/segments.ts:720
+- [ ] TUI-263 (P2) `status` segment shows extension status texts joined by dots. packages/coding-agent/src/ui/status/segments.ts:212
 
 ### Status line: layout and placement
 
 - [ ] TUI-264 (P1) The line sits in the composer's top chrome: full border line (box), soft-capped left band (band shape, no session title) or right chip (claude/rule shapes); `statusLine.transparent` drops background and caps; separators powerline, powerline-thin, slash, pipe, block, none, ascii. packages/coding-agent/src/ui/styles/status/top.ts:1
-- [ ] TUI-265 (P1) When too narrow, lowest-priority segments go first (left ones before right by priority, ties right first); `path` and `session_name` shrink to 8 cells before being dropped; subagent and job badges outlast right segments. packages/tui/src/term/painters/status.ts:60
-- [ ] TUI-266 (P1) `statusLine.contextLine` `embedded` (default): the gap is a gauge coloured to the context share with percent and window labels inside, replacing context segments; `annotated` adds compaction/speculation/shrink marks, `percentage` plain, `off` a full rule; over 100% the number goes red at the end. packages/coding-agent/src/ui/styles/status/top.ts:95
+- [ ] TUI-265 (P1) When too narrow, lowest-priority segments go first (left ones before right by priority, ties right first); `path` and `session_name` shrink to 8 cells before being dropped; subagent and job badges outlast right segments. packages/tui/src/term/painters/status.ts:111
+- [ ] TUI-266 (P1) `statusLine.contextLine` `embedded` (default): the gap is a gauge coloured to the context share with percent and window labels inside, replacing context segments; `annotated` adds compaction/speculation/shrink marks, `percentage` plain, `off` a full rule; over 100% the number goes red at the end. packages/coding-agent/src/ui/styles/status/top.ts:94
 - [ ] TUI-267 (P2) Session accent colour derives from the session title hash, avoiding theme hues (≥10°), light themes using hue 195–330; `statusLine.sessionAccent` (default true) applies it to gauge, border and name. packages/coding-agent/src/ui/status/accent.ts:1
-- [ ] TUI-268 (P2) Jobs badge shows count and a glance (text, trend, 8-cell sparkline). packages/coding-agent/src/ui/status/status-line.tsx:60
-- [ ] TUI-269 (P2) Extension statuses (`statusLine.showHookStatus`, default true) show on their own line under the composer, cut to width. packages/coding-agent/src/ui/styles/status/status-line.ts:240
+- [ ] TUI-268 (P2) Jobs badge shows count and a glance (text, trend, 8-cell sparkline). packages/coding-agent/src/ui/status/status-line.tsx:211
+- [ ] TUI-269 (P2) Extension statuses (`statusLine.showHookStatus`, default true) show on their own line under the composer, cut to width. packages/coding-agent/src/ui/styles/status/status-line.ts:243
 
 ### Dock: live chrome above the composer
 
@@ -425,10 +425,10 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [ ] TUI-295 (P2) `tui.screen=fullscreen`: every frame is alternate-screen, dock pinned at the bottom, transcript scrolls above it following the tail or anchored to a block; nothing reaches history until exit (`tui.exitTranscript`, default true). packages/tui/src/term/backend.ts:84
 - [ ] TUI-296 (P2) Page scroll is window−1 rows, half-page and line steps, start/end, previous/next user prompt; reaching the end re-follows; a `▼` indicator row (when no scrollbar) jumps to the tail on click. packages/tui/src/term/backend.ts:706
-- [ ] TUI-297 (P2) `tui.scrollbar` (default true) reserves a column with a `│` track and `┃`/`█` thumb; click or drag scrolls. packages/tui/src/term/transcript-pointer.ts:300
+- [ ] TUI-297 (P2) `tui.scrollbar` (default true) reserves a column with a `│` track and `┃`/`█` thumb; click or drag scrolls. packages/tui/src/term/transcript-pointer.ts:118
 - [ ] TUI-298 (P2) Mouse wheel: `tui.wheelLines` fixed rows, else velocity-based (1 per slow notch up to 6; accumulating ramp on local macOS); Alt+wheel ×5; `tui.fullscreenMouse` false leaves the mouse to the terminal. packages/tui/src/term/transcript-wheel.ts:1
 - [ ] TUI-299 (P2) Drag selects cells, double-click word (path/URL joiners `/-+\~_.` included), triple-click row (500 ms); edge drags autoscroll; copy on release (`tui.copyOnSelect`) as plain text without ANSI or images; keyboard adjusts the active end (arrows, line start/end). packages/tui/src/term/transcript-pointer.ts:1
-- [ ] TUI-300 (P2) Selection survives streaming and reflow by entry-relative rows and never copies unrelated text if a block disappears. packages/tui/src/term/transcript-pointer.ts:100
+- [ ] TUI-300 (P2) Selection survives streaming and reflow by entry-relative rows and never copies unrelated text if a block disappears. packages/tui/src/term/transcript-pointer.ts:103
 - [ ] TUI-301 (P2) Transcript search opens a bar without touching the draft: case-insensitive, any run of spaces matches, only transcript rows; Enter/↓/Ctrl+G next, Shift+Enter/↑/Ctrl+Shift+G previous, Ctrl+Enter accept (stay), Esc/Ctrl+C cancel; match count and highlights. packages/tui/src/term/transcript-search.ts:1
 
 ### Widgets: menus, pickers, settings, buttons
