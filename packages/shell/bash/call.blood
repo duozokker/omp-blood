@@ -1,0 +1,380 @@
+/// Simple commands: assignments, functions, builtins, utilities and programs.
+namespace omp.shell.bash
+
+/// The arguments of a command. An assignment among them (`declare x=1`) also stands in `argv` with its text.
+pub struct Call { pub argv: Vec<str>, pub sets: Vec<(u64, Assign)> = [] }
+
+pub fn Shell.simple(mut sh: Shell, c: Control, assigns: Vec<Assign>, args: Vec<Arg>, redirects: Vec<Redirect>) needs { Machine } fails { Flow } {
+    if !sh.traps.is_empty() && !sh.in_trap {
+        sh.command_text = source_of(assigns, args)
+        sh.run_trap(c, "DEBUG")?
+    }
+    let lent = sh.lent.len()
+    let run = try sh.simple_inner(c, assigns, args, redirects)
+    sh.give_back(lent)
+    run?
+}
+
+/// The command as it was written, more or less: for `BASH_COMMAND` and messages.
+priv fn source_of(assigns: Vec<Assign>, args: Vec<Arg>) -> str {
+    let all: Vec<str> = []
+    for a in assigns { all.push(assign_source(a)) }
+    for a in args { all.push(match a { .Word(w) => w.text.clone(), .Assign(x) => assign_source(x) }) }
+    std.text.join(all, " ")
+}
+
+priv fn assign_source(a: Assign) -> str {
+    let index = if a.index is .Some(w) { "[${w.text}]" } else { "" }
+    let value = match a.value {
+        .Scalar(w) => w.text.clone(),
+        .Array(items) => {
+            let all: Vec<str> = []
+            for e in items { all.push("${if e.index is .Some(w) { "[${w.text}]=" } else { "" }}${e.word.text}") }
+            "(${std.text.join(all, " ")})"
+        },
+    }
+    "${a.name}$index${if a.append { "+" } else { "" }}=$value"
+}
+
+priv fn Shell.simple_inner(mut sh: Shell, c: Control, assigns: Vec<Assign>, args: Vec<Arg>, redirects: Vec<Redirect>) needs { Machine } fails { Flow } {
+    sh.substituted = .None
+    let call = Call { argv: [] }
+    for a in args {
+        match a {
+            .Word(w) => call.argv.append_move(sh.fields(c, w)?),
+            .Assign(x) => {
+                call.sets.push((call.argv.len(), x.clone()))
+                call.argv.push(assign_source(x))
+            },
+        }
+    }
+    if call.argv.is_empty() {
+        let undo = sh.redirect(c, redirects)? ?? { return }
+        let run = try { for a in assigns { sh.put(c, a, sh.home_scope(a.name))? } }
+        sh.undo(move undo)
+        run?
+        sh.status = sh.substituted ?? 0
+        sh.last_word = ""
+        return
+    }
+    let name = call.argv[0].clone()
+    let undo = sh.redirect(c, redirects)? ?? { return }
+    let depth = sh.scopes.len()
+    let run = try {
+        if !assigns.is_empty() {
+            sh.scopes.push(Scope { vars: Map.new(), temporary: true })
+            for a in assigns {
+                let (real, _) = sh.resolve(a.name)
+                if sh.find(real) is .Some(at) && sh.scopes[at].vars.get_view(real) is .Some(v) && v.readonly {
+                    let _ = sh.failed("$real: readonly variable")
+                    fail .Discard
+                }
+                let old = if a.append { sh.text_or(real, "") } else { "" }
+                sh.scopes[depth].vars.insert(real.clone(), Var { value: .Text(old), exported: true })
+                sh.put(c, a, depth)?
+            }
+        }
+        if sh.on(XTRACE) { sh.trace_call(c, call)? }
+        sh.dispatch(c, name, call)?
+    }
+    if sh.scopes.len() > depth && !assigns.is_empty() {
+        while sh.scopes.len() > depth { let _ = sh.scopes.pop() ?? Scope { vars: Map.new() } }
+        for a in assigns { if a.name == "PATH" { sh.hashed = Map.new() } }
+    }
+    // What `exec` redirects stays redirected.
+    if name == "exec" && run is .Ok(_) && sh.status == 0 { keep_all(undo) } else { sh.undo(move undo) }
+    if !call.argv.is_empty() { sh.last_word = call.argv[call.argv.len() - 1].clone() }
+    run?
+    sh.look_up(c)?
+}
+
+priv fn Shell.home_scope(sh: Shell, name: str) -> u64 {
+    let (real, _) = sh.resolve(name)
+    sh.home(real)
+}
+
+/// One assignment into the variable of `scope`.
+pub fn Shell.put(mut sh: Shell, c: Control, a: Assign, scope: u64) needs { Machine } fails { Flow } {
+    let (real, inner) = sh.resolve(a.name)
+    let index: Option<str> = inner
+    if a.index is .Some(w) {
+        let key = sh.one(c, w)?
+        if key.is_empty() {
+            let _ = sh.failed("${a.name}[${w.text}]: bad array subscript")
+            fail .Discard
+        }
+        index = .Some(key)
+    }
+    match a.value {
+        .Scalar(w) => {
+            let text = sh.assigned(c, w)?
+            sh.assign_in(scope, real, index, text, a.append)?
+            if sh.on(XTRACE) { sh.trace(c, "${a.name}${if index is .Some(i) { "[$i]" } else { "" }}${if a.append { "+" } else { "" }}=${trace_word(text)}")? }
+        },
+        .Array(items) => {
+            if a.index is .Some(w) {
+                let _ = sh.failed("${a.name}[${w.text}]: cannot assign list to array member")
+                fail .Discard
+            }
+            sh.put_array(c, scope, real, items, a.append)?
+            if sh.on(XTRACE) { sh.trace(c, assign_source(a))? }
+        },
+    }
+}
+
+priv fn Shell.put_array(mut sh: Shell, c: Control, scope: u64, name: str, items: Vec<Element>, append: bool) needs { Machine } fails { Flow } {
+    let old = sh.scopes[scope].vars.lookup(name) ?? Var {}
+    if old.readonly { fail sh.refused(name) }
+    let table: Map<str, str> = Map.new()
+    let list: Vec<(i64, str)> = []
+    let keyed = old.value is .Table(_)
+    if append {
+        match old.value { .Table(t) => table = t.clone(), .List(l) => list = l.clone(), .Text(s) => list.push((0, s.clone())), .Unset => {} }
+    }
+    let next = list_end(list)
+    // `([a]=1 [b]=2)` or, without brackets, keys and values in turn.
+    let waiting: Option<str> = .None
+    for e in items {
+        if e.index is .Some(w) {
+            let sub = sh.one(c, w)?
+            let value = sh.assigned(c, e.word)?
+            if keyed {
+                if sub.is_empty() {
+                    let _ = sh.failed("[${w.text}]=${e.word.text}: bad array subscript")
+                    continue
+                }
+                let before = if e.append { table.lookup(sub) ?? "" } else { "" }
+                table.insert(sub, cased(old, sh.sum(old, before, value)?))
+                continue
+            }
+            let i = sh.compute(sub)?
+            if i < 0 { i += list_end(list) }
+            if i < 0 {
+                let _ = sh.failed("[${w.text}]=${e.word.text}: bad array subscript")
+                continue
+            }
+            let before = if e.append { list_get(list, i) ?? "" } else { "" }
+            let text = cased(old, sh.sum(old, before, value)?)
+            list_put(mut list, i, text)
+            next = i + 1
+            continue
+        }
+        let values = sh.fields(c, e.word)?
+        for i in 0..values.len() {
+            let value = values[i].clone()
+            if keyed {
+                if waiting is .Some(key) {
+                    table.insert(key, cased(old, sh.sum(old, "", value)?))
+                    waiting = .None
+                } else { waiting = .Some(value) }
+                continue
+            }
+            let text = cased(old, sh.sum(old, "", value)?)
+            list_put(mut list, next, text)
+            next += 1
+        }
+    }
+    if waiting is .Some(key) { table.insert(key, "") }
+    sh.replace_value(scope, name, if keyed { .Table(move table) } else { .List(move list) })?
+}
+
+/// `before` and `value` put together as the attributes of `v` want it.
+priv fn Shell.sum(mut sh: Shell, v: Var, before: str, value: str) -> str needs { Machine } fails { Flow } {
+    if !v.integer { return "$before$value" }
+    let n = sh.compute(value)?
+    "${n.wrapping_add(sh.compute(before)?)}"
+}
+
+/// Runs a command by name: a function, a builtin, a utility of the shell, or a program.
+pub fn Shell.dispatch(mut sh: Shell, c: Control, name: str, call: Call) needs { Machine } fails { Flow } {
+    if sh.on(POSIX) && listed(SPECIAL, name) { return sh.builtin(c, name, call)? }
+    if sh.functions.contains(name) { return sh.call_function(c, name, call.argv.slice(1, call.argv.len()))? }
+    sh.dispatch_plain(c, name, call)?
+}
+
+/// The same without functions, as `command` wants it.
+pub fn Shell.dispatch_plain(mut sh: Shell, c: Control, name: str, call: Call) needs { Machine } fails { Flow } {
+    if is_builtin(name) { return sh.builtin(c, name, call)? }
+    if omp.shell.tools.has(name) { return sh.utility(c, name, call.argv)? }
+    sh.program(c, name, call.argv)?
+}
+
+/// Calls nested deeper than this end with a message instead of the stack of the thread.
+pub const DEEPEST: u64 = 2000
+
+pub fn Shell.call_function(mut sh: Shell, c: Control, name: str, args: Vec<str>) needs { Machine } fails { Flow } {
+    let f = sh.functions.lookup(name) ?? { return }
+    let most = std.text.parse_u64(sh.text_or("FUNCNEST", "0")) ?? 0
+    if most == 0 || most > DEEPEST { most = DEEPEST }
+    if sh.frames.len() >= most {
+        let _ = sh.failed("$name: maximum function nesting level exceeded ($most)")
+        fail .Discard
+    }
+    let before = std.mem.replace(mut sh.args, args.clone())
+    let line = sh.line
+    let file = sh.file.clone()
+    let loops = sh.loops
+    sh.loops = 0
+    sh.frames.push(Frame { name: name.clone(), file: f.file.clone(), line, function: true })
+    sh.scopes.push(Scope { vars: Map.new() })
+    let depth = sh.scopes.len()
+    let hidden: Vec<Trap> = []
+    for t in sh.traps {
+        let kept = match t.signal { "DEBUG" | "RETURN" => sh.on(FUNCTRACE) || f.exported && false, "ERR" => sh.on(ERRTRACE), _ => true }
+        if !kept { hidden.push(t.clone()) }
+    }
+    for h in hidden { sh.traps.retain { t => t.signal != h.signal } }
+    let run = try sh.node(c, f.body)
+    if run is .Err(.Return) { run = .Ok(()) }
+    if run is .Ok(_) {
+        let status = sh.status
+        run = try sh.run_trap(c, "RETURN")
+        sh.status = status
+    }
+    for h in hidden { if sh.trap_for(h.signal) is .None { sh.traps.push(h.clone()) } }
+    while sh.scopes.len() >= depth {
+        let s = sh.scopes.pop() ?? Scope { vars: Map.new() }
+        if s.saved_opts is .Some(o) { sh.opts = o }
+        if s.vars.contains("PATH") { sh.hashed = Map.new() }
+    }
+    let _ = sh.frames.pop() ?? Frame { name: "", file: "", line: 0, function: false }
+    sh.loops = loops
+    sh.args = move before
+    sh.line = line
+    sh.file = file
+    run?
+}
+
+/// Runs one of the shell's own utilities.
+priv fn Shell.utility(mut sh: Shell, c: Control, name: str, argv: Vec<str>) needs { Machine } fails { Flow } {
+    let env: Vec<(str, str)> = []
+    for line in sh.environment() { if (try line.split_once("=")) is .Ok(p) { env.push((p.before.clone(), p.after.clone())) } }
+    let args: Vec<str> = []
+    for a in argv.slice(1, argv.len()) { args.push(if sh.own_fd(a) is .Some(n) && n > 2 { sh.place(a) } else { a.clone() }) }
+    let io = omp.shell.tools.Io {
+        cwd: sh.cwd.clone(), env: move env, stdin: sh.real(0) ?? -1, stdout: sh.real(1) ?? -1, stderr: sh.real(2) ?? -1, cancel: c.bell()
+    }
+    sh.status = omp.shell.tools.run(name, args, io)
+    if sh.status == 141 && sh.own_id != SELF { fail .Stop(PIPE) }
+}
+
+/// Why a name does not lead to a program.
+pub struct NoProgram { pub text: str, pub status: u8 }
+
+pub fn access(path: str, mode: i32) -> bool needs { Machine } {
+    match (try std.os.DirFd.open_dir("/")) {
+        .Ok(root) => {
+            let yes = root.access_bytes(bytes_of(path), mode)
+            root.close_quiet()
+            yes
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Whether `path` is a file this user may run.
+pub fn runnable(path: str) -> bool needs { Machine } {
+    match (try std.os.stat_bytes(bytes_of(path))) {
+        .Ok(st) => {
+            let mode = std.sys.stat_mode(st)
+            (mode & 61440) == 32768 && (mode & 73) != 0 && access(path, std.os.X_OK)
+        },
+        .Err(_) => false,
+    }
+}
+
+/// All places where `PATH` has a program of this name.
+pub fn Shell.programs(sh: Shell, name: str, first: bool) -> Vec<str> needs { Machine } {
+    let out: Vec<str> = []
+    for dir in (sh.text("PATH") ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin").split(":") {
+        let shown = if dir.is_empty() { "./$name" } else if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+        if runnable(at(sh.cwd, shown)) {
+            out.push(shown)
+            if first { return out }
+        }
+    }
+    out
+}
+
+/// Where the program for a command is.
+pub fn Shell.locate(mut sh: Shell, name: str) -> str needs { Machine } fails { NoProgram } {
+    if name.contains("/") {
+        let path = at(sh.cwd, name)
+        if (try std.os.stat_bytes(bytes_of(path))) is .Err(e) { fail NoProgram { text: "$name: ${e.message()}", status: if e.code == std.os.EACCES { 126 } else { 127 } } }
+        if is_folder(path) { fail NoProgram { text: "$name: Is a directory", status: 126 } }
+        if !runnable(path) { fail NoProgram { text: "$name: Permission denied", status: 126 } }
+        return path
+    }
+    if sh.hashed.lookup(name) is .Some(p) { if runnable(at(sh.cwd, p)) { return at(sh.cwd, p) } }
+    let found = if name.is_empty() { [] } else { sh.programs(name, true) }
+    if found.is_empty() { fail NoProgram { text: "$name: command not found", status: 127 } }
+    sh.hashed.insert(name.clone(), found[0].clone())
+    at(sh.cwd, found[0])
+}
+
+pub fn Shell.program(mut sh: Shell, c: Control, name: str, argv: Vec<str>) needs { Machine } fails { Flow } {
+    let path = match (try sh.locate(name)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            if e.status == 127 && !name.contains("/") && sh.functions.contains("command_not_found_handle") {
+                return sh.call_function(c, "command_not_found_handle", argv)?
+            }
+            let _ = sh.failed(e.text, e.status)
+            return
+        },
+    }
+    let env = sh.environment()
+    env.push("_=$path")
+    let l = Launch { program: path.clone(), argv: argv.clone(), env: move env, cwd: sh.cwd.clone(), slots: sh.slots.clone() }
+    if std.mem.replace(mut sh.alias_name, .None) is .Some(a) { l.argv[0] = a.clone() }
+    let first = sh.before_programs()
+    if !first.is_empty() {
+        l.program = "/bin/sh"
+        l.argv = ["sh", "-c", "${first}exec \"$$0\" \"$$@\"", path.clone()]
+        l.argv.append_move(argv.slice(1, argv.len()))
+    }
+    let pid = match (try c.start(l)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            if e.code == std.os.ECANCELED { return sh.look_up(c)? }
+            let bad: Option<str> = if e.code == std.os.ENOENT { script_reader(path) } else { .None }
+            if bad is .Some(reader) { let _ = sh.failed("$name: $reader: bad interpreter: No such file or directory", 126) }
+            else { let _ = sh.failed("$name: ${e.message()}", if e.code == std.os.ENOENT { 127 } else { 126 }) }
+            return
+        },
+    }
+    if sh.detach {
+        sh.launched = .Some(pid)
+        return
+    }
+    let end = c.wait(pid)
+    sh.status = end.status
+    if end.signal != 0 && end.signal != INT && end.signal != PIPE && c.stopped() == 0 {
+        let what = ""
+        what.push_pad_end(signal_text(end.signal), 23, SPACE)
+        sh.complain("$pid $what ${std.text.join(argv, " ")}")
+    }
+}
+
+/// What programs must inherit but this process does not have: a file mode mask, limits, ignored signals.
+priv fn Shell.before_programs(sh: Shell) -> str {
+    let out = ""
+    if sh.mask != sh.real_mask { out.push("umask ${octal(sh.mask)}; ") }
+    for l in sh.limits { out.push("ulimit $l; ") }
+    for t in sh.traps { if t.action.is_empty() && signal_number(t.signal) > 0 { out.push("trap '' ${t.signal}; ") } }
+    out
+}
+
+pub fn octal(n: u32) -> str { "${(n >> 9) & 7}${(n >> 6) & 7}${(n >> 3) & 7}${n & 7}" }
+
+/// The program that a script's first line names, when it is missing.
+priv fn script_reader(path: str) -> Option<str> needs { Machine } {
+    let raw = open_raw(path, std.os.O_RDONLY, 0) ?? { return .None }
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = std.sys.read_raw(raw, mut buf) ?? 0
+    std.sys.close_raw(raw)
+    let head = text_of(buf[0..n])
+    if !head.starts_with("#!") { return .None }
+    let line = head[2..head.find("\n") ?? head.len()].trim()
+    .Some(line.split(" ")[0].clone())
+}

@@ -1,0 +1,190 @@
+/// Programs on a pseudo-terminal: a console a person types into, or one nobody watches.
+///
+/// `run_terminal` stays with the program until it is over. What a console needs meanwhile goes through [[TerminalHooks]]:
+/// it shows the raw output, hands over keys, new sizes and the wish to end it, and learns when the program waits for keys.
+namespace omp.shell
+
+pub enum TerminalInput {
+    Keys(str),
+    Resize { cols: u64, rows: u64 },
+    Kill,
+}
+
+pub struct TerminalOrder {
+    /// The program and its arguments.
+    pub argv: Vec<str>
+    pub cwd: str
+    /// Its whole environment.
+    pub env: Vec<str>
+    pub timeout_ms: Option<u64> = .None
+    pub cols: u64 = 80
+    pub rows: u64 = 24
+    /// Nothing plays terminal, so its questions to the terminal are answered here.
+    pub unattended: bool = false
+}
+
+/// What stands between the program and a person. All of it is called from the thread that runs the program.
+pub service Console {
+    /// Raw output, with its control sequences.
+    fn show(text: str);
+    /// What the person did since the last call, oldest first.
+    fn take_input() -> Vec<TerminalInput> { [] }
+    /// Whether the call was given up.
+    fn stopped() -> bool { false }
+    /// Looked up four times a second: whether the program waits for keys. `.None`: it cannot be told.
+    fn waiting(_yes: Option<bool>) {}
+}
+
+pub struct TerminalRun {
+    /// The output without control sequences.
+    pub output: Output
+    pub ending: Ending = .Exited
+    pub code: Option<i64> = .None
+}
+
+/// How long a program gets to end by itself.
+priv const TERMINAL_GRACE_MS: u64 = 200
+/// The program is over but something still holds the terminal: silence this long means done.
+priv const HELD_MS: u64 = 2000
+/// After it was ended, output is read for this long.
+priv const LAST_WORDS_MS: u64 = 300
+priv const WAITING_MS: u64 = 250
+
+priv fn clamp(n: u64, low: u64, high: u64) -> u64 { std.num.min(std.num.max(n, low), high) }
+
+pub fn terminal_size(cols: u64, rows: u64) -> pty.WinSize { pty.WinSize.new(clamp(rows, 5, 200).to_u16(), clamp(cols, 20, 400).to_u16()) }
+
+priv fn env_pairs(env: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in env {
+        let name = env_name(line)
+        if name.is_empty() || name.len() == line.len() { continue }
+        out.push((name.clone(), line[name.len() + 1..line.len()].clone()))
+    }
+    out
+}
+
+/// The environment of a program with a person at its terminal: `env` without the guards of unattended commands, unless the
+/// session set them itself.
+pub fn console_env(env: Vec<str>, base: Vec<str>) -> Vec<str> {
+    let guards = quiet_env()
+    let out = env.clone()
+    out.retain({ line => !guards.contains(line) })
+    for line in base {
+        let name = env_name(line)
+        if env_value(guards, name) is .Some && env_value(out, name) is .None { out.push(line.clone()) }
+    }
+    if env_value(out, "TERM") is .None { out.push("TERM=xterm-256color") }
+    out
+}
+
+/// Runs a program on a terminal of its own to its end.
+pub fn run_terminal(order: TerminalOrder) -> TerminalRun
+    needs { Console, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError }
+{
+    let args: Vec<str> = []
+    for i in 1..order.argv.len() { args.push(order.argv[i].clone()) }
+    let options = pty.SpawnOptions { cwd: order.cwd.clone(), env: .Clear(env_pairs(order.env)), size: terminal_size(order.cols, order.rows) }
+    let term = pty.Pty.spawn(order.argv[0], args, options)?
+    let pid = pty.ProcessId.raw(pty.Pty.process_id(term)).to_u64()
+    let screen = Screen { output: Output.new(), rest: std.bytes.Bytes.new() }
+    let timer = std.time.Timer.start()
+    let ending: Ending = .Exited
+    let heard = 0u64
+    let asked = 0u64
+    let status: Option<pty.ExitStatus> = .None
+    loop {
+        let heard_now = screen.read(mut term, 15, order.unattended)
+        let now = timer.elapsed_ms()
+        if heard_now { heard = now }
+        if pty.Pty.is_eof(term) && status is .Some { break }
+        if status is .None {
+            status = pty.Pty.try_wait(mut term)
+            if status is .Some { heard = now }
+        } else if now - heard >= HELD_MS { break }
+        let kill = false
+        for one in Console.take_input() {
+            match one {
+                .Keys(text) => pty.Pty.write_all(mut term, std.bytes.of_str(text)) ?? (),
+                .Resize { cols, rows } => pty.Pty.resize(term, terminal_size(cols, rows)) ?? (),
+                .Kill => kill = true,
+            }
+        }
+        let late = order.timeout_ms is .Some(limit) && now >= limit
+        if kill || late || Console.stopped() {
+            ending = if late && !kill { .TimedOut } else { .Cancelled }
+            end_terminal(mut term, pid, status is .Some)
+            break
+        }
+        if now - asked >= WAITING_MS {
+            asked = now
+            Console.waiting(if status is .Some { .Some(false) } else { waits_for_keys(term, pid) })
+        }
+        // A closed terminal reads as empty at once.
+        if pty.Pty.is_eof(term) { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    if ending != .Exited {
+        let since = timer.elapsed_ms()
+        while !pty.Pty.is_eof(term) && timer.elapsed_ms() - since < LAST_WORDS_MS { let _ = screen.read(mut term, 15, false) }
+    }
+    let last = pty.Pty.kill_and_close(move term)
+    let code: Option<i64> = if ending == .Exited { .Some(status_number(status ?? last)) } else { .None }
+    TerminalRun { output: screen.output.clone(), ending, code }
+}
+
+priv fn status_number(status: pty.ExitStatus) -> i64 {
+    match status {
+        .Exited(code) => code.to_i64(),
+        .Signaled(number) => 128 + number.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+/// Asks the program and all it started to end, then forces it. A shell at a prompt ignores TERM but goes on HUP.
+priv fn end_terminal(mut term: pty.Pty, pid: u64, reaped: bool) needs { pty.PtySys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !reaped { pty.Pty.signal(mut term, .Hangup) ?? () }
+    end_family(pid, TERMINAL_GRACE_MS)
+}
+
+/// What came out of the terminal, on its way to the record and to the person.
+priv struct Screen {
+    output: Output
+    /// The first bytes of a character whose rest has not come.
+    rest: std.bytes.Bytes
+    asked: str = ""
+}
+
+/// Takes in what the terminal has within `wait_ms`. True when there was something.
+priv fn Screen.read(mut s: Screen, mut term: pty.Pty, wait_ms: u64, answer: bool) -> bool needs { Console, pty.PtySys, std.os.Libc } {
+    if pty.Pty.is_eof(term) { return false }
+    let got = std.bytes.Bytes.new()
+    let n = pty.Pty.read_within(mut term, mut got, std.time.millis(wait_ms.to_i64())) ?? 0
+    if n == 0 { return false }
+    s.output.add(got.view_of())
+    s.rest.push_bytes(got.view_of())
+    let whole = whole_characters(s.rest.view_of())
+    let text = std.text.from_utf8_lossy(s.rest.view_of()[0..whole])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(s.rest.view_of()[whole..s.rest.len()])
+    s.rest = rest
+    if !text.is_empty() { Console.show(text) }
+    if answer {
+        let reply = terminal_replies(mut s.asked, text)
+        if !reply.is_empty() { pty.Pty.write_all(mut term, std.bytes.of_str(reply)) ?? () }
+    }
+    true
+}
+
+/// How many bytes make whole characters; at most three wait for the rest of theirs.
+priv fn whole_characters(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    for back in 1..std.num.min(n, 3) + 1 {
+        let b = bytes[n - back]
+        if b < 0x80 { return n }
+        if b >= 0xC0 {
+            let size = if b >= 0xF0 { 4u64 } else if b >= 0xE0 { 3 } else { 2 }
+            return if size > back { n - back } else { n }
+        }
+    }
+    n
+}
