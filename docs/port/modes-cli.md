@@ -442,32 +442,32 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 ### Environment and .env (utils)
 
-- [ ] CLI-319 (P1) At start `.env` files fill only unset variables, in priority order: launch directory `.env`, `~/.omp/agent/.env`, `~/.omp/.env`, `~/.env`; the process environment always wins. packages/utils/src/env.ts:226
-- [ ] CLI-320 (P1) In a `.env` file every `OMP_X` also defines `PI_X`. packages/utils/src/env.ts:217
+- [x] CLI-319 (P1) At start `.env` files fill only unset variables, in priority order: launch directory `.env`, `~/.omp/agent/.env`, `~/.omp/.env`, `~/.env`; the process environment always wins. packages/utils/src/env.ts:226
+- [x] CLI-320 (P1) In a `.env` file every `OMP_X` also defines `PI_X`. packages/utils/src/env.ts:217
 - [ ] CLI-321 (P2) Shells and child processes started by tools do not inherit values that came from the project's `.env`, `.env.<NODE_ENV|development>`, `.env.local` or `.env.<mode>.local` (`$VAR` expansion considered); values from the launching shell stay. packages/utils/src/env.ts:115
-- [ ] CLI-322 (P2) Environment variable names must match `^[A-Za-z_][A-Za-z0-9_]*$` to be passed on; unsafe names and values are filtered. packages/utils/src/env.ts:11
+- [x] CLI-322 (P2) Environment variable names must match `^[A-Za-z_][A-Za-z0-9_]*$` to be passed on; unsafe names and values are filtered. packages/utils/src/env.ts:11
 - [ ] CLI-323 (P3) Git location variables (`GIT_DIR`, `GIT_WORK_TREE` and the other repository variables) are stripped from child environments that must use their own repository. packages/utils/src/env.ts:49
 - [ ] CLI-324 (P3) OpenTelemetry variables found only in omp's `.env` files are exposed to the exporter, not to the general environment. packages/utils/src/env.ts:238
 
 ### Logger (utils)
 
-- [ ] CLI-325 (P2) Logs are JSON lines (level, timestamp, pid, message, context) in `~/.omp/logs/omp.<local YYYY-MM-DD>.<pid>.log`, rotated at 10 MiB keeping 5 files; nothing is written to the terminal by default. packages/utils/src/logger.ts:316
-- [ ] CLI-326 (P2) `OMP_LOG_LEVEL` picks the threshold among `error|warn|info|debug`. packages/utils/src/logger.ts:348
-- [ ] CLI-327 (P3) Files and audit records of dead processes are removed from the log directory. packages/utils/src/logger.ts:150
+- [x] CLI-325 (P2) Logs are JSON lines (level, timestamp, pid, message, context) in `~/.omp/logs/omp.<local YYYY-MM-DD>.<pid>.log`, rotated at 10 MiB keeping 5 files; nothing is written to the terminal by default. packages/utils/src/logger.ts:316
+- [x] CLI-326 (P2) `OMP_LOG_LEVEL` picks the threshold among `error|warn|info|debug`. packages/utils/src/logger.ts:348
+- [x] CLI-327 (P3) Files and audit records of dead processes are removed from the log directory. packages/utils/src/logger.ts:150
 
 ### Frontmatter (utils)
 
-- [ ] CLI-328 (P1) Markdown files (skills, agents, commands, rules) start with `---` YAML frontmatter closed by `\n---`; CRLF is normalised, leading HTML comments are dropped, the body is trimmed, and without a closed block the whole text is the body. packages/utils/src/frontmatter.ts:115
-- [ ] CLI-329 (P1) Kebab-case keys are turned into camelCase recursively (`allowed-tools` → `allowedTools`) unless the caller asks for raw keys. packages/utils/src/frontmatter.ts:20
+- [x] CLI-328 (P1) Markdown files (skills, agents, commands, rules) start with `---` YAML frontmatter closed by `\n---`; CRLF is normalised, leading HTML comments are dropped, the body is trimmed, and without a closed block the whole text is the body. packages/utils/src/frontmatter.ts:115
+- [x] CLI-329 (P1) Kebab-case keys are turned into camelCase recursively (`allowed-tools` → `allowedTools`) unless the caller asks for raw keys. packages/utils/src/frontmatter.ts:20
 - [ ] CLI-330 (P2) Broken YAML is repaired: tabs become two spaces and unquoted values containing `: ` are quoted; if it still fails, a warning is logged (or `Failed to parse YAML frontmatter (<source>): …` thrown at level fatal) and simple `key: value` lines are read. packages/utils/src/frontmatter.ts:60
 
 ### Prompt template engine (utils)
 
-- [ ] CLI-331 (P1) Templates use a strict Jinja2 subset: `{{ expr }}`, `{% if/elif/else %}`, `for` (with `else`, filter and `sep`), `set`, `filter`, `block`/`slot`, `raw`, `{# comments #}`, `{%- -%}` trimming; no partials, no HTML escaping, lexical scope. packages/utils/src/template.ts:2
-- [ ] CLI-332 (P1) Outputting or iterating an undefined/null value throws (`<x> is undefined`); `if x`, `x | default(…)` and `x | wrap(…)` tolerate it; syntax errors carry line and column (`Unknown tag`, `Unclosed `{% x %}``, `Unknown filter `x``, `Unclosed raw block`). packages/utils/src/template.ts:5
-- [ ] CLI-333 (P1) Layout is owned by the renderer: a tag-only line that renders blank disappears, runs of blank lines collapse to one, blank lines at the ends are dropped, and interpolated values are never trimmed or re-parsed. packages/utils/src/template.ts:570
-- [ ] CLI-334 (P1) Filters: `join(sep=", ")`, `length`, `default(x)`, `tojson`, `plural(one,many)`, `wrap(prefix,suffix)`, `trim`, `verbatim`, `indent(width=2)`, `fence(language)` (backtick run longer than any inside), `tagged(label,nonce)` (`<label-nonce>` that cannot be closed from inside), `level(n 1–6)`, `format`, and the app's `yield_schema`. packages/utils/src/template.ts:865
-- [ ] CLI-335 (P1) Expressions support `??`, `or`, `and`, `not`, comparisons, `in`/`not in`, `~` concatenation, `+ -`, `x if c else y`, `is defined`-style tests, list and dict literals, member and index access; loops expose the loop variables upstream's prompts use. packages/utils/src/template.ts:290
+- [x] CLI-331 (P1) Templates use a strict Jinja2 subset: `{{ expr }}`, `{% if/elif/else %}`, `for` (with `else`, filter and `sep`), `set`, `filter`, `block`/`slot`, `raw`, `{# comments #}`, `{%- -%}` trimming; no partials, no HTML escaping, lexical scope. packages/utils/src/template.ts:2
+- [x] CLI-332 (P1) Outputting or iterating an undefined/null value throws (`<x> is undefined`); `if x`, `x | default(…)` and `x | wrap(…)` tolerate it; syntax errors carry line and column (`Unknown tag`, `Unclosed `{% x %}``, `Unknown filter `x``, `Unclosed raw block`). packages/utils/src/template.ts:5
+- [x] CLI-333 (P1) Layout is owned by the renderer: a tag-only line that renders blank disappears, runs of blank lines collapse to one, blank lines at the ends are dropped, and interpolated values are never trimmed or re-parsed. packages/utils/src/template.ts:570
+- [x] CLI-334 (P1) Filters: `join(sep=", ")`, `length`, `default(x)`, `tojson`, `plural(one,many)`, `wrap(prefix,suffix)`, `trim`, `verbatim`, `indent(width=2)`, `fence(language)` (backtick run longer than any inside), `tagged(label,nonce)` (`<label-nonce>` that cannot be closed from inside), `level(n 1–6)`, `format`, and the app's `yield_schema`. packages/utils/src/template.ts:865
+- [x] CLI-335 (P1) Expressions support `??`, `or`, `and`, `not`, comparisons, `in`/`not in`, `~` concatenation, `+ -`, `x if c else y`, `is defined`-style tests, list and dict literals, member and index access; loops expose the loop variables upstream's prompts use. packages/utils/src/template.ts:290
 - [ ] CLI-336 (P1) Prompt post-processing trims line ends, collapses blank lines (also before a closing XML tag), compacts markdown table cells, and leaves fenced code untouched; optional passes replace `... -> <- <-> != <= >=` with symbols and turn RFC 2119 `MUST NOT`/`SHOULD NOT` into `NEVER`/`AVOID` outside inline code. packages/utils/src/prompt.ts:200
 
 ### Collab: links, settings, encryption

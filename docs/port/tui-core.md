@@ -201,17 +201,17 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Width, truncation and wrapping
 
-- [ ] TUI-130 (P1) Display width is per grapheme: East Asian wide and emoji 2, combining marks 0, escape sequences 0, tab = tab width; OSC 66 spans count scale × width. packages/tui/src/text/width.ts:102
-- [ ] TUI-131 (P1) Truncation cuts to cells with a `…` (also `...` or nothing), can pad, never splits a grapheme, and keeps the background colour under the ellipsis and padding. packages/tui/src/text/width.ts:271
-- [ ] TUI-132 (P1) Word wrap breaks at spaces, hard-breaks longer words, carries SGR state and OSC 8 links across rows, trims trailing spaces, and handles explicit newlines. crates/natives/src/text.rs:1455
+- [x] TUI-130 (P1) Display width is per grapheme: East Asian wide and emoji 2, combining marks 0, escape sequences 0, tab = tab width; OSC 66 spans count scale × width. packages/tui/src/text/width.ts:102
+- [x] TUI-131 (P1) Truncation cuts to cells with a `…` (also `...` or nothing), can pad, never splits a grapheme, and keeps the background colour under the ellipsis and padding. packages/tui/src/text/width.ts:271
+- [x] TUI-132 (P1) Word wrap breaks at spaces, hard-breaks longer words, carries SGR state and OSC 8 links across rows, trims trailing spaces, and handles explicit newlines. crates/natives/src/text.rs:1455
 - [x] TUI-133 (P1) Untrusted text is stripped of C0/C1 controls and escapes (tab/newline kept); process output keeps only what follows the last `\r` on a line. packages/tui/src/text/sanitize.ts:18
 - [x] TUI-134 (P1) Home directory paths are shown as `~`, also inside prose, URLs untouched. packages/tui/src/text/sanitize.ts:59
-- [ ] TUI-135 (P1) OSC 8 hyperlinks are ST-terminated with an optional id to join wrapped parts; text already linked or targets with control bytes are left alone. packages/tui/src/text/osc.ts:19
+- [x] TUI-135 (P1) OSC 8 hyperlinks are ST-terminated with an optional id to join wrapped parts; text already linked or targets with control bytes are left alone. packages/tui/src/text/osc.ts:19
 - [ ] TUI-136 (P2) Hangul compatibility jamo (U+3131–318E) width follows the terminal profile (1, 2, or platform default: 1 on macOS terminals, else 2); changing it invalidates cached rows. packages/tui/src/text/width.ts:40
 - [ ] TUI-137 (P2) Emoji with VS16 are measured 1 or 2 by the terminal's emoji profile. packages/tui/src/driver/caps/identity.ts:262
-- [ ] TUI-138 (P2) Start and middle truncation keep the tail (`…tail`) or both ends (tail gets the extra cell); single-line previews escape newline/tab as `\n`/`\t`. packages/tui/src/text/width.ts:291
-- [ ] TUI-139 (P2) CJK text breaks between ideographs with kinsoku rules (closing punctuation and small kana never start a row, opening ones never end it); Hangul breaks only at spaces. crates/natives/src/text.rs:1056
-- [ ] TUI-140 (P2) Character wrapping fills each row exactly, moving a wide glyph that does not fit to the next row. packages/tui/src/text/width.ts:372
+- [x] TUI-138 (P2) Start and middle truncation keep the tail (`…tail`) or both ends (tail gets the extra cell); single-line previews escape newline/tab as `\n`/`\t`. packages/tui/src/text/width.ts:291
+- [x] TUI-139 (P2) CJK text breaks between ideographs with kinsoku rules (closing punctuation and small kana never start a row, opening ones never end it); Hangul breaks only at spaces. crates/natives/src/text.rs:1056
+- [x] TUI-140 (P2) Character wrapping fills each row exactly, moving a wide glyph that does not fit to the next row. packages/tui/src/text/width.ts:372
 
 ### Syntax highlighting
 
