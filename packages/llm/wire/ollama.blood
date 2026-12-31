@@ -1,0 +1,183 @@
+/// Ollama's own chat API (`ollama-chat`), local and in its cloud: one JSON document per line.
+namespace omp.llm.wire
+
+priv const OLLAMA_CLOUD: str = "https://ollama.com"
+priv const OLLAMA_ATTEMPTS: u64 = 5
+priv const OLLAMA_EMPTY_RETRIES: u64 = 2
+priv const FILLED_CONTEXT: str = "Model returned no content: prompt filled the context window; raise Ollama num_ctx or shorten the prompt."
+priv const ONLY_LOADED: str = "Ollama loaded the model but generated nothing (done_reason: load): the request contained no user-role message."
+priv const BROKEN_CALL: str = r"failed to parse tool call arguments as json|\[json\.exception\.parse_error\.101\]"
+priv const BROKEN_CALL_HELP: str = "Local Ollama model emitted malformed tool-call JSON and llama.cpp rejected it (HTTP 500). This is usually a deterministic model-output failure after context degradation, not a transient server outage; reload the model or reduce context, then retry."
+
+/// The address without the `/api` some people write after it.
+pub fn ollama_base(base_url: str) -> str {
+    let base = base_url.trim().clone()
+    if base.is_empty() { return OLLAMA_CLOUD.clone() }
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base.ends_with("/api") { base[0..base.len() - 4].clone() } else { base }
+}
+
+pub struct OllamaAnswer {
+    pub draft: omp.llm.Draft
+    /// The open text or thinking block.
+    priv open: Option<u64> = .None
+    priv is_thinking: bool = false
+    priv reason: str = ""
+}
+
+pub fn OllamaAnswer.new(model: omp.core.Model) -> OllamaAnswer needs { std.sys.Clock } { OllamaAnswer { draft: omp.llm.Draft.new(model) } }
+
+priv fn OllamaAnswer.say(mut a: OllamaAnswer, delta: str, is_thinking: bool, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if delta.is_empty() { return }
+    if a.open is .Some(_) && a.is_thinking != is_thinking { a.end_block(on) }
+    let at = match a.open {
+        .Some(at) => at,
+        .None => if is_thinking { a.draft.open_thinking(on) } else { a.draft.open_text(on) },
+    }
+    a.open = .Some(at)
+    a.is_thinking = is_thinking
+    a.draft.add(on, at, delta)
+}
+
+priv fn OllamaAnswer.end_block(mut a: OllamaAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if a.open is .Some(at) { a.draft.close(on, at) }
+    a.open = .None
+}
+
+/// Takes one line of the answer.
+pub fn OllamaAnswer.push(mut a: OllamaAnswer, v: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock, std.sys.Random } fails { omp.llm.Trouble } {
+    let error = omp.core.text_or(v, "error", "")
+    if !error.is_empty() { fail omp.llm.text_trouble("Ollama stream error: $error", "") }
+    let message = omp.core.at(v, "message") ?? .Null
+    a.say(omp.core.text_or(message, "thinking", ""), true, on)
+    a.say(omp.core.text_or(message, "content", ""), false, on)
+    for call in omp.core.items_at(message, "tool_calls") {
+        a.end_block(on)
+        let f = omp.core.at(call, "function") ?? .Null
+        let at = a.draft.open_call(on, fresh_call_id(), omp.core.text_or(f, "name", "unknown_tool"))
+        a.draft.add(on, at, match omp.core.at(f, "arguments") { .Some(.Str(raw)) => raw.clone(), .Some(x) => x.encode(), .None => "{}" })
+    }
+    if omp.core.flag_at(v, "done") != .Some(true) { return }
+    a.reason = omp.core.text_or(v, "done_reason", "")
+    let cached = omp.core.uint_at(v, "prompt_eval_cached_count") ?? 0
+    a.draft.message.usage = omp.core.Usage {
+        input: (omp.core.uint_at(v, "prompt_eval_count") ?? 0).saturating_sub(cached)
+        cache_read: cached
+        output: omp.core.uint_at(v, "eval_count") ?? 0
+    }
+}
+
+priv fn says_something(m: omp.core.Message) -> bool {
+    m.content.any({ b => match b { .Text { text, .. } | .Thinking { text, .. } => !text.trim().is_empty(), .Call(_) => true, _ => false } })
+}
+
+/// Call when the connection has ended.
+pub fn OllamaAnswer.finish(mut a: OllamaAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    a.draft.close_all(on)
+    let has_calls = a.draft.message.content.any({ b => b is .Call(_) })
+    a.draft.message.stop = match a.reason {
+        "length" => .Length,
+        "tool_calls" => .ToolUse,
+        "load" => fail omp.llm.Trouble.of(.BadRequest, ONLY_LOADED),
+        // A finished call wants to be run, whatever the reason says.
+        _ => if has_calls { .ToolUse } else { .Stop },
+    }
+    if a.reason == "length" && !says_something(a.draft.message) { fail omp.llm.Trouble.of(.ContextOverflow, FILLED_CONTEXT) }
+}
+
+pub fn ollama_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    let key = secret_of(req)
+    if key.is_empty() { return refuse(req.model, .Auth, "No API key for provider: ${req.model.provider}") }
+    let headers = own_headers(req)
+    headers.push(("Authorization", "Bearer $key"))
+    let messages = omp.llm.replayable(req, { id => omp.llm.plain_call_id(id) })
+    let body = ollama_body(req, messages, req.tools.map({ t => t.parameters.clone() })).encode()
+    let accepts_empty = omp.core.field(req.options, "acceptEmptyResponse") is .Some(.Bool(true))
+    let has_started = false
+    loop (empties: u64 = 0) {
+        let a = OllamaAnswer.new(req.model)
+        if (try a.read(config, req.model, headers, body, on, mut has_started)) is .Err(t) { return omp.llm.Draft.fail(a.draft.clone(), t, req.model.price) }
+        let m = a.draft.message
+        if accepts_empty || m.stop != .Stop || m.usage.output > 1 || says_something(m) || empties == OLLAMA_EMPTY_RETRIES {
+            a.draft.settle(req.model.price)
+            return omp.core.Reply { message: a.draft.message.clone() }
+        }
+        if !omp.llm.pause(omp.llm.Trouble.of(.EmptyAnswer, "empty completion"), empties + 1, 500 << empties, on) { return omp.llm.Draft.fail(a.draft.clone(), omp.llm.aborted(), req.model.price) }
+        continue(empties + 1)
+    }
+}
+
+priv fn OllamaAnswer.read(mut a: OllamaAnswer, config: omp.llm.LlmConfig, model: omp.core.Model, headers: Vec<(str, str)>, body: str, on: omp.core.StreamEvent -> bool, mut has_started: bool)
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { omp.llm.Trouble }
+{
+    let s = open_ollama(config, model, headers, body, on)?
+    if !has_started { a.draft.start(on) }
+    has_started = true
+    let done = try a.read_lines(mut s, on)
+    s.close()
+    done?
+    a.finish(on)?
+}
+
+priv fn OllamaAnswer.read_lines(mut a: OllamaAnswer, mut s: ByteStream, on: omp.core.StreamEvent -> bool) needs { http.Client, std.sys.Clock, std.sys.Random } fails { omp.llm.Trouble } {
+    let rest: Vec<u8> = []
+    while s.next()? is .Some(chunk) {
+        let from: u64 = 0
+        for i in 0..chunk.len() {
+            if chunk[i] != '\n' { continue }
+            rest.push_bytes(chunk.view_of()[from..i])
+            from = i + 1
+            if a.read_line(rest, on)? { s.progress() }
+            rest = []
+        }
+        rest.push_bytes(chunk.view_of()[from..chunk.len()])
+    }
+    let _ = a.read_line(rest, on)?
+}
+
+/// Whether the line held anything.
+priv fn OllamaAnswer.read_line(mut a: OllamaAnswer, line: Vec<u8>, on: omp.core.StreamEvent -> bool) -> bool needs { std.sys.Clock, std.sys.Random } fails { omp.llm.Trouble } {
+    let text = std.bytes.to_str(line.view_of()) ?? fail omp.llm.cut_off("Ollama sent a line that is not UTF-8")
+    if text.trim().is_empty() { return false }
+    a.push(std.json.Value.parse(text.trim()) ?? fail omp.llm.cut_off("Ollama sent a line that is not JSON"), on)?
+    if a.draft.is_stopped { fail omp.llm.aborted() }
+    true
+}
+
+priv fn open_ollama(config: omp.llm.LlmConfig, model: omp.core.Model, headers: Vec<(str, str)>, body: str, on: omp.core.StreamEvent -> bool) -> ByteStream
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { omp.llm.Trouble }
+{
+    let url = "${ollama_base(model.base_url)}/api/chat"
+    let idle = config.openai_idle_ms ?? config.idle_ms
+    let patience = omp.llm.Patience { first_ms: config.openai_first_event_ms ?? config.first_event_ms, idle_ms: idle }
+    loop (n: u64 = 1) {
+        match (try ByteStream.open(omp.llm.json_post(url, headers, body)?, patience)) {
+            .Ok(s) => return s,
+            .Err(t) => {
+                // The same prompt makes the same broken call.
+                let is_broken_call = t.failure.status >= 500 && omp.llm.says(t.message, BROKEN_CALL)
+                let asked = t.failure.retry_after_ms ?? 0
+                let too_long = config.max_retry_delay_ms > 0 && asked > config.max_retry_delay_ms
+                if !t.is_transient || is_broken_call || too_long || n == OLLAMA_ATTEMPTS { fail ollama_refusal(t, url, model.provider == "ollama" && is_broken_call, is_broken_call) }
+                let usual: u64 = match n { 1 => 2_000, 2 => 5_000, _ => 10_000 }
+                if !omp.llm.pause(t, n, if asked > 0 { asked } else { usual }, on) { fail omp.llm.aborted() }
+                continue(n + 1)
+            },
+        }
+    }
+}
+
+priv fn ollama_refusal(t: omp.llm.Trouble, url: str, explains: bool, is_broken_call: bool) -> omp.llm.Trouble {
+    let out = t.clone()
+    if t.failure.status > 0 { out = worded(t, "HTTP ${t.failure.status} from $url\n") }
+    if is_broken_call {
+        out.is_transient = false
+        out.failure.final = true
+    }
+    if explains { out.message = "$BROKEN_CALL_HELP\n${out.message}" }
+    out
+}
