@@ -1,3 +1,38 @@
+# Agent loop and session runtime
+
+This area turns a prompt into model requests and tool runs: `packages/agent` owns the loop, message queues, token budgets and compaction; `AgentSession` wraps it with prompt preparation, persistence, maintenance, retry and fallback, and helpers that watch the stream (stream rules, advisors, prewalk, goals). The two layers talk through agent events, the steering and follow-up queues, and hooks (before and after tool call, turn end, before yield). Every front end drives only the session and reads its events. A port must first get the loop's turn and stop-reason rules right (every tool call gets exactly one result, also on abort), then queue delivery order, then context accounting with compaction, then retry without replaying side effects.
+
+## Contracts
+
+- Messages: roles user, developer, assistant, toolResult, plus session roles bashExecution, pythonExecution, custom, hookMessage, compactionSummary, branchSummary, fileMention. Assistant `stopReason`: stop, length, toolUse, error, aborted.
+- Agent events: `agent_start`, `agent_end`, `turn_start`, `turn_end{message,toolResults}`, `message_start`, `message_update{message,assistantMessageEvent}`, `message_end`, `tool_execution_start{toolCallId,toolName,args,intent?}`, `tool_execution_update{partialResult}`, `tool_stream_update{update}`, `tool_execution_end{result,isError?}`.
+- Session events add: `agent_pause`, `auto_compaction_start{reason: threshold|overflow|idle|incomplete, action: context-full|remote|handoff|shake|spotlight|smolscan|snapcompact}`, `auto_compaction_end{action,result,aborted,willRetry,errorMessage?,skipped?}`, `manual_compaction_start/end`, `auto_retry_start/end`, `cache_warming_start/end`, `retry_fallback_applied/succeeded`, `model_changed`, `config_warnings_changed`, `advisor_cost_changed`, `advisor_yielded`, `advisor_catchup_start/end`, `ttsr_triggered{rules}`, `todo_reminder`, `todo_auto_clear`, `todo_updated`, `irc_message`, `notice{level,message,source?}`, `thinking_level_changed`, `goal_updated`, `queue_update`.
+- Tool: `goal{op: create|get|complete|pause|resume|drop, objective?: string, token_budget?: integer}`. Advisor-only tool: `advise{note, severity?: nit|concern|blocker}`.
+- Session entries written by this area (format owned by the session list): model_change (roles include temporary, ephemeral, prewalk), thinking level and service tier changes, compaction, custom_message (`ttsr-injection`, `<keyword>-notice`, `tool-call-loop-redirect`), `ttsr_injection`, mode_change (goal, goal_paused, none), model_usage.
+- Files read: `WATCHDOG.md`, `WATCHDOG.yml|yaml`, `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, `TITLE_SYSTEM.md`, `PERSONALITY.md`, `model-instructions/*.md`. Written: `__advisor.<slug>.jsonl`.
+- Config keys (defaults): `compaction.enabled` true, `.methodOrder` [remote,handoff,snapcompact,spotlight,shake,smolscan,soft], `.thresholdPercent` -1, `.thresholdTokens` -1, `.keepRecentTokens` 20000, `.midTurnEnabled` true, `.asyncEnabled` true, `.idleEnabled` true, `.idleThresholdTokens` 200000, `.idleTimeoutSeconds` 300, `.supersedeReads` true, `.dropUseless` true, `.handoffSaveToDisk` false; `contextPromotion.enabled` false; `branchSummary.enabled` false; `retry.enabled`, `.maxRetries` 10, `.baseDelayMs` 500, `.maxDelayMs` 300000, `.modelFallback` true, `.fallbackChains` {}, `.fallbackOn` any, `.fallbackRevertPolicy` cooldown-expiry; `steeringMode`/`followUpMode` one-at-a-time; `interruptMode` immediate; `steeringTarget` steer; `model.loopGuard.enabled` true; `model.toolCallLoopGuard.enabled` true, `.threshold` 5; `defaultThinkingLevel` high; `temperature`/`topP` -1; `personality` default; `includeModelInPrompt` true; `tools.intentTracing` true; `todo.enabled`/`.reminders` true, `.remindersMax` 3; `magicKeywords.enabled` true; `advisor.enabled` false, `.syncBacklog` off, `.immuneTurns` 3, `.continueSeverity` concern; `goal.enabled` true; `ttsr.enabled` true, `.contextMode` discard, `.interruptMode` always, `.repeatMode` once, `.repeatGap` 10; `prewalk.enabled` false, `.from` @default, `.into` @smol, `.auto` off; `features.unexpectedStopDetection` mechanical, `features.yieldToAsk` auto; `session.warnCost`/`maxCost` unset.
+
+## Reuse
+
+Blood `pkg/` (under the Blood checkout): `http`, `jsonrpc`, `regex`, `yaml`, `walk`, `diff`, `text`, `log`, `ratelimit`, `tui`, `pty`, `tree_sitter`, `syntax`. `std`: `json`, `tasks` (cancel, timeouts, linear join), `sync`, `time`, `path`, `uuid`. No tokenizer package was found in `pkg/`.
+
+Sister port packages (files to read first):
+- `agent/`: `turn.blood`, `round.blood`, `calls.blood` (loop and tool dispatch), `control.blood`, `guards.blood`, `failures.blood`, `outgoing.blood`, `reply.blood`, `titles.blood`, `roster.blood`.
+- `compact/`: `compact.blood`, `cut.blood`, `summary.blood`, `tokens.blood`, `prune.blood`, `overflow.blood`, `ahead.blood` (speculative), `handoff.blood`, `manual.blood`, `policy.blood`.
+- `llm/`: `retry.blood`, `retry_notice.blood`, `retry_recovery.blood`, `retry_outage.blood`, `credential_pool.blood`, `route.blood`, `effort_choice.blood`, `usage_limits.blood`, `events.blood`.
+- `goals/`: `goal.blood`, `loop.blood`, `judge.blood`, `command.blood`.
+- `prompt/`: `build.blood`, `context.blood`, `environment.blood`, `references.blood` (@mentions), `personality.blood`, `patches.blood`.
+- `rules/`: not the same thing as stream rules; check before using.
+
+This repo: `packages/core/message.blood` (Message, Block, ToolCall, Usage, StopReason with JSON), `packages/core/tool.blood`, `model.blood`, `seams.blood` (settings and session effects).
+
+## Assets
+
+Copy verbatim (bytes, `du -b`), paths under `packages/`:
+- `agent/src/compaction/prompts/` (15 files, 7.5 kB): compaction, handoff, branch and turn-prefix summaries.
+- `coding-agent/src/prompts/system/` (about 160 kB): system-prompt.md, project-prompt.md, custom-system-prompt.md, keyword notices, retry reminders, loop redirects, TTSR, prewalk, title and subagent prompts, `personalities/` (3 kB). Other area lists use some of these files too.
+- `coding-agent/src/prompts/steering/` (333 B), `prompts/goals/` (5.9 kB), `prompts/advisor/` (7.1 kB), `prompts/session/` (2.9 kB).
+- The built-in stream rules (`builtin-defaults`) are data to copy; locate them through the rule capability loader.
 
 ## Rows
 
@@ -174,7 +209,7 @@
 
 ### Automatic retry
 
-- [ ] AGENT-145 (P1) `retry.enabled`, `retry.maxRetries` (10), `retry.baseDelayMs` (500), `retry.maxDelayMs` (300000, 0 = uncapped). Delay = min(base×2^(n−1), 8000) with up to 25% downward jitter. packages/coding-agent/src/session/retry-fallback-chains.ts:125
+- [ ] AGENT-145 (P1) `retry.enabled`, `retry.maxRetries` (10), `retry.baseDelayMs` (500), `retry.maxDelayMs` (300000, 0 = uncapped). Delay = min(base×2^(n−1), 8000) with up to 25% downward jitter. packages/coding-agent/src/session/retry-fallback-chains.ts:117
 - [ ] AGENT-146 (P1) Retried: turns with `stopReason:error` classified transient, timeout, usage limit, malformed call or account policy; not context overflow, request-body read timeouts or signed-content rejections. packages/coding-agent/src/session/turn-recovery.ts:2357
 - [ ] AGENT-147 (P1) A turn is not replayed once it produced tool calls, images, server tools or committed visible text; thinking-only, whitespace and buffered text are replayable; unrun calls with synthetic `executed:false` results are replay-safe for refusals, malformed calls and transport errors. packages/coding-agent/src/session/turn-recovery.ts:2405
 - [ ] AGENT-148 (P1) The failed assistant turn is removed from context, `auto_retry_start{attempt,maxAttempts,delayMs,errorMessage,errorId}` is emitted, then the run continues without a new user message; success ends with `auto_retry_end{success:true}`. packages/coding-agent/src/session/turn-recovery.ts:4255
@@ -189,9 +224,9 @@
 - [ ] AGENT-157 (P2) Stream failure after all tool calls have results keeps the turn and continues (no re-execution). packages/coding-agent/src/session/turn-recovery.ts:2443
 - [ ] AGENT-158 (P2) Responses request-body read timeout: one shake-and-retry per prompt, else terminal with `Could not safely reduce this request before retrying it.` packages/coding-agent/src/session/turn-recovery.ts:2315
 - [ ] AGENT-159 (P2) Malformed function call / strict-schema enforcement failure: developer correction reminder, retry up to 3. packages/coding-agent/src/session/turn-recovery.ts:974
-- [ ] AGENT-160 (P2) Unexpected-stop detection (`features.unexpectedStopDetection` none/mechanical/smart): thinking-only stops are retried; smart mode asks a judge model (15 s, needs score ≥ threshold) whether a text-only stop quit early; max 3 reminders. packages/coding-agent/src/session/turn-recovery.ts:1586
+- [ ] AGENT-160 (P2) Unexpected-stop detection (`features.unexpectedStopDetection` none/mechanical/smart, default mechanical): thinking-only stops are retried; smart mode asks a judge model (15 s, needs score ≥ threshold) whether a text-only stop quit early; max 3 reminders. packages/coding-agent/src/session/turn-recovery.ts:1586
 - [ ] AGENT-161 (P2) Precise mode: a side turn checks a final text answer against the turn's facts and can inject up to a capped number of corrections. packages/coding-agent/src/session/turn-recovery.ts:1693
-- [ ] AGENT-162 (P2) Yield-to-ask (`features.yieldToAsk`, interactive main agent): a judge detects a question ending in plain text, a form is extracted and shown, the answer starts the next turn. packages/coding-agent/src/session/turn-recovery.ts:1871
+- [ ] AGENT-162 (P2) Yield-to-ask (`features.yieldToAsk` auto/on/off, default auto; interactive main agent): a judge detects a question ending in plain text, a form is extracted and shown, the answer starts the next turn. packages/coding-agent/src/session/turn-recovery.ts:1871
 - [ ] AGENT-163 (P2) Tool-call loop guard (`model.toolCallLoopGuard.enabled` true, `threshold` 5, `exemptTools` ["wait","vibe_wait"]): the same call with the same result repeated injects a `tool-call-loop-redirect` message (tool, count, args, result summary); unresolved calls use a variant prompt. packages/coding-agent/src/session/settings-tool-call-loop-guard.ts:20
 - [ ] AGENT-164 (P2) Thinking/assistant text loop guard (`model.loopGuard.enabled`, `checkAssistantContent`, `toolCallReminder`, all true) cuts looping streams and continues on the same model (no fallback for thinking loops). packages/coding-agent/src/session/settings.ts:387
 - [ ] AGENT-165 (P2) Manual retry (`/retry`): only when idle; removes the failed turn and synthetic results with a fresh budget; if a fully failed tool batch had complete arguments, the tools are re-executed without a model call. packages/coding-agent/src/session/turn-recovery.ts:4604
@@ -204,16 +239,16 @@
 
 ### Model fallback chains
 
-- [ ] AGENT-172 (P2) `retry.fallbackChains` maps a role name, `provider/model[:effort]` or `provider/[prefix/]*` to an ordered list of selectors; `retry.modelFallback` (true) enables it. packages/coding-agent/src/session/retry-fallback-chains.ts:345
-- [ ] AGENT-173 (P2) Chain key precedence: exact model+effort, normalised effort, any-effort model key, longest wildcard, hinted role, role whose assigned model matches (`default` first), then `default`. packages/coding-agent/src/session/retry-fallback-chains.ts:470
-- [ ] AGENT-174 (P2) Candidates are those after the current entry; a wildcard entry keeps the model id (drops vendor prefix when the target lacks it); a `default` chain applies to roles without their own. packages/coding-agent/src/session/retry-fallback-chains.ts:560
+- [ ] AGENT-172 (P2) `retry.fallbackChains` maps a role name, `provider/model[:effort]` or `provider/[prefix/]*` to an ordered list of selectors; `retry.modelFallback` (true) enables it. packages/coding-agent/src/session/retry-fallback-chains.ts:468
+- [ ] AGENT-173 (P2) Chain key precedence: exact model+effort, normalised effort, any-effort model key, longest wildcard, hinted role, role whose assigned model matches (`default` first), then `default`. packages/coding-agent/src/session/retry-fallback-chains.ts:468
+- [ ] AGENT-174 (P2) Candidates are those after the current entry; a wildcard entry keeps the model id (drops vendor prefix when the target lacks it); a `default` chain applies to roles without their own. packages/coding-agent/src/session/retry-fallback-chains.ts:664
 - [ ] AGENT-175 (P2) A candidate is skipped when cooling down, already tried this turn, a no-op switch, without credentials, too small for the context (`Fallback skipped for context fit: …`), above the effort ceiling, or another provider in offline mode. packages/coding-agent/src/session/turn-recovery.ts:3180
 - [ ] AGENT-176 (P2) On switch emit `retry_fallback_applied{from,to,role,reason}` (warning `Fallback: <from> -> <to>` + reason `Request failed: …`/`Turn stopped: …`), record an ephemeral model change, reset the retry budget, delay 0. packages/coding-agent/src/session/turn-recovery.ts:3030
 - [ ] AGENT-177 (P2) `retry.fallbackRevertPolicy` `cooldown-expiry` (default) returns to the primary before a later turn once its cooldown expired (`never` keeps the fallback); refusal fallbacks are pinned. packages/coding-agent/src/session/turn-recovery.ts:3481
 - [ ] AGENT-178 (P2) Cooldown of a failed selector = retry-after, else reason-based, else 5 minutes. packages/coding-agent/src/session/turn-recovery.ts:2714
 - [ ] AGENT-179 (P2) `retry.fallbackOn` any/usage-limit/except-usage-limit filters which failures walk the chain; non-retryable errors also consult the chain. packages/coding-agent/src/session/turn-recovery.ts:3394
 - [ ] AGENT-180 (P2) `retry.usageAwareFallback` (false): before a request, if quota is at/below `usageReservePct`, apply `usageReservePolicy` confirm/auto/fail-closed (`Usage preflight blocked: …; reserve policy is fail-closed.`); returns with notice `Back on <model>: its usage recovered.` packages/coding-agent/src/session/turn-recovery.ts:2817
-- [ ] AGENT-181 (P2) Invalid chains warn at startup, e.g. `retry.fallbackChains must be a mapping…`, `…references unknown model: X`, `…unknown provider`; revalidated after model discovery. packages/coding-agent/src/session/retry-fallback-chains.ts:370
+- [ ] AGENT-181 (P2) Invalid chains warn at startup, e.g. `retry.fallbackChains must be a mapping…`, `…references unknown model: X`, `…unknown provider`; revalidated after model discovery. packages/coding-agent/src/session/retry-fallback-chains.ts:290
 - [ ] AGENT-182 (P3) `retry.rateLimitWalksChain` (false) walks the chain on rate limits even with signed thinking; otherwise same-provider Anthropic switches are deferred while the signer can still be retried. packages/coding-agent/src/session/turn-recovery.ts:3220
 - [ ] AGENT-183 (P3) A primary with no credential can use a keyed fallback at startup. packages/coding-agent/src/session/turn-recovery.ts:2922
 - [ ] AGENT-184 (P3) A Fireworks `-fast` model failing before content degrades to the base model for the session, even with retries off. packages/coding-agent/src/session/turn-recovery.ts:3449
@@ -222,17 +257,17 @@
 ### Prompt submission
 
 - [ ] AGENT-186 (P1) A prompt starting with `/` runs extension commands, then custom commands (which may return replacement text; empty = handled), then file slash commands and prompt templates; locally handled prompts never reach the model. packages/coding-agent/src/session/agent-session.ts:11906
-- [ ] AGENT-187 (P1) A prompt while a run streams needs `streamingBehavior` steer/followUp/aside, else it fails with the agent-busy error; turns the agent started itself are waited out instead. packages/coding-agent/src/session/agent-session.ts:12060
-- [ ] AGENT-188 (P1) Without a model: error `No model selected.` + hint to use /login, set an API key or create the agent db, then /model. packages/coding-agent/src/session/agent-session.ts:12750
-- [ ] AGENT-189 (P1) Without a key (and no fallback): `No API key found for <provider>.` + same hint; the typed text is handed back. packages/coding-agent/src/session/agent-session.ts:12778
-- [ ] AGENT-190 (P1) A prompt dropped before dispatch (Esc, preflight refusal, cost cap, preparation error) is returned to the editor with its follow-ups and not persisted. packages/coding-agent/src/session/agent-session.ts:12150
-- [ ] AGENT-191 (P1) Per turn the message list is: plan reference, plan/goal/vibe mode messages, roster/tool/skill notices, preludes and keyword notices, the user message, pending next-turn messages, @file mention messages, extension `before_agent_start` messages. packages/coding-agent/src/session/agent-session.ts:12803
-- [ ] AGENT-192 (P1) `@path` mentions are read automatically and attached as messages (hashline rows when that display mode is on; images auto-resized unless `images.noAutoResize`). packages/coding-agent/src/session/agent-session.ts:12852
-- [ ] AGENT-193 (P1) If the previous assistant turn ended `error` or `length`, compaction is checked before the new prompt is sent; every prompt also runs pre-prompt threshold compaction on the pending size. packages/coding-agent/src/session/agent-session.ts:12795
+- [ ] AGENT-187 (P1) A prompt while a run streams needs `streamingBehavior` steer/followUp/aside, else it fails with the agent-busy error; turns the agent started itself are waited out instead. packages/coding-agent/src/session/agent-session.ts:12034
+- [ ] AGENT-188 (P1) Without a model: error `No model selected.` + hint to use /login, set an API key or create the agent db, then /model. packages/coding-agent/src/session/agent-session.ts:12753
+- [ ] AGENT-189 (P1) Without a key (and no fallback): `No API key found for <provider>.` + same hint; the typed text is handed back. packages/coding-agent/src/session/agent-session.ts:12779
+- [ ] AGENT-190 (P1) A prompt dropped before dispatch (Esc, preflight refusal, cost cap, preparation error) is returned to the editor with its follow-ups and not persisted. packages/coding-agent/src/session/agent-session.ts:12220
+- [ ] AGENT-191 (P1) Per turn the message list is: plan reference, plan/goal/vibe mode messages, roster/tool/skill notices, preludes and keyword notices, the user message, pending next-turn messages, @file mention messages, extension `before_agent_start` messages. packages/coding-agent/src/session/agent-session.ts:12799
+- [ ] AGENT-192 (P1) `@path` mentions are read automatically and attached as messages (hashline rows when that display mode is on; images auto-resized unless `images.noAutoResize`). packages/coding-agent/src/session/agent-session.ts:12845
+- [ ] AGENT-193 (P1) If the previous assistant turn ended `error` or `length`, compaction is checked before the new prompt is sent; every prompt also runs pre-prompt threshold compaction on the pending size. packages/coding-agent/src/session/agent-session.ts:12792
 - [ ] AGENT-194 (P1) Resume (`.`/`c`): a running turn is interrupted first (queued input takes over); an unanswered prompt is re-run as is; otherwise a hidden manual-continue directive; empty conversation errors `Nothing to resume`. packages/coding-agent/src/session/agent-session.ts:11644
-- [ ] AGENT-195 (P2) Synthetic prompts become hidden `developer` messages (auto-continue, plan, reminders); they do not trigger keywords, budgets or todo preludes. packages/coding-agent/src/session/agent-session.ts:12090
-- [ ] AGENT-196 (P2) Todo and task "eager" preludes (`todo.eager`, `task.eager`) add a hidden reminder (todo may force the todo tool once) on a fresh user prompt. packages/coding-agent/src/session/agent-session.ts:12075
-- [ ] AGENT-197 (P2) `external thinking` setting forces the `think` tool once at turn start on supporting models. packages/coding-agent/src/session/agent-session.ts:12068
+- [ ] AGENT-195 (P2) Synthetic prompts become hidden `developer` messages (auto-continue, plan, reminders); they do not trigger keywords, budgets or todo preludes. packages/coding-agent/src/session/agent-session.ts:12146
+- [ ] AGENT-196 (P2) Todo and task "eager" preludes (`todo.eager`, `task.eager`) add a hidden reminder (todo may force the todo tool once) on a fresh user prompt. packages/coding-agent/src/session/agent-session.ts:12068
+- [ ] AGENT-197 (P2) `external thinking` setting forces the `think` tool once at turn start on supporting models. packages/coding-agent/src/session/agent-session.ts:12060
 - [ ] AGENT-198 (P2) Subagent sessions execute user-typed built-in slash commands locally and write the output to their transcript. packages/coding-agent/src/session/agent-session.ts:13078
 - [ ] AGENT-199 (P2) A turn budget written in the prompt is parsed into a per-turn (soft/hard) budget. packages/coding-agent/src/session/agent-session.ts:11557
 
@@ -247,21 +282,21 @@
 - [ ] AGENT-206 (P2) Messages queued while idle are drained automatically into a new turn. packages/coding-agent/src/session/agent-session.ts:13900
 - [ ] AGENT-207 (P2) Aside-mode messages (`steeringTarget: aside`) fold in non-interrupting and do not re-enable advisor auto-resume. packages/coding-agent/src/session/agent-session.ts:13660
 - [ ] AGENT-208 (P2) ACP `_session/steering` admits a message only into a live client-owned run and otherwise returns it to the caller. packages/coding-agent/src/session/agent-session.ts:13437
-- [ ] AGENT-209 (P2) Prompts may carry follow-ups that queue right behind them once the run is live. packages/coding-agent/src/session/prompt-follow-ups.ts:1
+- [ ] AGENT-209 (P2) Prompts may carry follow-ups that queue right behind them once the run is live. packages/coding-agent/src/session/prompt-follow-ups.ts:23
 
 ### Abort and session transitions
 
 - [ ] AGENT-210 (P1) Esc/abort cancels retry wait, compaction, bash/eval, setup, title generation and pending post-prompt tasks, persists finished tool results, then waits for idle. packages/coding-agent/src/session/agent-session.ts:15730
-- [ ] AGENT-211 (P1) A user interrupt suppresses advisor and background-job auto-resume until the next typed prompt, steer or follow-up. packages/coding-agent/src/session/agent-session.ts:15747
+- [ ] AGENT-211 (P1) A user interrupt suppresses advisor and background-job auto-resume until the next typed prompt, steer or follow-up. packages/coding-agent/src/session/agent-session.ts:15755
 - [ ] AGENT-212 (P1) `/new` aborts the run, cancels own background jobs, clears queues, closes provider sessions, and starts a new session file (`/delete` removes the old one); extensions may cancel via `session_before_switch`. packages/coding-agent/src/session/agent-session.ts:15979
-- [ ] AGENT-213 (P2) Interrupt-with-queued-input lets running bash/eval move to background jobs instead of killing them. packages/coding-agent/src/session/agent-session.ts:15766
+- [ ] AGENT-213 (P2) Interrupt-with-queued-input lets running bash/eval move to background jobs instead of killing them. packages/coding-agent/src/session/agent-session.ts:15743
 
 ### Magic keywords
 
-- [ ] AGENT-214 (P2) Standalone lowercase prose words in a typed prompt add a hidden user-attributed `<id>-notice` before it: `ultrathink`, `chillax`, `orchestrate` (needs `task` tool), `workflowz` (needs `task`+`eval`), `jevify` (needs `eval`). packages/coding-agent/src/modes/magic-keywords.ts:75
-- [ ] AGENT-215 (P2) A keyword does not match inside paths, identifiers, `::x`, `x(`, `x.ext`, or code/non-prose spans; synthetic turns never trigger. packages/coding-agent/src/session/magic-keywords.ts:30
+- [ ] AGENT-214 (P2) Standalone lowercase prose words in a typed prompt add a hidden user-attributed `<id>-notice` before it: `ultrathink`, `chillax`, `orchestrate` (needs `task` tool), `workflowz` (needs `task`+`eval`), `jevify` (needs `eval`). packages/coding-agent/src/modes/magic-keywords.ts:87
+- [ ] AGENT-215 (P2) A keyword does not match inside paths, identifiers, `::x`, `x(`, `x.ext`, or code/non-prose spans; synthetic turns never trigger. packages/coding-agent/src/session/magic-keywords.ts:5
 - [ ] AGENT-216 (P2) Each keyword has a `magicKeywords.<id>` toggle under `magicKeywords.enabled` (true). packages/coding-agent/src/modes/settings.ts:1918
-- [ ] AGENT-217 (P2) `ultrathink` raises auto thinking to the maximum; `chillax` drops to the lowest effort for the turn (even mid-turn on models with per-message effort). packages/coding-agent/src/session/agent-session.ts:12940
+- [ ] AGENT-217 (P2) `ultrathink` raises auto thinking to the maximum; `chillax` drops to the lowest effort for the turn (even mid-turn on models with per-message effort). packages/coding-agent/src/session/agent-session.ts:12885
 
 ### Cost gate
 
@@ -273,7 +308,7 @@
 
 - [ ] AGENT-221 (P2) A run that stops with pending/in-progress todos gets a developer `<system-reminder>You stopped with N incomplete todo item(s): … (Reminder i/max)` and continues (`todo.reminders` true, `remindersMax` 3). packages/coding-agent/src/session/todo-tracker.ts:198
 - [ ] AGENT-222 (P2) No reminder if the answer asks the user a question, background jobs will wake the run, a forced tool choice served the turn, or the previous reminder is still unanswered. packages/coding-agent/src/session/todo-tracker.ts:244
-- [ ] AGENT-223 (P2) Mid-run nudge after 12 mutating tool calls without a todo update (max 2 per cycle; `todo.midRunNudges` off/capped/backoff). packages/coding-agent/src/session/todo-tracker.ts:9
+- [ ] AGENT-223 (P2) Mid-run nudge after 12 mutating tool calls without a todo update (max 2 per cycle; `todo.midRunNudges` off/capped/backoff). packages/coding-agent/src/session/todo-tracker.ts:24
 - [ ] AGENT-224 (P3) `todo.eager`/`task.eager` `preferred`/`always`: on the first prompt not ending in `?`/`!` add an eager reminder (`always` forces the todo tool); re-added after compaction. packages/coding-agent/src/session/todo-tracker.ts:136
 
 ### Model selection and thinking
@@ -283,104 +318,119 @@
 - [ ] AGENT-227 (P1) Cycle thinking level through the model's supported levels (off, minimal, low, medium, high, xhigh, max, persistent, auto); emits `thinking_level_changed{thinkingLevel,configured}` and persists a thinking entry. packages/coding-agent/src/session/model-controls.ts:754
 - [ ] AGENT-228 (P1) Level selectors accept unique prefixes; unsupported levels are clamped to the model; `off` on a model that requires effort becomes its lowest; metadata labels min/low(~2k)/medium(~8k)/high(~16k)/xhigh(~32k). packages/coding-agent/src/thinking/levels.ts:1
 - [ ] AGENT-229 (P1) New session level: role's level, else `defaultThinkingLevel` (`high`) if auto/persistent, else the model default. packages/coding-agent/src/thinking/levels.ts:1
-- [ ] AGENT-230 (P2) Temporary switches (prewalk, fallback, agent) are recorded with temporary/ephemeral roles and do not persist. packages/coding-agent/src/session/model-controls.ts:320
+- [ ] AGENT-230 (P2) Temporary switches (prewalk, fallback, agent) are recorded with temporary/ephemeral roles and do not persist. packages/coding-agent/src/session/model-controls.ts:330
 - [ ] AGENT-231 (P2) `auto` thinking classifies each user prompt's difficulty (4 s timeout, fallback to previous/provisional level); floor low, provisional cap xhigh. packages/coding-agent/src/session/model-controls.ts:779
-- [ ] AGENT-232 (P2) Fast/priority/ultrafast service tiers per family (`tier.openai|anthropic|google`; toggle fast mode); persisted as service-tier entries; a withheld tier is re-armed. packages/coding-agent/src/session/model-controls.ts:850
-- [ ] AGENT-233 (P2) Agent-kind model changes try patterns in order, skipping disabled/offline providers and effort-ceiling misfits; error `Agent kind "X" has no available model for this session.` packages/coding-agent/src/session/model-controls.ts:380
-- [ ] AGENT-234 (P2) After login, adopt a default model when none is configured. packages/coding-agent/src/session/model-controls.ts:600
+- [ ] AGENT-232 (P2) Fast/priority/ultrafast service tiers per family (`tier.openai|anthropic|google`; toggle fast mode); persisted as service-tier entries; a withheld tier is re-armed. packages/coding-agent/src/session/model-controls.ts:1035
+- [ ] AGENT-233 (P2) Agent-kind model changes try patterns in order, skipping disabled/offline providers and effort-ceiling misfits; error `Agent kind "X" has no available model for this session.` packages/coding-agent/src/session/model-controls.ts:391
+- [ ] AGENT-234 (P2) After login, adopt a default model when none is configured. packages/coding-agent/src/session/model-controls.ts:623
 - [ ] AGENT-235 (P3) Codex/OpenAI-responses provider sessions are closed on model switch and history rewrite. packages/coding-agent/src/session/agent-session.ts:17310
 
 ### Prewalk
 
 - [ ] AGENT-236 (P2) Off by default: `prewalk.enabled` false, `from` "@default", `into` "@smol"; CLI `--prewalk`, `--no-prewalk` (conflicts with the others), `--prewalk-into <pattern|role>`; configured setting arms only new sessions. packages/coding-agent/src/session/settings.ts:104
 - [ ] AGENT-237 (P2) Target resolution takes the first authenticated enabled candidate (discovering provider models if needed); else warning `prewalk disabled — no API key for p/id` / `provider "x" is disabled` / `model "x" not found`. packages/coding-agent/src/session/prewalk-target.ts:20
-- [ ] AGENT-238 (P2) `/prewalk [into]` arms (`Prewalk: armed for … — will switch at the first edit/write once the todo list exists.`); `/prewalk off` disarms keeping the current model; `/prewalk restart [from] [into]` returns and re-arms. packages/coding-agent/src/session/prewalk.ts:553
-- [ ] AGENT-239 (P2) After the first completed assistant turn a planning nudge is injected (todo tool added even if disabled); any successful todo call opens the gate. packages/coding-agent/src/session/prewalk.ts:373
-- [ ] AGENT-240 (P2) At the turn end with the first `edit`/`write` (file-changing; write-tier bash dispatch) switch to target, emit `Prewalk: switched to p/id after first <tool> call.`, remove the nudge, steer an implementation checklist; continue nudges max 2. packages/coding-agent/src/session/prewalk.ts:460
-- [ ] AGENT-241 (P2) A user model/thinking choice during or after the switch wins (`Prewalk: cancelled the switch …`); same model and thinking → `already matches…; nothing to switch`. packages/coding-agent/src/session/prewalk.ts:475
-- [ ] AGENT-242 (P2) `/new` restores the planner model after a handoff and re-arms per settings; resume keeps the handoff model; offline mode disarms cross-provider handoff. packages/coding-agent/src/session/prewalk.ts:168
-- [ ] AGENT-243 (P3) Auto-prewalk `prewalk.auto` off/suggest/on/escalate: a native judge routes each new user task prewalk/primary/direct, arms at probability ≥0.70, `Auto-prewalk: …` notices; fails open (4 s timeout; escalate 1000 ms). packages/coding-agent/src/session/prewalk.ts:214
-- [ ] AGENT-244 (P3) Plan-yolo: plan approval switches to the target model, optionally autosaves the plan, replies `Plan approved. Implementing now with <id>.` packages/coding-agent/src/session/prewalk.ts:644
+- [ ] AGENT-238 (P2) `/prewalk [into]` arms (`Prewalk: armed for … — will switch at the first edit/write once the todo list exists.`); `/prewalk off` disarms keeping the current model; `/prewalk restart [from] [into]` returns and re-arms. packages/coding-agent/src/session/prewalk.ts:703
+- [ ] AGENT-239 (P2) After the first completed assistant turn a planning nudge is injected (todo tool added even if disabled); any successful todo call opens the gate. packages/coding-agent/src/session/prewalk.ts:506
+- [ ] AGENT-240 (P2) At the turn end with the first `edit`/`write` (file-changing; write-tier bash dispatch) switch to target, emit `Prewalk: switched to p/id after first <tool> call.`, remove the nudge, steer an implementation checklist; continue nudges max 2. packages/coding-agent/src/session/prewalk.ts:630
+- [ ] AGENT-241 (P2) A user model/thinking choice during or after the switch wins (`Prewalk: cancelled the switch …`); same model and thinking → `already matches…; nothing to switch`. packages/coding-agent/src/session/prewalk.ts:622
+- [ ] AGENT-242 (P2) `/new` restores the planner model after a handoff and re-arms per settings; resume keeps the handoff model; offline mode disarms cross-provider handoff. packages/coding-agent/src/session/prewalk.ts:256
+- [ ] AGENT-243 (P3) Auto-prewalk `prewalk.auto` off/suggest/on/escalate: a native judge routes each new user task prewalk/primary/direct, arms at probability ≥0.70, `Auto-prewalk: …` notices; fails open (4 s timeout; escalate 1000 ms). packages/coding-agent/src/session/prewalk.ts:346
+- [ ] AGENT-244 (P3) Plan-yolo: plan approval switches to the target model, optionally autosaves the plan, replies `Plan approved. Implementing now with <id>.` packages/coding-agent/src/session/prewalk.ts:805
 
 ### Stream rules (TTSR)
 
 - [ ] AGENT-245 (P2) `ttsr.enabled` true; rules come from rule files with `condition` (regex), `astCondition` (ast-grep) or `question`; `ttsr.builtinRules` true, `ttsr.disabledRules`, `agents` globs filter; duplicate names first-wins; invalid regex warns and is skipped. packages/coding-agent/src/export/ttsr-settings.ts:9
-- [ ] AGENT-246 (P2) Default scope is assistant text and all tool arguments, not thinking; `scope` tokens pick text/thinking/tool/named tool with path globs; `globs` gate by file path. packages/coding-agent/src/export/ttsr.ts:1
+- [ ] AGENT-246 (P2) Default scope is assistant text and all tool arguments, not thinking; `scope` tokens pick text/thinking/tool/named tool with path globs; `globs` gate by file path. packages/coding-agent/src/export/ttsr.ts:155
 - [ ] AGENT-247 (P2) Regex conditions are matched against the stream buffer on each delta (linear time, no catastrophic backtracking) and once on block end; edit/write match reconstructed added source per file. packages/utils/src/regex/linear-regexp.ts:1
-- [ ] AGENT-248 (P2) `interruptMode` always (default)/prose-only/tool-only/never (rule overrides): an interrupting match aborts the request, waits 50 ms, drops the partial turn (`contextMode` discard; keep retains it), appends hidden `ttsr-injection` from ttsr-interrupt.md and continues. packages/coding-agent/src/session/ttsr-coordinator.ts:1
-- [ ] AGENT-249 (P2) Sibling tool calls aborted by another call's rule report `TTSR interrupt on another tool call`. packages/coding-agent/src/session/ttsr-coordinator.ts:1
-- [ ] AGENT-250 (P2) Non-interrupting tool match: tool runs, a developer `<system-reminder reason="rule_violation" rule path>` follows the tool results (result unchanged). packages/coding-agent/src/session/ttsr-coordinator.ts:1
-- [ ] AGENT-251 (P2) Non-interrupting text/thinking match: after a successful message queue ttsr-prose-notice.md as follow-up and continue. packages/coding-agent/src/session/ttsr-coordinator.ts:1
-- [ ] AGENT-252 (P2) AST conditions are checked on finalized tool arguments before execution; an interrupt blocks the call before side effects. packages/coding-agent/src/session/ttsr-coordinator.ts:1
+- [ ] AGENT-248 (P2) `interruptMode` always (default)/prose-only/tool-only/never (rule overrides): an interrupting match aborts the request, waits 50 ms, drops the partial turn (`contextMode` discard; keep retains it), appends hidden `ttsr-injection` from ttsr-interrupt.md and continues. packages/coding-agent/src/session/ttsr-coordinator.ts:850
+- [ ] AGENT-249 (P2) Sibling tool calls aborted by another call's rule report `TTSR interrupt on another tool call`. packages/coding-agent/src/session/ttsr-coordinator.ts:818
+- [ ] AGENT-250 (P2) Non-interrupting tool match: tool runs, a developer `<system-reminder reason="rule_violation" rule path>` follows the tool results (result unchanged). packages/coding-agent/src/session/ttsr-coordinator.ts:391
+- [ ] AGENT-251 (P2) Non-interrupting text/thinking match: after a successful message queue ttsr-prose-notice.md as follow-up and continue. packages/coding-agent/src/session/ttsr-coordinator.ts:28
+- [ ] AGENT-252 (P2) AST conditions are checked on finalized tool arguments before execution; an interrupt blocks the call before side effects. packages/coding-agent/src/session/ttsr-coordinator.ts:779
 - [ ] AGENT-253 (P2) `repeatMode` once (default, survives resume, reset by /new), after-gap (`repeatGap` 10 turns), per-rule `always` (at most once per turn). packages/coding-agent/src/export/ttsr-settings.ts:9
-- [ ] AGENT-254 (P2) Injected rule names persist as `ttsr_injection` entries and are restored on resume; `ttsr_triggered{rules}` reaches subscribers/extensions and the TUI shows a notification instead of an error. packages/coding-agent/src/session/ttsr-coordinator.ts:1
-- [ ] AGENT-255 (P3) Judged `question` rules (`ttsr.judge` auto/on/off): after a message completes, one judge request per output (≤32000 tokens), probability ≥0.7 delivers ttsr-warning.md as aside; the run waits ≤5 s before stopping. packages/coding-agent/src/session/ttsr-outputs.ts:1
+- [ ] AGENT-254 (P2) Injected rule names persist as `ttsr_injection` entries and are restored on resume; `ttsr_triggered{rules}` reaches subscribers/extensions and the TUI shows a notification instead of an error. packages/coding-agent/src/session/ttsr-coordinator.ts:563
+- [ ] AGENT-255 (P3) Judged `question` rules (`ttsr.judge` auto/on/off): after a message completes, one judge request per output (≤32000 tokens), probability ≥0.7 delivers ttsr-warning.md as aside; the run waits ≤5 s before stopping. packages/coding-agent/src/session/ttsr-outputs.ts:71
 
 ### Advisor
 
 - [ ] AGENT-256 (P2) `advisor.enabled` false; `--advisor` for one run; `/advisor [on|off|status|dump [raw]|configure]` are session-scoped; RPC/ACP use protocol defaults (off). packages/coding-agent/src/advisor/settings.ts:13
-- [ ] AGENT-257 (P2) Without roster: one advisor on the `advisor` role (else `slow`, else built-in preferences), effort medium (`:auto` follows primary), tools read/grep/glob (+recall) plus `advise`. packages/coding-agent/src/session/session-advisors.ts:1
-- [ ] AGENT-258 (P2) `WATCHDOG.yml`/`.yaml` roster: instructions, advisors[{name,enabled,model,tools,instructions,reviewMode,reviewInterval,syncBacklog,maxNotesPerUpdate,scope main/subagent/all,includeReasoning}]; bad entries skipped with warnings. packages/coding-agent/src/advisor/config.ts:1
-- [ ] AGENT-259 (P2) `WATCHDOG.md` (agent dir, then each dir up to repo root and its .omp) with `@` imports (5 hops) is appended as `<attention>` blocks. packages/coding-agent/src/advisor/watchdog.ts:1
-- [ ] AGENT-260 (P2) Each update sends only the new transcript delta (with thinking, obfuscated secrets; advisor's own notes filtered; plan context verbatim; project context files in system prompt). packages/coding-agent/src/advisor/delta-split.ts:1
-- [ ] AGENT-261 (P2) `reviewMode` turn/agent-end, `reviewInterval` 1: skipped updates accumulate; enabling mid-session starts at the current end; compaction/switch/branch resets and re-primes. packages/coding-agent/src/advisor/runtime.ts:1
-- [ ] AGENT-262 (P2) `advise(note, severity?)`: nit = aside card; concern = steer/continuation; blocker = steer even mid-run; rendered `<advisory advisor severity guidance="weigh, don't blindly obey">`. packages/coding-agent/src/advisor/advise-tool.ts:1
-- [ ] AGENT-263 (P2) `continueSeverity` (concern) decides continuation after a terminal answer; `immuneTurns` 3 demotes further concerns to asides; plan mode, user interrupt and deferred ACP keep notes as cards. packages/coding-agent/src/session/session-advisors.ts:1
-- [ ] AGENT-264 (P2) While work is in progress only blockers interrupt; nits/concerns wait for the final boundary. packages/coding-agent/src/advisor/advise-tool.ts:1
-- [ ] AGENT-265 (P2) Emission guard: normalised duplicate notes dropped unless higher severity, content-free phrases dropped, non-blocker budget `maxNotesPerUpdate` 4 (1-32), history 4096. packages/coding-agent/src/advisor/emission-guard.ts:1
-- [ ] AGENT-266 (P2) `syncBacklog` off/1/3/5/strict: primary waits (≤30 s, strict unbounded) for backlog; released by abort/failure. packages/coding-agent/src/session/session-advisors.ts:1
-- [ ] AGENT-267 (P2) Advisor failures walk its fallback chain, retry 3 times then drop; 3 dropped cycles halt it; quota pauses it until a usable credential appears. packages/coding-agent/src/advisor/runtime.ts:1
-- [ ] AGENT-268 (P3) Advisor turns with destructive/injection output are quarantined and discarded; twice in a row warns and resets; repeated tool calls aborted by the loop guard. packages/coding-agent/src/advisor/loop-guard.ts:1
-- [ ] AGENT-269 (P3) Advisor transcripts persist as `__advisor.<slug>.jsonl` with cost/usage; `/advisor status` shows state, model, context, tokens, cost. packages/coding-agent/src/advisor/transcript-recorder.ts:1
+- [ ] AGENT-257 (P2) Without roster: one advisor on the `advisor` role (else `slow`, else built-in preferences), effort medium (`:auto` follows primary), tools read/grep/glob (+recall) plus `advise`. packages/coding-agent/src/session/session-advisors.ts:92
+- [ ] AGENT-258 (P2) `WATCHDOG.yml`/`.yaml` roster: instructions, advisors[{name,enabled,model,tools,instructions,reviewMode,reviewInterval,syncBacklog,maxNotesPerUpdate,scope main/subagent/all,includeReasoning}]; bad entries skipped with warnings. packages/coding-agent/src/advisor/config.ts:194
+- [ ] AGENT-259 (P2) `WATCHDOG.md` (agent dir, then each dir up to repo root and its .omp) with `@` imports (5 hops) is appended as `<attention>` blocks. packages/coding-agent/src/advisor/watchdog.ts:140
+- [ ] AGENT-260 (P2) Each update sends only the new transcript delta (with thinking, obfuscated secrets; advisor's own notes filtered; plan context verbatim; project context files in system prompt). packages/coding-agent/src/advisor/delta-split.ts:53
+- [ ] AGENT-261 (P2) `reviewMode` turn/agent-end, `reviewInterval` 1: skipped updates accumulate; enabling mid-session starts at the current end; compaction/switch/branch resets and re-primes. packages/coding-agent/src/advisor/config.ts:52
+- [ ] AGENT-262 (P2) `advise(note, severity?)`: nit = aside card; concern = steer/continuation; blocker = steer even mid-run; rendered `<advisory advisor severity guidance="weigh, don't blindly obey">`. packages/coding-agent/src/advisor/advise-tool.ts:55
+- [ ] AGENT-263 (P2) `continueSeverity` (concern) decides continuation after a terminal answer; `immuneTurns` 3 demotes further concerns to asides; plan mode, user interrupt and deferred ACP keep notes as cards. packages/coding-agent/src/session/session-advisors.ts:1089
+- [ ] AGENT-264 (P2) While work is in progress only blockers interrupt; nits/concerns wait for the final boundary. packages/coding-agent/src/advisor/advise-tool.ts:205
+- [ ] AGENT-265 (P2) Emission guard: normalised duplicate notes dropped unless higher severity, content-free phrases dropped, non-blocker budget `maxNotesPerUpdate` 4 (1-32), history 4096. packages/coding-agent/src/advisor/emission-guard.ts:164
+- [ ] AGENT-266 (P2) `syncBacklog` off/1/3/5/strict: primary waits (≤30 s, strict unbounded) for backlog; released by abort/failure. packages/coding-agent/src/session/session-advisors.ts:820
+- [ ] AGENT-267 (P2) Advisor failures walk its fallback chain, retry 3 times then drop; 3 dropped cycles halt it; quota pauses it until a usable credential appears. packages/coding-agent/src/advisor/runtime.ts:398
+- [ ] AGENT-268 (P3) Advisor turns with destructive/injection output are quarantined and discarded; twice in a row warns and resets; repeated tool calls aborted by the loop guard. packages/coding-agent/src/advisor/runtime.ts:179
+- [ ] AGENT-269 (P3) Advisor transcripts persist as `__advisor.<slug>.jsonl` with cost/usage; `/advisor status` shows state, model, context, tokens, cost. packages/coding-agent/src/advisor/transcript-recorder.ts:38
 - [ ] AGENT-270 (P3) Print mode waits up to 10 min for final reviews (30 s on error exit), late notes preserved without new turns. packages/coding-agent/src/session/agent-session.ts:9971
 
 ### Goal mode
 
-- [ ] AGENT-271 (P2) `goal.enabled` (true): `goal` tool {op create/get/complete/pause/resume/drop, objective?, token_budget?}; errors `objective is required when op=create`, `token_budget must be a positive integer when provided`, `cannot create a new goal because this session already has a goal`; `get` is read-tier. packages/coding-agent/src/goals/tools/goal-tool.ts:1
-- [ ] AGENT-272 (P2) Tool text: `Goal: …\nStatus: …\nTokens: N used[ / B budget]\nRemaining tokens: …`, completion report `Goal achieved. Report final budget usage to the user: …`, or `No active goal.` packages/coding-agent/src/goals/tools/goal-tool.ts:1
-- [ ] AGENT-273 (P2) Usage counts input+cacheWrite+output deltas (not cacheRead) plus wall seconds, flushed after tool calls and at run end; crossing the budget sets `budget-limited` and steers goal-budget-limit.md once. packages/coding-agent/src/goals/runtime.ts:315
-- [ ] AGENT-274 (P2) Statuses active/paused/budget-limited/complete/dropped; persisted as mode_change goal/goal_paused/none; resuming a session pauses an active goal; user interrupt pauses it; raising the budget reactivates. packages/coding-agent/src/goals/runtime.ts:232
+- [ ] AGENT-271 (P2) `goal.enabled` (true): `goal` tool {op create/get/complete/pause/resume/drop, objective?, token_budget?}; errors `objective is required when op=create`, `token_budget must be a positive integer when provided`, `cannot create a new goal because this session already has a goal`; `get` is read-tier. packages/coding-agent/src/goals/tools/goal-tool.ts:62
+- [ ] AGENT-272 (P2) Tool text: `Goal: …\nStatus: …\nTokens: N used[ / B budget]\nRemaining tokens: …`, completion report `Goal achieved. Report final budget usage to the user: …`, or `No active goal.` packages/coding-agent/src/goals/tools/goal-tool.ts:112
+- [ ] AGENT-273 (P2) Usage counts input+cacheWrite+output deltas (not cacheRead) plus wall seconds, flushed after tool calls and at run end; crossing the budget sets `budget-limited` and steers goal-budget-limit.md once. packages/coding-agent/src/goals/runtime.ts:66
+- [ ] AGENT-274 (P2) Statuses active/paused/budget-limited/complete/dropped; persisted as mode_change goal/goal_paused/none; resuming a session pauses an active goal; user interrupt pauses it; raising the budget reactivates. packages/coding-agent/src/goals/runtime.ts:248
 - [ ] AGENT-275 (P2) While active, each prompt carries the goal-mode context (objective escaped in `<objective>`, budget, todo context). packages/coding-agent/src/session/agent-session.ts:11396
-- [ ] AGENT-276 (P2) Auto-continuation in `goal.continuationModes` (["interactive"], "rpc"): at agent_end send goal-continuation.md; stops when a continuation turn had no tool activity or repeated the previous one. packages/coding-agent/src/goals/state.ts:40
-- [ ] AGENT-277 (P3) Guided goal interview turns a rough idea into an objective before creating the goal. packages/coding-agent/src/goals/guided-interview.ts:1
+- [ ] AGENT-276 (P2) Auto-continuation in `goal.continuationModes` (["interactive"], "rpc"): at agent_end send goal-continuation.md; stops when a continuation turn had no tool activity or repeated the previous one. packages/coding-agent/src/goals/state.ts:54
+- [ ] AGENT-277 (P3) Guided goal interview turns a rough idea into an objective before creating the goal. packages/coding-agent/src/goals/guided-interview.ts:10
 
 ### System prompt
 
-- [ ] AGENT-278 (P1) The system prompt is an ordered block list: instruction block, eval-prelude guidance, then one trailing `<project-context>` footer (workstation, context files with paths, optional workspace tree/roots, nested repo, completion rules, append text); the Anthropic cache breakpoint precedes the footer. packages/coding-agent/src/system-prompt.ts:500
-- [ ] AGENT-279 (P1) Default block is system-prompt.md rendered with a Jinja-style template language (if/for/set/slot/filters/`??`) over live tool names, skills, rules, internal URLs, personality, settings flags. packages/coding-agent/src/system-prompt.ts:890
-- [ ] AGENT-280 (P1) Context files (AGENTS.md, CLAUDE.md, one user + one per directory depth) are included with paths, deduplicated when contained in another; subagents drop AGENTS.md. packages/coding-agent/src/system-prompt.ts:246
-- [ ] AGENT-281 (P1) Skills are listed only when a tool can read `skill://`; `hide: true` skills omitted. packages/coding-agent/src/system-prompt.ts:343
-- [ ] AGENT-282 (P1) Always-apply rules are injected unless already contained in a context file or prompt; other rules are listed for on-demand reading. packages/coding-agent/src/system-prompt.ts:88
-- [ ] AGENT-283 (P2) Environment block lists OS, CPU/memory limits (cgroup-aware wording) and, with `includeModelInPrompt` (true), the model; `includeWorkspaceTree` false. packages/coding-agent/src/system-prompt.ts:124
-- [ ] AGENT-284 (P2) `SYSTEM.md` (project then user) replaces the instruction block via custom-system-prompt.md, keeping skills, rules, secrets; `--system-prompt` wins over discovery. packages/coding-agent/src/system-prompt.ts:188
-- [ ] AGENT-285 (P2) `SYSTEM_TEMPLATE.md`/`--system-prompt-template` is raw template (CLI file strict; discovered empty/invalid falls back with warning); mutually exclusive with `--system-prompt`; literal beats template in a scope. packages/coding-agent/src/system-prompt.ts:560
-- [ ] AGENT-286 (P2) `systemPromptTemplates` setting maps model patterns to template files, only when no other override. packages/coding-agent/src/system-prompt.ts:590
-- [ ] AGENT-287 (P2) `APPEND_SYSTEM.md`/`--append-system-prompt` adds text (file path or literal, `@` imports) at the footer end; after generated memory/MCP text it goes under `## User Instructions`. packages/coding-agent/src/system-prompt.ts:164
-- [ ] AGENT-288 (P2) `personality` default/friendly/pragmatic/none; `PERSONALITY.md` in the agent dir overrides (empty warns); subagents and print runs use none. packages/coding-agent/src/system-prompt.ts:21
-- [ ] AGENT-289 (P2) model-instructions/*.md place per-model text at a named section. packages/coding-agent/src/system-prompt.ts:920
-- [ ] AGENT-290 (P2) Preparation steps share a 5 s deadline; a late step uses a minimal fallback and warns `system prompt preparation steps timed out after 5000ms (…)`. packages/coding-agent/src/system-prompt.ts:630
-- [ ] AGENT-291 (P2) The prompt is rebuilt on tool/model/skill/settings changes and `/reload`, and resent only if it differs (one cache break). packages/coding-agent/src/session/session-tools.ts:1
-- [ ] AGENT-292 (P3) `TITLE_SYSTEM.md` overrides the title prompt; `NULL_PROMPT=true` sends no system prompt. packages/coding-agent/src/system-prompt.ts:170
+- [ ] AGENT-278 (P1) The system prompt is an ordered block list: instruction block, eval-prelude guidance, then one trailing `<project-context>` footer (workstation, context files with paths, optional workspace tree/roots, nested repo, completion rules, append text); the Anthropic cache breakpoint precedes the footer. packages/coding-agent/src/system-prompt.ts:1219
+- [ ] AGENT-279 (P1) Default block is system-prompt.md rendered with a Jinja-style template language (if/for/set/slot/filters/`??`) over live tool names, skills, rules, internal URLs, personality, settings flags. packages/coding-agent/src/system-prompt.ts:1191
+- [ ] AGENT-280 (P1) Context files (AGENTS.md, CLAUDE.md, one user + one per directory depth) are included with paths, deduplicated when contained in another; subagents drop AGENTS.md. packages/coding-agent/src/system-prompt.ts:345
+- [ ] AGENT-281 (P1) Skills are listed only when a tool can read `skill://`; `hide: true` skills omitted. packages/coding-agent/src/system-prompt.ts:1077
+- [ ] AGENT-282 (P1) Always-apply rules are injected unless already contained in a context file or prompt; other rules are listed for on-demand reading. packages/coding-agent/src/system-prompt.ts:144
+- [ ] AGENT-283 (P2) Environment block lists OS, CPU/memory limits (cgroup-aware wording) and, with `includeModelInPrompt` (true), the model; `includeWorkspaceTree` false. packages/coding-agent/src/system-prompt.ts:184
+- [ ] AGENT-284 (P2) `SYSTEM.md` (project then user) replaces the instruction block via custom-system-prompt.md, keeping skills, rules, secrets; `--system-prompt` wins over discovery. packages/coding-agent/src/system-prompt.ts:268
+- [ ] AGENT-285 (P2) `SYSTEM_TEMPLATE.md`/`--system-prompt-template` is raw template (CLI file strict; discovered empty/invalid falls back with warning); mutually exclusive with `--system-prompt`; literal beats template in a scope. packages/coding-agent/src/system-prompt.ts:796
+- [ ] AGENT-286 (P2) `systemPromptTemplates` setting maps model patterns to template files, only when no other override. packages/coding-agent/src/system-prompt.ts:821
+- [ ] AGENT-287 (P2) `APPEND_SYSTEM.md`/`--append-system-prompt` adds text (file path or literal, `@` imports) at the footer end; after generated memory/MCP text it goes under `## User Instructions`. packages/coding-agent/src/system-prompt.ts:234
+- [ ] AGENT-288 (P2) `personality` default/friendly/pragmatic/none; `PERSONALITY.md` in the agent dir overrides (empty warns); subagents and print runs use none. packages/coding-agent/src/system-prompt.ts:69
+- [ ] AGENT-289 (P2) model-instructions/*.md place per-model text at a named section. packages/coding-agent/src/system-prompt.ts:1194
+- [ ] AGENT-290 (P2) Preparation steps share a 5 s deadline; a late step uses a minimal fallback and warns `system prompt preparation steps timed out after 5000ms (…)`. packages/coding-agent/src/system-prompt.ts:869
+- [ ] AGENT-291 (P2) The prompt is rebuilt on tool/model/skill/settings changes and `/reload`, and resent only if it differs (one cache break). packages/coding-agent/src/session/session-tools.ts:2126
+- [ ] AGENT-292 (P3) `TITLE_SYSTEM.md` overrides the title prompt; `NULL_PROMPT=true` sends no system prompt. packages/coding-agent/src/system-prompt.ts:241
 
 ### Message conversion and context usage
 
-- [ ] AGENT-293 (P1) Steering messages reach the model wrapped by user-interjection.md (`<system-notice>` "User interjection during work: priority; …") around the text; images kept. packages/coding-agent/src/session/messages.ts:684
-- [ ] AGENT-294 (P1) `!cmd` results enter context as user text "Ran `cmd`" + fenced output or "(no output)", "(command cancelled)", exit-code notice; excluded runs (`!!`) do not. packages/coding-agent/src/session/messages.ts:819
-- [ ] AGENT-295 (P1) Models without vision (or `images.blockImages`) get image blocks replaced by a placeholder, consecutive placeholders collapsed; history keeps images. packages/coding-agent/src/session/messages.ts:792
-- [ ] AGENT-296 (P1) compactionSummary, branchSummary, fileMention, custom and hook messages convert to their LLM forms; `excludeFromContext` messages are dropped. packages/coding-agent/src/session/messages.ts:993
-- [ ] AGENT-297 (P1) Context tokens of a response: provider `contextTokens`, else total (or bucket sum) minus orchestration tokens. packages/coding-agent/src/session/messages.ts:542
-- [ ] AGENT-298 (P1) Context breakdown (`/context`, footer): System prompt, System tools, System context, Instruction files, Skills, Messages; anchored on last provider usage plus estimates for newer messages. packages/coding-agent/src/session/context-usage.ts:425
-- [ ] AGENT-299 (P2) `$python` results: "Ran Python:" block, "Output:", "(execution cancelled)", "Execution failed with code N". packages/coding-agent/src/session/messages.ts:835
-- [ ] AGENT-300 (P2) Gauge markers: compaction threshold percent and speculation start percent; none when compaction off or window unknown. packages/coding-agent/src/session/context-usage.ts:76
-- [ ] AGENT-301 (P2) Snapcompact savings estimate shown when `snapcompact` settings enabled. packages/coding-agent/src/session/context-usage-runtime.ts:40
+- [ ] AGENT-293 (P1) Steering messages reach the model wrapped by user-interjection.md (`<system-notice>` "User interjection during work: priority; …") around the text; images kept. packages/coding-agent/src/session/messages.ts:857
+- [ ] AGENT-294 (P1) `!cmd` results enter context as user text "Ran `cmd`" + fenced output or "(no output)", "(command cancelled)", exit-code notice; excluded runs (`!!`) do not. packages/coding-agent/src/session/messages.ts:1031
+- [ ] AGENT-295 (P1) Models without vision (or `images.blockImages`) get image blocks replaced by a placeholder, consecutive placeholders collapsed; history keeps images. packages/coding-agent/src/session/messages.ts:1001
+- [ ] AGENT-296 (P1) compactionSummary, branchSummary, fileMention, custom and hook messages convert to their LLM forms; `excludeFromContext` messages are dropped. packages/coding-agent/src/session/messages.ts:465
+- [ ] AGENT-297 (P1) Context tokens of a response: provider `contextTokens`, else total (or bucket sum) minus orchestration tokens. packages/coding-agent/src/session/messages.ts:700
+- [ ] AGENT-298 (P1) Context breakdown (`/context`, footer): System prompt, System tools, System context, Instruction files, Skills, Messages; anchored on last provider usage plus estimates for newer messages. packages/coding-agent/src/session/context-usage.ts:551
+- [ ] AGENT-299 (P2) `$python` results: "Ran Python:" block, "Output:", "(execution cancelled)", "Execution failed with code N". packages/coding-agent/src/session/messages.ts:1050
+- [ ] AGENT-300 (P2) Gauge markers: compaction threshold percent and speculation start percent; none when compaction off or window unknown. packages/coding-agent/src/session/context-usage.ts:99
+- [ ] AGENT-301 (P2) Snapcompact savings estimate shown when `snapcompact` settings enabled. packages/coding-agent/src/session/context-usage-runtime.ts:46
 
 ### Session tools
 
 - [ ] AGENT-302 (P1) The active tool set can change mid-session (settings, mode, MCP, extensions): the model is told via roster/mount notices with the next user prompt and the system prompt/tool schemas are rebuilt (`context.applyToolChangesImmediately` false defers head changes to protect the cache). packages/coding-agent/src/session/session-tools.ts:2540
-- [ ] AGENT-303 (P1) Tool calls are gated by approval mode/per-tool policy: ACP asks permission (`Tool call rejected by user (preference)`, `Permission request cancelled`), otherwise `Tool "X" requires approval, but <reason>.` packages/coding-agent/src/session/session-tools.ts:1866
-- [ ] AGENT-304 (P1) A forced tool choice (plan decision, todo, external thinking, user force) is queued and served once; an aborted turn requeues or rejects it. packages/coding-agent/src/session/tool-choice-queue.ts:1
+- [ ] AGENT-303 (P1) Tool calls are gated by approval mode/per-tool policy: ACP asks permission (`Tool call rejected by user (preference)`, `Permission request cancelled`), otherwise `Tool "X" requires approval, but <reason>.` packages/coding-agent/src/session/session-tools.ts:1649
+- [ ] AGENT-304 (P1) A forced tool choice (plan decision, todo, external thinking, user force) is queued and served once; an aborted turn requeues or rejects it. packages/coding-agent/src/session/tool-choice-queue.ts:87
 - [ ] AGENT-305 (P2) MCP tools and server instructions refresh live; changed instructions are announced by a notice. packages/coding-agent/src/session/session-tools.ts:2663
 - [ ] AGENT-306 (P2) New skills found on an unknown-name lookup or `/reload` are adopted and announced; skills can be hidden per session. packages/coding-agent/src/session/session-tools.ts:2843
-- [ ] AGENT-307 (P2) A queued action (e.g. ast_edit preview) awaits a `resolve`/`reject` invocation via a pending-invoker stack. packages/coding-agent/src/session/tool-choice-queue.ts:1
+- [ ] AGENT-307 (P2) A queued action (e.g. ast_edit preview) awaits a `resolve`/`reject` invocation via a pending-invoker stack. packages/coding-agent/src/session/tool-choice-queue.ts:236
 - [ ] AGENT-308 (P2) `edit.streamingAbort` (false): a streamed patch whose preview fails aborts the request and retries with the error, at most 2 times per prompt, then `stopped auto-recovery`. packages/coding-agent/src/session/stream-guards.ts:141
 - [ ] AGENT-309 (P2) Background results (jobs, IRC, launch, advisor) queue in a yield queue: folded into the next step while running, or injected in one batch that wakes an idle session; stale entries dropped. packages/coding-agent/src/session/yield-queue.ts:47
+
+### Session events and side turns
+
+- [ ] AGENT-310 (P1) Session subscribers (TUI, print `--mode json`, RPC, extensions) receive agent events plus the session events listed under Contracts, in emission order; extension handlers are queued and drained in order. packages/coding-agent/src/session/agent-session-events.ts:25
+- [ ] AGENT-311 (P1) Messages are persisted at `message_end` (tool results too, even for runs ended while disconnected); interrupted thinking-only output is demoted on user interrupt. packages/coding-agent/src/session/agent-session.ts:6039
+- [ ] AGENT-312 (P2) `agent_pause{messages,yielded,awaiting}` is emitted when a run stops but background jobs/subagents will wake it; `waitForRunEnd` covers the whole run including wakes. packages/coding-agent/src/session/agent-session.ts:7683
+- [ ] AGENT-313 (P2) Side turns (`/btw`, `/omfg`, IRC replies) run on a snapshot with tools restricted, without touching history; Esc cancels only the side turn; a finished /btw can be branched into a new session. packages/coding-agent/src/session/agent-session.ts:17995
+- [ ] AGENT-314 (P2) IRC messages and peer wakes are delivered as asides while busy and start an observed wake turn when idle. packages/coding-agent/src/session/agent-session.ts:2497
+- [ ] AGENT-315 (P2) A power assertion (prevent sleep) is held while a run is in flight and released on pause or end. packages/coding-agent/src/session/agent-session.ts:2075
+- [ ] AGENT-316 (P2) Titles are generated from the first prompt and refreshed on replan (`title.generator` fork, `refreshOnReplan` true); abort cancels generation. packages/coding-agent/src/session/agent-session.ts:15163
+- [ ] AGENT-317 (P2) Dispose/quit: stop retries and compaction, cancel own jobs, release browser/computer/MCP resources, flush the session. packages/coding-agent/src/session/agent-session.ts:9319
+
+## Gaps
+
+Read by signature, string search or upstream docs only, so their rows are coarser and a few line numbers point at the file top (`:1`): `agent/src` telemetry, run collector, proxy, live steering, speculative execution and wire-tools internals; provider-specific compaction (`openai`, `anthropic`, `bedrock`, streaming V2); shake, pruning and spotlight/smolscan internals; the snapcompact package; `session-advisors.ts` and `advisor/*.ts` (rows follow docs/advisor-watchdog.md); `ttsr-coordinator.ts`, `export/ttsr.ts` (rows follow docs/ttsr-injection-lifecycle.md); `goals/guided-interview.ts`; large parts of `agent-session.ts` (session switch, fork, branch, tree navigation, credentials, usage resets, cache warming, secrets, video attachments); `session-provider-boundary.ts`, `session-memory.ts`, `session-stats.ts`, `settings-stream-fn.ts`; extension hook order. Upstream tests were not read. Session file format, slash commands, tools and TUI belong to other area lists.

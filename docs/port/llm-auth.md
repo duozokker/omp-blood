@@ -1,6 +1,6 @@
 # LLM auth
 
-Everything that turns "a model on provider X" into a usable secret: 123 declarative provider policies (login order, API-key, OAuth, device-code and refresh recipes), a SQLite credential store in `agent.db`, account selection across several logins with rate-limit blocks and retries, per-account usage limits and saved rate-limit resets, an auth broker (one machine holds the refresh tokens), an auth gateway (an HTTP proxy that signs other clients' requests), decision-model helpers in `judgment/`, and the CLI and slash commands over all of it.
+Everything that turns "a model on provider X" into a usable secret: 122 declarative provider policies (login order, API-key, OAuth, device-code and refresh recipes), a SQLite credential store in `agent.db`, account selection across several logins with rate-limit blocks and retries, per-account usage limits and saved rate-limit resets, an auth broker (one machine holds the refresh tokens), an auth gateway (an HTTP proxy that signs other clients' requests), decision-model helpers in `judgment/`, and the CLI and slash commands over all of it.
 The model layer asks `AuthStorage` for a key per (provider, session, model); storage picks an account, refreshes it if needed, and the retry wrapper reports failures back so the next attempt refreshes or rotates.
 A port must first get right: the provider policy files read verbatim, the `agent.db` schema and credential identity rules (existing users' logins must keep working), single-flight refresh that never loses a rotated refresh token, and the retry/rotate order.
 
@@ -14,6 +14,32 @@ A port must first get right: the provider policy files read verbatim, the `agent
 - **Retry keys**: `retry.enabled` true, `maxRetries` 10, `baseDelayMs` 500, `maxDelayMs` 300000, `waitForUsageReset` false, `modelFallback` true, `fallbackOn` "any", `rateLimitWalksChain` false, `usageAwareFallback` false, `usageReservePolicy` "confirm", `fallbackChains` {}, `fallbackRevertPolicy` "cooldown-expiry".
 - **Reset keys**: `codexResets.{autoRedeem5h,autoRedeemWeekly}`, `claudeResets.{autoRedeem5h,autoRedeemWeekly,autoRedeemFable}` = `unset|yes|no` (default unset); `*.minBlockedMinutes` 60, `*.keepCredits` 0, `*.salvageHorizonHours` 12, `codexResets.expirySalvage` true.
 - **Other env**: `OMP_AUTH_BROKER_ACCOUNT_POOL_FILE`, `OMP_AUTH_BROKER_CALLBACK_PORT`, `OMP_AUTH_BROKER_SNAPSHOT_TTL_MS`, `PI_AUTH_NO_BORROW`.
+
+## Reuse
+
+Blood packages (`$S/blood`):
+- `pkg/http`: client, server, router, `sse.blood`/`sse_writer.blood`, `websocket.blood`, `form.blood`, `tls_service.blood` (callback server, broker, gateway, tunnel).
+- `pkg/bsqlite` (and `pkg/sql`): `agent.db`.
+- `pkg/jwt`: reading token claims (`types.blood`, `verify.blood`); `pkg/yaml` for config files.
+- `std/crypto`: `sha256.blood` (PKCE, token digests), `aes_gcm.blood` + `hkdf.blood` (snapshot cache, credential cipher), `redacted.blood`/`secret.blood`; `std/enc` base64, hex, percent; `std/url`; `std/json`; `std/rand.blood`.
+- No KDL reader was found in `pkg`, `std` or the sister port: the provider policy files need a small parser (or a build-time conversion that keeps the files verbatim).
+
+Sister port (`packages/`, copy and rename; none of it covers omp's policies, broker or gateway as such):
+- `llm/credential_browser.blood` (browser sign-in with loopback callback and PKCE), `llm/credential_device.blood` (device code), `llm/credential_grant.blood` and `llm/credential_renew.blood` (when and how to refresh).
+- `llm/credential.blood` (locked auth-file replace), `llm/credential_pool.blood` (several keys per provider), `llm/credential_sources.blood` and `llm/credential_command.blood` (env and command keys), `llm/credential_status.blood`, `llm/credential_codex.blood`.
+- `llm/usage_limits.blood` (rate-limit headers), `llm/usage_account.blood`, `llm/usage.blood`, `llm/retry_tokens.blood`.
+- `cli/oauth.blood`, `cli/auth.blood`, `cli/credential_sources.blood` (CLI shape), `mcp/oauth.blood` (discovery, token and refresh calls).
+
+## Assets
+
+Copy verbatim (paths below `packages/`):
+- `catalog/src/compat/rules/auth/*.kdl`: 123 files (122 providers and `_order.kdl`), 71,137 bytes.
+- `ai/src/registry/oauth/oauth.html` (callback page), 8,919 bytes.
+- `ai/src/registry/oauth/prompts/kiro-login-method.md` 150 bytes, `kiro-profile-select.md` 108 bytes.
+- `ai/src/judgment/text-judge.md` 1,525, `text-judge-state.md` 540, `text-judge-retry.md` 168, `openai-decisions-predicate.md` 114 bytes.
+- `ai/src/prompts/judge/systemone.json` 68 bytes (used to validate a System One key).
+
+Tables that live in code and must be carried over as data: usage provider list and ranking strategies (`ai/src/usage.ts`, `ai/src/auth/`), Codex plan tokens (`ai/src/usage/openai-codex.ts:866`), per-wire judgment image limits (`ai/src/judgment/systemone.ts`, `openai-decisions.ts`, `google-decisions.ts`). Client ids, endpoints and headers are in the KDL files and the files cited by each row.
 
 ## Rows
 
@@ -349,3 +375,138 @@ A port must first get right: the provider policy files read verbatim, the `agent
 - [ ] AUTH-268 (P2) auth.accountPolicies entries are strictly validated (unknown fields, provider/account strings, finite priority, reservePct 0–100, reclaimAbovePct) with errors naming the path packages/ai/src/auth-broker/discover.ts:160
 - [ ] AUTH-269 (P3) Cache writes are coalesced over 2s, unchanged ones rewritten at most every 60s, flushed on exit, and stale tmp files older than 1h removed packages/ai/src/auth-broker/snapshot-cache.ts:25
 - [ ] AUTH-270 (P3) OMP_AUTH_BROKER_ACCOUNT_POOL_FILE is a JSON object per provider: identity-key array, true, false, or {accounts, apiKeys}; malformed files fail startup with exact field errors packages/ai/src/auth-broker/discover.ts:320
+
+### Auth gateway: access and lifecycle
+
+- [ ] AUTH-271 (P3) `omp auth-gateway serve` needs a configured broker (else `… requires OMP_AUTH_BROKER_URL …The gateway is itself a broker client.`), listens on 127.0.0.1:4000 by default and prints URL, token file and upstream broker packages/coding-agent/src/cli/auth-gateway-cli.ts:398
+- [ ] AUTH-272 (P3) Gateway token lives in <config root>/auth-gateway.token (0600); `token` prints it, --regenerate replaces it; --no-auth disables auth with a printed warning and cannot be combined with --clients packages/coding-agent/src/cli/auth-gateway-cli.ts:401
+- [ ] AUTH-273 (P3) OPTIONS is answered 204 with CORS headers without auth; GET /healthz returns {ok,version}; a bad bearer is 401 {"error":"unauthorized"}; a gateway token appearing outside Authorization is 400 `gateway bearer token outside Authorization` packages/ai/src/auth-gateway/server.ts:1118
+- [ ] AUTH-274 (P3) --clients file maps name to {tokenSha256, models?, accounts?}; any unknown field or malformed entry rejects the whole file, errors never echo values packages/ai/src/auth-gateway/clients.ts:1
+- [ ] AUTH-275 (P3) The clients file is re-read on a timer; a rejected new file refuses every client token until fixed (logged error) packages/coding-agent/src/cli/auth-gateway-cli.ts:157
+- [ ] AUTH-276 (P3) A scoped client may call only granted models (exact provider/id or provider/*; [] none), and `accounts` pins per-provider OAuth accounts with no sibling or API-key fallback and doubles as a provider allow-list packages/ai/src/auth-gateway/clients.ts:1
+- [ ] AUTH-277 (P3) Scoped clients get 403 on gateway-wide routes /v1/usage and /v1/credentials/check, and their chat requests lose attribution, billing, transport options and upstream headers packages/ai/src/auth-gateway/server.ts:995
+- [ ] AUTH-278 (P3) A removed client is refused on its next request or tunnel turn; requests already admitted keep their restriction until they finish packages/ai/src/auth-gateway/clients.ts:1
+- [ ] AUTH-279 (P3) Server idle timeout is 255s; client disconnects answer 499 `request_aborted` `client closed request` packages/ai/src/auth-gateway/server.ts:1180
+
+### Auth gateway: routes
+
+- [ ] AUTH-280 (P3) POST /v1/chat/completions, /v1/messages and /v1/responses accept OpenAI Chat, Anthropic Messages and OpenAI Responses bodies and reply in the same wire format including errors, streaming included packages/ai/src/auth-gateway/server.ts:107
+- [ ] AUTH-281 (P3) A missing model is 400 `Missing top-level \`model\` field`, unknown 404 `Unknown model: <id>`, non-chat model on a chat route 400; unsupported response format 400 packages/ai/src/auth-gateway/server.ts:516
+- [ ] AUTH-282 (P3) No credential for a provider is 401 `No credential available for provider <p>` unless the provider allows a missing key packages/ai/src/auth-gateway/dispatch.ts:160
+- [ ] AUTH-283 (P3) Upstream auth and usage-limit failures before the first byte rotate credentials by the local retry policy and retry on the same sticky session packages/ai/src/auth-gateway/dispatch.ts:185
+- [ ] AUTH-284 (P3) Unsupported options (parallelToolCalls, previousResponseId, seed, logitBias, user) are dropped with a debug log packages/ai/src/auth-gateway/server.ts:295
+- [ ] AUTH-285 (P3) Stencil speed header selects fast/ultrafast service tier only for unscoped callers: 403 `This client cannot select a Stencil speed`, 400 `Unsupported Stencil speed for this model` packages/ai/src/auth-gateway/server.ts:542
+- [ ] AUTH-286 (P3) POST /v1/pi/stream carries omp's native request and event stream; GET /v1/pi/models returns the served catalog as specs packages/ai/src/auth-gateway/server.ts:1015
+- [ ] AUTH-287 (P3) GET /v1/models lists each served model once as provider/id with owned_by, api, display_name, context_length, max_output_tokens, input_modalities (no video), supports_tools only when false, kind when not chat packages/ai/src/auth-gateway/server.ts:838
+- [ ] AUTH-288 (P3) GET /v1/usage and /v1/credentials/check expose usage reports and per-credential health packages/ai/src/auth-gateway/server.ts:994
+- [ ] AUTH-289 (P3) Media routes: images generations/edits, audio speech/transcriptions, embeddings, rerank, videos and systemone (/v1/systemone and /alpha/decisions), each with 400/404 model errors packages/ai/src/auth-gateway/server.ts:1022
+- [ ] AUTH-290 (P3) /v1/spotlight proxies to Stencil Cloud: 415 for encodings other than identity/gzip/zstd, 413 oversize, 504 after 120s, 502 unreachable packages/ai/src/auth-gateway/routes/spotlight.ts:24
+- [ ] AUTH-291 (P3) GET /v1/tunnel upgrades to a WebSocket delta tunnel (426 without the subprotocol) that routes each REQ like a POST, re-checking client admission per turn packages/ai/src/auth-gateway/server.ts:1146
+- [ ] AUTH-292 (P3) Provider session state is kept server-side per conversation in an LRU with a 1024 MB budget (--session-memory), never shared across scoped clients, closing providers on eviction packages/ai/src/auth-gateway/session-state.ts:36
+- [ ] AUTH-293 (P3) `omp auth-gateway stdio` takes one JSON {id,path,body} per line and replies by id; payloads over 32 MiB get 413 `Request payload exceeds the 32 MiB limit` packages/ai/src/auth-gateway/stdio.ts:1
+- [ ] AUTH-294 (P3) Unknown routes 404 `No route: M /path`, handler crashes 500 `internal error` packages/ai/src/auth-gateway/server.ts:1083
+- [ ] AUTH-295 (P3) `auth-gateway status` prints token and broker readiness and hints `Run \`omp auth-gateway token\` or \`omp auth-gateway serve\` to create a bearer token.`; `check [--strict]` probes every broker credential (strict also calls chat) and prints per-provider rows and a summary packages/coding-agent/src/cli/auth-gateway-cli.ts:623
+
+### CLI: login and auth
+
+- [ ] AUTH-296 (P1) `omp login [provider]` picks from a numbered list (`Select a provider:`, `Enter number (1-N):`, `Invalid selection: x`); unknown id errors `Unknown OAuth provider '<id>'. Run \`omp login\` to pick one.` packages/coding-agent/src/cli/login-cli.ts:1
+- [ ] AUTH-297 (P1) Login prints `Open this URL in your browser:`, the URL, an optional `Local shortcut (this machine only):` and instructions, and opens the browser packages/coding-agent/src/cli/oauth-terminal.ts:1
+- [ ] AUTH-298 (P1) Paste-code providers also accept `Paste the address from your browser (or the code it shows):` while the callback server waits packages/coding-agent/src/cli/oauth-terminal.ts:1
+- [ ] AUTH-299 (P1) Escape, Ctrl+C, SIGINT or closed stdin cancels with `Login cancelled` (`Login cancelled: stdin closed`); failures print `Login failed: …` and exit 1 packages/coding-agent/src/cli/oauth-terminal.ts:1
+- [ ] AUTH-300 (P1) Success prints `Logged in to <name> as <email> (<org>)`, follow-up warnings (`<name> is off: the sign-in did not grant it. Run … to turn it on.`), `Manage omp's access: <url>`, `Credentials saved to <store>` and refreshes that provider's models; nothing stored prints `No credentials were stored for <name>.` packages/coding-agent/src/cli/login-cli.ts:1
+- [ ] AUTH-301 (P1) TUI /login [provider] opens the provider selector or logs in; a non-provider argument is fed to the pending flow as pasted redirect URL (`OAuth callback received; completing login…`, else `No OAuth login is waiting for a manual callback.`) packages/coding-agent/src/slash-commands/builtin-session.ts:829
+- [ ] AUTH-302 (P1) TUI /logout [provider] opens the account selector for removal; unknown provider warns `Unknown OAuth provider: <id>` packages/coding-agent/src/slash-commands/builtin-session.ts:858
+- [ ] AUTH-303 (P1) /usage (and `/usage show`) shows provider usage and limits; ACP gets the same as text packages/coding-agent/src/slash-commands/builtin-session.ts:588
+- [ ] AUTH-304 (P2) `omp auth export` prints {version:1, credentials} with all active secrets to stdout and warns on stderr about OAuth refresh tokens packages/coding-agent/src/commands/auth.ts:250
+- [ ] AUTH-305 (P2) `omp auth import <file\|->` merges: OAuth replaces the same account, an API key replaces the provider's key, others kept; errors name the entry (`… is not valid JSON.`, wrong version, missing key, missing refresh token from a broker snapshot, unknown type) packages/coding-agent/src/commands/auth.ts:104
+- [ ] AUTH-306 (P2) `omp auth key [<key>\|-]` prints the agent.db master key or installs one and re-encrypts under it packages/coding-agent/src/commands/auth.ts:1
+- [ ] AUTH-307 (P2) With a broker configured export/import refuse: `error: omp uses the auth broker at <url>; credentials live there, not in this machine's agent.db.` exit 1 packages/coding-agent/src/commands/auth.ts:240
+- [ ] AUTH-308 (P2) Bad arguments give usage errors: `Missing credential file. Usage: omp auth import <file\|->`, `Unexpected argument "x". Usage: …` packages/coding-agent/src/commands/auth.ts:232
+- [ ] AUTH-309 (P2) `omp token` prints the resolved access token or key for a provider packages/coding-agent/src/commands/token.ts:1
+- [ ] AUTH-310 (P2) /session pin [account] pins a stored OAuth account for this session's provider, /session unpin returns to automatic selection packages/coding-agent/src/slash-commands/builtin-session.ts:485
+- [ ] AUTH-311 (P2) /usage reset [provider/credential-id\|provider/active][:credit-id] spends a saved reset; claude, codex, omp and pass are provider aliases; unknown provider errors `Use anthropic, openai-codex or stencil.` packages/coding-agent/src/slash-commands/helpers/reset-usage.ts:41
+- [ ] AUTH-312 (P2) Reset refusals end `so nothing was spent.`: no matching account, unavailable, unknown credit id, Claude offering a different credit first (suggests the exact command), credit not usable packages/coding-agent/src/slash-commands/helpers/reset-usage.ts:150
+
+### CLI: usage
+
+- [ ] AUTH-313 (P1) `omp usage [--provider] [--json] [--redact]` loads credentials and extension providers and prints per provider: `<name> — N account(s)`, per account identity · org · plan and each limit with bar, percent and reset time packages/coding-agent/src/cli/usage-cli.ts:963
+- [ ] AUTH-314 (P1) Accounts without data show `<label> — no usage data`; rejected ones a red re-login line; disabled ones `✗ <label> — disabled …: <cause> (re-login to restore)`; blocked ones `(retry in <t>)` packages/coding-agent/src/cli/usage-cli.ts:1006
+- [ ] AUTH-315 (P1) With nothing to show: `No usage data. Stored credentials are for providers without a usage endpoint.` or `No credentials found. Run \`omp\` and use /login to add accounts.` packages/coding-agent/src/cli/usage-cli.ts:1947
+- [ ] AUTH-316 (P2) Account headers add `✦ N saved reset(s)`, `M usable now`, expiry date, `expired (date)`, `unavailable: <reason>` and `fetched <t> ago` packages/coding-agent/src/cli/usage-cli.ts:395
+- [ ] AUTH-317 (P2) Expiring logins warn `re-login within <t>` (Anthropic grants expire ~30d after login) and expired ones `re-login now` packages/coding-agent/src/cli/usage-cli.ts:611
+- [ ] AUTH-318 (P2) With several accounts a `capacity:` line aggregates remaining quota per window packages/coding-agent/src/cli/usage-cli.ts:1038
+- [ ] AUTH-319 (P2) `omp usage --json` prints reports plus accounts without usage as JSON; broker failures print `Error: usage fetch failed: the auth broker did not answer.` or `Error: auth broker request failed: …` packages/coding-agent/src/cli/usage-cli.ts:1935
+- [ ] AUTH-320 (P2) `--history [--days 7]` shows recorded snapshots as peak per bucket per account and window (`Usage history · last <t>`), JSON with --json packages/coding-agent/src/cli/usage-cli.ts:1155
+- [ ] AUTH-321 (P2) `omp usage invalidate [--provider]` prints `Invalidated cached usage reports for provider "<p>".` or `… for all providers.` packages/coding-agent/src/cli/usage-cli.ts:1733
+- [ ] AUTH-322 (P2) `omp usage accounts` lists OAuth accounts with their identity keys (for account pools and clients files) packages/coding-agent/src/cli/usage-cli.ts:1770
+- [ ] AUTH-323 (P2) `omp usage reset` lists `Saved rate-limit resets:` per account and spends a targeted one; other providers are refused with `Saved resets exist only for Codex, Claude and omp pass accounts.…` packages/coding-agent/src/cli/usage-cli.ts:1516
+- [ ] AUTH-324 (P3) `omp usage clients [--days]` prints per-client token burn or says how clients report it packages/coding-agent/src/cli/usage-cli.ts:1353
+
+### CLI: auth-broker
+
+- [ ] AUTH-325 (P2) `omp auth-broker token [--regenerate] [--json]` prints or rotates the broker token packages/coding-agent/src/cli/auth-broker-cli.ts:1140
+- [ ] AUTH-326 (P2) `auth-broker login <provider>` runs the flow against the local store and prints `Credentials saved to <agent.db>`; unknown id lists all known ids packages/coding-agent/src/cli/auth-broker-cli.ts:250
+- [ ] AUTH-327 (P2) `auth-broker logout` and `list [--json]` remove stored credentials (`Logged out of <p>`, `No credentials stored.`) and list providers packages/coding-agent/src/cli/auth-broker-cli.ts:362
+- [ ] AUTH-328 (P2) `auth-broker status` prints `OK <url> (version=…)` with skew note, `FAILED <url>: …`, or `No auth-broker configured (set OMP_AUTH_BROKER_URL to enable).` packages/coding-agent/src/cli/auth-broker-cli.ts:1105
+- [ ] AUTH-329 (P3) `login --via=user@host` runs ssh with `-L port:127.0.0.1:port`, ExitOnForwardFailure and OMP_AUTH_BROKER_CALLBACK_PORT; --dry-run prints the command; providers without a fixed callback port error `No known OAuth callback port for '<p>'. Use device-code flow on the broker host directly.` packages/coding-agent/src/cli/auth-broker-cli.ts:305
+- [ ] AUTH-330 (P3) `auth-broker import <file\|dir>` reads CLIProxyAPI JSON files (claude→anthropic, codex→openai-codex, filename fallback, expiry parsing), skips disabled unless --include-disabled, with --provider and --dry-run packages/coding-agent/src/cli/auth-broker-cli.ts:398
+- [ ] AUTH-331 (P3) `auth-broker migrate --from-local` uploads local API keys (--include-env adds env keys, --include-oauth moves OAuth logins) without overwriting newer broker logins, retires the local copy only after the broker refreshed it, else keeps it with a stated reason packages/coding-agent/src/cli/auth-broker-cli.ts:895
+
+### Session wiring: broker configuration
+
+- [ ] AUTH-332 (P1) Credential storage shows as the agent.db path, or `auth broker <url>`; device-bound and broker-local providers report local packages/coding-agent/src/session/auth-broker-config.ts:175
+- [ ] AUTH-333 (P1) Project-level config can never set the broker URL/token or unpause providers packages/coding-agent/src/config/model-settings.ts:122
+- [ ] AUTH-334 (P2) Changing broker settings swaps the credential store live (`Auth credential store switched after broker settings change`); failure keeps the current one with `Auth broker change not applied; keeping the current credential store` packages/coding-agent/src/session/auth-broker-config.ts:228
+- [ ] AUTH-335 (P2) Non-interactive startup retries an unreachable broker printing `Waiting for auth broker at <url> (<msg>); retrying for up to <n>s...` packages/coding-agent/src/session/auth-broker-config.ts:353
+- [ ] AUTH-336 (P2) An unreachable broker is a startup error that states it will not fall back to local credentials and names `omp auth-broker serve` and `omp config reset auth.broker.url`/`auth.broker.token` packages/coding-agent/src/session/auth-broker-config.ts:437
+
+### CLI: token
+
+- [ ] AUTH-337 (P2) `omp token <provider>` prints the resolved access token or key; --raw skips unpacking nested JSON credentials; --force-refresh refreshes first packages/coding-agent/src/commands/token.ts:66
+- [ ] AUTH-338 (P3) `omp token <p> --list` prints accounts as `N. email (org)` (else `credential #id`); --account N picks one, else `Invalid --account N. Provider \"p\" has K OAuth account(s) (1-K).`; none: `No OAuth accounts found for provider \"p\".` packages/coding-agent/src/commands/token.ts:92
+- [ ] AUTH-339 (P3) `omp token` handles managed MCP OAuth ids and refuses ones of another profile (`Managed MCP credential … belongs to profile …`) packages/coding-agent/src/commands/token.ts:92
+
+### Judgment (decision models)
+
+- [ ] AUTH-340 (P2) A judgment request is {state (string/object/array), questions map, images?}; question types choice {instructions, criteria label→description}, noul {true/false criteria}, score (2+ ordered levels), box {image index} packages/ai/src/judgment/types.ts:1
+- [ ] AUTH-341 (P2) Answers are choice {choice, probabilities, confidence}, noul {noul 0..1}, score {score, probabilities, confidence} or box {top,bottom,left,right, confidence}, plus usage and optional gatewayRoute packages/ai/src/judgment/types.ts:1
+- [ ] AUTH-342 (P2) Native wires by model api: typesafe POST /v1/systemone, openrouter-decisions, workers-ai, openai-decisions /decisions, google-decisions (x-goog-api-key), liquid, nace, ollama, subq, stencil; defaults jev-latest, TYPESAFE_BASE_URL and TYPESAFE_DEFAULT_MODEL override packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-343 (P2) Native calls use 10s timeout and 3 attempts with 500ms doubling backoff (cap 5s, honoring Retry-After) on network, 408, 429, 5xx, but not on gateway `upstream_credentials_exhausted` 502; errors read `<provider/model> API error (status): body` packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-344 (P2) Auth failures go through the shared credential retry policy, so judgment keys rotate like chat keys packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-345 (P2) Secrets in state are redacted before sending packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-346 (P2) Requests over a model's question cap are chunked, 4 in parallel; a failed chunk aborts the rest and reports partial usage packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-347 (P2) Missing, wrong-type, refused or out-of-range answers fail the call (`refused to answer question \"x\"`, `missing a \"t\" answer`, `malformed judgment response`) while still reporting billed usage packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-348 (P2) Without a native judge, a chat model answers via templated prompt (max 4096 tokens, temperature 0, reasoning off), up to 2 re-asks using a forced `submit_judgment` tool packages/ai/src/judgment/chat.ts:1
+- [ ] AUTH-349 (P2) Text replies parse as first matching option label, yes/true vs no/false by first position, first in-range level integer; multi-question replies are `id: answer` lines; state is rendered as XML-ish tags with YAML, guarded as untrusted data packages/ai/src/judgment/text.ts:1
+- [ ] AUTH-350 (P3) Images are validated per wire and model (count, mime, bytes, total bytes, pixels, side, 32x32 patches) with exact limit messages; unsupported backends say `does not support image inputs`; box questions need a valid image index packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-351 (P3) typesafe image input needs opt-in and header TypeSafe-Danger-Zone-Images: true and sends images as named assets; unreferenced assets are rejected packages/ai/src/judgment/systemone.ts:1
+- [ ] AUTH-352 (P3) Ids not matching [A-Za-z0-9_-]{1,64} are remapped to portable keys and back for wires that require it packages/ai/src/judgment/systemone.ts:1
+- [ ] AUTH-353 (P3) Workers AI takes the account id from the credential or CLOUDFLARE_ACCOUNT_ID, else errors telling to log in again packages/ai/src/judgment/systemone.ts:1
+- [ ] AUTH-354 (P3) Each judgment attempt in callers is bounded by judgment.attemptTimeoutMs (3000) packages/coding-agent/src/config/model-settings.ts:216
+
+### Provider registry: remaining key providers
+
+- [ ] AUTH-355 (P2) Models-endpoint validated key logins work for abliteration, aiand, arkanecloud, baseten, chutes, gmi-cloud, helmcode, modular, nanogpt, refuseless, sakana, sambanova, siliconflow(-cn), singularityapi-dev/-tech, stepfun-cn, stepfun-plan(-cn), together, verda, wafer-serverless and zenmux, each with its KDL auth URL, instructions, prompt and placeholder packages/catalog/src/compat/rules/auth/together.kdl:1
+- [ ] AUTH-356 (P2) Chat-completion validated key logins work for cerebras, deepinfra, firepass, huggingface, novita, qwen-portal, xiaomi-token-plan-{ams,cn,sgp} and zhipu-coding-plan with the model named in each KDL file packages/catalog/src/compat/rules/auth/cerebras.kdl:1
+- [ ] AUTH-357 (P2) The callback server answers the browser with the embedded oauth.html success or error page packages/ai/src/registry/oauth/oauth.html:1
+- [ ] AUTH-358 (P3) apple needs no login or key entry: its policy file declares neither packages/catalog/src/compat/rules/auth/apple.kdl:1
+
+### TUI sign-in and account dialogs
+
+- [ ] AUTH-359 (P1) Choosing a provider in the TUI shows `Starting sign-in: <name>…` and a dialog with URL, instructions, prompts and progress; cancelling it rejects pending prompts and returns to the composer silently packages/coding-agent/src/modes/controllers/selector-controller.ts:2573
+- [ ] AUTH-360 (P1) Paste-capable providers show `If sign-in didn’t finish, paste the address from your browser (or the code it shows), then press <enter>:` packages/coding-agent/src/modes/controllers/selector-controller.ts:2608
+- [ ] AUTH-361 (P1) After sign-in the models refresh, status line and editor border update, and the transcript shows `Successfully logged in to <p> as <who>`, follow-ups and `Credentials saved to <store>`; errors show `Login failed: …` packages/coding-agent/src/modes/controllers/selector-controller.ts:2628
+- [ ] AUTH-362 (P1) Logout lists each stored account (API key #id, OAuth identity with org, account, project, `oauth #id`, active marker) and reports `Successfully logged out <label> from <p>` and `Credential removed from <store>` packages/coding-agent/src/slash-commands/helpers/logout.ts:1
+- [ ] AUTH-363 (P2) Providers with a manage URL show `Connected` accounts and offer sign out on this device (`Signed out <label> on this device`) or disconnect (`Disconnected <label> from <p>`); a failed remote revoke prints where to finish packages/coding-agent/src/modes/controllers/selector-controller.ts:2675
+- [ ] AUTH-364 (P2) Logout with nothing stored says `Logout skipped: no stored credentials for <p>. Current auth comes from <source>; remove that source to log out.`; no stored logins at all says `No stored provider credentials to log out. Remove env or config auth at its source.` packages/coding-agent/src/modes/controllers/selector-controller.ts:2725
+- [ ] AUTH-365 (P2) Pinning refuses while streaming (`Cannot pin an account while the session is streaming.`), needs a model, lists accounts (`OAuth credential #id` fallback) and confirms `Pinned <label> to this session for <p>.` packages/coding-agent/src/modes/controllers/selector-controller.ts:2815
+- [ ] AUTH-366 (P2) The TUI saved-reset selector says `No provider accounts found. Use /login to add one.`, `No saved rate-limit resets available to spend right now.` or `… some accounts couldn't be reached (try /login).` and shows `Spending 1 saved reset for <label> (<provider>)…` packages/coding-agent/src/modes/controllers/selector-controller.ts:2883
+
+## Gaps
+
+- Upstream's tests were not read systematically, and nothing was run (`bin/old` or otherwise): every row comes from reading code.
+- Usage adapters (`ai/src/usage/*.ts`): mostly read for endpoints, limit ids, labels and guards; payload parsing rules are not spelled out per provider.
+- Read only in part, mostly comments, constants and error sites: `auth-broker/remote-store.ts`, `auth-gateway/{server,tunnel,stdio,session-state,clients}.ts`, `auth-gateway/routes/`, `cli/{usage-cli,auth-broker-cli,auth-gateway-cli}.ts`.
+- Not read: `cli/auth-service-extensions.ts`; the TUI component files for the login dialog, logout, pin and reset selectors and the setup wizard's sign-in step; the gateway's wire-format parsers in `ai/src/providers/` (outside this area).
+- Line numbers ending `:1` name the file only, and some others are approximate.
+- The coding-agent's own `judgment/` (role selection, cache) is not covered; only `packages/ai/src/judgment`.

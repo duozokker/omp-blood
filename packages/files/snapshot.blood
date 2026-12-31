@@ -1,0 +1,396 @@
+/// What the session showed or wrote of each file: whole texts under a four-digit tag, the lines a model has seen of them, clipboard
+/// registers and the count of edits that changed nothing. `SessionFiles` (state.blood) holds one store per session.
+namespace omp.files
+
+/// Files larger than this get a tag but their text is not kept.
+pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 4194304
+/// Files larger than this get no tag at all.
+pub const MAX_TAGGED_FILE_BYTES: u64 = 67108864
+/// Identical edits without effect before the reply gets stricter.
+pub const NOOP_HARD_LIMIT: u64 = 3
+priv const MAX_ISSUED_TAGS: u64 = 64
+priv const MAX_RETIRED_RANGES: u64 = 65536
+
+/// The four-digit tag of a text. Spaces, tabs and carriage returns at line ends do not count.
+pub fn file_hash(text: str) -> str {
+    let h = lz4.Xxh32.new(0)
+    let d: [u8] = text
+    let run: u64 = 0
+    let line: u64 = 0
+    while line < d.len {
+        let end = std.bytes.find_byte(d, line, d.len, '\n')
+        let kept = end
+        while kept > line && (d[kept - 1] == ' ' || d[kept - 1] == '\t' || d[kept - 1] == '\r') { kept -= 1 }
+        if kept < end {
+            h.update(d[run..kept])
+            run = end
+        }
+        line = end + 1
+    }
+    if run < d.len { h.update(d[run..d.len]) }
+    hex4((h.finish() & 0xffff).to_u64())
+}
+
+priv fn hex4(n: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for shift in [12u64, 8u64, 4u64, 0u64] {
+        let d = (n >> shift) & 15
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// A key for the raw input of an edit.
+pub fn payload_hash(text: str) -> u64 { std.hash.xxh64(text, 0) }
+
+/// Without a byte order mark and with `\n` at every line end, as snapshots keep a text.
+pub fn normalize_text(text: str) -> str {
+    let body = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    if body.contains("\r") { body.replace("\r\n", "\n").replace("\r", "\n") } else { body }
+}
+
+/// The line numbers a display names at its row starts: `12:text`, `*12:text`, ` 12-20:{ … }`.
+pub fn seen_lines_from_body(body: str) -> Vec<u64> {
+    let seen: Vec<u64> = []
+    let d: [u8] = body
+    let at: u64 = 0
+    while at <= d.len {
+        let end = std.bytes.find_byte(d, at, d.len, '\n')
+        let i = at
+        if i < end && (d[i] == ' ' || d[i] == '*') { i += 1 }
+        let (first, next) = digits_at(d, i, end)
+        if first is .Some(a) {
+            if next < end && d[next] == ':' { seen.push(a) }
+            else if next < end && d[next] == '-' {
+                let (last, after) = digits_at(d, next + 1, end)
+                if last is .Some(b) && after < end && d[after] == ':' {
+                    seen.push(a)
+                    seen.push(b)
+                }
+            }
+        }
+        at = end + 1
+    }
+    seen
+}
+
+/// The number at `from` and where it ends.
+priv fn digits_at(d: [u8], from: u64, end: u64) -> (Option<u64>, u64) {
+    let i = from
+    let n: u64 = 0
+    while i < end && d[i] >= '0' && d[i] <= '9' && i - from < 10 {
+        n = n * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i == from { (.None, from) } else { (.Some(n), i) }
+}
+
+/// One version of a whole file.
+pub struct Snapshot {
+    /// The canonical path, or the URL of something that is no file.
+    pub path: str
+    /// Whole text, `\n` line ends, no byte order mark.
+    pub text: str
+    pub hash: str
+    /// Lines the model has seen, ascending. An empty list is a text the model wrote itself: it knows every line.
+    pub seen: Option<Vec<u64>> = .None
+}
+
+priv struct Version {
+    snap: Snapshot
+    /// Lines carried over from the version before, held back while this one is not restricted to seen lines.
+    carried: Vec<u64> = []
+}
+
+priv struct History { versions: Vec<Version> = [], issued: Vec<str> = [], touched: u64 = 0 }
+priv struct Retired { path: str, text_hash: u64, seen: Vec<(u64, u64)> }
+
+pub struct SnapshotStore {
+    priv paths: Map<str, History> = Map.new()
+    priv retired: Vec<Retired> = []
+    priv retired_ranges: u64 = 0
+    priv noop: Map<str, (u64, u64)> = Map.new()
+    priv clock: u64 = 0
+    priv bytes: u64 = 0
+    priv max_paths: u64 = 256
+    priv max_versions: u64 = 4
+    priv max_bytes: u64 = 67108864
+    /// Named clipboard registers of the edit tool.
+    pub registers: Map<str, Vec<str>> = Map.new()
+}
+
+pub fn SnapshotStore.new(max_paths: u64 = 256, max_versions: u64 = 4, max_bytes: u64 = 67108864) -> SnapshotStore {
+    SnapshotStore { max_paths, max_versions, max_bytes }
+}
+
+priv fn Version.size(v: Version) -> u64 {
+    v.snap.path.len() + v.snap.text.len() + 160 + 8 * v.carried.len() + (match v.snap.seen { .Some(s) => 8 * s.len(), .None => 0 })
+}
+
+priv fn History.size(h: History) -> u64 {
+    let n: u64 = 0
+    for v in h.versions { n += v.size() }
+    n
+}
+
+priv fn History.note_issued(mut h: History, tag: str) {
+    h.issued.retain({ t => t != tag })
+    if h.issued.len() >= MAX_ISSUED_TAGS { let _ = try h.issued.remove(0) }
+    h.issued.push(tag.clone())
+}
+
+/// Records what a file holds now and answers its tag. `seen` are the lines just shown; `[]` for a text the model wrote.
+/// Lines shown of the version before keep counting where neither their number nor their content changed.
+pub fn SnapshotStore.record(mut s: SnapshotStore, path: str, text: str, seen: Option<Vec<u64>>) -> str { s.record_version(path, text, seen, .None) }
+
+/// Records `after`, which an edit wrote over `before`.
+pub fn SnapshotStore.record_edit(mut s: SnapshotStore, path: str, before: str, after: str) -> str { s.record_version(path, after, .None, .Some(before.clone())) }
+
+priv fn SnapshotStore.record_version(mut s: SnapshotStore, path: str, text: str, seen: Option<Vec<u64>>, parent: Option<str>) -> str {
+    let hash = file_hash(text)
+    if s.max_paths == 0 || s.max_versions == 0 { return hash }
+    let carried = s.carried(path, text, parent)
+    let restored = s.take_retired(path, text)
+    s.clock += 1
+    let h = s.paths.remove(path) ?? History {}
+    s.bytes -= h.size()
+    h.touched = s.clock
+    h.note_issued(hash)
+    let found = h.versions.find_index({ v => v.snap.hash == hash && v.snap.text == text })
+    let version = match found {
+        .Some(i) => h.versions.remove(i) ?? Version { snap: Snapshot { path: path.clone(), text: text.clone(), hash: hash.clone() } },
+        .None => Version { snap: Snapshot { path: path.clone(), text: text.clone(), hash: hash.clone() } },
+    }
+    version.see(restored)
+    version.see(seen)
+    if parent.is_some() && !carried.is_empty() { version.see(.Some(carried)) } else { version.carry(carried) }
+    let _ = try h.versions.insert(0, move version)
+    h.versions.truncate(s.max_versions)
+    s.bytes += h.size()
+    s.paths.insert(path.clone(), move h)
+    s.evict()
+    hash
+}
+
+/// Adds shown lines. A text the model wrote stays unrestricted.
+priv fn Version.see(mut v: Version, lines: Option<Vec<u64>>) {
+    let .Some(more) = lines else { return }
+    let all: Vec<u64> = match v.snap.seen {
+        .Some(old) => {
+            if old.is_empty() { return }
+            old.clone()
+        },
+        .None => [],
+    }
+    for n in more { all.push(n) }
+    if !all.is_empty() {
+        for n in v.carried { all.push(n) }
+        v.carried = []
+    }
+    v.snap.seen = .Some(ascending(move all))
+}
+
+priv fn Version.carry(mut v: Version, lines: Vec<u64>) {
+    if lines.is_empty() { return }
+    match v.snap.seen {
+        .Some(seen) => if !seen.is_empty() { v.see(.Some(lines.clone())) },
+        .None => {
+            for n in lines { v.carried.push(n) }
+            v.carried = ascending(v.carried.clone())
+        },
+    }
+}
+
+priv fn ascending(move lines: Vec<u64>) -> Vec<u64> {
+    lines.sort()
+    let out: Vec<u64> = Vec.with_capacity(lines.len())
+    for n in lines { if out.is_empty() || out[out.len() - 1] != n { out.push(n) } }
+    out
+}
+
+/// Lines of the version before that `text` keeps at the same number, as far as they were shown.
+priv fn SnapshotStore.carried(s: SnapshotStore, path: str, text: str, parent: Option<str>) -> Vec<u64> {
+    let before = ""
+    let seen: Option<Vec<u64>> = .None
+    if s.paths.get_view(path) is .Some(h) {
+        if parent is .Some(p) {
+            for v in h.versions { if v.snap.text == p { seen = v.snap.seen.clone() } }
+        } else if !h.versions.is_empty() {
+            before = h.versions[0].snap.text.clone()
+            seen = h.versions[0].snap.seen.clone()
+        }
+    } else if parent.is_none() { return [] }
+    if parent is .Some(p) { before = p.clone() }
+    if before == text { return [] }
+    let shown = seen ?? []
+    let out: Vec<u64> = []
+    for (from, to) in unshifted(before, text) {
+        if shown.is_empty() { for n in from..to { out.push(n) } } else { for n in shown { if n >= from && n < to { out.push(n) } } }
+    }
+    out
+}
+
+/// The unchanged head of both texts as (first, end) line numbers, and the unchanged tail when the count of lines is the same.
+priv fn unshifted(before: str, after: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let old = before.split("\n")
+    let new = after.split("\n")
+    let limit = std.num.min(old.len(), new.len())
+    let head: u64 = 0
+    while head < limit && old[head] == new[head] { head += 1 }
+    out.push((1, head + 1))
+    if old.len() == new.len() {
+        let tail: u64 = 0
+        while tail < limit - head && old[limit - 1 - tail] == new[limit - 1 - tail] { tail += 1 }
+        out.push((limit - tail + 1, limit + 1))
+    }
+    out
+}
+
+/// Counts lines of the version with this tag as shown.
+pub fn SnapshotStore.record_seen(mut s: SnapshotStore, path: str, hash: str, lines: Vec<u64>) { s.see_where(path, lines) { v => v.snap.hash == hash } }
+
+/// The same for the version with exactly this text.
+pub fn SnapshotStore.record_seen_of(mut s: SnapshotStore, path: str, text: str, lines: Vec<u64>) { s.see_where(path, lines) { v => v.snap.text == text } }
+
+priv fn SnapshotStore.see_where(mut s: SnapshotStore, path: str, lines: Vec<u64>, wanted: Version -> bool) {
+    s.touch(path)
+    let .Some(h) = s.paths.remove(path) else { return }
+    s.bytes -= h.size()
+    if h.versions.find_index(wanted) is .Some(i) { h.versions[i].see(.Some(lines.clone())) }
+    s.bytes += h.size()
+    s.paths.insert(path.clone(), move h)
+    s.evict()
+}
+
+priv fn SnapshotStore.touch(mut s: SnapshotStore, path: str) {
+    let .Some(h) = s.paths.remove(path) else { return }
+    s.clock += 1
+    h.touched = s.clock
+    s.paths.insert(path.clone(), move h)
+}
+
+/// Every version kept of a path, newest first.
+pub fn SnapshotStore.versions(mut s: SnapshotStore, path: str) -> Vec<Snapshot> {
+    s.touch(path)
+    let out: Vec<Snapshot> = []
+    if s.paths.get_view(path) is .Some(h) { for v in h.versions { out.push(v.snap.clone()) } }
+    out
+}
+
+/// The current version.
+pub fn SnapshotStore.head(mut s: SnapshotStore, path: str) -> Option<Snapshot> { s.first_where(path, { _v => true }) }
+pub fn SnapshotStore.by_hash(mut s: SnapshotStore, path: str, hash: str) -> Option<Snapshot> { s.first_where(path, { v => v.snap.hash == hash }) }
+pub fn SnapshotStore.by_content(mut s: SnapshotStore, path: str, text: str) -> Option<Snapshot> { s.first_where(path, { v => v.snap.text == text }) }
+
+priv fn SnapshotStore.first_where(mut s: SnapshotStore, path: str, wanted: Version -> bool) -> Option<Snapshot> {
+    s.touch(path)
+    let .Some(h) = s.paths.get_view(path) else { return .None }
+    for v in h.versions { if wanted(v) { return .Some(v.snap.clone()) } }
+    .None
+}
+
+/// Whether this session gave out the tag for the path, even if its text is gone by now.
+pub fn SnapshotStore.issued(mut s: SnapshotStore, path: str, hash: str) -> bool {
+    s.touch(path)
+    match s.paths.get_view(path) { .Some(h) => h.issued.contains(hash), .None => false }
+}
+
+/// The paths of all kept versions with this tag.
+pub fn SnapshotStore.paths_with(s: SnapshotStore, hash: str) -> Vec<str> {
+    let out: Vec<str> = []
+    s.paths.for_each { p, h => for v in h.versions { if v.snap.hash == hash { out.push(p.clone()) } } }
+    out
+}
+
+/// Forgets a path.
+pub fn SnapshotStore.forget(mut s: SnapshotStore, path: str) {
+    if s.paths.remove(path) is .Some(h) { s.bytes -= h.size() }
+    let left: u64 = 0
+    s.retired.retain({ r => r.path != path })
+    for r in s.retired { left += r.seen.len() }
+    s.retired_ranges = left
+}
+
+/// Moves everything known of `from` to `to`, after a rename.
+pub fn SnapshotStore.relocate(mut s: SnapshotStore, from: str, to: str) {
+    let .Some(h) = s.paths.remove(from) else { return }
+    s.bytes -= h.size()
+    let merged: Vec<Version> = []
+    for v in h.versions {
+        let copy = v.clone()
+        copy.snap.path = to.clone()
+        merged.push(copy)
+    }
+    let out = History {}
+    if s.paths.remove(to) is .Some(old) {
+        s.bytes -= old.size()
+        for v in old.versions { if merged.find_index({ m => m.snap.hash == v.snap.hash }) is .None { merged.push(v.clone()) } }
+        out.issued = old.issued.clone()
+    }
+    merged.truncate(s.max_versions)
+    for tag in h.issued { out.note_issued(tag) }
+    out.versions = merged
+    s.clock += 1
+    out.touched = s.clock
+    s.bytes += out.size()
+    s.paths.insert(to.clone(), move out)
+    s.evict()
+}
+
+/// How often in a row this exact edit changed nothing, and whether that is too often. Does not count this time in.
+pub fn SnapshotStore.peek_noop(s: SnapshotStore, path: str, payload: u64) -> (u64, bool) {
+    let count = match s.noop.lookup(path) { .Some((hash, n)) if hash == payload => n + 1, _ => 1 }
+    (count, count >= NOOP_HARD_LIMIT)
+}
+
+pub fn SnapshotStore.record_noop(mut s: SnapshotStore, path: str, payload: u64) -> (u64, bool) {
+    let (count, hard) = s.peek_noop(path, payload)
+    s.noop.insert(path.clone(), (payload, count))
+    (count, hard)
+}
+
+pub fn SnapshotStore.reset_noop(mut s: SnapshotStore, path: str) { let _ = s.noop.remove(path) }
+
+priv fn SnapshotStore.evict(mut s: SnapshotStore) {
+    while s.paths.len() > s.max_paths || s.bytes > s.max_bytes {
+        let oldest = ""
+        let when = std.u64.MAX
+        s.paths.for_each { p, h => if h.touched < when {
+            when = h.touched
+            oldest = p.clone()
+        } }
+        let .Some(h) = s.paths.remove(oldest) else { return }
+        s.bytes -= h.size()
+        s.retire(oldest, h)
+    }
+}
+
+/// Keeps what was shown of a dropped text, so that reading the same text again restores it.
+priv fn SnapshotStore.retire(mut s: SnapshotStore, path: str, h: History) {
+    for v in h.versions {
+        let ranges: Vec<(u64, u64)> = []
+        for n in v.snap.seen ?? [] {
+            if !ranges.is_empty() && ranges[ranges.len() - 1].1 + 1 == n { ranges[ranges.len() - 1].1 = n } else { ranges.push((n, n)) }
+        }
+        if ranges.is_empty() || ranges.len() > MAX_RETIRED_RANGES { continue }
+        s.retired_ranges += ranges.len()
+        s.retired.push(Retired { path: path.clone(), text_hash: payload_hash(v.snap.text), seen: ranges })
+    }
+    while s.retired_ranges > MAX_RETIRED_RANGES && !s.retired.is_empty() {
+        s.retired_ranges -= s.retired[0].seen.len()
+        let _ = try s.retired.remove(0)
+    }
+}
+
+priv fn SnapshotStore.take_retired(mut s: SnapshotStore, path: str, text: str) -> Option<Vec<u64>> {
+    if s.retired.find_index({ r => r.path == path }) is .None { return .None }
+    let hash = payload_hash(text)
+    let .Some(i) = s.retired.find_index({ r => r.path == path && r.text_hash == hash }) else { return .None }
+    let out: Vec<u64> = []
+    for (from, to) in s.retired[i].seen { for n in from..=to { out.push(n) } }
+    s.retired_ranges -= s.retired[i].seen.len()
+    let _ = try s.retired.remove(i)
+    .Some(out)
+}
