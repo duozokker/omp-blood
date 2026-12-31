@@ -1,0 +1,406 @@
+/// The `generateContent` request of the Gemini API and of Vertex AI. Both take the same body.
+///
+/// `google_body(req, messages, schemas)` gets messages that are already fitted to the model (ids, foreign reasoning, orphaned calls)
+/// and one normalized parameter schema per tool of `req.tools`.
+namespace omp.llm.wire
+
+priv const SKIP_SIGNATURE: str = "skip_thought_signature_validator"
+priv const NO_VISION: str = "[image omitted: model does not support vision]"
+priv const NO_AUDIO: str = "[audio omitted: model does not support audio]"
+priv const NO_VIDEO: str = "[video omitted: model does not support video]"
+/// The least output that must remain beside a thinking budget.
+priv const GOOGLE_MIN_OUTPUT: i64 = 1024
+
+/// How much a Gemini model shall think.
+pub struct GoogleThinking {
+    pub enabled: bool = false
+    /// `MINIMAL`, `LOW`, … for Gemini 3 and later.
+    pub level: Option<str> = .None
+    /// Tokens for older models; `-1` lets the model decide.
+    pub budget: Option<i64> = .None
+    /// The output cap with room for the thinking, which Gemini counts against it.
+    pub max_tokens: Option<u64> = .None
+}
+
+priv fn google_compat(m: omp.core.Model, key: str) -> bool { omp.core.flag_at(omp.core.at(m.raw, "compat") ?? .Null, key) ?? false }
+priv fn has_text(items: Vec<std.json.Value>, text: str) -> bool { items.any({ v => match v { .Str(s) => s == text, _ => false } }) }
+priv fn google_input(m: omp.core.Model, kind: str) -> bool { has_text(omp.core.items_at(m.raw, "input"), kind) }
+
+priv fn google_signature(text: Option<str>) -> Option<str> {
+    let .Some(s) = text else { return .None }
+    let body = if s.ends_with("==") { s.len() - 2 } else if s.ends_with("=") { s.len() - 1 } else { s.len() }
+    if body == 0 || s.len() % 4 != 0 { return .None }
+    for i in 0..body { if !std.text.is_ascii_alnum(s.byte(i)) && s.byte(i) != 43u8 && s.byte(i) != 47u8 { return .None } }
+    .Some(s.clone())
+}
+
+priv fn google_text(text: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("text", text)
+    omp.core.Obj.done(move o)
+}
+
+priv fn google_wrap(key: str, move value: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.put(key, move value)
+    omp.core.Obj.done(move o)
+}
+
+priv fn google_inline(data: str, mime: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("mimeType", mime)
+    o.text("data", data)
+    google_wrap("inlineData", omp.core.Obj.done(move o))
+}
+
+/// An image goes by reference when Google can fetch it, else inline.
+priv fn google_image(data: str, mime: str, carry: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let file = omp.core.field(carry, "providerFile") ?? .Null
+    let uri = if omp.core.text_or(file, "provider", "") == "google" { omp.core.text_or(file, "uri", "") } else { "" }
+    if uri.is_empty() { if omp.core.field(carry, "url") is .Some(.Str(url)) { uri = url.clone() } }
+    if uri.is_empty() { return google_inline(data, mime) }
+    let o = omp.core.Obj.new()
+    o.text("fileUri", uri)
+    o.text("mimeType", mime)
+    google_wrap("fileData", omp.core.Obj.done(move o))
+}
+
+/// What user content and tool results break down to.
+priv struct GoogleMedia {
+    /// In order, for a user message.
+    parts: Vec<std.json.Value> = []
+    texts: Vec<str> = []
+    images: Vec<std.json.Value> = []
+    clips: Vec<std.json.Value> = []
+    has_omitted_images: bool = false
+}
+
+priv fn GoogleMedia.say(mut m: GoogleMedia, text: str) {
+    m.texts.push(text.clone())
+    if !text.trim().is_empty() { m.parts.push(google_text(text)) }
+}
+
+priv fn GoogleMedia.show(mut m: GoogleMedia, move image: std.json.Value, sees: bool) {
+    if !sees {
+        m.has_omitted_images = true
+        return
+    }
+    m.parts.push(image.clone())
+    m.images.push(move image)
+}
+
+priv fn GoogleMedia.play(mut m: GoogleMedia, clip: std.json.Value) {
+    let part = google_inline(omp.core.text_or(clip, "data", ""), omp.core.text_or(clip, "mimeType", ""))
+    m.parts.push(part.clone())
+    m.clips.push(part)
+}
+
+priv fn google_media(model: omp.core.Model, content: Vec<omp.core.Block>) -> GoogleMedia {
+    let out = GoogleMedia {}
+    for b in content {
+        match b {
+            .Text { text, .. } => out.say(text),
+            .Image { data, mime, carry } => out.show(google_image(data, mime, carry), model.images),
+            .Other { value } => {
+                let has_data = !omp.core.text_or(value, "data", "").is_empty()
+                match omp.core.text_or(value, "type", "") {
+                    "audio" => if has_data && google_input(model, "audio") { out.play(value) } else { out.say(NO_AUDIO) },
+                    "video" => if has_data && google_input(model, "video") { out.play(value) } else {
+                        // Without the bytes a contact sheet stands in, if there is one.
+                        match omp.core.Block.from_json(omp.core.at(value, "preview") ?? .Null) {
+                            .Image { data, mime, carry } => out.show(google_image(data, mime, carry), model.images),
+                            .Text { text, .. } => out.say(text),
+                            _ => out.say(NO_VIDEO),
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Part of a turn; `order` is the number of the call a part belongs to.
+priv struct GooglePart { value: std.json.Value, order: Option<u64> = .None }
+priv struct GoogleTurn { role: str, parts: Vec<GooglePart>, is_results: bool = false }
+
+/// Sorts the parts that belong to a known call into call order, within the places they occupy. Gemini pairs results by position.
+priv fn in_call_order(parts: Vec<GooglePart>) -> Vec<GooglePart> {
+    let known: Vec<GooglePart> = []
+    for p in parts { if p.order is .Some(_) { known.push(p.clone()) } }
+    std.sort.sort_by_key(mut known, { p => p.order ?? 0 })
+    let out: Vec<GooglePart> = []
+    let next: u64 = 0
+    for p in parts {
+        if p.order is .None { out.push(p.clone()) } else {
+            out.push(known[next].clone())
+            next += 1
+        }
+    }
+    out
+}
+
+/// The conversation so far, in Gemini's turns.
+priv struct GoogleTurns {
+    turns: Vec<GoogleTurn> = []
+    /// Id and name of every call sent, in order.
+    calls: Vec<(str, str)> = []
+    /// Media of tool results that must follow the finished turn of results, one group per result.
+    late: Vec<GooglePart> = []
+}
+
+priv fn GoogleTurns.add(mut t: GoogleTurns, role: str, parts: Vec<std.json.Value>) {
+    if parts.is_empty() { return }
+    t.turns.push(GoogleTurn { role: role.clone(), parts: parts.map({ p => GooglePart { value: p.clone() } }) })
+}
+
+priv fn GoogleTurns.flush(mut t: GoogleTurns) {
+    let parts: Vec<std.json.Value> = []
+    for group in in_call_order(t.late) { if group.value is .List { items } { for i in 0..items.len() { parts.push(items[i].clone()) } } }
+    t.late = []
+    t.add("user", parts)
+}
+
+priv fn GoogleTurns.order(t: GoogleTurns, id: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..t.calls.len() { if t.calls[i].0 == id { found = .Some(i) } }
+    found
+}
+
+priv fn GoogleTurns.assistant(mut t: GoogleTurns, model: omp.core.Model, m: omp.core.Message) {
+    let is_own = m.provider == model.provider && m.model == model.id
+    let parts: Vec<std.json.Value> = []
+    let is_first_call = true
+    for b in m.content {
+        let o = omp.core.Obj.new()
+        match b {
+            .Text { text, carry } => {
+                if text.trim().is_empty() { continue }
+                o.text("text", text)
+                if is_own { o.text_opt("thoughtSignature", google_signature(carried_text(carry, "textSignature"))) }
+            },
+            .Thinking { text, signature, .. } => {
+                let kept: Option<str> = if is_own { google_signature(signature) } else { .None }
+                if text.trim().is_empty() && kept is .None { continue }
+                // Its own thinking goes back as a thought even unsigned: as visible text it would leak into later answers.
+                if is_own { o.flag("thought", true) }
+                o.text("text", text)
+                o.text_opt("thoughtSignature", kept)
+            },
+            .Call(call) => {
+                let f = omp.core.Obj.new()
+                f.text("name", call.name)
+                f.put("args", call.arguments.clone())
+                if google_compat(model, "supportsFunctionPartId") { f.text("id", call.id) }
+                o.put("functionCall", omp.core.Obj.done(move f))
+                let kept: Option<str> = if is_own { google_signature(carried_text(call.carry, "thoughtSignature")) } else { .None }
+                // Gemini 3 refuses an unsigned call: the Gemini API any, Vertex the first of a turn.
+                let must_sign = google_compat(model, "requiresSkipThoughtSignature")
+                    || (is_first_call && google_compat(model, "requiresSkipThoughtSignatureOnFirstFunctionCall"))
+                if kept is .None && must_sign {
+                    kept = .Some(if google_compat(model, "base64SkipThoughtSignature") { std.enc.base64_str(std.bytes.of_str(SKIP_SIGNATURE), .Standard) } else { SKIP_SIGNATURE.clone() })
+                }
+                o.text_opt("thoughtSignature", kept)
+                is_first_call = false
+                t.calls.push((call.id.clone(), call.name.clone()))
+            },
+            _ => continue,
+        }
+        parts.push(omp.core.Obj.done(move o))
+    }
+    t.add("model", parts)
+}
+
+priv fn carried_text(carry: Vec<(str, std.json.Value)>, key: str) -> Option<str> {
+    match omp.core.field(carry, key) { .Some(.Str(s)) => .Some(s.clone()), _ => .None }
+}
+
+priv fn GoogleTurns.result(mut t: GoogleTurns, model: omp.core.Model, m: omp.core.Message) {
+    let media = google_media(model, m.content)
+    let text = std.text.join(media.texts, "\n")
+    if media.has_omitted_images { text = if text.is_empty() { NO_VISION.clone() } else { "$text\n$NO_VISION" } }
+    if text.is_empty() { text = if !media.images.is_empty() { "(see attached image)" } else if !media.clips.is_empty() { "(see attached media)" } else { "" } }
+    let order = t.order(m.call_id)
+    let is_nested = google_compat(model, "multimodalFunctionResponse")
+    let r = omp.core.Obj.new()
+    r.text("name", match order { .Some(i) => t.calls[i].1.clone(), .None => m.tool.clone() })
+    r.put("response", google_wrap(if m.is_error { "error" } else { "output" }, .Str(text)))
+    if is_nested && !media.images.is_empty() { r.list("parts", media.images.clone()) }
+    if google_compat(model, "supportsFunctionPartId") { r.text("id", m.call_id) }
+    let part = GooglePart { value: google_wrap("functionResponse", omp.core.Obj.done(move r)), order }
+    // All results of one model turn share one user turn.
+    let last = t.turns.len()
+    if last > 0 && t.turns[last - 1].is_results { t.turns[last - 1].parts.push(part) } else {
+        t.turns.push(GoogleTurn { role: "user", parts: [part], is_results: true })
+    }
+    if !is_nested { t.later("Tool result image:", media.images, order) }
+    t.later("Tool result media:", media.clips, order)
+}
+
+priv fn GoogleTurns.later(mut t: GoogleTurns, title: str, media: Vec<std.json.Value>, order: Option<u64>) {
+    if media.is_empty() { return }
+    let group: Vec<std.json.Value> = [google_text(title)]
+    for x in media { group.push(x.clone()) }
+    t.late.push(GooglePart { value: omp.core.list(group), order })
+}
+
+/// Gemini's `contents`.
+pub fn google_contents(model: omp.core.Model, messages: Vec<omp.core.Message>) -> std.json.Value {
+    let t = GoogleTurns {}
+    for m in messages {
+        if m.role != .ToolResult { t.flush() }
+        match m.role {
+            .User | .Developer => {
+                let media = google_media(model, m.content)
+                if media.has_omitted_images { media.parts.push(google_text(NO_VISION)) }
+                t.add("user", media.parts)
+            },
+            .Assistant => t.assistant(model, m),
+            .ToolResult => t.result(model, m),
+            _ => {},
+        }
+    }
+    t.flush()
+    let out: Vec<std.json.Value> = []
+    for turn in t.turns {
+        let o = omp.core.Obj.new()
+        o.text("role", turn.role)
+        o.list("parts", in_call_order(turn.parts).map({ p => p.value.clone() }))
+        out.push(omp.core.Obj.done(move o))
+    }
+    omp.core.list(out)
+}
+
+priv fn google_effort_budget(e: omp.core.Effort) -> i64 {
+    match e { .Minimal => 1024, .Low => 4096, .Medium => 8192, .High => 16_384, .XHigh => 24_575, .Max => 32_768 }
+}
+
+/// The thinking level or budget for the effort of this request, with the output cap that leaves room for it.
+pub fn google_thinking(req: omp.core.ModelRequest) -> GoogleThinking {
+    let model = req.model
+    let base: Option<u64> = if req.max_tokens is .Some(n) { .Some(n) } else if model.max_tokens > 0 { .Some(model.max_tokens) } else { .None }
+    let thinking = omp.core.at(model.raw, "thinking") ?? .Null
+    let mode = omp.core.text_or(thinking, "mode", "")
+    let suppresses = omp.core.flag_at(thinking, "suppressWhenOff") ?? false
+    let off = GoogleThinking { max_tokens: base }
+    if model.reasoning && mode == "budget" && (suppresses || !(omp.core.flag_at(thinking, "requiresEffort") ?? false)) { off.budget = .Some(0) }
+    if model.reasoning && mode == "google-level" && suppresses { off.level = .Some("MINIMAL") }
+    let .Some(effort) = req.effort else { return off }
+    if !model.reasoning || req.no_reasoning { return off }
+    let custom = budget_for(omp.core.field(req.options, "thinkingBudgets") ?? .Null, effort)
+    let catalog = budget_for(omp.core.at(thinking, "effortBudgets") ?? .Null, effort)
+    let headroom = if (custom ?? 0) > 0 { custom ?? 0 } else if (catalog ?? 0) > 0 { catalog ?? 0 } else { google_effort_budget(effort) }
+    let room: Option<u64> = match base {
+        .Some(n) => .Some(if model.max_tokens > 0 { std.num.min(n + headroom.to_u64(), model.max_tokens) } else { n + headroom.to_u64() }),
+        .None => .None,
+    }
+    if mode == "google-level" { return GoogleThinking { enabled: true, level: .Some(google_level(thinking, effort)), max_tokens: room } }
+    let budget = custom ?? (catalog ?? -1)
+    if room is .Some(cap) {
+        if budget > 0 && cap.to_i64() <= budget {
+            budget = cap.to_i64() - GOOGLE_MIN_OUTPUT
+            if budget <= 0 { return off }
+        }
+    }
+    GoogleThinking { enabled: true, budget: .Some(budget), max_tokens: room }
+}
+
+priv fn budget_for(table: std.json.Value, effort: omp.core.Effort) -> Option<i64> {
+    match omp.core.at(table, effort.name()) { .Some(v) => v.as_i64(), .None => .None }
+}
+
+priv fn google_level(thinking: std.json.Value, effort: omp.core.Effort) -> str {
+    match effort {
+        .Minimal => {
+            let routes = omp.core.at(thinking, "effortRouting") ?? .Null
+            let lowest = omp.core.text_at(routes, "minimal")
+            if lowest is .Some(_) && lowest == omp.core.text_at(routes, "low") { "LOW" } else { "MINIMAL" }
+        },
+        .Low => "LOW",
+        .Medium => "MEDIUM",
+        .High | .Max => "HIGH",
+        .XHigh => "xhigh",
+    }
+}
+
+priv fn google_allows(model: omp.core.Model, name: str) -> bool {
+    let compat = omp.core.at(model.raw, "compat") ?? .Null
+    if omp.core.flag_at(compat, "supportsSamplingParams") == .Some(false) { return false }
+    let allowed = omp.core.at(compat, "samplingParameters") ?? .Null
+    !(allowed is .List { .. }) || has_text(omp.core.items_at(compat, "samplingParameters"), name)
+}
+
+priv fn google_generation(req: omp.core.ModelRequest) -> omp.core.Obj {
+    let thinking = google_thinking(req)
+    let gen = omp.core.Obj.new()
+    if req.temperature is .Some(t) { if google_allows(req.model, "temperature") { gen.float("temperature", t) } }
+    if thinking.max_tokens is .Some(n) { gen.uint("maxOutputTokens", n) }
+    if req.top_p is .Some(p) { if google_allows(req.model, "top_p") { gen.float("topP", p) } }
+    if omp.core.field(req.options, "topK") is .Some(k) { if google_allows(req.model, "top_k") { gen.put("topK", k) } }
+    if omp.core.field(req.options, "presencePenalty") is .Some(p) {
+        if omp.core.flag_at(omp.core.at(req.model.raw, "compat") ?? .Null, "supportsSamplingParams") != .Some(false) { gen.put("presencePenalty", p) }
+    }
+    if req.model.reasoning && (thinking.enabled || thinking.level is .Some(_) || thinking.budget is .Some(_)) {
+        let hidden = omp.core.field(req.options, "hideThinkingSummary") is .Some(.Bool(true))
+        let t = omp.core.Obj.new()
+        t.flag("includeThoughts", thinking.enabled && !hidden)
+        match (thinking.level, thinking.budget) {
+            (.Some(level), _) => t.text("thinkingLevel", level),
+            (_, .Some(n)) => t.int("thinkingBudget", n),
+            _ => {},
+        }
+        gen.put("thinkingConfig", omp.core.Obj.done(move t))
+    }
+    gen
+}
+
+/// `functionCallingConfig`, or nothing when the default is meant.
+priv fn google_calling(req: omp.core.ModelRequest) -> Option<std.json.Value> {
+    let o = omp.core.Obj.new()
+    let mode = if req.force_tool is .Some(_) { "ANY" } else { match req.tool_choice { .Auto => "", .None => "NONE", .Required => "ANY" } }
+    if !mode.is_empty() { o.text("mode", mode) }
+    if req.force_tool is .Some(name) { o.list("allowedFunctionNames", [std.json.Value.Str(name.clone())]) }
+    let streams = omp.core.field(req.options, "streamFunctionCallArguments") is .Some(.Bool(true)) && google_compat(req.model, "streamFunctionCallArguments") && mode != "NONE"
+    if streams { o.flag("streamFunctionCallArguments", true) }
+    if mode.is_empty() && !streams { .None } else { .Some(omp.core.Obj.done(move o)) }
+}
+
+/// The whole body. Fails with upstream's words when `cachedContent` meets fields it excludes.
+pub fn google_body(req: omp.core.ModelRequest, messages: Vec<omp.core.Message>, schemas: Vec<std.json.Value>) -> Result<omp.core.Obj, str> {
+    let body = omp.core.Obj.new()
+    body.put("contents", google_contents(req.model, messages))
+    let clash: Vec<str> = []
+    let system: Vec<std.json.Value> = []
+    for s in req.system { if !s.trim().is_empty() { system.push(google_text(s)) } }
+    if !system.is_empty() {
+        body.put("systemInstruction", google_wrap("parts", omp.core.list(system)))
+        clash.push("systemInstruction")
+    }
+    if !req.tools.is_empty() {
+        let tools: Vec<std.json.Value> = []
+        for i in 0..req.tools.len() {
+            let o = omp.core.Obj.new()
+            o.text("name", req.tools[i].name)
+            o.text("description", req.tools[i].description)
+            o.put("parametersJsonSchema", schemas[i].clone())
+            tools.push(omp.core.Obj.done(move o))
+        }
+        body.list("tools", [google_wrap("functionDeclarations", omp.core.list(tools))])
+        clash.push("tools")
+        if google_calling(req) is .Some(calling) {
+            body.put("toolConfig", google_wrap("functionCallingConfig", calling))
+            clash.push("toolConfig")
+        }
+    }
+    if omp.core.field(req.options, "cachedContent") is .Some(.Str(name)) {
+        if name.trim().is_empty() { return .Err("cachedContent must not be blank") }
+        if !clash.is_empty() { return .Err("cachedContent cannot be combined with request-level ${std.text.join(clash, ", ")}") }
+        body.text("cachedContent", name)
+    }
+    if req.model.provider == "google" { if req.service_tier is .Some(tier) { if tier == "flex" || tier == "priority" { body.text("serviceTier", tier) } } }
+    let gen = omp.core.Obj.done(google_generation(req))
+    if gen.encode() != "{}" { body.put("generationConfig", gen) }
+    .Ok(body)
+}
