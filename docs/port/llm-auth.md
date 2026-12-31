@@ -1,6 +1,6 @@
 # LLM auth
 
-Everything that turns "a model on provider X" into a usable secret: 123 declarative provider policies (login order, API-key, OAuth, device-code and refresh recipes), a SQLite credential store in `agent.db`, account selection across several logins with rate-limit blocks and retries, per-account usage limits and saved rate-limit resets, an auth broker (one machine holds the refresh tokens), an auth gateway (an HTTP proxy that signs other clients' requests), decision-model helpers in `judgment/`, and the CLI and slash commands over all of it.
+Everything that turns "a model on provider X" into a usable secret: 122 declarative provider policies (login order, API-key, OAuth, device-code and refresh recipes), a SQLite credential store in `agent.db`, account selection across several logins with rate-limit blocks and retries, per-account usage limits and saved rate-limit resets, an auth broker (one machine holds the refresh tokens), an auth gateway (an HTTP proxy that signs other clients' requests), decision-model helpers in `judgment/`, and the CLI and slash commands over all of it.
 The model layer asks `AuthStorage` for a key per (provider, session, model); storage picks an account, refreshes it if needed, and the retry wrapper reports failures back so the next attempt refreshes or rotates.
 A port must first get right: the provider policy files read verbatim, the `agent.db` schema and credential identity rules (existing users' logins must keep working), single-flight refresh that never loses a rotated refresh token, and the retry/rotate order.
 
@@ -14,6 +14,32 @@ A port must first get right: the provider policy files read verbatim, the `agent
 - **Retry keys**: `retry.enabled` true, `maxRetries` 10, `baseDelayMs` 500, `maxDelayMs` 300000, `waitForUsageReset` false, `modelFallback` true, `fallbackOn` "any", `rateLimitWalksChain` false, `usageAwareFallback` false, `usageReservePolicy` "confirm", `fallbackChains` {}, `fallbackRevertPolicy` "cooldown-expiry".
 - **Reset keys**: `codexResets.{autoRedeem5h,autoRedeemWeekly}`, `claudeResets.{autoRedeem5h,autoRedeemWeekly,autoRedeemFable}` = `unset|yes|no` (default unset); `*.minBlockedMinutes` 60, `*.keepCredits` 0, `*.salvageHorizonHours` 12, `codexResets.expirySalvage` true.
 - **Other env**: `OMP_AUTH_BROKER_ACCOUNT_POOL_FILE`, `OMP_AUTH_BROKER_CALLBACK_PORT`, `OMP_AUTH_BROKER_SNAPSHOT_TTL_MS`, `PI_AUTH_NO_BORROW`.
+
+## Reuse
+
+Blood packages (`$S/blood`):
+- `pkg/http`: client, server, router, `sse.blood`/`sse_writer.blood`, `websocket.blood`, `form.blood`, `tls_service.blood` (callback server, broker, gateway, tunnel).
+- `pkg/bsqlite` (and `pkg/sql`): `agent.db`.
+- `pkg/jwt`: reading token claims (`types.blood`, `verify.blood`); `pkg/yaml` for config files.
+- `std/crypto`: `sha256.blood` (PKCE, token digests), `aes_gcm.blood` + `hkdf.blood` (snapshot cache, credential cipher), `redacted.blood`/`secret.blood`; `std/enc` base64, hex, percent; `std/url`; `std/json`; `std/rand.blood`.
+- No KDL reader was found in `pkg`, `std` or the sister port: the provider policy files need a small parser (or a build-time conversion that keeps the files verbatim).
+
+Sister port (`packages/`, copy and rename; none of it covers omp's policies, broker or gateway as such):
+- `llm/credential_browser.blood` (browser sign-in with loopback callback and PKCE), `llm/credential_device.blood` (device code), `llm/credential_grant.blood` and `llm/credential_renew.blood` (when and how to refresh).
+- `llm/credential.blood` (locked auth-file replace), `llm/credential_pool.blood` (several keys per provider), `llm/credential_sources.blood` and `llm/credential_command.blood` (env and command keys), `llm/credential_status.blood`, `llm/credential_codex.blood`.
+- `llm/usage_limits.blood` (rate-limit headers), `llm/usage_account.blood`, `llm/usage.blood`, `llm/retry_tokens.blood`.
+- `cli/oauth.blood`, `cli/auth.blood`, `cli/credential_sources.blood` (CLI shape), `mcp/oauth.blood` (discovery, token and refresh calls).
+
+## Assets
+
+Copy verbatim (paths below `packages/`):
+- `catalog/src/compat/rules/auth/*.kdl`: 123 files (122 providers and `_order.kdl`), 71,137 bytes.
+- `ai/src/registry/oauth/oauth.html` (callback page), 8,919 bytes.
+- `ai/src/registry/oauth/prompts/kiro-login-method.md` 150 bytes, `kiro-profile-select.md` 108 bytes.
+- `ai/src/judgment/text-judge.md` 1,525, `text-judge-state.md` 540, `text-judge-retry.md` 168, `openai-decisions-predicate.md` 114 bytes.
+- `ai/src/prompts/judge/systemone.json` 68 bytes (used to validate a System One key).
+
+Tables that live in code and must be carried over as data: usage provider list and ranking strategies (`ai/src/usage.ts`, `ai/src/auth/`), Codex plan tokens (`ai/src/usage/openai-codex.ts:866`), per-wire judgment image limits (`ai/src/judgment/systemone.ts`, `openai-decisions.ts`, `google-decisions.ts`). Client ids, endpoints and headers are in the KDL files and the files cited by each row.
 
 ## Rows
 
@@ -457,3 +483,30 @@ A port must first get right: the provider policy files read verbatim, the `agent
 - [ ] AUTH-352 (P3) Ids not matching [A-Za-z0-9_-]{1,64} are remapped to portable keys and back for wires that require it packages/ai/src/judgment/systemone.ts:1
 - [ ] AUTH-353 (P3) Workers AI takes the account id from the credential or CLOUDFLARE_ACCOUNT_ID, else errors telling to log in again packages/ai/src/judgment/systemone.ts:1
 - [ ] AUTH-354 (P3) Each judgment attempt in callers is bounded by judgment.attemptTimeoutMs (3000) packages/coding-agent/src/config/model-settings.ts:216
+
+### Provider registry: remaining key providers
+
+- [ ] AUTH-355 (P2) Models-endpoint validated key logins work for abliteration, aiand, arkanecloud, baseten, chutes, gmi-cloud, helmcode, modular, nanogpt, refuseless, sakana, sambanova, siliconflow(-cn), singularityapi-dev/-tech, stepfun-cn, stepfun-plan(-cn), together, verda, wafer-serverless and zenmux, each with its KDL auth URL, instructions, prompt and placeholder packages/catalog/src/compat/rules/auth/together.kdl:1
+- [ ] AUTH-356 (P2) Chat-completion validated key logins work for cerebras, deepinfra, firepass, huggingface, novita, qwen-portal, xiaomi-token-plan-{ams,cn,sgp} and zhipu-coding-plan with the model named in each KDL file packages/catalog/src/compat/rules/auth/cerebras.kdl:1
+- [ ] AUTH-357 (P2) The callback server answers the browser with the embedded oauth.html success or error page packages/ai/src/registry/oauth/oauth.html:1
+- [ ] AUTH-358 (P3) apple needs no login or key entry: its policy file declares neither packages/catalog/src/compat/rules/auth/apple.kdl:1
+
+### TUI sign-in and account dialogs
+
+- [ ] AUTH-359 (P1) Choosing a provider in the TUI shows `Starting sign-in: <name>…` and a dialog with URL, instructions, prompts and progress; cancelling it rejects pending prompts and returns to the composer silently packages/coding-agent/src/modes/controllers/selector-controller.ts:2573
+- [ ] AUTH-360 (P1) Paste-capable providers show `If sign-in didn’t finish, paste the address from your browser (or the code it shows), then press <enter>:` packages/coding-agent/src/modes/controllers/selector-controller.ts:2608
+- [ ] AUTH-361 (P1) After sign-in the models refresh, status line and editor border update, and the transcript shows `Successfully logged in to <p> as <who>`, follow-ups and `Credentials saved to <store>`; errors show `Login failed: …` packages/coding-agent/src/modes/controllers/selector-controller.ts:2628
+- [ ] AUTH-362 (P1) Logout lists each stored account (API key #id, OAuth identity with org, account, project, `oauth #id`, active marker) and reports `Successfully logged out <label> from <p>` and `Credential removed from <store>` packages/coding-agent/src/slash-commands/helpers/logout.ts:1
+- [ ] AUTH-363 (P2) Providers with a manage URL show `Connected` accounts and offer sign out on this device (`Signed out <label> on this device`) or disconnect (`Disconnected <label> from <p>`); a failed remote revoke prints where to finish packages/coding-agent/src/modes/controllers/selector-controller.ts:2675
+- [ ] AUTH-364 (P2) Logout with nothing stored says `Logout skipped: no stored credentials for <p>. Current auth comes from <source>; remove that source to log out.`; no stored logins at all says `No stored provider credentials to log out. Remove env or config auth at its source.` packages/coding-agent/src/modes/controllers/selector-controller.ts:2725
+- [ ] AUTH-365 (P2) Pinning refuses while streaming (`Cannot pin an account while the session is streaming.`), needs a model, lists accounts (`OAuth credential #id` fallback) and confirms `Pinned <label> to this session for <p>.` packages/coding-agent/src/modes/controllers/selector-controller.ts:2815
+- [ ] AUTH-366 (P2) The TUI saved-reset selector says `No provider accounts found. Use /login to add one.`, `No saved rate-limit resets available to spend right now.` or `… some accounts couldn't be reached (try /login).` and shows `Spending 1 saved reset for <label> (<provider>)…` packages/coding-agent/src/modes/controllers/selector-controller.ts:2883
+
+## Gaps
+
+- Upstream's tests were not read systematically, and nothing was run (`bin/old` or otherwise): every row comes from reading code.
+- Usage adapters (`ai/src/usage/*.ts`): mostly read for endpoints, limit ids, labels and guards; payload parsing rules are not spelled out per provider.
+- Read only in part, mostly comments, constants and error sites: `auth-broker/remote-store.ts`, `auth-gateway/{server,tunnel,stdio,session-state,clients}.ts`, `auth-gateway/routes/`, `cli/{usage-cli,auth-broker-cli,auth-gateway-cli}.ts`.
+- Not read: `cli/auth-service-extensions.ts`; the TUI component files for the login dialog, logout, pin and reset selectors and the setup wizard's sign-in step; the gateway's wire-format parsers in `ai/src/providers/` (outside this area).
+- Line numbers ending `:1` name the file only, and some others are approximate.
+- The coding-agent's own `judgment/` (role selection, cache) is not covered; only `packages/ai/src/judgment`.
