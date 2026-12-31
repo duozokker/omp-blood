@@ -1,0 +1,221 @@
+namespace omp.llm.wire
+
+priv fn claude_on_aws(id: str, raw: str) -> omp.core.Model fails { std.json.Bad } {
+    omp.core.Model {
+        id: id.clone(), name: id.clone(), api: "bedrock-converse-stream", provider: "amazon-bedrock", reasoning: true, max_tokens: 64_000
+        base_url: "https://bedrock-runtime.us-east-1.amazonaws.com", raw: std.json.Value.parse(raw)?
+    }
+}
+
+/// The body for this request without credentials, as JSON text.
+priv fn body_of(req: omp.core.ModelRequest) -> str needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    let messages = omp.llm.replayable(req, { id => omp.llm.plain_call_id(id) })
+    converse_body(req, messages, req.tools.map({ t => t.parameters.clone() }), false)?.body.encode()
+}
+
+priv fn echo_tool() -> omp.core.ToolSpec { omp.core.ToolSpec { name: "echo", description: "Echo text", parameters: .Null } }
+
+test "converse: cache points go to the last user turn first, then to the system prompt" {
+    provide { std.sys.Clock.Fixed } {
+        for (most, is_long, turn, system) in [(2u64, false, true, true), (1u64, true, true, false), (0u64, true, false, false)] {
+            let m = claude_on_aws("c", "{\"compat\":{\"promptCacheMode\":\"explicit\",\"promptCacheMaximumCheckpoints\":$most,\"supportsLongPromptCacheRetention\":true}}")?
+            let req = ask(m)
+            req.system = ["Be brief."]
+            if is_long { req.cache = "long" }
+            let point = if is_long { r#",{"cachePoint":{"type":"default","ttl":"1h"}}"# } else { r#",{"cachePoint":{"type":"default"}}"# }
+            let body = body_of(req)?
+            assert body.starts_with("{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"hi\"}${if turn { point } else { "" }}]}],\"system\":[{\"text\":\"Be brief.\"}${if system { point } else { "" }}],\"inferenceConfig\"")
+        }
+    }
+}
+
+test "converse: how much a model shall think" {
+    provide { std.sys.Clock.Fixed } {
+        let rows: Vec<(str, str)> = [
+            (r#"{"thinking":{"mode":"anthropic-adaptive","supportsDisplay":true}}"#, r#""inferenceConfig":{"maxTokens":5096},"additionalModelRequestFields":{"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"low"}}}"#)
+            (r#"{"thinking":{"mode":"effort"},"compat":{"supportsReasoningSummary":true}}"#, r#""inferenceConfig":{"maxTokens":3048},"additionalModelRequestFields":{"reasoning":{"effort":"low","summary":"auto"}}}"#)
+            (r#"{"thinking":{"mode":"budget"}}"#, r#""inferenceConfig":{"maxTokens":3048},"additionalModelRequestFields":{"thinking":{"type":"enabled","budget_tokens":2048,"display":"summarized"}}}"#)
+        ]
+        for (raw, tail) in rows {
+            let req = ask(claude_on_aws("c", raw)?)
+            req.effort = .Some(.Low)
+            req.max_tokens = .Some(3048)
+            assert body_of(req)?.ends_with(tail)
+        }
+        let off = ask(claude_on_aws("c", r#"{"compat":{"disabledThinking":"disabled"}}"#)?)
+        assert body_of(off)?.ends_with(r#""additionalModelRequestFields":{"thinking":{"type":"disabled"},"output_config":{"effort":"low"}}}"#)
+        let cannot = ask(claude_on_aws("c", r#"{"thinking":{"mode":"effort","efforts":["high"]}}"#)?)
+        cannot.effort = .Some(.Low)
+        match (try body_of(cannot)) { .Ok(_) => assert false, .Err(t) => assert t.message == "Thinking effort low is not supported by amazon-bedrock/c. Supported efforts: high" }
+    }
+}
+
+test "converse: a forced tool and thinking exclude each other" {
+    provide { std.sys.Clock.Fixed } {
+        for (raw, choice, thinks) in [
+            (r#"{"thinking":{"mode":"anthropic-adaptive"},"compat":{"supportsForcedToolChoice":false}}"#, r#""toolChoice":{"auto":{}}"#, true)
+            (r#"{"thinking":{"mode":"anthropic-adaptive"}}"#, r#""toolChoice":{"any":{}}"#, false)
+            (r#"{"thinking":{"mode":"anthropic-adaptive","prefixBinding":true},"compat":{"supportsThinkingBindingControls":true}}"#, r#""toolChoice":{"auto":{}}"#, true)
+        ] {
+            let req = ask(claude_on_aws("c", raw)?)
+            req.tools = [echo_tool()]
+            req.tool_choice = .Required
+            req.effort = .Some(.Low)
+            let body = body_of(req)?
+            assert body.contains(choice) && body.contains("\"adaptive\"") == thinks
+            assert body.contains(r#""block_binding":{"prefix_mismatch_behavior":"drop_block"}}"#) == raw.contains("prefixBinding")
+        }
+    }
+}
+
+test "converse: results of a turn share a message, failed ones keep only text inside" {
+    provide { std.sys.Clock.Fixed } {
+        let req = ask(claude_on_aws("c", "{}")?)
+        let call = omp.core.ToolCall { id: "a|1", name: "echo", arguments: empty_object() }
+        let other = omp.core.ToolCall { id: "b", name: "echo", arguments: empty_object() }
+        let said = omp.core.Message { role: .Assistant, api: "bedrock-converse-stream", provider: "amazon-bedrock", model: "c", stop: .ToolUse, content: [.Call { call: call.clone() }, .Call { call: other.clone() }] }
+        let failed = omp.core.Message.tool_result(call, "no", true, 1)
+        failed.content.push(.Image { data: "AA==", mime: "image/png", carry: [] })
+        req.messages = [omp.core.Message.user("go", 1), said, failed, omp.core.Message.tool_result(other, "yes", false, 1)]
+        req.tool_choice = .None
+        let body = body_of(req)?
+        assert body.contains(r#"{"role":"user","content":[{"toolResult":{"toolUseId":"a_1","content":[{"text":"no"},{"text":"(see attached image)"}],"status":"error"}},{"toolResult":{"toolUseId":"b","content":[{"text":"yes"}],"status":"success"}},{"image":{"source":{"bytes":"AA=="},"format":"png"}}]}"#)
+        // Calls in the history need some tool to be offered.
+        assert body.contains(r#""toolConfig":{"tools":[{"toolSpec":{"name":"__no_tools__""#)
+    }
+}
+
+test "converse: encrypted reasoning replays alone, unsigned thinking as text" {
+    provide { std.sys.Clock.Fixed } {
+        let req = ask(claude_on_aws("c", "{}")?)
+        let said = omp.core.Message { role: .Assistant, api: "bedrock-converse-stream", provider: "amazon-bedrock", model: "c" }
+        said.content = [
+            .Thinking { text: "Summary", signature: .None, carry: [("summary", std.json.Value.Bool(true))] }
+            .Other { value: std.json.Value.parse(r#"{"type":"redactedThinking","data":"ZW5j"}"#)? }
+            omp.core.Block.text("391")
+        ]
+        req.messages = [omp.core.Message.user("a", 1), said, omp.core.Message.user("b", 2)]
+        assert body_of(req)?.contains(r#"{"role":"assistant","content":[{"reasoningContent":{"redactedContent":"ZW5j"}},{"text":"391"}]}"#)
+        let signed = omp.core.Message { role: .Assistant, api: "bedrock-converse-stream", provider: "amazon-bedrock", model: "c", content: [.Thinking { text: "T", signature: .Some("s"), carry: [] }, omp.core.Block.text("x")] }
+        req.messages = [omp.core.Message.user("a", 1), signed, omp.core.Message.user("b", 2)]
+        let body = body_of(req)?
+        assert body.contains(r#"{"reasoningContent":{"reasoningText":{"text":"T","signature":"s"}}}"#)
+        assert !without_reasoning(std.json.Value.parse(body)?).encode().contains("reasoningContent")
+    }
+}
+
+test "converse: tags Bedrock would refuse are left out" {
+    provide { std.sys.Clock.Fixed } {
+        let req = ask(claude_on_aws("c", r#"{"requestMetadata":{"team":"a","bad!":"x"},"guardrailIdentifier":"g1"}"#)?)
+        req.options = [("requestMetadata", std.json.Value.parse(r#"{"team":"b","n":1}"#)?)]
+        let body = body_of(req)?
+        assert body.contains(r#""requestMetadata":{"team":"b"}"#) && body.contains(r#""guardrailConfig":{"guardrailIdentifier":"g1","guardrailVersion":"DRAFT"}"#)
+    }
+}
+
+test "converse: which zone serves a model" {
+    let aws = "https://bedrock-runtime.eu-west-3.amazonaws.com"
+    for (id, base, ambient, zone) in [
+        ("eu.anthropic.claude", aws.clone(), "us-east-1", "eu-west-1"), ("eu.anthropic.claude", aws.clone(), "eu-central-1", "eu-central-1")
+        ("us-gov.x", aws.clone(), "us-east-1", "us-gov-west-1"), ("anthropic.claude", aws.clone(), "", "eu-west-3"), ("anthropic.claude", aws.clone(), "sa-east-1", "sa-east-1")
+        ("global.anthropic.claude", "https://gateway.test", "", "us-east-1"), ("arn:aws:bedrock:ap-south-1:1:inference-profile/x", aws.clone(), "us-east-1", "ap-south-1")
+    ] {
+        let req = ask(gemini_flash(id))
+        req.model.base_url = base.clone()
+        assert converse_zone(req, ambient) == zone
+    }
+    let req = ask(gemini_flash("a:b"))
+    req.model.base_url = aws
+    assert converse_url(converse_target(req, "us-west-2")) == "https://bedrock-runtime.us-west-2.amazonaws.com/model/a%3Ab/converse-stream"
+    req.model.base_url = "https://gateway.test/bedrock/?key=1"
+    assert converse_url(converse_target(req, "us-west-2")) == "https://gateway.test/bedrock/model/a%3Ab/converse-stream?key=1"
+}
+
+/// Frames of events, one `name json` per line.
+priv fn events_of(lines: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for line in lines.lines() {
+        let .Ok(p) = try line.trim().split_once(" ") else { continue }
+        let kind = if p.before.ends_with("Exception") { ("exception", ":exception-type") } else { ("event", ":event-type") }
+        out.push_bytes(aws_frame([(":message-type", kind.0), (kind.1, p.before.clone())], p.after).view_of())
+    }
+    out
+}
+
+/// Sends one request with a bearer token, or with dummy keys when there is none.
+priv fn ask_bedrock(req: omp.core.ModelRequest, replies: Vec<(u16, Vec<u8>)>) -> Asked
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, http.ClientStubCtrl }
+    fails { NotFound }
+{
+    let script = script_of_bytes(replies.clone())
+    defer script.release_mutex()
+    let keys = AwsKeyCache.shared()
+    defer keys.release_mutex()
+    let vars: Vec<(str, str)> = [("AWS_BEDROCK_SKIP_AUTH", "1"), ("HOME", "/nowhere")]
+    let map = std.sys.EnvMap.from_in(.Exact, vars.view_of()) ?? fail NotFound {}
+    http.ClientStubCtrl.clear_requests()
+    provide { std.sys.Env.Fixed(move map), InTurn(script) } {
+        let env = AwsEnv.read()
+        let seen: Vec<str> = []
+        let reply = bedrock_stream(omp.llm.LlmConfig {}, env, keys, req, { e =>
+            seen.push(event_word(e))
+            true
+        })
+        asked(reply, seen)
+    }
+}
+
+test "converse: an answer with both kinds of reasoning, text and a call" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+            let answer = events_of(r#"
+                messageStart {"role":"assistant"}
+                contentBlockDelta {"contentBlockIndex":0,"delta":{"reasoningContent":{"text":"Check"}}}
+                contentBlockDelta {"contentBlockIndex":0,"delta":{"reasoningContent":{"redactedContent":"Zmlyc3Q="}}}
+                contentBlockDelta {"contentBlockIndex":0,"delta":{"reasoningContent":{"redactedContent":"LXNlY29uZA=="}}}
+                contentBlockDelta {"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"sig"}}}
+                contentBlockStop {"contentBlockIndex":0}
+                contentBlockDelta {"contentBlockIndex":1,"delta":{"text":"391"}}
+                contentBlockStop {"contentBlockIndex":1}
+                contentBlockStart {"contentBlockIndex":2,"start":{"toolUse":{"toolUseId":"t.1","name":"echo"}}}
+                contentBlockDelta {"contentBlockIndex":2,"delta":{"toolUse":{"input":"{\"t\":1}"}}}
+                contentBlockStop {"contentBlockIndex":2}
+                messageStop {"stopReason":"tool_use","additionalModelResponseFields":{"input_transformations":[{"path":"x"}]}}
+                metadata {"usage":{"inputTokens":3,"outputTokens":4,"cacheReadInputTokens":5,"totalTokens":12}}
+            "#)
+            let a = ask_bedrock(ask(claude_on_aws("us.c", "{}")?), [(200, answer.clone())])?
+            assert a.reply.failure is .None && a.reply.message.stop == .ToolUse
+            assert blocks_of(a.reply.message) == r#"think:Check/sig|{"type":"redactedThinking","data":"Zmlyc3Qtc2Vjb25k"}|text:391|call:echo{"t":1}"#
+            assert a.seen == r#"start|think0|Check|end|text2|391|end|call echo|{"t":1}|={"t":1}"#
+            assert a.reply.message.calls()[0].id == "t_1" && a.reply.message.usage.total == 12
+            assert a.reply.message.extra("inputTransformations") is .Some(_)
+            assert header_of(0, "authorization") == "Bearer k" && header_of(0, "user-agent").starts_with("omp/")
+            // Without a token the request is signed.
+            let signed = ask(claude_on_aws("us.c", "{}")?)
+            signed.credential = .None
+            signed.headers = [("X-Trace", "1"), ("X-Amz-Date", "forged")]
+            let b = ask_bedrock(signed, [(200, answer.clone())])?
+            assert b.reply.failure is .None
+            assert header_of(0, "authorization").contains("/us-east-1/bedrock/aws4_request, SignedHeaders=accept;content-type;host;x-amz-content-sha256;x-amz-date;x-trace, Signature=")
+        }
+    }
+}
+
+test "converse: what ends an answer badly" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+            let req = ask(claude_on_aws("us.c", "{}")?)
+            let cut = ask_bedrock(req, [(200, events_of("messageStart {\"role\":\"assistant\"}\ncontentBlockDelta {\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"redactedContent\":\"Zmlyc3Q=\"}}}"))])?
+            assert (cut.reply.message.error ?? "").contains("(messageStop)") && cut.reply.message.content.is_empty()
+            let busy = ask_bedrock(req, [(200, events_of("throttlingException {\"message\":\"Too many requests\"}"))])?
+            assert busy.reply.message.error == .Some("throttlingException: Too many requests")
+            assert busy.reply.failure is .Some(f) && f.kind == .RateLimit && f.status == 429 && !f.final
+            let blocked = ask_bedrock(req, [(200, events_of("messageStart {\"role\":\"assistant\"}\nmessageStop {\"stopReason\":\"guardrail_intervened\"}"))])?
+            assert blocked.reply.message.error == .Some("Response blocked by Amazon Bedrock guardrail (stop reason: guardrail_intervened).")
+            let denied = ask_bedrock(req, [(403, std.bytes.of_str(r#"{"message":"no access"}"#))])?
+            assert denied.urls.len() == 1 && (denied.reply.message.error ?? "").starts_with("Bedrock HTTP 403: no access")
+            let late = ask_bedrock(req, [(503, []), (200, events_of("messageStart {\"role\":\"assistant\"}\nmessageStop {\"stopReason\":\"end_turn\"}"))])?
+            assert late.urls.len() == 2 && late.reply.failure is .None
+        }
+    }
+}

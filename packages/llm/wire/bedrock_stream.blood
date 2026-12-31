@@ -1,0 +1,173 @@
+/// Reads the events of `ConverseStream` into an answer.
+namespace omp.llm.wire
+
+/// Where the content of one `contentBlockIndex` lies. Readable and encrypted reasoning may share an index and become two blocks.
+priv struct ConversePlace { index: u64, at: u64, is_sealed: bool = false }
+
+pub struct ConverseAnswer {
+    pub draft: omp.llm.Draft
+    priv places: Vec<ConversePlace> = []
+    /// Encrypted reasoning so far, by place in the message. Each piece is base64 of its own.
+    priv sealed: Vec<(u64, Vec<u8>)> = []
+    priv has_placeholder: bool
+    priv has_summaries: bool
+    priv has_stopped: bool = false
+}
+
+pub fn ConverseAnswer.new(model: omp.core.Model, has_placeholder: bool) -> ConverseAnswer needs { std.sys.Clock } {
+    ConverseAnswer { draft: omp.llm.Draft.new(model), has_placeholder, has_summaries: omp.llm.quirk(model, "supportsReasoningSummary") }
+}
+
+/// The status an exception inside a stream stands for. Bedrock has sent 200 by then, and only its name tells whether a repeat may help.
+pub fn converse_status(name: str) -> u64 {
+    match std.text.ascii_lower_str(name.trim()) {
+        "accessdeniedexception" => 403,
+        "resourcenotfoundexception" => 404,
+        "modeltimeoutexception" => 408,
+        "modelerrorexception" | "modelstreamerrorexception" => 424,
+        "modelnotreadyexception" | "throttlingexception" => 429,
+        "internalserverexception" => 500,
+        "serviceunavailableexception" => 503,
+        _ => 400,
+    }
+}
+
+priv fn converse_trouble(name: str, message: str) -> omp.llm.Trouble {
+    let t = omp.llm.http_trouble(converse_status(name), "$name: $message", .None, .None)
+    t.message = "$name: $message"
+    t.failure.code = name.clone()
+    t
+}
+
+/// What an `exception` or `error` frame reports, or none for an event. Kiro uses the same frames.
+priv fn frame_trouble(f: AwsFrame) -> Option<omp.llm.Trouble> {
+    let payload = std.json.Value.parse(f.payload) ?? .Null
+    match f.header(":message-type") {
+        "exception" => .Some(converse_trouble(first_of(f.header(":exception-type"), "Exception"), omp.core.text_or(payload, "message", f.payload))),
+        "error" => .Some(converse_trouble(first_of(f.header(":error-code"), "UnknownError"), first_of(f.header(":error-message"), f.payload))),
+        _ => .None,
+    }
+}
+
+pub fn ConverseAnswer.push(mut a: ConverseAnswer, f: AwsFrame, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    if frame_trouble(f) is .Some(t) { fail t.clone() }
+    if f.header(":message-type") != "event" { return }
+    let v = std.json.Value.parse(f.payload) ?? return
+    let index = omp.core.uint_at(v, "contentBlockIndex") ?? 0
+    match f.header(":event-type") {
+        "messageStart" => {
+            if omp.core.text_or(v, "role", "") != "assistant" { fail omp.llm.cut_off("Unexpected assistant message start but got user message start instead") }
+            a.draft.start(on)
+        },
+        "contentBlockStart" => if omp.core.at(omp.core.at(v, "start") ?? .Null, "toolUse") is .Some(call) { a.open_tool(index, call, on) },
+        "contentBlockDelta" => a.add(index, omp.core.at(v, "delta") ?? .Null, on),
+        "contentBlockStop" => a.close(index, on),
+        "messageStop" => a.stop(v)?,
+        "metadata" => if omp.core.at(v, "usage") is .Some(u) { a.draft.message.usage = converse_usage(u) },
+        _ => {},
+    }
+}
+
+priv fn converse_usage(u: std.json.Value) -> omp.core.Usage {
+    omp.core.Usage {
+        input: omp.core.uint_at(u, "inputTokens") ?? 0, output: omp.core.uint_at(u, "outputTokens") ?? 0
+        cache_read: omp.core.uint_at(u, "cacheReadInputTokens") ?? 0, cache_write: omp.core.uint_at(u, "cacheWriteInputTokens") ?? 0
+        total: omp.core.uint_at(u, "totalTokens") ?? 0
+    }
+}
+
+priv fn ConverseAnswer.place(a: ConverseAnswer, index: u64, is_sealed: bool) -> Option<u64> {
+    for p in a.places { if p.index == index && p.is_sealed == is_sealed { return .Some(p.at) } }
+    .None
+}
+
+priv fn ConverseAnswer.open_tool(mut a: ConverseAnswer, index: u64, call: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let name = omp.core.text_or(call, "name", "")
+    if a.has_placeholder && name == NO_TOOLS { return }
+    let at = a.draft.open_call(on, omp.llm.plain_call_id(omp.core.text_or(call, "toolUseId", "")), name)
+    a.places.push(ConversePlace { index, at })
+}
+
+priv fn ConverseAnswer.add(mut a: ConverseAnswer, index: u64, delta: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if omp.core.text_at(delta, "text") is .Some(text) {
+        // Text blocks begin without an event of their own.
+        let at = a.place(index, false) ?? a.begin(index, false, on)
+        if a.draft.message.content[at] is .Text { .. } { a.draft.add(on, at, text) }
+        return
+    }
+    if omp.core.at(delta, "toolUse") is .Some(call) {
+        if a.place(index, false) is .Some(at) { a.draft.add(on, at, omp.core.text_or(call, "input", "")) }
+        return
+    }
+    let .Some(reasoning) = omp.core.at(delta, "reasoningContent") else { return }
+    let secret = omp.core.text_or(reasoning, "redactedContent", "")
+    if !secret.is_empty() {
+        a.seal(index, secret)
+        return
+    }
+    let at = a.place(index, false) ?? a.begin(index, true, on)
+    if a.draft.message.content[at].clone() is .Thinking { signature, .. } {
+        a.draft.add(on, at, omp.core.text_or(reasoning, "text", ""))
+        let more = omp.core.text_or(reasoning, "signature", "")
+        if !more.is_empty() { a.draft.sign(at, "${signature ?? ""}$more") }
+    }
+}
+
+priv fn ConverseAnswer.begin(mut a: ConverseAnswer, index: u64, is_thinking: bool, on: omp.core.StreamEvent -> bool) -> u64 needs { std.sys.Clock } {
+    let at = if is_thinking { a.draft.open_thinking(on) } else { a.draft.open_text(on) }
+    if is_thinking && a.has_summaries { a.draft.note(at, "summary", .Bool(true)) }
+    a.places.push(ConversePlace { index, at })
+    at
+}
+
+/// Keeps a piece of encrypted reasoning for the next request; there is nothing to show.
+priv fn ConverseAnswer.seal(mut a: ConverseAnswer, index: u64, piece: str) needs { std.sys.Clock } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(piece).view_of(), .Standard) ?? return
+    let at = match a.place(index, true) {
+        .Some(at) => at,
+        .None => {
+            let fresh = a.draft.put(.Other { value: .Null })
+            a.places.push(ConversePlace { index, at: fresh, is_sealed: true })
+            a.sealed.push((fresh, []))
+            fresh
+        },
+    }
+    for i in 0..a.sealed.len() { if a.sealed[i].0 == at { a.sealed[i].1.push_bytes(bytes.view_of()) } }
+}
+
+priv fn ConverseAnswer.close(mut a: ConverseAnswer, index: u64, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if a.place(index, false) is .Some(at) { a.draft.close(on, at) }
+}
+
+priv fn ConverseAnswer.stop(mut a: ConverseAnswer, v: std.json.Value) fails { omp.llm.Trouble } {
+    a.has_stopped = true
+    let dropped = omp.core.items_at(omp.core.at(v, "additionalModelResponseFields") ?? .Null, "input_transformations")
+    if !dropped.is_empty() { a.draft.message.put_extra("inputTransformations", omp.core.list(dropped)) }
+    let reason = omp.core.text_or(v, "stopReason", "")
+    a.draft.message.stop = match reason {
+        "end_turn" | "stop_sequence" => .Stop,
+        "max_tokens" | "model_context_window_exceeded" => .Length,
+        "tool_use" => if a.has_placeholder { .Stop } else { .ToolUse },
+        "guardrail_intervened" => fail refused("Response blocked by Amazon Bedrock guardrail (stop reason: $reason)."),
+        "content_filtered" => fail refused("Response filtered by Amazon Bedrock content filters (stop reason: $reason)."),
+        _ => fail omp.llm.Trouble.of(.Malformed, "Generation failed with stop reason: ${first_of(reason, "unknown")}"),
+    }
+}
+
+priv fn refused(message: str) -> omp.llm.Trouble {
+    let t = omp.llm.Trouble.of(.Refused, message)
+    t.failure.final = true
+    t
+}
+
+/// Call when the connection has ended.
+pub fn ConverseAnswer.finish(mut a: ConverseAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    if !a.has_stopped { fail omp.llm.cut_off("Bedrock stream closed before a terminal response event (messageStop) was received") }
+    a.draft.close_all(on)
+    for s in a.sealed {
+        let o = omp.core.Obj.new()
+        o.text("type", "redactedThinking")
+        o.text("data", std.enc.base64_str(s.1, .Standard))
+        a.draft.message.content[s.0] = .Other { value: omp.core.Obj.done(move o) }
+    }
+}
