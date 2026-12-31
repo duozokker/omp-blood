@@ -56,7 +56,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-014 (P1) `omp config get <key>` prints the effective value (credentials not redacted); `--json` prints `{key,value,type,description}`; unknown key: `Unknown setting: <key>`; missing key: `Usage: omp config get <key>`. packages/coding-agent/src/cli/config-cli.ts:200
 - [ ] EXT-015 (P1) `omp config set <key> <value…>` parses by type (booleans true/false/yes/no/on/off/1/0; arrays and records JSON; strings bare or JSON-quoted), errors `Invalid boolean value: … Use true/false, yes/no, on/off, or 1/0`, `Invalid number: …`, `Invalid array JSON: …`, `Invalid value: … Valid values: …`. packages/coding-agent/src/config/registry.ts:625
 - [ ] EXT-016 (P1) After `set`, when an env var or higher layer still decides the value, a warning names it (`$VAR overrides this value; unset it for the saved value to apply.`); JSON adds `overriddenBy` or `fallbackEnv`. packages/coding-agent/src/cli/config-cli.ts:236
-- [ ] EXT-017 (P2) `omp config reset <key>` removes the key (never writes the default) and prints `Reset <key> to <value>`, redacting credentials (`{key,redacted:true}`). packages/coding-agent/src/cli/config-cli.ts:264
+- [ ] EXT-017 (P2) `omp config reset <key>` removes the key (never writes the default) and prints `Reset <key> to <value>`, redacting credentials (`{key,redacted:true}`). packages/coding-agent/src/cli/config-cli.ts:236
 - [ ] EXT-018 (P2) `omp config path` prints the agent directory. packages/coding-agent/src/cli/config-cli.ts:122
 - [ ] EXT-019 (P2) `omp config list --scope global|project` prints only keys that layer sets, as written (scoped entries unresolved); `--scope` with another action: `--scope applies to `config list` only`. packages/coding-agent/src/cli/config-cli.ts:184
 - [ ] EXT-020 (P2) `--config <file>` (repeatable) and `PI_CONFIG_FILES` (path-delimiter list, applied first) add YAML overlays, relative to cwd with `~` expanded; errors `Config overlay not found: …`, `Failed to read config overlay …`, `Failed to parse config overlay …`, `Config overlay must be a YAML mapping: …`; an overlay never silently falls back. packages/coding-agent/src/config/config-overlays.ts:15
@@ -1072,255 +1072,255 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Stream rules (TTSR)
 
-- [ ] EXT-871 (P2) A rule with `condition`, `astCondition` or `question` registers as a stream rule unless `ttsr.enabled=false`, the name is already registered, its scope excludes every stream, or all regexes fail to compile and it has neither AST patterns nor a question. packages/coding-agent/src/export/ttsr.ts:740
-- [ ] EXT-872 (P2) Without `scope` a rule watches assistant text and all tool arguments, not thinking; tokens `text`, `thinking`, `tool`/`toolcall`, a tool name with optional `(glob)` restrict it; an invalid token is skipped with a warning. packages/coding-agent/src/export/ttsr.ts:660
-- [ ] EXT-873 (P2) A rule's `globs` gate matching on the candidate file path (normalized path or basename); edit payloads are split per touched file and matched against added lines only. packages/coding-agent/src/session/ttsr-coordinator.ts:99
-- [ ] EXT-874 (P2) Regex conditions cannot backtrack catastrophically; a leading `(?i)`, `(?m)`, `(?s)` group becomes the flags; other invalid patterns are skipped with `TTSR condition has invalid regex pattern, skipping condition`. packages/coding-agent/src/capability/rule.ts:370
-- [ ] EXT-875 (P2) `astCondition` (ast-grep, smart strictness) runs only on edit/write style arguments with a known file extension, checked before the tool executes so a match blocks the side effect. packages/coding-agent/src/session/ttsr-coordinator.ts:99
-- [ ] EXT-876 (P2) Buffers are per stream (text, thinking, each tool call id) and reset at turn start, message start and provider restart; each block gets a final whole-buffer check at its end. packages/coding-agent/src/export/ttsr.ts:402
-- [ ] EXT-877 (P2) `ttsr.interruptMode` (rule `interruptMode` wins): `always` (default) interrupts any match, `prose-only` text/thinking, `tool-only` tools, `never` none; bundled rules use `never`. docs/ttsr-injection-lifecycle.md:121
-- [ ] EXT-878 (P2) An interrupting match aborts the stream at once (other calls of the batch get `TTSR interrupt on another tool call`), waits 50ms, and retries with a hidden `ttsr-injection` message built from `prompts/system/ttsr-interrupt.md` (`<system-interrupt reason="rule_violation" rule="…" path="…">`). packages/coding-agent/src/session/ttsr-coordinator.ts:99
-- [ ] EXT-879 (P2) `ttsr.contextMode=discard` (default) removes the partial assistant output before the retry; `keep` leaves it. packages/coding-agent/src/session/ttsr-coordinator.ts:99
-- [ ] EXT-880 (P2) A non-interrupting tool match delivers `ttsr-tool-reminder.md` as a developer message after the call's result (tool output unchanged); bundled rules say the model should check, user rules say it must comply. packages/coding-agent/src/session/ttsr-coordinator.ts:99
-- [ ] EXT-881 (P2) A non-interrupting text/thinking match queues a `ttsr-prose-notice.md` follow-up after a successful message and continues after 1ms. packages/coding-agent/src/session/ttsr-coordinator.ts:99
-- [ ] EXT-882 (P2) `ttsr.repeatMode=once` (default) fires a rule once per session, surviving `/clear` and compaction; `/new` resets. packages/coding-agent/src/export/ttsr.ts:600
-- [ ] EXT-883 (P2) `after-gap` re-arms after `ttsr.repeatGap` (10) completed turns; rule frontmatter `repeatMode: always` means once per turn. packages/coding-agent/src/export/ttsr.ts:609
-- [ ] EXT-884 (P2) Fired rule names persist as `ttsr_injection` session entries and are restored on resume at turn age 0. packages/coding-agent/src/session/session-manager.ts:1
-- [ ] EXT-885 (P2) `question` rules are judged by model role `judge` after each output (text, thinking, each tool call), one request per output, content cut to 32000 Jev tokens, fire at probability ≥0.7. packages/coding-agent/src/export/ttsr.ts:74
+- [ ] EXT-871 (P2) A rule with `condition`, `astCondition` or `question` registers as a stream rule unless `ttsr.enabled=false`, the name is already registered, its scope excludes every stream, or all regexes fail to compile and it has neither AST patterns nor a question. packages/coding-agent/src/export/ttsr.ts:759
+- [ ] EXT-872 (P2) Without `scope` a rule watches assistant text and all tool arguments, not thinking; tokens `text`, `thinking`, `tool`/`toolcall`, a tool name with optional `(glob)` restrict it; an invalid token is skipped with a warning. packages/coding-agent/src/export/ttsr.ts:738
+- [ ] EXT-873 (P2) A rule's `globs` gate matching on the candidate file path (normalized path or basename); edit payloads are split per touched file and matched against added lines only. packages/coding-agent/src/session/ttsr-coordinator.ts:98
+- [ ] EXT-874 (P2) Regex conditions cannot backtrack catastrophically; a leading `(?i)`, `(?m)`, `(?s)` group becomes the flags; other invalid patterns are skipped with `TTSR condition has invalid regex pattern, skipping condition`. packages/coding-agent/src/capability/rule.ts:33
+- [ ] EXT-875 (P2) `astCondition` (ast-grep, smart strictness) runs only on edit/write style arguments with a known file extension, checked before the tool executes so a match blocks the side effect. packages/coding-agent/src/session/ttsr-coordinator.ts:236
+- [ ] EXT-876 (P2) Buffers are per stream (text, thinking, each tool call id) and reset at turn start, message start and provider restart; each block gets a final whole-buffer check at its end. packages/coding-agent/src/export/ttsr.ts:1162
+- [ ] EXT-877 (P2) `ttsr.interruptMode` (rule `interruptMode` wins): `always` (default) interrupts any match, `prose-only` text/thinking, `tool-only` tools, `never` none; bundled rules use `never`. docs/ttsr-injection-lifecycle.md:109
+- [ ] EXT-878 (P2) An interrupting match aborts the stream at once (other calls of the batch get `TTSR interrupt on another tool call`), waits 50ms, and retries with a hidden `ttsr-injection` message built from `prompts/system/ttsr-interrupt.md` (`<system-interrupt reason="rule_violation" rule="…" path="…">`). packages/coding-agent/src/session/ttsr-coordinator.ts:818
+- [ ] EXT-879 (P2) `ttsr.contextMode=discard` (default) removes the partial assistant output before the retry; `keep` leaves it. packages/coding-agent/src/session/ttsr-coordinator.ts:826
+- [ ] EXT-880 (P2) A non-interrupting tool match delivers `ttsr-tool-reminder.md` as a developer message after the call's result (tool output unchanged); bundled rules say the model should check, user rules say it must comply. packages/coding-agent/src/session/ttsr-coordinator.ts:66
+- [ ] EXT-881 (P2) A non-interrupting text/thinking match queues a `ttsr-prose-notice.md` follow-up after a successful message and continues after 1ms. packages/coding-agent/src/session/ttsr-coordinator.ts:202
+- [ ] EXT-882 (P2) `ttsr.repeatMode=once` (default) fires a rule once per session, surviving `/clear` and compaction; `/new` resets. packages/coding-agent/src/export/ttsr.ts:1204
+- [ ] EXT-883 (P2) `after-gap` re-arms after `ttsr.repeatGap` (10) completed turns; rule frontmatter `repeatMode: always` means once per turn. packages/coding-agent/src/export/ttsr.ts:611
+- [ ] EXT-884 (P2) Fired rule names persist as `ttsr_injection` session entries and are restored on resume at turn age 0. packages/coding-agent/src/session/session-manager.ts:5170
+- [ ] EXT-885 (P2) `question` rules are judged by model role `judge` after each output (text, thinking, each tool call), one request per output, content cut to 32000 Jev tokens, fire at probability ≥0.7. packages/coding-agent/src/export/ttsr.ts:104
 - [ ] EXT-886 (P2) A judged hit sends `ttsr-warning.md` as an aside (joins the run without interrupting, starts a turn when idle). docs/ttsr-injection-lifecycle.md:324
-- [ ] EXT-887 (P2) The TUI hides the aborted stop as a failure and shows a rule notification; `ttsr_triggered` reaches extensions, hooks and custom-tool `onSession`. docs/ttsr-injection-lifecycle.md:253
-- [ ] EXT-888 (P3) `ttsr.judge=auto` judges only with a native judge model, `on` with any model, `off` never; the run waits up to 5s for pending verdicts before yielding; failures deliver nothing. packages/coding-agent/src/session/ttsr-coordinator.ts:44
-- [ ] EXT-889 (P3) `omp ttsr list|test|scan` inspect rules; `test` and `scan` never call the judge. packages/coding-agent/src/cli/ttsr-cli.ts:1
+- [ ] EXT-887 (P2) The TUI hides the aborted stop as a failure and shows a rule notification; `ttsr_triggered` reaches extensions, hooks and custom-tool `onSession`. docs/ttsr-injection-lifecycle.md:251
+- [ ] EXT-888 (P3) `ttsr.judge=auto` judges only with a native judge model, `on` with any model, `off` never; the run waits up to 5s for pending verdicts before yielding; failures deliver nothing. packages/coding-agent/src/session/ttsr-coordinator.ts:90
+- [ ] EXT-889 (P3) `omp ttsr list|test|scan` inspect rules; `test` and `scan` never call the judge. packages/coding-agent/src/cli/ttsr-cli.ts:46
 - [ ] EXT-890 (P3) `/omfg` drafts a rule from a complaint, validates it against conversation history and offers to save it. docs/ttsr-injection-lifecycle.md:330
 
 ### Hooks
 
-- [ ] EXT-891 (P2) Hook files are JS/TS modules in `hooks/pre/` and `hooks/post/` (project `.omp/`, user `<agentDir>/`); files directly in `hooks/` are ignored; `--hook` is an alias of `--extension`. docs/hooks.md:76
-- [ ] EXT-892 (P2) Hook capability key is `type:tool:name`; higher-priority providers shadow; extension id `hook:<type>:<tool>:<name>`. packages/coding-agent/src/capability/hook.ts:30
-- [ ] EXT-893 (P2) Discovered hooks run through the extension runner as factories `default(pi)`; a module without a default function is reported and loading continues. packages/coding-agent/src/extensibility/hooks/loader.ts:1
-- [ ] EXT-894 (P2) `tool_call` handlers may return `{block, reason, input, additionalContext}`: first block wins and discards context; last `input` wins and is revalidated before display, approval and execution. docs/hooks.md:150
-- [ ] EXT-895 (P2) A throwing `tool_call` handler blocks the call (fail closed). docs/hooks.md:324
-- [ ] EXT-896 (P2) `tool_result` handlers may replace `content`, `details`, `isError` and add `additionalContext`, merged per field; distinct context strings are delivered once, after tool results, before the next request. docs/hooks.md:218
-- [ ] EXT-897 (P2) `context` handlers chain message lists; `before_agent_start` keeps the first returned message; `session_before_*` handlers may return `cancel:true`, which stops immediately. docs/hooks.md:271
-- [ ] EXT-898 (P2) Handler errors on other events are reported with hook path and event and do not stop the agent. docs/hooks.md:320
-- [ ] EXT-899 (P2) Without a UI, `select`/`input`/`editor`/`custom` return undefined, `confirm` false, the rest are no-ops. docs/hooks.md:297
-- [ ] EXT-900 (P2) `ctx.ui.setStatus(key,text)` shows entries sorted by key in the status line, escape sequences and control characters removed. docs/hooks.md:304
-- [ ] EXT-901 (P3) Library-only legacy `HookRunner`/`HookToolWrapper` (no tool_call timeout, error flag kept) is exported for SDK users. docs/hooks.md:326
+- [ ] EXT-891 (P2) Hook files are JS/TS modules in `hooks/pre/` and `hooks/post/` (project `.omp/`, user `<agentDir>/`); files directly in `hooks/` are ignored; `--hook` is an alias of `--extension`. docs/hooks.md:81
+- [ ] EXT-892 (P2) Hook capability key is `type:tool:name`; higher-priority providers shadow; extension id `hook:<type>:<tool>:<name>`. packages/coding-agent/src/capability/hook.ts:31
+- [ ] EXT-893 (P2) Discovered hooks run through the extension runner as factories `default(pi)`; a module without a default function is reported and loading continues. packages/coding-agent/src/extensibility/hooks/loader.ts:155
+- [ ] EXT-894 (P2) `tool_call` handlers may return `{block, reason, input, additionalContext}`: first block wins and discards context; last `input` wins and is revalidated before display, approval and execution. docs/hooks.md:152
+- [ ] EXT-895 (P2) A throwing `tool_call` handler blocks the call (fail closed). docs/hooks.md:271
+- [ ] EXT-896 (P2) `tool_result` handlers may replace `content`, `details`, `isError` and add `additionalContext`, merged per field; distinct context strings are delivered once, after tool results, before the next request. docs/hooks.md:272
+- [ ] EXT-897 (P2) `context` handlers chain message lists; `before_agent_start` keeps the first returned message; `session_before_*` handlers may return `cancel:true`, which stops immediately. docs/hooks.md:275
+- [ ] EXT-898 (P2) Handler errors on other events are reported with hook path and event and do not stop the agent. docs/hooks.md:322
+- [ ] EXT-899 (P2) Without a UI, `select`/`input`/`editor`/`custom` return undefined, `confirm` false, the rest are no-ops. docs/hooks.md:299
+- [ ] EXT-900 (P2) `ctx.ui.setStatus(key,text)` shows entries sorted by key in the status line, escape sequences and control characters removed. docs/hooks.md:306
+- [ ] EXT-901 (P3) Library-only legacy `HookRunner`/`HookToolWrapper` (no tool_call timeout, error flag kept) is exported for SDK users. docs/hooks.md:414
 
 ### Extension loading
 
-- [ ] EXT-902 (P2) Extension modules (`.ts`/`.js`) are found in `.omp/extensions` (cwd only), `<agentDir>/extensions` and `settings.json#extensions` of both. packages/coding-agent/src/discovery/builtin.ts:1
-- [ ] EXT-903 (P2) Load order: native modules, discovered hook factories, installed plugin entries, then `--extension/-e`/`--hook` paths, then the `extensions` setting; duplicates by resolved path, first wins. packages/coding-agent/src/extensibility/extensions/loader.ts:700
-- [ ] EXT-904 (P2) A directory entry uses `package.json` `omp.extensions` (else `pi.extensions`), else `index.ts`/`index.js`, else a one-level scan; a declared non-empty array is authoritative. packages/coding-agent/src/extensibility/extensions/directory-resolution.ts:1
-- [ ] EXT-905 (P2) `disabledExtensions: [extension-module:<name>]` disables discovered modules; `enabledExtensions` re-enables over it; explicit file paths bypass the filter. packages/coding-agent/src/extensibility/extensions/loader.ts:660
-- [ ] EXT-906 (P2) A module whose default export is not a function fails with `Extension does not export a valid factory function: <path>`, other errors as `Failed to load extension: <message>`; others still load. packages/coding-agent/src/extensibility/extensions/loader.ts:420
-- [ ] EXT-907 (P2) Factories run one after another in path order; calling a session action while loading fails with `Extension runtime not initialized. Action methods cannot be called during extension loading.`. packages/coding-agent/src/extensibility/extensions/loader.ts:95
-- [ ] EXT-908 (P2) `--no-extensions` loads only explicit paths and the tool directories of explicitly named extension packages; no custom commands, no plugin extensions. docs/extension-loading.md:100
-- [ ] EXT-909 (P2) Changing extension settings or the working directory suspends sources that left the set and resumes them when they return, without re-evaluating modules. docs/extension-loading.md:150
-- [ ] EXT-910 (P2) Extension imports of `@oh-my-pi/*`, legacy `@mariozechner/*`/`@earendil-works/*` and `@sinclair/typebox` resolve to the host copies. packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts:1
-- [ ] EXT-911 (P3) `--trusted-extension <absolute file>` loads only those files (no `-e`/`--hook` mix), and a load failure aborts startup. docs/extension-loading.md:120
+- [ ] EXT-902 (P2) Extension modules (`.ts`/`.js`) are found in `.omp/extensions` (cwd only), `<agentDir>/extensions` and `settings.json#extensions` of both. packages/coding-agent/src/discovery/builtin.ts:438
+- [ ] EXT-903 (P2) Load order: native modules, discovered hook factories, installed plugin entries, then `--extension/-e`/`--hook` paths, then the `extensions` setting; duplicates by resolved path, first wins. packages/coding-agent/src/extensibility/extensions/loader.ts:847
+- [ ] EXT-904 (P2) A directory entry uses `package.json` `omp.extensions` (else `pi.extensions`), else `index.ts`/`index.js`, else a one-level scan; a declared non-empty array is authoritative. packages/coding-agent/src/extensibility/extensions/directory-resolution.ts:7
+- [ ] EXT-905 (P2) `disabledExtensions: [extension-module:<name>]` disables discovered modules; `enabledExtensions` re-enables over it; explicit file paths bypass the filter. packages/coding-agent/src/extensibility/extensions/loader.ts:762
+- [ ] EXT-906 (P2) A module whose default export is not a function fails with `Extension does not export a valid factory function: <path>`, other errors as `Failed to load extension: <message>`; others still load. packages/coding-agent/src/extensibility/extensions/loader.ts:607
+- [ ] EXT-907 (P2) Factories run one after another in path order; calling a session action while loading fails with `Extension runtime not initialized. Action methods cannot be called during extension loading.`. packages/coding-agent/src/extensibility/extensions/loader.ts:121
+- [ ] EXT-908 (P2) `--no-extensions` loads only explicit paths and the tool directories of explicitly named extension packages; no custom commands, no plugin extensions. docs/extension-loading.md:118
+- [ ] EXT-909 (P2) Changing extension settings or the working directory suspends sources that left the set and resumes them when they return, without re-evaluating modules. docs/extension-loading.md:305
+- [ ] EXT-910 (P2) Extension imports of `@oh-my-pi/*`, legacy `@mariozechner/*`/`@earendil-works/*` and `@sinclair/typebox` resolve to the host copies. packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts:877
+- [ ] EXT-911 (P3) `--trusted-extension <absolute file>` loads only those files (no `-e`/`--hook` mix), and a load failure aborts startup. docs/extension-loading.md:136
 - [ ] EXT-912 (P3) A path containing `?` is refused with an error naming the path. packages/coding-agent/src/extensibility/module-path.ts:1
-- [ ] EXT-913 (P3) Extensions that register no providers, shortcuts, shapes or file fallbacks may be bound after the composer accepts input; the first message waits for them. packages/coding-agent/src/extensibility/extensions/startup-deferral.ts:1
+- [ ] EXT-913 (P3) Extensions that register no providers, shortcuts, shapes or file fallbacks may be bound after the composer accepts input; the first message waits for them. packages/coding-agent/src/extensibility/extensions/startup-deferral.ts:7
 
 ### Extension API
 
-- [ ] EXT-914 (P2) `pi.on(event, handler)` delivers the session events `session_start`, `session_(before_)switch`, `session_clear`, `session_(before_)branch`, `session_(before_)compact`, `session.compacting`, `session_(before_)tree`, `session_before_shutdown`, `session_shutdown`, `resources_discover`. packages/coding-agent/src/extensibility/extensions/types.ts:2263
-- [ ] EXT-915 (P2) Turn/model events: `context`, `before_provider_request` (may replace payload), `after_provider_response`, `before_agent_start`, `before_subagent_spawn`, `agent_start/end`, `session_stop`, `turn_start/end`, `message_start/update/end`, assistant text rewrite. packages/coding-agent/src/extensibility/extensions/types.ts:2293
-- [ ] EXT-916 (P2) Tool/state events: `tool_execution_start/update/end`, `tool_call`, `tool_call_final`, `tool_result`, `tool_approval_requested/resolved`, `plan_review_requested/resolved`, `mode_changed`, `agent_view_changed`, `auto_compaction_*`, `auto_retry_*`, `retry_fallback_*`, `ttsr_triggered`, `todo_reminder`, `goal_updated`, `credential_disabled`, `input`, `user_bash`, `user_python`, `mcp_notification`, `link_activate`. packages/coding-agent/src/extensibility/extensions/types.ts:2316
-- [ ] EXT-917 (P2) `session_stop` handlers can keep the agent running by returning a continuation; `input` can rewrite or consume the prompt; `user_bash`/`user_python` can replace execution. packages/coding-agent/src/extensibility/extensions/types.ts:2306
-- [ ] EXT-918 (P2) `session_before_shutdown` can `cancel` an interactive quit (`/exit`, `/quit`, Ctrl+D, double Ctrl+C); forced closes never emit it. docs/extensions.md:510
-- [ ] EXT-919 (P2) `registerTool` adds a model tool (zod/arktype/typebox schema, `execute(id, params, signal, onUpdate, ctx)`, render hooks, `approval`, `loadMode`); it overrides a built-in of the same name. packages/coding-agent/src/extensibility/extensions/types.ts:1306
-- [ ] EXT-920 (P2) `registerCommand(name,{description,getArgumentCompletions,handler})` adds a slash command whose handler gets `waitForIdle`, `newSession`, `switchSession`, `branch`, `navigateTree`, `reload`, `compact`. packages/coding-agent/src/extensibility/extensions/types.ts:1255
-- [ ] EXT-921 (P2) `registerShortcut(chord)`: reserved chords are never bound (warn `Extension shortcut conflicts with built-in shortcut`); between extensions the last loaded wins. packages/coding-agent/src/extensibility/extensions/runner.ts:1740
-- [ ] EXT-922 (P2) `registerFlag(name,{type:boolean|string,default})` adds a CLI flag read with `getFlag`. packages/coding-agent/src/extensibility/extensions/loader.ts:250
-- [ ] EXT-923 (P2) `sendMessage` delivers `steer` (default while streaming), `followUp`, `nextTurn` or `aside`, with `triggerTurn`; `excludeFromContext` rows are shown and saved but never sent to the model. docs/extensions.md:330
-- [ ] EXT-924 (P2) `sendUserMessage` submits text/images without command or template expansion, attributed to the user unless `attribution: "agent"`. docs/extensions.md:345
-- [ ] EXT-925 (P2) `appendEntry(customType,data)`, `registerMessageRenderer`, thinking and text renderers, `registerTranscriptPresenter` (returns unregister). packages/coding-agent/src/extensibility/extensions/types.ts:2465
-- [ ] EXT-926 (P2) `getActiveTools`/`setActiveTools`/`getAllTools`/`getCommands` work from `session_start` on. packages/coding-agent/src/extensibility/extensions/types.ts:2565
-- [ ] EXT-927 (P2) `setModel` returns false when unavailable; `getThinkingLevel`/`setThinkingLevel`, `getServiceTiers`/`setServiceTier` (invalid tier throws `Invalid service tier "<t>" for family "<f>"`), session name get/set. packages/coding-agent/src/extensibility/extensions/loader.ts:340
-- [ ] EXT-928 (P2) `registerProvider(name,{baseUrl,apiKey,api,models,fetchDynamicModels,oauth,usage,stream,streamSimple,…})` and `unregisterProvider`; dynamic model fetches are cut at 15s, cached 2h, retried after 5min on failure. packages/coding-agent/src/extensibility/extensions/types.ts:2691
-- [ ] EXT-929 (P2) A provider may lend credentials (`list`, `fetch(key)`, `pollMs` 60000) that are never persisted or refreshed by omp. docs/extensions.md:250
-- [ ] EXT-930 (P2) `ctx` offers `ui`, `mode` (tui/rpc/json/print), `hasUI`, `cwd`, `sessionManager`, `models` (list/current/resolve/family), `agent{kind,id,name,depth}`, `getSystemPrompt`, `isIdle`, `abort`, `shutdown`, `compact`, `hideSkill`/`unhideSkill`. packages/coding-agent/src/extensibility/extensions/types.ts:1014
-- [ ] EXT-931 (P2) `ctx.ui` offers select, confirm, input, editor, notify, custom component, setStatus, setWorkingMessage, setWidget (above/below editor), header, footer, title, editor text, autocomplete providers, terminal input, themes, tools-expanded. packages/coding-agent/src/extensibility/extensions/types.ts:438
+- [ ] EXT-914 (P2) `pi.on(event, handler)` delivers the session events `session_start`, `session_(before_)switch`, `session_clear`, `session_(before_)branch`, `session_(before_)compact`, `session.compacting`, `session_(before_)tree`, `session_before_shutdown`, `session_shutdown`, `resources_discover`. packages/coding-agent/src/extensibility/extensions/types.ts:2291
+- [ ] EXT-915 (P2) Turn/model events: `context`, `before_provider_request` (may replace payload), `after_provider_response`, `before_agent_start`, `before_subagent_spawn`, `agent_start/end`, `session_stop`, `turn_start/end`, `message_start/update/end`, assistant text rewrite. packages/coding-agent/src/extensibility/extensions/types.ts:1500
+- [ ] EXT-916 (P2) Tool/state events: `tool_execution_start/update/end`, `tool_call`, `tool_call_final`, `tool_result`, `tool_approval_requested/resolved`, `plan_review_requested/resolved`, `mode_changed`, `agent_view_changed`, `auto_compaction_*`, `auto_retry_*`, `retry_fallback_*`, `ttsr_triggered`, `todo_reminder`, `goal_updated`, `credential_disabled`, `input`, `user_bash`, `user_python`, `mcp_notification`, `link_activate`. packages/coding-agent/src/extensibility/extensions/types.ts:1751
+- [ ] EXT-917 (P2) `session_stop` handlers can keep the agent running by returning a continuation; `input` can rewrite or consume the prompt; `user_bash`/`user_python` can replace execution. packages/coding-agent/src/extensibility/extensions/types.ts:2339
+- [ ] EXT-918 (P2) `session_before_shutdown` can `cancel` an interactive quit (`/exit`, `/quit`, Ctrl+D, double Ctrl+C); forced closes never emit it. docs/extensions.md:719
+- [ ] EXT-919 (P2) `registerTool` adds a model tool (zod/arktype/typebox schema, `execute(id, params, signal, onUpdate, ctx)`, render hooks, `approval`, `loadMode`); it overrides a built-in of the same name. packages/coding-agent/src/extensibility/extensions/types.ts:2349
+- [ ] EXT-920 (P2) `registerCommand(name,{description,getArgumentCompletions,handler})` adds a slash command whose handler gets `waitForIdle`, `newSession`, `switchSession`, `branch`, `navigateTree`, `reload`, `compact`. packages/coding-agent/src/extensibility/extensions/types.ts:1253
+- [ ] EXT-921 (P2) `registerShortcut(chord)`: reserved chords are never bound (warn `Extension shortcut conflicts with built-in shortcut`); between extensions the last loaded wins. packages/coding-agent/src/extensibility/extensions/runner.ts:1751
+- [ ] EXT-922 (P2) `registerFlag(name,{type:boolean|string,default})` adds a CLI flag read with `getFlag`. packages/coding-agent/src/extensibility/extensions/loader.ts:462
+- [ ] EXT-923 (P2) `sendMessage` delivers `steer` (default while streaming), `followUp`, `nextTurn` or `aside`, with `triggerTurn`; `excludeFromContext` rows are shown and saved but never sent to the model. docs/extensions.md:422
+- [ ] EXT-924 (P2) `sendUserMessage` submits text/images without command or template expansion, attributed to the user unless `attribution: "agent"`. docs/extensions.md:432
+- [ ] EXT-925 (P2) `appendEntry(customType,data)`, `registerMessageRenderer`, thinking and text renderers, `registerTranscriptPresenter` (returns unregister). packages/coding-agent/src/extensibility/extensions/types.ts:2559
+- [ ] EXT-926 (P2) `getActiveTools`/`setActiveTools`/`getAllTools`/`getCommands` work from `session_start` on. packages/coding-agent/src/extensibility/extensions/types.ts:2881
+- [ ] EXT-927 (P2) `setModel` returns false when unavailable; `getThinkingLevel`/`setThinkingLevel`, `getServiceTiers`/`setServiceTier` (invalid tier throws `Invalid service tier "<t>" for family "<f>"`), session name get/set. packages/coding-agent/src/extensibility/extensions/loader.ts:518
+- [ ] EXT-928 (P2) `registerProvider(name,{baseUrl,apiKey,api,models,fetchDynamicModels,oauth,usage,stream,streamSimple,…})` and `unregisterProvider`; dynamic model fetches are cut at 15s, cached 2h, retried after 5min on failure. packages/coding-agent/src/extensibility/extensions/types.ts:2738
+- [ ] EXT-929 (P2) A provider may lend credentials (`list`, `fetch(key)`, `pollMs` 60000) that are never persisted or refreshed by omp. docs/extensions.md:246
+- [ ] EXT-930 (P2) `ctx` offers `ui`, `mode` (tui/rpc/json/print), `hasUI`, `cwd`, `sessionManager`, `models` (list/current/resolve/family), `agent{kind,id,name,depth}`, `getSystemPrompt`, `isIdle`, `abort`, `shutdown`, `compact`, `hideSkill`/`unhideSkill`. packages/coding-agent/src/extensibility/extensions/types.ts:817
+- [ ] EXT-931 (P2) `ctx.ui` offers select, confirm, input, editor, notify, custom component, setStatus, setWorkingMessage, setWidget (above/below editor), header, footer, title, editor text, autocomplete providers, terminal input, themes, tools-expanded. packages/coding-agent/src/extensibility/extensions/types.ts:2512
 - [ ] EXT-932 (P2) Without a TUI, UI calls are no-ops with defaults; RPC mode forwards dialogs to the client. packages/coding-agent/src/extensibility/extensions/noop-ui-context.ts:1
-- [ ] EXT-933 (P2) `pi.exec(command,args,{cwd,signal,timeout})` runs a process, usable during load. packages/coding-agent/src/extensibility/extensions/loader.ts:310
-- [ ] EXT-934 (P2) `ctx.setInterval/setTimeout/clearTimer`: callback errors are reported, not fatal; timers are unref'd and cleared at shutdown. packages/coding-agent/src/extensibility/extensions/managed-timers.ts:80
-- [ ] EXT-935 (P2) `pi.events` is a shared event bus between extensions, unsubscribed per extension on failure or reload. packages/coding-agent/src/extensibility/extensions/loader.ts:150
-- [ ] EXT-936 (P2) `ctx.runEphemeralTurn` asks the current model a side question without touching history (`maxTokens`, `maxContextBytes`, `tools:false`; reply deduped and capped at 4 KiB). docs/extensions.md:420
-- [ ] EXT-937 (P2) `ctx.startAsyncJob(label,run)` creates a background job (label cut to 120 chars, progress keeps 50 KB / 3000 lines, throws at `async.maxJobs`). docs/extensions.md:440
-- [ ] EXT-938 (P2) `ctx.startAgent(spec,run)` shows an externally driven agent as a subagent with transcript, follow-ups, kill; duplicate id throws `Agent id "<id>" is already registered.`. packages/coding-agent/src/extensibility/extensions/agent-run.ts:150
-- [ ] EXT-939 (P2) `ctx.sessionModes` (TUI) gets/sets plan, vibe, goal, loop modes, refusing with `busy|conflict|disabled|invalid_request`; `extensionHandlers.modeControl=false` refuses `set`. packages/coding-agent/src/extensibility/extensions/types.ts:1876
-- [ ] EXT-940 (P2) `ctx.getContextUsage`/`getContextBreakdown`, `getAsyncJobSnapshot`/`cancelAsyncJob`, `getApprovalMode`, `resolveToolApproval`, `resolvePlanReview`, `openPlanReview`. packages/coding-agent/src/extensibility/extensions/types.ts:1016
-- [ ] EXT-941 (P2) `ctx.memory` (status/search/save) and `ctx.annotations` (submit/open; LLM review diffs over 50000 chars or 20 files rejected). docs/extensions.md:380
-- [ ] EXT-942 (P2) `registerTodoBackend({id,replace,apply?})`: `replace` gets the whole list after each change; `apply` may refuse a `todo` call (`Todo backend "<id>" did not accept this change: <reason>`), waited about 10s. packages/coding-agent/src/extensibility/extensions/runner.ts:618
-- [ ] EXT-943 (P2) A custom/extension tool's `approval` and render hooks take part in the approval dialog and the transcript; a throwing renderer falls back to the generic card. packages/coding-agent/src/extensibility/extensions/wrapper.ts:550
-- [ ] EXT-944 (P3) `ctx.startLive` runs a `/live` voice session on an extension-owned WebRTC peer. docs/extensions.md:470
-- [ ] EXT-945 (P3) `registerFileWriteFallback`/`registerFileDeleteFallback`: tried in order when a write or delete is denied; a throwing handler is skipped. packages/coding-agent/src/extensibility/extensions/runner.ts:1350
-- [ ] EXT-946 (P3) `registerLinkScheme` (two or more characters, not a standard or omp scheme) and `registerComposerShape` (not a built-in id). packages/coding-agent/src/extensibility/extensions/loader.ts:200
-- [ ] EXT-947 (P3) `ctx.invokeTool` delegates to a native built-in; unknown name fails, depth over 8 fails. packages/coding-agent/src/extensibility/extensions/runner.ts:970
+- [ ] EXT-933 (P2) `pi.exec(command,args,{cwd,signal,timeout})` runs a process, usable during load. packages/coding-agent/src/extensibility/extensions/loader.ts:483
+- [ ] EXT-934 (P2) `ctx.setInterval/setTimeout/clearTimer`: callback errors are reported, not fatal; timers are unref'd and cleared at shutdown. packages/coding-agent/src/extensibility/extensions/managed-timers.ts:10
+- [ ] EXT-935 (P2) `pi.events` is a shared event bus between extensions, unsubscribed per extension on failure or reload. packages/coding-agent/src/extensibility/extensions/loader.ts:572
+- [ ] EXT-936 (P2) `ctx.runEphemeralTurn` asks the current model a side question without touching history (`maxTokens`, `maxContextBytes`, `tools:false`; reply deduped and capped at 4 KiB). docs/extensions.md:531
+- [ ] EXT-937 (P2) `ctx.startAsyncJob(label,run)` creates a background job (label cut to 120 chars, progress keeps 50 KB / 3000 lines, throws at `async.maxJobs`). docs/extensions.md:555
+- [ ] EXT-938 (P2) `ctx.startAgent(spec,run)` shows an externally driven agent as a subagent with transcript, follow-ups, kill; duplicate id throws `Agent id "<id>" is already registered.`. packages/coding-agent/src/extensibility/extensions/agent-run.ts:156
+- [ ] EXT-939 (P2) `ctx.sessionModes` (TUI) gets/sets plan, vibe, goal, loop modes, refusing with `busy|conflict|disabled|invalid_request`; `extensionHandlers.modeControl=false` refuses `set`. packages/coding-agent/src/extensibility/extensions/types.ts:1870
+- [ ] EXT-940 (P2) `ctx.getContextUsage`/`getContextBreakdown`, `getAsyncJobSnapshot`/`cancelAsyncJob`, `getApprovalMode`, `resolveToolApproval`, `resolvePlanReview`, `openPlanReview`. packages/coding-agent/src/extensibility/extensions/types.ts:705
+- [ ] EXT-941 (P2) `ctx.memory` (status/search/save) and `ctx.annotations` (submit/open; LLM review diffs over 50000 chars or 20 files rejected). docs/extensions.md:508
+- [ ] EXT-942 (P2) `registerTodoBackend({id,replace,apply?})`: `replace` gets the whole list after each change; `apply` may refuse a `todo` call (`Todo backend "<id>" did not accept this change: <reason>`), waited about 10s. packages/coding-agent/src/extensibility/extensions/runner.ts:2043
+- [ ] EXT-943 (P2) A custom/extension tool's `approval` and render hooks take part in the approval dialog and the transcript; a throwing renderer falls back to the generic card. packages/coding-agent/src/extensibility/extensions/wrapper.ts:101
+- [ ] EXT-944 (P3) `ctx.startLive` runs a `/live` voice session on an extension-owned WebRTC peer. docs/extensions.md:595
+- [ ] EXT-945 (P3) `registerFileWriteFallback`/`registerFileDeleteFallback`: tried in order when a write or delete is denied; a throwing handler is skipped. packages/coding-agent/src/extensibility/extensions/runner.ts:1349
+- [ ] EXT-946 (P3) `registerLinkScheme` (two or more characters, not a standard or omp scheme) and `registerComposerShape` (not a built-in id). packages/coding-agent/src/extensibility/extensions/loader.ts:405
+- [ ] EXT-947 (P3) `ctx.invokeTool` delegates to a native built-in; unknown name fails, depth over 8 fails. packages/coding-agent/src/extensibility/extensions/runner.ts:2235
 
 ### Extension dispatch
 
 - [ ] EXT-948 (P2) Most handlers get 30s (`EXTENSION_HANDLER_TIMEOUT_MS`), `session_shutdown` runs concurrently with 2s; time in UI dialogs does not count for gate events; timeouts are logged `Extension handler timed out`. packages/coding-agent/src/extensibility/extensions/runner.ts:173
-- [ ] EXT-949 (P2) `tool_call` uses `extensionHandlers.toolCallTimeoutMs` (30000) and fails closed: the tool is blocked with `Extension failed, blocking execution: <error>`. packages/coding-agent/src/extensibility/extensions/wrapper.ts:420
-- [ ] EXT-950 (P2) Handler exceptions on other events are reported as extension errors with path and event, without stopping other handlers. packages/coding-agent/src/extensibility/extensions/runner.ts:2500
-- [ ] EXT-951 (P2) A `tool_call` revision of input is what gets approved and run; a preflight veto throws its reason; if session or cwd changed meanwhile the call fails `Session or working directory changed before the tool could run`. packages/coding-agent/src/extensibility/extensions/wrapper.ts:435
-- [ ] EXT-952 (P3) `credential_disabled` (32) and `mcp_notification` (100) events raised before initialize are queued and flushed. packages/coding-agent/src/extensibility/extensions/runner.ts:493
-- [ ] EXT-953 (P3) Subagents rebind the parent's imported factories with fresh registrations; module variables are shared; extensions are not sandboxed. docs/extension-loading.md:250
+- [ ] EXT-949 (P2) `tool_call` uses `extensionHandlers.toolCallTimeoutMs` (30000) and fails closed: the tool is blocked with `Extension failed, blocking execution: <error>`. packages/coding-agent/src/extensibility/extensions/wrapper.ts:429
+- [ ] EXT-950 (P2) Handler exceptions on other events are reported as extension errors with path and event, without stopping other handlers. packages/coding-agent/src/extensibility/extensions/runner.ts:2153
+- [ ] EXT-951 (P2) A `tool_call` revision of input is what gets approved and run; a preflight veto throws its reason; if session or cwd changed meanwhile the call fails `Session or working directory changed before the tool could run`. packages/coding-agent/src/extensibility/extensions/wrapper.ts:506
+- [ ] EXT-952 (P3) `credential_disabled` (32) and `mcp_notification` (100) events raised before initialize are queued and flushed. packages/coding-agent/src/extensibility/extensions/runner.ts:496
+- [ ] EXT-953 (P3) Subagents rebind the parent's imported factories with fresh registrations; module variables are shared; extensions are not sandboxed. docs/extension-loading.md:342
 
 ### Custom tools
 
-- [ ] EXT-954 (P2) Custom tools are modules in `<agentDir>/tools` and `.omp/tools` (`*.ts|js`, `<dir>/index.ts`), plugin `tools` entries and configured paths; `.d.ts`, `.md`, `.json` are not executed. packages/coding-agent/src/extensibility/custom-tools/loader.ts:1
-- [ ] EXT-955 (P2) A module default-exports `factory(pi)` returning one tool or an array (`name,label,description,parameters,execute(id,params,onUpdate,ctx,signal),onSession?,renderCall?,renderResult?`). packages/coding-agent/src/extensibility/custom-tools/types.ts:1
-- [ ] EXT-956 (P2) A name that collides with a built-in or an earlier custom tool is rejected and reported; other entries still load. packages/coding-agent/src/extensibility/custom-tools/loader.ts:100
+- [ ] EXT-954 (P2) Custom tools are modules in `<agentDir>/tools` and `.omp/tools` (`*.ts|js`, `<dir>/index.ts`), plugin `tools` entries and configured paths; `.d.ts`, `.md`, `.json` are not executed. packages/coding-agent/src/extensibility/custom-tools/loader.ts:386
+- [ ] EXT-955 (P2) A module default-exports `factory(pi)` returning one tool or an array (`name,label,description,parameters,execute(id,params,onUpdate,ctx,signal),onSession?,renderCall?,renderResult?`). packages/coding-agent/src/extensibility/custom-tools/types.ts:183
+- [ ] EXT-956 (P2) A name that collides with a built-in or an earlier custom tool is rejected and reported; other entries still load. packages/coding-agent/src/extensibility/custom-tools/loader.ts:74
 - [ ] EXT-957 (P2) `onSession` receives start, switch, branch, tree, shutdown, auto_compaction_*, auto_retry_*, ttsr_triggered, todo_reminder; its errors are warnings. packages/coding-agent/src/extensibility/custom-tools/wrapper.ts:1
 - [ ] EXT-958 (P2) `pushPendingAction` stages a preview finalized by resolve/reject, else `Pending action store unavailable for custom tools in this runtime.`. packages/coding-agent/src/extensibility/custom-tools/loader.ts:200
-- [ ] EXT-959 (P2) Tools load per working directory: `/move` or resuming elsewhere loads the destination's tools and suspends the old ones. docs/custom-tools.md:30
-- [ ] EXT-960 (P2) With `tools.commands` on and bash active, discoverable custom tools are offered as bash commands (`<name> --help`) instead of top-level tools. docs/custom-tools.md:170
+- [ ] EXT-959 (P2) Tools load per working directory: `/move` or resuming elsewhere loads the destination's tools and suspends the old ones. docs/custom-tools.md:29
+- [ ] EXT-960 (P2) With `tools.commands` on and bash active, discoverable custom tools are offered as bash commands (`<name> --help`) instead of top-level tools. docs/custom-tools.md:171
 
 ### Slash commands and custom commands
 
-- [ ] EXT-961 (P1) A `/name args` input that matches a markdown command file is replaced by its body: `$1…`, `$ARGUMENTS`, template variables; args are appended when the body names none. packages/coding-agent/src/extensibility/slash-commands.ts:150
-- [ ] EXT-962 (P2) Markdown commands come from `.omp/commands`, `<agentDir>/commands` and foreign tool folders; `description` (else first body line, cut at 60 chars), `argument-hint`, and `side: true` (answered as `/btw` side question) frontmatter. packages/coding-agent/src/extensibility/slash-commands.ts:50
-- [ ] EXT-963 (P2) Bundled template command `/init` exists unless a user or project file of that name shadows it. packages/coding-agent/src/task/commands.ts:11
-- [ ] EXT-964 (P2) Code commands are `<agentDir>/commands/<name>/index.{ts,js,mjs,cjs}` (also project/config dirs) exporting `factory(api)` with `name,description,execute`; errors `Command must export a default function`, `Command "<n>" must have a description|an execute function`. packages/coding-agent/src/extensibility/custom-commands/loader.ts:20
-- [ ] EXT-965 (P2) Bundled code commands `/review`, `/green` (CI) and `/annotate`; user commands may override them; two user/project commands of one name report `Command name "<n>" conflicts with existing command`. packages/coding-agent/src/extensibility/custom-commands/loader.ts:170
-- [ ] EXT-966 (P2) A command's `execute` returning a string sends it to the model as the prompt; returning nothing handles it locally. packages/coding-agent/src/extensibility/custom-commands/types.ts:1
+- [ ] EXT-961 (P1) A `/name args` input that matches a markdown command file is replaced by its body: `$1…`, `$ARGUMENTS`, template variables; args are appended when the body names none. packages/coding-agent/src/extensibility/slash-commands.ts:129
+- [ ] EXT-962 (P2) Markdown commands come from `.omp/commands`, `<agentDir>/commands` and foreign tool folders; `description` (else first body line, cut at 60 chars), `argument-hint`, and `side: true` (answered as `/btw` side question) frontmatter. packages/coding-agent/src/extensibility/slash-commands.ts:35
+- [ ] EXT-963 (P2) Bundled template command `/init` exists unless a user or project file of that name shadows it. packages/coding-agent/src/task/commands.ts:17
+- [ ] EXT-964 (P2) Code commands are `<agentDir>/commands/<name>/index.{ts,js,mjs,cjs}` (also project/config dirs) exporting `factory(api)` with `name,description,execute`; errors `Command must export a default function`, `Command "<n>" must have a description|an execute function`. packages/coding-agent/src/extensibility/custom-commands/loader.ts:61
+- [ ] EXT-965 (P2) Bundled code commands `/review`, `/green` (CI) and `/annotate`; user commands may override them; two user/project commands of one name report `Command name "<n>" conflicts with existing command`. packages/coding-agent/src/extensibility/custom-commands/loader.ts:242
+- [ ] EXT-966 (P2) A command's `execute` returning a string sends it to the model as the prompt; returning nothing handles it locally. packages/coding-agent/src/extensibility/custom-commands/types.ts:5
 
 ### Plugins
 
-- [ ] EXT-967 (P2) `omp plugin install` (alias `omp install`) accepts npm specs, git specs (`github:`, `gitlab:`, `bitbucket:`, `codeberg:`, `srht:`, `git:`, URLs), local paths (link) and `name@marketplace`. packages/coding-agent/src/cli/classify-install-target.ts:1
-- [ ] EXT-968 (P2) Feature brackets: `pkg` defaults, `pkg[*]` all, `pkg[]` none, `pkg[a,b]` named; unknown features error with the list. packages/coding-agent/src/extensibility/plugins/parser.ts:1
-- [ ] EXT-969 (P2) npm names and git specs with shell metacharacters are refused; userinfo credentials are stripped from `git+` URLs before storing. packages/coding-agent/src/extensibility/plugins/manager.ts:1
-- [ ] EXT-970 (P2) Plugins live under `~/.omp/plugins` (`package.json`, `node_modules`, `omp-plugins.lock.json` mode 0600 with enabled, features, settings); project root `<anchor>/.omp/plugins`. docs/plugin-manager-installer-plumbing.md:40
-- [ ] EXT-971 (P2) Manifest is `package.json` `omp` else `pi` (tools, extensions, features); a package without one installs but is not loaded. packages/coding-agent/src/extensibility/plugins/loader.ts:1
-- [ ] EXT-972 (P2) Install validates that every declared extension loads and rolls back package.json, lock and package on any failure. packages/coding-agent/src/extensibility/plugins/manager.ts:1
-- [ ] EXT-973 (P2) `plugin list|link|uninstall|enable|disable|upgrade|features|config get/set/delete`, `--json`, `--dry-run` (rejected with exit 1 on actions that cannot preview). packages/coding-agent/src/cli/plugin-cli.ts:1
-- [ ] EXT-974 (P2) `plugin doctor [--fix] [--load-extensions]` reports missing entries, orphan settings and invalid features. packages/coding-agent/src/extensibility/plugins/doctor.ts:1
-- [ ] EXT-975 (P2) Plugin conventional folders `skills/`, `hooks/pre|post/`, `tools/`, `commands/`, `rules/`, `prompts/`, `agents/`, `.mcp.json` are discovered for enabled npm/link plugins. packages/coding-agent/src/discovery/omp-plugins.ts:1
-- [ ] EXT-976 (P2) `.omp/plugin-overrides.json` disables plugins or overrides features/settings per project (read-only; invalid file logged and ignored). packages/coding-agent/src/extensibility/plugins/loader.ts:1
-- [ ] EXT-977 (P2) Packages whose root `plugin.json` declares Agent Plugins 1.0.0 supply `skills/` and `mcp.json` through the portable loader; an invalid manifest suppresses legacy discovery. packages/coding-agent/src/discovery/agent-plugin-format.ts:1
-- [ ] EXT-978 (P2) Manifest paths must stay inside the plugin directory and `${CLAUDE_PLUGIN_ROOT}`-style placeholders are substituted. packages/coding-agent/src/discovery/substitute-plugin-root.ts:1
-- [ ] EXT-979 (P2) Plugin settings schema (including `secret`) is edited by `plugin config` and the settings UI. packages/coding-agent/src/extensibility/plugins/settings-host.ts:1
-- [ ] EXT-980 (P3) `--plugin-dir` style roots load a plugin directory for one run. packages/coding-agent/src/discovery/plugin-dir-roots.ts:1
+- [ ] EXT-967 (P2) `omp plugin install` (alias `omp install`) accepts npm specs, git specs (`github:`, `gitlab:`, `bitbucket:`, `codeberg:`, `srht:`, `git:`, URLs), local paths (link) and `name@marketplace`. packages/coding-agent/src/cli/classify-install-target.ts:8
+- [ ] EXT-968 (P2) Feature brackets: `pkg` defaults, `pkg[*]` all, `pkg[]` none, `pkg[a,b]` named; unknown features error with the list. packages/coding-agent/src/extensibility/plugins/parser.ts:70
+- [ ] EXT-969 (P2) npm names and git specs with shell metacharacters are refused; userinfo credentials are stripped from `git+` URLs before storing. packages/coding-agent/src/extensibility/plugins/manager.ts:51
+- [ ] EXT-970 (P2) Plugins live under `~/.omp/plugins` (`package.json`, `node_modules`, `omp-plugins.lock.json` mode 0600 with enabled, features, settings); project root `<anchor>/.omp/plugins`. docs/plugin-manager-installer-plumbing.md:52
+- [ ] EXT-971 (P2) Manifest is `package.json` `omp` else `pi` (tools, extensions, features); a package without one installs but is not loaded. packages/coding-agent/src/extensibility/plugins/loader.ts:112
+- [ ] EXT-972 (P2) Install validates that every declared extension loads and rolls back package.json, lock and package on any failure. packages/coding-agent/src/extensibility/plugins/manager.ts:454
+- [ ] EXT-973 (P2) `plugin list|link|uninstall|enable|disable|upgrade|features|config get/set/delete`, `--json`, `--dry-run` (rejected with exit 1 on actions that cannot preview). packages/coding-agent/src/cli/plugin-cli.ts:911
+- [ ] EXT-974 (P2) `plugin doctor [--fix] [--load-extensions]` reports missing entries, orphan settings and invalid features. packages/coding-agent/src/extensibility/plugins/doctor.ts:45
+- [ ] EXT-975 (P2) Plugin conventional folders `skills/`, `hooks/pre|post/`, `tools/`, `commands/`, `rules/`, `prompts/`, `agents/`, `.mcp.json` are discovered for enabled npm/link plugins. packages/coding-agent/src/discovery/omp-plugins.ts:50
+- [ ] EXT-976 (P2) `.omp/plugin-overrides.json` disables plugins or overrides features/settings per project (read-only; invalid file logged and ignored). packages/coding-agent/src/extensibility/plugins/loader.ts:71
+- [ ] EXT-977 (P2) Packages whose root `plugin.json` declares Agent Plugins 1.0.0 supply `skills/` and `mcp.json` through the portable loader; an invalid manifest suppresses legacy discovery. packages/coding-agent/src/discovery/agent-plugin-format.ts:5
+- [ ] EXT-978 (P2) Manifest paths must stay inside the plugin directory and `${CLAUDE_PLUGIN_ROOT}`-style placeholders are substituted. packages/coding-agent/src/discovery/substitute-plugin-root.ts:4
+- [ ] EXT-979 (P2) Plugin settings schema (including `secret`) is edited by `plugin config` and the settings UI. packages/coding-agent/src/extensibility/plugins/settings-host.ts:13
+- [ ] EXT-980 (P3) `--plugin-dir` style roots load a plugin directory for one run. packages/coding-agent/src/discovery/plugin-dir-roots.ts:15
 
 ### Marketplace
 
-- [ ] EXT-981 (P2) `/marketplace add <source>` / `omp plugin marketplace add`: `owner/repo`, `*.json` URL, git URL, or local directory; `remove`, `update [name]`, `list`. packages/coding-agent/src/extensibility/plugins/marketplace/source-resolver.ts:1
-- [ ] EXT-982 (P2) Catalog is `.omp-plugin/marketplace.json`, else `.claude-plugin/marketplace.json`; `name`, `owner.name`, `plugins` required; invalid entries are skipped with a log. packages/coding-agent/src/extensibility/plugins/marketplace/fetcher.ts:1
-- [ ] EXT-983 (P2) Names: letters, digits, `-`, `.`, alphanumeric ends, ≤64; `name@marketplace` ≤128; no case-insensitive collisions. packages/coding-agent/src/extensibility/plugins/marketplace/types.ts:1
-- [ ] EXT-984 (P2) Plugin sources: `./path`, bare name under `metadata.pluginRoot`, `url`, `github`, `git-subdir` with `ref`/full `sha`; npm sources fail `npm plugin sources are not yet supported`. packages/coding-agent/src/extensibility/plugins/marketplace/source-resolver.ts:1
-- [ ] EXT-985 (P2) Install copies to `cache/plugins/<marketplace>___<plugin>___<version>/`, records `installed_plugins.json` (version 2) and symlinks into `node_modules`; version from catalog, plugin manifests, sha7 or `0.0.0`. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:1
-- [ ] EXT-986 (P2) `--scope user|project`: enabled project installs shadow user ones; ambiguous uninstall/enable requires the flag. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:1
-- [ ] EXT-987 (P2) `marketplace.autoUpdate` off|notify (default)|auto: catalogs older than 24h refreshed at startup; `notify` only logs. packages/coding-agent/src/extensibility/plugins/marketplace-auto-update.ts:1
-- [ ] EXT-988 (P2) In the TUI `/marketplace` opens a browser; `/plugins list|enable|disable` refresh skills, commands, agents and MCP at once. packages/coding-agent/src/slash-commands/builtin-marketplace.ts:1
-- [ ] EXT-989 (P2) `/reload` and `/reload keep` re-discover plugins, tools and extensions, keeping the old version of anything that fails. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:1
-- [ ] EXT-990 (P2) `lspServers`/`dapAdapters` from the catalog are written to `.lsp.json`/`.dap.*` in the installed plugin. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:1
-- [ ] EXT-991 (P2) Upgrade compares only entries with `version` (semver newer, else different) and preserves disabled state, features and settings. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:1
+- [ ] EXT-981 (P2) `/marketplace add <source>` / `omp plugin marketplace add`: `owner/repo`, `*.json` URL, git URL, or local directory; `remove`, `update [name]`, `list`. packages/coding-agent/src/extensibility/plugins/marketplace/source-resolver.ts:181
+- [ ] EXT-982 (P2) Catalog is `.omp-plugin/marketplace.json`, else `.claude-plugin/marketplace.json`; `name`, `owner.name`, `plugins` required; invalid entries are skipped with a log. packages/coding-agent/src/extensibility/plugins/marketplace/fetcher.ts:231
+- [ ] EXT-983 (P2) Names: letters, digits, `-`, `.`, alphanumeric ends, ≤64; `name@marketplace` ≤128; no case-insensitive collisions. packages/coding-agent/src/extensibility/plugins/marketplace/types.ts:33
+- [ ] EXT-984 (P2) Plugin sources: `./path`, bare name under `metadata.pluginRoot`, `url`, `github`, `git-subdir` with `ref`/full `sha`; npm sources fail `npm plugin sources are not yet supported`. packages/coding-agent/src/extensibility/plugins/marketplace/source-resolver.ts:79
+- [ ] EXT-985 (P2) Install copies to `cache/plugins/<marketplace>___<plugin>___<version>/`, records `installed_plugins.json` (version 2) and symlinks into `node_modules`; version from catalog, plugin manifests, sha7 or `0.0.0`. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:451
+- [ ] EXT-986 (P2) `--scope user|project`: enabled project installs shadow user ones; ambiguous uninstall/enable requires the flag. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:678
+- [ ] EXT-987 (P2) `marketplace.autoUpdate` off|notify (default)|auto: catalogs older than 24h refreshed at startup; `notify` only logs. packages/coding-agent/src/extensibility/plugins/marketplace-auto-update.ts:3
+- [ ] EXT-988 (P2) In the TUI `/marketplace` opens a browser; `/plugins list|enable|disable` refresh skills, commands, agents and MCP at once. packages/coding-agent/src/slash-commands/builtin-marketplace.ts:293
+- [ ] EXT-989 (P2) `/reload` and `/reload keep` re-discover plugins, tools and extensions, keeping the old version of anything that fails. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:497
+- [ ] EXT-990 (P2) `lspServers`/`dapAdapters` from the catalog are written to `.lsp.json`/`.dap.*` in the installed plugin. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:541
+- [ ] EXT-991 (P2) Upgrade compares only entries with `version` (semver newer, else different) and preserves disabled state, features and settings. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:757
 
 ### Themes
 
-- [ ] EXT-992 (P1) `theme.dark` (titanium) and `theme.light` (light) are picked by the terminal background (OSC 11, else COLORFGBG, else dark). packages/coding-agent/src/ui/theme/service.ts:1
-- [ ] EXT-993 (P2) Custom themes are `<agentDir>/themes/<name>.json` with `name`, `colors`, optional `vars`, `export`, `terminal`, `symbols`; built-in names win. packages/tui/src/theme/loader.ts:1
-- [ ] EXT-994 (P2) All color tokens are required except `thinkingMax`, `btwMode`, `assistantMessageText`, `mdExtensionLink`, `subagent1-6`; missing ones give a grouped error. packages/tui/src/theme/schema.ts:1
+- [ ] EXT-992 (P1) `theme.dark` (titanium) and `theme.light` (light) are picked by the terminal background (OSC 11, else COLORFGBG, else dark). packages/coding-agent/src/ui/theme/service.ts:198
+- [ ] EXT-993 (P2) Custom themes are `<agentDir>/themes/<name>.json` with `name`, `colors`, optional `vars`, `export`, `terminal`, `symbols`; built-in names win. packages/tui/src/theme/loader.ts:2
+- [ ] EXT-994 (P2) All color tokens are required except `thinkingMax`, `btwMode`, `assistantMessageText`, `mdExtensionLink`, `subagent1-6`; missing ones give a grouped error. packages/tui/src/theme/schema.ts:107
 - [ ] EXT-995 (P2) Color values: `#RRGGBB`, 256 index, `vars` reference (nested; missing or circular throws), `""` terminal default. packages/tui/src/theme/loader.ts:1
-- [ ] EXT-996 (P2) A theme that fails to load falls back to `dark` with a warning naming theme and error; `Theme not found: <name>`. packages/coding-agent/src/ui/theme/service.ts:1
-- [ ] EXT-997 (P2) The active custom theme file is watched and reloaded on change, keeping the last good one. packages/tui/src/theme/runtime.ts:1
-- [ ] EXT-998 (P2) `symbolPreset` overrides theme `symbols.preset` (unicode|nerd|ascii); `symbols.overrides` and `spinnerFrames` apply, unknown keys ignored. packages/tui/src/theme/symbols.ts:1
-- [ ] EXT-999 (P3) `colorBlindMode` shifts only `toolDiffAdded` toward blue. packages/tui/src/theme/theme.ts:1
+- [ ] EXT-996 (P2) A theme that fails to load falls back to `dark` with a warning naming theme and error; `Theme not found: <name>`. packages/coding-agent/src/ui/theme/service.ts:253
+- [ ] EXT-997 (P2) The active custom theme file is watched and reloaded on change, keeping the last good one. packages/tui/src/theme/runtime.ts:251
+- [ ] EXT-998 (P2) `symbolPreset` overrides theme `symbols.preset` (unicode|nerd|ascii); `symbols.overrides` and `spinnerFrames` apply, unknown keys ignored. packages/tui/src/theme/symbols.ts:63
+- [ ] EXT-999 (P3) `colorBlindMode` shifts only `toolDiffAdded` toward blue. packages/tui/src/theme/theme.ts:35
 
 ### MCP config
 
-- [ ] EXT-1000 (P1) Servers come from `.omp/mcp.json`, `.omp/.mcp.json`, `<agentDir>/mcp.json|.mcp.json`, extension packages, Claude, Agent Plugins, marketplace plugins, Codex, OpenCode, root `mcp.json`/`.mcp.json`, in that priority; first name wins, no merging. docs/mcp-config.md:420
-- [ ] EXT-1001 (P1) File shape `{$schema?, mcpServers, disabledServers, enabledServers}`; names ≤100 chars of letters, digits, `_ - . :` and single spaces. packages/coding-agent/src/mcp/config-writer.ts:125
-- [ ] EXT-1002 (P1) Server fields: `type` stdio|http|sse, `command,args,env,cwd`, `url,headers`, `enabled`, `timeout` (ms, 0 off), `auth`, `oauth`; URL-only infers http, command infers stdio. packages/coding-agent/src/mcp/types.ts:1
-- [ ] EXT-1003 (P2) OMP-only fields `requestIdFormat`, `platforms` (else skipped silently, listed under Other platforms), `instructions:false`; ignored in imported foreign configs (platforms list with a bad value is ignored with a warning). docs/mcp-config.md:80
-- [ ] EXT-1004 (P2) Validation: stdio needs `command`, http/sse need `url`, not both, unknown type rejected: `Server "n": stdio server requires "command" field`, `Server "n": both "command" and "url" are set`. packages/coding-agent/src/mcp/config.ts:1
-- [ ] EXT-1005 (P2) A lower-priority server with a different name but equivalent transport, endpoint, auth and id mode is shadowed. docs/mcp-config.md:425
-- [ ] EXT-1006 (P2) User `disabledServers` hides a name from every source; `enabledServers` force-enables `enabled:false`, transform-dropped or platform-skipped entries; disabled wins. docs/mcp-config.md:240
-- [ ] EXT-1007 (P2) OpenCode `mcp` maps from project root and `.opencode/` are deep-merged per server with `{env:}`/`{file:}` substitution. packages/coding-agent/src/discovery/opencode.ts:1
-- [ ] EXT-1008 (P2) `mcp.enableProjectConfig=false` removes all project sources before dedupe. packages/coding-agent/src/mcp/config.ts:1
-- [ ] EXT-1009 (P2) `${VAR}` and `${VAR:-default}` expand in OMP-native and root files; unresolved stay literal. docs/mcp-config.md:200
-- [ ] EXT-1010 (P2) At connect, `env` and `headers` values starting `!` run as a shell command (10s, stdout trimmed, cached; rerun on reconnect or 401/403; failure omits the key, retried after 30s); else a value naming a set env var is replaced, else literal. docs/mcp-config.md:215
-- [ ] EXT-1011 (P2) Portable Agent Plugin servers expand only `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`, keep other values literal and lock headers to the origin. docs/mcp-config.md:212
-- [ ] EXT-1012 (P2) Claude marketplace plugin timeouts under 1000 are ignored with a warning. docs/mcp-config.md:100
-- [ ] EXT-1013 (P2) Built-in drops: browser MCP servers while the browser prelude is callable; Codex `node_repl` while eval JS is on (`mcp.builtinTransforms`); Exa servers when native Exa search covers them. docs/mcp-config.md:265
-- [ ] EXT-1014 (P2) `mcp.allowedServers` / `--only-mcp a,b` load only the named servers. docs/mcp-config.md:300
-- [ ] EXT-1015 (P2) ACP sessions load only host-passed servers plus `mcp.acpServers` names; a host server wins a name clash. docs/mcp-config.md:315
-- [ ] EXT-1016 (P2) Writers add `$schema`, reject `Server "n" already exists in <path>` and `Server "n" not found in <path>`; disable/enable of foreign-sourced servers uses the user lists, not the foreign file. packages/coding-agent/src/mcp/config-writer.ts:140
-- [ ] EXT-1017 (P2) Named profiles use their own user `mcp.json`. docs/mcp-config.md:45
+- [ ] EXT-1000 (P1) Servers come from `.omp/mcp.json`, `.omp/.mcp.json`, `<agentDir>/mcp.json|.mcp.json`, extension packages, Claude, Agent Plugins, marketplace plugins, Codex, OpenCode, root `mcp.json`/`.mcp.json`, in that priority; first name wins, no merging. docs/mcp-config.md:40
+- [ ] EXT-1001 (P1) File shape `{$schema?, mcpServers, disabledServers, enabledServers}`; names ≤100 chars of letters, digits, `_ - . :` and single spaces. packages/coding-agent/src/mcp/config-writer.ts:226
+- [ ] EXT-1002 (P1) Server fields: `type` stdio|http|sse, `command,args,env,cwd`, `url,headers`, `enabled`, `timeout` (ms, 0 off), `auth`, `oauth`; URL-only infers http, command infers stdio. packages/coding-agent/src/mcp/types.ts:58
+- [ ] EXT-1003 (P2) OMP-only fields `requestIdFormat`, `platforms` (else skipped silently, listed under Other platforms), `instructions:false`; ignored in imported foreign configs (platforms list with a bad value is ignored with a warning). docs/mcp-config.md:105
+- [ ] EXT-1004 (P2) Validation: stdio needs `command`, http/sse need `url`, not both, unknown type rejected: `Server "n": stdio server requires "command" field`, `Server "n": both "command" and "url" are set`. packages/coding-agent/src/mcp/config.ts:504
+- [ ] EXT-1005 (P2) A lower-priority server with a different name but equivalent transport, endpoint, auth and id mode is shadowed. docs/mcp-config.md:577
+- [ ] EXT-1006 (P2) User `disabledServers` hides a name from every source; `enabledServers` force-enables `enabled:false`, transform-dropped or platform-skipped entries; disabled wins. docs/mcp-config.md:465
+- [ ] EXT-1007 (P2) OpenCode `mcp` maps from project root and `.opencode/` are deep-merged per server with `{env:}`/`{file:}` substitution. packages/coding-agent/src/discovery/opencode.ts:73
+- [ ] EXT-1008 (P2) `mcp.enableProjectConfig=false` removes all project sources before dedupe. packages/coding-agent/src/mcp/config.ts:27
+- [ ] EXT-1009 (P2) `${VAR}` and `${VAR:-default}` expand in OMP-native and root files; unresolved stay literal. docs/mcp-config.md:412
+- [ ] EXT-1010 (P2) At connect, `env` and `headers` values starting `!` run as a shell command (10s, stdout trimmed, cached; rerun on reconnect or 401/403; failure omits the key, retried after 30s); else a value naming a set env var is replaced, else literal. docs/mcp-config.md:436
+- [ ] EXT-1011 (P2) Portable Agent Plugin servers expand only `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`, keep other values literal and lock headers to the origin. docs/mcp-config.md:432
+- [ ] EXT-1012 (P2) Claude marketplace plugin timeouts under 1000 are ignored with a warning. docs/mcp-config.md:113
+- [ ] EXT-1013 (P2) Built-in drops: browser MCP servers while the browser prelude is callable; Codex `node_repl` while eval JS is on (`mcp.builtinTransforms`); Exa servers when native Exa search covers them. docs/mcp-config.md:611
+- [ ] EXT-1014 (P2) `mcp.allowedServers` / `--only-mcp a,b` load only the named servers. docs/mcp-config.md:513
+- [ ] EXT-1015 (P2) ACP sessions load only host-passed servers plus `mcp.acpServers` names; a host server wins a name clash. docs/mcp-config.md:523
+- [ ] EXT-1016 (P2) Writers add `$schema`, reject `Server "n" already exists in <path>` and `Server "n" not found in <path>`; disable/enable of foreign-sourced servers uses the user lists, not the foreign file. packages/coding-agent/src/mcp/config-writer.ts:169
+- [ ] EXT-1017 (P2) Named profiles use their own user `mcp.json`. docs/mcp-config.md:20
 
 ### MCP startup and tools
 
-- [ ] EXT-1018 (P1) Configured servers connect at session start; a 250ms window (`mcp.startupTimeoutMs`, `OMP_MCP_STARTUP_TIMEOUT_MS`, 0 waits) gates the first tools, others join later; interactive first turn waits up to 1.5s. docs/mcp-runtime-lifecycle.md:30
-- [ ] EXT-1019 (P1) MCP tools register as `mcp__<server>_<tool>`: lowercased, non `[a-z0-9_]` to `_`, redundant server prefix removed, over 64 chars truncated with an 8-char base36 hash. packages/coding-agent/src/mcp/tool-bridge.ts:671
-- [ ] EXT-1020 (P1) A failing server is reported and the others still work; discovery failure leaves no MCP tools and one error. docs/mcp-runtime-lifecycle.md:190
-- [ ] EXT-1021 (P2) A model name in the `mcp__server__tool` spelling resolves to the registered tool. packages/coding-agent/src/mcp/tool-bridge.ts:760
-- [ ] EXT-1022 (P2) Tool results: text and images inline; audio and blobs saved as session artifacts; resources shown as `[Resource: <uri>]`; progress shown, updated at most every 50ms. packages/coding-agent/src/mcp/tool-bridge.ts:300
-- [ ] EXT-1023 (P2) Server instructions appear in an `MCP Server Instructions` prompt section (unless `instructions:false`); later changes arrive as a hidden notice so the cached prefix survives. docs/mcp-config.md:90
-- [ ] EXT-1024 (P2) A server with more than `mcp.namespaceThreshold` (12) tools becomes one namespace command/eval global `mcp-<server>` with grouped subcommands and `--help`. packages/coding-agent/src/mcp/namespaces.ts:1
-- [ ] EXT-1025 (P2) `mcp.evalNamespaces` exposes servers as callable globals in eval cells (JS and Python). packages/coding-agent/src/mcp/eval-namespaces.ts:1
+- [ ] EXT-1018 (P1) Configured servers connect at session start; a 250ms window (`mcp.startupTimeoutMs`, `OMP_MCP_STARTUP_TIMEOUT_MS`, 0 waits) gates the first tools, others join later; interactive first turn waits up to 1.5s. docs/mcp-runtime-lifecycle.md:10
+- [ ] EXT-1019 (P1) MCP tools register as `mcp__<server>_<tool>`: lowercased, non `[a-z0-9_]` to `_`, redundant server prefix removed, over 64 chars truncated with an 8-char base36 hash. packages/coding-agent/src/mcp/tool-bridge.ts:668
+- [ ] EXT-1020 (P1) A failing server is reported and the others still work; discovery failure leaves no MCP tools and one error. docs/mcp-runtime-lifecycle.md:27
+- [ ] EXT-1021 (P2) A model name in the `mcp__server__tool` spelling resolves to the registered tool. packages/coding-agent/src/mcp/tool-bridge.ts:797
+- [ ] EXT-1022 (P2) Tool results: text and images inline; audio and blobs saved as session artifacts; resources shown as `[Resource: <uri>]`; progress shown, updated at most every 50ms. packages/coding-agent/src/mcp/tool-bridge.ts:336
+- [ ] EXT-1023 (P2) Server instructions appear in an `MCP Server Instructions` prompt section (unless `instructions:false`); later changes arrive as a hidden notice so the cached prefix survives. docs/mcp-config.md:109
+- [ ] EXT-1024 (P2) A server with more than `mcp.namespaceThreshold` (12) tools becomes one namespace command/eval global `mcp-<server>` with grouped subcommands and `--help`. packages/coding-agent/src/mcp/namespaces.ts:154
+- [ ] EXT-1025 (P2) `mcp.evalNamespaces` exposes servers as callable globals in eval cells (JS and Python). packages/coding-agent/src/mcp/eval-namespaces.ts:2
 - [ ] EXT-1026 (P2) Tool approval policies are written against the `mcp__` registry names, also for namespaced members. packages/coding-agent/src/mcp/tool-bridge.ts:879
-- [ ] EXT-1027 (P2) A call to a server still connecting answers `MCP server "s" is still connecting; tool "t" is not yet available. Retry after the MCP connection completes.`. packages/coding-agent/src/sdk.ts:678
-- [ ] EXT-1028 (P2) Print/json mode waits for every server to list tools up to `OMP_MCP_TIMEOUT_MS` (30s); stragglers are named on stderr, `OMP_MCP_REQUIRE_READY=1` exits 1. docs/mcp-config.md:110
-- [ ] EXT-1029 (P2) Timeouts: `OMP_MCP_TIMEOUT_MS` over server `timeout`, default 10 min for tool calls (at least the tool's own timeout arg + 30s), 30s otherwise; progress restarts the deadline up to 1h. docs/mcp-protocol-transports.md:50
-- [ ] EXT-1030 (P2) Cancel or deadline sends `notifications/cancelled` and fails the call at once. docs/mcp-protocol-transports.md:52
-- [ ] EXT-1031 (P2) A retryable failure (connect, reset, closed, HTTP 404/502/503, expired session) reconnects and retries once; a request that may have reached the server is never replayed. packages/coding-agent/src/mcp/tool-bridge.ts:60
-- [ ] EXT-1032 (P2) List-changed notifications refresh tools, resources and prompts live. packages/coding-agent/src/mcp/manager.ts:1485
-- [ ] EXT-1033 (P2) A server may ask the user a form (elicitation) during a call or prompt; without a UI it is declined. packages/coding-agent/src/mcp/elicitation.ts:57
-- [ ] EXT-1034 (P2) `input_required` results are answered with `roots/list` (session roots) and retried up to 8 rounds; other asks fail. docs/mcp-protocol-transports.md:25
-- [ ] EXT-1035 (P2) Task subagents borrow the parent's MCP connections with the same deadlines. docs/mcp-config.md:105
-- [ ] EXT-1036 (P2) `o2ctl mcp mount` adds an ephemeral server for the session (never written; `--replace` only other mounts; OAuth opens the browser). docs/mcp-runtime-lifecycle.md:90
+- [ ] EXT-1027 (P2) A call to a server still connecting answers `MCP server "s" is still connecting; tool "t" is not yet available. Retry after the MCP connection completes.`. packages/coding-agent/src/sdk.ts:680
+- [ ] EXT-1028 (P2) Print/json mode waits for every server to list tools up to `OMP_MCP_TIMEOUT_MS` (30s); stragglers are named on stderr, `OMP_MCP_REQUIRE_READY=1` exits 1. docs/mcp-config.md:117
+- [ ] EXT-1029 (P2) Timeouts: `OMP_MCP_TIMEOUT_MS` over server `timeout`, default 10 min for tool calls (at least the tool's own timeout arg + 30s), 30s otherwise; progress restarts the deadline up to 1h. docs/mcp-protocol-transports.md:48
+- [ ] EXT-1030 (P2) Cancel or deadline sends `notifications/cancelled` and fails the call at once. docs/mcp-protocol-transports.md:48
+- [ ] EXT-1031 (P2) A retryable failure (connect, reset, closed, HTTP 404/502/503, expired session) reconnects and retries once; a request that may have reached the server is never replayed. packages/coding-agent/src/mcp/tool-bridge.ts:88
+- [ ] EXT-1032 (P2) List-changed notifications refresh tools, resources and prompts live. packages/coding-agent/src/mcp/manager.ts:704
+- [ ] EXT-1033 (P2) A server may ask the user a form (elicitation) during a call or prompt; without a UI it is declined. packages/coding-agent/src/mcp/elicitation.ts:51
+- [ ] EXT-1034 (P2) `input_required` results are answered with `roots/list` (session roots) and retried up to 8 rounds; other asks fail. docs/mcp-protocol-transports.md:24
+- [ ] EXT-1035 (P2) Task subagents borrow the parent's MCP connections with the same deadlines. docs/mcp-config.md:115
+- [ ] EXT-1036 (P2) `o2ctl mcp mount` adds an ephemeral server for the session (never written; `--replace` only other mounts; OAuth opens the browser). docs/mcp-runtime-lifecycle.md:74
 
 ### MCP resources and prompts
 
-- [ ] EXT-1037 (P2) Resources and templates are read with `read mcp://<uri>`; the prompt lists them. packages/coding-agent/src/sdk.ts:650
-- [ ] EXT-1038 (P2) With `mcp.notifications` on, resource subscriptions are opened and updates are injected into the session (`server="…" uri=…`, hint to read). packages/coding-agent/src/sdk.ts:650
-- [ ] EXT-1039 (P2) Each server prompt becomes the slash command `/<server>:<prompt>`; arguments positional or `name=value`, missing required ones throw `Missing required argument(s) for /s:p: … — usage: …`. packages/coding-agent/src/sdk.ts:1791
+- [ ] EXT-1037 (P2) Resources and templates are read with `read mcp://<uri>`; the prompt lists them. packages/coding-agent/src/sdk.ts:665
+- [ ] EXT-1038 (P2) With `mcp.notifications` on, resource subscriptions are opened and updates are injected into the session (`server="…" uri=…`, hint to read). packages/coding-agent/src/sdk.ts:7547
+- [ ] EXT-1039 (P2) Each server prompt becomes the slash command `/<server>:<prompt>`; arguments positional or `name=value`, missing required ones throw `Missing required argument(s) for /s:p: … — usage: …`. packages/coding-agent/src/sdk.ts:1813
 
 ### MCP transports and protocol
 
-- [ ] EXT-1040 (P1) stdio: one JSON-RPC message per line, non-JSON lines skipped, own process group, cwd = `cwd` or project dir; shutdown closes stdin, SIGTERM after 1s, SIGKILL after 2s; last 4 KiB of stderr on failures. packages/coding-agent/src/mcp/host/stdio-upstream.ts:1
-- [ ] EXT-1041 (P1) Handshake-era servers get `initialize` (2025-11-25, roots capability) then `notifications/initialized`; `ping` answered `{}`, `roots/list` with roots, other server requests `-32601`. packages/coding-agent/src/mcp/host/peers.ts:1
-- [ ] EXT-1042 (P2) Streamable HTTP: POST with `Accept: application/json, text/event-stream`, JSON or SSE replies, `Mcp-Session-Id`, optional GET listener, `Last-Event-ID` resume (never replays a POST), DELETE on close; non-OK errors read `HTTP <status>: <text>`. packages/coding-agent/src/mcp/host/http-upstream.ts:1
-- [ ] EXT-1043 (P2) Legacy SSE: GET url, same-origin `endpoint` event, POST there; stream loss fails pending requests. packages/coding-agent/src/mcp/host/sse-upstream.ts:1
-- [ ] EXT-1044 (P2) Revision 2026-07-28 servers are used statelessly (`server/discover`, `_meta` protocolVersion/clientInfo, `subscriptions/listen`, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` headers, ids as integers or snowflakes). docs/mcp-protocol-transports.md:20
-- [ ] EXT-1045 (P2) The server's era is probed once on a throwaway connection, remembered, and handshake verdicts rechecked after 7 days. packages/coding-agent/src/mcp/host/peers.ts:1
-- [ ] EXT-1046 (P2) Protocol errors keep code/message/data; transport failures carry stage, failure, retryable flag, exit code and stderr tail. packages/coding-agent/src/mcp/errors.ts:1
-- [ ] EXT-1047 (P3) `callMCP` is a separate 60s-timeout HTTP helper used by Exa/web search. packages/coding-agent/src/mcp/json-rpc.ts:1
+- [ ] EXT-1040 (P1) stdio: one JSON-RPC message per line, non-JSON lines skipped, own process group, cwd = `cwd` or project dir; shutdown closes stdin, SIGTERM after 1s, SIGKILL after 2s; last 4 KiB of stderr on failures. packages/coding-agent/src/mcp/host/stdio-upstream.ts:199
+- [ ] EXT-1041 (P1) Handshake-era servers get `initialize` (2025-11-25, roots capability) then `notifications/initialized`; `ping` answered `{}`, `roots/list` with roots, other server requests `-32601`. packages/coding-agent/src/mcp/host/peers.ts:916
+- [ ] EXT-1042 (P2) Streamable HTTP: POST with `Accept: application/json, text/event-stream`, JSON or SSE replies, `Mcp-Session-Id`, optional GET listener, `Last-Event-ID` resume (never replays a POST), DELETE on close; non-OK errors read `HTTP <status>: <text>`. packages/coding-agent/src/mcp/host/http-upstream.ts:172
+- [ ] EXT-1043 (P2) Legacy SSE: GET url, same-origin `endpoint` event, POST there; stream loss fails pending requests. packages/coding-agent/src/mcp/host/sse-upstream.ts:186
+- [ ] EXT-1044 (P2) Revision 2026-07-28 servers are used statelessly (`server/discover`, `_meta` protocolVersion/clientInfo, `subscriptions/listen`, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` headers, ids as integers or snowflakes). docs/mcp-protocol-transports.md:99
+- [ ] EXT-1045 (P2) The server's era is probed once on a throwaway connection, remembered, and handshake verdicts rechecked after 7 days. packages/coding-agent/src/mcp/host/peers.ts:1020
+- [ ] EXT-1046 (P2) Protocol errors keep code/message/data; transport failures carry stage, failure, retryable flag, exit code and stderr tail. packages/coding-agent/src/mcp/errors.ts:10
+- [ ] EXT-1047 (P3) `callMCP` is a separate 60s-timeout HTTP helper used by Exa/web search. packages/coding-agent/src/mcp/json-rpc.ts:125
 
 ### MCP sharing and lifecycle
 
-- [ ] EXT-1048 (P2) With `mcp.shared` on, servers run in a per-user daemon shared by sessions with equal command, args, cwd, env and credential-like inherited variables; daemon unreachable falls back in-process. docs/mcp-config.md:135
-- [ ] EXT-1049 (P2) Modern servers stop after `mcp.idleStopMinutes` (5) idle and restart on demand; handshake stdio servers stop when the last session leaves; remote handshake sessions are per omp session. docs/mcp-config.md:128
-- [ ] EXT-1050 (P2) Discovery and list results are cached on disk (server TTL, else 30 days) and served stale while refreshing, so unused servers start no process. docs/mcp-runtime-lifecycle.md:150
-- [ ] EXT-1051 (P2) After 5 failed starts or crashes in 30s a server refuses to start for 30s; `/mcp reconnect` clears it. docs/mcp-runtime-lifecycle.md:155
+- [ ] EXT-1048 (P2) With `mcp.shared` on, servers run in a per-user daemon shared by sessions with equal command, args, cwd, env and credential-like inherited variables; daemon unreachable falls back in-process. docs/mcp-config.md:129
+- [ ] EXT-1049 (P2) Modern servers stop after `mcp.idleStopMinutes` (5) idle and restart on demand; handshake stdio servers stop when the last session leaves; remote handshake sessions are per omp session. docs/mcp-config.md:133
+- [ ] EXT-1050 (P2) Discovery and list results are cached on disk (server TTL, else 30 days) and served stale while refreshing, so unused servers start no process. docs/mcp-runtime-lifecycle.md:40
+- [ ] EXT-1051 (P2) After 5 failed starts or crashes in 30s a server refuses to start for 30s; `/mcp reconnect` clears it. docs/mcp-runtime-lifecycle.md:129
 - [ ] EXT-1052 (P2) A working-directory change re-reads project config and reconnects. packages/coding-agent/src/mcp/reload.ts:1
-- [ ] EXT-1053 (P2) Session end releases leases; disposal is bounded to 3s. docs/mcp-runtime-lifecycle.md:195
-- [ ] EXT-1054 (P3) `omp ps` lists hosted server processes. docs/mcp-config.md:148
+- [ ] EXT-1053 (P2) Session end releases leases; disposal is bounded to 3s. docs/mcp-runtime-lifecycle.md:12
+- [ ] EXT-1054 (P3) `omp ps` lists hosted server processes. docs/mcp-config.md:151
 
 ### MCP OAuth
 
-- [ ] EXT-1055 (P2) A 401/403 (or `/mcp reauth`) discovers endpoints from `WWW-Authenticate`, protected-resource and authorization-server metadata (10s per fetch), else fails `Could not discover OAuth endpoints from server response.`. packages/coding-agent/src/mcp/oauth-discovery.ts:14
-- [ ] EXT-1056 (P2) Flow: PKCE S256, state, `resource` indicator, loopback callback on port 3000 `/callback` (from `oauth.callbackPort/callbackPath/redirectUri`), 5 minute deadline, manual code paste fallback. packages/coding-agent/src/mcp/oauth-flow.ts:114
-- [ ] EXT-1057 (P2) Without a client id, dynamic registration (`client_name: "Codex"`, public native client, `scope` if set); rejection messages name endpoint and status. packages/coding-agent/src/mcp/oauth-flow.ts:680
-- [ ] EXT-1058 (P2) Scopes: `oauth.scope` exact if set, else advertised; `insufficient_scope` adds to granted ones; `prompt=consent` for `offline_access`; Google adds `access_type=offline`. packages/coding-agent/src/mcp/oauth-flow.ts:490
-- [ ] EXT-1059 (P2) Non-http(s) authorization URLs are refused; HTTPS loopback redirect needs a different `callbackPort`. packages/coding-agent/src/mcp/oauth-flow.ts:175
-- [ ] EXT-1060 (P2) Credentials are stored per profile and URL (`mcp_oauth:profile:<profile>:<url>`), refreshed automatically, reused by any definition of that URL; an explicit `Authorization` header disables the fallback. packages/coding-agent/src/mcp/oauth-credentials.ts:18
-- [ ] EXT-1061 (P2) Friendly errors: `OAuth flow timed out. Please try again.`, `OAuth authorization failed. Please check your client credentials.`, invalid/expired code, unreachable server. packages/coding-agent/src/mcp/oauth-reauth.ts:675
+- [ ] EXT-1055 (P2) A 401/403 (or `/mcp reauth`) discovers endpoints from `WWW-Authenticate`, protected-resource and authorization-server metadata (10s per fetch), else fails `Could not discover OAuth endpoints from server response.`. packages/coding-agent/src/mcp/oauth-discovery.ts:481
+- [ ] EXT-1056 (P2) Flow: PKCE S256, state, `resource` indicator, loopback callback on port 3000 `/callback` (from `oauth.callbackPort/callbackPath/redirectUri`), 5 minute deadline, manual code paste fallback. packages/coding-agent/src/mcp/oauth-flow.ts:210
+- [ ] EXT-1057 (P2) Without a client id, dynamic registration (`client_name: "Codex"`, public native client, `scope` if set); rejection messages name endpoint and status. packages/coding-agent/src/mcp/oauth-flow.ts:685
+- [ ] EXT-1058 (P2) Scopes: `oauth.scope` exact if set, else advertised; `insufficient_scope` adds to granted ones; `prompt=consent` for `offline_access`; Google adds `access_type=offline`. packages/coding-agent/src/mcp/oauth-flow.ts:494
+- [ ] EXT-1059 (P2) Non-http(s) authorization URLs are refused; HTTPS loopback redirect needs a different `callbackPort`. packages/coding-agent/src/mcp/oauth-flow.ts:187
+- [ ] EXT-1060 (P2) Credentials are stored per profile and URL (`mcp_oauth:profile:<profile>:<url>`), refreshed automatically, reused by any definition of that URL; an explicit `Authorization` header disables the fallback. packages/coding-agent/src/mcp/oauth-credentials.ts:57
+- [ ] EXT-1061 (P2) Friendly errors: `OAuth flow timed out. Please try again.`, `OAuth authorization failed. Please check your client credentials.`, invalid/expired code, unreachable server. packages/coding-agent/src/mcp/oauth-reauth.ts:680
 - [ ] EXT-1062 (P2) A second login supersedes the running one (`MCP OAuth flow superseded by a new login`); Esc cancels. packages/coding-agent/src/mcp/oauth-reauth.ts:95
 
 ### /mcp command
 
-- [ ] EXT-1063 (P1) `/mcp` (subcommands add, list, remove, test, reauth, unauth, enable, disable, reconnect, reload, resources, prompts, notifications, help); `/mcp list` shows source file, status, era, pid, sharers, built-in replacements and mounts. packages/coding-agent/src/slash-commands/builtin-session.ts:872
-- [ ] EXT-1064 (P2) `/mcp add` opens a wizard, or `<name> [--scope project|user] [--url <url>] [-- <command...>]`; default write scope files are `.omp/mcp.json` or the user `mcp.json`. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:235
-- [ ] EXT-1065 (P2) `/mcp test` connects live bypassing cache; failures give tips (e.g. timeout); `reconnect` restarts one server, `reload` rediscovers all. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:96
+- [ ] EXT-1063 (P1) `/mcp` (subcommands add, list, remove, test, reauth, unauth, enable, disable, reconnect, reload, resources, prompts, notifications, help); `/mcp list` shows source file, status, era, pid, sharers, built-in replacements and mounts. packages/coding-agent/src/slash-commands/builtin-session.ts:874
+- [ ] EXT-1064 (P2) `/mcp add` opens a wizard, or `<name> [--scope project|user] [--url <url>] [-- <command...>]`; default write scope files are `.omp/mcp.json` or the user `mcp.json`. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:236
+- [ ] EXT-1065 (P2) `/mcp test` connects live bypassing cache; failures give tips (e.g. timeout); `reconnect` restarts one server, `reload` rediscovers all. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:1116
 - [ ] EXT-1066 (P2) ACP/RPC sessions have a text version of `/mcp`. packages/coding-agent/src/slash-commands/builtin-session.ts:894
 
 ## Gaps
 
 - There is no `omp mcp` subcommand in upstream's `commands/`; server management is `/mcp` and `o2ctl mcp`.
 - Rows from documentation only (code not opened): much of TTSR coordinator behaviour, hooks semantics, extension `ctx` details, marketplace and plugin manager, MCP transports, sharing and protocol, theme loading.
-- Line numbers ending `:1`, and many in the extension, plugin, theme and MCP groups, point at the file, not the exact line.
+- Line numbers ending `:1` point at the file only. In the TTSR, hooks, extension, plugin, theme and MCP groups the other line numbers were matched by keyword and can be off; treat the file as the citation.
 - Read only by name or not at all: `extensions/{runner,wrapper,types}.ts` bodies beyond signatures and error sites, `plugins/{manager,loader,doctor,legacy-pi-compat,git-url}.ts`, `plugins/marketplace/*`, `discovery/{claude-plugins,omp-plugins,omp-extension-roots,agent-plugins,agent-plugin-format,plugin-dir-roots,contained-path,substitute-plugin-root}.ts`, `mcp/{manager,client,link,protocol,eval-namespaces,namespaces,elicitation}.ts`, `mcp/host/*`, `daemon/modules/mcp.ts`, `modes/controllers/mcp-command-controller.ts`, `packages/tui/src/theme/*`, `extensibility/inventory/*` (the `/extensions` dashboard), `bundled` custom command bodies, the upstream tests for these areas.
 - Legacy pi compatibility shims (`legacy-pi-*`, `legacy-typebox.ts`) are only covered by the import-resolution row.
