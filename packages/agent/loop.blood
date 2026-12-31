@@ -1,6 +1,6 @@
 /// The turn loop: ask the model, run the tools it calls, take in what the person sends meanwhile, until the model is done.
 ///
-///     let outcome = omp.agent.run([omp.core.Message.user("hi", now)], omp.agent.Options { model, context: ctx, system })
+///     let outcome = omp.agent.run([omp.core.Message.user("hi", now)], omp.agent.Options { model, context, system })
 ///
 /// The conversation so far comes from `omp.core.Session`; everything new is stored there and shown through `omp.core.Front` as it happens.
 /// An empty prompt goes on from where the conversation stands, unanswered tool calls first. `Memo.Live` keeps a person's
@@ -36,6 +36,10 @@ pub struct Options {
     pub max_turns: Option<u64> = .None
     /// Unix milliseconds (`--max-time`).
     pub deadline_ms: Option<i64> = .None
+    /// The program ends with this run, so nothing is compacted behind the last answer.
+    pub single: bool = false
+    /// Nobody sees text before the run ends (`-p`), so an answer that broke off may be asked again whole.
+    pub buffered: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -65,26 +69,25 @@ pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000
 priv fn publish(m: omp.core.Message) needs { omp.core.Front, omp.core.Session } {
     omp.core.Front.emit(.MessageStart { message: m.clone() })
     omp.core.Front.emit(.MessageEnd { message: m.clone() })
-    store(m)
+    let _ = store(m)
 }
 
 /// Custom messages have an entry kind of their own in the session file.
-priv fn store(m: omp.core.Message) needs { omp.core.Session } {
-    if m.role != .Custom {
-        let _ = omp.core.append_message(m)
-        return
-    }
+priv fn store(m: omp.core.Message) -> str needs { omp.core.Session } {
+    if m.role != .Custom { return omp.core.append_message(m) }
     let body = m.to_json()
     let fields: Vec<(str, std.json.Value)> = []
     for key in ["customType", "content", "display", "details", "attribution", "excludeFromContext"] {
         if omp.core.at(body, key) is .Some(v) { fields.push((key.clone(), v.clone())) }
     }
-    let _ = omp.core.Session.append("custom_message", fields)
+    omp.core.Session.append("custom_message", fields)
 }
 
 priv struct Loop {
     o: Options
     specs: Vec<omp.core.ToolSpec>
+    /// Tokens of the system prompt and the tools.
+    fixed: u64 = 0
     rows: Vec<omp.core.Message>
     fresh: Vec<omp.core.Message> = []
     ids: Set<str>
@@ -93,6 +96,9 @@ priv struct Loop {
     paused: u64 = 0
     cut: u64 = 0
     failure: Option<omp.core.Failure> = .None
+    /// Where the last answer stands in `rows`, and its entry in the session.
+    answer_at: u64 = 0
+    answer_id: str = ""
 }
 
 priv fn Loop.add(mut l: Loop, m: omp.core.Message) {
@@ -117,25 +123,46 @@ priv fn open_calls(rows: Vec<omp.core.Message>) -> Option<omp.core.Message> {
     if last.role == .Assistant && (last.stop == .ToolUse || last.stop == .Stop) && !last.calls().is_empty() { .Some(last.clone()) } else { .None }
 }
 
-/// One pass of the loop, from `agent_start` to `agent_end`, without retries.
-pub fn run_once(prompt: Vec<omp.core.Message>, o: Options) -> Outcome
+priv fn opened(o: Options) -> Loop needs { omp.core.Tools, omp.core.Session } {
+    let specs = offered(o)
+    Loop { o: o.clone(), fixed: fixed_tokens(o, specs), specs, rows: omp.core.Session.messages(), ids: Set.new() }
+}
+
+/// Answers a prompt: turns until the model is done, with retries, reminders and fallback models where an answer went wrong.
+pub fn run(prompt: Vec<omp.core.Message>, options: Options) -> Outcome
     needs {
-        omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Memo,
+        omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, Routes,
         std.sys.Clock, std.sys.Random, std.tasks.Tasks,
     }
 {
-    let l = Loop { o: o.clone(), specs: offered(o), rows: omp.core.Session.messages(), ids: Set.new() }
-    omp.core.Front.emit(.AgentStart)
-    let end = l.go(prompt)
-    omp.core.Front.emit(.AgentEnd { messages: l.fresh.clone() })
-    let error: Option<str> = .None
-    if end == .Failed || end == .Aborted { for m in l.fresh { if m.role == .Assistant { error = m.error.clone() } } }
-    Outcome { end, messages: l.fresh.clone(), usage: l.usage, turns: l.turns, error, failure: l.failure.clone() }
+    let l = opened(with_stand_in(options))
+    let r = Recovery {}
+    let pending: u64 = 0
+    for m in prompt { pending += message_tokens(m) }
+    if !prompt.is_empty() { maintain(mut l, pending) }
+    let added: Vec<omp.core.Message> = []
+    let inputs = prompt.clone()
+    loop {
+        l.fresh = []
+        omp.core.Front.emit(.AgentStart)
+        let end = l.go(inputs)
+        inputs = []
+        let again = recover(mut l, mut r, end)
+        if !again && end == .Done && !l.o.single { maintain(mut l, 0) }
+        omp.core.Front.emit(.AgentEnd { messages: l.fresh.clone() })
+        added.append_cloned(l.fresh)
+        if again { continue }
+        if end == .Done { succeed(mut r) }
+        let error: Option<str> = .None
+        for m in added { if m.role == .Assistant { error = m.error.clone() } }
+        if r.given_up is .Some(why) { error = .Some(why.clone()) }
+        return Outcome { end: if r.given_up is .Some(_) { .Failed } else { end }, messages: added, usage: l.usage, turns: l.turns, error, failure: l.failure.clone() }
+    }
 }
 
 priv fn Loop.go(mut l: Loop, prompt: Vec<omp.core.Message>) -> End
     needs {
-        omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Memo,
+        omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, Routes,
         std.sys.Clock, std.sys.Random, std.tasks.Tasks,
     }
 {
@@ -147,6 +174,7 @@ priv fn Loop.go(mut l: Loop, prompt: Vec<omp.core.Message>) -> End
         omp.core.Front.emit(.TurnEnd { message: answer.clone(), results: results.clone() })
     }
     if !omp.core.Front.stopped() { inputs.append_cloned(omp.core.Front.take_steering()) }
+    let going = false
     loop {
         if l.late() {
             l.take_in(inputs)
@@ -157,6 +185,8 @@ priv fn Loop.go(mut l: Loop, prompt: Vec<omp.core.Message>) -> End
             return .OutOfTurns
         }
         if !inputs.is_empty() { l.cut = 0 }
+        if going && omp.core.setting_flag("compaction.midTurnEnabled", true) { maintain(mut l, 0) }
+        going = true
         omp.core.Front.emit(.TurnStart)
         l.take_in(inputs)
         let answer = l.ask()
@@ -216,7 +246,7 @@ priv fn Loop.settle(mut l: Loop, answer: omp.core.Message) -> bool
     go_on
 }
 
-priv fn Loop.request(l: Loop) -> omp.core.ModelRequest {
+priv fn request_of(l: Loop) -> omp.core.ModelRequest {
     let tools: Vec<omp.core.ToolSpec> = []
     for s in l.specs { tools.push(if l.o.intent { omp.core.ToolSpec { parameters: with_intent(s.parameters), ..s.clone() } } else { s.clone() }) }
     omp.core.ModelRequest {
@@ -233,7 +263,7 @@ priv fn Loop.ask(mut l: Loop) -> omp.core.Message
 {
     let sofar = std.sync.Shared.new_mutex<Partial>(Partial.new(l.o.model, now_ms()))
     defer sofar.release_mutex()
-    let reply = if omp.core.Front.stopped() { stopped_reply(sofar) } else { listen(l.request(), sofar) }
+    let reply = if omp.core.Front.stopped() { stopped_reply(sofar) } else { listen(request_of(l), sofar) }
     let (started, whole, begun) = std.sync.Shared.with_mutex(sofar) { mut p => (p.started, p.whole.clone(), p.message.timestamp) }
     let m = reply.message.clone()
     if m.timestamp == 0 { m.timestamp = begun }
@@ -246,32 +276,41 @@ priv fn Loop.ask(mut l: Loop) -> omp.core.Message
     if l.o.intent { note_intents(mut m, l.specs) }
     if !started { omp.core.Front.emit(.MessageStart { message: m.clone() }) }
     omp.core.Front.emit(.MessageEnd { message: m.clone() })
-    store(m)
+    l.answer_id = store(m)
+    l.answer_at = l.rows.len()
     l.add(m)
     m
 }
 
+/// An answer the person did not wait for.
+priv fn cut_short(sofar: omp.core.Message) -> omp.core.Reply {
+    omp.core.Reply { message: omp.core.Message { stop: .Aborted, ..sofar.clone() }, failure: .Some(omp.core.Failure { kind: .Aborted, final: true }) }
+}
+
 priv fn stopped_reply(sofar: std.sync.Shared<std.sync.Mutex<Partial>>) -> omp.core.Reply {
-    let m = std.sync.Shared.with_mutex(sofar) { mut p => p.message.clone() }
-    m.stop = .Aborted
-    omp.core.Reply { message: m, failure: .Some(omp.core.Failure { kind: .Aborted, final: true }) }
+    cut_short(std.sync.Shared.with_mutex(sofar) { mut p => p.message.clone() })
 }
 
 priv fn listen(req: omp.core.ModelRequest, sofar: std.sync.Shared<std.sync.Mutex<Partial>>) -> omp.core.Reply
     needs { omp.core.Llm, omp.core.Front, std.sys.Clock, std.tasks.Tasks }
 {
-    let timer = std.time.Timer.start()
-    let stopped_at: Option<u64> = .None
-    let nap: i64 = 1
-    omp.core.beside({ =>
+    until_stopped({ =>
         omp.core.Llm.stream(req) { e =>
             if omp.core.Front.stopped() { return false }
             show(sofar, e)
             true
         }
-    }, { =>
+    }, { => stopped_reply(sofar) })
+}
+
+/// Waits for an answer, but not for one that is still silent a moment after the person stopped it.
+priv fn until_stopped(job: || -> omp.core.Reply, given_up: || -> omp.core.Reply) -> omp.core.Reply needs { omp.core.Front, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let stopped_at: Option<u64> = .None
+    let nap: i64 = 1
+    omp.core.beside(job, { =>
         if stopped_at is .None && omp.core.Front.stopped() { stopped_at = .Some(timer.elapsed_ms()) }
-        if stopped_at is .Some(at) && timer.elapsed_ms() >= at + STREAM_GRACE_MS { return .Some(stopped_reply(sofar)) }
+        if stopped_at is .Some(at) && timer.elapsed_ms() >= at + STREAM_GRACE_MS { return .Some(given_up()) }
         std.tasks.sleep(std.time.millis(nap)) ?? ()
         if nap < 50 { nap *= 2 }
         .None

@@ -1,0 +1,718 @@
+/// The syntax half of the prompt template engine (`packages/utils/src/template.ts`): tags, expressions, blocks.
+namespace omp.util
+
+/// A syntax or render failure. `message` already carries line, column and the source line.
+pub struct TemplateError {
+    pub message: str
+    pub line: u64 = 0
+    pub column: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum BinaryOp { Coalesce, Or, And, Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, In, Concat, Add, Subtract }
+
+/// One expression. `at` is its byte offset in the source; children live in boxes and lists.
+priv struct Expr {
+    at: u64
+    node: ExprNode
+}
+
+priv enum ExprNode {
+    Literal { value: std.json.Value }
+    Name { name: str }
+    Attr { object: Box<Expr>, name: str }
+    Index { object: Box<Expr>, index: Box<Expr> }
+    Not { operand: Box<Expr> }
+    Negate { operand: Box<Expr> }
+    Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> }
+    Conditional { test_: Box<Expr>, yes: Box<Expr>, no: Vec<Expr> }
+    Filter { name: str, input: Box<Expr>, args: Vec<Expr> }
+    Defined { operand: Box<Expr>, negated: bool }
+    List { items: Vec<Expr> }
+    Dict { keys: Vec<Expr>, values: Vec<Expr> }
+}
+
+priv struct Branch {
+    test_: Expr
+    body: Vec<Node>
+}
+
+priv struct Loop {
+    targets: Vec<str>
+    iterable: Expr
+    filter: Option<Expr>
+    separator: Option<Expr>
+    body: Vec<Node>
+    otherwise: Vec<Node>
+    at: u64
+    opening_edge: bool
+    closing_edge: bool
+}
+
+priv enum Node {
+    Text { value: str }
+    Comment
+    /// `indent` is set when the tag stands alone on its line: the value is laid out as a block.
+    Output { expr: Expr, code: str, at: u64, indent: Option<str> }
+    If { branches: Vec<Branch>, otherwise: Vec<Node> }
+    For { loop_: Loop }
+    Set { name: str, expr: Option<Expr>, body: Vec<Node> }
+    Filter { name: str, args: Vec<Expr>, body: Vec<Node>, at: u64 }
+    Block { name: str, body: Vec<Node> }
+}
+
+priv enum Token {
+    Text { value: str }
+    Comment
+    Output { code: str, at: u64, open: u64, end: u64 }
+    Statement { code: str, at: u64, open: u64, end: u64 }
+}
+
+priv const LEGACY_HINT: str = "Handlebars syntax is no longer supported: write `{% if x %}…{% endif %}`, `{% for x in xs %}…{% endfor %}` and `{{ value }}`"
+
+priv fn template_error(message: str, source: str, offset: u64) -> TemplateError {
+    let at = std.num.min(offset, source.len())
+    let start = line_start(source, at)
+    let end = source.find_from("\n", at) ?? source.len()
+    let excerpt = source[start..end].trim()
+    let shown = if utf16_len(excerpt) > 120 { "${utf16_prefix(excerpt, 120)}…" } else { excerpt }
+    let line = std.text.count(source[0..start], "\n") + 1
+    let column = utf16_len(source[start..at]) + 1
+    TemplateError { message: "$message (line $line:$column: $shown)", line, column }
+}
+
+priv fn line_start(source: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && source.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn is_blank(s: str) -> bool { s.trim_view().is_empty() }
+
+/// Offset of the delimiter that closes a tag, skipping string literals and nested braces.
+priv fn find_close(source: str, start: u64, closer: str) -> u64 fails { TemplateError } {
+    let quote: u8 = 0
+    let depth: u64 = 0
+    let i = start
+    while i < source.len() {
+        let c = source.byte(i)
+        if quote != 0 {
+            if c == '\\' { i += 1 } else if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if depth == 0 && std.text.matches_at(source, i, closer) {
+            return i
+        } else if c == '{' {
+            depth += 1
+        } else if c == '}' && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    fail template_error("Unclosed tag", source, start - 2)
+}
+
+/// The next `{{`, `{%` or `{#` at or after `from`.
+priv fn next_open(source: str, from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < source.len() {
+        if source.byte(i) == '{' {
+            let n = source.byte(i + 1)
+            if n == '{' || n == '%' || n == '#' { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Where `{% endraw %}` starts and ends, dashes and spaces allowed.
+priv fn find_endraw(source: str, from: u64) -> Option<(u64, u64)> {
+    let i = from
+    while (try source.find_from("{%", i)).ok() is .Some(open) {
+        let p = open + 2
+        if p < source.len() && source.byte(p) == '-' { p += 1 }
+        p = skip_space(source, p)
+        if std.text.matches_at(source, p, "endraw") {
+            p = skip_space(source, p + 6)
+            if p < source.len() && source.byte(p) == '-' { p += 1 }
+            if std.text.matches_at(source, p, "%}") { return .Some((open, p + 2)) }
+        }
+        i = open + 2
+    }
+    .None
+}
+
+priv fn skip_space(source: str, from: u64) -> u64 { source.len() - source[from..].trim_start_view().len() }
+
+priv struct Lexed {
+    tokens: Vec<Token>
+    /// A `-%}` closer came last: the following text loses its leading whitespace.
+    trim_next: bool
+}
+
+priv fn Lexed.text(mut l: Lexed, value: str) {
+    let kept = if l.trim_next { value.trim_start() } else { value.clone() }
+    l.trim_next = false
+    if !kept.is_empty() { l.tokens.push(.Text(move kept)) }
+}
+
+priv fn lex(source: str) -> Vec<Token> fails { TemplateError } {
+    let out = Lexed { tokens: [], trim_next: false }
+    let cursor: u64 = 0
+    while cursor < source.len() {
+        let .Some(open) = next_open(source, cursor) else {
+            out.text(source[cursor..].clone())
+            break
+        }
+        let kind = source.byte(open + 1)
+        let trim_left = open + 2 < source.len() && source.byte(open + 2) == '-'
+        out.text(if trim_left { source[cursor..open].trim_end() } else { source[cursor..open].clone() })
+        let at = open + (if trim_left { 3 } else { 2 })
+        let close = if kind == '#' {
+            source.find_from("#}", at) catch { NotFound => fail template_error("Unclosed comment", source, open) }
+        } else {
+            find_close(source, at, if kind == '{' { "}}" } else { "%}" })?
+        }
+        out.trim_next = close > at && source.byte(close - 1) == '-'
+        let code = source[at..(if out.trim_next { close - 1 } else { close })].clone()
+        cursor = close + 2
+        if kind == '#' {
+            out.tokens.push(.Comment)
+        } else if kind == '{' {
+            out.tokens.push(.Output { code, at, open, end: cursor })
+        } else if code.trim() == "raw" {
+            let .Some((raw_end, after)) = find_endraw(source, cursor) else { fail template_error("Unclosed raw block", source, open) }
+            out.tokens.push(.Comment)
+            let raw = source[cursor..raw_end].clone()
+            out.text(if std.text.matches_at(source, raw_end, "{%-") { raw.trim_end() } else { raw })
+            cursor = after
+            out.trim_next = source.byte(after - 3) == '-'
+            out.tokens.push(.Comment)
+        } else {
+            out.tokens.push(.Statement { code, at, open, end: cursor })
+        }
+    }
+    let Lexed { tokens, .. } = move out
+    tokens
+}
+
+@derive(Copy, Eq)
+priv enum TagKind { Number, Name, Text, Op }
+
+priv struct TagToken {
+    kind: TagKind
+    value: str
+    at: u64
+}
+
+/// Recursive-descent parser over the code of one tag.
+priv struct TagParser {
+    source: str
+    base: u64
+    tokens: Vec<TagToken>
+    position: u64
+}
+
+priv fn is_name_start(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' }
+priv fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// The end of the token at `i`, with its kind. Whitespace is already skipped.
+priv fn tag_token(code: str, i: u64) -> Option<(TagKind, u64)> {
+    let c = code.byte(i)
+    let n = code.len()
+    if std.text.is_ascii_digit(c) {
+        let e = std.text.skip_bytes(code, i, { b => std.text.is_ascii_digit(b) })
+        if e + 1 < n && code.byte(e) == '.' && std.text.is_ascii_digit(code.byte(e + 1)) {
+            e = std.text.skip_bytes(code, e + 1, { b => std.text.is_ascii_digit(b) })
+        }
+        return .Some((.Number, e))
+    }
+    if is_name_start(c) { return .Some((.Name, std.text.skip_bytes(code, i, { b => is_name_byte(b) }))) }
+    if c == '"' || c == '\'' {
+        let e = i + 1
+        while e < n && code.byte(e) != c { e += if code.byte(e) == '\\' { 2 } else { 1 } }
+        return if e < n { .Some((.Text, e + 1)) } else { .None }
+    }
+    for op in ["??", "==", "!=", "<=", ">="] { if std.text.matches_at(code, i, op) { return .Some((.Op, i + 2)) } }
+    if "()[]{},:.|~+-<>=".contains(code[i..std.text.next_grapheme(code, i)]) { return .Some((.Op, i + 1)) }
+    .None
+}
+
+priv fn is_legacy(code: str) -> bool {
+    let s = code.trim_start()
+    if s.is_empty() { return false }
+    let c = s.byte(0)
+    if c == '#' || c == '/' || c == '^' || c == '>' || c == '!' || c == '&' { return true }
+    s.starts_with("else") && (s.len() == 4 || !is_name_byte(s.byte(4)))
+}
+
+priv fn TagParser.new(source: str, code: str, base: u64) -> TagParser fails { TemplateError } {
+    let tokens: Vec<TagToken> = []
+    let i = skip_space(code, 0)
+    while i < code.len() {
+        let .Some((kind, end)) = tag_token(code, i) else {
+            let shown = std.json.encode<str>(code[i..std.text.next_grapheme(code, i)].clone())
+            fail template_error(if is_legacy(code) { LEGACY_HINT.clone() } else { "Unexpected character $shown" }, source, base + i)
+        }
+        tokens.push(TagToken { kind, value: code[i..end].clone(), at: base + i })
+        i = skip_space(code, end)
+    }
+    TagParser { source: source.clone(), base, tokens, position: 0 }
+}
+
+priv fn TagParser.here(p: TagParser) -> u64 { if p.position < p.tokens.len() { p.tokens[p.position].at } else { p.base } }
+priv fn TagParser.error(p: TagParser, message: str) -> TemplateError { template_error(message, p.source, p.here()) }
+priv fn TagParser.done(p: TagParser) -> bool { p.position >= p.tokens.len() }
+
+priv fn TagParser.sees(p: TagParser, kind: TagKind, value: str, offset: u64 = 0) -> bool {
+    let i = p.position + offset
+    i < p.tokens.len() && p.tokens[i].kind == kind && p.tokens[i].value == value
+}
+
+priv fn TagParser.eat(mut p: TagParser, kind: TagKind, value: str) -> bool {
+    let hit = p.sees(kind, value)
+    if hit { p.position += 1 }
+    hit
+}
+
+priv fn TagParser.eat_op(mut p: TagParser, value: str) -> bool { p.eat(.Op, value) }
+priv fn TagParser.eat_name(mut p: TagParser, value: str) -> bool { p.eat(.Name, value) }
+priv fn TagParser.expect_op(mut p: TagParser, value: str) fails { TemplateError } { if !p.eat_op(value) { fail p.error("Expected `$value`") } }
+priv fn TagParser.end(p: TagParser) fails { TemplateError } { if !p.done() { fail p.error("Unexpected `${p.tokens[p.position].value}`") } }
+
+priv fn is_keyword(name: str) -> bool {
+    match name { "and" | "or" | "not" | "in" | "is" | "if" | "else" => true, _ => false }
+}
+
+/// Takes an identifier that is not an operator keyword.
+priv fn TagParser.name(mut p: TagParser) -> str fails { TemplateError } {
+    if p.done() || p.tokens[p.position].kind != .Name || is_keyword(p.tokens[p.position].value) { fail p.error("Expected a name") }
+    p.position += 1
+    p.tokens[p.position - 1].value.clone()
+}
+
+priv fn TagParser.expression(mut p: TagParser) -> Expr fails { TemplateError } {
+    let value = p.coalesce()?
+    if !p.eat_name("if") { return value }
+    let at = value.at
+    let test_ = p.coalesce()?
+    let no: Vec<Expr> = []
+    if p.eat_name("else") { no.push(p.expression()?) }
+    Expr { at, node: .Conditional { test_: Box.new(move test_), yes: Box.new(move value), no } }
+}
+
+/// An expression without a trailing `x if c else y`, as the iterable of a `for` needs.
+priv fn TagParser.coalesce(mut p: TagParser) -> Expr fails { TemplateError } {
+    let left = p.or_()?
+    if !p.eat_op("??") { return left }
+    let right = p.coalesce()?
+    binary(.Coalesce, move left, move right)
+}
+
+priv fn binary(op: BinaryOp, move left: Expr, move right: Expr) -> Expr {
+    Expr { at: left.at, node: .Binary { op, left: Box.new(move left), right: Box.new(move right) } }
+}
+
+priv fn TagParser.or_(mut p: TagParser) -> Expr fails { TemplateError } {
+    let left = p.and_()?
+    while p.eat_name("or") { left = binary(.Or, move left, p.and_()?) }
+    left
+}
+
+priv fn TagParser.and_(mut p: TagParser) -> Expr fails { TemplateError } {
+    let left = p.not_()?
+    while p.eat_name("and") { left = binary(.And, move left, p.not_()?) }
+    left
+}
+
+priv fn TagParser.not_(mut p: TagParser) -> Expr fails { TemplateError } {
+    let at = p.here()
+    if p.eat_name("not") { return Expr { at, node: .Not(Box.new(p.not_()?)) } }
+    p.compare()?
+}
+
+priv fn TagParser.comparison(mut p: TagParser) -> Option<BinaryOp> {
+    if p.done() || p.tokens[p.position].kind != .Op { return .None }
+    let op: BinaryOp = match p.tokens[p.position].value {
+        "==" => .Equal,
+        "!=" => .NotEqual,
+        "<" => .Less,
+        "<=" => .LessEqual,
+        ">" => .Greater,
+        ">=" => .GreaterEqual,
+        _ => return .None,
+    }
+    p.position += 1
+    .Some(op)
+}
+
+priv fn TagParser.compare(mut p: TagParser) -> Expr fails { TemplateError } {
+    let left = p.concat()?
+    loop {
+        if p.comparison() is .Some(op) {
+            left = binary(op, move left, p.concat()?)
+        } else if p.eat_name("in") {
+            left = binary(.In, move left, p.concat()?)
+        } else if p.sees(.Name, "not") && p.sees(.Name, "in", 1) {
+            p.position += 2
+            let at = left.at
+            left = Expr { at, node: .Not(Box.new(binary(.In, move left, p.concat()?))) }
+        } else if p.eat_name("is") {
+            let negated = p.eat_name("not")
+            if !p.eat_name("defined") { fail p.error("Only the `defined` test is supported") }
+            let at = left.at
+            left = Expr { at, node: .Defined { operand: Box.new(move left), negated } }
+        } else {
+            return left
+        }
+    }
+}
+
+priv fn TagParser.concat(mut p: TagParser) -> Expr fails { TemplateError } {
+    let left = p.additive()?
+    while p.eat_op("~") { left = binary(.Concat, move left, p.additive()?) }
+    left
+}
+
+priv fn TagParser.additive(mut p: TagParser) -> Expr fails { TemplateError } {
+    let left = p.unary()?
+    loop {
+        if p.eat_op("+") {
+            left = binary(.Add, move left, p.unary()?)
+        } else if p.eat_op("-") {
+            left = binary(.Subtract, move left, p.unary()?)
+        } else {
+            return left
+        }
+    }
+}
+
+priv fn TagParser.unary(mut p: TagParser) -> Expr fails { TemplateError } {
+    let at = p.here()
+    if p.eat_op("-") { return Expr { at, node: .Negate(Box.new(p.unary()?)) } }
+    p.postfix()?
+}
+
+priv fn TagParser.postfix(mut p: TagParser) -> Expr fails { TemplateError } {
+    let value = p.primary()?
+    loop {
+        let at = value.at
+        if p.eat_op(".") {
+            let name = p.name()?
+            value = Expr { at, node: .Attr { object: Box.new(move value), name } }
+        } else if p.eat_op("[") {
+            let index = p.expression()?
+            value = Expr { at, node: .Index { object: Box.new(move value), index: Box.new(move index) } }
+            p.expect_op("]")?
+        } else if p.eat_op("|") {
+            let name = p.name()?
+            let args = p.args()?
+            value = Expr { at, node: .Filter { name, input: Box.new(move value), args } }
+        } else {
+            return value
+        }
+    }
+}
+
+/// The optional argument list in parentheses.
+priv fn TagParser.args(mut p: TagParser) -> Vec<Expr> fails { TemplateError } {
+    if p.eat_op("(") { p.items(")")? } else { [] }
+}
+
+priv fn TagParser.items(mut p: TagParser, closer: str) -> Vec<Expr> fails { TemplateError } {
+    let items: Vec<Expr> = []
+    while !p.eat_op(closer) {
+        if items.len() > 0 { p.expect_op(",")? }
+        items.push(p.expression()?)
+    }
+    items
+}
+
+priv fn TagParser.primary(mut p: TagParser) -> Expr fails { TemplateError } {
+    if p.done() {
+        let is_old = p.base <= p.source.len() && is_legacy(p.source[p.base..])
+        fail p.error(if is_old { LEGACY_HINT } else { "Expected an expression" })
+    }
+    let token = p.tokens[p.position].clone()
+    let at = token.at
+    p.position += 1
+    let node: ExprNode = match token.kind {
+        .Number => .Literal(js_value(std.num.parse_f64(token.value) ?? 0.0)),
+        .Text => .Literal(.Str(unescape(token.value[1..token.value.len() - 1].clone()))),
+        .Name => match token.value {
+            "true" => .Literal(.Bool(true)),
+            "false" => .Literal(.Bool(false)),
+            "none" => .Literal(.Null),
+            _ => {
+                if is_keyword(token.value) { fail template_error("Unexpected `${token.value}`", p.source, at) }
+                .Name(token.value.clone())
+            },
+        },
+        .Op => match token.value {
+            "(" => {
+                let value = p.expression()?
+                p.expect_op(")")?
+                return value
+            },
+            "[" => .List(p.items("]")?),
+            "{" => p.dict()?,
+            _ => fail template_error("Unexpected `${token.value}`", p.source, at),
+        },
+    }
+    Expr { at, node }
+}
+
+priv fn TagParser.dict(mut p: TagParser) -> ExprNode fails { TemplateError } {
+    let keys: Vec<Expr> = []
+    let values: Vec<Expr> = []
+    while !p.eat_op("}") {
+        if keys.len() > 0 { p.expect_op(",")? }
+        keys.push(p.expression()?)
+        p.expect_op(":")?
+        values.push(p.expression()?)
+    }
+    .Dict { keys, values }
+}
+
+priv fn unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = ""
+    let escaped = false
+    for c in s.chars() {
+        if escaped {
+            escaped = false
+            match c { 'n' => out.push("\n"), 't' => out.push("\t"), 'r' => out.push("\r"), _ => out.push_char(c) }
+        } else if c == '\\' {
+            escaped = true
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// The text with every `{% … %}` and `{# … #}` that closes on the same line taken out.
+priv fn tagless(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let closer = if std.text.matches_at(text, i, "{%") { "%}" } else if std.text.matches_at(text, i, "{#") { "#}" } else { "" }
+        if !closer.is_empty() && (try text.find_from(closer, i + 2)).ok() is .Some(end) {
+            i = end + 2
+            continue
+        }
+        let next = text.find_from("{", i + 1) ?? text.len()
+        out.push(text[i..next])
+        i = next
+    }
+    out
+}
+
+/// The indent of the line that holds the tag at `open..end` when nothing else on it renders text; none for an inline tag.
+priv fn standalone_indent(source: str, open: u64, end: u64) -> Option<str> {
+    let start = line_start(source, open)
+    let newline = source.find_from("\n", end) ?? source.len()
+    if !is_blank(tagless(source[start..open])) || !is_blank(tagless(source[end..newline])) { return .None }
+    .Some(source[start..std.num.min(open, std.text.skip_bytes(source, start, { b => b == ' ' || b == '\t' }))].clone())
+}
+
+/// Drops the source line the opening tag of a `sep` loop stood on.
+priv fn trim_loop_start(mut l: Loop) {
+    if !l.opening_edge { return }
+    for node in mut l.body {
+        match node {
+            .Comment => continue,
+            .Text { value } => {
+                let i = std.text.skip_bytes(value, 0, { b => b == ' ' || b == '\t' })
+                let n = if std.text.matches_at(value, i, "\r\n") { i + 2 } else { i + 1 }
+                let trimmed = if n <= value.len() && value.byte(n - 1) == '\n' { value[n..].clone() } else { value.clone() }
+                node = .Text(move trimmed)
+            },
+            _ => {},
+        }
+        return
+    }
+}
+
+/// Drops the source line the closing tag of a `sep` loop stood on.
+priv fn trim_loop_end(mut l: Loop, source: str, open: u64, end: u64) {
+    if standalone_indent(source, open, end) is .None { return }
+    let i = l.body.len()
+    while i > 0 && l.body[i - 1] is .Comment { i -= 1 }
+    if i == 0 { return }
+    let trimmed: Option<str> = match l.body[i - 1] {
+        .Text { value } => {
+            let to = std.text.rskip_bytes(value, value.len(), { b => b == ' ' || b == '\t' })
+            if to > 0 && value.byte(to - 1) == '\n' {
+                .Some(value[0..(if to > 1 && value.byte(to - 2) == '\r' { to - 2 } else { to - 1 })].clone())
+            } else { .None }
+        },
+        _ => .None,
+    }
+    if trimmed is .Some(t) {
+        l.body[i - 1] = .Text(t.clone())
+        l.closing_edge = true
+    }
+}
+
+/// Builds the node tree. A frame is an open block; its finished parts wait here until the closing tag.
+priv struct Frame {
+    tag: str
+    at: u64
+    /// The nodes of the part being read.
+    body: Vec<Node>
+    /// `if`: finished branches, then the test of the open one.
+    branches: Vec<Branch>
+    test_: Option<Expr>
+    loop_: Option<Loop>
+    name: str
+    args: Vec<Expr>
+    is_else: bool
+}
+
+priv fn Frame.new(tag: str, at: u64) -> Frame {
+    Frame { tag: tag.clone(), at, body: [], branches: [], test_: .None, loop_: .None, name: "", args: [], is_else: false }
+}
+
+priv struct TreeBuilder {
+    source: str
+    stack: Vec<Frame>
+}
+
+priv fn TreeBuilder.push(mut b: TreeBuilder, move node: Node) {
+    let top = b.stack.len() - 1
+    b.stack[top].body.push(move node)
+}
+
+priv fn TreeBuilder.close(mut b: TreeBuilder, tag: str, at: u64) -> Frame fails { TemplateError } {
+    if b.stack.len() < 2 || b.stack[b.stack.len() - 1].tag != tag { fail template_error("Unexpected `end$tag`", b.source, at) }
+    b.stack.pop() catch { NotFound => fail template_error("Unexpected `end$tag`", b.source, at) }
+}
+
+/// Ends the open branch of an `if` or the body of a `for`, so that the next part can be read.
+priv fn Frame.finish_part(mut f: Frame) {
+    let body = std.mem.replace(mut f.body, [])
+    if std.mem.replace(mut f.test_, .None) is .Some(t) { f.branches.push(Branch { test_: t.clone(), body: move body }) }
+    else if f.loop_ is .Some(l) {
+        let next = l.clone()
+        next.body = move body
+        f.loop_ = .Some(move next)
+    }
+}
+
+priv fn TreeBuilder.else_(mut b: TreeBuilder, open: u64, end: u64, at: u64) fails { TemplateError } {
+    let top = b.stack.len() - 1
+    let tag = b.stack[top].tag.clone()
+    if (tag != "if" && tag != "for") || b.stack[top].is_else { fail template_error("`else` outside `if` or `for`", b.source, at) }
+    b.stack[top].finish_part()
+    b.stack[top].is_else = true
+    if b.stack[top].loop_ is .Some(l) && l.separator is .Some(_) {
+        let next = l.clone()
+        trim_loop_end(mut next, b.source, open, end)
+        b.stack[top].loop_ = .Some(move next)
+    }
+}
+
+priv fn TreeBuilder.end_for(mut b: TreeBuilder, open: u64, end: u64, at: u64) fails { TemplateError } {
+    let f = b.close("for", at)?
+    let otherwise: Vec<Node> = []
+    if f.is_else { otherwise = std.mem.replace(mut f.body, []) } else { f.finish_part() }
+    let .Some(l) = f.loop_ else { return }
+    let done = l.clone()
+    done.otherwise = move otherwise
+    if done.separator is .Some(_) {
+        if !f.is_else { trim_loop_end(mut done, b.source, open, end) }
+        trim_loop_start(mut done)
+    }
+    b.push(.For(move done))
+}
+
+priv fn TreeBuilder.open_for(mut b: TreeBuilder, mut p: TagParser, open: u64, end: u64, at: u64) fails { TemplateError } {
+    let targets: Vec<str> = [p.name()?]
+    if p.eat_op(",") { targets.push(p.name()?) }
+    if !p.eat_name("in") { fail p.error("Expected `in`") }
+    let iterable = p.coalesce()?
+    let filter: Option<Expr> = if p.eat_name("if") { .Some(p.expression()?) } else { .None }
+    let separator: Option<Expr> = if p.eat_name("sep") { .Some(p.expression()?) } else { .None }
+    let opening_edge = separator is .Some(_) && standalone_indent(b.source, open, end) is .Some(_)
+    let f = Frame.new("for", at)
+    f.loop_ = .Some(Loop { targets, iterable, filter, separator, body: [], otherwise: [], at, opening_edge, closing_edge: false })
+    b.stack.push(move f)
+}
+
+priv fn TreeBuilder.statement(mut b: TreeBuilder, code: str, at: u64, open: u64, end: u64) fails { TemplateError } {
+    let p = TagParser.new(b.source, code, at)?
+    let word = if p.done() || p.tokens[0].kind != .Name { "" } else { p.tokens[0].value.clone() }
+    if !word.is_empty() { p.position = 1 }
+    match word {
+        "if" => {
+            let f = Frame.new("if", at)
+            f.test_ = .Some(p.expression()?)
+            b.stack.push(move f)
+        },
+        "elif" => {
+            let top = b.stack.len() - 1
+            if b.stack[top].tag != "if" || b.stack[top].is_else { fail template_error("`elif` outside `if`", b.source, at) }
+            b.stack[top].finish_part()
+            b.stack[top].test_ = .Some(p.expression()?)
+        },
+        "else" => b.else_(open, end, at)?,
+        "for" => b.open_for(mut p, open, end, at)?,
+        "set" => {
+            let name = p.name()?
+            if p.eat_op("=") {
+                b.push(.Set { name, expr: .Some(p.expression()?), body: [] })
+            } else {
+                b.stack.push(Frame { name, ..Frame.new("set", at) })
+            }
+        },
+        "filter" => {
+            let name = p.name()?
+            b.stack.push(Frame { name, args: p.args()?, ..Frame.new("filter", at) })
+        },
+        "block" => b.stack.push(Frame { name: p.name()?, ..Frame.new("block", at) }),
+        "slot" => b.push(.Block { name: p.name()?, body: [] }),
+        "endif" => {
+            let f = b.close("if", at)?
+            let otherwise: Vec<Node> = []
+            if f.is_else { otherwise = std.mem.replace(mut f.body, []) } else { f.finish_part() }
+            b.push(.If { branches: f.branches.clone(), otherwise })
+        },
+        "endfor" => b.end_for(open, end, at)?,
+        "endset" => {
+            let f = b.close("set", at)?
+            b.push(.Set { name: f.name.clone(), expr: .None, body: f.body.clone() })
+        },
+        "endfilter" => {
+            let f = b.close("filter", at)?
+            b.push(.Filter { name: f.name.clone(), args: f.args.clone(), body: f.body.clone(), at: f.at })
+        },
+        "endblock" => {
+            let f = b.close("block", at)?
+            b.push(.Block { name: f.name.clone(), body: f.body.clone() })
+            if !p.done() { let _ = p.name()? }
+        },
+        _ => fail template_error("Unknown tag `{% ${code.trim()} %}`", b.source, at),
+    }
+    p.end()?
+}
+
+priv fn parse_template(source: str) -> Vec<Node> fails { TemplateError } {
+    let b = TreeBuilder { source: source.clone(), stack: [Frame.new("", 0)] }
+    for token in lex(source)? {
+        match token {
+            .Text { value } => b.push(.Text(value.clone())),
+            .Comment => b.push(.Comment),
+            .Output { code, at, open, end } => {
+                let p = TagParser.new(source, code, at)?
+                let expr = p.expression()?
+                p.end()?
+                b.push(.Output { expr, code: code.trim(), at, indent: standalone_indent(source, open, end) })
+            },
+            .Statement { code, at, open, end } => b.statement(code, at, open, end)?,
+        }
+    }
+    let last = b.stack.len() - 1
+    if last > 0 { fail template_error("Unclosed `{% ${b.stack[last].tag} %}`", source, b.stack[last].at) }
+    std.mem.replace(mut b.stack[0].body, [])
+}

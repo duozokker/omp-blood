@@ -1,0 +1,444 @@
+/// `omp --mode rpc` and `--mode rpc-ui`: a program drives the session with one JSON object per line.
+///
+///     let link = omp.modes.RpcLink.new()
+///     defer omp.modes.RpcLink.release(move link)
+///     provide { omp.modes.Front.Rpc(link) } { provide { the session's layer of omp.modes.Host } { code = omp.modes.serve_rpc(link) } }
+///
+/// Beside the calls of `Host` the program uses `link.push` (a message from a background job), `link.send` (frames that are
+/// no session event), `link.present` (`notify`, `setStatus`, …), `link.commands_changed()`, `link.tools()` with
+/// `link.call_tool(call)`, and `link.schemes()` with `link.read_uri(url)` and `link.write_uri(url, text)`.
+namespace omp.modes
+
+priv const READ_BYTES: u64 = 65536
+
+/// A command on its way, and when it was read.
+priv struct Command { body: std.json.Value, seq: u64 }
+
+/// The tasks that carry commands out: in order, the user's words in order, and beside everything else.
+priv struct Lanes {
+    serial: std.sync.Channel<Command>
+    words: std.sync.Channel<Command>
+    aside: std.sync.Channel<Command>
+}
+
+/// Serves one client until it closes stdin, and answers the exit code. Nothing else may write to stdout.
+pub fn serve_rpc(link: RpcLink) -> u8 needs { Host, omp.core.Front, omp.core.Session, omp.core.Settings, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let lanes = Lanes { serial: std.sync.Channel.new<Command>(4096), words: std.sync.Channel.new<Command>(4096), aside: std.sync.Channel.new<Command>(4096) }
+    defer {
+        let Lanes { serial, words, aside } = move lanes
+        std.sync.Channel.release(move serial)
+        std.sync.Channel.release(move words)
+        std.sync.Channel.release(move aside)
+    }
+    link.send(ready())
+    let code: u8 = 0
+    scope {
+        let writer = fork { write_frames(link) }
+        let turns = fork { run_turns(link) }
+        work(link, lanes)
+        std.sync.Shared.with_mutex(link.desk) { mut d =>
+            d.closing = true
+            d.stop = true
+            d.aborts += 1
+        }
+        std.sync.Channel.close(link.bell)
+        turns.join_ok()
+        if Host.close() is .Some(why) {
+            let text = "Session persistence is still failing at shutdown: ${single_line(why)}. The session transcript is not durable; unsaved entries are lost."
+            omp.core.Front.emit(.Notice { level: .Error, text: why, source: "session-persistence" })
+            std.sys.Stdio.eprintln(text)
+            code = 1
+        }
+        std.sync.Channel.close(link.out)
+        writer.join_ok()
+    }
+    code
+}
+
+/// Reads until the client is gone; every command read by then is carried out.
+priv fn work(l: RpcLink, lanes: Lanes) needs { Host, omp.core.Front, omp.core.Session, omp.core.Settings, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let serial = fork { serve_lane(l, lanes.serial, lanes, true) }
+        let words = fork { serve_lane(l, lanes.words, lanes, false) }
+        let aside = fork { std.tasks.parallel_for(4) { _ => serve_lane(l, lanes.aside, lanes, false) } }
+        read_commands(l, lanes)
+        std.sync.Shared.with_mutex(l.desk) { mut d => d.gone = true }
+        // `abort_and_prompt` puts a prompt into the second lane, so the first one ends first.
+        std.sync.Channel.close(lanes.serial)
+        serial.join_ok()
+        std.sync.Channel.close(lanes.words)
+        std.sync.Channel.close(lanes.aside)
+        words.join_ok()
+        aside.join_ok()
+    }
+}
+
+priv fn ready() -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", "ready")
+    o.uint("protocolVersion", 1)
+    o.list("supportedProtocolVersions", [std.json.Value.from_u64(1), std.json.Value.from_u64(2)])
+    o.uint("maxFrameBytes", FRAME_MAX)
+    o.uint("maxReassembledFrameBytes", WHOLE_MAX)
+    o.flag("supportsBashExcludeFromContext", true)
+    omp.core.Obj.done(move o)
+}
+
+/// Keeps taking frames after the client is gone, so nobody waits for a full channel.
+priv fn write_frames(l: RpcLink) needs { std.sys.Stdio } {
+    let w = FrameWriter.new()
+    let gone = false
+    loop {
+        let frame = try { l.out.recv()? } catch { std.sync.ChannelClosed {} => return }
+        for line in w.lines(frame) {
+            if !gone && (try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n"))) is .Err(_) { gone = true }
+        }
+        // The answer itself still goes out in the old form.
+        if omp.core.text_or(frame, "command", "") == "negotiate_protocol" && omp.core.flag_at(frame, "success") == .Some(true) { w.use_pieces() }
+    }
+}
+
+priv fn read_commands(l: RpcLink, lanes: Lanes) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(READ_BYTES)
+    let seen: u64 = 0
+    // Inside a line that is too long and already refused.
+    let skipping = false
+    loop {
+        if (std.sys.Stdio.read_in_max(mut buf, READ_BYTES) ?? 0) == 0 { break }
+        let start: u64 = 0
+        while std.bytes.find_byte_opt(buf.view_range(seen, buf.len()), '\n') is .Some(n) {
+            if !skipping { on_line(l, lanes, buf.view_range(start, seen + n)) }
+            skipping = false
+            start = seen + n + 1
+            seen = start
+        }
+        buf.consume(start)
+        if buf.len() > WHOLE_MAX {
+            if !skipping { l.send(refusal(.None, "parse", refused("Failed to parse command: line is over the $WHOLE_MAX-byte cap"))) }
+            skipping = true
+        }
+        if skipping { buf.consume(buf.len()) }
+        seen = buf.len()
+    }
+    // The last line may have no line feed.
+    if !skipping && !buf.is_empty() { on_line(l, lanes, buf.view_of()) }
+}
+
+priv fn on_line(l: RpcLink, lanes: Lanes, raw: [u8]) {
+    let text = std.text.from_utf8_slice(raw) ?? {
+        l.send(refusal(.None, "parse", refused("Failed to parse command: line is not valid UTF-8")))
+        return
+    }
+    if text.trim().is_empty() { return }
+    let frame = std.json.Value.parse(text) ?? .Null
+    if frame.is_null() {
+        l.send(refusal(.None, "parse", refused("Failed to parse command: JSON Parse error: Unable to parse JSON string")))
+        return
+    }
+    if take_answer(l, frame) { return }
+    let kind = omp.core.text_or(frame, "type", "")
+    let is_abort = kind == "abort" || kind == "abort_and_prompt" || kind == "abort_and_restore_queue"
+    let (seq, open): (u64, bool) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        d.seen += 1
+        // What was typed before an abort and has not begun never begins.
+        if is_abort { d.valid = d.seen }
+        (d.seen, d.open)
+    }
+    // Extensions may ask the client while they start, so this one cannot wait for them.
+    if !open && kind == "set_ask_dialog" {
+        l.send(response(omp.core.at(frame, "id"), kind, set_ask_dialog(l, frame)))
+        return
+    }
+    let command = Command { body: frame, seq }
+    let _ = match kind {
+        "bash" | "predict_word" | "live_start" | "live_connect" | "btw_cancel" | "abort_branch_summary" => lanes.aside.send(command),
+        _ => lanes.serial.send(command),
+    }
+}
+
+/// Carries out the commands of one lane. The first lane also starts the session.
+priv fn serve_lane(l: RpcLink, lane: std.sync.Channel<Command>, lanes: Lanes, first: bool) needs { Host, omp.core.Front, omp.core.Session, omp.core.Settings, std.sys.Clock } {
+    if first {
+        Host.start()
+        l.commands_changed()
+        std.sync.Shared.with_mutex(l.desk) { mut d => d.open = true }
+    }
+    while !is_open(l) { std.sys.Clock.sleep(std.time.millis(4)) }
+    loop {
+        let c = try { lane.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let kind = command_name(c.body)
+        // These may take a while and hold up nobody but the user's next words.
+        let is_long = ["prompt", "steer", "follow_up", "resume", "abort_and_deliver_queue"].any({ k => k == kind })
+        if first && is_long {
+            let _ = lanes.words.send(c)
+            continue
+        }
+        if first && ["steer_subagent", "handoff", "btw", "dictation_start"].any({ k => k == kind }) {
+            let _ = lanes.aside.send(c)
+            continue
+        }
+        if kind == "abort_and_prompt" && first {
+            abort(l, true)
+            let name = open_ticket(l, omp.core.at(c.body, "id"), true)
+            l.send(response(omp.core.at(c.body, "id"), kind, .Null))
+            let o = omp.core.Obj.new()
+            omp.core.each_field(c.body) { k, v => o.put(k, v.clone()) }
+            o.uint("ticket", name)
+            let _ = lanes.words.send(Command { body: omp.core.Obj.done(move o), seq: c.seq })
+            continue
+        }
+        carry_out(l, c, kind)
+    }
+}
+
+priv fn is_open(l: RpcLink) -> bool { std.sync.Shared.with_mutex(l.desk) { mut d => d.open } }
+priv fn is_running(l: RpcLink) -> bool { std.sync.Shared.with_mutex(l.desk) { mut d => d.running } }
+priv fn is_in_turn(l: RpcLink, turn: u64) -> bool { std.sync.Shared.with_mutex(l.desk) { mut d => d.running && d.turn == turn } }
+
+priv fn command_name(body: std.json.Value) -> str { omp.core.text_or(body, "type", "undefined") }
+
+priv fn carry_out(l: RpcLink, c: Command, kind: str) needs { Host, omp.core.Front, omp.core.Session, omp.core.Settings, std.sys.Clock } {
+    let id = omp.core.at(c.body, "id")
+    if kind == "prompt" || kind == "abort_and_prompt" {
+        prompt(l, c, kind)
+        return
+    }
+    match (try command(l, c, kind)) {
+        .Ok(data) => l.send(response(id, kind, data)),
+        .Err(why) => l.send(refusal(id, kind, why)),
+    }
+    // What the command ended can be told now that its answer is out.
+    tell_results(l, false)
+}
+
+/// The answer to a command that worked. `Null` is an answer without `data`, except where upstream writes the `null`.
+priv fn response(id: Option<std.json.Value>, kind: str, data: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    if id is .Some(v) { o.put("id", v.clone()) }
+    o.text("type", "response")
+    o.text("command", kind)
+    o.flag("success", true)
+    if !data.is_null() || ["cycle_model", "cycle_thinking_level", "handoff"].any({ k => k == kind }) { o.put("data", data.clone()) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn refusal(id: Option<std.json.Value>, kind: str, why: HostError) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    if id is .Some(v) { o.put("id", v.clone()) }
+    o.text("type", "response")
+    // A frame without a type has no name to repeat.
+    if kind != "undefined" { o.text("command", kind) }
+    o.flag("success", false)
+    o.text("error", why.message)
+    if !why.code.is_empty() { o.text("code", why.code) }
+    omp.core.Obj.done(move o)
+}
+
+/// Tells the client which slash commands there are, at the start and after every change.
+pub fn RpcLink.commands_changed(l: RpcLink) needs { Host } {
+    let found = try Host.call("get_available_commands", std.json.Value.parse("{}") ?? .Null)
+    if found is .Ok(data) {
+        let o = omp.core.Obj.new()
+        o.text("type", "available_commands_update")
+        o.list("commands", omp.core.items_at(data, "commands"))
+        l.send(omp.core.Obj.done(move o))
+    }
+}
+
+// Turns.
+
+/// Runs the agent whenever there is something for it, and says when the session has come to rest.
+priv fn run_turns(l: RpcLink) needs { Host, omp.core.Settings } {
+    loop {
+        // Background work ends without a word, so an open stretch is looked at now and then.
+        if l.bell.recv_timeout(200_000_000) is .Err(why) && why == .Closed { return }
+        loop {
+            let all_steering = omp.core.setting_text("steeringMode", "one-at-a-time") == "all"
+            let all_follow_up = omp.core.setting_text("followUpMode", "one-at-a-time") == "all"
+            let (next, frames): (Option<Vec<omp.core.Message>>, Vec<std.json.Value>) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+                let before = d.steering.len() + d.follow_up.len()
+                let next = next_turn(mut d, all_steering, all_follow_up)
+                (next, if d.steering.len() + d.follow_up.len() < before { queue_frames(mut d) } else { [] })
+            }
+            send_all(l, frames)
+            let .Some(messages) = next else { break }
+            Host.run(messages)
+            turn_over(l)
+        }
+        settle(l)
+    }
+}
+
+/// A turn that ended without a word takes its prompts with it.
+priv fn turn_over(l: RpcLink) needs { Host } {
+    let waits = Host.waits()
+    let failed: Option<omp.core.Message> = std.sync.Shared.with_mutex(l.desk) { mut d => d.failed.clone() }
+    let again = match failed { .Some(m) => Host.transient(m), .None => false }
+    let frames = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let capped = d.capped.clone()
+        for i in 0..d.tickets.len() {
+            if d.tickets[i].turn != d.turn || d.tickets[i].result is .Some(_) { continue }
+            let how = outcome([], capped)
+            if capped.is_empty() { how.text("status", "aborted") }
+            d.tickets[i].result = .Some(how)
+        }
+        let more = d.next is .Some(_) || !d.steering.is_empty() || !d.follow_up.is_empty()
+        if !more { d.running = false }
+        results(mut d, !more && !waits && d.holds == 0, again)
+    }
+    send_all(l, frames)
+}
+
+/// `prompt_result` for the prompts that have one and whose response went out.
+priv fn tell_results(l: RpcLink, again: bool) needs { Host } {
+    let waits = Host.waits()
+    let frames = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let settled = !is_busy(d) && !waits
+        results(mut d, settled, again)
+    }
+    send_all(l, frames)
+}
+
+priv fn settle(l: RpcLink) needs { Host } {
+    let resting = std.sync.Shared.with_mutex(l.desk) { mut d => d.active && !is_busy(d) }
+    if !resting || Host.waits() { return }
+    let frames: Vec<std.json.Value> = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        // An open prompt still owes its result, and that one comes first.
+        if !d.active || is_busy(d) || !d.tickets.is_empty() { return [] }
+        d.active = false
+        let o = omp.core.Obj.new()
+        o.text("type", "session_settled")
+        [omp.core.Obj.done(move o)]
+    }
+    send_all(l, frames)
+}
+
+/// Stops the turn and waits for its end. `hold` keeps the queued messages where they are.
+priv fn abort(l: RpcLink, hold: bool) needs { std.sys.Clock } {
+    let turn = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        d.aborts += 1
+        d.held = hold
+        if d.running { d.stop = true }
+        d.turn
+    }
+    while is_in_turn(l, turn) { std.sys.Clock.sleep(std.time.millis(3)) }
+}
+
+/// Promises a `prompt_result`; `answered` when the response is as good as written.
+priv fn open_ticket(l: RpcLink, id: Option<std.json.Value>, answered: bool) -> u64 {
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        d.keys += 1
+        d.tickets.push(Ticket { name: d.keys, id: id.clone(), answered })
+        d.keys
+    }
+}
+
+/// Removes a ticket whose prompt already has its answer.
+priv fn drop_ticket(l: RpcLink, name: u64) {
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let left: Vec<Ticket> = []
+        for t in d.tickets { if t.name != name { left.push(t.clone()) } }
+        d.tickets = left
+    }
+}
+
+priv fn end_prompt(l: RpcLink, name: u64, status: str, invoked: bool, why: str) {
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        for i in 0..d.tickets.len() {
+            if d.tickets[i].name != name { continue }
+            let o = omp.core.Obj.new()
+            o.text("status", status)
+            o.flag("agentInvoked", invoked)
+            if !why.is_empty() { o.put("error", prompt_error(why, "")) }
+            d.tickets[i].result = .Some(o)
+        }
+    }
+}
+
+priv fn is_current(l: RpcLink, seq: u64) -> bool { std.sync.Shared.with_mutex(l.desk) { mut d => seq >= d.valid } }
+
+priv const BUSY: str = "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion."
+
+/// `prompt`, and the second half of `abort_and_prompt`: its response went out before.
+priv fn prompt(l: RpcLink, c: Command, kind: str) needs { Host, std.sys.Clock } {
+    let id = omp.core.at(c.body, "id")
+    let late = kind == "abort_and_prompt"
+    let name = if late { omp.core.uint_at(c.body, "ticket") ?? 0 } else { open_ticket(l, id, false) }
+    let found: Result<Admitted, HostError> = if is_current(l, c.seq) { try admit(c.body, kind) } else { .Ok(.Dropped) }
+    if found is .Ok(_) && !is_current(l, c.seq) { found = .Ok(.Dropped) }
+    let wrong: Option<HostError> = match found {
+        .Err(why) => .Some(why.clone()),
+        .Ok(.Turn { messages }) => (try place(l, c, name, messages)).err(),
+        .Ok(_) => .None,
+    }
+    if wrong is .Some(why) {
+        l.send(refusal(id, kind, why))
+        if late { end_prompt(l, name, "error", false, why.message) } else { drop_ticket(l, name) }
+        tell_results(l, false)
+        return
+    }
+    let invoked: Option<bool> = match found { .Ok(.Local) => .Some(false), .Ok(.LocalTurn) => .Some(true), _ => .None }
+    if !late {
+        let o = omp.core.Obj.new()
+        if invoked is .Some(b) { o.flag("agentInvoked", b) }
+        l.send(response(id, kind, if invoked is .None { .Null } else { omp.core.Obj.done(move o) }))
+    }
+    match found {
+        .Ok(.Local) => if late { end_prompt(l, name, "completed", false, "") } else { drop_ticket(l, name) },
+        .Ok(.LocalTurn) => adopt_turn(l, name),
+        .Ok(.Dropped) => end_prompt(l, name, "aborted", true, ""),
+        _ => {},
+    }
+    std.sync.Shared.with_mutex(l.desk) { mut d => for i in 0..d.tickets.len() { if d.tickets[i].name == name { d.tickets[i].answered = true } } }
+    tell_results(l, false)
+    let _ = l.bell.try_send(true)
+}
+
+/// The turn a slash command started answers the prompt it came with.
+priv fn adopt_turn(l: RpcLink, name: u64) {
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let turn = if d.running { d.turn } else { d.turn + 1 }
+        for i in 0..d.tickets.len() { if d.tickets[i].name == name { d.tickets[i].turn = turn } }
+    }
+}
+
+priv fn admit(body: std.json.Value, how: str) -> Admitted needs { Host } fails { HostError } {
+    let images: Vec<omp.core.Block> = []
+    for v in omp.core.items_at(body, "images") { images.push(omp.core.Block.from_json(v)) }
+    let text = omp.core.text_at(body, "message") ?? fail refused("message must be a string")
+    if text.trim().is_empty() && images.is_empty() { return .Local }
+    Host.admit(Input { text, images, how: how.clone() })?
+}
+
+/// Starts a turn with the messages, or queues them into the running one.
+priv fn place(l: RpcLink, c: Command, name: u64, messages: Vec<omp.core.Message>) needs { std.sys.Clock } fails { HostError } {
+    let behavior = omp.core.text_or(c.body, "streamingBehavior", "")
+    let typed = omp.core.text_or(c.body, "message", "")
+    loop {
+        // 0: placed, 1: refused, 2: a turn nobody asked for is running and ends first, 3: an abort came first.
+        let (state, frames): (u8, Vec<std.json.Value>) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+            if c.seq < d.valid {
+                return (3, [])
+            }
+            if !d.running {
+                for i in 0..d.tickets.len() { if d.tickets[i].name == name { d.tickets[i].turn = d.turn + 1 } }
+                begin(mut d, messages)
+                return (0, [])
+            }
+            if behavior == "steer" || behavior == "followUp" {
+                let key = enqueue(mut d, Queued { typed: typed.clone(), messages: messages.clone() }, behavior == "followUp")
+                for i in 0..d.tickets.len() { if d.tickets[i].name == name { d.tickets[i].key = key } }
+                return (0, queue_frames(mut d))
+            }
+            (if d.tickets.any({ t => t.name != name }) { 1 } else { 2 }, [])
+        }
+        send_all(l, frames)
+        if state == 0 { return }
+        if state == 3 {
+            end_prompt(l, name, "aborted", true, "")
+            return
+        }
+        if state == 1 { fail refused(BUSY) }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
