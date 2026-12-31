@@ -413,3 +413,30 @@
 - (P2) Durations read `850ms`, `4.2s`, `1m 5s`, `2h 3m` or clock `0:04`, `2:03:00`; rates one decimal (none from 100). @T/term/painters/elapsed.ts:1
 - (P3) Native Tern surfaces (TSP protocol): a terminal answering `hello` renders the same node tree natively; others use this renderer; an optimistic start that is not confirmed falls back. @T/host.ts:1
 - (P3) A loop watchdog logs `ui.loop-blocked` on event-loop stalls so typed bursts are not mistaken for pastes. @T/host.ts:1
+
+### Data painters used by tool cards
+
+- (P1) `card` is a rounded box with head in the top edge and border in the status colour; collapsed with a preview keeps N rows then `… N more lines`; the generic `tool` has a head line (status, title, target, meta, badges, exit code) over its body. @T/term/painters/card.ts:22
+- (P1) `section`s show `▸`/`▾` and run time, children indented two cells; a collapsed one shows its head only. @T/term/painters/section.ts:1
+- (P1) `code`: highlighted source with optional line numbers (dim `…` where numbers jump, marked lines `*`), wrap under the gutter or cut. @T/term/painters/code.ts:1
+- (P1) `diff`: gutter rows `-12│old` `+13│new`, context muted and highlighted, `…` between hunks, wrapping under the gutter; accepts unified or compact text. @T/term/painters/diff.ts:1
+- (P2) `table`: header, rule, rows; lowest-priority columns hide first, then widest shrink (gap 2, min 3). @T/term/painters/table.ts:13
+- (P2) `tree` uses `├─ └─ │` with `▾`/`▸` fold marks; `checklist` draws phased todos (`I. Name 1/3`, `☑` struck done, `☐` accent/error/warning/dim) in full, hud (`☑ 4/13`) and reminder forms. @T/term/painters/checklist.ts:1
+- (P2) `kv` grid (key column at most 40%) or inline ` · `; `json` tree with inline containers up to 60 chars, previews to 100, `{…}` nesting, coloured by type, 10-item list windows. @T/term/painters/json.ts:31
+- (P2) `progress` bar `████░░░░ 42% label` (track ≤24, indeterminate slider), `meter` bar/ring `○◔◑◕●`/`▰▱` with threshold colours. @T/term/painters/progress.ts:12
+- (P2) `chart`: sparklines `▁…█` (bucket means), bar charts 3/5/8 rows with mark lines, heatmaps `░▒▓█`, scatter shows only summary. @T/term/painters/chart.ts:1
+- (P2) `agent` rows: status spinner, name, `⟦type⟧`, badges, task, current tool or `3 req · 9.0s`, retry warning, indented children. @T/term/painters/agent.ts:1
+- (P2) `button` draws `[label]` by variant (primary, danger, quiet, pressed, disabled); `badge`, `icon`, `kbd`, `web` (`▣ title`) and `doc` (Markdown with listed comments) are single-purpose. @T/term/painters/button.ts:1
+- (P1) `editor`/`input` paint: word wrap with grapheme fallback, block/underline/bar caret, inverse selection, dim ghost text, right-aligned placeholder, windowed by maxLines. @T/term/painters/editor.ts:1
+- (P1) `image` draws through kitty/iTerm2/SIXEL at natural size, only shrinking; otherwise the muted `alt` text in the same rows. @T/term/painters/image.ts:1
+
+### Forms and dialogs
+
+- (P2) Form field frame: bold label, muted description, details, preview, control, error, summary, hint, footer with gap rows. @C/ui/forms/field.tsx:30
+- (P2) Text field: secrets show bullets, `A value is required.` on empty submit when rejected, errors cut to 100 cells on one line. @C/ui/forms/models.ts:14
+- (P2) Select field: `Search: q` or `Type to search` line, fuzzy filter over label and description, `No matching items`/`No items`, confirm hint `Select`; with only a label it is a plain picker. @C/ui/forms/field.tsx:150
+- (P2) A form walks focus across several fields and submits them together. @C/ui/forms/models.ts:180
+- (P2) HTML ask form (`ask` with a form): one question at a time inside its fieldset group, others folded to answers, title `Ask · N of M answered`, `Other: ` free text, notes, `Submit` always sends what was entered (rule breaks are warnings), `Cancel`; wheel moves 3 rows. @C/ui/forms/html-form/model.ts:1
+- (P2) Ask forms have an idle countdown (when a timeout is set) reset by any key or click; expiry sends what is filled. @C/ui/forms/html-form/countdown.ts:19
+- (P3) `<booldeck>` swipe deck: right yes, left no, skip, up note, down back; tally then Enter sends booleans (skipped omitted). @C/ui/forms/html-form/swipe-model.ts:1
+- (P2) Form pictures: inline SVG and `<img>` (http, data:, file:, relative path) drawn as terminal images, cards as character art. @C/ui/forms/html-form/media.ts:1
