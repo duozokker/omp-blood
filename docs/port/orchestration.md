@@ -196,3 +196,101 @@
 - (P2) After rewind the exploration messages leave the context (still in the transcript) and a `rewind-report` message carries the report. @/session/agent-session.ts:3386
 - (P2) While active the model is told it must rewind; ending a turn with an active checkpoint forces a rewind before yielding. @/session/agent-session.ts:16988
 - (P2) Checkpoint/rewind state is rebuilt from persisted entries on resume or branch. @/session/checkpoint-entries.ts:60
+
+### Goal mode
+- (P2) Tool `goal {op: create|get|complete|pause|resume|drop, objective?, token_budget?}` (get is read, others write) replies "Goal: …\nStatus: …\nTokens: N used / B budget\nRemaining tokens: R" or "No active goal."; `goal.enabled` true. @/goals/tools/goal-tool.ts:62
+- (P2) Errors: "objective is required when op=create", "token_budget must be a positive integer when provided", "cannot create a new goal because this session already has a goal", "cannot replace goal because no goal is active", "Goal mode is not active." @/goals/runtime.ts:408
+- (P2) Usage (token deltas and wall time) is accounted per tool completion and turn; crossing the budget sets `budget-limited` and steers once with `goal-budget-limit.md`; raising the budget reactivates it. @/goals/runtime.ts:364
+- (P2) Completing with a budget or time used adds "Goal achieved. Report final budget usage to the user: tokens used: X of Y; time used: N seconds." @/goals/runtime.ts:96
+- (P2) While active, an idle session is auto-continued with the hidden `goal-continuation.md` prompt (only in modes of `goal.continuationModes`, default ["interactive"]); identical repeated tool activity is detected to stop looping. @/goals/runtime.ts:96
+- (P2) A user interrupt pauses the goal; resuming a session also pauses an active goal unless preserved. @/goals/runtime.ts:248
+- (P2) State persists as mode data `goal`/`goal_paused`/`none` {id, objective, status, tokenBudget?, tokensUsed, timeUsedSeconds, createdAt, updatedAt} and emits `goal_updated`; `goal.statusInFooter` (true). @/goals/state.ts:1
+- (P2) `/goal` with `set <objective>`, `show`, `pause`, `resume`, `drop`, `budget <N|off>`; blocked by plan, vibe and precise modes; the `goal` tool is only present in goal mode and leaves on drop. @/slash-commands/builtin-modes.ts:449
+- (P2) `/guided-goal [rough]` has the agent interview the user, then create the goal. @/prompts/goals/guided-goal-interview.md:1
+
+### Plan mode
+- (P1) `/plan [on|off|prompt]` toggles ("Plan mode on." / "Plan mode off."), a prompt argument plans that task; `plan.enabled` (true), `plan.defaultOnStartup` (false); blocked by vibe, precise and goal modes. @/slash-commands/builtin-modes.ts:363
+- (P1) In plan mode the working tree is read-only: "Plan mode: the working tree is read-only. Write your plan to a local://<slug>-plan.md file instead.", "Plan mode: renaming files is not allowed.", "Plan mode: deleting files is not allowed."; only local sandbox paths (realpath-checked, symlink escapes refused) are writable. @/tools/plan-mode-guard.ts:68
+- (P1) The `plan-mode-active.md` system prompt is injected (parallel or iterative workflow, re-entry variant), `write` is added to the tools, and the previous non-MCP tool set is restored on leaving. @/plan-mode/plan-tools.ts:1
+- (P1) `propose <slug>` (tool or bash command) submits the plan: looks for `local://<slug>-plan.md`, then the state path, then other `*plan.md` by mtime; missing: "Plan file not found at X. Write the finalized plan to X before requesting approval." @/plan-mode/approved-plan.ts:156
+- (P1) Title rules: non-empty, no `/`, `\` or `..` ("Plan title must not contain path separators or '..'."), spaces to `-`, others stripped; fallback from the H1, filename, then "plan". @/plan-mode/approved-plan.ts:21
+- (P1) The review screen offers Approve and execute (fresh context), Approve and compact context, Approve and keep context, Save (copy to a path, review stays open) and refine; approval injects `plan-mode-approved.md` with the plan inline. @/prompts/system/plan-mode-approved.md:1
+- (P2) A plan-mode turn ending without `ask` or `propose` gets the tool-decision reminder. @/prompts/system/plan-mode-tool-decision-reminder.md:1
+- (P2) `modelRoles.plan` switches model/thinking on entering (deferred while streaming) and the previous selection is journaled and restored on exit. @/plan-mode/model-transition.ts:1
+- (P2) The approved plan stays referenced: subagents get it in their prompt and reads of it survive pruning. @/plan-mode/plan-protection.ts:1
+- (P2) `/plan-review` reopens the review of the latest plan. @/slash-commands/builtin-modes.ts:400
+- (P2) `plan.autosave` (false) writes the approved plan to `plan.autosaveDir` (default `<project>/.omp/plans/`) as `UPPER_SNAKE_PLAN.md` (stem ≤32 cut at `_`), never overwriting (`-1`, `-2`…). @/plan-mode/plan-autosave.ts:15
+- (P2) RPC and ACP hosts have their own not-approved notices; `--plan-yolo` auto-approves and refuses `/plan off`. @/prompts/system/rpc-plan-not-approved.md:1
+- (P2) Plan state is persisted and restored on resume; a table of contents of the plan is shown in review. @/plan-mode/journal.ts:1
+
+### Vibe mode
+- (P2) `/vibe [prompt]` makes the session a director with only `read`, `todo`, `vibe_spawn`, `vibe_send`, `vibe_wait`, `vibe_kill`, `vibe_list` and the `vibe-mode-active.md` prompt; blocked by plan, precise, goal modes. @/slash-commands/builtin-modes.ts:419
+- (P2) `vibe_spawn {cli: fast|good, name?≤48, prompt}` starts a persistent worker (fast on `@smol`, good on `@task`) and returns "Spawned <cli> session `id` (turn job `j`). …". @/tools/vibe.ts:85
+- (P2) `vibe_send {session, message}` starts a turn when idle, steers mid-turn, else queues it, with a distinct ack for each; dead: `Vibe session "x" is dead. Spawn a new one with vibe_spawn.`; unknown lists active sessions; "Message must not be empty." @/vibe/runtime.ts:922
+- (P2) `vibe_wait {sessions?, timeout=30s}` returns when one turn finishes: "No turns in flight to wait for.", "Still running: …", or "Wait window elapsed before any turn settled — re-issue vibe_wait to keep waiting." @/tools/vibe.ts:126
+- (P2) Turn results deliver themselves as `<vibe-turn session cli turn status duration model>` with up to 40 trace lines (120 chars) and a response truncated at 6000 chars with `agent://` pointer. @/vibe/runtime.ts:84
+- (P2) `vibe_kill` aborts and discards ("Killed session `id`. … Transcript remains at history://id."); `vibe_list` shows cli, state starting|running|idle|dead, model, turns, queued, last activity and killed ids. @/tools/vibe.ts:200
+- (P2) Worker lifecycle is journaled (`vibe-session-lifecycle` v1: spawn, turn-started/settled, tombstone, revoked) so resume restores sessions and reports turns "interrupted by process restart"; leaving the mode kills all with 5 s grace. @/vibe/lifecycle.ts:1
+- (P2) Without a job manager: "Vibe sessions require async execution (no background job manager is available)."; a /tan clone cannot direct workers. @/vibe/runtime.ts:506
+
+### Isolated subagents
+- (P2) `task.isolation.enabled` (false) exposes `isolated`; without it an isolation request fails "Subagent isolated execution requires task.isolation.enabled; it is currently false." @/task/structured-subagent.ts:616
+- (P2) Requires a git work tree: pure jj says to run `jj git init --colocate`; a bare repo lists its work trees or says to add one; else "Git repository not found for isolated task execution." @/task/worktree.ts:60
+- (P2) The child sees HEAD plus the parent's staged, unstaged and untracked state; the baseline is capped at 1 GiB ("Working tree at X carries N of uncommitted content… Commit or gitignore the bulk…"). @/task/worktree.ts:181
+- (P2) Nested repositories are discovered and captured separately; nested patches apply after the root with their pre-existing dirty state stashed and restored (warning when restore fails). @/task/worktree.ts:528
+- (P2) The isolation directory is `<worktree base>/t<9-char digest of repo+id>/m`; submodules are detached from the source. @/task/worktree.ts:672
+- (P2) `task.isolation.merge` = `patch` (default): successful runs' diffs are written to `<artifacts>/<id>.patch` and applied with git apply ("Applied patches: yes", "No changes to apply.", already-applied treated as applied); failures keep the patch and report not-applied. @/task/isolation-runner.ts:963
+- (P2) `branch`: commits go to `omp/task/<id>`, the agent's own commits are replayed with the parent's uncommitted state filtered out, then merged ("Merged branch: …"); conflicts keep a rescue branch; `git apply --3way` failures are reported. @/task/worktree.ts:1077
+- (P2) `task.isolation.apply` false keeps patch/branch artifacts without touching the parent. @/task/isolation-runner.ts:820
+- (P2) `task.isolation.commits` = `generic` or `ai` (model-written messages for nested repo commits). @/task/isolation-runner.ts:89
+- (P2) The result carries an isolation summary; capture or merge errors use `isolation-error.md`, and a workspace holding uncaptured changes is retained (`<dir>.retained-…`) with a recovery hint. @/task/isolation-runner.ts:372
+- (P2) Isolated runs cannot be messaged or revived; cleanup also runs at process exit ("Finishing isolated task cleanup"). @/task/isolation-runner.ts:502
+- (P2) `isolation.backend` = auto|apfs|btrfs|zfs|reflink|overlayfs|projfs|block-clone|rcopy; auto order on Linux btrfs, zfs, reflink, overlayfs, rcopy (macOS apfs, zfs, rcopy; Windows block-clone, projfs, rcopy), falling back when a backend cannot take that path. @/task/worktree.ts:716
+- (P2) rcopy is `git worktree add --detach` plus replay of staged, unstaged and untracked (plain copy without git); diffs are git-identical, non-git trees compare size+mtime then content, binaries marked. crates/iso/src/rcopy.rs:1
+- (P2) overlayfs mounts upper/work beside the merged dir, falls back to `fuse-overlayfs`, and unmounts with the matching method. crates/iso/src/overlayfs.rs:1
+- (P3) btrfs snapshot, ZFS snapshot+clone, Linux FICLONE, APFS clonefile backends with availability probes. crates/iso/src/lib.rs:188
+- (P3) Windows ProjFS and ReFS block-clone backends. crates/iso/src/projfs.rs:1
+
+### Worktrees
+- (P2) `omp worktree` (alias `wt`) `list` (default, `--json`): managed worktrees of kind pr-checkout, task-isolation, empty, stray, ovnfs with live/orphan reason and a "N live · M orphaned · T total" line, else "No agent-managed worktrees found." @/cli/worktree-cli.ts:109
+- (P2) `clear` removes orphaned ones (`--all` live too, `-n` dry run "would remove", `--json`), prints removed/failed and exits 1 on any failure. @/cli/worktree-cli.ts:132
+- (P2) `add <path> [commit] [-b|-B|--detach] [-C dir] [-q]` mimics git messages ("Preparing worktree (…)", "HEAD is now at …", "fatal: 'x' already exists"), cloning the checkout copy-on-write (without .git, other worktrees, untracked .env) with a plain-checkout fallback warning. @/cli/worktree-cli.ts:34
+- (P2) `/wt [branch]` (alias `/worktree`) stops the turn, creates a `wt/*` branch worktree with uncommitted changes carried over, moves the session there; `worktree.cleanSource` (false) cleans the original. @/slash-commands/builtin-lifecycle.ts:926
+- (P2) Base directory `~/.omp/wt`, overridden by `worktree.base` (absolute or ~, else warned and ignored) or `OMP_WORKTREE_DIR`; paths are `<slug>-<hash>/…`, suffixed up to 100 times ("could not find an unused worktree path under …"). @/worktree/git.ts:16
+- (P2) `worktree.onStart` off|ask|create and `worktree.onExit` keep|ask|remove|force for worktrees made this run; `remove` asks when dirty or ahead. @/task/settings.ts:116
+- (P2) Removal failures: "Failed to remove worktree X; branch 'b' kept." / "Removed worktree X but failed to delete branch 'b'." @/worktree/git.ts:48
+- (P2) `worktree.clone` (true) makes `github pr_checkout` and bash `git worktree add` clone the checkout copy-on-write. @/task/settings.ts:88
+- (P3) With an `ovnfs` binary (`ovnfs.path` or PATH) and backend auto, checkouts replace worktrees; name clashes error with the `ovnfs rm` hint. @/worktree/ovnfs.ts:120
+
+### Version control library (git / jj)
+- (P1) Repository discovery walks the filesystem (git dirs, linked worktrees, jj workspaces) without a subprocess; display prefers jj when roots tie. crates/vcs/src/lib.rs:292
+- (P1) git reads (head, branch, default branch, status summary/porcelain, diff, numstat, changed files, log, ls-files, show) match `git` output, honouring clean/smudge, autocrlf and eol filters. crates/vcs/src/git/filter.rs:1
+- (P1) Mutations: stage files and individual hunks, unstage, commit (with hooks and configured signing), branches, checkout, restore, reset, clean, stash push/pop, cherry-pick, apply/check patch (binary, 3-way), temp-index read/write tree, worktree add/remove/prune. crates/vcs/src/git/mutate.rs:1
+- (P1) Network and reftable work runs the `git` binary non-interactively (`GIT_TERMINAL_PROMPT=0`, askpass refused, ambient `GIT_DIR` vars stripped, bounded output, deadline then SIGTERM, SIGKILL); reads pass `--no-optional-locks` and run no repo-configured hooks or filesmonitor. crates/vcs/src/git/cli.rs:1
+- (P2) jj workspaces (no `.git`) support head, label, status, diff, numstat, log, ls-files in process; git-only diff options are rejected. crates/vcs/src/jj/ops.rs:1
+- (P2) VCS errors keep stderr/stdout for user messages. crates/vcs/src/error.rs:1
+
+### `omp commit`
+- (P2) `omp commit` with `--push`, `--dry-run`, `--no-changelog`, `--legacy`, `-c/--context`, `-m/--model`; exit 1 when the fallback was used or aborted. @/commands/commit.ts:1
+- (P2) Model: `--model`, else role commit, smol, then chat roles; "No model available for commit generation", "No API key available for model p/m". @/commit/model-selection.ts:20
+- (P2) Nothing staged: stages everything ("No staged changes detected, staging all changes..."); nothing at all: "No changes to commit." (with `--push` still pushes). @/commit/agentic/index.ts:45
+- (P2) Progress lines "● Resolving model...", "● Detecting changelog targets...", "● Discovering context files..." (AGENTS.md/CLAUDE.md), "● Starting commit agent...", "● Creating commit...", "Commit created.", "Pushed to remote." with `└─` items. @/commit/agentic/index.ts:45
+- (P2) Whitespace-only diffs commit as `style: formatted code`, import-only as `style: reorganized imports`, without a model call. @/commit/agentic/trivial.ts:1
+- (P2) The agent has git_overview, git_file_diff, git_hunk, recent_commits, analyze_files (sonic subagents), propose_changelog, propose_commit, split_commit; overview first, at most 2 file diffs. @/commit/agentic/tools/index.ts:1
+- (P2) Proposal validation: summary past tense ≤72 chars without period, filler/meta phrase warnings, at most 6 details by priority, type/scope rules; warnings print as "Warnings:\n- …". @/commit/agentic/validation.ts:7
+- (P2) Agent failure or no proposal falls back to a file-type based message ("Agent error: …", "● Using fallback commit generation..."); `PI_COMMIT_TEST_FALLBACK=true` forces it. @/commit/agentic/fallback.ts:1
+- (P2) Split commits: hunk/line groups without overlap, every staged file covered ("Split commit plan missing staged files: …"), dependency order (cycles and bad indices are errors), TTY y/yes confirmation, partial failure reports "K of N commits created; M file(s) remain staged. No changes were lost." @/commit/agentic/index.ts:278
+- (P2) Lock files left out of a split go into the commit holding their manifest (same directory first, else last commit). @/commit/agentic/lock-files.ts:1
+- (P2) Changelog: finds `CHANGELOG.md` boundaries for staged files, edits `## [Unreleased]` by category with additions and deletions ("No [Unreleased] section found in changelog"), diff capped at `commit.changelogMaxDiffChars` (120000), stages the files. @/commit/changelog/index.ts:41
+- (P2) `--legacy` runs the deterministic conventional pipeline; a message failing validation is shown in dry run and refused otherwise ("Generated commit message failed validation: …"). @/commit/pipeline.ts:22
+- (P2) Conventional generator: fast path under 200 lines, map-reduce above 5000 tokens (`commit.mapReduceEnabled` true, batch 16000 tokens, 16 parallel), excluded/low-priority files, diff limits 100000 chars / 25000 tokens, summary 72/96/128, 3 retries with 1 s backoff. @/commit/conventional/config.ts:68
+- (P2) SQLite result cache `commit.cacheEnabled` (true), TTL `commit.cacheTtlDays` (14). @/commit/conventional/cache.ts:1
+- (P2) Git failures print "✗ <context>:" with indented detail and exit 1. @/commit/utils.ts:20
+
+### Selective commit (`commit` eval namespace, `/commit`)
+- (P2) `commit.enabled` (true) adds eval `commit.draft(agents?, repo?)` attributing every changed line HEAD→worktree to the writing agent via a change journal; in-scope lines preselected, others Review / Left out / Unrecorded. @/commit/selective/draft.ts:1
+- (P2) Journal records writes by tools, shell and eval (text ≤4 MiB, not ignored). @/commit/selective/journal.ts:1
+- (P2) `show/take/drop/only/diff/details` with unit ids (`3b`), exact/glob/suffix paths and `grep`; taking pre-existing or out-of-scope lines by bare path is refused; binary/large/symlink/mode changes are one unit `1`. @/commit/selective/draft.ts:1
+- (P2) `commit(subject, body, fixes, amend, no_verify, allow_empty)` commits from a private index leaving worktree and others' staged entries; concurrent edits of the same lines fail it; refuses during merge/rebase/cherry-pick/revert/am or conflicts; returns {sha, parent, subject, paths, indexNotes, remaining, amended?}. @/commit/selective/apply.ts:1
+- (P2) At most 8 drafts / 32M chars per session are kept; older expire. @/commit/selective/prelude-definition.ts:23
+- (P2) `/commit [instructions]` hands the agent the draft summary and recent subjects; without eval or the setting: "/commit needs the eval tool and the `commit.enabled` setting." @/slash-commands/builtin-commit.ts:15

@@ -288,3 +288,89 @@
 - (P2) v V gv, o swaps ends, visual operators and `p`/`P` replacing the selection (`p` keeps the replaced text in the register). @C/ui/composer/vim.ts:1875
 - (P2) Registers `"a-zA-Z0-9"-_` plus `"+`/`"*` reading and writing the system clipboard; `p` puts linewise text as lines, `gp` leaves the cursor after. @C/ui/composer/vim-editor.ts:1025
 - (P2) `j`/`k` past the first/last line step through history (keeping edits of recalled entries and the original draft); `/` `?` open history search; `:` on an empty prompt types `/`. @C/ui/composer/composer.tsx:1506
+
+### Theme files and loading
+
+- (P1) Built-in themes are `dark`, `light` and the 100 palettes of defaults.json (default slots `theme.dark`=`titanium`, `theme.light`=`light`); they are embedded and not validated at runtime. @T/theme/loader.ts:1
+- (P2) Custom themes are `<agentDir>/themes/<name>.json` (`~/.omp/agent/themes`, `PI_CODING_AGENT_DIR`, profile dirs); built-ins win name collisions; the list is the sorted union; names with `/` or `\` give `Theme not found: <name>`. @T/theme/loader.ts:1
+- (P2) Theme errors: `Theme not found: <name>`, `Failed to parse theme <name>: <error>`, schema errors with all missing color tokens grouped; a configured theme that fails to load falls back to `dark` with a UI warning naming it. @T/theme/schema.ts:1
+- (P2) Colors are `#rrggbb`, 256-color index, `vars` reference (recursive; `Circular variable reference detected: a -> b`, `Variable reference not found: x`) or `""` = terminal default. @T/theme/theme.ts:1
+- (P2) Optional tokens fall back: thinkingMax→thinkingXhigh, btwMode and thinkingPersistent→accent, assistantMessageText unset = default fg, mdExtensionLink = 45% mdLink/55% text, subagent1–6 generated (3:1 contrast, 0.10 OKLab apart). @T/theme/theme.ts:1
+- (P1) Color depth is truecolor, 256 or 16 from terminal capabilities (`COLORTERM`, `WT_SESSION`, `TERM`, probe replies); hex quantizes to 256, and at 16 to the nearest hue by OKLCH (chroma<0.04 = gray by lightness, L>=0.6 = bright). @T/theme/color.ts:17
+- (P2) Indexed colors at 16 depth map the same way; underline colors use `58:2::r:g:b` / `58:5:n`; empty value resets (39/49/59). @T/theme/color.ts:104
+- (P1) The slot followed is dark or light by terminal appearance (OSC 11 / mode 2031 / `COLORFGBG`), switching live; choosing a theme sets the slot for the current appearance, preview is temporary and restored on cancel. @T/theme/runtime.ts:1
+- (P2) A custom theme file in use is watched and reloaded (debounced) when it changes; a bad edit keeps the previous theme. @T/theme/runtime.ts:1
+- (P3) `colorBlindMode` (default false) shifts the diff-added green to a distinguishable hue. @T/theme/theme.ts:1
+- (P1) Changing theme, symbol preset or appearance repaints everything on screen, including already rendered transcript blocks that are redrawn. @T/theme/runtime.ts:1
+
+### Symbols, spinners, key labels
+
+- (P1) `symbolPreset` `unicode` (default) | `nerd` | `ascii` picks ~330 glyphs (symbols.json); theme JSON may set `symbols.preset`, `overrides` (unknown keys logged and ignored) and `spinnerFrames` (array or `{status,activity}`); setting beats theme. @T/theme/symbols.ts:226
+- (P1) Loading spinner is `⣾⣽⣻⢿⡿⣟⣯⣷` (ascii `[|] [/] [-] [\]`, nerd circle frames) at about 80 ms; activity spinner `⠙⠸⢰⣠⣄⡆⠇⠋` at about 33 ms. @T/theme/data/symbols.json:1
+- (P2) Emoji-like glyphs get text presentation: fallback glyph when the terminal draws bare forms wrong, VS16 for wide icon groups; `status.done` equals `status.success` unless overridden. @T/theme/symbols.ts:178
+- (P3) A successful Glyph Protocol handshake upgrades a default (not explicitly set) unicode preset to nerd glyphs without saving it. @C/ui/theme/service.ts:218
+- (P1) Box chrome uses rounded corners `╭╮╰╯` with sharp tees/cross; markdown tables use sharp corners; overrides of `boxRound.*` restyle borders. @T/theme/symbols.ts:208
+- (P1) Key labels: modifiers in order ctrl, alt, shift, super, using preset glyphs (mac variants on darwin) joined with `+` after letter labels; named keys (esc, enter, space, tab, arrows…) use glyphs, Home/End/PgUp/PgDn/Ins words; bare single letters stay as written, else uppercased; several keys join with `/`. @T/theme/keys.ts:371
+- (P2) A double-press hint repeats the label (`label label`, or joined by the key joiner for glyphs). @T/theme/keys.ts:428
+- (P2) Shimmer setting `display.shimmer` `classic` (band moving 20 cells/s) | `kitt` (bouncing) | `disabled`, per grapheme in three brightness tiers. @T/text/shimmer.ts:53
+
+### Key hints and /hotkeys
+
+- (P1) `/hotkeys` prints three markdown tables (Navigation, Editing, Other) built from the live bindings; unbound actions read `Disabled`, and exit rows split delete-forward-or-exit from plain exit when keys differ. @C/ui/keys/hotkeys.ts:42
+- (P1) The table ends with the prefix tokens `#<number>`, `#`, `/`, `!`, `!!`, `$`, `$$` and lists push-to-talk as `Hold <key>` or `(disabled)`. @C/ui/keys/hotkeys.ts:123
+- (P1) On-screen hints use the first bound key (fallbacks enter, escape, ctrl+o), alternatives slash-joined (`F5/⌥R`), and `esc` in tooltips; they follow rebinding at once. @C/ui/keys/hints.ts:34
+
+### Welcome banner
+
+- (P1) Startup shows the `omp` logo (5-row block art with a pink→violet→cyan gradient; 7-step 256 ramp at lower depth), wordmark, `v<version>` and one tip line. @C/ui/welcome/logo.ts:1
+- (P2) First-run intro animates the logo for 3000 ms (2.5 gradient sweeps, 3 shine passes, cubic ease-out); any key skips it. @C/ui/welcome/logo.ts:60
+- (P2) One random tip from tips.txt; `[NEW]` tips weigh 4× and show a shimmering `New`; `[NO-TERN]` prefix is stripped outside Tern; with the unicode preset 10% of starts show `Please use nerdfont 😭.`. @C/ui/welcome/tips.ts:1
+- (P2) Tip placeholders `{key:…}`, `{keys:a,b}`, `{tap:left}`, `{action:…}` render as key labels and `[text](url)` as hyperlinks. @C/ui/welcome/tips.ts:40
+- (P2) The version line shows update progress: ` → vX 42%`, ` updating…`, ` next launch`, ` update failed`. @C/ui/welcome/welcome.tsx:20
+
+### Status line: segments
+
+- (P1) `statusLine.preset` `default` = left pi, vim, model, mode, collab, stream, path, git, pr, context_pct, cost; right session_name; separator powerline-thin. @C/modes/view-model/status-line/presets.ts:1
+- (P2) Presets minimal, compact, full, nerd, ascii, custom with their segment lists, separators and options; `custom` uses `leftSegments`/`rightSegments` (default left vim, model, mode, path, git, pr; right session_name, token_total, cost, context_pct); `segmentOptions` merge per segment over the preset. @C/ui/status/segments.ts:40
+- (P1) `model` segment: model name without leading `Claude `, `no-model` when none, optional `id`/`full` display, provider prefix and maxLength, then thinking level (` · high`, `auto`, `off`; compact mode leads with the level glyph), advisor glyph by status, fast/ultrafast mark and slow-mode label. @C/ui/status/segments.ts:196
+- (P1) `path` segment: cwd with scratch roots (tmp, ~/tmp, /var/tmp) and ~/Projects, ~/repos, /work prefixes stripped, home shortened, cut from the start with `…` at maxLength 40; worktrees show `project/worktree`; `↳ <repo>` for an active nested repo; it is a file hyperlink. @C/ui/status/segments.ts:330
+- (P1) `git` segment: branch, `*unstaged`, `+staged`, `?untracked` (dirty colour), each switchable; `pr` shows `#N` as a link; hidden outside a repo. @C/ui/status/segments.ts:370
+- (P1) `context_pct`: `12.3%/200K` (`?/200K` before first usage, `N/?` without window) plus auto-compaction mark (pulsing while speculating) and pending-compaction shrink glyph; colour warning/purple/error at 50/70/90% or 150K/270K/500K tokens, whichever is earlier. @C/ui/status/format.ts:12
+- (P1) `cost`: `$0.00`, `S0.00` or `(sub)` for subscriptions, `(+x)` subagents, `↑`/`↓` peak pricing, `★ n` premium requests, `n cr` credits, `[$x]` fork baseline, `+ (adv) $x` advisor; hidden when all zero. @C/ui/status/format.ts:60
+- (P1) `mode` segment shows one of Plan, Prewalk, Goal (with tokens/budget; active/paused/complete/budget-limited/dropped), Vibe, Precise, Loop (`Loop: next prompt repeats`, `3/10`, `1h2m left`, `while: cmd`). @C/ui/status/segments.ts:255
+- (P2) `pi` segment: logo glyph, animated while a turn runs (timer in seconds), fades at turn edges, profile name beside it; in a focused subagent shows its id in warning. @C/ui/status/segments.ts:170
+- (P1) Draft-mode chip: `python`, `shell` (faint when excluded from context), `btw`, or tangent id while composing. @C/ui/status/segments.ts:150
+- (P2) `token_in/out/total`, `token_rate` (`12.3 tok/s`), `cache_read/write`, `cache_hit` (2 decimals), `cache` warmth (`?` unverified), `subagents`, hidden when zero. @C/ui/status/segments.ts:650
+- (P2) `usage` segment: tier, `5h 40% (2h 5m)`, `1d`, `7d (3d 4h)`, `mo`, `limited 1/3`, paid balance, reset credits `✦ n (m usable) exp 2d`; colour at 50%/80% (Google AI Ultra 80/95). @C/ui/status/segments.ts:560
+- (P2) `time_spent` (active time, hidden under 1 s, ticking while running), `time` (`h:mm` 24h or 12h with am/pm, optional seconds), `session` (first 13 chars of id or `new`), `session_name` (pinned mark), `hostname`. @C/ui/status/segments.ts:600
+- (P2) `tree` (`2/3 · 1 ahead`), `collab[ guest]:n`, `stream` (`● LIVE n`, `● REC`), `vim` (INSERT/NORMAL/VISUAL/V-LINE/REPLACE or icons, `3L`, pending keys; `tui.vimModeDisplay` text/icon/none). @C/ui/status/segments.ts:640
+- (P2) `status` segment shows extension status texts joined by dots. @C/ui/status/segments.ts:185
+
+### Status line: layout and placement
+
+- (P1) The line sits in the composer's top chrome: full border line (box), soft-capped left band (band shape, no session title) or right chip (claude/rule shapes); `statusLine.transparent` drops background and caps; separators powerline, powerline-thin, slash, pipe, block, none, ascii. @C/ui/styles/status/top.ts:1
+- (P1) When too narrow, lowest-priority segments go first (left ones before right by priority, ties right first); `path` and `session_name` shrink to 8 cells before being dropped; subagent and job badges outlast right segments. @T/term/painters/status.ts:60
+- (P1) `statusLine.contextLine` `embedded` (default): the gap is a gauge coloured to the context share with percent and window labels inside, replacing context segments; `annotated` adds compaction/speculation/shrink marks, `percentage` plain, `off` a full rule; over 100% the number goes red at the end. @C/ui/styles/status/top.ts:95
+- (P2) Session accent colour derives from the session title hash, avoiding theme hues (≥10°), light themes using hue 195–330; `statusLine.sessionAccent` (default true) applies it to gauge, border and name. @C/ui/status/accent.ts:1
+- (P2) Jobs badge shows count and a glance (text, trend, 8-cell sparkline). @C/ui/status/status-line.tsx:60
+- (P2) Extension statuses (`statusLine.showHookStatus`, default true) show on their own line under the composer, cut to width. @C/ui/styles/status/status-line.ts:240
+
+### Dock: live chrome above the composer
+
+- (P1) Terminal order top to bottom: pending shell runs, queued messages, todo, subagents, btw, report, omfg, cleanse, error banner, role-cycle, deferred commands, progress, ask, attachments, status, jobs, gap, widgets above, composer, widgets below. @C/ui/shell/dock.ts:1
+- (P1) While work runs the dock keeps its height at the screen bottom so the composer does not jump; idle it rises under the transcript. Only `report` may cover the transcript. @C/ui/shell/dock.ts:105
+- (P1) Working row: spinner or shimmering label (tool intent or `Working…`), `(<interrupt key> to cancel)` on retry/compaction, idle tok/s trailer docked right; at most one status row. @C/ui/dock/working.tsx:115
+- (P1) Retry row: `Retrying (2/5) in 3s · <reason>` with countdown; when waiting on a quota reset the reason adds `resets in …`; idle after a failure shows `<f5> to retry`. @C/ui/dock/working.tsx:100
+- (P1) Todo HUD: `TODO` header, stages with `name · done/total`, checkbox rows (completed struck green, abandoned struck red, in progress accent, `⁺n` notes), windowed to 5 active tasks and 4 following stages with `n more stages`; collapses to one line `TODO 3/7 · <task>` on short terminals (18 rows). @C/ui/dock/todo.tsx:33
+- (P1) Queued messages show as `Steering · n` and `After yield · n` groups, numbered one-line previews, with `<alt+up> to edit`. @C/ui/styles/dock/queue.ts:1
+- (P2) Job lines: up to 2 running/queued jobs with mark, name, `▸ last output` (at least 8 cells) and elapsed time right; `+n more`; tree joiners under the working row; click opens `/jobs`. @C/ui/dock/jobs.tsx:41
+- (P2) Subagents HUD: `Subagents · n running` with hub key, tree of up to 3 (`… n more — expand`/`… show less`), each `● model id [type]: description`, elapsed after 5 s and the current tool call. @C/ui/dock/subagents.tsx:78
+- (P2) Progress rows (above the working row): right-aligned label, 18-cell bar and `12/40 · $0.031 · 2 failed` or byte counts; downloads appear after 150 ms and stay 1.5 s when done, 10 s when failed. @C/ui/dock/progress.tsx:31
+- (P2) Role cycle track shows the roles with the active one highlighted and clears after 4 s. @C/ui/dock/model-cycle.tsx:27
+- (P2) Command output issued while streaming previews in the dock (at least 6 rows, up to 40% of the screen), Escape hides it, and it enters the transcript at the next pause. @C/ui/dock/deferred.tsx:20
+- (P2) `!`/`$` runs started while streaming stay live in the dock and move into the transcript when the turn ends. @C/ui/dock/pending-shell.tsx:1
+- (P2) Extension widgets above/below the editor: up to 10 word-wrapped lines then `... (widget truncated)`, or a component. @C/ui/dock/widgets.tsx:33
+
+### Shell and overlays
+
+- (P1) One surface holds transcript, dock and an overlay stack; an opened overlay takes focus and closing returns it (to the composer by default); focus requests under a modal wait for it to close. @C/ui/shell/overlays.ts:1
