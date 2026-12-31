@@ -13,6 +13,8 @@ priv struct Recovery {
     stalled: u64 = 0
     malformed: u64 = 0
     bare_aborts: u64 = 0
+    /// Answers cut off by the output limit before they said anything.
+    short: u64 = 0
     tried: Set<str> = Set.new()
     too_small: Vec<str> = []
     /// The fallback chain being walked and the model it started from.
@@ -125,8 +127,13 @@ priv fn recover(mut l: Loop, mut r: Recovery, end: End) -> bool
         return lim.on && shrink(mut l, lim, .Overflow, 0)
     }
     if f.kind == .EmptyAnswer { return after_empty(mut l, mut r, m, true) }
-    if !omp.core.setting_flag("retry.enabled", true) { return false }
     let has_calls = !m.calls().is_empty()
+    let retries = omp.core.setting_flag("retry.enabled", true)
+    if f.kind == .TooLarge {
+        // Another model may take more bytes; the same one takes less history.
+        return (retries && again(mut l, mut r, m, omp.core.Failure { final: true, ..f.clone() }, has_calls)) || after_too_large(mut l, m)
+    }
+    if !retries { return false }
     let bare = m.stop == .Aborted && (m.error ?? "").starts_with("Request was aborted")
     if bare {
         // The provider hung up without a reason; what ran stays.
@@ -164,10 +171,12 @@ priv fn recover(mut l: Loop, mut r: Recovery, end: End) -> bool
 
 /// The model ended the run itself. Too little to show for it means it is asked again.
 priv fn after_stop(mut l: Loop, mut r: Recovery, m: omp.core.Message) -> bool
-    needs { omp.core.Settings, omp.core.Front, omp.core.Session, std.sys.Clock }
+    needs { omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
+    if m.stop == .Length { return after_length(mut l, mut r, m) }
     if is_empty_stop(m) { return after_empty(mut l, mut r, m, false) }
     r.empty = 0
+    r.short = 0
     let thought_only = m.stop == .Stop && m.calls().is_empty() && !m.content.any({ b => match b { .Text { text, .. } => !text.trim().is_empty(), .Thinking { .. } => false, _ => true } })
     if !thought_only || omp.core.setting_text("features.unexpectedStopDetection", "mechanical") == "none" {
         r.odd = 0
@@ -203,6 +212,82 @@ priv fn after_empty(mut l: Loop, mut r: Recovery, m: omp.core.Message, from_prov
     discard(mut l)
     remind(mut l, EMPTY_STOP, r.empty)
     true
+}
+
+/// The answer hit the output limit. Something said is kept as it is; nothing said is asked again, on less history when the window
+/// is what ran out.
+priv fn after_length(mut l: Loop, mut r: Recovery, m: omp.core.Message) -> bool
+    needs { omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let lim = limits()
+    let window = l.o.model.context_window
+    let whole = m.usage.total
+    let out = m.usage.output
+    let full = window == 0 || whole.saturating_sub(out) > trigger_of(lim, window) || whole > budget_of(lim, window)
+    let who = "${m.provider}/${m.model}"
+    if !full && m.content.any({ b => match b { .Text { text, .. } => !text.trim().is_empty(), .Thinking { .. } => false, _ => true } }) {
+        r.short = 0
+        warn("Response hit the $who output limit ($out tokens) and was truncated.")
+        return false
+    }
+    if !lim.on {
+        l.rows.truncate(l.answer_at)
+        return false
+    }
+    if r.short >= MAX_REMINDERS {
+        let why = "Length-stop recovery gave up after ${r.short} consecutive `length` responses from $who with no text or tool call. Try switching models or raising the model's max output tokens."
+        r.short = 0
+        discard(mut l)
+        omp.core.Front.emit(.Notice { level: .Error, text: why.clone(), source: "compaction" })
+        r.given_up = .Some(why)
+        return false
+    }
+    r.short += 1
+    if full { return shrink(mut l, lim, .Incomplete, 0) }
+    discard(mut l)
+    if out > 0 { remind(mut l, LENGTH_STOP.replace("{{outputTokens}}", "$out"), r.short) }
+    true
+}
+
+const MEDIA_LIMIT: str = r"\btoo many (?:images?|frames?|pixels?)\b|\b(?:images?|frames?|pixels?)\s*(?:count|limit)\b|\blimit of \d+\s*(?:images?|frames?|pixels?)\b|\bmaximum(?: of \d+)? (?:images?|frames?|pixels?)\b|\b(?:number|count) of (?:images?|frames?|pixels?)\b|\b(?:images?|frames?|pixels?)\b.{0,20}\bexceeds?\b.{0,20}\bmaximum\b|\b(?:images?|frames?) (?:is |are )?too large\b|\b(?:images?|frames?) dimensions?\b.{0,30}\bexceeds?\b.{0,30}\b(?:pixels?|\d+)\b"
+
+priv fn names_media(error: str) -> bool {
+    let .Ok(re) = try regex.compile_pcre_with(MEDIA_LIMIT, regex.PcreOptions { case_insensitive: true }) else { return false }
+    re.is_match(error)
+}
+
+/// The provider refused the bytes, not the tokens. Older history may still be what weighs; pictures in the last message are not.
+priv fn after_too_large(mut l: Loop, m: omp.core.Message) -> bool
+    needs { omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    l.rows.truncate(l.answer_at)
+    let lim = limits()
+    let window = l.o.model.context_window
+    let size = used(l)
+    let read = m.usage.input + m.usage.cache_read + m.usage.cache_write
+    let over = window > 0 && read > window
+    let able = lim.on && lim.order.any({ x => usable(x, .Overflow, l.o.model) })
+    let roomy = window > 0 && !over && size < window * 9 / 10
+    let older = if roomy { match cut(omp.core.Session.branch(), lim, window) { .Some(c) => c.history.any({ x => x.role == .Assistant && x.stop != .Error }), .None => false } } else { true }
+    if able && older && (over || !names_media(m.error ?? "")) { return shrink(mut l, lim, .Overflow, 0) }
+    warn(if over {
+        "The provider reports ~${with_commas(read)} input tokens against a ${with_commas(window)}-token context window — this IS a token-context problem, but automatic compaction is unavailable to shrink it. Enable a compaction method (compaction.enabled with a configured methodOrder), reduce the conversation's token usage, or switch to a larger-context model."
+    } else {
+        let room = if window == 0 { "and this model has no known context window to compare against" } else { "but ~${with_commas(window.saturating_sub(size))} tokens of headroom remain locally" }
+        "The provider rejected the request size or media budget (HTTP 413), $room — this is NOT necessarily a token-context problem. Reduce or remove oversized media from the live request, shrink older history, or raise the provider/proxy body limit."
+    })
+    false
+}
+
+/// 1234567 as `1,234,567`.
+priv fn with_commas(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
 }
 
 priv fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }
