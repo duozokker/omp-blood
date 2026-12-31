@@ -1,0 +1,319 @@
+/// One command from its start until nothing of it runs any more.
+///
+/// A thread attends it: reads what it prints, keeps its deadline, ends it when asked, and notices what it left running.
+/// Everyone else sees only the record behind the lock, so a command may outlive the call that started it.
+namespace omp.shell
+
+@derive(Copy, Eq, Show)
+pub enum Ending { Exited, TimedOut, Cancelled }
+
+/// A process the command left running, such as `server &`.
+pub struct Leftover {
+    pub pid: u64
+    pub label: str
+    /// Whether the shell still knows it as a job; `nohup … & disown` leaves none.
+    pub is_job: bool
+    pub code: Option<i64> = .None
+    pub ended: bool = false
+    /// Its name in the job list, given when it is announced.
+    pub id: str = ""
+    priv stop: bool = false
+}
+
+pub struct Run {
+    pub number: u64
+    pub command: str
+    pub cwd: str
+    /// The session or subagent it belongs to.
+    pub owner: str
+    pub started_ms: u64
+    pub ended_ms: u64 = 0
+    pub output: Output
+    pub pid: u64 = 0
+    /// The command itself is over; what it left running may go on.
+    pub settled: bool = false
+    pub code: Option<i64> = .None
+    pub ending: Ending = .Exited
+    /// It ended through `exit` or errexit.
+    pub exited: bool = false
+    /// It ended with errexit on.
+    pub errexit: bool = false
+    pub end_cwd: str = ""
+    pub leftovers: Vec<Leftover> = []
+    /// Nothing of it runs any more.
+    pub over: bool = false
+    /// Its name in the job list once it is one.
+    pub id: str = ""
+    /// Someone has its result already.
+    pub told: bool = false
+    priv deadline_ms: Option<u64> = .None
+    /// Holds the session: what it sets is there for the next command.
+    priv keeps: bool = false
+    priv stop: bool = false
+    priv report: std.bytes.Bytes
+}
+
+/// Asks its thread to end it.
+pub fn Run.cancel(mut r: Run) { r.stop = true }
+pub fn Leftover.cancel(mut l: Leftover) { l.stop = true }
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// A command that exited may leave a server holding its pipe: silence this long means done.
+priv const QUIET_MS: u64 = 250
+/// A server that never falls silent is not waited for longer than this.
+priv const DRAIN_MS: u64 = 1500
+/// How long a family gets to end by itself.
+priv const GRACE_MS: u64 = 1000
+/// How often what was left running is looked at.
+priv const LOOK_MS: u64 = 500
+
+priv fn exit_number(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+/// What the thread takes along.
+priv linear struct Work {
+    run: std.sync.Shared<std.sync.Mutex<Run>>
+    child: std.sys.IoChild
+    /// Where the session keeps its state.
+    folder: str
+}
+
+/// Reads one pipe. `.None` when nothing came in time, `.Some(false)` at its end.
+priv fn heard_from(got: Result<u64, std.sys.IoError>) -> Option<bool> {
+    match got {
+        .Ok(n) => .Some(n > 0),
+        .Err(e) => if e.kind is .TimedOut { .None } else { .Some(false) },
+    }
+}
+
+/// Everything there is to read right now. False at the end of the output.
+priv fn drain_output(run: std.sync.Shared<std.sync.Mutex<Run>>, mut child: std.sys.IoChild, wait_ns: u64) -> bool {
+    let wait = wait_ns
+    loop {
+        let piece = std.bytes.Bytes.new()
+        let got = heard_from(try child.read_stdout_within(mut piece, wait))
+        if !piece.is_empty() { std.sync.Shared.with_mutex(run) { mut r => r.output.add(piece.view_of()) } }
+        if got is .Some(true) { wait = 0 } else { return got is .None }
+    }
+}
+
+priv fn read_report(run: std.sync.Shared<std.sync.Mutex<Run>>, mut child: std.sys.IoChild) {
+    loop {
+        let piece = std.bytes.Bytes.new()
+        if !(heard_from(try child.read_stderr_within(mut piece, 0)) is .Some(true)) { return }
+        std.sync.Shared.with_mutex(run) { mut r => r.report.push_bytes(piece.view_of()) }
+    }
+}
+
+/// The finished fields of the script's report.
+priv fn report_fields(report: std.bytes.Bytes) -> Vec<str> {
+    let fields: Vec<str> = std.text.from_utf8_lossy(report.view_of()).split("\0")
+    let _ = fields.pop() ?? ""
+    fields
+}
+
+/// Takes in how the command ended. False while the script has not said.
+priv fn Run.take_report(mut r: Run) -> bool {
+    let fields = report_fields(r.report)
+    if fields.len() < 3 { return false }
+    let at = fields[0].rfind("E ") ?? 0
+    let first = fields[0][at..fields[0].len()].clone()
+    let head: Vec<str> = first.split(" ")
+    if head.len() < 4 { return false }
+    r.code = .Some(std.text.parse_i64(head[1]) ?? -1)
+    r.exited = head[2] == "1"
+    r.errexit = head[3] == "1"
+    r.end_cwd = fields[1].clone()
+    for line in fields[2].split("\n") { if job_line(line) is .Some(job) { r.leftovers.push(job) } }
+    true
+}
+
+/// `[1]-  55 Running                 sleep 30 &  (wd: /tmp)`
+priv fn job_line(line: str) -> Option<Leftover> {
+    let .Ok(close) = (try line.find("]")) else { return .None }
+    // `+` and `-` mark the current and the previous job.
+    let from = if close + 1 < line.len() && (line.byte(close + 1) == '+' || line.byte(close + 1) == '-') { close + 2 } else { close + 1 }
+    let rest = std.text.trim(line[from..line.len()])
+    let .Ok(gap) = (try rest.find(" ")) else { return .None }
+    let pid = std.text.parse_u64(rest[0..gap]) ?? 0
+    let .Ok(at) = (try rest.find("Running")) else { return .None }
+    let label = std.text.trim(rest[at + 7..rest.len()])
+    if (try label.rfind("  (wd: ")) is .Ok(cut) { label = std.text.trim(label[0..cut]) }
+    if label.ends_with("&") { label = std.text.trim(label[0..label.len() - 1]) }
+    if pid == 0 { .None } else { .Some(Leftover { pid, label: label.clone(), is_job: true }) }
+}
+
+/// The exit codes of jobs, as the script saw them.
+priv fn Run.take_job_codes(mut r: Run) {
+    let fields = report_fields(r.report)
+    for i in 3..std.num.max(fields.len(), 3) {
+        let f: Vec<str> = fields[i].split(" ")
+        if f.len() < 3 { continue }
+        let pid = std.text.parse_u64(f[1]) ?? 0
+        for k in 0..r.leftovers.len() { if r.leftovers[k].pid == pid { r.leftovers[k].code = .Some(std.text.parse_i64(f[2]) ?? -1) } }
+    }
+}
+
+/// The command line of a process, for one the shell does not know as a job.
+priv fn command_line(pid: u64) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("/proc/$pid/cmdline") ?? []
+    std.text.from_utf8_lossy(bytes.view_of()).replace("\0", " ").trim()
+}
+
+/// Looks who is left. True while someone is.
+priv fn look_after(run: std.sync.Shared<std.sync.Mutex<Run>>, pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let members = family(all_processes(), std.sys.Process.pid().to_u64(), pid)
+    let known = std.sync.Shared.with_mutex(run) { mut r =>
+        r.take_job_codes()
+        let ids: Vec<u64> = []
+        for l in r.leftovers { ids.push(l.pid) }
+        ids
+    }
+    let alive: Vec<u64> = []
+    let fresh: Vec<Leftover> = []
+    for p in members {
+        if p.pid == pid || p.ended { continue }
+        alive.push(p.pid)
+        // Below a known job, or below another one that is new.
+        let own = p.parent == pid || !members_have(members, p.parent)
+        if own && !known.contains(p.pid) { fresh.push(Leftover { pid: p.pid, label: command_line(p.pid), is_job: false }) }
+    }
+    std.sync.Shared.with_mutex(run) { mut r =>
+        for l in fresh { r.leftovers.push(l.clone()) }
+        for i in 0..r.leftovers.len() { if !alive.contains(r.leftovers[i].pid) { r.leftovers[i].ended = true } }
+    }
+    !alive.is_empty()
+}
+
+priv fn members_have(members: [Proc], pid: u64) -> bool {
+    for p in members { if p.pid == pid { return true } }
+    false
+}
+
+/// Ends the leftovers someone asked to end.
+priv fn stop_leftovers(run: std.sync.Shared<std.sync.Mutex<Run>>, pid: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let asked = std.sync.Shared.with_mutex(run) { mut r =>
+        let ids: Vec<u64> = []
+        for i in 0..r.leftovers.len() {
+            if r.leftovers[i].stop && !r.leftovers[i].ended { ids.push(r.leftovers[i].pid) }
+            r.leftovers[i].stop = false
+        }
+        ids
+    }
+    if asked.is_empty() { return }
+    let members = family(all_processes(), std.sys.Process.pid().to_u64(), pid)
+    for one in asked { end_members(below(members, one), GRACE_MS) }
+}
+
+/// Marks the command as over. What it set becomes the session's state.
+priv fn settle(run: std.sync.Shared<std.sync.Mutex<Run>>, folder: str, exit: Option<std.sys.Exit>) needs { std.sys.Fs, std.sys.Clock } {
+    let now = wall_ms()
+    let (keeps, number) = std.sync.Shared.with_mutex(run) { mut r => (r.keeps && r.ending == .Exited, r.number) }
+    if keeps { std.sys.Fs.rename("$folder/state.$number", "$folder/state") ?? () }
+    std.sys.Fs.remove("$folder/command.$number") ?? ()
+    std.sync.Shared.with_mutex(run) { mut r =>
+        if exit is .Some(e) {
+            r.code = .Some(exit_number(e))
+            r.exited = e is .Code { .. }
+        }
+        r.ended_ms = now
+        r.settled = true
+    }
+}
+
+/// The thread of one command.
+priv fn attend(move work: Work) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Work { run, child, folder } = move work
+    defer std.sync.Shared.release_mutex(move run)
+    let pid = child.pid().to_u64()
+    let timer = std.time.Timer.start()
+    let open = true
+    let settled = false
+    let held = true
+    let looked = 0u64
+    let left: Option<u64> = .None
+    let heard = 0u64
+    loop {
+        let now = timer.elapsed_ms()
+        // Short waits first, so quick commands are quick.
+        let wait = if settled { 50u64 } else if now < 100 { 2 } else { 15 }
+        let before = std.sync.Shared.with_mutex(run) { mut r => r.output.bytes }
+        if open { open = drain_output(run, mut child, wait * 1_000_000) } else { let _ = child.wait_within(wait * 1_000_000) ?? .None }
+        if std.sync.Shared.with_mutex(run, { mut r => r.output.bytes != before }) { heard = timer.elapsed_ms() }
+        read_report(run, mut child)
+        let exit = child.try_wait() ?? .Some(.Unknown)
+        if !settled {
+            let ending = std.sync.Shared.with_mutex(run) { mut r =>
+                if r.stop { Option<Ending>.Some(.Cancelled) }
+                else if r.deadline_ms is .Some(end) { if timer.elapsed_ms() >= end { Option<Ending>.Some(.TimedOut) } else { Option<Ending>.None } }
+                else { Option<Ending>.None }
+            }
+            if ending is .Some(e) {
+                std.sync.Shared.with_mutex(run) { mut r => r.ending = e }
+                end_family(pid, GRACE_MS)
+                let _ = child.wait_within(2_000_000_000) ?? .None
+                let _ = drain_output(run, mut child, 0)
+                settle(run, folder, .None)
+                break
+            }
+            if std.sync.Shared.with_mutex(run, { mut r => r.take_report() }) {
+                // All it printed was written before the report.
+                if open { open = drain_output(run, mut child, 0) }
+                let _ = look_after(run, pid)
+                looked = timer.elapsed_ms()
+                settle(run, folder, .None)
+                settled = true
+            }
+        }
+        if exit is .Some(e) {
+            // Without a report: `exec`, a signal, or a trap of its own.
+            let now = timer.elapsed_ms()
+            if left is .None {
+                left = .Some(now)
+                heard = now
+            }
+            if open && now - heard < QUIET_MS && now - (left ?? now) < DRAIN_MS { continue }
+            if !settled { settle(run, folder, .Some(e)) }
+            break
+        }
+        if !settled { continue }
+        if std.sync.Shared.with_mutex(run, { mut r => r.stop }) { end_family(pid, GRACE_MS) }
+        stop_leftovers(run, pid)
+        if held && (looked + LOOK_MS <= timer.elapsed_ms() || !std.sync.Shared.with_mutex(run, { mut r => r.has_leftovers() })) {
+            looked = timer.elapsed_ms()
+            held = look_after(run, pid)
+            // Nobody is left: the script may go.
+            if !held { child.close_stdin() }
+        }
+    }
+    let now = wall_ms()
+    std.sync.Shared.with_mutex(run) { mut r =>
+        r.take_job_codes()
+        for i in 0..r.leftovers.len() { r.leftovers[i].ended = true }
+        if r.ended_ms == 0 { r.ended_ms = now }
+        r.over = true
+    }
+    match child.detach() {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child, error: _ }) => child.abort(),
+    }
+}
+
+pub fn Run.has_leftovers(r: Run) -> bool {
+    for l in r.leftovers { if !l.ended { return true } }
+    false
+}
+
+test "the shell's job list" {
+    let .Some(a) = job_line("[1]-    55 Running                 sleep 0.3 &  (wd: /tmp/w)") else { fail NotFound {} }
+    assert a.pid == 55 && a.label == "sleep 0.3"
+    let .Some(b) = job_line("[2]+    56 Running                 ( sleep 0.5; exit 4 ) &") else { fail NotFound {} }
+    assert b.pid == 56 && b.label == "( sleep 0.5; exit 4 )"
+    assert job_line("") is .None && job_line("[1] 7 Done  x") is .None
+}

@@ -1,0 +1,266 @@
+/// The `bash` tool.
+///
+/// - `omp.shell.specs(ctx)`, `risk(call, ctx)` and `call(call, ctx)` are the toolset; `app/` puts them into its `Tools` layer.
+/// - They need [[omp.shell.Shells]], which holds the shells and running commands of all sessions:
+///   `provide { omp.shell.Shells.Live(env) }` with `let env = omp.shell.read_env()` read before. It ends every command when
+///   the layer ends.
+namespace omp.shell
+
+priv const DEFAULT_TIMEOUT_S: u64 = 300
+priv const MAX_TIMEOUT_S: u64 = 3600
+/// A call waits this long before its command goes on in the background.
+priv const FOREGROUND_MS: u64 = 60_000
+/// From here on the result says how long it took.
+priv const LONG_MS: u64 = 1000
+/// Between two live updates.
+priv const UPDATE_MS: u64 = 100
+/// How much output a live update shows.
+priv const LIVE_BYTES: u64 = 51_200
+
+/// Upstream's `tools.maxTimeout`; `0` sets no limit of its own.
+priv fn max_timeout() -> u64 needs { omp.core.Settings } { omp.core.setting_uint("tools.maxTimeout", 0) }
+
+priv fn describe(_ctx: omp.core.ToolContext) -> str needs { omp.core.Settings } {
+    let lines: Vec<str> = [
+        "Persistent bash.", "Each call starts in the session cwd with `set -e` off."
+        "Run finite commands directly (default deadline ${DEFAULT_TIMEOUT_S}s). Need the foreground back immediately? Use `cmd &`. Each surviving shell job gets a `proc://` ID; `nohup`/`disown` do not hide it."
+        "An omitted `timeout` limits the foreground command, not the children it leaves. Supply a positive `timeout` for a finite background job; `0` removes the deadline unless `tools.maxTimeout` caps it."
+        "Don't trunc output by habit, result will be summarized and saved as an artifact."
+        "Non-`pty` commands still running after ${FOREGROUND_MS / 1000}s (or 1s before the deadline, if sooner) return a job ID unless the job cap is full."
+        "Need a job's outcome? Use `wait`, not `sleep; tail` or `while pgrep`. A build lock? Run the build; let it wait on the lock."
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn property(kind: str, description: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", kind)
+    if !description.is_empty() { o.text("description", description) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn parameters() -> std.json.Value needs { omp.core.Settings } {
+    let cap = max_timeout()
+    let timeout = "timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to 1-3600"
+    if cap > 0 { timeout.push("; configured tools.maxTimeout: ${cap}s (effective ceiling ${std.num.min(cap, MAX_TIMEOUT_S)}s)") }
+    let properties = omp.core.Obj.new()
+    properties.put("command", property("string", ""))
+    properties.put("timeout", property("number", timeout))
+    let o = omp.core.Obj.new()
+    o.text("type", "object")
+    o.put("properties", omp.core.Obj.done(move properties))
+    o.list("required", omp.core.texts(["command"]))
+    o.flag("additionalProperties", false)
+    omp.core.Obj.done(move o)
+}
+
+pub fn specs(ctx: omp.core.ToolContext) -> Vec<omp.core.ToolSpec> needs { omp.core.Settings } {
+    if !omp.core.setting_flag("bash.enabled", true) { return [] }
+    [omp.core.ToolSpec { name: "bash", label: "Bash", description: describe(ctx), parameters: parameters(), strict: true }]
+}
+
+pub fn risk(call: omp.core.ToolCall, _ctx: omp.core.ToolContext) -> omp.core.Risk {
+    omp.core.Risk { tier: .Exec, lines: [omp.core.text_or(call.arguments, "command", "")] }
+}
+
+pub fn call(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs {
+        Shells, omp.core.Settings, omp.core.Front, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads
+        std.sys.Env
+    }
+{
+    for feature in ["name", "ready", "notify", "pty"] {
+        if asks_for(call.arguments, feature) { return omp.core.not_ported("bash `$feature`") }
+    }
+    let .Some(plan) = plan_call(call, ctx) else { return omp.core.ToolResult.error("bash needs a `command`") }
+    match (try std.sys.Fs.stat(plan.cwd)) {
+        .Err(_) => return omp.core.ToolResult.error("Working directory does not exist: ${plan.cwd}"),
+        .Ok(st) => { if !(st.kind is .Dir) { return omp.core.ToolResult.error("Working directory is not a directory: ${plan.cwd}") } },
+    }
+    match (try run_plan(call, ctx, plan)) {
+        .Ok(result) => result,
+        .Err(e) => omp.core.ToolResult.error("bash could not be started: ${e.kind}"),
+    }
+}
+
+/// Whether the argument is there and asks for something.
+priv fn asks_for(args: std.json.Value, key: str) -> bool {
+    match omp.core.at(args, key) {
+        .None | .Some(.Null) | .Some(.Bool(false)) => false,
+        .Some(.Str(text)) => !text.trim().is_empty(),
+        .Some(_) => true,
+    }
+}
+
+/// What a call comes down to.
+priv struct Plan {
+    command: str
+    cwd: str
+    /// `.None`: no deadline.
+    timeout_s: Option<u64>
+    /// What the model asked for, when it is not what it gets.
+    requested: Option<str> = .None
+    notices: Vec<str> = []
+    /// `;` when a leading `cd dir;` was taken off.
+    separator: str = ""
+}
+
+priv fn plan_call(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> Option<Plan> needs { omp.core.Settings, std.sys.Fs, std.sys.Env } {
+    let .Some(command) = omp.core.text_at(call.arguments, "command") else { return .None }
+    let plan = Plan { command: command.clone(), cwd: ctx.cwd.clone(), timeout_s: .Some(DEFAULT_TIMEOUT_S) }
+    if leading_cd(command) is .Some(cd) {
+        let to = omp.core.resolve_path(ctx.cwd, cd.path)
+        let there = match (try std.sys.Fs.stat(to)) { .Ok(st) => st.kind is .Dir, .Err(_) => false }
+        // After `;` the rest runs even where the folder is missing: the shell says so itself.
+        if cd.separator == "&&" || there {
+            plan.command = cd.rest.clone()
+            plan.cwd = to
+            if cd.separator == ";" { plan.separator = ";" }
+        }
+    }
+    plan.set_timeout(omp.core.at(call.arguments, "timeout"), max_timeout())
+    .Some(plan)
+}
+
+/// `0` is no deadline; anything else is held between a second and an hour, or the configured limit.
+priv fn Plan.set_timeout(mut p: Plan, asked: Option<std.json.Value>, cap: u64) {
+    let ceiling = if cap > 0 { std.num.min(cap, MAX_TIMEOUT_S) } else { MAX_TIMEOUT_S }
+    let .Some(value) = asked else {
+        p.timeout_s = .Some(std.num.min(DEFAULT_TIMEOUT_S, ceiling))
+        return
+    }
+    let .Some(wanted) = value.as_f64() else { return }
+    if wanted == 0.0 {
+        p.timeout_s = if cap > 0 { .Some(ceiling) } else { .None }
+        if cap == 0 { return }
+    } else {
+        p.timeout_s = .Some(if wanted < 1.0 { 1 } else if wanted > ceiling.to_f64() { ceiling } else { wanted.to_u64() })
+    }
+    let given = p.timeout_s ?? 0
+    if given.to_f64() == wanted { return }
+    p.requested = .Some(value.encode())
+    p.notices.push("[timeout clamped: ${value.encode()}s → ${given}s]")
+}
+
+priv fn owner_of(ctx: omp.core.ToolContext) -> str { "${ctx.session_id}/${ctx.agent}" }
+
+priv fn run_plan(call: omp.core.ToolCall, ctx: omp.core.ToolContext, plan: Plan) -> omp.core.ToolResult
+    needs {
+        Shells, omp.core.Settings, omp.core.Front, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads
+    } fails { std.sys.IoError }
+{
+    let env: Vec<str> = [
+        "PI_SESSION_ID=${ctx.session_id}", "PI_TOOL_CALL_ID=${call.id}"
+        "OMP_BASH_SESSION=${ctx.session_id}@${std.sys.Process.pid()}"
+    ]
+    let timeout_ms: Option<u64> = if plan.timeout_s is .Some(s) { .Some(s * 1000) } else { .None }
+    let started = start_run(Order { command: plan.command.clone(), cwd: plan.cwd.clone(), owner: owner_of(ctx), env, timeout_ms })?
+    wait_for(call, started.number)
+    let done = with_run(started.number, { mut r => r.clone() })
+    let .Some(run) = done else { return omp.core.ToolResult.error("[missing exit status]") }
+    if !run.has_leftovers() { forget_when_over(started.number) }
+    finish(run, plan, started.forked, ctx)
+}
+
+/// Waits until the command itself is over and shows its output meanwhile.
+priv fn wait_for(call: omp.core.ToolCall, number: u64) needs { Shells, omp.core.Front, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let shown = 0u64
+    let shown_at = 0u64
+    loop {
+        if with_run(number, { mut r => r.settled }) ?? true { return }
+        let now = timer.elapsed_ms()
+        std.sys.Clock.sleep(std.time.millis(if now < 100 { 2 } else { 15 }))
+        if omp.core.Front.stopped() { let _ = with_run(number, { mut r => r.cancel() }) }
+        if now - shown_at < UPDATE_MS { continue }
+        let news = with_run<Option<str>>(number, { mut r => if r.output.bytes == shown { .None } else { .Some(r.output.end(LIVE_BYTES)) } }) ?? .None
+        if news is .Some(text) {
+            shown = with_run(number, { mut r => r.output.bytes }) ?? 0
+            shown_at = now
+            omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial: omp.core.ToolResult.text(text) })
+        }
+    }
+}
+
+/// Its thread is about to end, unless something of the command lives on after all.
+priv fn forget_when_over(number: u64) needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 300 {
+        if with_run(number, { mut r => r.over }) ?? true { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    forget_run(number)
+}
+
+/// `1.89`
+priv fn seconds(ms: u64) -> str { std.text.fmt_f64_fixed(ms.to_f64() / 1000.0, 2) }
+
+/// Saves the whole output beside the session, under the next free number.
+priv fn save_artifact(ctx: omp.core.ToolContext, text: str) -> Option<str> needs { std.sys.Fs } {
+    if ctx.artifacts.is_empty() { return .None }
+    std.sys.Fs.make_dir_all(ctx.artifacts) ?? ()
+    let next = 0u64
+    for e in std.sys.Fs.list(ctx.artifacts) ?? [] {
+        if !e.name.ends_with(".log") { continue }
+        let n: Option<u64> = try std.text.parse_u64(e.name[0..e.name.len() - 4])
+        if n is .Some(used) { next = std.num.max(next, used + 1) }
+    }
+    match (try std.sys.Fs.write(std.path.join(ctx.artifacts, "$next.log"), std.bytes.of_str(text))) {
+        .Ok(_) => .Some("$next"),
+        .Err(_) => .None,
+    }
+}
+
+/// The result of a command that is over, in upstream's words.
+priv fn finish(run: Run, plan: Plan, forked: bool, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { omp.core.Settings, std.sys.Fs } {
+    let limits = OutputLimits.of_settings()
+    let whole = plain_syntax_errors(run.output.text(), run.command)
+    let artifact = if needs_artifact(whole, limits) { save_artifact(ctx, whole) } else { Option<str>.None }
+    let shown = shorten(whole, limits, artifact, run.output.dropped())
+    let took = run.ended_ms.saturating_sub(run.started_ms)
+    let details = omp.core.Obj.new()
+    details.flag("wallTimeNoticeEmitted", took >= LONG_MS)
+    if plan.timeout_s is .Some(s) { details.uint("timeoutSeconds", s) } else { details.flag("timeoutDisabled", true) }
+    if plan.requested is .Some(n) { details.put("requestedTimeoutSeconds", std.json.Value.parse(n) ?? .Null) }
+    details.uint("wallTimeMs", took)
+    if shown.meta is .Some(m) { details.put("meta", m.clone()) }
+    if plan.cwd != ctx.cwd { details.text("cwd", plan.cwd) }
+    if !plan.separator.is_empty() { details.text("cdSeparator", plan.separator) }
+    let code = run.code ?? 0
+    let notices: Vec<str> = []
+    if took >= LONG_MS { notices.push("[took ${seconds(took)}s]") }
+    for n in plan.notices { notices.push(n.clone()) }
+    let text = shown.text.clone()
+    match run.ending {
+        .Cancelled => {
+            text = if text.is_empty() { "[aborted]" } else { "$text\n\n[aborted]" }
+            return omp.core.ToolResult { content: [omp.core.Block.text(text)], details: .Some(omp.core.Obj.done(move details)), is_error: true }
+        },
+        .TimedOut => {
+            details.flag("timedOut", true)
+            text = "[timed out after ${plan.timeout_s ?? 0}s]\n$text"
+        },
+        .Exited => {
+            if text.is_empty() { text = if code == 0 { "(no output, exit code 0)" } else { "(no output)" } }
+            if run.exited { notices.push("[ended by exit/errexit]") }
+            let changes: Vec<str> = []
+            if !run.end_cwd.is_empty() && run.end_cwd != plan.cwd { changes.push("cwd → ${ctx.cwd}") }
+            if run.errexit && !run.exited { changes.push("set -e off") }
+            if !changes.is_empty() { notices.push("[next call: ${std.text.join(changes, ", ")}]") }
+            if code != 0 { details.int("exitCode", code) }
+        },
+    }
+    if forked { notices.push("[shell busy; state not kept]") }
+    if !notices.is_empty() { text = "$text\n\n${std.text.join(notices, "\n")}" }
+    if run.ending == .Exited && code != 0 { text = "$text\n\n[exit code $code]" }
+    if !shown.note.is_empty() { text = "$text\n\n${shown.note}" }
+    omp.core.ToolResult {
+        content: [omp.core.Block.text(text)], details: .Some(omp.core.Obj.done(move details)), is_error: code != 0 || run.ending == .TimedOut
+    }
+}
+
+/// The command runs inside `eval`, but reads as if it were the program itself.
+priv fn plain_syntax_errors(text: str, command: str) -> str {
+    if !text.contains("bash: eval: line ") || command.contains("eval") { return text.clone() }
+    text.replace("bash: eval: line ", "bash: -c: line ")
+}
