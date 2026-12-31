@@ -315,3 +315,37 @@ A port must first get right: the provider policy files read verbatim, the `agent
 - [ ] AUTH-240 (P2) Credits render as `N credits` (max 2 decimals, `<0.01 credits`), `unlimited credits`, `credits available`, `no credits` or `credit balance unknown`, with `· paying for requests`, `· overage cap reached` or `· spend cap reached` packages/coding-agent/src/session/usage-display.ts:202
 - [ ] AUTH-241 (P2) Neuralwatt and google-ai-ultra use custom allowance text (` /  · left`, `X% used (Y% remaining)`); Ultra is critical at 95% and shows `Usage temporarily unavailable` instead of `no usage data` packages/coding-agent/src/session/usage-display.ts:17
 - [ ] AUTH-242 (P2) Per-model shares render under `Share of usage by model:` as `<model>: N%` packages/coding-agent/src/session/usage-display.ts:42
+
+### Auth broker: server
+
+- [ ] AUTH-243 (P2) `omp auth-broker serve [--bind=…] [--trust-proxy-headers]` serves the local store on 127.0.0.1:8765 by default, logs to console only, and exits 0 on SIGINT/SIGTERM after in-flight refreshes are saved packages/coding-agent/src/cli/auth-broker-cli.ts:210
+- [ ] AUTH-244 (P2) The bearer token is loaded or created in <config root>/auth-broker.token with mode 0600; every route except GET /v1/healthz needs `Authorization: Bearer`, else 401 {"error":"unauthorized"} packages/ai/src/auth-broker/server.ts:870
+- [ ] AUTH-245 (P2) GET /v1/healthz returns {ok:true,version}; every response carries the broker version header `OMP-Auth-Broker-Version` packages/ai/src/auth-broker/server.ts:75
+- [ ] AUTH-246 (P2) GET /v1/snapshot returns credentials (refresh tokens replaced by the sentinel) with ETag "<generation>" and Cache-Control no-store; If-None-Match plus wait long-polls up to 30s and answers 304 when unchanged packages/ai/src/auth-broker/server.ts:495
+- [ ] AUTH-247 (P2) GET /v1/snapshot/stream is SSE: a full `snapshot` event first, then per-credential deltas on change, `: keepalive` every 20s; server idle timeout 255s packages/ai/src/auth-broker/server.ts:775
+- [ ] AUTH-248 (P2) External changes to agent.db (another process logs in) are noticed by polling the change revision every 250ms packages/ai/src/auth-broker/server.ts:60
+- [ ] AUTH-249 (P2) GET /v1/usage?provider= returns {generatedAt,reports} without the raw upstream body and without device-bound providers; failure is 502 {error} packages/ai/src/auth-broker/server.ts:889
+- [ ] AUTH-250 (P2) GET /v1/usage/history?sinceMs&provider, GET /v1/usage/clients?sinceMs, POST /v1/usage/stale?provider and POST /v1/usage/observed (501 `broker store does not persist client usage`) serve usage bookkeeping packages/ai/src/auth-broker/server.ts:918
+- [ ] AUTH-251 (P2) GET /v1/credentials/disabled?provider lists disabled rows with their cause packages/ai/src/auth-broker/server.ts:972
+- [ ] AUTH-252 (P2) POST /v1/credential/{id}/refresh?reason=auth-recovery\|usage-probe force-refreshes and returns the entry; auth-recovery may reuse a just-minted token packages/ai/src/auth-broker/server.ts:978
+- [ ] AUTH-253 (P2) POST /v1/credential/{id}/disable and disable-if-matches (404 `No credential with id=N`, 409 `Credential id=N no longer matches`); POST/DELETE /v1/credential/{id}/block and DELETE …/blocks manage rate-limit blocks packages/ai/src/auth-broker/server.ts:1007
+- [ ] AUTH-254 (P2) POST /v1/credential uploads a credential and /v1/credential/adopt takes over a login the client holds; unknown routes are 404 `No route: M /path`, handler crashes 500 `internal error` packages/ai/src/auth-broker/server.ts:1116
+- [ ] AUTH-255 (P2) Bad bodies answer 400 `Request body required`, `Invalid JSON body: …` or the schema summary; unknown paths are logged as `<unrouted>` packages/ai/src/auth-broker/server.ts:160
+- [ ] AUTH-256 (P2) Codex meter block scopes are sent only to clients advertising that capability header; older clients see the legacy `shared` projection packages/ai/src/auth-broker/server.ts:136
+- [ ] AUTH-257 (P2) The broker refresher sweeps at start and every 60s, refreshing OAuth tokens expiring within 5 min in parallel; definitive failures disable the row, transient ones warn when the token lapses before the next sweep packages/ai/src/auth-broker/refresher.ts:20
+- [ ] AUTH-258 (P3) --trust-proxy-headers takes the peer address for logs from forwarding headers packages/ai/src/auth-broker/server.ts:881
+
+### Auth broker: client
+
+- [ ] AUTH-259 (P2) Broker URL/token come from env, then config.yml, then the token file; a `!command` value in this startup path is not executed packages/ai/src/auth-broker/discover.ts:100
+- [ ] AUTH-260 (P2) Client requests time out after 10s with 1 retry; a truncated body errors `Auth broker response body was cut off`, schema mismatch `Auth broker response failed schema validation` packages/ai/src/auth-broker/client.ts:121
+- [ ] AUTH-261 (P2) The stream client errors on non-2xx, missing body, non-SSE content, malformed JSON, schema failure or a first event that is not a snapshot packages/ai/src/auth-broker/client.ts:240
+- [ ] AUTH-262 (P2) Startup fetches a snapshot, retrying transient failures (no status, 5xx, 408, 429) with 500ms–8s backoff inside 30s when retry is enabled; a rejected token fails at once packages/ai/src/auth-broker/discover.ts:425
+- [ ] AUTH-263 (P2) The snapshot is cached in ~/.omp/cache/auth-broker-snapshot.enc, AES-256-GCM keyed from broker URL and token, magic `OMPS`, mode 0600, TTL 1h (OMP_AUTH_BROKER_SNAPSHOT_TTL_MS, 0 disables, invalid warns) packages/ai/src/auth-broker/snapshot-cache.ts:14
+- [ ] AUTH-264 (P2) A background long-poll (30s waits, 500ms–30s backoff, stopped after 20s idle) keeps the remote store current; a request whose token expires within 1s waits up to 5s for a fresh snapshot packages/ai/src/auth-broker/remote-store.ts:124
+- [ ] AUTH-265 (P2) Remote refresh goes to the broker; a removed row errors `Credential id=N was removed during refresh`; block and disable changes propagate to the broker, failures are warned packages/ai/src/auth-broker/remote-store.ts:1460
+- [ ] AUTH-266 (P2) Remote usage is cached 15s; observed usage is batched and flushed every 10s and within 2s at exit packages/ai/src/auth-broker/remote-store.ts:124
+- [ ] AUTH-267 (P2) Logins the broker accepts but never serves, and device-bound providers, are kept in the local agent.db and recorded in auth_broker_local_providers, with a warning `Auth broker does not serve this provider's logins; keeping them in the local agent.db` packages/ai/src/auth-broker/hybrid-store.ts:252
+- [ ] AUTH-268 (P2) auth.accountPolicies entries are strictly validated (unknown fields, provider/account strings, finite priority, reservePct 0–100, reclaimAbovePct) with errors naming the path packages/ai/src/auth-broker/discover.ts:160
+- [ ] AUTH-269 (P3) Cache writes are coalesced over 2s, unchanged ones rewritten at most every 60s, flushed on exit, and stale tmp files older than 1h removed packages/ai/src/auth-broker/snapshot-cache.ts:25
+- [ ] AUTH-270 (P3) OMP_AUTH_BROKER_ACCOUNT_POOL_FILE is a JSON object per provider: identity-key array, true, false, or {accounts, apiKeys}; malformed files fail startup with exact field errors packages/ai/src/auth-broker/discover.ts:320

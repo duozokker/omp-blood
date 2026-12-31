@@ -374,3 +374,42 @@
 ### Shell and overlays
 
 - (P1) One surface holds transcript, dock and an overlay stack; an opened overlay takes focus and closing returns it (to the composer by default); focus requests under a modal wait for it to close. @C/ui/shell/overlays.ts:1
+
+### Renderer: frames, history and layout
+
+- (P1) Inline mode: settled transcript blocks retire into terminal history exactly once, in order, only when the live tail no longer fits; a streaming block's stable head may go early; the rest plus the dock is the repainted viewport; overlays composite over it. @T/term/backend.ts:1
+- (P1) A live tail taller than the room keeps at least one row per unsettled block, gives the rest to the newest and replaces the hidden part by a summary row. @T/term/backend.ts:1
+- (P1) History is replayed (new ledger) when the display was lost, a block is inserted above history, a streamed head's rows changed, or `ifHeld` panel dismissal leaves blank rows; at another width emitted rows are matched by their letters and digits so words split by wrapping still match. @T/term/backend.ts:395
+- (P1) Transcript blocks are separated by one blank row; compact blocks pack with none; blank edge rows of blocks are trimmed (welcome card keeps its own). @C/ui/shell/transcript.tsx:1
+- (P1) A settled block with work in flight (figure raster) stays live until it lands, so history gets final rows. @C/ui/shell/transcript.tsx:1
+- (P1) On quit a final flush writes every live block to history and leaves the dock as the last viewport. @T/term/backend.ts:661
+- (P1) Repaints are coalesced: at most one frame per 16 ms (or `tui.maxFps`), painted only for changed nodes; animation ticks run at the spinner interval (0 = still spinners) and `reduceMotion` draws still frames. @T/term/backend.ts:822
+- (P1) Keys go to `onKey` handlers from the focused node upward, then the focused widget, then global shortcuts; clicks resolve against hit regions of the last frame, and reports queued before a modal opened cannot click through it. @T/term/backend.ts:1
+- (P1) Each painted block is never wider than its width; a painter reports cursor position (the editor caret places the hardware cursor) and clickable regions. @T/term/paint.ts:1
+- (P2) Columns and rows lay out with gap, justify start/between/end, grow shares; rows that do not fit shrink from the right; text wraps by word, char or not at all with `…` truncation. @T/term/painters/layout.ts:1
+- (P2) Overlays take a fraction of the screen or `full`/cell width, anchor top, bottom or centre, and are a rounded frame with the title in the top border and one column inset. @T/term/backend.ts:309
+
+### Fullscreen screen mode
+
+- (P2) `tui.screen=fullscreen`: every frame is alternate-screen, dock pinned at the bottom, transcript scrolls above it following the tail or anchored to a block; nothing reaches history until exit (`tui.exitTranscript`, default true). @T/term/backend.ts:84
+- (P2) Page scroll is window−1 rows, half-page and line steps, start/end, previous/next user prompt; reaching the end re-follows; a `▼` indicator row (when no scrollbar) jumps to the tail on click. @T/term/backend.ts:706
+- (P2) `tui.scrollbar` (default true) reserves a column with a `│` track and `┃`/`█` thumb; click or drag scrolls. @T/term/transcript-pointer.ts:300
+- (P2) Mouse wheel: `tui.wheelLines` fixed rows, else velocity-based (1 per slow notch up to 6; accumulating ramp on local macOS); Alt+wheel ×5; `tui.fullscreenMouse` false leaves the mouse to the terminal. @T/term/transcript-wheel.ts:1
+- (P2) Drag selects cells, double-click word (path/URL joiners `/-+\~_.` included), triple-click row (500 ms); edge drags autoscroll; copy on release (`tui.copyOnSelect`) as plain text without ANSI or images; keyboard adjusts the active end (arrows, line start/end). @T/term/transcript-pointer.ts:1
+- (P2) Selection survives streaming and reflow by entry-relative rows and never copies unrelated text if a block disappears. @T/term/transcript-pointer.ts:100
+- (P2) Transcript search opens a bar without touching the draft: case-insensitive, any run of spaces matches, only transcript rows; Enter/↓/Ctrl+G next, Shift+Enter/↑/Ctrl+Shift+G previous, Ctrl+Enter accept (stay), Esc/Ctrl+C cancel; match count and highlights. @T/term/transcript-search.ts:1
+
+### Widgets: menus, pickers, settings, buttons
+
+- (P1) Widget keys default: up, down, pageUp, pageDown, enter (confirm), escape (cancel); overrides come from the `tui.select.*`/`tui.editor.*` keybindings. @T/term/keymap.ts:1
+- (P1) Picker: rounded sheet with title, `> query` search row, `❯` pointer, label column 32 wide with muted detail, max 10 rows with scrollbar, preview, notes and key-hint row; up/down wrap, page by rows, home/end, Enter activates, action keys run; empty `No items` (`Loading…` while loading). @T/term/painters/picker.ts:1
+- (P2) Picker mouse: press selects (again activates), wheel moves selection, motion hovers. @T/term/widgets/picker.ts:1
+- (P2) Menu: Enter/Space/↓ open, ↑/↓ move over choosable rows, Enter/Space choose (toggling check/radio), Esc closes; rows with headers, separators, shortcuts, muted detail, disabled dim. @T/term/widgets/menu.ts:1
+- (P1) Settings window: fullscreen frame with page tabs (shrink to icons), sections, sidebar when wide, value column, hint block, footer; ↑/↓ rows, PgUp/PgDn sections, Enter/Space toggle/cycle/open, ←/→ pages, Esc closes editor then window; `No settings available`/`No matching settings`. @T/term/painters/prefs.ts:1
+- (P2) Settings option menus show 10 rows (multi-select 12; Space/Enter toggle, ←/→ and 1–9 reorder ordered lists), `No matches` while filtering. @T/term/widgets/prefs.ts:1
+- (P2) Tabs step with ←/→/Tab/Shift+Tab (wrap, skip muted); button groups move focus likewise and run with Enter/Space. @T/term/widgets/tabs.ts:1
+- (P2) Lists mark the selected item with a pointer, show `… N more` past `max`; single-line inputs scroll horizontally around the caret and turn pasted newlines into spaces. @T/term/painters/list.ts:1
+- (P2) Toasts are one-row notices with `[ Undo ]`-style action; their lifetime belongs to the program. @T/term/painters/toast.ts:1
+- (P2) Durations read `850ms`, `4.2s`, `1m 5s`, `2h 3m` or clock `0:04`, `2:03:00`; rates one decimal (none from 100). @T/term/painters/elapsed.ts:1
+- (P3) Native Tern surfaces (TSP protocol): a terminal answering `hello` renders the same node tree natively; others use this renderer; an optimistic start that is not confirmed falls back. @T/host.ts:1
+- (P3) A loop watchdog logs `ui.loop-blocked` on event-loop stalls so typed bursts are not mistaken for pastes. @T/host.ts:1
