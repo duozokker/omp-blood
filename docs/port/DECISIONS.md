@@ -20,6 +20,7 @@ Settled by the orchestrator so that no worker has to guess. Reopen one only with
 | D14 | OAuth clients | As upstream has them, client ids included. |
 | D15 | Error texts | Upstream's words. Own words only where upstream shows a JavaScript stack or a Bun message. |
 | D16 | Concurrency inside a turn | Never `fork` a block that calls services inside a turn; use `omp.core.beside`. |
+| D17 | HTML export viewer | The exported page loads the viewer script from the same hosted address as upstream; the port ships no copy of its own. |
 
 ## Packages
 
