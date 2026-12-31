@@ -1,0 +1,361 @@
+/// Questions to the ACP client: permissions, forms and files. `Front.Acp` is a session as its client sees it.
+namespace omp.modes
+
+priv enum AcpHeard {
+    Answer { result: std.json.Value },
+    Failed { why: str },
+    /// The turn was stopped, the user had something else to say, or the client left.
+    Stopped,
+}
+
+/// Withdraws what a session still asks; `permissions_only` leaves its forms open.
+priv fn stop_asking(mut d: AcpDesk, session: str, permissions_only: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..d.asks.len() {
+        let a = d.asks[i].clone()
+        if a.session != session || a.stopped || a.answer is .Some(_) || (permissions_only && !a.permission) { continue }
+        d.asks[i].stopped = true
+        if a.permission { out.push(withdrawal(a.id)) }
+    }
+    out
+}
+
+priv fn withdrawal(id: u64) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.uint("requestId", id)
+    acp_notice("$$/cancel_request", omp.core.Obj.done(move o))
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Sends a request to the client and waits for its answer. `within_ms` is the longest wait, 0 for ever.
+priv fn ask_editor(l: AcpLink, session: str, method: str, params: std.json.Value, within_ms: i64) -> AcpHeard needs { std.sys.Clock } {
+    let id = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let id = d.questions
+        d.questions += 1
+        d.asks.push(AcpAsk { id, session: session.clone(), permission: method == "session/request_permission" })
+        let _ = l.out.send(acp_question(id, method, params))
+        id
+    }
+    let begun = wall_ms()
+    loop {
+        let is_over = std.tasks.scope_cancelled() || (within_ms > 0 && wall_ms() - begun > within_ms)
+        let heard: Option<AcpHeard> = std.sync.Shared.with_mutex(l.desk) { mut d =>
+            let .Some(i) = ask_at(d, id) else { return .Some(.Stopped) }
+            let a = d.asks[i].clone()
+            if a.answer is .None && !a.stopped && !d.closing && !is_over { return .None }
+            let _ = try d.asks.remove(i)
+            if a.answer is .Some(frame) { return .Some(heard_in(frame)) }
+            if is_over && !a.stopped && a.permission { let _ = l.out.send(withdrawal(id)) }
+            .Some(.Stopped)
+        }
+        if heard is .Some(end) { return end }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
+
+priv fn ask_at(d: AcpDesk, id: u64) -> Option<u64> {
+    for i in 0..d.asks.len() { if d.asks[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn heard_in(frame: std.json.Value) -> AcpHeard {
+    match omp.core.at(frame, "error") {
+        .Some(e) => .Failed { why: omp.core.text_or(e, "message", "") },
+        .None => .Answer { result: omp.core.at(frame, "result") ?? .Null },
+    }
+}
+
+/// Takes the client's answer to a question. Late ones are dropped.
+priv fn take_editor_answer(l: AcpLink, frame: std.json.Value) {
+    let .Some(id) = omp.core.uint_at(frame, "id") else { return }
+    std.sync.Shared.with_mutex(l.desk) { mut d => if ask_at(d, id) is .Some(i) { d.asks[i].answer = .Some(frame.clone()) } }
+}
+
+// Permissions.
+
+/// What a permission is asked for: its title, the key an answer is remembered under, and the files.
+priv struct Gate { title: str, key: str, paths: Vec<str> = [] }
+
+/// The calls an ACP client is always asked about: commands, deleting and moving. The rest of an edit is shown as a diff.
+priv fn gate_of(call: omp.core.ToolCall) -> Option<Gate> {
+    let args = call.arguments
+    match call.name {
+        "bash" => {
+            let command = filled(args, "command") ?? "bash"
+            .Some(Gate { title: omp.core.clip(command, 80), key: "bash" })
+        },
+        "delete" => .Some(match filled(args, "path") {
+            .Some(p) => Gate { title: "Delete $p", key: "delete", paths: [p.clone()] },
+            .None => Gate { title: "delete", key: "delete" },
+        }),
+        "move" => {
+            let from = filled(args, "oldPath") ?? (filled(args, "path") ?? (filled(args, "from") ?? ""))
+            let to = filled(args, "newPath") ?? (filled(args, "to") ?? (filled(args, "destination") ?? ""))
+            .Some(move_gate("move", from, to))
+        },
+        "edit" => edit_gate(args),
+        _ => .None,
+    }
+}
+
+priv fn move_gate(key: str, from: str, to: str) -> Gate {
+    if from.is_empty() { return Gate { title: key.clone(), key: key.clone() } }
+    if to.is_empty() { return Gate { title: "Move $from", key: key.clone(), paths: [from.clone()] } }
+    Gate { title: "Move $from to $to", key: key.clone(), paths: [from.clone(), to.clone()] }
+}
+
+/// An edit that deletes or moves a file, as a list of edits or as a patch.
+priv fn edit_gate(args: std.json.Value) -> Option<Gate> {
+    let path = omp.core.text_or(args, "path", "")
+    let moves: Vec<(str, str)> = []
+    for e in omp.core.items_at(args, "edits") {
+        let file = filled(e, "path") ?? path
+        if omp.core.text_or(e, "op", "") == "delete" { return .Some(Gate { title: "Delete $file", key: "edit:delete", paths: [file.clone()] }) }
+        if filled(e, "rename") is .Some(to) { moves.push((file, to)) }
+    }
+    let file = ""
+    for line in omp.core.text_or(args, "input", "").split("\n") {
+        if line.starts_with("*** Update File: ") { file = line[17..line.len()].trim().clone() }
+        if line.starts_with("*** Delete File: ") {
+            let gone = line[17..line.len()].trim().clone()
+            return .Some(Gate { title: "Delete $gone", key: "edit:delete", paths: [gone] })
+        }
+        if line.starts_with("*** Move to: ") { moves.push((file.clone(), line[13..line.len()].trim().clone())) }
+    }
+    if moves.is_empty() { .None } else { .Some(move_gate("edit:move", moves[0].0, moves[0].1)) }
+}
+
+/// Whether an ACP client is asked before this call in every approval mode but an explicit `yolo`.
+/// Without a configured `tools.approvalMode` a session under ACP uses `always-ask`.
+pub fn acp_always_asks(call: omp.core.ToolCall) -> bool { gate_of(call) is .Some(_) }
+
+priv fn permission_option(id: str, name: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("optionId", id)
+    o.text("name", name)
+    o.text("kind", id)
+    omp.core.Obj.done(move o)
+}
+
+priv fn permission_options(gated: bool, lasting: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = [permission_option("allow_once", "Allow once")]
+    if gated || lasting { out.push(permission_option("allow_always", if gated { "Always allow" } else { "Always allow in this session" })) }
+    out.push(permission_option("reject_once", "Reject"))
+    if gated { out.push(permission_option("reject_always", "Always reject")) }
+    out
+}
+
+/// The files of a permission: those of the gate, or everything the arguments name.
+priv fn permission_places(args: std.json.Value, gate: Gate, site: Site) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for p in gate.paths { add_place(mut out, site, .Some(p.clone()), .None) }
+    if !gate.paths.is_empty() { return out }
+    for key in ["path", "file"] { add_place(mut out, site, filled(args, key), .None) }
+    for p in omp.core.items_at(args, "paths") { add_place(mut out, site, p.as_str(), .None) }
+    for key in ["oldPath", "newPath", "from", "to", "source", "destination"] { add_place(mut out, site, filled(args, key), .None) }
+    out
+}
+
+priv fn ask_permission(l: AcpLink, session: str, p: omp.core.ApprovalPrompt) -> omp.core.ApprovalAnswer needs { std.sys.Clock } {
+    let gate = gate_of(p.call)
+    // What was forced by a rule or a dangerous command is asked every time.
+    let lasting = !p.risk.override && (gate is .Some(_) || !p.lasting.is_empty())
+    let key = match gate { .Some(g) => g.key.clone(), .None => p.call.name.clone() }
+    let (site, decided): (Site, Option<omp.core.Approval>) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let .Some(i) = session_at(d, session) else { return (Site { cwd: "" }, .Some(.Deny)) }
+        let before: Option<omp.core.Approval> = .None
+        if lasting { for (k, a) in d.sessions[i].decided { if k == key { before = .Some(a) } } }
+        (d.sessions[i].teller.site.clone(), before)
+    }
+    match decided {
+        .Some(.Deny) => return omp.core.ApprovalAnswer { approval: .Deny, reason: "Tool call rejected by user (preference)" },
+        .Some(a) => return omp.core.ApprovalAnswer { approval: a },
+        .None => {},
+    }
+    let card = omp.core.Obj.new()
+    card.text("toolCallId", p.call.id)
+    if gate is .Some(g) { card.text("title", g.title) }
+    if key == "bash" { card.text("kind", "execute") }
+    card.text("status", "pending")
+    card.put("rawInput", p.call.arguments.clone())
+    let source = source_content(p.call.name, p.call.arguments)
+    if gate is .Some(_) && !source.is_empty() { card.list("content", move source) }
+    if gate is .Some(g) { card.list("locations", permission_places(p.call.arguments, g, site)) }
+    let o = omp.core.Obj.new()
+    o.text("sessionId", session)
+    o.put("toolCall", omp.core.Obj.done(move card))
+    o.list("options", permission_options(gate is .Some(_), !p.lasting.is_empty()))
+    let result: std.json.Value = match ask_editor(l, session, "session/request_permission", omp.core.Obj.done(move o), 0) {
+        .Answer { result } => omp.core.at(result, "outcome") ?? .Null,
+        .Failed { why } => return omp.core.ApprovalAnswer { approval: .Deny, reason: why.clone() },
+        .Stopped => return omp.core.ApprovalAnswer { approval: .Deny, reason: "Permission request cancelled" },
+    }
+    if omp.core.text_or(result, "outcome", "") != "selected" { return omp.core.ApprovalAnswer { approval: .Deny, reason: "Permission request cancelled" } }
+    let said = omp.core.text_or(result, "optionId", "")
+    let approval: omp.core.Approval = match said { "allow_once" => .Once, "allow_always" if gate is .Some(_) || lasting => .Session, _ => .Deny }
+    if lasting && (said == "allow_always" || said == "reject_always") {
+        std.sync.Shared.with_mutex(l.desk) { mut d => if session_at(d, session) is .Some(i) { d.sessions[i].decided.push((key.clone(), approval)) } }
+    }
+    let known = ["allow_once", "allow_always", "reject_once", "reject_always"].any({ k => k == said })
+    omp.core.ApprovalAnswer { approval, reason: if known { "" } else { "Tool permission response used unknown option ID: $said" } }
+}
+
+// Forms.
+
+/// Whether the client can show a form (`clientCapabilities.elicitation.form`).
+priv fn has_forms(d: AcpDesk) -> bool {
+    let form = omp.core.at(omp.core.at(d.client, "elicitation") ?? .Null, "form") ?? .Null
+    !form.is_null()
+}
+
+/// One value from a person; none when the client cannot ask, failed, or the person declined.
+priv fn elicit(l: AcpLink, session: str, message: str, property: std.json.Value) -> Option<std.json.Value> needs { std.sys.Clock } {
+    let can_ask = std.sync.Shared.with_mutex(l.desk) { mut d => has_forms(d) }
+    if !can_ask { return .None }
+    let schema = omp.core.Obj.new()
+    schema.text("type", "object")
+    let properties = omp.core.Obj.new()
+    properties.put("value", property.clone())
+    schema.put("properties", omp.core.Obj.done(move properties))
+    schema.list("required", omp.core.texts(["value"]))
+    let o = omp.core.Obj.new()
+    o.text("mode", "form")
+    o.text("sessionId", session)
+    o.text("message", message)
+    o.put("requestedSchema", omp.core.Obj.done(move schema))
+    let .Answer { result } = ask_editor(l, session, "elicitation/create", omp.core.Obj.done(move o), 0) else { return .None }
+    if omp.core.text_or(result, "action", "") != "accept" { return .None }
+    omp.core.at(omp.core.at(result, "content")?, "value")
+}
+
+/// The schema of a text, with one more field when it says something.
+priv fn text_property(key: str, value: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", "string")
+    if !value.trim().is_empty() { o.text(key, value) }
+    omp.core.Obj.done(move o)
+}
+
+// Files.
+
+priv const PROBE_MS: i64 = 5000
+
+/// Whether the client offers its files for `fs/read_text_file` (or `fs/write_text_file`) and they are the ones omp sees.
+/// The first question of a session puts a file into the folder and has the client read it.
+pub fn AcpLink.shares_files(l: AcpLink, session: str, writing: bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let (offered, known, cwd, host): (bool, Option<bool>, str, str) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let fs = omp.core.at(d.client, "fs") ?? .Null
+        let can_read = omp.core.flag_at(fs, "readTextFile") == .Some(true)
+        let .Some(i) = session_at(d, session) else { return (false, .None, "", "") }
+        // Upstream can only prove a shared disk by reading.
+        let offered = if writing { omp.core.flag_at(fs, "writeTextFile") == .Some(true) } else { can_read }
+        (offered, if can_read { d.sessions[i].shares_disk } else { .Some(true) }, d.sessions[i].teller.site.cwd.clone(), d.host.clone())
+    }
+    if !offered { return false }
+    if known is .Some(b) { return b }
+    let (name, token) = (fresh_uuid(), fresh_uuid())
+    let file = std.path.join(cwd, ".omp-probe-$name")
+    // Nothing proves the disks match, and omp's own are right either way.
+    let is_written = (try std.sys.Fs.write(file, std.bytes.of_str(token))) is .Ok(_)
+    let same = false
+    if is_written {
+        let heard = ask_editor(l, session, "fs/read_text_file", file_params(session, file), PROBE_MS)
+        if heard is .Answer { result } { same = omp.core.text_or(result, "content", "").trim() == token }
+        let _ = try std.sys.Fs.remove(file)
+    }
+    std.sync.Shared.with_mutex(l.desk) { mut d => if session_at(d, session) is .Some(i) { d.sessions[i].shares_disk = .Some(same) } }
+    if is_written && !same {
+        l.say(session, "Your editor can't see the files omp works on in $cwd on $host, so omp reads and writes them there directly. If omp runs on another machine, open that folder as a remote project in your editor to see its changes.\n\n")
+    }
+    same
+}
+
+priv fn file_params(session: str, path: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("sessionId", session)
+    o.text("path", path)
+    omp.core.Obj.done(move o)
+}
+
+/// A file as the client has it, unsaved changes included. `line` counts from 1. Ask `shares_files` first.
+pub fn AcpLink.read_file(l: AcpLink, session: str, path: str, line: Option<u64>, limit: Option<u64>) -> str needs { std.sys.Clock } fails { HostError } {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(file_params(session, path)) { k, v => o.put(k, v.clone()) }
+    if line is .Some(n) { o.uint("line", n) }
+    if limit is .Some(n) { o.uint("limit", n) }
+    match ask_editor(l, session, "fs/read_text_file", omp.core.Obj.done(move o), 0) {
+        .Answer { result } => omp.core.text_or(result, "content", ""),
+        .Failed { why } => fail refused(why),
+        .Stopped => fail refused("Connection closed"),
+    }
+}
+
+pub fn AcpLink.write_file(l: AcpLink, session: str, path: str, content: str) needs { std.sys.Clock } fails { HostError } {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(file_params(session, path)) { k, v => o.put(k, v.clone()) }
+    o.text("content", content)
+    match ask_editor(l, session, "fs/write_text_file", omp.core.Obj.done(move o), 0) {
+        .Answer { .. } => {},
+        .Failed { why } => fail refused(why),
+        .Stopped => fail refused("Connection closed"),
+    }
+}
+
+/// One session as its ACP client sees it. The host puts it around `AcpHost.run` and `AcpHost.admit`.
+pub layer Front.Acp(link: AcpLink, session: str): omp.core.Front needs { std.sys.Clock, std.sys.Fs, std.sys.Random, omp.core.Settings } {
+    fn emit(event: omp.core.Event) {
+        let fresh = fresh_uuid()
+        std.sync.Shared.with_mutex(link.desk) { mut d => on_event(link, mut d, session, event, fresh) }
+    }
+    fn approve(prompt: omp.core.ApprovalPrompt) -> omp.core.ApprovalAnswer { ask_permission(link, session, prompt) }
+    fn stopped() -> bool {
+        std.sync.Shared.with_mutex(link.desk) { mut d => d.closing || (match session_at(d, session) { .Some(i) => d.sessions[i].stop, .None => true }) }
+    }
+    fn take_steering() -> Vec<omp.core.Message> { take_queued(link, session, false, omp.core.setting_text("steeringMode", "one-at-a-time") == "all") }
+    fn take_follow_up() -> Vec<omp.core.Message> { take_queued(link, session, true, omp.core.setting_text("followUpMode", "one-at-a-time") == "all") }
+    fn select(title: str, choices: Vec<omp.core.Choice>) -> Option<u64> {
+        let labels: Vec<str> = []
+        for c in choices { labels.push(c.label.clone()) }
+        let o = omp.core.Obj.new()
+        o.text("type", "string")
+        o.list("enum", omp.core.texts(labels))
+        let said = elicit(link, session, title, omp.core.Obj.done(move o))?.as_str()?
+        for i in 0..labels.len() { if labels[i] == said { return .Some(i) } }
+        .None
+    }
+    fn confirm(title: str, text: str) -> bool {
+        let said = elicit(link, session, if text.trim().is_empty() { title } else { "$title\n\n$text" }, one_field("type", "boolean"))
+        said is .Some(.Bool(true))
+    }
+    fn input(title: str, placeholder: str) -> Option<str> { elicit(link, session, title, text_property("description", placeholder))?.as_str() }
+    // ACP forbids asking for secrets in a form.
+    fn secret(_title: str) -> Option<str> { .None }
+    fn edit(title: str, text: str) -> Option<str> { elicit(link, session, title, text_property("default", text))?.as_str() }
+}
+
+priv fn take_queued(l: AcpLink, session: str, follow_up: bool, all: bool) -> Vec<omp.core.Message> {
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let out: Vec<omp.core.Message> = []
+        let .Some(i) = session_at(d, session) else { return out }
+        loop {
+            let next = if follow_up { try d.sessions[i].follow_up.remove(0) } else { try d.sessions[i].steering.remove(0) }
+            let .Ok(m) = next else { return out }
+            out.push(m)
+            if !all { return out }
+        }
+    }
+}
+
+/// Shows an event while a prompt is open. Notices about compactions and retries go out at any time.
+priv fn on_event(l: AcpLink, mut d: AcpDesk, session: str, e: omp.core.Event, fresh: str) needs { std.sys.Fs } {
+    let .Some(i) = session_at(d, session) else { return }
+    if omp_notice(session, e) is .Some(note) {
+        if d.sessions[i].known { let _ = l.out.send(note) } else { d.sessions[i].waiting.push(note) }
+        return
+    }
+    if e is .Other { kind, .. } { if kind == "model_changed" || kind == "thinking_level_changed" { d.sessions[i].changed = true } }
+    if d.sessions[i].live is .None || d.sessions[i].stop { return }
+    if e is .AgentEnd { messages } { d.sessions[i].last = last_answer(messages) }
+    acp_send(l, session_updates(session, tell(mut d.sessions[i].teller, e, fresh)))
+}
