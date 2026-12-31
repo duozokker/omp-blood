@@ -1,0 +1,314 @@
+/// What happens after a run of turns went wrong: ask again, remind, wait, rotate the credential or change the model.
+namespace omp.agent
+
+const MAX_REMINDERS: u64 = 3
+const MAX_BARE_ABORTS: u64 = 2
+const BACKOFF_CAP_MS: u64 = 8_000
+
+priv struct Recovery {
+    /// Requests repeated since the last answer that worked.
+    attempt: u64 = 0
+    empty: u64 = 0
+    odd: u64 = 0
+    stalled: u64 = 0
+    malformed: u64 = 0
+    bare_aborts: u64 = 0
+    tried: Set<str> = Set.new()
+    too_small: Vec<str> = []
+    /// The fallback chain being walked and the model it started from.
+    chain: str = ""
+    primary: str = ""
+    on_stand_in: bool = false
+    given_up: Option<str> = .None
+}
+
+priv fn close_series(mut r: Recovery, ok: bool, error: str) needs { omp.core.Front } {
+    if r.attempt > 0 {
+        let data = omp.core.Obj.new()
+        data.flag("success", ok)
+        data.uint("attempt", r.attempt)
+        if !error.is_empty() { data.text("finalError", error) }
+        omp.core.Front.emit(.Other { kind: "auto_retry_end", data: omp.core.Obj.done(move data) })
+    }
+    r.attempt = 0
+    r.bare_aborts = 0
+    r.tried = Set.new()
+    r.too_small = []
+}
+
+/// An answer that worked closes a series of retries.
+priv fn succeed(mut r: Recovery) needs { omp.core.Front } {
+    if r.on_stand_in {
+        r.on_stand_in = false
+        let data = omp.core.Obj.new()
+        data.text("role", r.chain)
+        omp.core.Front.emit(.Other { kind: "retry_fallback_succeeded", data: omp.core.Obj.done(move data) })
+    }
+    close_series(mut r, true, "")
+}
+
+/// Words, calls or pictures a person or a tool may already have acted on.
+priv fn seen_by_others(m: omp.core.Message, buffered: bool) -> bool {
+    m.content.any({ b => match b { .Text { text, .. } => !buffered && !text.trim().is_empty(), .Thinking { .. } => false, _ => true } })
+}
+
+/// Only calls, and none of them ran: the failure was before the tools.
+priv fn only_unrun_calls(m: omp.core.Message, buffered: bool) -> bool {
+    let called = false
+    for b in m.content {
+        match b {
+            .Call(_) => called = true,
+            .Text { text, .. } => if !buffered && !text.trim().is_empty() { return false },
+            .Thinking { .. } => {},
+            _ => return false,
+        }
+    }
+    called
+}
+
+/// `stop` or `toolUse` without anything to act on. Signed thinking counts as something after `stop`.
+priv fn is_empty_stop(m: omp.core.Message) -> bool {
+    match m.stop {
+        .ToolUse => !m.content.any({ b => match b { .Text { text, .. } => !text.trim().is_empty(), .Call(_) => true, _ => false } }),
+        .Stop => !m.content.any({ b => match b { .Text { text, .. } => !text.trim().is_empty(), .Thinking { signature, .. } => !(signature ?? "").trim().is_empty(), _ => true } }),
+        _ => false,
+    }
+}
+
+priv fn is_transient(k: omp.core.FailureKind) -> bool {
+    match k { .RateLimit | .Overloaded | .Server | .Timeout | .Network | .Malformed | .Billing => true, _ => false }
+}
+
+priv fn remind(mut l: Loop, template: str, count: u64) needs { std.sys.Clock } {
+    let text = template.replace("{{retryCount}}", "$count").replace("{{maxRetries}}", "$MAX_REMINDERS")
+    // Only the model reads it: neither the transcript nor the screen shows it.
+    l.rows.push(omp.core.Message { role: .Developer, content: [omp.core.Block.text(text)], timestamp: now_ms(), carry: [("attribution", .Str("agent"))] })
+}
+
+/// Takes the last answer out of the session as well: it would come back on a reload.
+priv fn discard(mut l: Loop) needs { omp.core.Session } {
+    let m = l.rows[l.answer_at].clone()
+    l.rows.truncate(l.answer_at)
+    let parent: Option<str> = .None
+    for e in omp.core.Session.branch() { if e.id == l.answer_id { parent = e.parent.clone() } }
+    let .Some(before) = parent else { return }
+    if !omp.core.Session.go_to(.Some(before.clone())) { return }
+    let body = m.to_json()
+    let _ = omp.core.Session.append("model_usage", [
+        ("activeLeafId", .Str(before.clone())), ("purpose", .Str("discarded-turn")), ("api", .Str(m.api.clone())), ("provider", .Str(m.provider.clone())),
+        ("model", .Str(m.model.clone())), ("usage", omp.core.at(body, "usage") ?? .Null), ("stopReason", .Str(m.stop.name())),
+    ])
+    let _ = omp.core.Session.go_to(.Some(before.clone()))
+    let details = omp.core.Obj.new()
+    details.text("kind", "discarded-entry-branch")
+    details.text("discardedEntryId", l.answer_id)
+    let _ = omp.core.Session.append("branch_summary", [("fromId", .Str(before)), ("summary", .Str("")), ("details", omp.core.Obj.done(move details))])
+}
+
+/// Whether the conversation goes on although the turns ended. Prepares `rows` and the model for it.
+priv fn recover(mut l: Loop, mut r: Recovery, end: End) -> bool
+    needs { omp.core.Settings, omp.core.Front, omp.core.Session, Memo, Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    if end == .OutOfTurns || end == .Deadline || l.rows.len() <= l.answer_at || l.rows[l.answer_at].role != .Assistant { return false }
+    let m = l.rows[l.answer_at].clone()
+    if omp.core.Front.stopped() {
+        close_series(mut r, false, m.error ?? "")
+        return false
+    }
+    // An answer that worked in between ends the series before it.
+    if l.fresh.any({ x => x.role == .Assistant && x.stop != .Error && x.stop != .Aborted && !is_empty_stop(x) }) && end != .Done { succeed(mut r) }
+    if end == .Done { return after_stop(mut l, mut r, m) }
+    let f = l.failure.clone() ?? omp.core.Failure { kind: .Server }
+    if f.kind == .EmptyAnswer { return after_empty(mut l, mut r, m, true) }
+    if !omp.core.setting_flag("retry.enabled", true) { return false }
+    let has_calls = !m.calls().is_empty()
+    let bare = m.stop == .Aborted && (m.error ?? "").starts_with("Request was aborted")
+    if bare {
+        // The provider hung up without a reason; what ran stays.
+        if !has_calls && !m.content.is_empty() { return false }
+        return again(mut l, mut r, m, omp.core.Failure { kind: .Network }, has_calls)
+    }
+    if m.stop == .Aborted { return false }
+    if f.kind == .Network && !has_calls && !l.o.buffered && seen_by_others(m, false) {
+        r.stalled += 1
+        if r.stalled > MAX_REMINDERS {
+            r.stalled = 0
+            return false
+        }
+        remind(mut l, STALLED, r.stalled)
+        return true
+    }
+    r.stalled = 0
+    // Every call has its result: nothing can run twice.
+    if f.kind == .Network && has_calls { return again(mut l, mut r, m, f, true) }
+    let safe = !seen_by_others(m, l.o.buffered) || only_unrun_calls(m, l.o.buffered)
+    if safe && (is_transient(f.kind) || f.kind == .Refused) { return again(mut l, mut r, m, f, has_calls) }
+    if f.kind == .Malformed {
+        r.malformed += 1
+        if r.malformed > MAX_REMINDERS {
+            r.malformed = 0
+            return false
+        }
+        remind(mut l, if f.code == "schema_enforcement" { SCHEMA_MISS } else { MALFORMED }, r.malformed)
+        return true
+    }
+    if safe && f.kind != .ContextOverflow && f.kind != .Aborted { return again(mut l, mut r, m, omp.core.Failure { final: true, ..f.clone() }, has_calls) }
+    close_series(mut r, false, m.error ?? "")
+    false
+}
+
+/// The model ended the run itself. Too little to show for it means it is asked again.
+priv fn after_stop(mut l: Loop, mut r: Recovery, m: omp.core.Message) -> bool
+    needs { omp.core.Settings, omp.core.Front, omp.core.Session, std.sys.Clock }
+{
+    if is_empty_stop(m) { return after_empty(mut l, mut r, m, false) }
+    r.empty = 0
+    let thought_only = m.stop == .Stop && m.calls().is_empty() && !m.content.any({ b => match b { .Text { text, .. } => !text.trim().is_empty(), .Thinking { .. } => false, _ => true } })
+    if !thought_only || omp.core.setting_text("features.unexpectedStopDetection", "mechanical") == "none" {
+        r.odd = 0
+        return false
+    }
+    r.odd += 1
+    if r.odd > MAX_REMINDERS {
+        r.odd = 0
+        return false
+    }
+    remind(mut l, UNEXPECTED_STOP, r.odd)
+    true
+}
+
+priv fn after_empty(mut l: Loop, mut r: Recovery, m: omp.core.Message, from_provider: bool) -> bool
+    needs { omp.core.Front, omp.core.Session, std.sys.Clock }
+{
+    r.empty += 1
+    if r.empty > MAX_REMINDERS {
+        let out = m.usage.output
+        let thought = m.usage.reasoning
+        let why = if from_provider { "Assistant returned no final output after retry cap; try switching models" } else if out > (thought ?? 0) && m.content.is_empty() {
+            let detail = match thought { .Some(n) => " ($n reasoning token${plural(n)})", .None => "" }
+            "Assistant returned an empty stop after retry cap; provider reported $out output token${plural(out)}$detail, but no text or tool calls were delivered. Usage alone does not establish the cause"
+        } else { "Assistant returned empty stop after retry cap; try switching models or `/shake images` to remove archived frames" }
+        r.attempt = if r.attempt > 0 { r.attempt } else { r.empty - 1 }
+        r.empty = 0
+        close_series(mut r, false, why)
+        discard(mut l)
+        r.given_up = .Some(why)
+        return false
+    }
+    discard(mut l)
+    remind(mut l, EMPTY_STOP, r.empty)
+    true
+}
+
+priv fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+/// How long to wait before the same model is asked again. A time the provider names counts, longer or shorter.
+priv fn wait_ms(f: omp.core.Failure, error: str, attempt: u64) -> u64 needs { omp.core.Settings, std.sys.Random } {
+    let base = omp.core.setting_uint("retry.baseDelayMs", 500)
+    let raw = base
+    for _ in 1..attempt { if raw < BACKOFF_CAP_MS { raw *= 2 } }
+    raw = std.num.min(raw, BACKOFF_CAP_MS)
+    let backoff = raw - raw * random_below(251) / 1000
+    if f.retry_after_ms is .Some(asked) { return std.num.max(asked, backoff) }
+    let text = std.text.ascii_lower_str(error)
+    let least: u64 = match f.kind {
+        .Billing => 1_800_000,
+        .RateLimit => if text.contains("concurren") { 5_000 } else { 30_000 },
+        .Overloaded if f.status == 429 => 45_000 + random_below(30_000),
+        _ => 0,
+    }
+    std.num.max(least, backoff)
+}
+
+priv fn random_below(n: u64) -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? return 0
+    let v: u64 = 0
+    for b in bytes { v = v * 256 + b.to_u64() }
+    v % n
+}
+
+/// Asks the failed request again: with another credential, another model, or after a wait.
+/// `keep` leaves the answer and the results of its calls in the conversation.
+priv fn again(mut l: Loop, mut r: Recovery, m: omp.core.Message, f: omp.core.Failure, keep: bool) -> bool
+    needs { omp.core.Settings, omp.core.Front, omp.core.Session, Memo, Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let error = m.error ?? "Unknown error"
+    let most = omp.core.setting_uint("retry.maxRetries", 10)
+    let bare = m.stop == .Aborted
+    r.attempt += 1
+    r.bare_aborts = if bare { r.bare_aborts + 1 } else { 0 }
+    let spent = f.final || r.attempt > most || r.bare_aborts > MAX_BARE_ABORTS
+    let limit = f.kind == .Billing
+    let delay = wait_ms(f, error, r.attempt)
+    let rotated = (limit || f.kind == .RateLimit || f.kind == .Auth) && r.attempt <= most && Routes.rotate(l.o.model, f)
+    let first_drop = f.kind == .Network && r.attempt == 1 && !spent
+    let switched = false
+    if !rotated && !bare && !first_drop && omp.core.setting_flag("retry.modelFallback", true) && admits(limit) {
+        if f.kind != .Refused { Memo.rest(l.o.model.key(), now_ms() + rest_ms(f, error).to_i64()) }
+        switched = fall_back(mut l, mut r, error, f.kind == .Refused)
+    }
+    let skipped = if r.too_small.is_empty() { "" } else { "Fallback skipped for context fit: ${std.text.join(r.too_small, ", ")}." }
+    r.too_small = []
+    if rotated || switched {
+        delay = 0
+        if switched { r.attempt = 1 }
+    } else if spent || f.kind == .Refused {
+        r.attempt -= 1
+        let tail = if skipped.is_empty() { error.clone() } else { "$error\n\n$skipped" }
+        if r.attempt > 0 && f.kind != .Refused { r.given_up = .Some("Retry budget exhausted after ${r.attempt} ${if r.attempt == 1 { "retry" } else { "retries" }}: $error") }
+        close_series(mut r, false, tail)
+        return false
+    } else {
+        let cap = omp.core.setting_uint("retry.maxDelayMs", 300_000)
+        let may_sleep = limit && f.retry_after_ms is .Some(_) && omp.core.setting_flag("retry.waitForUsageReset", false)
+        if limit && f.status == 402 {
+            close_series(mut r, false, error)
+            return false
+        }
+        if cap > 0 && delay > cap && !may_sleep {
+            let who = if f.retry_after_ms == .Some(delay) { "Provider requested" } else { "Retry requires" }
+            let more = if skipped.is_empty() { "" } else { " $skipped" }
+            close_series(mut r, false, "$who ${delay}ms wait, exceeds retry.maxDelayMs (${cap}ms).$more Original error: $error")
+            return false
+        }
+    }
+    let data = omp.core.Obj.new()
+    data.uint("attempt", r.attempt)
+    data.uint("maxAttempts", most)
+    data.uint("delayMs", delay)
+    data.text("errorMessage", error)
+    omp.core.Front.emit(.Other { kind: "auto_retry_start", data: omp.core.Obj.done(move data) })
+    if !keep { l.rows.truncate(l.answer_at) }
+    if f.kind == .Malformed && !switched {
+        r.malformed += 1
+        if r.malformed <= MAX_REMINDERS { remind(mut l, if f.code == "schema_enforcement" { SCHEMA_MISS } else { MALFORMED }, r.malformed) }
+    }
+    if !waited(delay) {
+        close_series(mut r, false, "Retry cancelled")
+        return false
+    }
+    true
+}
+
+/// How long a failed model stays out of the fallback walk.
+priv fn rest_ms(f: omp.core.Failure, error: str) -> u64 {
+    if f.retry_after_ms is .Some(ms) && ms > 0 { return ms }
+    match f.kind {
+        .Billing => 1_800_000,
+        .RateLimit => if std.text.ascii_lower_str(error).contains("concurren") { 5_000 } else { 30_000 },
+        .Overloaded => 60_000,
+        .Server => 20_000,
+        _ => 300_000,
+    }
+}
+
+/// Sleeps in small steps; `false` when the person stopped it.
+priv fn waited(ms: u64) -> bool needs { omp.core.Front, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    loop {
+        if omp.core.Front.stopped() { return false }
+        let gone = timer.elapsed_ms()
+        if gone >= ms { return true }
+        std.tasks.sleep(std.time.millis(std.num.min(ms - gone, 50).to_i64())) ?? ()
+    }
+}
