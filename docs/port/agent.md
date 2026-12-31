@@ -293,7 +293,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 
 ### Magic keywords
 
-- [ ] AGENT-214 (P2) Standalone lowercase prose words in a typed prompt add a hidden user-attributed `<id>-notice` before it: `ultrathink`, `chillax`, `orchestrate` (needs `task` tool), `workflowz` (needs `task`+`eval`), `jevify` (needs `eval`). packages/coding-agent/src/modes/magic-keywords.ts:87
+- [x] AGENT-214 (P2) Standalone lowercase prose words in a typed prompt add a hidden user-attributed `<id>-notice` before it: `ultrathink`, `chillax`, `orchestrate` (needs `task` tool), `workflowz` (needs `task`+`eval`), `jevify` (needs `eval`). packages/coding-agent/src/modes/magic-keywords.ts:87
 - [x] AGENT-215 (P2) A keyword does not match inside paths, identifiers, `::x`, `x(`, `x.ext`, or code/non-prose spans; synthetic turns never trigger. packages/coding-agent/src/session/magic-keywords.ts:5
 - [x] AGENT-216 (P2) Each keyword has a `magicKeywords.<id>` toggle under `magicKeywords.enabled` (true). packages/coding-agent/src/modes/settings.ts:1918
 - [ ] AGENT-217 (P2) `ultrathink` raises auto thinking to the maximum; `chillax` drops to the lowest effort for the turn (even mid-turn on models with per-message effort). packages/coding-agent/src/session/agent-session.ts:12885
