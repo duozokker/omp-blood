@@ -1,0 +1,245 @@
+/// The models of one provider as a session sees them: the bundled ones and those the provider lists, under the entry in `models.yml` and
+/// with the context window the settings allow. Mirrors the composition in `config/model-registry.ts`.
+namespace omp.catalog
+
+/// Settings that decide between a model's normal and its largest context window.
+pub struct Windows {
+    /// `extendedContext`.
+    pub extended: bool = false
+    /// `compaction.modelThresholds`: `provider/id`, or a beginning with `*`, and the tokens at which to compact.
+    pub thresholds: Vec<(str, std.json.Value)> = []
+}
+
+/// Whether the person compacts this model at a point that lies beyond `window`, which means they want the larger one.
+priv fn Windows.reach_past(w: Windows, m: std.json.Value, window: f64) -> bool {
+    let name = "${omp.core.text_or(m, "provider", "")}/${omp.core.text_or(m, "id", "")}"
+    let best: u64 = 0
+    let point: std.json.Value = .Null
+    for (key, v) in w.thresholds {
+        if v.is_null() { continue }
+        if key == name {
+            point = v.clone()
+            break
+        }
+        if key.ends_with("*") && name.starts_with(key[0..key.len() - 1]) && key.len() > best {
+            best = key.len()
+            point = v.clone()
+        }
+    }
+    match point {
+        .Number(_) => (point.as_f64() ?? 0.0) > window,
+        // `f90000` compacts at exactly that many tokens and needs room above.
+        .Str(s) => {
+            let t = lower(s.trim())
+            t.starts_with("f") && (match (try std.num.parse_f64(t[1..t.len()])) { .Ok(x) => x >= window, .Err(_) => false })
+        },
+        _ => false,
+    }
+}
+
+/// The largest window of a model: what the rules know or the provider says, whichever is more.
+priv fn max_window(r: Rules, m: std.json.Value) -> Option<f64> {
+    let ruled: Option<f64> = match r.axis(m, "maxContextWindow") { .Some(v) => v.as_f64(), .None => .None }
+    let own = number_at(m, "maxContextWindow")
+    match (own, ruled) {
+        (.Some(a), .Some(b)) if a > 0.0 => .Some(if a > b { a } else { b }),
+        (.Some(a), .None) if a > 0.0 => .Some(a),
+        _ => ruled,
+    }
+}
+
+priv fn with_window(r: Rules, m: std.json.Value, window: f64, now: i64) -> std.json.Value {
+    let f = Fields {}
+    f.push("contextWindow", std.json.Value.from_f64(window))
+    r.overridden(m, f.done(), now)
+}
+
+/// The model with its normal and with its largest window.
+priv fn both_windows(r: Rules, m: std.json.Value, now: i64) -> (std.json.Value, std.json.Value) {
+    let long = number_at(omp.core.at(omp.core.at(m, "cost") ?? .Null, "longContext") ?? .Null, "inputThreshold")
+    let max = max_window(r, m)
+    let own = number_at(m, "contextWindow")
+    if max is .None && long is .None { return (m.clone(), m.clone()) }
+    let normal = m.clone()
+    let large = m.clone()
+    if max is .Some(most) && own is .Some(has_now) {
+        // A row from the cache may carry a window that was chosen earlier.
+        let base = number_at(r.build(row_of(m), now), "contextWindow") ?? has_now
+        let top = if base > most { base } else { most }
+        if top != has_now { large = with_window(r, m, top, now) }
+        if base < has_now {
+            let f = Fields.of(m)
+            f.put("contextWindow", std.json.Value.from_f64(base))
+            normal = f.done()
+        }
+    }
+    // Above the threshold every token costs more, so the normal window ends there.
+    if long is .Some(threshold) && !(omp.core.flag_at(m, "longContextWindowUncapped") ?? false) {
+        if (number_at(normal, "contextWindow") ?? 0.0) > threshold { normal = with_window(r, normal, threshold, now) }
+    }
+    (normal, large)
+}
+
+/// Picks the window by the settings. `windowTiers` on the result tells both when there is a choice.
+priv fn fitted(r: Rules, m: std.json.Value, w: Windows, now: i64) -> std.json.Value {
+    if omp.core.flag_at(m, "contextWindowAuthoritative") ?? false { return m.clone() }
+    let (normal, large) = both_windows(r, m, now)
+    let a = number_at(normal, "contextWindow")
+    let b = number_at(large, "contextWindow")
+    let (.Some(small), .Some(big)) = (a, b) else { return if w.extended { large } else { normal } }
+    if big <= small { return if w.extended { large } else { normal } }
+    with_tiers(if w.extended || w.reach_past(m, small) { large } else { normal }, small, big)
+}
+
+priv fn with_tiers(m: std.json.Value, standard: f64, extended: f64) -> std.json.Value {
+    let f = Fields.of(m)
+    if extended > standard {
+        let t = Fields {}
+        t.push("standard", std.json.Value.from_f64(standard))
+        t.push("extended", std.json.Value.from_f64(extended))
+        f.put("windowTiers", t.done())
+    } else { f.remove("windowTiers") }
+    f.done()
+}
+
+/// Lays `modelOverrides` over the models, with the window they ask for as far as the server allows it.
+priv fn put_overrides(r: Rules, rows: Vec<std.json.Value>, config: std.json.Value, w: Windows, now: i64) -> Vec<std.json.Value> {
+    let all = omp.core.at(config, "modelOverrides") ?? .Null
+    let maxima: Vec<(str, f64)> = []
+    for m in omp.core.items_at(config, "models") { if number_at(m, "maxContextWindow") is .Some(n) { maxima.push((omp.core.text_or(m, "id", ""), n)) } }
+    let ids = ids_in(rows)
+    let out: Vec<std.json.Value> = []
+    for m in rows {
+        let over: Option<std.json.Value> = if all.is_object() { override_for_model(r, all, m, ids) } else { .None }
+        let changed = match over { .Some(o) => within_limit(r, m, r.overridden(m, o, now), o, now), .None => m.clone() }
+        let pinned = match over { .Some(o) => has(o, "contextWindow"), .None => false }
+        let max: Option<f64> = match over { .Some(o) => number_at(o, "maxContextWindow"), .None => .None }
+        if max is .None && !pinned { for (id, n) in maxima { if id == omp.core.text_or(m, "id", "") { max = .Some(n) } } }
+        if !pinned && max is .None { out.push(changed) } else { out.push(widened(r, changed, m, max, pinned, w, now)) }
+    }
+    out
+}
+
+/// Some servers refuse a window above their maximum.
+priv fn within_limit(r: Rules, before: std.json.Value, after: std.json.Value, over: std.json.Value, now: i64) -> std.json.Value {
+    if !has(over, "contextWindow") || r.axis(after, "clampContextOverride") != .Some(.Bool(true)) { return after.clone() }
+    let wanted = number_at(after, "contextWindow") ?? return after.clone()
+    let allowed = clamped_window(r, before, wanted)
+    if allowed == wanted { after.clone() } else { with_window(r, after, allowed, now) }
+}
+
+priv fn clamped_window(r: Rules, m: std.json.Value, wanted: f64) -> f64 {
+    let most = max_window(r, m) ?? return wanted
+    if wanted <= 0.0 || wanted <= most { return wanted }
+    let own = number_at(m, "contextWindow") ?? 0.0
+    std.f64.min(wanted, if most > own { most } else { own })
+}
+
+/// A model whose window or maximum the person wrote themselves.
+priv fn widened(r: Rules, m: std.json.Value, before: std.json.Value, max: Option<f64>, pinned: bool, w: Windows, now: i64) -> std.json.Value {
+    let own = number_at(m, "contextWindow") ?? return m.clone()
+    let tiers: Option<std.json.Value> = if pinned { .None } else { omp.core.at(before, "windowTiers") }
+    let standard = match tiers { .Some(t) => number_at(t, "standard") ?? own, .None => own }
+    let window: Option<f64> = match max {
+        .Some(n) => .Some(if r.axis(before, "clampContextOverride") == .Some(.Bool(true)) { clamped_window(r, before, n) } else { n }),
+        .None => .None,
+    }
+    let extended = match tiers { .Some(t) => number_at(t, "extended") ?? own, .None => own }
+    if window is .Some(n) { if n > extended { extended = n } }
+    let chosen = m.clone()
+    if window is .Some(n) { if n > own && (w.extended || w.reach_past(before, standard)) { chosen = with_window(r, m, n, now) } }
+    with_tiers(chosen, standard, extended)
+}
+
+/// Puts rows into the list: one with a known id replaces it, others go to the end.
+priv fn place_of(rows: Vec<std.json.Value>, id: str) -> Option<u64> {
+    for i in 0..rows.len() { if omp.core.text_or(rows[i], "id", "") == id { return .Some(i) } }
+    .None
+}
+
+/// A listed row keeps the limits of the known one where it has none.
+priv fn completed(known: std.json.Value, listed: std.json.Value) -> std.json.Value {
+    let f = Fields.of(listed)
+    for key in ["contextWindow", "maxTokens", "omitMaxOutputTokens", "supportsTools"] {
+        let open = match f.get(key) { .Some(v) => v.is_null(), .None => true }
+        if open { put_opt(mut f, key, omp.core.at(known, key)) }
+    }
+    f.done()
+}
+
+/// What goes into a provider's models.
+pub struct Sources {
+    /// The bundled models.
+    pub bundled: Vec<std.json.Value> = []
+    /// Built models that the provider listed itself.
+    pub listed: Vec<std.json.Value> = []
+    /// Its entry in `models.yml`.
+    pub config: Option<std.json.Value> = .None
+    /// The kind of server a probe found behind its address.
+    pub detected: Option<str> = .None
+}
+
+/// The provider's models. `reference` finds the bundled model that a new id means.
+pub fn Rules.compose(r: Rules, provider: str, s: Sources, w: Windows, now: i64, reference: str -> Option<std.json.Value>) -> Vec<std.json.Value> {
+    let config = s.config ?? .Null
+    let rows: Vec<std.json.Value> = []
+    let is_changed = false
+    for key in ["baseUrl", "headers", "apiKey", "authHeader", "compat", "requestMetadata", "remoteCompaction", "transport"] { if has(config, key) { is_changed = true } }
+    if (omp.core.flag_at(config, "disableStrictTools") ?? false) || omp.core.text_or(config, "guardrailIdentifier", "") != "" { is_changed = true }
+    for m in s.bundled { rows.push(fitted(r, if is_changed { r.under_provider(m, config, now) } else { m.clone() }, w, now)) }
+    for m in s.listed {
+        let fit = fitted(r, m, w, now)
+        match place_of(rows, omp.core.text_or(m, "id", "")) { .Some(i) => { rows[i] = completed(rows[i], fit) }, .None => rows.push(fit) }
+    }
+    for entry in omp.core.items_at(config, "models") {
+        let own = declared(r, provider, config, entry) ?? continue
+        let id = omp.core.text_or(own, "id", "")
+        let at = place_of(rows, id)
+        let next = match at {
+            .Some(i) => {
+                let m = replaced(r, rows[i], own, now)
+                // Without a window of its own the model keeps the choice of the one it replaces.
+                if has(own, "contextWindow") || has(own, "maxContextWindow") { with_tiers(m, 0.0, 0.0) } else { m }
+            },
+            .None => new_model(r, own, reference(id), now),
+        }
+        if has(config, "transport") {
+            let f = Fields.of(next)
+            put_opt(mut f, "baseUrl", omp.core.at(config, "baseUrl"))
+            put_opt(mut f, "transport", omp.core.at(config, "transport"))
+            next = f.done()
+        }
+        match at { .Some(i) => { rows[i] = next }, .None => rows.push(next) }
+    }
+    rows = put_overrides(r, r.fold_variants(provider, rows, now), config, w, now)
+    let guard = Fields {}
+    for key in ["guardrailIdentifier", "guardrailVersion", "guardrailTrace", "requestMetadata"] { put_opt(mut guard, key, omp.core.at(config, key)) }
+    let kind: Option<str> = if has(config, "discovery") { r.endpoint_type(provider, config, s.detected) } else { s.detected.clone() }
+    if !is_changed { guard = Fields {} }
+    if guard.keys.is_empty() && kind is .None { return rows }
+    let out: Vec<std.json.Value> = []
+    for m in rows {
+        let next = m.clone()
+        if !guard.keys.is_empty() {
+            let f = Fields.of(row_of(m))
+            f.merge(guard.view())
+            next = r.build(f.done(), now)
+        }
+        if kind is .Some(k) { next = under_server(r, next, k, omp.core.at(config, "discovery"), now) }
+        out.push(next)
+    }
+    out
+}
+
+/// A row under the rules of the kind of server that serves it. llama.cpp also has its own form of address.
+priv fn under_server(r: Rules, m: std.json.Value, kind: str, discovery: Option<std.json.Value>, now: i64) -> std.json.Value {
+    let llama = match discovery { .Some(d) => omp.core.text_or(d, "type", "") == "llama.cpp", .None => false }
+    if !llama && omp.core.text_or(m, "providerType", "") == kind { return m.clone() }
+    let f = Fields.of(row_of(m))
+    f.put("providerType", text(kind))
+    if llama {
+        let url = bare_address(if f.text("baseUrl") == "" { "http://127.0.0.1:8080" } else { f.text("baseUrl") })
+        if f.text("api") == "typesafe" { f.put("baseUrl", text(without_v1(url))) } else { if !f.has("transport") { f.put("baseUrl", text(if url.ends_with("/v1") { url } else { "$url/v1" })) } }
+    }
+    r.build(f.done(), now)
+}
