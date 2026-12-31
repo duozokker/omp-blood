@@ -1,15 +1,15 @@
 // Test data only, never shipped: upstream's own Anthropic requests for made-up conversations, caught before they leave.
 // bun anthropic_bodies.ts > anthropic_bodies.json        (with upstream's packages in a node_modules above this file)
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 
-const TARGETS = ["anthropic/claude-3-5-haiku-20241022", "anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-5", "anthropic/claude-opus-4-5", "anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-8", "anthropic/claude-fable-5", "anthropic/claude-sonnet-5-5", "minimax/MiniMax-M2.5", "kimi-code/kimi-for-coding", "opencode-go/minimax-m2.5", "umans/umans-coder", "zai/glm-5.2"];
+const TARGETS = ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-5", "anthropic/claude-opus-4-5", "anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-8", "anthropic/claude-fable-5", "anthropic/claude-sonnet-5-5", "minimax/MiniMax-M2.5", "opencode-go/minimax-m2.5", "umans/umans-coder", "zai/glm-5.2"];
 const models: Record<string, any> = {};
 for (const key of TARGETS) {
 	const [provider, ...rest] = key.split("/");
 	const m = (getBundledModels(provider as any) as any[]).find(m => m.id === rest.join("/") && m.api === "anthropic-messages");
 	if (m) models[key] = Object.fromEntries(["id", "name", "api", "provider", "baseUrl", "requestModelId", "reasoning", "input", "maxTokens", "headers", "identity", "thinking", "compat"].map(k => [k, m[k]]));
-	else console.error("missing", key);
 }
 const base = models["anthropic/claude-opus-4-8"];
 models["loose"] = { ...base, id: "loose", provider: "custom", baseUrl: "https://llm.example.com/v1/", identity: { class: "glm" }, thinking: undefined, compat: { ...base.compat, officialEndpoint: false, firstPartyProvider: false, requiresToolResultId: true, replayUnsignedThinking: true, requiresThinkingPresence: true, supportsMidConversationSystem: true, supportsSamplingParams: true, escapeBuiltinToolNames: true, supportsNoneToolChoice: false, stripThinkingHistory: true } };
@@ -57,6 +57,19 @@ const talks: Record<string, (m: any) => any[]> = {
 		{ role: "user", content: [text(""), text("next"), image("image/bmp")], timestamp: 4 },
 		says(m, [text("trailing")]),
 	],
+	media: m => [
+		{ role: "user", content: [{ ...image(), url: "https://x.example/a.png" }, { ...image(), providerFile: { provider: "anthropic", id: "file_1" } }, image("image/JPG")], timestamp: 1 },
+		says(m, [{ type: "anthropicServerTool", block: { type: "server_tool_use", id: "srv_1", name: "web_search", input: { q: "a" } } }, { type: "anthropicServerTool", block: { type: "web_search_tool_result", tool_use_id: "srv_1", content: [] } }, text("found")]),
+		{ role: "user", content: "and", timestamp: 2 },
+		{ role: "developer", content: "only now", perCall: true, attribution: "agent", timestamp: 3 },
+	],
+	bitmap: m => [{ role: "user", content: "a", timestamp: 1 }, says(m, [text("b")]), { role: "user", content: [text("see"), image("image/bmp")], timestamp: 2 }],
+	fallback: m => [
+		{ role: "user", content: "a", timestamp: 1 },
+		says(m, [{ type: "thinking", thinking: "one", thinkingSignature: "s1" }, { type: "fallback", from: { model: "x" }, to: { model: "y" } }, { type: "thinking", thinking: "two", thinkingSignature: "s2" }, text("b")]),
+		{ role: "user", content: "c", timestamp: 2 },
+	],
+	silent: () => [{ role: "user", content: " ", timestamp: 1 }],
 	long: m => Array.from({ length: 65 }, (_, i) => (i % 2 ? says(m, [text(`answer ${i}`)]) : { role: "user", content: `turn ${i}`, timestamp: i })),
 };
 const settings: Record<string, any> = {
@@ -76,6 +89,7 @@ async function plain(body: any, encoding?: string): Promise<string> {
 }
 async function caught(model: any, messages: any[], options: any, withTools: boolean) {
 	let seen: any;
+	for (const m of messages) if (m.perCall) { delete m.perCall; markPerCallContextMessage(m); }
 	const context: any = { systemPrompt: ["You are helpful.", "<project-context>\nx"], messages, ...(withTools && { tools }) };
 	const fetch = async (url: any, init: any) => {
 		const headers = Object.fromEntries(new Headers(init?.headers ?? url.headers));
@@ -90,7 +104,7 @@ async function caught(model: any, messages: any[], options: any, withTools: bool
 		return { error: error.message };
 	}
 	// The first request is all that counts; upstream would go on trying.
-	const answer: any = await Promise.race([running, (async () => { for (let i = 0; i < 1000 && !seen; i++) await Bun.sleep(10); })()]);
+	const answer: any = await Promise.race([running.catch(error => ({ errorMessage: error.message })), (async () => { for (let i = 0; i < 200 && !seen; i++) await Bun.sleep(10); })()]);
 	stop.abort();
 	running.catch(() => {});
 	return seen ?? { error: answer?.errorMessage ?? "nothing sent" };
@@ -101,6 +115,10 @@ for (const model of Object.keys(models)) for (const talk of Object.keys(talks)) 
 	const setting = Object.keys(settings)[n++ % 7]!;
 	const messages = JSON.parse(JSON.stringify(talks[talk]!(models[model])));
 	cases.push(caught({ ...models[model] }, structuredClone(messages), settings[setting], talk !== "hello").then(out => ({ model, talk, setting, messages, ...out })));
+}
+for (const talk of ["media", "bitmap", "fallback", "silent"]) for (const model of ["anthropic/claude-opus-4-8", "loose"]) for (const setting of ["high", "budget"]) {
+	const messages = JSON.parse(JSON.stringify(talks[talk]!(models[model])));
+	cases.push(caught({ ...models[model] }, structuredClone(messages), settings[setting], true).then(out => ({ model, talk, setting, messages, ...out })));
 }
 for (const setting of Object.keys(settings)) for (const model of ["anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-8", "loose"]) {
 	const messages = JSON.parse(JSON.stringify(talks.loop!(models[model])));
