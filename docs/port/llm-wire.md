@@ -451,3 +451,44 @@
 - [ ] WIRE-000 (P2) History is reshaped into alternating user/assistant turns with the embedded prompts for continuation, joined content, historical tool descriptions; old images become `(image omitted from history)`. packages/ai/src/providers/kiro/transform.ts:71
 - [ ] WIRE-000 (P2) Size limits: tool results over 800000 bytes are truncated; the request budget is 850000 bytes per 200k context, older then current results shrink to 25000, else `Kiro request exceeds local limit of N UTF-8 bytes` (a context overflow). packages/ai/src/providers/kiro/transform.ts:77
 - [ ] WIRE-000 (P2) Context tokens come from the context usage percentage and credits are recorded; without token usage the counts stay unknown. packages/ai/src/providers/kiro/stream.ts:350
+
+### Cursor agent
+- [ ] WIRE-000 (P2) One run is a bidirectional Connect/protobuf (`agent.v1`) stream to the Cursor API over HTTP/2, carrying history as content-addressed blobs the server asks for by id. packages/ai/src/providers/cursor.ts:2016
+- [ ] WIRE-000 (P2) Without HTTP/2 (`h2 is not supported`, e.g. a TLS-intercepting proxy) it uses the HTTP/1.1 RunSSE plus BidiAppend transport, remembered for 10 minutes; a transport option can force either. packages/ai/src/providers/cursor.ts:613
+- [ ] WIRE-000 (P2) The server drives tools: read, ls, grep, write, delete, shell (also streaming), diagnostics, MCP calls and resources, and the pi* variants are executed by the host's handlers and answered with typed results, rejections or errors. packages/ai/src/providers/cursor.ts:2241
+- [ ] WIRE-000 (P2) Requests the client does not support are answered `Not implemented by this client`, so the run never hangs. packages/ai/src/providers/cursor.ts:296
+- [ ] WIRE-000 (P2) Server-executed tools show in the transcript as tool calls paired with their results. packages/ai/src/providers/cursor.ts:4082
+- [ ] WIRE-000 (P2) Host tools are advertised as MCP tools; the allowed-tools header and dynamic tools rule tell the server which native tools are bridged. packages/ai/src/providers/cursor.ts:228
+- [ ] WIRE-000 (P2) Caller headers that would override protocol or identity headers are dropped. packages/ai/src/providers/cursor.ts:140
+- [ ] WIRE-000 (P2) Structured errors read `Cursor <NAME>: title: detail` with a status from the code table (401/403/404/413/429, else 503 if retryable or 400); others read `Connect error <code>: <message>`. packages/ai/src/providers/cursor.ts:474
+- [ ] WIRE-000 (P2) Retryable failures retry up to 5 times from 500 ms; unknown model and rejected conversation are told apart. packages/ai/src/providers/cursor.ts:294
+- [ ] WIRE-000 (P2) A run waiting on host tools is parked and resumed with the results on the next step (idle limit 30 minutes). packages/ai/src/providers/cursor.ts:1868
+- [ ] WIRE-000 (P2) Todo updates, turn-ended usage and conversation checkpoints from the server update the todo list, token usage and stored state. packages/ai/src/providers/cursor.ts:4438
+- [ ] WIRE-000 (P2) Max mode and the wire model id are derived from the chosen model and effort. packages/ai/src/providers/cursor.ts:5281
+- [ ] WIRE-000 (P3) pi* tool arguments are mapped onto local tools (path with line ranges, grep skip and limits, shell timeouts) and results report truncation. packages/ai/src/providers/cursor-pi-args.ts:37
+
+### GitLab Duo
+- [ ] WIRE-000 (P2) GitLab Duo exchanges the GitLab token for a direct-access token (cached 25 minutes) and routes the model through cloud.gitlab.com's Anthropic or OpenAI proxy. packages/ai/src/providers/gitlab-duo.ts:18
+- [ ] WIRE-000 (P2) Errors: `Missing GitLab access token. Run /login gitlab-duo or set GITLAB_TOKEN.`, `Unsupported GitLab Duo model: <id>`, missing token or headers in the direct-access response. packages/ai/src/providers/gitlab-duo.ts:104
+- [ ] WIRE-000 (P3) Duo Agent Platform workflows run over a WebSocket: create the workflow, send the goal, answer tool actions with host MCP tools, and map checkpoints to stream events. packages/ai/src/providers/gitlab-duo-workflow.ts:42
+- [ ] WIRE-000 (P3) The root namespace is discovered per account and workspace (or pinned by option/env) and the Duo settings it needs are enabled. packages/ai/src/providers/gitlab-duo-workflow.ts:137
+- [ ] WIRE-000 (P3) Idle 90 s; step-limit restarts up to 4, stall restarts up to 2 then `GitLab Duo Agent stopped making progress (…)`, generic errors retried once. packages/ai/src/providers/gitlab-duo-workflow.ts:72
+- [ ] WIRE-000 (P3) A goal over 1 MiB (soft) or 2000000 bytes (hard) is reported as `prompt is too long: …` so compaction runs. packages/ai/src/providers/gitlab-duo-workflow.ts:125
+- [ ] WIRE-000 (P3) Prompt text is sanitised of the reserved goal/system/truncation tags before it is put into the flow. packages/ai/src/providers/gitlab-duo-workflow.ts:600
+- [ ] WIRE-000 (P3) GITLAB_DUO_WORKFLOW_TRACE writes a protocol trace file. packages/ai/src/providers/gitlab-duo-workflow.ts:36
+
+### Devin
+- [ ] WIRE-000 (P2) Devin chat posts gzip-able Connect protobuf to `/exa.api_server_pb.ApiServerService/GetChatMessage` after GetUserJwt and AssignModel. packages/ai/src/providers/devin.ts:91
+- [ ] WIRE-000 (P2) HTTP and trailer errors are reported with bounded detail (4096 and 2000 characters; HTML bodies summarised); an empty body and empty JWT are errors. packages/ai/src/providers/devin.ts:121
+- [ ] WIRE-000 (P2) Frames are limited to 16 MiB; tool call ids to 40 characters; large histories over 512 KiB have a recovery path. packages/ai/src/providers/devin.ts:120
+- [ ] WIRE-000 (P3) Connect frames are 5-byte prefixed with gzip and end-of-stream flags; error details decode Cursor/Devin error info. packages/ai/src/providers/connect-frame.ts:11
+
+### Antigravity CLI and Apple on-device
+- [ ] WIRE-000 (P2) Antigravity CLI runs Google's `agy` binary as an agent-protocol child; without sign-in it says `Antigravity CLI requires sign-in. Run /login antigravity-cli.`. packages/ai/src/providers/antigravity-cli.ts:81
+- [ ] WIRE-000 (P2) The binary is downloaded from Google's release manifest (checked daily, stall limit 60 s, only Google's HTTPS storage); unsupported platforms are named. packages/ai/src/providers/antigravity-cli/binary.ts:7
+- [ ] WIRE-000 (P2) Credentials are staged into a per-account directory and refreshed with 60 s skew. packages/ai/src/providers/antigravity-cli/credentials.ts:168
+- [ ] WIRE-000 (P2) Host tools are served to the child through a local MCP bridge (protocol 2025-06-18, frames up to 32 MiB, duplicate names rejected); results over 8 KiB are delivered as prompt blocks. packages/ai/src/providers/antigravity-cli/mcp-bridge.ts:40
+- [ ] WIRE-000 (P2) Conversations are resumed from the child's store when the transcript digest matches, else forked or replayed (text capped at 150000); stores older than 14 days are swept. packages/ai/src/providers/antigravity-cli/reconcile.ts:69
+- [ ] WIRE-000 (P2) Timeouts: startup 60 s, tool hold 165 s with late results delivered next turn, cancel 5 s, steer 120 s, idle process stopped after 10 minutes. packages/ai/src/providers/antigravity-cli/host.ts:63
+- [ ] WIRE-000 (P2) Quota and auth notices become 429 `Antigravity CLI rate limited: …` and 401 `Antigravity CLI is not signed in. …`; retry notices printed by the child are not shown as answer text. packages/ai/src/providers/antigravity-cli/acp.ts:30
+- [ ] WIRE-000 (P3) Apple Foundation Models run on device (availability is queried first), label images `image-N`, and report blocked content as content-blocked errors. packages/ai/src/providers/apple-foundation-models.ts:115
