@@ -1,0 +1,487 @@
+/// The `grep` tool: lines that match a regular expression, grouped by file.
+namespace omp.files
+
+const FILES_A_PAGE: u64 = 20
+const MATCHES_IN_MANY: u64 = 10
+const MATCHES_IN_ONE: u64 = 50
+const MATCHES_AT_MOST: u64 = 2000
+/// Bytes of a line shown.
+const GREP_WIDTH: u64 = 512
+const GREP_WINDOW: u64 = 4194304
+const GREP_SECONDS: u64 = 30
+const SECOND: u64 = 1000000000
+
+/// What a search found in one file.
+priv struct FileHits { path: str, matches: Vec<LineMatch> }
+
+priv struct Finds {
+    files: Vec<FileHits> = []
+    binary: Vec<str> = []
+    /// Large files that could not be read.
+    skipped: u64 = 0
+    full: bool = false
+    /// The limit for all matches was reached, so there may be more files.
+    capped: bool = false
+}
+
+priv struct GrepPlan { regex: LineRegex, scan: ScanOptions, gitignore: bool, most: u64, deadline: u64, excluded: Vec<str>, cwd: str }
+
+/// Runs `grep`.
+pub fn grep_files(args: std.json.Value, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front, omp.core.Settings, FileState } {
+    match (try grep_result(args, ctx)) { .Ok(r) => r, .Err(e) => omp.core.ToolResult.error(e.message) }
+}
+
+priv fn skip_of(args: std.json.Value) -> u64 fails { ToolFault } {
+    let v = omp.core.at(args, "skip") ?? return 0
+    if v.is_null() { return 0 }
+    let n = v.as_f64() ?? return fail fault("skip must be a number or null")
+    if n.floor() < 0.0 { fail fault("Skip must be a non-negative number") }
+    n.floor().to_u64()
+}
+
+priv fn grep_result(args: std.json.Value, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front, omp.core.Settings, FileState } fails { ToolFault } {
+    let pattern = omp.core.text_at(args, "pattern") ?? return fail fault("pattern must be a string (was missing)")
+    if pattern.trim().is_empty() { fail fault("Pattern must not be empty") }
+    let skip = skip_of(args)?
+    let scope = grep_scope(omp.core.text_at(args, "path"), ctx.cwd)?
+    let per_file = if scope.grouped { MATCHES_IN_MANY } else { MATCHES_IN_ONE }
+    // One more than shown tells that there is more. Line ranges need every match before them, too.
+    let fetch = per_file + 1
+    for (_, ranges) in scope.ranges { for r in ranges { fetch = std.num.max(fetch, r.last ?? (r.first + per_file)) } }
+    fetch = std.num.min(fetch, GREP_WINDOW)
+    let plan = GrepPlan {
+        regex: LineRegex.compile(pattern, omp.core.flag_at(args, "case") == .Some(false))?, gitignore: omp.core.flag_at(args, "gitignore") ?? true
+        scan: ScanOptions {
+            text: false, multiline: pattern.contains("\n") || pattern.contains("\\n"), width: GREP_WIDTH, cap: fetch
+            before: omp.core.setting_uint("grep.contextBefore", 0), after: omp.core.setting_uint("grep.contextAfter", 0)
+        }
+        most: if scope.ranges.is_empty() { MATCHES_AT_MOST } else { (MATCHES_AT_MOST + per_file) / (per_file + 1) * fetch }
+        deadline: std.sys.Clock.now() + GREP_SECONDS * SECOND, excluded: scope.excluded.clone(), cwd: ctx.cwd.clone()
+    }
+    let found = Finds {}
+    for t in scope.targets { search_files(t, plan, mut found)? }
+    if scope.several { join_same_files(mut found) }
+    if !scope.ranges.is_empty() { keep_ranges(scope, mut found) }
+    let notes: Vec<str> = []
+    if plan.regex.as_text is .Some(why) { notes.push("[Invalid regex (${clean_line(why)}); searched as literal text]") }
+    if !scope.missing.is_empty() { notes.push("Skipped missing paths: ${std.text.join(scope.missing, ", ")}") }
+    let large = if plan.scan.multiline { large_files(scope) } else { "" }
+    if !large.is_empty() {
+        notes.push("Multiline search read only the first 4MB of large files (matches past the 4MB window are not shown; search without a newline in the pattern, or use `read`, for the rest): $large")
+    } else if found.skipped > 0 { notes.push("Skipped ${found.skipped} unreadable large file(s); target them directly with `read`") }
+    let binary: Vec<str> = []
+    for b in found.binary { binary.push(display_path(b, ctx.cwd)) }
+    if !binary.is_empty() { notes.push("Binary files also match (name one as `path` to search it as text): ${first_five(binary)}") }
+    let total = found.files.len()
+    let label = if found.capped { "$total+" } else { "$total" }
+    let from = if scope.grouped { std.num.min(skip, total) } else { 0 }
+    let until = if scope.grouped { std.num.min(from + FILES_A_PAGE, total) } else { total }
+    let details = omp.core.Obj.new()
+    details.text("scopePath", scope.shown)
+    details.text("searchPath", scope.base)
+    details.text("cwd", ctx.cwd)
+    if from == until {
+        details.uint("matchCount", 0)
+        details.uint("fileCount", 0)
+        details.list("files", [])
+        details.flag("truncated", false)
+        if !binary.is_empty() { details.list("binaryMatches", omp.core.texts(binary)) }
+        if !scope.missing.is_empty() { details.list("missingPaths", omp.core.texts(scope.missing)) }
+        let past = scope.grouped && skip > 0 && total > 0
+        let lines: Vec<str> = [if past { "No more results ($label files total; skip=$skip is past the end)" } else {
+            if !large.is_empty() { "No matches in searched content (multiline search limited large files to their first 4MB)" } else { if binary.is_empty() { "No matches found" } else { "No matches in text files" } }
+        }]
+        if plan.gitignore && scope.grouped && !scope.several && !past && ignored_match(scope.targets[0], plan) is .Some(p) {
+            lines.push("Gitignored files match (e.g. ${display_path(p, ctx.cwd)}); pass `gitignore: false` to search them.")
+        }
+        for n in notes { lines.push(n.clone()) }
+        let r = finish_result([omp.core.Block.text(std.text.join(lines, "\n"))], move details, OutputMeta {}, local_root(ctx))
+        r.useless = true
+        return r
+    }
+    let page: Vec<FilePart> = []
+    let hash = page_options(ctx).hash_lines
+    let count: u64 = 0
+    let wide = false
+    let over = false
+    for i in 0..total { if found.files[i].matches.len() > per_file { over = true } }
+    for i in from..until {
+        let f = FileHits { path: found.files[i].path.clone(), matches: found.files[i].matches.clone() }
+        let more = f.matches.len() > per_file
+        f.matches.truncate(per_file)
+        count += f.matches.len()
+        if f.matches.any({ m => m.cut }) { wide = true }
+        page.push(file_part(f, more, hash, scope, ctx))
+    }
+    let paging = if until < total { "Showing files ${from + 1}-$until of $label. Use skip=$until for the next page, or narrow paths/pattern." } else { "" }
+    let (model, display, ends) = if scope.grouped { grouped_parts(page) } else { page[0].alone() }
+    let text = std.text.join(model, "\n")
+    let more: Vec<str> = []
+    for p in page { if p.more { more.push(p.shown.clone()) } }
+    let tail = grep_trailer(paging, notes, more, per_file, scope.grouped)
+    let shown_text = text.clone()
+    let cut: Option<Truncation> = .None
+    let kept = model.len()
+    loop {
+        let room = DEFAULT_MAX_BYTES - std.num.min(tail.len(), DEFAULT_MAX_BYTES)
+        match head_cut(text, room) {
+            .Some((short, how)) => {
+                shown_text = short
+                kept = how.shown_lines
+                cut = .Some(how)
+            },
+            .None => {
+                shown_text = text.clone()
+                kept = model.len()
+                cut = .None
+            },
+        }
+        let still: Vec<str> = []
+        for i in 0..page.len() { if page[i].more && (!scope.grouped || ends[i] <= kept) { still.push(page[i].shown.clone()) } }
+        let next = grep_trailer(paging, notes, still, per_file, scope.grouped)
+        let fits = next.len() <= tail.len()
+        tail = next
+        if fits { break }
+    }
+    if hash { FileState.with(ctx.session_id) { mut s => for p in page { if p.tag is .Some(t) { s.snapshots.record_seen(p.path, t, p.whole) } } } }
+    let names: Vec<str> = []
+    let counts: Vec<std.json.Value> = []
+    for p in page {
+        names.push(p.shown.clone())
+        let o = omp.core.Obj.new()
+        o.text("path", p.shown)
+        o.uint("count", p.count)
+        counts.push(omp.core.Obj.done(move o))
+    }
+    details.uint("matchCount", count)
+    details.uint("fileCount", page.len())
+    details.list("files", omp.core.texts(names))
+    details.list("fileMatches", move counts)
+    details.flag("truncated", until < total || over || found.full || cut is .Some(_) || wide)
+    if !binary.is_empty() { details.list("binaryMatches", omp.core.texts(binary)) }
+    if until < total { details.uint("fileLimitReached", FILES_A_PAGE) }
+    if over { details.uint("perFileLimitReached", per_file) }
+    details.text("displayContent", std.text.join(display, "\n"))
+    if !scope.missing.is_empty() { details.list("missingPaths", omp.core.texts(scope.missing)) }
+    if cut is .Some(how) { details.put("truncation", truncation_json(how, how.total_lines, .Some(shown_text.clone()))) }
+    if wide { details.flag("linesTruncated", true) }
+    let meta = OutputMeta { truncation: cut }
+    if wide { meta.columns = .Some(ColumnCut { max: GREP_WIDTH, bytes: true, base: .None }) }
+    finish_result([omp.core.Block.text("$shown_text$tail")], move details, meta, local_root(ctx))
+}
+
+priv fn grep_trailer(paging: str, notes: Vec<str>, more: Vec<str>, per_file: u64, grouped: bool) -> str {
+    let out = ""
+    if !paging.is_empty() { out.push("\n\n$paging") }
+    if !notes.is_empty() { out.push("\n\n${std.text.join(notes, "\n")}") }
+    if !more.is_empty() {
+        out.push(if grouped { "\n\nMore than $per_file matches in ${first_five(more)}; grep keeps the first $per_file per file when searching several. Search one file alone for up to $MATCHES_IN_ONE." } else {
+            "\n\nMore than $per_file matches; grep keeps the first $per_file in a file. Add a line range (`path:N-M`) or narrow the pattern for the rest."
+        })
+    }
+    out
+}
+
+priv fn first_five(paths: Vec<str>) -> str {
+    let shown = std.text.join(paths[0..std.num.min(paths.len(), 5)].to_vec(), ", ")
+    if paths.len() <= 5 { return shown }
+    let rest = paths.len() - 5
+    "$shown and $rest more ${if rest == 1 { "file" } else { "files" }}"
+}
+
+/// The lines of one file as shown.
+priv struct FilePart {
+    path: str
+    shown: str
+    count: u64
+    /// There are more matches than shown.
+    more: bool
+    tag: Option<str> = .None
+    model: Vec<str> = []
+    display: Vec<str> = []
+    /// Lines shown whole.
+    whole: Vec<u64> = []
+}
+
+/// The file without a folder above it: lines, lines for display, and how many there are.
+priv fn FilePart.alone(p: FilePart) -> (Vec<str>, Vec<str>, Vec<u64>) {
+    let out: Vec<str> = []
+    if p.tag is .Some(t) { out.push("[${p.shown}#$t]") }
+    for l in p.model { out.push(l.clone()) }
+    let ends: Vec<u64> = [out.len()]
+    (out, p.display.clone(), ends)
+}
+
+priv struct Shown { line: u64, text: str, hit: bool, cut: bool = false }
+
+priv fn file_part(f: FileHits, more: bool, hash: bool, scope: GrepScope, ctx: omp.core.ToolContext) -> FilePart needs { std.sys.Fs, std.sys.Env, FileState } {
+    let p = FilePart { path: f.path.clone(), shown: display_path(f.path, ctx.cwd), count: f.matches.len(), more }
+    if hash { p.tag = snapshot_tag(f.path, ctx) }
+    let ranges = scope.ranges_of(f.path)
+    let rows: Vec<Shown> = []
+    for m in f.matches {
+        for c in m.before { rows.push(Shown { line: c.line, text: c.text.clone(), hit: false, cut: looks_cut(c.text) }) }
+        let lines = m.text.split("\n")
+        for i in 0..lines.len() {
+            let n = m.line + i
+            if ranges is .Some(r) && !in_ranges(n, r) { continue }
+            let text = if lines[i].ends_with("\r") { lines[i][0..lines[i].len() - 1].clone() } else { lines[i].clone() }
+            if i == 0 && m.column is .Some(c) { text.push(" [col $c]") }
+            rows.push(Shown { line: n, text, hit: i == 0, cut: m.cut && (i == 0 || i + 1 == lines.len()) })
+        }
+        for c in m.after { rows.push(Shown { line: c.line, text: c.text.clone(), hit: false, cut: looks_cut(c.text) }) }
+    }
+    let width: u64 = 0
+    for r in rows { width = std.num.max(width, "${r.line}".len()) }
+    let last: u64 = 0
+    for r in rows {
+        let text = clean_line(r.text)
+        if last > 0 && r.line > last + 1 {
+            p.model.push("...")
+            p.display.push("${" ".repeat(width + 1)}│...")
+        }
+        let mark = if r.hit { "*" } else { " " }
+        p.model.push("$mark${r.line}${if p.tag is .Some(_) { ":" } else { "|" }}$text")
+        let gutter = if r.hit { "*${r.line}" } else { "${r.line}" }
+        p.display.push("${" ".repeat(width + 1 - gutter.len())}$gutter│$text")
+        last = r.line
+        if !r.cut { p.whole.push(r.line) }
+    }
+    p
+}
+
+priv fn looks_cut(text: str) -> bool { text.ends_with("...") && text.len() >= GREP_WIDTH - 6 }
+
+/// The tag of the whole file, of which the model has not seen a line yet.
+priv fn snapshot_tag(path: str, ctx: omp.core.ToolContext) -> Option<str> needs { std.sys.Fs, FileState } {
+    let info = (try info_at(path)).ok() ?? return .None
+    if info.len > MAX_WHOLE_BYTES { return .None }
+    let raw = (try std.sys.Fs.read(path)).ok() ?? return .None
+    let text = normalize_text((try std.text.from_utf8(raw)).ok() ?? return .None)
+    let tag = ""
+    FileState.with(ctx.session_id) { mut s => tag = s.snapshots.record(path, text, .Some([0])) }
+    .Some(tag)
+}
+
+/// Files under their folders. Also answers after how many lines each file ends.
+priv fn grouped_parts(page: Vec<FilePart>) -> (Vec<str>, Vec<str>, Vec<u64>) {
+    let names: Vec<str> = []
+    for p in page { names.push(p.shown.clone()) }
+    let model: Vec<str> = []
+    let display: Vec<str> = []
+    let ends: Vec<u64> = []
+    for _ in page { ends.push(0) }
+    for l in path_tree(names) {
+        match l {
+            .Folder { depth, name } => {
+                if !model.is_empty() {
+                    model.push("")
+                    display.push("")
+                }
+                model.push("${"#".repeat(depth + 1)} $name/")
+                display.push("${"#".repeat(depth + 1)} $name/")
+            },
+            .File { depth, name, at } => {
+                if !model.is_empty() && depth == 0 {
+                    model.push("")
+                    display.push("")
+                }
+                let tag = match page[at].tag { .Some(t) => "#$t", .None => "" }
+                model.push("${"#".repeat(depth + 1)} $name$tag")
+                display.push("${"#".repeat(depth + 1)} $name$tag")
+                for x in page[at].model { model.push(x.clone()) }
+                for x in page[at].display { display.push(x.clone()) }
+                ends[at] = model.len()
+            },
+        }
+    }
+    (model, display, ends)
+}
+
+/// Adds the matches of a target, in the order of the paths, large files last.
+priv fn search_files(t: Target, plan: GrepPlan, mut found: Finds) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front } fails { ToolFault } {
+    let info = (try info_at(t.base)).ok() ?? return
+    if info.kind == .File {
+        let o = plan.scan.clone()
+        o.text = true
+        let hits = scan_file(t.base, info.len, plan, o)
+        if hits.full { found.full = true }
+        if !hits.matches.is_empty() { found.files.push(FileHits { path: t.base.clone(), matches: move hits.matches }) }
+        return
+    }
+    if info.kind != .Dir { return }
+    let count: u64 = 0
+    let later: Vec<str> = []
+    let binary: Vec<str> = []
+    let end = walk_files(t, plan, plan.gitignore, plan.deadline) { path =>
+        let size = (try entry_at(path)).ok() ?? return true
+        if size.len > GREP_WINDOW {
+            later.push(path.clone())
+            return true
+        }
+        let hits = scan_file(path, size.len, plan, plan.scan)
+        take_hits(path, move hits, plan, mut count, mut binary, mut found)
+    }?
+    if end == .Done {
+        for path in later {
+            let raw = (try first_bytes(path, GREP_WINDOW)).ok()
+            if raw is .None { found.skipped += 1 }
+            let hits = scan_lines(raw ?? continue, plan.regex, plan.scan)
+            if !take_hits(path, move hits, plan, mut count, mut binary, mut found) { break }
+        }
+    }
+    binary.sort()
+    for b in binary { found.binary.push(b.clone()) }
+}
+
+/// Keeps what one file gave. `false` when there are enough matches.
+priv fn take_hits(path: str, move hits: Scanned, plan: GrepPlan, mut count: u64, mut binary: Vec<str>, mut found: Finds) -> bool {
+    if hits.binary { binary.push(path.clone()) }
+    if hits.matches.is_empty() { return true }
+    if hits.full { found.full = true }
+    let room = plan.most - count
+    if hits.matches.len() >= room {
+        hits.matches.truncate(room)
+        found.full = true
+        found.capped = true
+    }
+    count += hits.matches.len()
+    found.files.push(FileHits { path: path.clone(), matches: move hits.matches })
+    count < plan.most
+}
+
+/// Shows `visit` the files of a folder target until it says `false`.
+priv fn walk_files(t: Target, plan: GrepPlan, gitignore: bool, deadline: u64, visit: str -> bool) -> WalkEnd
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front } fails { ToolFault } {
+    let only: Option<Pattern> = if t.glob.trim().is_empty() { .None } else { .Some(file_filter(if t.bare { tool_pattern(t.glob.trim()) } else { path_pattern(t.glob.trim()) })?) }
+    let without = exclusion_below(t.base, plan.excluded, plan.cwd)?
+    let depth: Option<u64> = match only { .Some(p) => p.depth(), .None => .None }
+    let options = WalkOptions { hidden: true, gitignore, depth, deadline, node_modules: t.glob.contains("node_modules") }
+    let end = try walk_tree(t.base, options) { f =>
+        if without is .Some(w) && w.matches(f.path) { return .Pass }
+        if f.kind == .Dir { return if only is .Some(p) && !p.reaches_below(f.path) { .Pass } else { .Enter } }
+        if f.kind != .File || (only is .Some(p) && !p.matches(f.path)) { return .Enter }
+        if visit(std.path.join(t.base, f.path)) { .Enter } else { .Stop }
+    }
+    match end {
+        .Ok(.TimedOut) => fail fault("Grep timed out after ${GREP_SECONDS}s; narrow paths or pattern, or scope with `glob` first"),
+        .Ok(.Interrupted) => fail fault("Operation aborted"),
+        .Ok(e) => e,
+        .Err(e) => fail fault(os_words(e.kind, "scandir", t.base)),
+    }
+}
+
+/// Files a pattern names, and all files of folders it names.
+priv fn file_filter(glob: str) -> Pattern fails { ToolFault } {
+    let own = match (try Pattern.parse(glob)) { .Ok(p) => p, .Err(e) => return fail fault("Invalid glob pattern: ${e.message}") }
+    let base = glob.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base == "**" || base.ends_with("/**") { return own }
+    Pattern.union([own, Pattern.parse("$base/**")?])
+}
+
+priv fn first_bytes(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, most, mut out)?
+    out.view_of().to_vec()
+}
+
+/// Searches a file. One that is named itself is read in parts when it is large; context does not go over their borders.
+priv fn scan_file(path: str, size: u64, plan: GrepPlan, o: ScanOptions) -> Scanned needs { std.sys.Fs } {
+    if size <= GREP_WINDOW { return scan_lines((try std.sys.Fs.read(path)).ok() ?? return Scanned {}, plan.regex, o) }
+    if o.multiline { return scan_lines((try first_bytes(path, GREP_WINDOW)).ok() ?? return Scanned {}, plan.regex, o) }
+    let out = Scanned {}
+    let fd = (try std.sys.Fs.open(path, .Read)).ok() ?? return out
+    defer std.sys.Fs.close_quiet(move fd)
+    let at: u64 = 0
+    let line: u64 = 0
+    let step = GREP_WINDOW * 2
+    while at < size && !out.full {
+        let part = std.bytes.Bytes.new()
+        if (try std.sys.Fs.read_at(fd, at, step, mut part)) is .Err(_) { return out }
+        let bytes: [u8] = part.view_of()
+        if bytes.len == 0 { break }
+        let end = bytes.len
+        if at + end < size { match std.bytes.rfind_byte(bytes, '\n') { .Some(i) => end = i + 1, .None => { step = step * 2; if step > 67108864 { return out }; continue } } }
+        let own = o.clone()
+        own.cap = o.cap - out.matches.len()
+        let hits = scan_lines(bytes[0..end], plan.regex, own)
+        for m in move hits.matches {
+            let moved = m.clone()
+            moved.line += line
+            for i in 0..moved.before.len() { moved.before[i].line += line }
+            for i in 0..moved.after.len() { moved.after[i].line += line }
+            out.matches.push(moved)
+        }
+        out.full = out.matches.len() >= o.cap
+        line += std.bytes.count_byte(bytes[0..end], '\n')
+        at += end
+    }
+    out
+}
+
+/// A match in the files that ignore files leave out.
+priv fn ignored_match(t: Target, plan: GrepPlan) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front } {
+    let out: Option<str> = .None
+    let o = plan.scan.clone()
+    o.cap = 1
+    let _ = try walk_files(t, plan, false, std.sys.Clock.now() + 5 * SECOND) { path =>
+        let size = (try entry_at(path)).ok() ?? return true
+        if size.len <= GREP_WINDOW && !scan_file(path, size.len, plan, o).matches.is_empty() { out = .Some(path.clone()) }
+        out is .None
+    }
+    out
+}
+
+/// Targets may overlap: every line of a file counts once.
+priv fn join_same_files(mut found: Finds) {
+    let index: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    let out: Vec<FileHits> = []
+    for f in found.files {
+        for m in f.matches {
+            let key = "${f.path}\u{0}${m.line}"
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            match (try index.get(f.path)) {
+                .Ok(i) => out[i].matches.push(m.clone()),
+                .Err(_) => {
+                    index.insert(f.path.clone(), out.len())
+                    out.push(FileHits { path: f.path.clone(), matches: [m.clone()] })
+                },
+            }
+        }
+    }
+    found.files = move out
+}
+
+/// Drops matches outside the line ranges of their file.
+priv fn keep_ranges(scope: GrepScope, mut found: Finds) {
+    let out: Vec<FileHits> = []
+    for f in found.files {
+        let ranges = scope.ranges_of(f.path)
+        let kept: Vec<LineMatch> = []
+        for m in f.matches {
+            let own = m.clone()
+            if ranges is .Some(r) {
+                if !in_ranges(m.line, r) { continue }
+                own.before.retain { c => in_ranges(c.line, r) }
+                own.after.retain { c => in_ranges(c.line, r) }
+            }
+            kept.push(own)
+        }
+        if !kept.is_empty() { out.push(FileHits { path: f.path.clone(), matches: kept }) }
+    }
+    found.files = move out
+}
+
+/// The named files beyond the window of a search over several lines.
+priv fn large_files(scope: GrepScope) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for t in scope.targets { if (try info_at(t.base)) is .Ok(s) && s.kind == .File && s.len > GREP_WINDOW { out.push(t.base.clone()) } }
+    std.text.join(out, ", ")
+}
