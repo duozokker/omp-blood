@@ -1,0 +1,51 @@
+# Decisions
+
+Settled by the orchestrator so that no worker has to guess. Reopen one only with evidence, in your report.
+
+| # | Question | Decision |
+|---|---|---|
+| D1 | Toolchain | Blood 0.0.28, `tls.awslc` for every real connection, never the pure Blood TLS for keys. |
+| D2 | Messages and events | `omp.core.Message`, `Event`, `Entry` are upstream's JSON shapes. What only one package reads stays in `carry`. |
+| D3 | Toolsets | Two plain functions per package, `specs(ctx)` and `call(call, ctx)` (plus `risk` where calls differ), with `needs`. One layer in `app/` joins them. No layer around a layer. |
+| D4 | Model catalogue | Upstream's generated `models.json` and `rules.json` are embedded as assets (compressed). The rule resolver is ported, the KDL sources are not needed at run time. |
+| D5 | Prompts | Upstream's `.md` prompt files are copied verbatim to `packages/*/assets/` and rendered by the ported Jinja-style template engine in `omp.util`. |
+| D6 | JavaScript extensions, hooks, custom tools and commands in TS/JS | They run in the user's own `bun` (else `node`) as a child process: one host script in `packages/ext/assets/` offers upstream's `ExtensionAPI` and speaks JSON lines with the port. Without either program a clear message names the extension that was not loaded. |
+| D7 | `eval` | Python cells run in the user's `python3` with upstream's runner script as an asset. JavaScript cells run in `bun` or `node` the same way. |
+| D8 | Tree-sitter | Blood's `tree_sitter` package. A language without a grammar there answers "not ported yet: <language> grammar". |
+| D9 | SQLite | `bsqlite`. A database file of upstream that it cannot open is never changed; the port says so and keeps its own file beside it. |
+| D10 | Bash engine | The engine is ported (`omp.shell`), builtin utilities included. Until a construct works in it, the tool falls back to the system `bash` for that command; the fallback is a setting-free, silent detail like upstream's own. |
+| D11 | TUI | Blood's `terminal` package for raw mode, input and size; layout, components and painting are ours after upstream's look. Colours come from upstream's theme files. |
+| D12 | Desktop control, voice, local tiny models | Linux first. What needs an outside program or a model download says so by name. |
+| D13 | Session files | Byte-compatible with upstream: a session written here opens there and the other way round. |
+| D14 | OAuth clients | As upstream has them, client ids included. |
+| D15 | Error texts | Upstream's words. Own words only where upstream shows a JavaScript stack or a Bun message. |
+| D16 | Concurrency inside a turn | Never `fork` a block that calls services inside a turn; use `omp.core.beside`. |
+
+## Packages
+
+| Package | Folder | Owns | Lists |
+|---|---|---|---|
+| `omp.core` | `packages/core` | contracts, JSON helpers, folders | |
+| `omp.util` | `packages/util` | template engine, frontmatter, KDL, glob, ANSI width/wrap/truncate, sanitizing, durations, ids, logger, time texts | CLI |
+| `omp.config` | `packages/config` | settings schema, `config.yml`, overlays, project settings, keybindings file, secrets obfuscation, `omp config` | EXT |
+| `omp.catalog` | `packages/catalog` | models, rules, discovery, `models.yml`, roles, model patterns, thinking levels, prices | CAT |
+| `omp.llm` | `packages/llm` | `Llm` layer, wires, retries, stream repair, schema normalizing | WIRE |
+| `omp.auth` | `packages/auth` | credential store, env keys, OAuth flows, account usage, broker, gateway | AUTH |
+| `omp.agent` | `packages/agent` | agent loop, retries and fallbacks, compaction, steering, TTSR, advisor, goals, prewalk | AGENT |
+| `omp.prompt` | `packages/prompt` | system prompt, context files, skills, rules, slash command files, discovery of other tools' project files | AGENT, EXT |
+| `omp.session` | `packages/session` | session files, tree, listing, blobs, artifacts, history, `agent.db`, export, import, gc, stats | SESS |
+| `omp.files` | `packages/files` | read, write, edit, grep, glob, ast tools, archives, documents, internal URLs, approval rules of paths | FILE |
+| `omp.shell` | `packages/shell` | bash engine, builtin utilities, PTY, background jobs, `bash` tool, output minimizer | SHELL |
+| `omp.code` | `packages/code` | lsp, debug, eval, security scan | CODE |
+| `omp.web` | `packages/web` | web search, fetch and reader, sites, browser, computer, media, github tool | WEB |
+| `omp.voice` | `packages/voice` | tts, stt, live | WEB |
+| `omp.mcp` | `packages/mcp` | MCP client, config, OAuth, `omp mcp` | EXT |
+| `omp.ext` | `packages/ext` | extension host, hooks, custom tools and commands, plugins, marketplace | EXT |
+| `omp.tasks` | `packages/tasks` | task, wait, todo, ask, resolve, checkpoint, irc, async jobs, plan mode, vibe, autoresearch, worktrees | TASK |
+| `omp.git` | `packages/git` | git and jj access, `omp commit`, review helpers | TASK |
+| `omp.memory` | `packages/memory` | retain, recall, reflect, learn, skills management, backends | MEM |
+| `omp.tui` | `packages/tui` | terminal driver, keys, layout, painting, text, markdown, images, theme, editor, lists | TUI |
+| `omp.ui` | `packages/ui` | the interactive program: transcript, composer, tool renderers, overlays, slash commands, settings screen | APP |
+| `omp.modes` | `packages/modes` | print, json, rpc, rpc-ui, acp, collab | CLI |
+| `omp.cli` | `packages/cli` | arguments, help, subcommands, completions, update | CLI |
+| `omp` | `app` | wiring only, orchestrator | |
