@@ -45,7 +45,8 @@ name. Every function that signals has a test for id 0 that sends nothing.
 - Own only the paths your brief names. Need a change elsewhere? Report it.
 - No stubs that pretend to work. An unported feature answers "not ported yet: <feature>" and its row stays open. Tick a box only
   with a test or a recorded run that proves it.
-- Tests use temp dirs and fake servers.
+- Tests use temp dirs and fake servers. Scripts that produce expected values from upstream (`.ts`, `.py`) live in `$S/oracles/<package>/`,
+  never in the repo; the repo keeps their JSON output in `testdata/`. The merge script refuses anything else.
 - No personal data, machine names, account names or local paths in committed files, except in this file's pinned inputs.
 - Small commits on your own branch, author as configured in the repo, message ends with
   `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>` (Claude workers only). Never push. The orchestrator integrates.
