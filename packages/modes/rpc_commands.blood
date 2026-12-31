@@ -1,0 +1,324 @@
+/// The commands of RPC mode besides `prompt`: what the protocol answers itself, and the checks before the session is asked.
+namespace omp.modes
+
+/// Commands the session answers. Anything else is unknown.
+priv const KNOWN: [str; 63] = [
+    "new_session", "clear_context", "open_session", "switch_session", "branch", "fork", "navigate_tree", "abort_branch_summary", "set_label"
+    "get_state", "set_fast_mode", "set_slow_mode", "goal", "get_available_commands", "get_entries", "get_tree", "set_todos", "set_subagent_subscription"
+    "get_subagents", "get_subagent_messages", "cancel_subagent", "steer_subagent", "live_start", "live_connect", "live_stop", "live_mute"
+    "dictation_start", "dictation_stop", "set_model", "cycle_model", "get_available_models", "get_model_picker", "set_thinking_level"
+    "cycle_thinking_level", "get_available_thinking_levels", "compact", "set_auto_compaction", "set_cache_warming", "set_auto_retry", "abort_retry"
+    "bash", "abort_bash", "get_session_stats", "get_context_breakdown", "get_session_lease", "export_html", "get_branch_messages"
+    "get_last_assistant_text", "set_session_name", "handoff", "get_messages", "get_messages_page", "get_login_providers", "login"
+    "get_logout_accounts", "logout", "predict_word", "predict_word_feedback", "btw", "btw_cancel", "get_btw_history", "resume", "abort_and_deliver_queue"
+]
+
+/// Commands after which the client talks to another conversation.
+priv fn changes_session(kind: str) -> bool {
+    ["clear_context", "new_session", "switch_session", "branch", "fork", "open_session"].any({ k => k == kind })
+}
+
+priv fn one(key: str, move value: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.put(key, move value)
+    omp.core.Obj.done(move o)
+}
+
+priv fn has_text(args: std.json.Value, key: str) -> bool { omp.core.text_at(args, key) is .Some(_) }
+priv fn given(args: std.json.Value, key: str) -> bool { omp.core.at(args, key) is .Some(_) }
+
+priv fn set_ask_dialog(l: RpcLink, args: std.json.Value) -> std.json.Value {
+    let on = omp.core.flag_at(args, "enabled") ?? false
+    std.sync.Shared.with_mutex(l.desk) { mut d => d.ask_dialogs = on }
+    one("enabled", .Bool(on))
+}
+
+/// Carries out a command and answers its `data`.
+priv fn command(l: RpcLink, c: Command, kind: str) -> std.json.Value
+    needs { Host, omp.core.Front, omp.core.Session, omp.core.Settings, std.sys.Clock } fails { HostError }
+{
+    let args = c.body
+    match kind {
+        "negotiate_protocol" => {
+            if omp.core.uint_at(args, "protocolVersion") != .Some(2) {
+                fail refused("Unsupported RPC protocol version: ${(omp.core.at(args, "protocolVersion") ?? std.json.Value.Str("undefined")).encode().replace("\"", "")}")
+            }
+            std.sync.Shared.with_mutex(l.desk) { mut d => d.whole_frames = true }
+            one("protocolVersion", std.json.Value.from_u64(2))
+        },
+        "steer" | "follow_up" => {
+            if is_current(l, c.seq) {
+                if admit(args, kind)? is .Turn { messages } && is_current(l, c.seq) {
+                    l.push(Queued { typed: omp.core.text_or(args, "message", ""), messages: messages.clone() }, kind == "follow_up")
+                }
+            }
+            .Null
+        },
+        "remove_queued_message" => remove_queued(l, args)?,
+        "promote_queued_message" => {
+            let .Some(text) = omp.core.text_at(args, "message") else { fail refused("message must be a string") }
+            one("promoted", .Bool(promote(l, text)))
+        },
+        "abort" => {
+            abort(l, true)
+            .Null
+        },
+        "abort_and_restore_queue" => restore_queue(l),
+        "abort_and_deliver_queue" => {
+            let live = is_current(l, c.seq) && std.sync.Shared.with_mutex(l.desk) { mut d => d.running && !(d.steering.is_empty() && d.follow_up.is_empty()) }
+            if live { abort(l, false) }
+            one("aborted", .Bool(live))
+        },
+        "resume" => {
+            if !is_current(l, c.seq) || is_running(l) { return .Null }
+            // The host answers what to go on with, or refuses.
+            let _ = Host.call(kind, args)?
+            std.sync.Shared.with_mutex(l.desk) { mut d => if !d.running { begin(mut d, []) } }
+            let _ = l.bell.try_send(true)
+            .Null
+        },
+        "set_event_filter" => std.sync.Shared.with_mutex(l.desk) { mut d => try d.feed.choose(args) }?,
+        "set_ask_dialog" => set_ask_dialog(l, args),
+        "set_host_tools" => {
+            let tools = host_tools(args)?
+            let names: Vec<str> = []
+            for t in tools { names.push(t.name.clone()) }
+            // The host sees to it that no name is taken, then reads `link.tools()`.
+            let before = l.tools()
+            std.sync.Shared.with_mutex(l.desk) { mut d => d.tools = tools.clone() }
+            if (try Host.call(kind, args)) is .Err(why) {
+                std.sync.Shared.with_mutex(l.desk) { mut d => d.tools = before.clone() }
+                fail why
+            }
+            one("toolNames", omp.core.list(omp.core.texts(names)))
+        },
+        "set_host_uri_schemes" => {
+            let schemes = host_schemes(args)?
+            let names: Vec<str> = []
+            for s in schemes { names.push(s.scheme.clone()) }
+            std.sync.Shared.with_mutex(l.desk) { mut d => d.schemes = schemes.clone() }
+            one("schemes", omp.core.list(omp.core.texts(names)))
+        },
+        "set_steering_mode" => keep_setting("steeringMode", args),
+        "set_follow_up_mode" => keep_setting("followUpMode", args),
+        "set_interrupt_mode" => keep_setting("interruptMode", args),
+        "get_messages" => {
+            let all: Vec<std.json.Value> = []
+            for m in omp.core.Session.messages() { all.push(m.to_json()) }
+            one("messages", omp.core.list(move all))
+        },
+        "get_messages_page" => {
+            if Host.compacts() || is_running(l) {
+                fail HostError { message: "Cannot page messages while the session is changing", code: "session_busy" }
+            }
+            let all = omp.core.Session.messages()
+            let branch = omp.core.Session.branch()
+            let leaf: Option<str> = if branch.is_empty() { .None } else { .Some(branch[branch.len() - 1].id.clone()) }
+            message_page(all, PageOf { session: omp.core.Session.id(), leaf, count: all.len() }, args)?
+        },
+        "get_state" => state(l, Host.call(kind, args)?),
+        _ => {
+            if !KNOWN.any({ k => k == kind }) { fail refused("Unknown command: $kind") }
+            check(args, kind)?
+            if changes_session(kind) || kind == "navigate_tree" { change(l, c, kind)? } else { Host.call(kind, args)? }
+        },
+    }
+}
+
+/// A queue mode holds for this session only.
+priv fn keep_setting(key: str, args: std.json.Value) -> std.json.Value needs { omp.core.Settings } {
+    let _ = omp.core.Settings.put(key, omp.core.at(args, "mode") ?? .Null, false)
+    .Null
+}
+
+/// What is wrong with the arguments, in upstream's words.
+priv fn check(args: std.json.Value, kind: str) fails { HostError } {
+    let level = omp.core.text_or(args, "level", "undefined")
+    if kind == "set_subagent_subscription" && !["off", "progress", "events"].any({ v => v == level }) { fail refused("Invalid subagent subscription level: $level") }
+    let mode = omp.core.text_or(args, "mode", "undefined")
+    if kind == "set_cache_warming" && !["off", "streaming", "idle"].any({ v => v == mode }) { fail refused("Invalid cache warming mode: $mode") }
+    let why = match kind {
+        "navigate_tree" if !has_text(args, "entryId") => "entryId must be a string",
+        "set_label" if !has_text(args, "entryId") => "entryId must be a string",
+        "set_label" if given(args, "label") && !has_text(args, "label") => "label must be a string",
+        "switch_session" if given(args, "sessionPath") && given(args, "sessionId") => "Give sessionPath or sessionId, not both",
+        "switch_session" if !given(args, "sessionPath") && !given(args, "sessionId") => "sessionPath or sessionId is required",
+        "switch_session" | "open_session" if given(args, "provider") != given(args, "modelId") => "provider and modelId must be given together",
+        "set_slow_mode" if omp.core.flag_at(args, "enabled") is .None => "set_slow_mode requires boolean enabled",
+        "live_connect" if omp.core.text_or(args, "sdpOffer", "").trim().is_empty() => "live_connect requires a non-empty sdpOffer",
+        "get_subagent_messages" if given(args, "fromByte") && !(omp.core.at(args, "fromByte") ?? .Null).is_number() => "fromByte must be a finite number",
+        "cancel_subagent" | "steer_subagent" if omp.core.text_or(args, "subagentId", "").is_empty() => "`subagentId` must be a non-empty string.",
+        "steer_subagent" if omp.core.text_or(args, "message", "").trim().is_empty() => "`message` is required for steer_subagent.",
+        "get_model_picker" if given(args, "limit") && (omp.core.uint_at(args, "limit") ?? 0) < 1 => "`limit` must be a positive integer.",
+        "bash" if given(args, "excludeFromContext") && omp.core.flag_at(args, "excludeFromContext") is .None => "excludeFromContext must be a boolean",
+        "get_session_lease" if !is_texts(args, "sessionIds") => "sessionIds must be an array of strings",
+        "set_session_name" if omp.core.text_or(args, "name", "").trim().is_empty() => "Session name cannot be empty",
+        "handoff" if omp.core.flag_at(args, "local") == .Some(true) && !omp.core.text_or(args, "customInstructions", "").is_empty() => "Local handoff does not take custom instructions",
+        "get_logout_accounts" if !has_text(args, "providerId") => "providerId must be a string",
+        "logout" if !has_text(args, "providerId") || omp.core.uint_at(args, "credentialId") is .None => "providerId must be a string and credentialId an integer",
+        "predict_word_feedback" if !has_text(args, "suggestion") || omp.core.flag_at(args, "accepted") is .None => "suggestion must be a string and accepted a boolean",
+        _ => return,
+    }
+    fail refused(why)
+}
+
+priv fn is_texts(args: std.json.Value, key: str) -> bool {
+    let list = omp.core.at(args, key) ?? .Null
+    list.is_array() && !omp.core.items_at(args, key).any({ v => !v.is_str() })
+}
+
+/// A command that puts another conversation, or another place in it, under the client.
+priv fn change(l: RpcLink, c: Command, kind: str) -> std.json.Value needs { Host } fails { HostError } {
+    let what = match kind { "clear_context" => "clear the context", "fork" => "fork the session", "navigate_tree" => "navigate the session tree", _ => "" }
+    let busy = std.sync.Shared.with_mutex(l.desk) { mut d => d.running }
+    if !what.is_empty() && (busy || Host.compacts()) {
+        fail HostError { message: "Cannot $what while session maintenance or user work is still running", code: "session_busy" }
+    }
+    std.sync.Shared.with_mutex(l.desk) { mut d => d.holds += 1 }
+    let done = try Host.call(kind, c.body)
+    let went = done is .Ok(v) && omp.core.flag_at(v, "cancelled") != .Some(true)
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        d.holds -= 1
+        if !went || kind == "navigate_tree" { return }
+        // What was typed before belongs to the old conversation. A branch leaves the running turn alone.
+        if c.seq > d.valid { d.valid = c.seq }
+        if kind != "branch" && kind != "fork" { abort_open(mut d, false) }
+    }
+    if went && kind != "navigate_tree" && kind != "clear_context" { l.commands_changed() }
+    done?
+}
+
+/// Stops the running turn for good; the host calls it once a session change is certain, and before it compacts.
+pub fn RpcLink.end_turn(l: RpcLink) needs { std.sys.Clock } { abort(l, true) }
+
+/// The host's state with what the protocol knows itself.
+priv fn state(l: RpcLink, host: std.json.Value) -> std.json.Value needs { Host, omp.core.Session, omp.core.Settings } {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(host) { k, v => o.put(k, v.clone()) }
+    let waits = Host.waits()
+    let (running, busy, steering, follow_up): (bool, bool, Vec<str>, Vec<str>) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        // A client that was told the session is busy is also told when it is not.
+        if is_busy(d) || waits { d.active = true }
+        (d.running, is_busy(d), chips(d.steering), chips(d.follow_up))
+    }
+    o.flag("isStreaming", running)
+    o.flag("isCompacting", Host.compacts())
+    o.text("steeringMode", omp.core.setting_text("steeringMode", "one-at-a-time"))
+    o.text("followUpMode", omp.core.setting_text("followUpMode", "one-at-a-time"))
+    o.text("interruptMode", omp.core.setting_text("interruptMode", "immediate"))
+    if !omp.core.Session.file().is_empty() { o.text("sessionFile", omp.core.Session.file()) }
+    o.text("sessionId", omp.core.Session.id())
+    o.uint("queuedMessageCount", steering.len() + follow_up.len())
+    o.flag("hasPendingAsyncWork", waits)
+    o.flag("isSettled", !busy && !waits)
+    let queued = omp.core.Obj.new()
+    queued.list("steering", omp.core.texts(steering))
+    queued.list("followUp", omp.core.texts(follow_up))
+    queued.uint("liveSteered", 0)
+    o.put("queuedMessages", omp.core.Obj.done(move queued))
+    o.uint("messageCount", omp.core.Session.messages().len())
+    omp.core.Obj.done(move o)
+}
+
+// The queues.
+
+/// Where a user's message waits: by what was typed, else by what the queue shows.
+priv fn find_queued(list: Vec<Queued>, text: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i].by_user && list[i].typed == text { return .Some(i) } }
+    for i in 0..list.len() { if list[i].by_user && chip(list[i]) == text { return .Some(i) } }
+    .None
+}
+
+priv fn largest_frame(d: Desk) -> u64 { if d.whole_frames { WHOLE_MAX } else { FRAME_MAX - 1 } }
+
+priv fn remove_queued(l: RpcLink, args: std.json.Value) -> std.json.Value fails { HostError } {
+    let .Some(text) = omp.core.text_at(args, "message") else { fail refused("message must be a string") }
+    let queue = omp.core.text_or(args, "queue", "")
+    if queue != "steering" && queue != "followUp" { fail refused(r#"queue must be "steering" or "followUp""#) }
+    let (gone, frames, most): (Option<Queued>, Vec<std.json.Value>, u64) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let found = if queue == "steering" { find_queued(d.steering, text) } else { find_queued(d.follow_up, text) }
+        let .Some(i) = found else { return (.None, [], 0) }
+        let gone = (if queue == "steering" { try d.steering.remove(i) } else { try d.follow_up.remove(i) }).ok()
+        abort_open(mut d, true)
+        (gone, queue_frames(mut d), largest_frame(d))
+    }
+    send_all(l, frames)
+    let o = omp.core.Obj.new()
+    o.flag("removed", gone is .Some(_))
+    if gone is .Some(q) {
+        let images = images_of(q)
+        if !images.is_empty() {
+            let list = omp.core.list(move images)
+            // Room for the rest of the answer.
+            if json_line(list).len() + 1024 <= most { o.put("images", move list) } else { o.flag("imagesDropped", true) }
+        }
+    }
+    omp.core.Obj.done(move o)
+}
+
+priv fn promote(l: RpcLink, text: str) -> bool {
+    let (moved, frames): (bool, Vec<std.json.Value>) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let .Some(i) = find_queued(d.follow_up, text) else { return (false, []) }
+        let .Ok(q) = try d.follow_up.remove(i) else { return (false, []) }
+        d.steering.push(q)
+        d.held = false
+        (true, queue_frames(mut d))
+    }
+    send_all(l, frames)
+    let _ = l.bell.try_send(true)
+    moved
+}
+
+/// Takes the queued messages back before it stops the turn, so that nothing runs them.
+priv fn restore_queue(l: RpcLink) -> std.json.Value needs { omp.core.Session, std.sys.Clock } {
+    let (steering, follow_up, frames, most): (Vec<Queued>, Vec<Queued>, Vec<std.json.Value>, u64) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let steering = std.mem.take(mut d.steering)
+        let follow_up = std.mem.take(mut d.follow_up)
+        abort_open(mut d, true)
+        (steering, follow_up, queue_frames(mut d), largest_frame(d))
+    }
+    send_all(l, frames)
+    abort(l, true)
+    // What the agent or an extension queued is no draft of the user's: it stays in the conversation.
+    for q in steering { if !q.by_user { for m in q.messages { let _ = omp.core.append_message(m) } } }
+    for q in follow_up { if !q.by_user { for m in q.messages { let _ = omp.core.append_message(m) } } }
+    fitted(steering, follow_up, most)
+}
+
+priv fn restored(steering: Vec<std.json.Value>, follow_up: Vec<std.json.Value>, dropped: bool, cut: bool) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.list("steering", steering.clone())
+    o.list("followUp", follow_up.clone())
+    if dropped { o.flag("imagesDropped", true) }
+    if cut { o.flag("truncated", true) }
+    omp.core.Obj.done(move o)
+}
+
+/// Both queues in at most `most` bytes: first without images, then without the newest entries.
+priv fn fitted(steering: Vec<Queued>, follow_up: Vec<Queued>, most: u64) -> std.json.Value {
+    let room = if most > 1024 { most - 1024 } else { 0 }
+    for images in [true, false] {
+        let a: Vec<std.json.Value> = []
+        let b: Vec<std.json.Value> = []
+        for q in steering { if q.by_user { a.push(draft(q, images)) } }
+        for q in follow_up { if q.by_user { b.push(draft(q, images)) } }
+        let had_images = !images && (steering.any({ q => !images_of(q).is_empty() }) || follow_up.any({ q => !images_of(q).is_empty() }))
+        let all = restored(a, b, had_images, false)
+        if json_line(all).len() <= room { return all }
+        if images { continue }
+        let kept_a: Vec<std.json.Value> = []
+        let kept_b: Vec<std.json.Value> = []
+        let size: u64 = 0
+        for v in a {
+            size += json_line(v).len() + 1
+            if size > room { return restored(kept_a, kept_b, had_images, true) }
+            kept_a.push(v.clone())
+        }
+        for v in b {
+            size += json_line(v).len() + 1
+            if size > room { return restored(kept_a, kept_b, had_images, true) }
+            kept_b.push(v.clone())
+        }
+    }
+    restored([], [], false, true)
+}
