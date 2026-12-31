@@ -570,23 +570,23 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Images, embeddings and rerank
 - [ ] WIRE-429 (P2) Image generation dispatches by model API (openai-images, openrouter-images, google-generative-ai, Responses/Codex hosted, antigravity); others say `Image generation does not support model API <api>`. packages/ai/src/images/index.ts:49
-- [ ] WIRE-430 (P2) OpenAI-style images post to `/images/generations` or `/images/edits` with b64 replies, size/aspect handling per backend, edit image limits (xAI 3, Stencil 5), falling back on 404. packages/ai/src/images/openai-images.ts:29
+- [x] WIRE-430 (P2) OpenAI-style images post to `/images/generations` or `/images/edits` with b64 replies, size/aspect handling per backend, edit image limits (xAI 3, Stencil 5), falling back on 404. packages/ai/src/images/openai-images.ts:29
 - [ ] WIRE-431 (P2) Hosted image generation needs a carrier model (`Hosted image generation requires an explicit carrier model`) and streams the image tool result. packages/ai/src/images/openai-hosted.ts:170
-- [ ] WIRE-432 (P2) OpenRouter images post to `<base>/images`; a model without base URL is an error. packages/ai/src/images/openrouter-images.ts:5
-- [ ] WIRE-433 (P2) Gemini images come from generateContent; malformed JSON is an error. packages/ai/src/images/google-generative-ai.ts:18
-- [ ] WIRE-434 (P2) Downloaded image URLs must succeed and be an image type, else `Image download failed (<status>)` or `Image URL returned unsupported content type`. packages/ai/src/images/shared.ts:145
-- [ ] WIRE-435 (P2) Embeddings post model, input, encoding_format, dimensions, user to `<base>/embeddings`, decode float or base64 vectors and usage; bad shape is `… embeddings response is malformed`. packages/ai/src/embeddings/openai-embeddings.ts:87
-- [ ] WIRE-436 (P2) Rerank posts model, query, documents, top_n, return_documents to `<base>/rerank`. packages/ai/src/rerank/openrouter-rerank.ts:87
+- [x] WIRE-432 (P2) OpenRouter images post to `<base>/images`; a model without base URL is an error. packages/ai/src/images/openrouter-images.ts:5
+- [x] WIRE-433 (P2) Gemini images come from generateContent; malformed JSON is an error. packages/ai/src/images/google-generative-ai.ts:18
+- [x] WIRE-434 (P2) Downloaded image URLs must succeed and be an image type, else `Image download failed (<status>)` or `Image URL returned unsupported content type`. packages/ai/src/images/shared.ts:145
+- [x] WIRE-435 (P2) Embeddings post model, input, encoding_format, dimensions, user to `<base>/embeddings`, decode float or base64 vectors and usage; bad shape is `… embeddings response is malformed`. packages/ai/src/embeddings/openai-embeddings.ts:87
+- [x] WIRE-436 (P2) Rerank posts model, query, documents, top_n, return_documents to `<base>/rerank`. packages/ai/src/rerank/openrouter-rerank.ts:87
 - [ ] WIRE-437 (P3) Antigravity images run the CLI agent with its image prompts; no image is `<provider>/<model> returned no image`. packages/ai/src/images/antigravity-cli.ts:41
 
 ### Speech, transcription and video
 - [ ] WIRE-438 (P2) Speech APIs are xai-tts, openai-speech and xiaomi-tts; requests time out after 60 s (150 s Stencil) and error bodies without status count as 502. packages/ai/src/speech/transport.ts:10
-- [ ] WIRE-439 (P2) openai-speech posts `/audio/speech` and rejects sampleRate and bitRate. packages/ai/src/speech/openai-speech.ts:12
-- [ ] WIRE-440 (P2) xai-tts posts `/tts`, voice `eve`, language auto, 24000 Hz, 128000 bps, at most 60000 characters, mp3/wav/pcm, no instructions. packages/ai/src/speech/xai-tts.ts:11
-- [ ] WIRE-441 (P2) Transcription posts audio to `/audio/transcriptions` and decodes text, usage and seconds; other APIs are refused. packages/ai/src/transcription/openai-transcriptions.ts:78
-- [ ] WIRE-442 (P2) xai-stt posts `/stt` and rejects prompt, temperature and segment timestamps with named errors. packages/ai/src/transcription/xai-stt.ts:36
-- [ ] WIRE-443 (P3) xiaomi-tts speaks over `/chat/completions`, rejects rate and speed options, and a reply without audio is an error. packages/ai/src/speech/xiaomi-tts.ts:27
-- [ ] WIRE-444 (P3) Video generation submits to `/videos`, polls `/videos/<id>` and downloads `/videos/<id>/content`; no body is an error. packages/ai/src/video/openrouter-video.ts:164
+- [x] WIRE-439 (P2) openai-speech posts `/audio/speech` and rejects sampleRate and bitRate. packages/ai/src/speech/openai-speech.ts:12
+- [x] WIRE-440 (P2) xai-tts posts `/tts`, voice `eve`, language auto, 24000 Hz, 128000 bps, at most 60000 characters, mp3/wav/pcm, no instructions. packages/ai/src/speech/xai-tts.ts:11
+- [x] WIRE-441 (P2) Transcription posts audio to `/audio/transcriptions` and decodes text, usage and seconds; other APIs are refused. packages/ai/src/transcription/openai-transcriptions.ts:78
+- [x] WIRE-442 (P2) xai-stt posts `/stt` and rejects prompt, temperature and segment timestamps with named errors. packages/ai/src/transcription/xai-stt.ts:36
+- [x] WIRE-443 (P3) xiaomi-tts speaks over `/chat/completions`, rejects rate and speed options, and a reply without audio is an error. packages/ai/src/speech/xiaomi-tts.ts:27
+- [x] WIRE-444 (P3) Video generation submits to `/videos`, polls `/videos/<id>` and downloads `/videos/<id>/content`; no body is an error. packages/ai/src/video/openrouter-video.ts:164
 
 ### Judgment backends
 - [ ] WIRE-445 (P2) Judgments can run on a chat model: the state and question are rendered as a text prompt (max 4096 tokens) and the reply is parsed to one of the labels. packages/ai/src/judgment/chat.ts:28
