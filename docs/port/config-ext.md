@@ -1053,18 +1053,18 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Skills
 
-- [ ] EXT-855 (P1) A skill is `<dir>/<name>/SKILL.md` (one level, symlinks followed, dot entries skipped) with frontmatter `name` (default dir name), `description`, `hide`, `disable-model-invocation`, `enabled`. packages/coding-agent/src/discovery/helpers.ts:330
-- [ ] EXT-856 (P1) Native skills come from `.omp/skills` in every ancestor up to repo root and `<agentDir>/skills`; without `description` they are skipped. packages/coding-agent/src/discovery/builtin.ts:310
+- [x] EXT-855 (P1) A skill is `<dir>/<name>/SKILL.md` (one level, symlinks followed, dot entries skipped) with frontmatter `name` (default dir name), `description`, `hide`, `disable-model-invocation`, `enabled`. packages/coding-agent/src/discovery/helpers.ts:330
+- [x] EXT-856 (P1) Native skills come from `.omp/skills` in every ancestor up to repo root and `<agentDir>/skills`; without `description` they are skipped. packages/coding-agent/src/discovery/builtin.ts:310
 - [ ] EXT-857 (P1) The system prompt lists non-hidden skills as `- name: description` (description collapsed to one line, never cut) under `Matching skill → MUST read skill://<name> first.`. packages/coding-agent/src/extensibility/skill-descriptions.ts:549
 - [ ] EXT-858 (P1) `/skill:<name> args` injects the SKILL.md body without frontmatter using `prompts/skills/user-invocation.md` (body, baseDir, userArgs). packages/coding-agent/src/extensibility/skills.ts:1060
-- [ ] EXT-859 (P2) `/skill:` tokens are also recognised mid-message, not inside other slash commands or `!`/`$` execution drafts. packages/coding-agent/src/extensibility/skill-tokens.ts:8
+- [x] EXT-859 (P2) `/skill:` tokens are also recognised mid-message, not inside other slash commands or `!`/`$` execution drafts. packages/coding-agent/src/extensibility/skill-tokens.ts:8
 - [ ] EXT-860 (P2) `skills.enableSkillCommands=false` removes the `/skill:` commands. packages/coding-agent/src/extensibility/settings.ts:52
-- [ ] EXT-861 (P2) Same file reached twice (realpath) loads once; same name and identical body loads once; differing body is renamed `<plugin-or-provider>/<name>` (`~2`…) with warning `name collision: … available as "…"`. packages/coding-agent/src/extensibility/skills.ts:100
+- [x] EXT-861 (P2) Same file reached twice (realpath) loads once; same name and identical body loads once; differing body is renamed `<plugin-or-provider>/<name>` (`~2`…) with warning `name collision: … available as "…"`. packages/coding-agent/src/extensibility/skills.ts:100
 - [ ] EXT-862 (P2) Registry-installed (skillshare) and `skills.customDirectories` skills take the bare name over others, which are renamed. packages/coding-agent/src/extensibility/skills.ts:140
-- [ ] EXT-863 (P2) `skills.includeSkills`/`ignoredSkills` are name globs; `manualSkills` hides matches from the model but keeps `skill://` and `/skill:`. packages/coding-agent/src/extensibility/skills.ts:330
-- [ ] EXT-864 (P2) Names containing a path separator are skipped with a warning. packages/coding-agent/src/discovery/helpers.ts:360
-- [ ] EXT-865 (P2) Explicit skill paths must exist and be a dir or `SKILL.md`: `Skill path does not exist`, `Skill file must be named SKILL.md`. packages/coding-agent/src/extensibility/skills.ts:260
-- [ ] EXT-866 (P2) Managed (auto-learn) skills in `<agentDir>/managed-skills` have lowest priority and never override an authored name; their descriptions are sanitised. packages/coding-agent/src/extensibility/skills.ts:470
+- [x] EXT-863 (P2) `skills.includeSkills`/`ignoredSkills` are name globs; `manualSkills` hides matches from the model but keeps `skill://` and `/skill:`. packages/coding-agent/src/extensibility/skills.ts:330
+- [x] EXT-864 (P2) Names containing a path separator are skipped with a warning. packages/coding-agent/src/discovery/helpers.ts:360
+- [x] EXT-865 (P2) Explicit skill paths must exist and be a dir or `SKILL.md`: `Skill path does not exist`, `Skill file must be named SKILL.md`. packages/coding-agent/src/extensibility/skills.ts:260
+- [x] EXT-866 (P2) Managed (auto-learn) skills in `<agentDir>/managed-skills` have lowest priority and never override an authored name; their descriptions are sanitised. packages/coding-agent/src/extensibility/skills.ts:470
 - [ ] EXT-867 (P2) Skill set changes mid-session send a `skill-notice` listing only added/updated/removed skills. packages/coding-agent/src/prompts/system/skill-notice.md:1
 - [ ] EXT-868 (P2) An invoked skill whose file moved (plugin update) is rediscovered; if gone: `Unknown skill: <name>`. packages/coding-agent/src/extensibility/skills.ts:1010
 - [ ] EXT-869 (P2) Registry skills load from `skills.lock.json` (ancestors' `.omp` and agent dir) only when the store directory matches the recorded integrity; reads are confined to it. packages/coding-agent/src/discovery/skillshare.ts:20
