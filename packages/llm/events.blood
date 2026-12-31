@@ -1,0 +1,160 @@
+/// Server-sent events over the shared HTTP client. Every wire reads its answers through it.
+namespace omp.llm
+
+/// How long a server may stay silent; `0` waits for ever.
+pub struct Patience { pub first_ms: u64, pub idle_ms: u64 }
+
+pub linear struct EventStream {
+    priv body: http.BodyHandle
+    priv headers: http.ClientHeaders
+    priv parser: http.SseParser
+    priv chunk: Vec<u8>
+    priv at: u64
+    priv is_done: bool
+    /// The server ignored `stream` and answered one JSON document.
+    priv is_whole: bool
+    priv patience: Patience
+    priv has_progress: bool
+    priv heard: std.time.Timer
+}
+
+priv const FIRST_EVENT: str = "Provider stream timed out while waiting for the first event"
+priv const IDLE: str = "Provider stream stalled while waiting for the next event"
+priv const ERROR_BODY_MAX: u64 = 65_536
+priv const WHOLE_BODY_MAX: u64 = 67_108_864
+
+/// A POST with a JSON body. Later headers replace earlier ones of the same name.
+pub fn json_post(url: str, headers: Vec<(str, str)>, body: str) -> http.ClientRequest fails { Trouble } {
+    let r = http.ClientRequest.post(url).with_json_body(body)
+    for h in headers {
+        match (try r.with_header(h.0, h.1)) {
+            .Ok(next) => r = next,
+            .Err(_) => fail Trouble { message: "The API key or the header ${h.0} has characters HTTP does not allow", failure: omp.core.Failure { kind: .BadRequest, final: true } },
+        }
+    }
+    r
+}
+
+/// Sends the request. A status outside 2xx becomes a `Trouble` with the provider's text.
+pub fn EventStream.open(request: http.ClientRequest, patience: Patience) -> EventStream needs { http.Client, std.sys.Clock } fails { Trouble } {
+    let r = request.clone()
+    r.timeout = http.ClientTimeout {
+        connect_ms: 30_000
+        headers_ms: patience.first_ms
+        total_ms: 0
+        idle_ms: std.num.max(patience.first_ms, patience.idle_ms)
+    }
+    if patience.first_ms == 0 || patience.idle_ms == 0 { r.timeout.idle_ms = 0 }
+    let heard = std.time.Timer.start()
+    let opened = match (try http.Client.open(r)) {
+        .Ok(o) => o,
+        .Err(e) => fail if is_silence(e) { Trouble { message: FIRST_EVENT.clone(), failure: omp.core.Failure { kind: .Timeout }, is_transient: false } } else { transport_trouble(e) },
+    }
+    let is_ok = opened.is_ok()
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    if !is_ok {
+        let text = read_all(mut body, ERROR_BODY_MAX)
+        http.Client.close_body(move body) ?? ()
+        let verdict: Option<bool> = match headers.get("x-should-retry") ?? "" { "true" => .Some(true), "false" => .Some(false), _ => .None }
+        fail http_trouble(status.to_u64(), with_zero_allowance(headers, status, text), retry_after_ms(headers, std.sys.Clock.wall()), verdict)
+    }
+    let is_whole = std.text.ascii_lower_str(headers.get("content-type") ?? "").contains("application/json")
+    EventStream {
+        body: move body, headers, parser: http.SseParser.new(), chunk: [], at: 0, is_done: false, is_whole
+        patience: patience.clone(), has_progress: false, heard
+    }
+}
+
+priv fn is_silence(e: http.ClientError) -> bool {
+    match e { .Request { kind: .Timeout { phase: .Header | .Idle }, .. } => true, _ => false }
+}
+
+/// A plan that grants nothing for a model says so only in a header.
+priv fn with_zero_allowance(headers: http.ClientHeaders, status: u16, body: str) -> str {
+    if status != 429 { return body.clone() }
+    for h in headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        if name.starts_with("x-ratelimit-limit-") && (headers.get(name) ?? "").trim() == "0" {
+            let (detail, _) = error_detail(body)
+            return "$detail ($name: 0 — this plan grants no allowance for the model; switch models or upgrade the plan)"
+        }
+    }
+    body.clone()
+}
+
+/// The longest wait any of the usual headers asks for.
+pub fn retry_after_ms(headers: http.ClientHeaders, now: std.time.Timestamp) -> Option<u64> {
+    let now_ms = (now.ns / 1_000_000).to_f64()
+    let longest: f64 = 0.0
+    let rows: Vec<(str, f64)> = [("retry-after-ms", 1.0), ("retry-after", 1_000.0), ("x-ratelimit-reset-ms", 1.0), ("x-ratelimit-reset", 1_000.0)]
+    for row in rows {
+        let text = (headers.get(row.0) ?? "").trim().clone()
+        if text.is_empty() { continue }
+        let ms = match (try std.num.parse_f64(text)) {
+            .Ok(n) => {
+                let value = n * row.1
+                // A reset may be a point in time instead of a distance.
+                if row.0.starts_with("x-ratelimit") && value > 1e11 { value - now_ms } else { value }
+            },
+            .Err(_) => match http.parse_date_at(text, now) { .Some(t) => (t.ns / 1_000_000).to_f64() - now_ms, .None => 0.0 },
+        }
+        if ms > longest { longest = ms }
+    }
+    if longest > 0.0 { .Some((longest + 0.999).to_u64()) } else { .None }
+}
+
+priv fn read_all(mut body: http.BodyHandle, max: u64) -> str needs { http.Client } {
+    let bytes: Vec<u8> = []
+    loop {
+        let .Ok(c) = try http.Client.read_body(mut body, 8_192) else { break () }
+        bytes.push_bytes(c.data.view_of())
+        if c.done || bytes.len() >= max { break () }
+    }
+    std.bytes.to_str(bytes.view_of()) ?? ""
+}
+
+/// The next event, or none when the server closed the stream. One JSON document instead of a stream is one event.
+pub fn EventStream.next(mut s: EventStream) -> Option<http.SseEvent> needs { http.Client, std.sys.Clock } fails { Trouble } {
+    if s.is_whole {
+        if s.is_done { return .None }
+        s.is_done = true
+        return .Some(http.SseEvent { event: "", data: read_all(mut s.body, WHOLE_BODY_MAX), id: "", retry: .None })
+    }
+    loop {
+        match (try s.parser.step(s.chunk.view_of(), mut s.at)) {
+            .Ok(.Some(event)) => return .Some(event),
+            .Ok(.None) => {},
+            .Err(_) => fail cut_off("The provider sent a broken event stream"),
+        }
+        if s.is_done { return .None }
+        // Keep-alive bytes hold the socket open; only progress holds the request open.
+        let limit = if s.has_progress { s.patience.idle_ms } else { s.patience.first_ms }
+        if limit > 0 && s.heard.elapsed_ms() >= limit { fail s.silent() }
+        match (try http.Client.read_body(mut s.body, 16_384)) {
+            .Ok(c) => {
+                s.is_done = c.done
+                s.chunk = c.data
+                s.at = 0
+            },
+            .Err(e) => fail if is_silence(e) { s.silent() } else { transport_trouble(e) },
+        }
+    }
+}
+
+/// The wire calls this for every event that is part of the answer; pings and empty frames are not.
+pub fn EventStream.progress(mut s: EventStream) needs { std.sys.Clock } {
+    s.has_progress = true
+    s.heard = std.time.Timer.start()
+}
+
+priv fn EventStream.silent(s: EventStream) -> Trouble {
+    Trouble { message: if s.has_progress { IDLE.clone() } else { FIRST_EVENT.clone() }, failure: omp.core.Failure { kind: .Timeout } }
+}
+
+pub fn EventStream.is_document(s: EventStream) -> bool { s.is_whole }
+pub fn EventStream.header(s: EventStream, name: str) -> Option<str> { s.headers.get(name) }
+
+pub fn EventStream.close(move s: EventStream) needs { http.Client } {
+    let EventStream { body, .. } = move s
+    http.Client.close_body(move body) ?? ()
+}

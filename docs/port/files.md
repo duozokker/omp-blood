@@ -1,5 +1,127 @@
 # File tools
 
+The model reads, searches and changes files with `read`, `write`, `edit`, `grep`, `glob`, `ast_grep` and `ast_edit`. One path syntax serves all of them: a path, a web address or an internal address (`scheme://…`), optionally followed by a selector such as `:10-20` or `:raw`. `read` turns text, folders, images, PDF, Office files, notebooks, archives and SQLite into text; what it shows is recorded as a snapshot with a tag, and `edit` checks the model's change against that snapshot before it writes. Long output is cut and the whole text goes to a numbered file that the model opens as `local://<N>.log`. A shared file-system layer (walking, ignore rules, search, address provider) sits below the tools and the built-in shell, and approval rules sit in front of both.
+
+A port must first get right: the selector grammar and the order in which a literal file name wins over it; the exact line format with line numbers and tags, because `edit` parses what `read` printed; the default edit mode `sloppy` with its matching rules and refusals; atomic writes that keep line endings, BOM, mode and symbolic links; the cut limits and notices.
+
+Short names below: "sister port" is hermes-agent-blood, "Blood" is the pinned Blood source.
+
+## Contracts
+
+### Tool parameters
+
+| Tool | Parameters |
+|---|---|
+| `read` | `path` |
+| `write` | `path`, `content` |
+| `grep` | `pattern`, `path?`, `case?`, `gitignore?`, `skip?` |
+| `glob` | `path?`, `hidden?`, `gitignore?`, `limit?` |
+| `ast_grep` | `pat`, `lang?`, `path?`, `skip?` |
+| `ast_edit` | `ops: [{pat, out}]`, `paths` |
+| `edit`, modes `sloppy` (default), `hashline`, `apply_patch`, `magic` | `input`: one text in the format of the mode |
+| `edit`, mode `replace` | `path`, `old_string`, `new_string`, `replace_all?` |
+| `edit`, mode `patch` | `path`, `edits: [{op?, rename?, diff?}]` |
+
+### Formats
+
+- Hashline header: `[path#TAG]`. TAG is 4 upper-case hex digits: the low 16 bits of xxh32 over the text with trailing spaces, tabs and CR removed from every line.
+- Selectors: `:N`, `:N-`, `:N-M`, `:N+K`, `:N..M`, `:-N`, comma lists, `:raw`, `:conflicts`, `:img`.
+- Spill files: `<session file without .jsonl>/local/<N>.log`, numbers from 0, claimed exclusively, never overwritten; address `local://<N>.log`.
+- Stored images: `<blobs folder>/<sha256>`, referenced in the session file as `blob:sha256:<64 lower-case hex digits>`; an optional twin with extension lies beside it.
+- Scheme description: backing (`file`, `virtual`, `remote`, `device`), selectors (`lines`, `none`, `opaque`), `immutable`, `unbounded`, `linkable`, read tier, write rule (`file` or `handler`; payload `text` or `verbatim`; scope `sandbox`, `workspace` or `coordination`; tier).
+- Schemes: `agent`, `attachment`, `cfg`, `conflict`, `git`, `help`, `history`, `issue`, `local`, `mcp`, `memory`, `mr`, `omp`, `pr`, `proc`, `rule`, `security`, `session`, `skill`, `ssh`, `vault`.
+- Result details for front ends: `packages/coding-agent/src/tools/details/{read,write,edit,grep,glob,ast-grep,ast-edit,fetch}.ts`.
+- Image address index: `urls-index-<destination>-<project hash>.json`, `{version: 2, entries, counters, recentFetches}`; savings: `image-savings-<project hash>.jsonl`.
+
+### Settings with defaults
+
+| Key | Default |
+|---|---|
+| `edit.mode` | `sloppy` |
+| `edit.fuzzyMatch` / `edit.fuzzyThreshold` | true / 0.95 |
+| `edit.enforceSeenLines` | true |
+| `edit.autoRepair.enabled`, `edit.blackbox.enabled` | false |
+| `readLineNumbers` | false |
+| `grep.enabled`, `glob.enabled`, `astEdit.enabled`, `fetch.enabled` | true |
+| `astGrep.enabled`, `vault.enabled`, `security.enabled`, `github.enabled`, `gitlab.enabled` | false |
+| `grep.contextBefore` / `grep.contextAfter` | 0 / 0 |
+| `toolInterceptor.enabled` | false |
+| `images.questionTimeoutMs` | 300000 |
+| `images.urls.enabled` | false |
+| `images.urls.backends` | `provider-files`, `tailscale`, `cloudflared`, `litterbox` |
+| `images.urls.ttlHours`, `.bindHost`, `.sshRemotePort` | 72, `127.0.0.1`, 8787 |
+| `read.defaultLimit` | 300 |
+| `read.renderMarkdown`, `read.toolResultPreview`, `read.summarize.prose` | false |
+| `read.summarize.enabled` | true |
+| `read.summarize.minTotalLines`, `.minBodyLines`, `.minCommentLines` | 100, 4, 6 |
+| `read.summarize.unfoldUntil`, `.unfoldLimit` | 50, 100 |
+| `tools.artifactSpillThreshold`, `.artifactHeadBytes`, `.artifactTailBytes` (KB) | 50, 20, 20 |
+| `tools.artifactTailLines`, `tools.outputMaxColumns` | 500, 768 |
+| `tools.artifactMaxBytes` (MB) | 16 |
+| `tools.approvalMode`, `tools.approvalKeys` | `yolo`, `default` |
+| `tools.approval`, `tools.restrictedFolders` | empty |
+| `archive.enabled` | true |
+
+Source: `packages/coding-agent/src/tools/settings.ts:151` to `:539` and `packages/coding-agent/src/edit/settings.ts`.
+
+## Reuse
+
+### Blood packages
+
+| Need | Package | What is missing for this area |
+|---|---|---|
+| Walking, globs, ignore files | `pkg/walk` (`walk`, `glob`, `ignore`, `par_walk`) | upstream's own glob dialect, listing cache, network mounts |
+| Content search | `pkg/regex` (`regex.blood`, `pcre.blood`) | lookaround and backreferences only in the PCRE engine; it has a step budget |
+| Fuzzy names | `pkg/fuzzy` | scoring differs from upstream |
+| Diffs, patches | `pkg/diff` (`patch`, `render`, `edit_match`, `merge3`, `jsdiff`) | upstream's preview format |
+| Syntax trees | `pkg/tree_sitter` | grammars must be converted to `.bstb` first; only the JavaScript outside scanner exists |
+| Colouring | `pkg/syntax` | 13 languages |
+| SQLite | `pkg/sql/sqlite`, `pkg/bsqlite` | |
+| PDF text | `pkg/pdf` | embedded, Type0 and ToUnicode fonts, LZW and encrypted files fail with `Unsupported`; no page images |
+| Office, EPUB, zip | `pkg/zip`, `pkg/xml`, `pkg/html` | the converters themselves |
+| Archives | `pkg/tar`, `std.compress` (gzip, zstd), `pkg/xz`, `pkg/brotli` | |
+| Images | `pkg/image` (`probe`, `resize`, PNG, JPEG, WebP, GIF, TIFF) | WebP is written lossless only |
+| File watching | `pkg/watch` | |
+| Text forms | `std.enc`, `std.url`, `std.mime`, `std.json`, `pkg/yaml`, `pkg/md` | |
+| Hashes | `pkg/lz4/xxh32.blood` (edit tags), `std.hash` | |
+
+### Sister port packages
+
+| File | Covers |
+|---|---|
+| `tools/files.blood`, `tools/tracking.blood` | writes with approval, one writer per file, re-check before writing |
+| `tools/read.blood`, `tools/spans.blood`, `tools/encoding.blood`, `tools/binary.blood` | text reading, ranges, encodings, binary check |
+| `tools/search.blood` | file and content search with limits |
+| `tools/fuzzy.blood`, `tools/normalize.blood`, `tools/diff.blood` | tolerant matching with original offsets, diffs |
+| `tools/v4a.blood` | the `apply_patch` format |
+| `tools/documents.blood`, `tools/archives.blood` | Office text, kept originals |
+| `tools/budget.blood`, `plugins/output_spill.blood` | cutting and spilling long output |
+| `tools/guards.blood`, `tools/preview.blood`, `safety/file_rules.blood`, `safety/approvals.blood`, `safety/gate.blood` | protected paths, approval, preview |
+| `safety/redact_output.blood` | secrets in output |
+| `terminal/ssh.blood` | shared `ssh` connection |
+| `mcp/result.blood` | resource contents to text |
+| `git/run.blood` | git without foreign hooks or filters |
+| `web/extract.blood`, `net/client.blood` | page fetching |
+
+## Assets
+
+Copy verbatim. Sizes in bytes.
+
+| Path | Size |
+|---|---|
+| `crates/edit/prompts/`: `sloppy.md`, `hashline.md`, `patch.md`, `apply_patch.md`, `replace.md` | 1456, 1961, 3219, 2473, 1136 |
+| `crates/edit/grammars/`: `sloppy.lark`, `hashline.lark`, `apply_patch.lark` | 1068, 674, 578 |
+| `crates/edit/tests/fixtures/`: `apply_patch`, `hashline`, `notebooks`, `patch`, `replace`, `sloppy` (test data) | 12025, 172461, 1479, 49918, 4161, 43292 |
+| `packages/coding-agent/src/edit/`: `hashline-compact.md`, `auto-repair.md`, `magic-apply.md`, `magic-apply-system.md`, `magic-apply-feedback.md` | 1688, 903, 288, 685, 764 |
+| `packages/coding-agent/src/prompts/tools/`: `read.md`, `read-sources.md`, `write.md`, `grep.md`, `glob.md`, `ast-grep.md`, `ast-edit.md`, `magic-edit.md` | 1883, 2020, 409, 664, 883, 1488, 1124, 459 |
+| same folder: `approve.md`, `approval-folder.md`, `root-search-refused.md`, `rewrite.md`, `image-question-system.md`, `pdf-text-incomplete.md` | 282, 156, 453, 673, 654, 192 |
+| same folder: `agent-url-progress.md`, `agent-url-superseded.md`, `cfg-approval-timeout.md`, `cfg-entry-configured.md`, `cfg-env-shadowed.md`, `cfg-write-result.md`, `archive.md` | 731, 246, 213, 233, 267, 2259, 9752 |
+| `packages/coding-agent/src/prompts/internal-urls/*.md` (23 files) | 6088 together |
+| `packages/coding-agent/src/archive/`: `prelude.js`, `prelude.py` (for the outside interpreters) | 2073, 6082 |
+| `packages/coding-agent/src/markit/NOTICE` (keep with the converters) | 1653 |
+| `crates/ast/src/language/wasm_grammars.rs` (table of loadable grammars with sha256 and size) | 8819 |
+| `packages/coding-agent/src/blob-broker/destinations.ts:77` (table of image destinations) | 59 entries |
+
 ## Rows
 
 ### read: tool shape and approval
@@ -612,41 +734,294 @@
 - [ ] FILE-456 (P2) A command's file changes are found by comparing text before and after: files up to 4 MiB, 1,024 files, 32 MiB per command; temporary files that were created and removed are not reported. crates/vfs/src/changes.rs:1, crates/vfs/src/changes.rs:41
 - [ ] FILE-457 (P3) Polling is available for file systems without notifications. crates/xfs/src/watch/poll.rs:1
 
+### Internal URLs: addressing
+
+- [ ] FILE-458 (P1) `read`, `write`, `grep`, `glob`, `edit` and shell commands accept `scheme://…` addresses besides paths; the scheme is case-insensitive, one-letter schemes (drive letters) and names with dots are not schemes. packages/coding-agent/src/internal-urls/parse.ts:36
+- [ ] FILE-459 (P1) An unknown scheme answers "Unknown protocol: x://" and a second line "Supported: …" with every registered scheme. packages/coding-agent/src/internal-urls/router.ts:523
+- [ ] FILE-460 (P1) Writing to a scheme without a write handler answers "x:// URLs are read-only for write; use the protocol-specific tool for mutations." packages/coding-agent/src/internal-urls/router.ts:543
+- [ ] FILE-461 (P1) A trailing line selector (`:10-20`, `:raw`) is split off only for schemes that declare line selectors; `mcp://` takes the whole text as the address. packages/coding-agent/src/internal-urls/router.ts:291, packages/coding-agent/src/internal-urls/mcp-protocol.ts:242
+- [ ] FILE-462 (P1) A tool that addresses whole files refuses a selector: "<tool> does not accept the trailing selector ":N" — it addresses a whole file. Remove ":N", or if the filename truly ends with it, percent-encode the ":" as %3A." packages/coding-agent/src/internal-urls/router.ts:292
+- [ ] FILE-463 (P1) The system prompt lists only the schemes usable in this session (for example `ssh://` only when `ssh` is installed, `issue://` and `pr://` only when `gh` is available), each with its own short text. packages/coding-agent/src/internal-urls/router.ts:461, packages/coding-agent/src/internal-urls/ssh-protocol.ts:416, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:489
+- [ ] FILE-464 (P1) `..` in a file-backed address is refused: "Path traversal (..) is not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:73
+- [ ] FILE-465 (P1) A symbolic link that leads out of the scheme's root is refused: "x:// URL escapes x root: …", for reading and for creating. packages/coding-agent/src/internal-urls/filesystem-resource.ts:88
+- [ ] FILE-466 (P2) The host part keeps its upper and lower case and is percent-decoded. packages/coding-agent/src/internal-urls/parse.ts:92
+- [ ] FILE-467 (P2) A selector on a device address (`proc://`, …) is refused with the text "…on a device URL. Remove it." packages/coding-agent/src/internal-urls/router.ts:289
+- [ ] FILE-468 (P2) An action that needs a real file on an address without one answers "Cannot <action> x:// URL: no local file backs <url>. Use `read <url>` to inspect it." packages/coding-agent/src/internal-urls/router.ts:352
+- [ ] FILE-469 (P2) `local:/x` with one slash and `<cwd>/local://x` are understood as `local://x`. packages/coding-agent/src/internal-urls/router.ts:216
+- [ ] FILE-470 (P2) A scheme without a handler that an MCP server offers as a resource address is read through that server; `file`, `http` and `https` never are. packages/coding-agent/src/internal-urls/router.ts:480
+- [ ] FILE-471 (P2) A shell command that mentions addresses needs the highest read permission among their schemes (`ssh://` reads count as exec). packages/coding-agent/src/internal-urls/router.ts:449, packages/coding-agent/src/internal-urls/ssh-protocol.ts:357
+- [ ] FILE-472 (P2) A program that drives omp over RPC can register its own schemes; reads and, if declared writable, writes and edits go to it, without line selectors. packages/coding-agent/src/modes/rpc/host-uris.ts:39
+- [ ] FILE-473 (P2) Path parts in file-backed addresses may not be absolute: "Absolute paths are not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:63
+- [ ] FILE-474 (P2) Creating a file through a symlink loop, through a file used as a folder, or through a dangling symlink is refused with its own message. packages/coding-agent/src/internal-urls/filesystem-resource.ts:171, packages/coding-agent/src/internal-urls/filesystem-resource.ts:173, packages/coding-agent/src/internal-urls/filesystem-resource.ts:183
+- [ ] FILE-475 (P2) Built-in shell commands see addresses as files and report normal errors: EINVAL, EISDIR, EBADF, ENOTSUP, EXDEV, ENOTDIR, ELOOP. packages/coding-agent/src/internal-urls/url-filesystem.ts:94
+- [ ] FILE-476 (P2) Typing an address in the prompt completes per scheme (skills, agents, hosts, local files, …), at most 25, letters matched in order, with a description each; accepting adds a space. packages/coding-agent/src/internal-urls/completion.ts:12, packages/coding-agent/src/internal-urls/completion.ts:120
+- [ ] FILE-477 (P2) Paths with line numbers, file addresses and addresses of linkable schemes in replies become clickable links when the file exists. packages/coding-agent/src/internal-urls/hyperlink-targets.ts:17
+
+### local:// artifacts
+
+- [ ] FILE-478 (P1) `local://<name>` is a file in the session's shared artifact folder; subagents of the session see the same files. Reading and writing need only the read permission. packages/coding-agent/src/internal-urls/local-protocol.ts:338
+- [ ] FILE-479 (P1) Bare `local://` lists "# Local" with "Root: …" and "N files available:" as links, newest first; an empty folder shows "(empty)". packages/coding-agent/src/internal-urls/local-protocol.ts:172, packages/coding-agent/src/internal-urls/local-protocol.ts:259
+- [ ] FILE-480 (P1) A missing file answers "Local file not found: <url>". packages/coding-agent/src/internal-urls/local-protocol.ts:375
+- [ ] FILE-481 (P1) `local://<N>.log` opens a spilled tool output and is paged with `:N-M` or `:raw:N-M`; its long lines are not cut. packages/coding-agent/src/internal-urls/local-protocol.ts:78
+- [ ] FILE-482 (P2) The list carries the note "Use write path local://<file> to persist large intermediate artifacts across turns." packages/coding-agent/src/internal-urls/local-protocol.ts:338
+- [ ] FILE-483 (P2) Where an address is loaded as one text, a binary or non-UTF-8 file gives "[Cannot read binary local:// file '<url>' (<size>): <reason>. …]" and a text over 1 MiB "[Cannot materialize local:// file '<url>' as an internal text resource (<size> exceeds …)…". packages/coding-agent/src/internal-urls/local-protocol.ts:66, packages/coding-agent/src/internal-urls/local-protocol.ts:124
+- [ ] FILE-484 (P2) Without a session the answer is "No session - local:// unavailable". packages/coding-agent/src/internal-urls/local-protocol.ts:508
+- [ ] FILE-485 (P2) A bad percent escape is reported as invalid URL encoding. packages/coding-agent/src/internal-urls/local-protocol.ts:216
+- [ ] FILE-486 (P2) Forking or resuming into another session copies the artifacts along. packages/coding-agent/src/internal-urls/local-protocol.ts:271
+
+### agent:// messages and outputs
+
+- [ ] FILE-487 (P1) `agent://<id>` shows a finished agent's output; for a running agent it shows status and progress instead; an empty output reads "X published an empty output." with a pointer to `history://X`. packages/coding-agent/src/internal-urls/agent-protocol.ts:223, packages/coding-agent/src/internal-urls/agent-protocol.ts:633
+- [ ] FILE-488 (P1) Writing to `agent://<id>` sends that agent a message; empty content answers "agent:// messages require non-empty content." packages/coding-agent/src/internal-urls/agent-protocol.ts:456
+- [ ] FILE-489 (P1) A message to an agent that has not started answers "Queued for X (not started yet; delivered when it starts)." packages/coding-agent/src/internal-urls/agent-protocol.ts:468
+- [ ] FILE-490 (P1) An unknown id answers "Not found: X" with "Did you mean: …" for close ids, else "List agents with history://". packages/coding-agent/src/internal-urls/agent-protocol.ts:223
+- [ ] FILE-491 (P2) `agent://<id>/<path>` picks a value out of JSON output by key or array index; a miss adds the note "JSON path not found", other output answers "Output X is not valid JSON: …". packages/coding-agent/src/internal-urls/agent-protocol.ts:688, packages/coding-agent/src/internal-urls/agent-protocol.ts:668
+- [ ] FILE-492 (P2) An output replaced by a later run is shown under a banner that says so. packages/coding-agent/src/internal-urls/agent-protocol.ts:637
+- [ ] FILE-493 (P2) `agent://parent` is the caller's parent agent. packages/coding-agent/src/internal-urls/agent-protocol.ts:277
+- [ ] FILE-494 (P2) Writing `agent://all` reaches every agent; reading it answers "agent://all is write-only; use it to broadcast a message." packages/coding-agent/src/internal-urls/agent-protocol.ts:492
+- [ ] FILE-495 (P2) `agent://peers` lists other running omp instances (`?all`, `?json`); `agent://<pid>/<id>` addresses an agent in one of them. packages/coding-agent/src/internal-urls/agent-protocol.ts:513
+- [ ] FILE-496 (P2) Writing `agent://<id>/model` or `/effort` changes model or effort, only for the caller itself or its direct child. packages/coding-agent/src/internal-urls/agent-protocol.ts:296, packages/coding-agent/src/internal-urls/agent-protocol.ts:421
+- [ ] FILE-497 (P2) In plan mode those two writes are refused: "Agent model controls are unavailable in plan mode." packages/coding-agent/src/internal-urls/agent-protocol.ts:426
+
+### proc:// jobs and services
+
+- [ ] FILE-498 (P1) Bare `proc://` lists background jobs, agents and services, or "No background jobs or services." packages/coding-agent/src/internal-urls/proc-protocol.ts:404
+- [ ] FILE-499 (P1) `proc://<id>` shows status and output of one job; unknown: "Background job or service not found: X". packages/coding-agent/src/internal-urls/proc-protocol.ts:461
+- [ ] FILE-500 (P1) Writing `proc://<id>/kill` with empty content cancels a job or agent and stops a service ("Stopped …"). packages/coding-agent/src/internal-urls/proc-protocol.ts:504
+- [ ] FILE-501 (P2) Writing text to `proc://<service>` goes to its stdin ("Sent input to …"); empty content is Enter. Jobs take no input. packages/coding-agent/src/internal-urls/proc-protocol.ts:523
+- [ ] FILE-502 (P2) `proc://<id>/streams` lists a shell job's pipes and redirected files, `/streams/<n>` reads what stream n carried so far. packages/coding-agent/src/prompts/internal-urls/proc-reference.md:1
+- [ ] FILE-503 (P2) Writing `proc://<service>/mode` sets `persist`, `session` or `detached`; anything else: "Service mode must be persist, session, or detached". packages/coding-agent/src/internal-urls/proc-protocol.ts:512
+- [ ] FILE-504 (P2) Reading `/kill` or `/mode` does nothing and says so: "proc://X/kill is write-only; reading it did not stop anything. …". packages/coding-agent/src/internal-urls/proc-protocol.ts:85
+- [ ] FILE-505 (P2) An id that fits both kinds answers "proc://X is ambiguous: both job X and service X exist."; an evicted finished job gets its own explanation. packages/coding-agent/src/internal-urls/proc-protocol.ts:412, packages/coding-agent/src/internal-urls/proc-protocol.ts:458
+
+### cfg:// settings
+
+- [ ] FILE-506 (P1) Bare `cfg://` prints the settings tree with choices, default and the first sentence of each description as comments; secrets are redacted. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
+- [ ] FILE-507 (P2) `cfg://<key>` shows type, default, source, current values and the description. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
+- [ ] FILE-508 (P2) An unknown key answers "Unknown setting: X…" with close names and "Read cfg:// for the full tree." packages/coding-agent/src/internal-urls/cfg-protocol.ts:219
+- [ ] FILE-509 (P2) Writing `cfg://<key>` changes the setting for this session, `cfg://<key>/save` for good. packages/coding-agent/src/internal-urls/cfg-protocol.ts:379
+- [ ] FILE-510 (P2) Every write needs the user's approval: subagents get "Subagents cannot change settings. …", sessions without a screen "Changing settings requires user approval, but this session has no interactive UI. …"; no answer in time has its own text. packages/coding-agent/src/internal-urls/cfg-protocol.ts:385, packages/coding-agent/src/internal-urls/cfg-protocol.ts:543
+- [ ] FILE-511 (P2) Writing a whole namespace is refused; a record setting takes a JSON patch in which null removes a key. packages/coding-agent/src/internal-urls/cfg-protocol.ts:436, packages/coding-agent/src/internal-urls/cfg-protocol.ts:165
+- [ ] FILE-512 (P2) The result says unchanged, declined or applied, and warns when an environment variable hides the new value. packages/coding-agent/src/internal-urls/cfg-protocol.ts:501
+
+### skill://, rule://, omp://, help://
+
+- [ ] FILE-513 (P1) `skill://<name>` returns the skill's main file, `skill://<name>/<path>` a file in its folder, a folder path its listing. packages/coding-agent/src/internal-urls/skill-protocol.ts:112, packages/coding-agent/src/internal-urls/skill-protocol.ts:281
+- [ ] FILE-514 (P1) Skill texts are returned whole, never cut by the read limits. packages/coding-agent/src/internal-urls/skill-protocol.ts:315
+- [ ] FILE-515 (P1) Unknown skill: "Unknown skill: X" and "Available: a, b" (or "none"). packages/coding-agent/src/internal-urls/skill-protocol.ts:93
+- [ ] FILE-516 (P2) No name: "skill:// URL requires a skill name: skill://<name>". packages/coding-agent/src/internal-urls/skill-protocol.ts:74
+- [ ] FILE-517 (P2) A namespaced skill `<ns>/<name>` is matched before a skill called `<ns>` with a path. packages/coding-agent/src/internal-urls/skill-protocol.ts:85
+- [ ] FILE-518 (P2) A missing file answers "File not found: <path>"; a path out of the folder "Path traversal is not allowed"; a link out "skill:// path resolves outside the plugin root: …" (or "skill root"). packages/coding-agent/src/internal-urls/skill-protocol.ts:279, packages/coding-agent/src/internal-urls/skill-protocol.ts:120, packages/coding-agent/src/internal-urls/skill-protocol.ts:133
+- [ ] FILE-519 (P2) A skill added, moved or replaced on disk during the session is found by looking again before the error is given. packages/coding-agent/src/internal-urls/skill-protocol.ts:228, packages/coding-agent/src/internal-urls/skill-protocol.ts:265
+- [ ] FILE-520 (P2) In Markdown files of a plugin skill the plugin-root placeholder is replaced by the real folder. packages/coding-agent/src/internal-urls/skill-protocol.ts:293
+- [ ] FILE-521 (P2) An unknown skill name is also looked up as an exact MCP resource, with a bounded wait for servers still starting. packages/coding-agent/src/internal-urls/skill-protocol.ts:355
+- [ ] FILE-522 (P2) `rule://<name>` returns a rule; unknown: "Unknown rule: X" and "Available: …". packages/coding-agent/src/internal-urls/rule-protocol.ts:37
+- [ ] FILE-523 (P2) `omp://` lists the built-in documentation, `omp://<file>` shows one; unknown: "Documentation file not found: X" with "Did you mean: …" (at most 5) or "Use omp:// to list available files." packages/coding-agent/src/internal-urls/omp-protocol.ts:145
+- [ ] FILE-524 (P2) `help://<tool>` lists its topics, `help://<tool>/<topic>` shows one; errors: "Unknown topic 'X' for Y. Available: …", "Tool 'X' has no doc topics.", "No tool 'X' in this session." packages/coding-agent/src/internal-urls/help-protocol.ts:45, packages/coding-agent/src/internal-urls/help-protocol.ts:61, packages/coding-agent/src/internal-urls/help-protocol.ts:79
+
+### history:// and session:// transcripts
+
+- [ ] FILE-525 (P1) `history://<id>` shows an agent's transcript in Markdown, numbered by user turn: full user and agent text, one line per tool call, no thinking, no results. packages/coding-agent/src/internal-urls/history-protocol.ts:813
+- [ ] FILE-526 (P1) Bare `history://` is a table "id, status, kind, parent, last activity" headed "# Agents", then "Read a transcript with `read history://<id>`."; empty: "No agents registered." packages/coding-agent/src/internal-urls/history-protocol.ts:901
+- [ ] FILE-527 (P2) Ids match exactly first, then without regard to case; unknown: "Unknown agent: X", "Known agents: …", "List all with history://". packages/coding-agent/src/internal-urls/history-protocol.ts:697, packages/coding-agent/src/internal-urls/history-protocol.ts:784
+- [ ] FILE-528 (P2) Transcripts on disk without a live agent are listed as "on disk" and can be read; advisors are never listed. packages/coding-agent/src/internal-urls/history-protocol.ts:898, packages/coding-agent/src/internal-urls/history-protocol.ts:683
+- [ ] FILE-529 (P2) `?detail=` takes one level, `kind:level` pairs, or both (`brief,user:full`); anything else gives an error that lists levels and kinds. packages/coding-agent/src/internal-urls/history-protocol.ts:183
+- [ ] FILE-530 (P2) `?budget=N` compacts the transcript to N characters; too small or not a number: "history:// budget must be a whole number of characters, at least …". packages/coding-agent/src/internal-urls/history-protocol.ts:190
+- [ ] FILE-531 (P2) `?turns=` takes a turn or a range, negative from the end; else "history:// turns takes a turn or a range like 3,5 or -3,-1; got …". packages/coding-agent/src/internal-urls/history-protocol.ts:198
+- [ ] FILE-532 (P2) A running agent without a file shows "No transcript has been written yet." and "Started Ns ago." packages/coding-agent/src/internal-urls/history-protocol.ts:798
+- [ ] FILE-533 (P2) An agent whose session is gone answers "Agent X has no transcript: session is gone and no session file was retained". packages/coding-agent/src/internal-urls/history-protocol.ts:810
+- [ ] FILE-534 (P2) `history://current/full` shows the caller's own uncompacted branch, only with `compaction.experimentalContextManagement`; else an error naming that setting. packages/coding-agent/src/internal-urls/history-protocol.ts:705
+- [ ] FILE-535 (P2) Bare `session://` lists this project's recent sessions, `session://<id>` (a unique start is enough) shows one, with the same query options; unknown: "Session not found: X. List recent project sessions with session://"; bad options: 'Invalid session:// budget "X". …', 'Invalid session:// turns "X". …'. packages/coding-agent/src/internal-urls/session-protocol.ts:93, packages/coding-agent/src/internal-urls/session-protocol.ts:102, packages/coding-agent/src/internal-urls/session-protocol.ts:194
+- [ ] FILE-536 (P3) `history://current/archive` shows the SnapCompact archive or "…: no SnapCompact archive on the caller's own live session". packages/coding-agent/src/internal-urls/history-protocol.ts:745
+
+### mcp://
+
+- [ ] FILE-537 (P1) `mcp://<uri>` reads a resource from the connected server that offers it and notes "MCP server: <name>". packages/coding-agent/src/internal-urls/mcp-protocol.ts:220
+- [ ] FILE-538 (P1) Bare `mcp://` lists resources and templates of all servers under "MCP resources (read one with mcp://<uri>; fill a template's {placeholders} first):", or "(none)". packages/coding-agent/src/internal-urls/mcp-protocol.ts:141
+- [ ] FILE-539 (P2) An exact address wins; else the template with the most literal characters, then fewest placeholders, then server order. packages/coding-agent/src/internal-urls/mcp-protocol.ts:80
+- [ ] FILE-540 (P2) If nothing matches, servers still connecting are awaited once before the error 'No MCP server has resource "X".' with the available list. packages/coding-agent/src/internal-urls/mcp-protocol.ts:127, packages/coding-agent/src/internal-urls/mcp-protocol.ts:271
+- [ ] FILE-541 (P2) Several text parts are joined with "---" lines; binary parts show "[Binary content: <type>, base64 length N]"; a single binary part is decoded like a file; nothing: "(empty resource)". packages/coding-agent/src/internal-urls/mcp-protocol.ts:210, packages/coding-agent/src/internal-urls/mcp-protocol.ts:195
+- [ ] FILE-542 (P2) Failures: "MCP resource read error: …", 'Server "X" returned no content for "Y".', "No MCP manager available. MCP servers may not be configured.", "This agent has no MCP servers (`mcp: none`)." packages/coding-agent/src/internal-urls/mcp-protocol.ts:186, packages/coding-agent/src/internal-urls/mcp-protocol.ts:190, packages/coding-agent/src/internal-urls/mcp-protocol.ts:263, packages/coding-agent/src/internal-urls/mcp-protocol.ts:257
+
+### memory:// and attachment://
+
+- [ ] FILE-543 (P2) `memory://root` shows the project's memory summary, `memory://root/<path>` a file below it, `memory://<id>` one memory. packages/coding-agent/src/internal-urls/memory-protocol.ts:80
+- [ ] FILE-544 (P2) Missing: "Memory file not found…"; another namespace "Unknown memory namespace: X. Supported: root"; with the hindsight backend a text points to its own tools. packages/coding-agent/src/internal-urls/memory-protocol.ts:470, packages/coding-agent/src/internal-urls/memory-protocol.ts:80, packages/coding-agent/src/internal-urls/memory-protocol.ts:407
+- [ ] FILE-545 (P2) `attachment://<N>` is the Nth image the user attached and can be read again later; unknown: "Could not resolve image attachment 'X'. Available attachment URIs: …". packages/coding-agent/src/internal-urls/attachment-protocol.ts:29
+
+### git://
+
+- [ ] FILE-546 (P2) Bare `git://` shows HEAD, working tree counts, operation in progress, local branches (at most 20, the current one always included), worktrees when more than one, tags and recent commits; cut lists end with "… (+N more)". packages/coding-agent/src/internal-urls/git-protocol.ts:360, packages/coding-agent/src/internal-urls/git-protocol.ts:396
+- [ ] FILE-547 (P2) `git://status` groups files as Unmerged, Staged, Unstaged, Untracked and shows ahead/behind; `?untracked=no|normal|all`, repeatable `?path=`. packages/coding-agent/src/prompts/internal-urls/git-reference.md:3
+- [ ] FILE-548 (P2) `git://log[/<rev>|<a..b>]` lists commits; `?limit=` 1 to 200, default 30, `?path=`, `?grep=`. packages/coding-agent/src/prompts/internal-urls/git-reference.md:4
+- [ ] FILE-549 (P2) `git://diff` with `/staged`, `/unstaged`, `<base>`, `<a..b>` or `<a...b>` (merge base) prints "Files changed: N (+A -R)", per-file counts and the patch; `?stat=1` leaves the patch out. packages/coding-agent/src/internal-urls/git-protocol.ts:309, packages/coding-agent/src/prompts/internal-urls/git-reference.md:5
+- [ ] FILE-550 (P2) A patch above 64 KiB goes to `local://<N>.log`: "Full patch (<size>, N lines) saved to `…`."; without a session only the counts and "[Patch exceeds 64 KiB; stats only. Append ?path=<path> to scope.]". packages/coding-agent/src/internal-urls/git-protocol.ts:488, packages/coding-agent/src/internal-urls/git-protocol.ts:505
+- [ ] FILE-551 (P2) Above 64 MiB: "[Patch exceeds 64 MiB; stats only.]"; huge files are listed as "(skipped: exceeds diff input limit)", binary ones as "(binary)". packages/coding-agent/src/internal-urls/git-protocol.ts:520, packages/coding-agent/src/internal-urls/git-protocol.ts:298
+- [ ] FILE-552 (P2) `git://commit/<rev>` shows sha, author, date, parents, message, counts and patch; a bad revision: "Git commit 'X' could not be resolved: …". packages/coding-agent/src/internal-urls/git-protocol.ts:313, packages/coding-agent/src/internal-urls/git-protocol.ts:560
+- [ ] FILE-553 (P2) `git://branch/<name>` shows tip, ahead/behind against the default branch and recent commits; `git://tag/<name>` the target commit and other tags on it. packages/coding-agent/src/prompts/internal-urls/git-reference.md:7
+- [ ] FILE-554 (P2) `git://show/<rev>:<path>` reads a file or folder of a revision without checkout; line and JSON selectors, images and PDFs work as for local files. packages/coding-agent/src/prompts/internal-urls/git-reference.md:9
+
+### issue://, pr://, mr://
+
+- [ ] FILE-555 (P2) `issue://<N>` and `pr://<N>` show an item of the current repository with comments (`?comments=0` or `false` without); `<owner>/<repo>/<N>` and a leading host address others. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:235, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:162
+- [ ] FILE-556 (P2) Bare or `<owner>/<repo>` lists items: `state` (default `open`), `limit` (default 30, capped at 100), `author`, `label`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:77, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:107
+- [ ] FILE-557 (P2) List errors: "Unsupported pr:// list parameter 'X'. Supported: …" (paging words add that lists do not paginate), "Invalid pr:// list state 'X'. Expected one of: …", "Invalid pr:// list limit 'X'. Expected a positive integer (max 100)." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:95, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:105, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:115
+- [ ] FILE-558 (P2) A cut list ends with "More than N matches; list truncated." and how to narrow; no match prints "_No matches._". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:382
+- [ ] FILE-559 (P2) `merged` is a valid state only for pull requests. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:100
+- [ ] FILE-560 (P2) `pr://<N>/diff` lists changed files, `/diff/<i>` one file (from 1), `/diff/all` everything; an index outside answers "… is out of range; PR has N files. Use …/diff to list available indices."; `?at=<generation>` pins a cached snapshot, an expired one is an error that says to run /review again. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:244, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:439, packages/coding-agent/src/internal-urls/forge-diff.ts:99
+- [ ] FILE-561 (P2) Items come from a cache with a note on their age; if the refresh fails the text starts with "> WARNING: Live GitHub refresh failed; this pr content is cached and may be stale." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:424
+- [ ] FILE-562 (P2) Failures are prefixed "issue:// resolution failed: …", "pr:// listing failed: …", "pr:// diff resolution failed: …"; without a default repository the text says to use `<owner>/<repo>`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:533, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:555, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:287
+- [ ] FILE-563 (P2) `mr://` does the same for GitLab, also with `?reviewer=`, `?source_branch=` on lists and `?comments=0&unresolved=1` on one item. packages/coding-agent/src/prompts/internal-urls/mr-reference.md:1
+
+### ssh://
+
+- [ ] FILE-564 (P2) `ssh://host/<path>` reads a remote UTF-8 text up to 1 MiB, lists a folder, and `write` replaces a file; both need the exec permission. packages/coding-agent/src/internal-urls/ssh-protocol.ts:357, packages/coding-agent/src/internal-urls/ssh-protocol.ts:463
+- [ ] FILE-565 (P2) Bare `ssh://` lists hosts from `ssh.json` and `~/.ssh/config` with address and description; none: "No SSH hosts are configured. …". packages/coding-agent/src/internal-urls/ssh-protocol.ts:190
+- [ ] FILE-566 (P2) `/~/x` is below the remote home; `/~user` is refused; a query, a fragment or a missing path each give an error that says how to encode it. packages/coding-agent/src/internal-urls/ssh-protocol.ts:101, packages/coding-agent/src/internal-urls/ssh-protocol.ts:77, packages/coding-agent/src/internal-urls/ssh-protocol.ts:97
+- [ ] FILE-567 (P2) Refused with their own texts: a password in the address, port 0, empty port, empty user, malformed authority. packages/coding-agent/src/internal-urls/ssh-protocol.ts:243, packages/coding-agent/src/internal-urls/ssh-protocol.ts:251, packages/coding-agent/src/internal-urls/ssh-protocol.ts:269, packages/coding-agent/src/internal-urls/ssh-protocol.ts:287
+- [ ] FILE-568 (P2) User or port may not be overridden for a configured host that sets its own connection data. packages/coding-agent/src/internal-urls/ssh-protocol.ts:312
+- [ ] FILE-569 (P2) Binary files, devices and files above 1 MiB are refused with a hint to `bash` or sshfs. packages/coding-agent/src/internal-urls/ssh-protocol.ts:454, packages/coding-agent/src/internal-urls/ssh-protocol.ts:469
+- [ ] FILE-570 (P2) `edit` changes existing remote files only: symbolic links, folders and special files are refused, and a file changed since it was fetched is a conflict, checked by POSIX checksum: "<url> changed on the remote host after this edit fetched it; nothing was written." packages/coding-agent/src/internal-urls/ssh-protocol.ts:160, packages/coding-agent/src/internal-urls/ssh-protocol.ts:167
+
+### vault:// and security://
+
+- [ ] FILE-571 (P3) `vault://` lists Obsidian vaults, `vault://<vault>` shows one, `vault://_/<path>` is the active vault; files can be read, written and edited. Off unless `vault.enabled`. packages/coding-agent/src/internal-urls/vault-protocol.ts:206, packages/coding-agent/src/internal-urls/vault-protocol.ts:623
+- [ ] FILE-572 (P3) `?op=` runs a query on a file (outline, backlinks, links, tags, properties, tasks, wordcount, history, base) or on the vault (search, daily, daily-path, tags, tag, tasks, orphans, unresolved, deadends, bases, bookmarks, recents, templates, aliases, properties, property). packages/coding-agent/src/internal-urls/vault-protocol.ts:449, packages/coding-agent/src/internal-urls/vault-protocol.ts:64
+- [ ] FILE-573 (P3) An unknown query answers "Unsupported vault:// file op: X" or "Unsupported vault:// vault op: X"; a cancelled one "obsidian command cancelled". packages/coding-agent/src/internal-urls/vault-protocol.ts:189, packages/coding-agent/src/internal-urls/vault-protocol.ts:235
+- [ ] FILE-574 (P3) `security://scans/…` shows stored security scans, their findings and reports, read-only; bare `security://` explains the namespace; off unless `security.enabled`. packages/coding-agent/src/internal-urls/security-protocol.ts:131
+
+### Web addresses through read
+
+- [ ] FILE-575 (P1) `read` with an `http(s)://` address (also `www.…`, also with a collapsed `https:/x`) fetches the page and returns "URL: …", "Content-Type: …", "Method: …", an optional "Notes: …" line, "---" and the text. packages/coding-agent/src/tools/fetch.ts:159, packages/coding-agent/src/tools/fetch.ts:600
+- [ ] FILE-576 (P1) The text shown is cut at 300 lines or the byte limit of `read`; the whole text then goes to `local://<N>.log`. packages/coding-agent/src/tools/fetch.ts:59, packages/coding-agent/src/tools/fetch.ts:773
+- [ ] FILE-577 (P1) `:raw` returns the body as sent, without header, site readers or browser; `:10-20`, `:5-10,20-30` and a tail count select lines of the result. packages/coding-agent/src/tools/fetch.ts:166, packages/coding-agent/src/tools/fetch.ts:598
+- [ ] FILE-578 (P1) The request times out after 30 seconds, capped by `tools.maxTimeout`. packages/coding-agent/src/tools/fetch.ts:583
+- [ ] FILE-579 (P1) PNG, JPEG, GIF and WebP are returned as an image, resized to at most 300 KiB; sources above 20 MiB are not shown and the note says why. packages/coding-agent/src/tools/fetch.ts:93, packages/coding-agent/src/tools/fetch.ts:94, packages/coding-agent/src/tools/fetch.ts:493
+- [ ] FILE-580 (P2) Two range groups answer "URL selector has multiple range groups; combine them with commas (e.g. `:5-10,20-30`)."; others "Invalid URL line selector: X". packages/coding-agent/src/tools/fetch.ts:169, packages/coding-agent/src/tools/fetch.ts:175
+- [ ] FILE-581 (P2) A payload labelled as an image that cannot be decoded answers "Fetched payload was labeled <type>, but bytes were not a valid image." packages/coding-agent/src/tools/fetch.ts:511
+- [ ] FILE-582 (P2) PDF, DOCX, PPTX, XLSX and EPUB are recognised by type, extension or `%PDF-` and converted to text with the note "Converted with markit"; 50 characters or fewer count as no usable output. packages/coding-agent/src/tools/fetch.ts:209, packages/coding-agent/src/tools/fetch.ts:538
+- [ ] FILE-583 (P2) A notebook, a SQLite file (its table list) and an archive (its root, at most 500 entries) are shown as for local files. packages/coding-agent/src/tools/fetch.ts:384, packages/coding-agent/src/tools/fetch.ts:398, packages/coding-agent/src/tools/fetch.ts:407
+- [ ] FILE-584 (P2) Other binary content gives "[Binary content: <type>, <size>] <url>"; audio and video bodies are not downloaded unless the model can take them. packages/coding-agent/src/tools/fetch.ts:262, packages/coding-agent/src/tools/fetch.ts:241
+- [ ] FILE-585 (P2) `<archive address>:<member>` reads one file or folder inside a remote archive; missing: '<url> has no member "X".' packages/coding-agent/src/tools/fetch.ts:694
+- [ ] FILE-586 (P2) `?q=<jq filter>` on a JSON address is applied locally and not sent, only if the text looks like a jq filter; a note names the filter. packages/coding-agent/src/tools/fetch.ts:625, packages/coding-agent/src/tools/fetch.ts:665
+- [ ] FILE-587 (P2) A body cut at the download limit carries "Response body exceeded <size> and was cut mid-stream; content is incomplete". packages/coding-agent/src/tools/fetch.ts:591
+- [ ] FILE-588 (P2) A page behind a bot check is Method "blocked", an HTTP error "failed", both with empty text; 204 is "no-content". packages/coding-agent/src/tools/fetch.ts:465, packages/coding-agent/src/tools/fetch.ts:457
+- [ ] FILE-589 (P2) `grep` on a web address searches the fetched text; with `fetch.enabled` false: "URL reads are disabled by settings."; a failed fetch: "Cannot search <name>: …", with secrets in the address left out. packages/coding-agent/src/tools/fetch.ts:723, packages/coding-agent/src/tools/fetch.ts:731
+
+### Shared file-system layer
+
+- [ ] FILE-590 (P1) One file system is used by the tools and by the built-in shell, so a shell command and a tool see the same files, addresses and errors. crates/vfs/src/lib.rs:1, crates/xfs/src/lib.rs:4
+- [ ] FILE-591 (P2) Path arithmetic never puts the working directory before an address, never climbs above `scheme://` with `..`, and percent-encodes names it joins. crates/vfs/src/path.rs:3
+- [ ] FILE-592 (P2) What one shell command changed is reported as a set of files by comparing contents before and after: temporary files that vanish, binary, very large and special files are left out. crates/vfs/src/changes.rs:3
+- [ ] FILE-593 (P2) A walk that starts on a local disk names network mounts it meets but does not enter them; a walk started on a network disk runs normally. crates/xfs/src/fs/mounts.rs:4
+- [ ] FILE-594 (P3) On Windows `/c/x`, `/tmp`, `/dev/null` and the root of Git for Windows are understood, and `name` finds `name.exe`. crates/vfs/src/msys.rs:1
+- [ ] FILE-595 (P3) Names with broken Unicode on Windows survive listing and reopening unchanged. crates/xfs/src/fs/wtf8.rs:1
+- [ ] FILE-596 (P3) Below an ovnfs mount searches are answered by its daemon; any difference in options or an error falls back to the normal walk. crates/xfs/src/ovnfs.rs:1
+
+### Session history in eval (archive)
+
+- [ ] FILE-597 (P2) With `archive.enabled` (default true) the `eval` tool has an `archive` object in JavaScript and Python; it is no tool of its own and never writes. packages/coding-agent/src/tools/settings.ts:992, packages/coding-agent/src/prompts/tools/archive.md:3
+- [ ] FILE-598 (P2) Methods: `projects`, `sessions`, `search`, `session`, `prompts`, `recaps`, `calls`, `grep`, `stats`, `messages`, `transcript`; each prints a list (off with `silent`) and returns plain records in which missing values are null. packages/coding-agent/src/prompts/tools/archive.md:7, packages/coding-agent/src/archive/archive.ts:3
+- [ ] FILE-599 (P2) `project` left out means the current project, `"*"` all; `limit` 1 to 500, default 20, and up to 10000 for `calls`, `grep`, `messages`. packages/coding-agent/src/prompts/tools/archive.md:9
+- [ ] FILE-600 (P2) `since` and `until` take an age (`90m`, `36h`, `8d`, `2w`), an ISO date (local midnight) or a date-time; else 'archive since must be an age like "8d", an ISO date, or an ISO date-time; got "X"'; wrong order: "archive since must be before until". packages/coding-agent/src/archive/prelude-definition.ts:117, packages/coding-agent/src/archive/prelude-definition.ts:135
+- [ ] FILE-601 (P2) A session is named by a unique id start or its file: 'No session id starts with "X".', '"X" matches N sessions (…); use a longer prefix.', "Not a readable session file: …". packages/coding-agent/src/archive/archive.ts:322, packages/coding-agent/src/archive/archive.ts:327, packages/coding-agent/src/archive/archive.ts:247
+- [ ] FILE-602 (P2) `search` finds sessions in which every word starts a word of the title, a recap or a message, without regard to case and accents, and says when the index is still catching up. packages/coding-agent/src/archive/archive.ts:172
+- [ ] FILE-603 (P2) `calls`, `grep` and `stats` filter tool calls and texts by tool, regex, error, time and project; `subagents: true` adds subagent transcripts; flags other than i, m, s: 'archive flags may hold only i, m, and s; got "X"'. packages/coding-agent/src/archive/prelude-definition.ts:147, packages/coding-agent/src/archive/activity.ts:123
+- [ ] FILE-604 (P2) `calls` shortens a result over 1,000 characters to its first and last 500 and an argument over 4,000 to its first and last 2,000; filters see the whole text. packages/coding-agent/src/prompts/tools/archive.md:30
+- [ ] FILE-605 (P2) `transcript` renders one session within a budget of 500 to 1,000,000 characters (default 4,000), by detail level and turns. packages/coding-agent/src/archive/transcript.ts:16, packages/coding-agent/src/archive/prelude-definition.ts:86
+- [ ] FILE-606 (P2) A model that may not see archived reasoning gets no thinking records, and `reasoning` is null. packages/coding-agent/src/prompts/tools/archive.md:21
+
+### Images as addresses instead of inline data
+
+- [ ] FILE-607 (P2) `images.urls.enabled` (default false) publishes outgoing images and sends the model a short address; on any failure the image goes inline. packages/coding-agent/src/blob-broker/settings.ts:25
+- [ ] FILE-608 (P2) Backends are tried in order: default `provider-files`, `tailscale`, `cloudflared`, `litterbox` (`images.urls.backends`); a failing one is logged and the next is tried. packages/coding-agent/src/blob-broker/settings.ts:8, packages/coding-agent/src/blob-broker/service.ts:476
+- [ ] FILE-609 (P2) Addresses are used only with models that take images: the OpenAI-style interfaces, `anthropic-messages` of provider `anthropic`, and `google-vertex`. packages/coding-agent/src/blob-broker/context-images.ts:15, packages/coding-agent/src/blob-broker/context-images.ts:31
+- [ ] FILE-610 (P2) `provider-files` uploads to the Files interface of Anthropic, OpenAI or Gemini with the model's own credential and reuses the handle for equal content. packages/coding-agent/src/blob-broker/provider-files.ts:22, packages/coding-agent/src/blob-broker/provider-files.ts:203
+- [ ] FILE-611 (P2) An image already sent keeps its form (address, file or inline) in later requests to the same model while it stays valid, so the prompt cache holds. packages/coding-agent/src/blob-broker/service.ts:656
+- [ ] FILE-612 (P2) If the provider rejects a request before any output and it is not a context overflow, the request is repeated with the next backend and at last inline. packages/coding-agent/src/blob-broker/stream-fallback.ts:61
+- [ ] FILE-613 (P2) If inline works where an address failed, that provider gets no addresses for the rest of the session. packages/coding-agent/src/blob-broker/stream-fallback.ts:92, packages/coding-agent/src/blob-broker/service.ts:951
+- [ ] FILE-614 (P2) An image whose source is gone becomes the text "[image unavailable: render source expired]". packages/coding-agent/src/blob-broker/context-images.ts:121
+- [ ] FILE-615 (P2) The local server binds `images.urls.bindHost` (127.0.0.1) on a free port and answers only GET and HEAD (else 405); names are 32 random hex digits plus extension; unknown 404, expired 410. packages/coding-agent/src/blob-broker/store.ts:114, packages/coding-agent/src/blob-broker/store.ts:603, packages/coding-agent/src/blob-broker/broker.ts:145
+- [ ] FILE-616 (P2) Links live `images.urls.ttlHours` (72) hours from the last time they were sent, 0 means as long as the server runs; the same link is kept on resume. packages/coding-agent/src/blob-broker/settings.ts:90, packages/coding-agent/src/blob-broker/store.ts:300
+- [ ] FILE-617 (P2) Without a disk store at most 256 MiB stay in memory, the longest unused go first. packages/coding-agent/src/blob-broker/store.ts:116, packages/coding-agent/src/blob-broker/store.ts:467
+- [ ] FILE-618 (P2) The index is `urls-index-<destination>-<project hash>.json` in the blobs folder (version 2), written atomically half a second after a change; an unreadable one starts fresh. packages/coding-agent/src/blob-broker/service.ts:1032, packages/coding-agent/src/blob-broker/store.ts:117, packages/coding-agent/src/blob-broker/store.ts:169
+- [ ] FILE-619 (P2) Rendered context images are published before they exist and drawn at the first request, at most 60 seconds; upload backends cannot do this. packages/coding-agent/src/blob-broker/broker.ts:79, packages/coding-agent/src/blob-broker/broker.ts:129
+- [ ] FILE-620 (P2) Savings per request are appended to `image-savings-<project hash>.jsonl`; damaged lines are ignored when summed. packages/coding-agent/src/blob-broker/savings.ts:43
+- [ ] FILE-621 (P2) `omp images` shows status, checks (config, index, disk, health), a probe and purge; purge without apply only reports, with it remote copies are deleted first and failures listed. packages/coding-agent/src/blob-broker/broker.ts:347, packages/coding-agent/src/blob-broker/broker.ts:409, packages/coding-agent/src/cli/images-cli.ts:241
+
+### Image destinations: tunnels
+
+- [ ] FILE-622 (P2) A tunnel has 30 seconds to print its address: "<program> did not report a tunnel URL within 30s", "<program> exited with code N before reporting a tunnel URL", 'imageUrls exposure "X" requires the Y binary on PATH'. packages/coding-agent/src/blob-broker/exposure.ts:308, packages/coding-agent/src/blob-broker/exposure.ts:303, packages/coding-agent/src/blob-broker/exposure.ts:166
+- [ ] FILE-623 (P2) Before use the public address must answer 204 at `/.well-known/omp-blob-health`; at most 10 tries, else "Exposure health probe for X failed with status Y". packages/coding-agent/src/blob-broker/broker.ts:150, packages/coding-agent/src/blob-broker/exposure.ts:222
+- [ ] FILE-624 (P2) If the tunnel program ends, images go inline again; stopping sends a normal end signal and after 2 seconds a kill, only to the program omp started. packages/coding-agent/src/blob-broker/broker.ts:181, packages/coding-agent/src/blob-broker/exposure.ts:230
+- [ ] FILE-625 (P2) `cloudflared`, `ngrok`, `tailscale` (funnel) are started with fixed arguments and their address is read from the output. packages/coding-agent/src/blob-broker/exposure.ts:378, packages/coding-agent/src/blob-broker/exposure.ts:388, packages/coding-agent/src/blob-broker/exposure.ts:397
+- [ ] FILE-626 (P2) `direct` serves under `publicBaseUrl` or `http://<bindHost>:<port>`; `ssh` needs `publicBaseUrl` and `sshTarget` and forwards remote port 8787. packages/coding-agent/src/blob-broker/exposure.ts:374, packages/coding-agent/src/blob-broker/exposure.ts:525
+- [ ] FILE-627 (P3) `localhost-run`, `pinggy` (with a token it reconnects), `devtunnel`, `zrok`, `bore` (server default bore.pub) and `named-cloudflared` (token, or config file and tunnel name). packages/coding-agent/src/blob-broker/exposure.ts:402, packages/coding-agent/src/blob-broker/exposure.ts:327, packages/coding-agent/src/blob-broker/exposure.ts:469, packages/coding-agent/src/blob-broker/exposure.ts:478, packages/coding-agent/src/blob-broker/exposure.ts:487, packages/coding-agent/src/blob-broker/exposure.ts:497
+
+### Image destinations: uploads
+
+- [ ] FILE-628 (P2) `command` runs `images.urls.command` split like a shell line without a shell; `{file}` is required ("images.urls.command must reference {file}"), `{mime}` and `{ext}` optional; the last address printed counts; 60 second limit. packages/coding-agent/src/blob-broker/uploaders.ts:34, packages/coding-agent/src/blob-broker/uploaders.ts:97, packages/coding-agent/src/blob-broker/uploaders.ts:120
+- [ ] FILE-629 (P2) Each image is uploaded once per content; a failed upload may be tried again. packages/coding-agent/src/blob-broker/uploaders.ts:184
+- [ ] FILE-630 (P2) Without login: `litterbox` (option `ttl` 1h, 12h, 24h or 72h, default 24h), `catbox`, `0x0`, `uguu`, `tmpfiles` (default 1h, 60 seconds to 48 hours). packages/coding-agent/src/blob-broker/uploaders-anonymous.ts:90, packages/coding-agent/src/blob-broker/uploaders-anonymous.ts:157
+- [ ] FILE-631 (P3) Own Pomf server (`uploadUrl`), Plik, transfer.sh replacement and a shared folder with a public address; paths may not leave the configured root. packages/coding-agent/src/blob-broker/uploaders-anonymous.ts:230, packages/coding-agent/src/blob-broker/uploaders-self-hosted.ts:300, packages/coding-agent/src/blob-broker/destinations.ts:503
+- [ ] FILE-632 (P3) S3 and relatives: `amazon-s3`, `r2`, `tigris`, `minio`, `garage`, `backblaze-b2` (own or S3 keys), `google-cloud-storage`, `azure-storage`. packages/coding-agent/src/blob-broker/uploaders-object-storage.ts:137, packages/coding-agent/src/blob-broker/destinations.ts:262
+- [ ] FILE-633 (P3) Cloud drives: `dropbox`, `onedrive` (parts of 64 MiB), `google-drive`, `box`, `seafile`, `owncloud`; they need a public share link and fail if sharing is off. packages/coding-agent/src/blob-broker/uploaders-cloud-drives.ts:24, packages/coding-agent/src/blob-broker/uploaders-cloud-drives.ts:153, packages/coding-agent/src/blob-broker/uploaders-self-hosted.ts:53
+- [ ] FILE-634 (P3) Image hosts: `imgur`, `imageshack`, `flickr`, `vgyme`, `chevereto`, `s-ul`; `discord` through a webhook (address valid 24 hours if it names no end). packages/coding-agent/src/blob-broker/uploaders-image-hosts.ts:16, packages/coding-agent/src/blob-broker/uploaders-discord.ts:15
+- [ ] FILE-635 (P3) `ftp` also does ftps and sftp through an outside program, 120 second limit. packages/coding-agent/src/blob-broker/uploaders-self-hosted.ts:24, packages/coding-agent/src/blob-broker/uploaders-self-hosted.ts:180
+- [ ] FILE-636 (P3) Shut services (`puush`, `mediafire`, `sendspace`, `localhostr`, `lambda`, `lobfile`) work only with a replacement address: "a user-supplied replacement endpoint is required". packages/coding-agent/src/blob-broker/uploaders-legacy.ts:64
+- [ ] FILE-637 (P3) Destinations that cannot give an image address (`photobucket`, `vault`, `youtube`, `streamable`, `email`, the ShareX entries) are refused with their reason and not offered in the settings. packages/coding-agent/src/blob-broker/uploaders.ts:153, packages/coding-agent/src/blob-broker/settings.ts:15
+
+### Result details for front ends
+
+- [ ] FILE-638 (P1) A read result carries, where known: resolved path, directory flag, file size, total lines, cut statistics, summary counts, conflict count, suffix match from/to and the shown text with its start line; web reads carry address, final address, type, method and notes. packages/coding-agent/src/tools/details/read.ts:1, packages/coding-agent/src/tools/details/fetch.ts:1
+- [ ] FILE-639 (P1) An edit result carries per file: path, diff, first changed line, operation (`create`, `delete`, `update`), move target, error text, diagnostics, old and new text. packages/coding-agent/src/tools/details/edit.ts:1
+- [ ] FILE-640 (P1) A write result carries resolved path, diagnostics and whether the file was made executable. packages/coding-agent/src/tools/details/write.ts:1
+- [ ] FILE-641 (P1) `grep` and `glob` results carry counts, files, limits reached, missing paths and the shown text; `glob` also a timeout flag. packages/coding-agent/src/tools/details/grep.ts:1, packages/coding-agent/src/tools/details/glob.ts:1
+- [ ] FILE-642 (P2) `ast_grep` and `ast_edit` results carry match or replacement counts, files searched, parse errors with their total, and for edits whether it was applied. packages/coding-agent/src/tools/details/ast-grep.ts:1, packages/coding-agent/src/tools/details/ast-edit.ts:1
+
 ### approval: modes and policies
 
-- [ ] FILE-458 (P1) `tools.approvalMode` is `yolo` by default; the others are `write`, `always-ask` and `always-ask-cached`; an unknown value counts as `yolo`, a call without settings as `always-ask`. packages/coding-agent/src/tools/settings.ts:451, packages/coding-agent/src/tools/approval.ts:117
-- [ ] FILE-459 (P1) Each call has a tier read, write or exec; `yolo` runs all, `write` runs read and write, `always-ask` runs only read without asking. packages/coding-agent/src/tools/approval.ts:213, packages/coding-agent/src/tools/approval.ts:547
-- [ ] FILE-460 (P1) `--auto-approve` style contexts force `yolo` but still honour `deny` entries of `tools.approval`. packages/coding-agent/src/tools/approval.ts:117, packages/coding-agent/src/tools/approval.ts:484
-- [ ] FILE-461 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
-- [ ] FILE-462 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
-- [ ] FILE-463 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
-- [ ] FILE-464 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
-- [ ] FILE-465 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
+- [ ] FILE-643 (P1) `tools.approvalMode` is `yolo` by default; the others are `write`, `always-ask` and `always-ask-cached`; an unknown value counts as `yolo`, a call without settings as `always-ask`. packages/coding-agent/src/tools/settings.ts:451, packages/coding-agent/src/tools/approval.ts:117
+- [ ] FILE-644 (P1) Each call has a tier read, write or exec; `yolo` runs all, `write` runs read and write, `always-ask` runs only read without asking. packages/coding-agent/src/tools/approval.ts:213, packages/coding-agent/src/tools/approval.ts:547
+- [ ] FILE-645 (P1) `--auto-approve` style contexts force `yolo` but still honour `deny` entries of `tools.approval`. packages/coding-agent/src/tools/approval.ts:117, packages/coding-agent/src/tools/approval.ts:484
+- [ ] FILE-646 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
+- [ ] FILE-647 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
+- [ ] FILE-648 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
+- [ ] FILE-649 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
+- [ ] FILE-650 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
 
 ### approval: restricted folders
 
-- [ ] FILE-466 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
-- [ ] FILE-467 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
-- [ ] FILE-468 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
-- [ ] FILE-469 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
+- [ ] FILE-651 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
+- [ ] FILE-652 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
+- [ ] FILE-653 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
+- [ ] FILE-654 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
 
 ### approval: remembered answers
 
-- [ ] FILE-470 (P2) In `always-ask-cached` a call runs when all its targets were approved before, by file or folder and for the same or a higher tier; a new target asks with `target not yet approved`; reads without targets run. packages/coding-agent/src/tools/approval.ts:241, packages/coding-agent/src/tools/approval.ts:253
-- [ ] FILE-471 (P2) "Always" answers are kept in `approval-cache.db` in the agent folder, table `grants(key, tool, approved_at)`, key `<tier>\0<path>`; others live until the session ends. packages/coding-agent/src/tools/approval-cache.ts:8, packages/coding-agent/src/tools/approval-cache.ts:20, packages/coding-agent/src/tools/approval-cache.ts:69
-- [ ] FILE-472 (P2) A folder answer covers its direct files only; a recursive search is remembered as its own kind of key. packages/coding-agent/src/tools/approval.ts:229, packages/coding-agent/src/tools/approval-targets.ts:26
-- [ ] FILE-473 (P2) Public web URLs are not asked per target; localhost, private, link-local and shared address ranges and names without a dot are. packages/coding-agent/src/tools/approval-targets.ts:36
-- [ ] FILE-474 (P2) Clearing the approvals empties the database and all sessions of that agent folder. packages/coding-agent/src/tools/approval-cache.ts:153
+- [ ] FILE-655 (P2) In `always-ask-cached` a call runs when all its targets were approved before, by file or folder and for the same or a higher tier; a new target asks with `target not yet approved`; reads without targets run. packages/coding-agent/src/tools/approval.ts:241, packages/coding-agent/src/tools/approval.ts:253
+- [ ] FILE-656 (P2) "Always" answers are kept in `approval-cache.db` in the agent folder, table `grants(key, tool, approved_at)`, key `<tier>\0<path>`; others live until the session ends. packages/coding-agent/src/tools/approval-cache.ts:8, packages/coding-agent/src/tools/approval-cache.ts:20, packages/coding-agent/src/tools/approval-cache.ts:69
+- [ ] FILE-657 (P2) A folder answer covers its direct files only; a recursive search is remembered as its own kind of key. packages/coding-agent/src/tools/approval.ts:229, packages/coding-agent/src/tools/approval-targets.ts:26
+- [ ] FILE-658 (P2) Public web URLs are not asked per target; localhost, private, link-local and shared address ranges and names without a dot are. packages/coding-agent/src/tools/approval-targets.ts:36
+- [ ] FILE-659 (P2) Clearing the approvals empties the database and all sessions of that agent folder. packages/coding-agent/src/tools/approval-cache.ts:153
 
 ### approval: the question
 
-- [ ] FILE-475 (P1) The question reads `Allow tool: <name>`, for MCP tools `Origin: MCP server tool`, then `Reason: …` and the tool's details, else `Arguments:` with the values as indented text. packages/coding-agent/src/tools/approval.ts:761, packages/coding-agent/src/tools/approval.ts:749
-- [ ] FILE-476 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
-- [ ] FILE-477 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143
-- [ ] FILE-478 (P2) Grant labels: `Approve Directory: <path>`, `Always Approve Directory: <path>`, `Approve File`, `Always Approve File`, or `Approve`/`Always Approve` when the target is no file. packages/coding-agent/src/tools/approval.ts:894
-- [ ] FILE-479 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
-- [ ] FILE-480 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
-- [ ] FILE-481 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
-- [ ] FILE-482 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
-- [ ] FILE-483 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
-- [ ] FILE-484 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
+- [ ] FILE-660 (P1) The question reads `Allow tool: <name>`, for MCP tools `Origin: MCP server tool`, then `Reason: …` and the tool's details, else `Arguments:` with the values as indented text. packages/coding-agent/src/tools/approval.ts:761, packages/coding-agent/src/tools/approval.ts:749
+- [ ] FILE-661 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
+- [ ] FILE-662 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143
+- [ ] FILE-663 (P2) Grant labels: `Approve Directory: <path>`, `Always Approve Directory: <path>`, `Approve File`, `Always Approve File`, or `Approve`/`Always Approve` when the target is no file. packages/coding-agent/src/tools/approval.ts:894
+- [ ] FILE-664 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
+- [ ] FILE-665 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
+- [ ] FILE-666 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
+- [ ] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
+- [ ] FILE-668 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
+- [ ] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
+
+## Gaps
+
+- Read only by outline (documentation, public functions, error texts): `crates/vfs`, `crates/xfs/src/{exec,ovnfs}.rs`, `crates/xfs/src/fs`, `packages/coding-agent/src/archive/{archive,activity}.ts`, the single upload destinations in `packages/coding-agent/src/blob-broker/uploaders-*.ts` (request fields and options of each host are not listed), the clients for provider files.
+- Internal addresses read by error texts and prompt only: `git/status`, `log`, `branch`, `tag`, `show`; `mr://`; `security://`; `memory://`; parts of `session://`, `vault://` and `url-filesystem.ts`.
+- Not read: `crates/edit/src/stream_json.rs`, the natives for held files and workspace listing, `packages/coding-agent/src/internal-urls/snapcompact-archive.ts`, `packages/coding-agent/src/cli/images-cli.ts` (command options and output), the tests of the blob broker and of the archive prelude.
+- Site readers, remote readers and browser fallback behind web reads belong to the web area; how results are drawn on screen belongs to the terminal area; `agent://` and `proc://` are listed here only as addresses.
+- Nothing was run: all rows come from reading the source, none from a recorded run.

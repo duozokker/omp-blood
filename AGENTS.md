@@ -22,6 +22,11 @@ Test the narrowest target first (`bl test -k "name part" path/file_tests.blood`)
 settle "what does upstream do" instead of guessing. A fake server and a program need one box:
 `$S/bin/box bash -c 'python3 -I $S/bin/fake-provider.py PORT LOG & sleep 1; …'`. Never real accounts, real keys or `~/.omp`.
 
+Scripted conversations: `$S/bin/duel --old-only case.json` runs one against upstream with a fake provider (chat completions, Anthropic
+messages or OpenAI responses) and keeps stdout, stderr, every request, changed files and session files in
+`/tmp/omp-box/duel/<case>.old.json`; `$S/bin/duel --port BINARY case.json` runs the port too and prints the differences. The case format is
+in its first lines, examples in `$S/duels/`. Use it for what a tool returns to the model instead of writing a server of your own.
+
 ## Signals
 
 `IoChild.pid()` is 0 once a child is reaped, and 0 is the parent of process 1. Signal only a process this code started and has not

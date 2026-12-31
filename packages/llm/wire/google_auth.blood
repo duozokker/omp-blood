@@ -1,0 +1,227 @@
+/// Access tokens for Vertex AI from Google's Application Default Credentials.
+///
+/// Sources in order: an explicit token in the environment, the file of `GOOGLE_APPLICATION_CREDENTIALS`, gcloud's own user file,
+/// the metadata server of a Google machine. `GoogleEnv.read()` is taken once, before the shared layers are built;
+/// `vertex_token(env, cache)` answers a token and keeps it until shortly before it expires.
+namespace omp.llm.wire
+
+priv const TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+priv const METADATA_URL: str = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+priv const CLOUD_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+priv const NO_CREDENTIALS: str = "Vertex AI requires Application Default Credentials. Set GOOGLE_APPLICATION_CREDENTIALS, run `gcloud auth application-default login`, or run on a GCE/Cloud Run instance with a service account."
+
+@derive(Show)
+pub struct GoogleAuthError { pub message: str, pub status: u64 = 0 }
+
+/// What the environment says about Google Cloud.
+pub struct GoogleEnv {
+    pub api_key: str = ""
+    pub project: str = ""
+    pub location: str = ""
+    priv token: str = ""
+    priv file: str = ""
+    priv user_file: str = ""
+    priv skew_ms: u64 = 60_000
+}
+
+pub fn GoogleEnv.read() -> GoogleEnv needs { std.sys.Env } {
+    let skew: Option<u64> = try google_env(["GOOGLE_VERTEX_REFRESH_SKEW_MS"]).trim().parse_u64()
+    GoogleEnv {
+        api_key: google_env(["GOOGLE_CLOUD_API_KEY"])
+        project: google_env(["GOOGLE_CLOUD_PROJECT", "GCP_PROJECT", "GCLOUD_PROJECT"])
+        location: google_env(["GOOGLE_VERTEX_LOCATION", "GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION"])
+        token: google_env(["GOOGLE_CLOUD_ACCESS_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN"])
+        file: google_env(["GOOGLE_APPLICATION_CREDENTIALS"])
+        user_file: std.path.join(omp.core.user_home(), ".config/gcloud/application_default_credentials.json")
+        skew_ms: if (skew ?? 0) > 0 { skew ?? 0 } else { 60_000 }
+    }
+}
+
+/// The first of these variables that is set and not empty.
+priv fn google_env(names: [str]) -> str needs { std.sys.Env } {
+    for n in names { if std.sys.Env.var(n) is .Some(v) { if !v.is_empty() { return v.clone() } } }
+    ""
+}
+
+pub struct VertexTokens {
+    priv token: str = ""
+    priv expires_ms: u64 = 0
+    /// Workforce refresh tokens the server replaced: the one in the file and its successor. The file is never rewritten.
+    priv rotated: Vec<(str, str)> = []
+}
+
+pub fn VertexTokens.cache() -> std.sync.Shared<std.sync.Mutex<VertexTokens>> { std.sync.Shared.new_mutex<VertexTokens>(VertexTokens {}) }
+
+priv struct Grant { token: str, lifetime_s: u64 }
+
+/// A bearer token. Callers that come while one is fetched wait for it instead of fetching their own.
+pub fn vertex_token(env: GoogleEnv, cache: std.sync.Shared<std.sync.Mutex<VertexTokens>>) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { GoogleAuthError }
+{
+    if !env.token.is_empty() { return env.token.clone() }
+    let answer: Result<str, GoogleAuthError> = std.sync.Shared.with_mutex(cache) { mut c =>
+        if c.expires_ms > google_now_ms() + env.skew_ms { .Ok(c.token.clone()) } else {
+            match (try fetch_grant(env, mut c)) {
+                .Ok(g) => {
+                    c.token = g.token.clone()
+                    c.expires_ms = google_now_ms() + g.lifetime_s * 1000
+                    .Ok(g.token.clone())
+                },
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+    answer?
+}
+
+priv fn google_now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+priv fn fetch_grant(env: GoogleEnv, mut c: VertexTokens) -> Grant
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { GoogleAuthError }
+{
+    let path = if env.file.is_empty() { env.user_file.clone() } else { env.file.clone() }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        if !env.file.is_empty() { fail GoogleAuthError { message: "GOOGLE_APPLICATION_CREDENTIALS points to a missing file: $path" } }
+        return metadata_grant()?
+    }
+    let text = std.sys.Fs.read_text(path) ?? fail GoogleAuthError { message: "Could not read the Google credentials in $path" }
+    let creds = std.json.Value.parse(text) ?? fail GoogleAuthError { message: "The Google credentials in $path are not valid JSON" }
+    match omp.core.text_or(creds, "type", "") {
+        "external_account_authorized_user" => workforce_grant(creds, mut c)?,
+        "impersonated_service_account" => impersonated_grant(creds)?,
+        _ => direct_grant(creds)?,
+    }
+}
+
+/// A user's own login or a service account's key.
+priv fn direct_grant(creds: std.json.Value) -> Grant
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { GoogleAuthError }
+{
+    match omp.core.text_or(creds, "type", "") {
+        "service_account" => {
+            let form: Vec<(str, str)> = [("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"), ("assertion", signed_assertion(creds)?)]
+            read_grant(post_google(TOKEN_URL, google_form(form), "application/x-www-form-urlencoded", "", "Google OAuth")?)
+        },
+        "authorized_user" => {
+            let form: Vec<(str, str)> = []
+            for key in ["client_id", "client_secret", "refresh_token"] { form.push((key.clone(), omp.core.text_or(creds, key, ""))) }
+            form.push(("grant_type", "refresh_token"))
+            read_grant(post_google(TOKEN_URL, google_form(form), "application/x-www-form-urlencoded", "", "Google OAuth")?)
+        },
+        other => fail GoogleAuthError { message: "Unsupported ADC credential type: $other" },
+    }
+}
+
+priv fn workforce_grant(creds: std.json.Value, mut c: VertexTokens) -> Grant needs { http.Client } fails { GoogleAuthError } {
+    let filed = omp.core.text_or(creds, "refresh_token", "")
+    let current = filed.clone()
+    for (from, to) in c.rotated { if from == filed { current = to.clone() } }
+    let pair = "${omp.core.text_or(creds, "client_id", "")}:${omp.core.text_or(creds, "client_secret", "")}"
+    let form: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", current)]
+    let basic = "Basic ${std.enc.base64_str(std.bytes.of_str(pair), .Standard)}"
+    let answer = post_google(omp.core.text_or(creds, "token_url", ""), google_form(form), "application/x-www-form-urlencoded", basic, "Google OAuth")?
+    let next = omp.core.text_or(answer, "refresh_token", "")
+    if !next.is_empty() {
+        c.rotated.retain({ pair => pair.0 != filed })
+        c.rotated.push((filed, next))
+    }
+    read_grant(answer)
+}
+
+priv fn impersonated_grant(creds: std.json.Value) -> Grant
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { GoogleAuthError }
+{
+    let url = omp.core.text_or(creds, "service_account_impersonation_url", "")
+    let last = url.split("/")[url.split("/").len() - 1].clone()
+    let cut = match (try last.split_once(":")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => ("", "") }
+    if cut.0.is_empty() || (cut.1 != "generateAccessToken" && cut.1 != "generateIdToken") {
+        fail GoogleAuthError { message: "Cannot extract target principal from $url" }
+    }
+    let source = direct_grant(omp.core.at(creds, "source_credentials") ?? .Null)?
+    let body = omp.core.Obj.new()
+    body.list("delegates", omp.core.items_at(creds, "delegates"))
+    body.list("scope", [std.json.Value.Str(CLOUD_SCOPE)])
+    body.text("lifetime", "3600s")
+    let endpoint = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${cut.0}:generateAccessToken"
+    let answer = post_google(endpoint, omp.core.Obj.encode(move body), "application/json", "Bearer ${source.token}", "Google Impersonation")?
+    let ends = std.time.parse_rfc3339(omp.core.text_or(answer, "expireTime", "")) ?? std.sys.Clock.wall()
+    let left = (ends.ns - std.sys.Clock.wall().ns) / 1_000_000_000
+    Grant { token: omp.core.text_or(answer, "accessToken", ""), lifetime_s: if left > 0 { left.to_u64() } else { 0 } }
+}
+
+priv fn metadata_grant() -> Grant needs { http.Client } fails { GoogleAuthError } {
+    let missing = GoogleAuthError { message: NO_CREDENTIALS }
+    let asked = http.ClientRequest.get(METADATA_URL).with_timeout(http.ClientTimeout { total_ms: 2000 }).with_header("Metadata-Flavor", "Google") ?? fail missing.clone()
+    let answer = http.Client.execute(asked) ?? fail missing.clone()
+    if !answer.is_ok() { fail missing }
+    read_grant(std.json.Value.parse(answer.text() ?? "") ?? .Null)
+}
+
+priv fn read_grant(v: std.json.Value) -> Grant {
+    Grant { token: omp.core.text_or(v, "access_token", ""), lifetime_s: omp.core.uint_at(v, "expires_in") ?? 0 }
+}
+
+priv fn google_form(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in fields {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, name)
+        out.push("=")
+        std.url.encode_form(mut out, value)
+    }
+    out
+}
+
+/// `who` names the exchange in the error text.
+priv fn post_google(url: str, body: str, kind: str, authorization: str, who: str) -> std.json.Value needs { http.Client } fails { GoogleAuthError } {
+    let bad = GoogleAuthError { message: "$who token exchange failed: the request could not be built" }
+    let request = http.ClientRequest.post(url).with_timeout(http.ClientTimeout { total_ms: 30_000 }).with_text_body(body).with_header("Content-Type", kind) ?? fail bad.clone()
+    if !authorization.is_empty() { request = request.with_header("Authorization", authorization) ?? fail bad }
+    let answer = http.Client.execute(request) ?? fail GoogleAuthError { message: "$who token exchange failed: no answer from $url" }
+    let text = answer.text() ?? ""
+    if !answer.is_ok() { fail GoogleAuthError { message: "$who token exchange failed (${answer.status}): $text", status: answer.status.to_u64() } }
+    std.json.Value.parse(text) ?? .Null
+}
+
+/// The JWT with which a service account asks for a token.
+priv fn signed_assertion(creds: std.json.Value) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { GoogleAuthError }
+{
+    let now = google_now_ms() / 1000
+    let header = omp.core.Obj.new()
+    header.text("alg", "RS256")
+    header.text("typ", "JWT")
+    header.text_opt("kid", omp.core.text_at(creds, "private_key_id"))
+    let claims = omp.core.Obj.new()
+    claims.text("iss", omp.core.text_or(creds, "client_email", ""))
+    claims.text("scope", CLOUD_SCOPE)
+    claims.text("aud", TOKEN_URL)
+    claims.uint("exp", now + 3600)
+    claims.uint("iat", now)
+    let head = std.enc.base64_str(std.bytes.of_str(omp.core.Obj.encode(move header)), .UrlNoPad)
+    let unsigned = "$head.${std.enc.base64_str(std.bytes.of_str(omp.core.Obj.encode(move claims)), .UrlNoPad)}"
+    "$unsigned.${sign_rs256(unsigned, omp.core.text_or(creds, "private_key", ""))?}"
+}
+
+/// Blood has no RSA signature, so `openssl` makes it. The key goes through a pipe; only the text to sign and the signature touch the disk.
+priv fn sign_rs256(text: str, pem: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { GoogleAuthError } {
+    let failed = GoogleAuthError { message: "Could not sign with the service account's private key. This needs the openssl program and a valid key." }
+    let id = std.Uuid.v4() ?? fail failed.clone()
+    let dir = "/tmp/omp-${id.text()}"
+    std.sys.Fs.create_dir_mode(dir, 448) ?? fail failed.clone()
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    std.sys.Fs.write_atomic("$dir/text", text) ?? fail failed.clone()
+    let command = std.sys.command("openssl")
+    command.args = ["dgst", "-sha256", "-sign", "/dev/stdin", "-passin", "pass:", "-out", "$dir/signature", "$dir/text"]
+    command.timeout_ns = 10_000_000_000
+    let child = std.sys.spawn_stdin(command) ?? fail failed.clone()
+    let sent = try child.write_all(pem)
+    let exit = std.sys.PipeChild.close_exit(move child) ?? fail failed.clone()
+    if sent.is_err() || exit != .Code(0) { fail failed }
+    std.enc.base64_str(std.sys.Fs.read("$dir/signature") ?? fail failed, .UrlNoPad)
+}
