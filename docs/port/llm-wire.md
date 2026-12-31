@@ -70,11 +70,11 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-013 (P1) With a caller `maxTokens` the thinking budget is added on top (capped at the model max; 64000 when the caller gave none on budget models); if the cap leaves less than budget+4000 the budget shrinks, and below 1024 thinking is disabled. packages/ai/src/stream.ts:1319
 - [ ] WIRE-014 (P1) `PI_NO_INTERLEAVED_THINKING=1` turns off the interleaved-thinking budget path. packages/ai/src/stream.ts:1320
 - [ ] WIRE-015 (P1) `hideThinkingSummary` sends Anthropic `thinking.display: "omitted"` and no Responses reasoning summary; else `thinkingTitles` → `titles`, then `thinkingProgressUpdates` → `updates`. packages/ai/src/stream.ts:1721
-- [ ] WIRE-016 (P1) Google thinking: `google-level` models send a thinking level and grow `maxOutputTokens` by the effort budget; budget models send `thinkingBudget` (custom, catalog, else -1 dynamic), shrink it to `maxTokens-1024`, and turn thinking off if that is <= 0. packages/ai/src/stream.ts:1573
-- [ ] WIRE-017 (P1) Thinking off on Google sends budget 0 for budget models that allow it, level `MINIMAL` for suppress-when-off level models. packages/ai/src/stream.ts:1494
+- [x] WIRE-016 (P1) Google thinking: `google-level` models send a thinking level and grow `maxOutputTokens` by the effort budget; budget models send `thinkingBudget` (custom, catalog, else -1 dynamic), shrink it to `maxTokens-1024`, and turn thinking off if that is <= 0. packages/ai/src/stream.ts:1573
+- [x] WIRE-017 (P1) Thinking off on Google sends budget 0 for budget models that allow it, level `MINIMAL` for suppress-when-off level models. packages/ai/src/stream.ts:1494
 - [ ] WIRE-018 (P1) API `openrouter` goes to the Responses adapter unless `PI_OPENROUTER_RESPONSES=0`, which selects chat completions. packages/ai/src/stream.ts:668
 - [ ] WIRE-019 (P1) `resolveHeaders` models resolve their headers before every request, including retries. packages/ai/src/stream.ts:512
-- [ ] WIRE-020 (P2) Bedrock-Claude budgets: minimal 1024, low 2048, medium 8192, high 16384, xhigh 16384, max 32768; the output cap is raised to budget+1024 when possible, else the budget is cut to cap-1024. packages/ai/src/stream.ts:1359
+- [x] WIRE-020 (P2) Bedrock-Claude budgets: minimal 1024, low 2048, medium 8192, high 16384, xhigh 16384, max 32768; the output cap is raised to budget+1024 when possible, else the budget is cut to cap-1024. packages/ai/src/stream.ts:1359
 - [ ] WIRE-021 (P2) Effort `persistent` is allowed only on Codex models that support it (`Persistent reasoning requires a supported Codex model`); with reasoning disabled it is cleared. packages/ai/src/stream.ts:1461
 - [ ] WIRE-022 (P2) Explicit OpenAI prompt caching on a model without `supportsPromptCacheBreakpoints` fails with `OpenAI explicit prompt caching is unsupported for <provider>/<id>; enable compat.supportsPromptCacheBreakpoints only for a compatible endpoint.` packages/ai/src/stream.ts:1565
 - [ ] WIRE-023 (P2) `providers.maxInFlightRequests[provider]` (floored, >=1), capped by the auth rule's plan ceiling, queues requests FIFO per process and through an installed cross-process slot broker; aborting while queued rejects with `Provider request aborted before dispatch`. packages/ai/src/stream.ts:255
@@ -178,11 +178,11 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-100 (P1) A schema that cannot be made strict is sent unchanged with `strict:false`; `strict:true` only when enforcement succeeded; an explicit `tool.strict:false` stays on the wire where the provider allows the key. packages/ai/src/utils/schema/normalize.ts:2073
 - [ ] WIRE-101 (P1) `PI_NO_STRICT` disables strict mode everywhere and keeps the `strict` key off the wire. packages/ai/src/utils/schema/adapt.ts:14
 - [ ] WIRE-102 (P1) OpenAI Responses schemas: `oneOf`, unsupported regex lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`) and `unevaluatedItems` are rewritten or removed; unsupported `patternProperties` patterns fall back to `.*`; bare open objects are kept valid. packages/ai/src/utils/schema/normalize.ts:1188
-- [ ] WIRE-103 (P1) Google schemas drop the unsupported keyword set, turn `type:["T","null"]` into `nullable`, multi-types into `anyOf`, `const` into `enum`, add `properties:{}` to bare objects, and append dropped constraints to the description as `{key: value}`. packages/ai/src/utils/schema/normalize.ts:858
+- [x] WIRE-103 (P1) Google schemas drop the unsupported keyword set, turn `type:["T","null"]` into `nullable`, multi-types into `anyOf`, `const` into `enum`, add `properties:{}` to bare objects, and append dropped constraints to the description as `{key: value}`. packages/ai/src/utils/schema/normalize.ts:858
 - [ ] WIRE-104 (P1) `$ref`/`$defs` are inlined locally (cycles kept safe) where a provider needs it. packages/ai/src/utils/schema/dereference.ts:123
 - [ ] WIRE-105 (P1) Tool schemas that fail the strict meta-check report the first violation instead of being sent broken. packages/ai/src/utils/schema/strict-tool-validation.ts:85
 - [ ] WIRE-106 (P2) MCP, Moonshot/Kimi (MFJS), Ollama, Cursor and grammar-constrained hosts each have their own sanitizer (keyword sets in `fields.ts`). packages/ai/src/utils/schema/normalize.ts:923
-- [ ] WIRE-107 (P2) Ollama schemas are reduced to the keywords its template understands, open subschemas widened. packages/ai/src/utils/schema/normalize.ts:1012
+- [x] WIRE-107 (P2) Ollama schemas are reduced to the keywords its template understands, open subschemas widened. packages/ai/src/utils/schema/normalize.ts:1012
 - [ ] WIRE-108 (P2) Grammar-based hosts get a schema without the keywords their grammar compiler rejects. packages/ai/src/utils/schema/normalize.ts:1102
 - [ ] WIRE-109 (P2) Foundation-model (Apple) schemas are converted to its restricted form. packages/ai/src/utils/schema/foundation-models.ts:22
 - [ ] WIRE-110 (P2) Tool descriptions and schema descriptions can be stripped (deferred/description-in-prompt modes). packages/ai/src/utils/schema/wire.ts:687
@@ -435,49 +435,49 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-316 (P2) Copilot's billed usage (AI units) reported in the stream is recorded on usage. packages/ai/src/providers/github-copilot-billing.ts:26
 
 ### Amazon Bedrock
-- [ ] WIRE-317 (P2) Uses the Converse stream over HTTPS at `bedrock-runtime.<region>.amazonaws.com`; region comes from the ARN in the model id, an inference-profile geography, the environment, the guardrail ARN or the base URL, else us-east-1. packages/ai/src/providers/amazon-bedrock.ts:422
-- [ ] WIRE-318 (P2) Auth: a Bedrock API key (option or AWS_BEARER_TOKEN_BEDROCK) goes as Bearer and wins; otherwise SigV4 with resolved credentials; AWS_BEDROCK_SKIP_AUTH disables real signing. packages/ai/src/providers/amazon-bedrock.ts:270
-- [ ] WIRE-319 (P2) Credential chain: environment keys, then the profile (shared credentials and config files: static keys, role_arn with source_profile/credential_source/web identity, SSO, credential_process), then web identity, container and IMDS (off with AWS_EC2_METADATA_DISABLED=true); role chain cycles are errors. packages/ai/src/providers/aws-credentials.ts:127
-- [ ] WIRE-320 (P2) SSO tokens are read from `~/.aws/sso/cache`, refreshed and written back; missing or expired says to run `aws sso login`. packages/ai/src/providers/aws-credentials.ts:450
-- [ ] WIRE-321 (P2) Temporary credentials are cached until their Expiration (a missing or invalid one is an error) and dropped after an auth failure so the next try resolves afresh. packages/ai/src/providers/aws-credentials.ts:69
-- [ ] WIRE-322 (P2) Requests are SigV4-signed with host, x-amz-date, content hash and security token; caller headers cannot override those or content-type, accept, authorization, content-length. packages/ai/src/providers/aws-sigv4.ts:167
-- [ ] WIRE-323 (P2) The binary AWS event stream is decoded with prelude and message CRC32 checks. packages/ai/src/providers/aws-eventstream.ts:46
-- [ ] WIRE-324 (P2) Stream exceptions fail with `<code>: <message>` and a status from the exception name (400 by default). packages/ai/src/providers/amazon-bedrock.ts:97
-- [ ] WIRE-325 (P2) Stop reasons: end_turn/stop_sequence to stop; max_tokens/model_context_window_exceeded to length; tool_use to toolUse; anything else error, `guardrail_intervened` with `Response blocked by Amazon Bedrock guardrail (stop reason: …).`. packages/ai/src/providers/amazon-bedrock.ts:1133
-- [ ] WIRE-326 (P2) Cache points (at most 2, ttl 1h for long retention) are used for models with explicit prompt caching or AWS_BEDROCK_FORCE_CACHE, none when retention is none. packages/ai/src/providers/amazon-bedrock.ts:1449
-- [ ] WIRE-327 (P2) Thinking: adaptive models send `thinking: {type: adaptive}` with an effort; budget models send budget_tokens (1024/2048/8192/16384/32768/32768 for minimal…max, overridable), interleaved-thinking beta when asked. packages/ai/src/providers/amazon-bedrock.ts:1798
-- [ ] WIRE-328 (P2) tool choice `none` with tool blocks in history and no tools sends a placeholder `__no_tools__` tool so Bedrock accepts the request. packages/ai/src/providers/amazon-bedrock.ts:562
+- [x] WIRE-317 (P2) Uses the Converse stream over HTTPS at `bedrock-runtime.<region>.amazonaws.com`; region comes from the ARN in the model id, an inference-profile geography, the environment, the guardrail ARN or the base URL, else us-east-1. packages/ai/src/providers/amazon-bedrock.ts:422
+- [x] WIRE-318 (P2) Auth: a Bedrock API key (option or AWS_BEARER_TOKEN_BEDROCK) goes as Bearer and wins; otherwise SigV4 with resolved credentials; AWS_BEDROCK_SKIP_AUTH disables real signing. packages/ai/src/providers/amazon-bedrock.ts:270
+- [x] WIRE-319 (P2) Credential chain: environment keys, then the profile (shared credentials and config files: static keys, role_arn with source_profile/credential_source/web identity, SSO, credential_process), then web identity, container and IMDS (off with AWS_EC2_METADATA_DISABLED=true); role chain cycles are errors. packages/ai/src/providers/aws-credentials.ts:127
+- [x] WIRE-320 (P2) SSO tokens are read from `~/.aws/sso/cache`, refreshed and written back; missing or expired says to run `aws sso login`. packages/ai/src/providers/aws-credentials.ts:450
+- [x] WIRE-321 (P2) Temporary credentials are cached until their Expiration (a missing or invalid one is an error) and dropped after an auth failure so the next try resolves afresh. packages/ai/src/providers/aws-credentials.ts:69
+- [x] WIRE-322 (P2) Requests are SigV4-signed with host, x-amz-date, content hash and security token; caller headers cannot override those or content-type, accept, authorization, content-length. packages/ai/src/providers/aws-sigv4.ts:167
+- [x] WIRE-323 (P2) The binary AWS event stream is decoded with prelude and message CRC32 checks. packages/ai/src/providers/aws-eventstream.ts:46
+- [x] WIRE-324 (P2) Stream exceptions fail with `<code>: <message>` and a status from the exception name (400 by default). packages/ai/src/providers/amazon-bedrock.ts:97
+- [x] WIRE-325 (P2) Stop reasons: end_turn/stop_sequence to stop; max_tokens/model_context_window_exceeded to length; tool_use to toolUse; anything else error, `guardrail_intervened` with `Response blocked by Amazon Bedrock guardrail (stop reason: …).`. packages/ai/src/providers/amazon-bedrock.ts:1133
+- [x] WIRE-326 (P2) Cache points (at most 2, ttl 1h for long retention) are used for models with explicit prompt caching or AWS_BEDROCK_FORCE_CACHE, none when retention is none. packages/ai/src/providers/amazon-bedrock.ts:1449
+- [x] WIRE-327 (P2) Thinking: adaptive models send `thinking: {type: adaptive}` with an effort; budget models send budget_tokens (1024/2048/8192/16384/32768/32768 for minimal…max, overridable), interleaved-thinking beta when asked. packages/ai/src/providers/amazon-bedrock.ts:1798
+- [x] WIRE-328 (P2) tool choice `none` with tool blocks in history and no tools sends a placeholder `__no_tools__` tool so Bedrock accepts the request. packages/ai/src/providers/amazon-bedrock.ts:562
 - [ ] WIRE-329 (P3) Guardrails: identifier, version (default DRAFT) and trace are sent as config and headers. packages/ai/src/providers/amazon-bedrock.ts:1771
 - [ ] WIRE-330 (P3) Request metadata (at most 16 sanitised entries) is sent in `x-amzn-bedrock-request-metadata`. packages/ai/src/providers/amazon-bedrock.ts:627
 - [ ] WIRE-331 (P3) Anthropic compaction on Bedrock uses InvokeModelWithResponseStream with the Anthropic body; a stream ending before message_stop is an error. packages/ai/src/providers/amazon-bedrock.ts:733
 - [ ] WIRE-332 (P3) Bedrock Mantle endpoints are reached with their own bearer or SigV4 fetch wrapper. packages/ai/src/providers/bedrock-mantle.ts:19
 
 ### Google Generative AI, Vertex and Gemini interactions
-- [ ] WIRE-333 (P1) Generative AI posts to `/models/<id>:streamGenerateContent?alt=sse` with `x-goog-api-key`; a missing key is a missing-API-key error. packages/ai/src/providers/google.ts:41
-- [ ] WIRE-334 (P1) History maps to contents with model/user roles, functionCall and functionResponse parts; thought signatures are replayed only for the same provider and model and only when valid base64, with a skip-validator sentinel where Gemini demands one. packages/ai/src/providers/google-shared.ts:166
-- [ ] WIRE-335 (P1) STOP maps to stop (toolUse with calls), MAX_TOKENS to length; safety, blocklist, recitation, malformed call and other reasons fail with `Generation failed with finish reason: <reason>`. packages/ai/src/providers/google-shared.ts:1071
-- [ ] WIRE-336 (P1) A stream without finishReason fails with `Google API stream ended without a finish reason (connection dropped or response truncated)`. packages/ai/src/providers/google-shared.ts:1091
-- [ ] WIRE-337 (P1) STOP with no meaningful content is retried twice (500 ms, 1000 ms) then fails with `Google API returned an empty response (finishReason STOP with no content) after 3 attempts`. packages/ai/src/providers/google-shared.ts:1424
-- [ ] WIRE-338 (P1) Usage comes from usageMetadata (prompt, cached, candidates, thoughts) with cost computed from the catalog. packages/ai/src/providers/google-shared.ts:571
-- [ ] WIRE-339 (P1) Tool choice maps auto/none/any; tool parameters are converted to Google's schema subset. packages/ai/src/providers/google-shared.ts:456
-- [ ] WIRE-340 (P2) `finishReason: CONTINUATION` with a token resends the request to continue, at most 4 times, summing usage. packages/ai/src/providers/google-shared.ts:517
-- [ ] WIRE-341 (P2) In-stream error objects become API errors with their code; a provider error is retried once. packages/ai/src/providers/google-shared.ts:1454
-- [ ] WIRE-342 (P2) Thinking config sends level or budget tokens according to the model, and includes thoughts when asked. packages/ai/src/providers/google-shared.ts:1172
-- [ ] WIRE-343 (P2) cachedContent must not be blank and replaces the parts of the request it caches. packages/ai/src/providers/google-shared.ts:1189
-- [ ] WIRE-344 (P2) Vertex with an API key uses the express endpoint `publishers/google/models/<id>`; otherwise project and location are required (`Vertex AI requires a project ID. …`, `Vertex AI requires a location. …`) and a Bearer token is used. packages/ai/src/providers/google-vertex.ts:130
-- [ ] WIRE-345 (P2) Application Default Credentials: GOOGLE_CLOUD_ACCESS_TOKEN, GOOGLE_APPLICATION_CREDENTIALS (missing file is an error) or the gcloud file; service account, user refresh and impersonation types; none says to run `gcloud auth application-default login`. packages/ai/src/providers/google-auth.ts:318
-- [ ] WIRE-346 (P2) Access tokens are cached and refreshed 60 s before expiry (GOOGLE_VERTEX_REFRESH_SKEW_MS). packages/ai/src/providers/google-auth.ts:11
+- [x] WIRE-333 (P1) Generative AI posts to `/models/<id>:streamGenerateContent?alt=sse` with `x-goog-api-key`; a missing key is a missing-API-key error. packages/ai/src/providers/google.ts:41
+- [x] WIRE-334 (P1) History maps to contents with model/user roles, functionCall and functionResponse parts; thought signatures are replayed only for the same provider and model and only when valid base64, with a skip-validator sentinel where Gemini demands one. packages/ai/src/providers/google-shared.ts:166
+- [x] WIRE-335 (P1) STOP maps to stop (toolUse with calls), MAX_TOKENS to length; safety, blocklist, recitation, malformed call and other reasons fail with `Generation failed with finish reason: <reason>`. packages/ai/src/providers/google-shared.ts:1071
+- [x] WIRE-336 (P1) A stream without finishReason fails with `Google API stream ended without a finish reason (connection dropped or response truncated)`. packages/ai/src/providers/google-shared.ts:1091
+- [x] WIRE-337 (P1) STOP with no meaningful content is retried twice (500 ms, 1000 ms) then fails with `Google API returned an empty response (finishReason STOP with no content) after 3 attempts`. packages/ai/src/providers/google-shared.ts:1424
+- [x] WIRE-338 (P1) Usage comes from usageMetadata (prompt, cached, candidates, thoughts) with cost computed from the catalog. packages/ai/src/providers/google-shared.ts:571
+- [x] WIRE-339 (P1) Tool choice maps auto/none/any; tool parameters are converted to Google's schema subset. packages/ai/src/providers/google-shared.ts:456
+- [x] WIRE-340 (P2) `finishReason: CONTINUATION` with a token resends the request to continue, at most 4 times, summing usage. packages/ai/src/providers/google-shared.ts:517
+- [x] WIRE-341 (P2) In-stream error objects become API errors with their code; a provider error is retried once. packages/ai/src/providers/google-shared.ts:1454
+- [x] WIRE-342 (P2) Thinking config sends level or budget tokens according to the model, and includes thoughts when asked. packages/ai/src/providers/google-shared.ts:1172
+- [x] WIRE-343 (P2) cachedContent must not be blank and replaces the parts of the request it caches. packages/ai/src/providers/google-shared.ts:1189
+- [x] WIRE-344 (P2) Vertex with an API key uses the express endpoint `publishers/google/models/<id>`; otherwise project and location are required (`Vertex AI requires a project ID. …`, `Vertex AI requires a location. …`) and a Bearer token is used. packages/ai/src/providers/google-vertex.ts:130
+- [x] WIRE-345 (P2) Application Default Credentials: GOOGLE_CLOUD_ACCESS_TOKEN, GOOGLE_APPLICATION_CREDENTIALS (missing file is an error) or the gcloud file; service account, user refresh and impersonation types; none says to run `gcloud auth application-default login`. packages/ai/src/providers/google-auth.ts:318
+- [x] WIRE-346 (P2) Access tokens are cached and refreshed 60 s before expiry (GOOGLE_VERTEX_REFRESH_SKEW_MS). packages/ai/src/providers/google-auth.ts:11
 - [ ] WIRE-347 (P3) Gemini interactions transport (`/interactions:createPerUserQuota`, store false) for the AI Ultra plan; non-subscribers get the upgrade message; a non-completed status fails with `Gemini interaction ended with status <status>`. packages/ai/src/providers/google-interactions.ts:78
-- [ ] WIRE-348 (P3) Partial streamed function-call arguments are assembled by path, and contradictory fragments are errors. packages/ai/src/providers/google-partial-args.ts:96
+- [x] WIRE-348 (P3) Partial streamed function-call arguments are assembled by path, and contradictory fragments are errors. packages/ai/src/providers/google-partial-args.ts:96
 
 ### Ollama
-- [ ] WIRE-349 (P1) Native chat posts to `<base>/api/chat` streaming, with messages, tools (sanitised schemas), `think` and `options` (num_predict, temperature, top_p, top_k; num_predict capped at 65536 on ollama-cloud). packages/ai/src/providers/ollama.ts:320
-- [ ] WIRE-350 (P1) Images are sent as base64 in the message `images` array. packages/ai/src/providers/ollama.ts:193
-- [ ] WIRE-351 (P1) Errors read `HTTP <status> from <base>/api/chat` or `Ollama stream error: …`; retries wait 2 s, 5 s, 10 s. packages/ai/src/providers/ollama.ts:464
-- [ ] WIRE-352 (P1) Empty `length` result says `Model returned no content: prompt filled the context window; raise Ollama num_ctx or shorten the prompt.` packages/ai/src/providers/ollama.ts:452
-- [ ] WIRE-353 (P2) `done_reason: load` with no output says the model was loaded but generated nothing because there was no user-role message. packages/ai/src/providers/ollama.ts:454
-- [ ] WIRE-354 (P2) A 5xx llama.cpp tool-call parse failure is not retried blindly at the transport level. packages/ai/src/providers/ollama.ts:362
-- [ ] WIRE-355 (P2) A forced tool choice is emulated by sending only the selected tool. packages/ai/src/providers/ollama.ts:323
+- [x] WIRE-349 (P1) Native chat posts to `<base>/api/chat` streaming, with messages, tools (sanitised schemas), `think` and `options` (num_predict, temperature, top_p, top_k; num_predict capped at 65536 on ollama-cloud). packages/ai/src/providers/ollama.ts:320
+- [x] WIRE-350 (P1) Images are sent as base64 in the message `images` array. packages/ai/src/providers/ollama.ts:193
+- [x] WIRE-351 (P1) Errors read `HTTP <status> from <base>/api/chat` or `Ollama stream error: …`; retries wait 2 s, 5 s, 10 s. packages/ai/src/providers/ollama.ts:464
+- [x] WIRE-352 (P1) Empty `length` result says `Model returned no content: prompt filled the context window; raise Ollama num_ctx or shorten the prompt.` packages/ai/src/providers/ollama.ts:452
+- [x] WIRE-353 (P2) `done_reason: load` with no output says the model was loaded but generated nothing because there was no user-role message. packages/ai/src/providers/ollama.ts:454
+- [x] WIRE-354 (P2) A 5xx llama.cpp tool-call parse failure is not retried blindly at the transport level. packages/ai/src/providers/ollama.ts:362
+- [x] WIRE-355 (P2) A forced tool choice is emulated by sending only the selected tool. packages/ai/src/providers/ollama.ts:323
 
 ### Kiro
 - [ ] WIRE-356 (P2) Requests go to the regional Kiro runtime with the OAuth or API-key credential (profileArn for OAuth) and are read as an AWS event stream; missing credential is 401 `Kiro credential is missing`. packages/ai/src/providers/kiro/stream.ts:390
