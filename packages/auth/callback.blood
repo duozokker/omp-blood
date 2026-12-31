@@ -1,0 +1,268 @@
+/// The browser's way back to a sign-in: a page on a port of this machine, or what the person pastes.
+namespace omp.auth
+
+priv const BROWSER_WAIT_MS: u64 = 300_000
+
+/// Where a provider sends the browser after the sign-in.
+priv struct Back {
+    port: u16
+    path: str
+    hostname: str
+    /// The registered address, when it is not the listener's own.
+    redirect: str = ""
+    /// Whether the provider takes any port of this machine.
+    any_port: bool = true
+    /// A second registered port, or 0.
+    spare_port: u16 = 0
+    /// No page can come back, so the person pastes the answer.
+    paste_only: bool = false
+}
+
+priv struct Arrival { code: str, state: str, error: str = "" }
+
+/// What the browser brought, and the address it was sent to.
+priv struct Landed { code: str, state: str, redirect: str }
+
+/// One listener for each address that `localhost` can mean.
+priv struct Listeners { v4: Option<std.os.Fd>, v6: Option<std.os.Fd>, port: u16 }
+
+priv fn same_text(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of()) }
+
+/// A pasted address, query string or bare code, the latter with its state after `#`.
+priv fn arrival_in(text: str) -> Arrival {
+    let value = text.trim()
+    let has_scheme = match (try value.split_once(":")) { .Ok(p) => is_scheme(p.before), .Err(_) => false }
+    if has_scheme || value.contains("code=") || value.contains("error=") {
+        let query = value.clone()
+        if has_scheme { query = match (try value.split_once("?")) { .Ok(p) => p.after.split("#")[0].clone(), .Err(_) => "" } }
+        while query.starts_with("?") || query.starts_with("#") { query = query[1..query.len()].clone() }
+        return Arrival { code: param(query, "code"), state: param(query, "state"), error: param(query, "error") }
+    }
+    let parts = value.split("#")
+    Arrival { code: parts[0].clone(), state: if parts.len() > 1 { parts[1].clone() } else { "" } }
+}
+
+priv fn is_scheme(s: str) -> bool {
+    let bytes = std.bytes.of_str(std.text.ascii_lower_str(s))
+    !s.is_empty() && bytes[0] >= 97 && bytes[0] <= 122 && bytes.all({ b => (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46 })
+}
+
+priv fn param(query: str, name: str) -> str { std.url.query_param(query, name) ?? "" }
+
+priv fn page_of(move o: omp.core.Obj) -> str { CALLBACK_PAGE.replace("__OAUTH_STATE__", omp.core.Obj.encode(move o).replace("<", "\\u003c")) }
+
+priv fn plain_answer(status: str, text: str, headers: str = "") -> str {
+    "HTTP/1.1 $status\r\nContent-Type: text/plain;charset=utf-8\r\n${headers}Content-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text"
+}
+
+priv fn page_answer(is_fine: bool, move o: omp.core.Obj) -> str {
+    let body = page_of(move o)
+    "HTTP/1.1 ${if is_fine { "200 OK" } else { "500 Internal Server Error" }}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// The answer to one request line, and what it brought when it belongs to this sign-in.
+priv fn answer_to(line: str, back: Back, state: str, page: str) -> (str, Option<Arrival>) {
+    let words = line.split(" ")
+    let target = if words.len() > 1 { words[1].clone() } else { "" }
+    let (path, query) = match (try target.split_once("?")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (target, "") }
+    if path != back.path {
+        if path != "/launch" { return (plain_answer("404 Not Found", "Not Found"), .None) }
+        if page.is_empty() { return (plain_answer("503 Service Unavailable", "OAuth launch URL is no longer active"), .None) }
+        return (plain_answer("302 Found", "", "Location: $page\r\n"), .None)
+    }
+    let code = param(query, "code")
+    let error = param(query, "error")
+    let given = param(query, "state")
+    let is_ours = state.is_empty() || same_text(given, state)
+    let o = omp.core.Obj.new()
+    if !error.is_empty() {
+        let told = param(query, "error_description")
+        if told.is_empty() { told = error.clone() }
+        // Declining is a choice of the person, not a fault.
+        let is_declined = error == "access_denied" && is_ours
+        o.flag("ok", false)
+        if is_declined { o.flag("canceled", true) }
+        o.text("error", if is_declined { "Sign-in canceled. You can close this window." } else { "Authorization failed: $told" })
+        // Any program here can call this port. Without our state its word ends nothing.
+        let found: Option<Arrival> = if is_ours { .Some(Arrival { code: error, state: given, error: told }) } else { .None }
+        return (page_answer(is_declined, move o), found)
+    }
+    if code.is_empty() || !is_ours {
+        o.flag("ok", false)
+        o.text("error", if code.is_empty() { "Missing authorization code" } else { "State mismatch - possible CSRF attack" })
+        return (page_answer(false, move o), .None)
+    }
+    o.flag("ok", true)
+    o.text("code", code)
+    o.text("state", given)
+    (page_answer(true, move o), .Some(Arrival { code, state: given }))
+}
+
+/// Reads one request and answers it.
+priv fn serve_one(fd: std.os.Fd, back: Back, state: str, page: str) -> Option<Arrival> needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 1_000_000_000
+    // A browser may open a connection it never uses.
+    while !(got.to_str() ?? "").contains("\r\n\r\n") && got.len() < 65_536 && std.sys.Clock.now() < until {
+        if (std.sys.Net.readable(fd) ?? 0) == 0 { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        if (std.sys.Net.recv_upto(fd, mut got, 8_192) ?? 0) == 0 { break }
+    }
+    let (answer, found) = answer_to((got.to_str() ?? "").split("\r\n")[0], back, state, page)
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    std.sys.Net.send(fd, std.bytes.of_str(answer).view_of()) ?? ()
+    found
+}
+
+priv fn bind(addr: std.sys.SocketAddr, only_v6: bool) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16, v6_only: if only_v6 { .Some(true) } else { .None } })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+/// `localhost` is both loopback addresses. Bound to one of them only, a server of somebody else could get the code on the other.
+priv fn open_listeners(hostname: str, port: u16) -> Listeners needs { std.sys.Net } fails { std.sys.IoError } {
+    if hostname == "[::1]" {
+        let fd = bind(std.sys.SocketAddr.localhost_v6(port), true)?
+        let own = std.sys.Net.local_port(fd) ?? port
+        return Listeners { v4: .None, v6: .Some(move fd), port: own }
+    }
+    let fd = bind(std.sys.SocketAddr.localhost(port), false)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let own = std.sys.Net.local_port(fd)?
+    if hostname != "localhost" { return Listeners { v4: .Some(move fd), v6: .None, port: own } }
+    match move (try bind(std.sys.SocketAddr.localhost_v6(own), true)) {
+        .Ok(other) => Listeners { v4: .Some(move fd), v6: .Some(move other), port: own },
+        .Err(e) => {
+            if e.kind is .Other { code } && code == std.os.EADDRINUSE { fail e }
+            // A machine without IPv6.
+            Listeners { v4: .Some(move fd), v6: .None, port: own }
+        },
+    }
+}
+
+priv fn close_listeners(move l: Listeners) needs { std.sys.Net } {
+    let Listeners { v4, v6, .. } = move l
+    if move v4 is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move v6 is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn own_redirect(back: Back, port: u16) -> str { "http://${back.hostname}:$port${back.path}" }
+
+/// The registered address with another port. Only an `http:` one can move.
+priv fn moved(redirect: str, port: u16) -> Option<str> {
+    if !redirect.starts_with("http://") { return .None }
+    let rest = redirect[7..redirect.len()].clone()
+    let (host, path) = match (try rest.split_once("/")) { .Ok(p) => (p.before.clone(), "/${p.after}"), .Err(_) => (rest, "/") }
+    if !host.starts_with("[") && host.contains(":") { host = host.split(":")[0].clone() }
+    .Some("http://$host:$port$path")
+}
+
+/// The listeners and the address to send the browser to: the wanted port, the spare one, or any where that is allowed.
+priv fn start_listening(back: Back) -> (Listeners, str) needs { std.sys.Net, SignIn } fails { AuthError } {
+    if move (try open_listeners(back.hostname, back.port)) is .Ok(l) {
+        let to = if back.redirect.is_empty() { own_redirect(back, l.port) } else { back.redirect.clone() }
+        return (move l, to)
+    }
+    let taken = "port ${back.port} is"
+    if back.spare_port != 0 && back.spare_port != back.port {
+        let to: Option<str> = if back.redirect.is_empty() { .Some(own_redirect(back, back.spare_port)) } else { moved(back.redirect, back.spare_port) }
+        if to is .Some(address) {
+            if move (try open_listeners(back.hostname, back.spare_port)) is .Ok(l) {
+                SignIn.progress("Preferred port ${back.port} unavailable, using registered port ${l.port}")
+                return (move l, address)
+            }
+            taken = "ports ${back.port} and ${back.spare_port} are"
+        }
+    }
+    if !back.redirect.is_empty() {
+        fail AuthError.of("OAuth callback $taken in use, but oauth.redirectUri (${back.redirect}) requires this exact port. Free port ${back.port} (e.g. stop the process bound to it) and retry, or change oauth.redirectUri to point at an available port.")
+    }
+    if !back.any_port {
+        fail AuthError.of("OAuth callback $taken in use. The OAuth provider validates redirect URIs against its registered callback, so falling back to a random port would be rejected. Free port ${back.port} (e.g. stop the process bound to it) and retry, or set oauth.callbackPort/oauth.redirectUri to a port the provider has registered.")
+    }
+    match move (try open_listeners(back.hostname, 0)) {
+        .Ok(l) => {
+            SignIn.progress("Preferred port ${back.port} unavailable, using port ${l.port}")
+            let to = own_redirect(back, l.port)
+            (move l, to)
+        },
+        .Err(_) => fail AuthError.of("OAuth callback $taken in use and no other port could be opened."),
+    }
+}
+
+/// The short address that leads to the sign-in page, unless the way back does not end at this machine or is that address itself.
+priv fn launch_url(back: Back, port: u16) -> Option<str> {
+    if back.path == "/launch" { return .None }
+    if !back.redirect.is_empty() {
+        let .Ok(u) = try http.parse_url(back.redirect) else { return .None }
+        if !["localhost", "127.0.0.1", "[::1]", "::1"].to_vec().contains(u.host) || arrival_path(back.redirect) == "/launch" { return .None }
+    }
+    .Some("http://${back.hostname}:$port/launch")
+}
+
+priv fn arrival_path(url: str) -> str {
+    let .Ok(p) = try url.split_once("://") else { return "/" }
+    match (try p.after.split_once("/")) { .Ok(q) => "/${q.after.split("?")[0]}", .Err(_) => "/" }
+}
+
+/// What was pasted, if it can belong to this sign-in.
+priv fn pasted_arrival(text: str, state: str) -> Option<Arrival> fails { AuthError } {
+    let a = arrival_in(text)
+    if !a.error.is_empty() && (state.is_empty() || same_text(a.state, state)) { fail AuthError { message: "Authorization failed: ${a.error}", code: a.error.clone() } }
+    if a.code.is_empty() || (!state.is_empty() && !a.state.is_empty() && !same_text(a.state, state)) { .None } else { .Some(a) }
+}
+
+priv fn await_paste(state: str) -> Arrival needs { SignIn } fails { AuthError } {
+    loop {
+        let text = asked("Paste the authorization code (or full redirect URL):", "")?
+        if pasted_arrival(text, state)? is .Some(a) { return a.clone() }
+    }
+}
+
+priv fn accept_from(fd: Option<std.os.Fd>, back: Back, state: str, page: str) -> Option<Arrival> needs { std.sys.Net, std.sys.Clock } {
+    let .Some(listener) = fd else { return .None }
+    let .Ok(caller) = move (try std.sys.Net.accept_nonblocking(listener)) else { return .None }
+    let found = serve_one(caller, back, state, page)
+    std.sys.Net.close_quiet(move caller)
+    found
+}
+
+/// Waits for the browser or for something pasted, whichever comes first.
+priv fn await_arrival(l: Listeners, back: Back, state: str, page: str) -> Arrival needs { SignIn, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AuthError } {
+    let until = std.sys.Clock.now() + BROWSER_WAIT_MS * 1_000_000
+    while std.sys.Clock.now() < until {
+        let found = accept_from(l.v4, back, state, page)
+        if found is .None { found = accept_from(l.v6, back, state, page) }
+        if found is .Some(a) {
+            if !a.error.is_empty() { fail AuthError { message: "Authorization failed: ${a.error}", code: a.code.clone() } }
+            return a.clone()
+        }
+        if SignIn.pasted() is .Some(text) && pasted_arrival(text, state)? is .Some(a) { return a.clone() }
+        pause(20)?
+    }
+    fail cancelled("OAuth callback cancelled: TimeoutError: The operation timed out.")
+}
+
+/// Sends the person to the page `url_for` builds for the way back, and brings what it answered.
+priv fn sign_in_at(back: Back, state: str, instructions: str, url_for: |str| -> str) -> Landed
+    needs { SignIn, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AuthError }
+{
+    go_on()?
+    if back.paste_only {
+        let to = if back.redirect.is_empty() { own_redirect(back, back.port) } else { back.redirect.clone() }
+        SignIn.show(url_for(to), .None, instructions)
+        SignIn.progress("Waiting for you to paste the address or code from your browser…")
+        let a = await_paste(state)?
+        SignIn.progress("Finishing sign-in…")
+        return Landed { code: a.code, state: a.state, redirect: to }
+    }
+    let (listeners, to) = start_listening(back)?
+    defer close_listeners(move listeners)
+    let page = url_for(to)
+    SignIn.show(page, launch_url(back, listeners.port), instructions)
+    SignIn.progress("Waiting for you to finish in the browser…")
+    let a = await_arrival(listeners, back, state, page)?
+    SignIn.progress("Finishing sign-in…")
+    Landed { code: a.code, state: a.state, redirect: to }
+}
