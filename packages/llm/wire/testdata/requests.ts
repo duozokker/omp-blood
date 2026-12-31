@@ -2,24 +2,33 @@
 // leave and prints them for `requests_tests.blood`.
 //   bun requests.ts > requests.json        (with upstream's packages in a node_modules above this file)
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 
 let seed = 5;
 const roll = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
 const pick = <T>(list: readonly T[]): T => list[roll(list.length)]!;
 Date.now = () => 99;
-for (const k of Object.keys(process.env)) if (/AWS|GOOGLE|OLLAMA|GEMINI|AZURE|OPENAI/.test(k)) delete process.env[k];
+for (const k of Object.keys(process.env)) if (/AWS|KIRO|GOOGLE|OLLAMA|GEMINI|AZURE|OPENAI/.test(k)) delete process.env[k];
 
 const TARGETS = [
 	"google/gemini-2.5-flash", "google/gemini-2.5-pro", "google/gemini-3-pro-preview", "google/gemini-3.5-flash", "google-vertex/gemini-3.1-pro-preview", "google-vertex/gemini-4-carbon",
 	"amazon-bedrock/anthropic.claude-opus-4-8", "amazon-bedrock/anthropic.claude-sonnet-5-5", "amazon-bedrock/au.anthropic.claude-haiku-4-5-20251001-v1:0", "amazon-bedrock/apac.amazon.nova-pro-v1:0", "amazon-bedrock/deepseek.v3.2", "amazon-bedrock/anthropic.claude-3-haiku-20240307-v1:0",
 	"ollama-cloud/glm-5.2", "ollama-cloud/kimi-k2.6", "ollama-cloud/gpt-oss:120b",
 ];
+// Kiro's models are listed by its service, so upstream bundles none.
+const kiro = (id: string, thinking: any) => ({ id, name: id, api: "kiro-api", provider: "kiro", baseUrl: "https://runtime.us-east-1.kiro.dev/", reasoning: Boolean(thinking), input: ["text", "image"], contextWindow: 200000, maxTokens: 32000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, ...(thinking && { thinking }) });
+const LISTED = [
+	kiro("claude-kiro", { mode: "anthropic-adaptive", efforts: ["low", "medium", "high"], defaultLevel: "high", supportsDisplay: true, suppressWhenOff: true }),
+	kiro("gpt-kiro", { mode: "effort", efforts: ["minimal", "low", "high"], defaultLevel: "high", effortMap: { minimal: "none" }, requiresEffort: true }),
+	kiro("plain-kiro", undefined),
+];
 const models: Record<string, any> = {};
 const whole: Record<string, any> = {};
-for (const key of TARGETS) {
+for (const key of [...TARGETS, ...LISTED.map(m => `kiro/${m.id}`)]) {
 	const at = key.indexOf("/");
-	const m = (getBundledModels(key.slice(0, at) as any) as any[]).find(m => m.id === key.slice(at + 1));
+	const listed = LISTED.find(m => `kiro/${m.id}` === key);
+	const m: any = listed ? buildModel(listed as any) : (getBundledModels(key.slice(0, at) as any) as any[]).find(m => m.id === key.slice(at + 1));
 	if (!m) throw new Error(`no ${key}`);
 	whole[key] = m;
 	const { id, name, api, provider, baseUrl, requestModelId, reasoning, input, maxTokens, contextWindow, omitMaxOutputTokens, identity, thinking, compat, promptCache } = m;
@@ -68,7 +77,7 @@ function options(model: any): any {
 	return o;
 }
 const cases: any[] = [];
-for (let i = 0; i < TARGETS.length * 12; i++) {
+for (let i = 0; i < names.length * 12; i++) {
 	const model = names[i % names.length]!;
 	const c: any = { model, messages: conversation(model), options: options(models[model]) };
 	if (roll(3)) c.tools = TOOLS;
@@ -78,7 +87,7 @@ for (let i = 0; i < TARGETS.length * 12; i++) {
 		caught ??= { url: String(url), body: JSON.parse(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body)) };
 		return new Response('{"error":{"message":"caught"}}', { status: 400 });
 	};
-	const reply = await streamSimple(whole[model], { systemPrompt: c.system, messages: structuredClone(c.messages), tools: c.tools } as any, { ...c.options, apiKey: "k", fetch } as any).result();
+	const reply = await streamSimple(whole[model], { systemPrompt: c.system, messages: structuredClone(c.messages), tools: c.tools } as any, { ...c.options, apiKey: model.startsWith("kiro/") ? "ksk_k" : "k", sessionId: "s", fetch } as any).result();
 	for (const m of c.messages) delete m.usage;
 	// Ollama: upstream strips thinking from the history but leaves an empty text behind; the port leaves nothing.
 	for (const m of caught?.body.messages ?? []) if (m.thinking === "") delete m.thinking;

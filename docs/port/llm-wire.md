@@ -480,12 +480,12 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-355 (P2) A forced tool choice is emulated by sending only the selected tool. packages/ai/src/providers/ollama.ts:323
 
 ### Kiro
-- [ ] WIRE-356 (P2) Requests go to the regional Kiro runtime with the OAuth or API-key credential (profileArn for OAuth) and are read as an AWS event stream; missing credential is 401 `Kiro credential is missing`. packages/ai/src/providers/kiro/stream.ts:390
-- [ ] WIRE-357 (P2) Timeouts read `Kiro stream timed out while waiting for the first visible output` and `… for the next event`. packages/ai/src/providers/kiro/stream.ts:41
-- [ ] WIRE-358 (P2) Tool events are validated (missing toolUseId or name, data after completion, malformed JSON are errors). packages/ai/src/providers/kiro/stream.ts:279
-- [ ] WIRE-359 (P2) History is reshaped into alternating user/assistant turns with the embedded prompts for continuation, joined content, historical tool descriptions; old images become `(image omitted from history)`. packages/ai/src/providers/kiro/transform.ts:71
-- [ ] WIRE-360 (P2) Size limits: tool results over 800000 bytes are truncated; the request budget is 850000 bytes per 200k context, older then current results shrink to 25000, else `Kiro request exceeds local limit of N UTF-8 bytes` (a context overflow). packages/ai/src/providers/kiro/transform.ts:77
-- [ ] WIRE-361 (P2) Context tokens come from the context usage percentage and credits are recorded; without token usage the counts stay unknown. packages/ai/src/providers/kiro/stream.ts:350
+- [x] WIRE-356 (P2) Requests go to the regional Kiro runtime with the OAuth or API-key credential (profileArn for OAuth) and are read as an AWS event stream; missing credential is 401 `Kiro credential is missing`. packages/ai/src/providers/kiro/stream.ts:390
+- [x] WIRE-357 (P2) Timeouts read `Kiro stream timed out while waiting for the first visible output` and `… for the next event`. packages/ai/src/providers/kiro/stream.ts:41
+- [x] WIRE-358 (P2) Tool events are validated (missing toolUseId or name, data after completion, malformed JSON are errors). packages/ai/src/providers/kiro/stream.ts:279
+- [x] WIRE-359 (P2) History is reshaped into alternating user/assistant turns with the embedded prompts for continuation, joined content, historical tool descriptions; old images become `(image omitted from history)`. packages/ai/src/providers/kiro/transform.ts:71
+- [x] WIRE-360 (P2) Size limits: tool results over 800000 bytes are truncated; the request budget is 850000 bytes per 200k context, older then current results shrink to 25000, else `Kiro request exceeds local limit of N UTF-8 bytes` (a context overflow). packages/ai/src/providers/kiro/transform.ts:77
+- [x] WIRE-361 (P2) Context tokens come from the context usage percentage and credits are recorded; without token usage the counts stay unknown. packages/ai/src/providers/kiro/stream.ts:350
 
 ### Cursor agent
 - [ ] WIRE-362 (P2) One run is a bidirectional Connect/protobuf (`agent.v1`) stream to the Cursor API over HTTP/2, carrying history as content-addressed blobs the server asks for by id. packages/ai/src/providers/cursor.ts:2016
