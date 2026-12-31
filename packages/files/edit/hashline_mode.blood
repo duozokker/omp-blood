@@ -1,0 +1,293 @@
+/// `hashline` mode: sections `[path#TAG]` with ops on numbered lines. The tag names the version of the file the numbers were read from.
+namespace omp.files.edit
+
+/// Applies the edits of a section to the text its file has now. `columns` turns on the check that all named lines were shown.
+priv fn apply_tagged(mut store: omp.files.SnapshotStore, path: str, key: str, tag: str, now: str, edits: Vec<LineEdit>, mut clip: Clipboard, columns: Option<u64>) -> AppliedLines fails { EditError } {
+    let named = all_named_lines(edits)
+    let live = omp.files.file_hash(now) == tag
+    let before = store.by_hash(key, tag)
+    if live && before.is_none() {
+        // The same content under another path. The header most likely names a file of another checkout.
+        let owners = tag_owners(store, key, tag)
+        if !owners.is_empty() { fail other_file(path, key, tag, owners) }
+    }
+    let warnings: Vec<str> = []
+    let blocks = edits.any({ e => e.act is .Block { line: _ } })
+    if blocks && !live && before.is_none() { fail stale_tag(mut store, path, key, now, tag, named) }
+    let base = match before { .Some(b) if !live => b.text.clone(), _ => now.clone() }
+    let plain = resolve_blocks(edits, base.split("\n"), false, mut warnings)?
+    check_pastes(plain, clip)?
+    let check = SeenCheck { path: path.clone(), key: key.clone(), tag: tag.clone(), text: base.clone(), named: named.clone(), edits: edits.clone(), columns: columns ?? 0 }
+    if live {
+        if columns.is_some() { check.run(mut store)? }
+        let applied = apply_lines(now, plain, mut clip)?
+        warnings.append_cloned(applied.warnings)
+        applied.warnings = warnings
+        return applied
+    }
+    // Without a line to find again, the tag is the only sign that the model has seen the file.
+    if plain.is_empty() || (named.is_empty() && before.is_none()) { fail stale_tag(mut store, path, key, now, tag, named) }
+    if named.is_empty() {
+        let applied = apply_lines(now, plain, mut clip)?
+        warnings.push("Applied the `PUT <1:`/`PUT >$:` edit despite a stale snapshot tag (file changed since your read) — head/tail position is content-independent. Re-read if the drift was unexpected.")
+        warnings.append_cloned(applied.warnings)
+        applied.warnings = warnings
+        return applied
+    }
+    let newest = match (store.head(key), before) { (.Some(h), .Some(b)) => h.text == b.text, _ => false }
+    let found: Option<AppliedLines> = if before.is_some() { recover_edits(base, now, newest, plain, mut clip) } else { .None }
+    let .Some(applied) = found else { fail stale_tag(mut store, path, key, now, tag, named) }
+    if columns.is_some() {
+        check.now = .Some(now.clone())
+        check.run(mut store)?
+    }
+    warnings.append_cloned(applied.warnings)
+    AppliedLines { text: applied.text.clone(), first: applied.first, warnings }
+}
+
+/// `apply_tagged` with the snapshots of the session.
+priv fn apply_in_session(session: str, path: str, source: Source, tag: str, edits: Vec<LineEdit>, mut clip: Clipboard, columns: Option<u64>) -> AppliedLines
+    needs { omp.files.FileState } fails { EditError } {
+    let applied: Option<AppliedLines> = .None
+    let failed: Option<EditError> = .None
+    omp.files.FileState.with(session) { mut own =>
+        match (try apply_tagged(mut own.snapshots, path, source.key, tag, source.text, edits, mut clip, columns)) {
+            .Ok(a) => applied = .Some(a),
+            .Err(e) => failed = .Some(e),
+        }
+    }
+    applied ?? fail failed ?? apply_error("")
+}
+
+/// The answer to a section without a tag: the current one, with the rows it names.
+priv fn missing_tag(session: str, path: str, source: Source, edits: Vec<LineEdit>) -> EditError needs { omp.files.FileState } {
+    let e = apply_error("")
+    omp.files.FileState.with(session) { mut own => e = stale_tag(mut own.snapshots, path, source.key, source.text, "", all_named_lines(edits)) }
+    e
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_) }
+
+/// The one file of the session with the name and the tag of a missing one. It is taken in the folders of a plan and only named elsewhere, where
+/// it may belong to another checkout.
+priv fn tagged_target(s: HashSection, target: Target, rules: Rules, session: str) -> Option<Target> needs { std.sys.Fs, omp.files.FileState } fails { EditError } {
+    let .Some(tag) = s.tag else { return .None }
+    if is_there(target.path) { return .None }
+    let name = std.path.file_name(target.path) ?? ""
+    let found: Vec<str> = []
+    omp.files.FileState.with(session) { mut own => for p in own.snapshots.paths_with(tag) {
+        if p != target.path && (std.path.file_name(p) ?? "") == name && !found.contains(p) { found.push(p.clone()) }
+    } }
+    if found.len() != 1 { return .None }
+    let path = found[0].clone()
+    if rules.in_plan_root(path) { return .Some(Target { path: path.clone(), display: path }) }
+    fail rejected("file_not_found", "File not found: ${s.path}. Hash #$tag was issued in this session for $path; if that is the file you mean, re-issue the edit under [$path#$tag]. Nothing was applied.")
+}
+
+priv fn no_such_file(display: str) -> EditError { rejected("file_not_found", "File not found: $display. Use the write tool to create new files.") }
+
+/// What the sections of one call share.
+priv struct HashlineCall { clip: Clipboard = Clipboard {}, files: std.Map<str, str> = std.Map.new() }
+
+/// Refuses a second section that names the same file in another way.
+priv fn HashlineCall.claim(mut c: HashlineCall, key: str, path: str) fails { EditError } {
+    if (try c.files.get(key)) is .Ok(before) { fail apply_error("Multiple hashline sections resolve to the same file ($before and $path). Merge their ops under one header before applying.") }
+    c.files.insert(key.clone(), path.clone())
+}
+
+priv fn HashlineCall.stage(mut c: HashlineCall, s: HashSection, rules: Rules, session: str) -> Staged
+    needs { std.sys.Fs, std.sys.Random, omp.files.FileState } fails { EditError } {
+    let parsed = s.parse(false)?
+    let removes = parsed.whole == .Some(.Remove)
+    let warnings = parsed.warnings.clone()
+    let target = rules.resolve(s.path)?
+    if tagged_target(s, target, rules, session)? is .Some(t) {
+        target = t.clone()
+        warnings.push("Path \"${s.path}\" does not exist; matched its filename and snapshot tag #${s.tag ?? ""} to ${t.path} (read earlier this session). Anchor future edits on [${t.path}#TAG].")
+    }
+    let source = match (try rules.read(target)) {
+        .Ok(found) => found ?? fail no_such_file(target.display),
+        .Err(e) => {
+            // Deleting needs no text.
+            if e.kind != "invalid_utf8" || !removes || s.tag.is_none() { fail e }
+            c.claim(real_path(target.path), s.path)?
+            return Staged { target, op: .Delete, tagged: true, warnings }
+        },
+    }
+    let path = target.display.clone()
+    let .Some(tag) = s.tag else { fail missing_tag(session, path, source, parsed.edits) }
+    c.claim(source.key, s.path)?
+    let to: Option<Target> = .None
+    if parsed.whole is .Some(.MoveTo(dest)) {
+        let place = rules.resolve(dest)?
+        if real_path(place.path) == source.key { fail apply_error("MV destination is the same as $path.") }
+        to = .Some(place)
+    }
+    let applied = apply_in_session(session, path, source, tag, parsed.edits, mut c.clip, if rules.enforce_seen { .Some(rules.max_columns) } else { .None })?
+    warnings.append_cloned(applied.warnings)
+    let idle = applied.text == source.text && parsed.whole.is_none()
+    let f = if removes || idle { Staged.same(source) } else { Staged.update(source, applied.text)? }
+    if removes { f.op = .Delete } else if !idle { if applied.first.is_some() { f.first = applied.first } }
+    f.move_to = to
+    f.warnings = warnings
+    f.tagged = true
+    f.registers = .Some(c.clip.named.clone())
+    f
+}
+
+priv fn no_change_again(path: str, count: u64) -> str {
+    "STOP. Edits to $path have been a byte-identical no-op $count times in a row — the patch body matches the file at the targeted lines and the soft hint did not break the cycle. Cease re-issuing this payload. Either the intended change is already on disk (move on), or your anchor is wrong (re-read the file with `read` to observe the current line numbers and tag, then author a different edit). This exact payload will keep being rejected until it changes."
+}
+
+priv fn no_change_hint(path: str) -> str {
+    "Edits to $path parsed and applied cleanly, but produced no change: your body row(s) are byte-identical to the file at the targeted lines. The bug is somewhere else — re-read the file before issuing another edit. Do NOT widen the payload or add lines; verify the anchor first."
+}
+
+/// Failures that say nothing about tags or lines.
+priv const PLAIN_KINDS: Vec<str> = ["parse", "apply", "no_match", "io", "invalid_utf8"]
+
+/// Stages all sections or none. When lines of one file were never shown, the others are still checked, so one reply shows the lines of all.
+pub fn stage_hashline(input: str, rules: Rules, session: str) -> Vec<Staged> needs { std.sys.Fs, std.sys.Random, omp.files.FileState } fails { EditError } {
+    let sections = hash_sections(input, rules.cwd)?
+    if sections.is_empty() {
+        let path = first_header(input, rules.cwd) ?? fail parse_error("No hashline sections found in input.")
+        let source = rules.read(rules.resolve(path)?)? ?? fail no_such_file(path)
+        fail header_only(path, source.text)
+    }
+    let call = HashlineCall {}
+    omp.files.FileState.with(session) { mut own => call.clip.named = own.snapshots.registers.clone() }
+    let staged: Vec<Staged> = []
+    let replies: Vec<str> = []
+    for s in sections {
+        match (try call.stage(s, rules, session)) {
+            .Ok(f) => staged.push(f),
+            .Err(e) => {
+                if e.kind == "unseen_lines" { replies.push(e.message.clone()) } else if replies.is_empty() { fail e }
+                // The reply to a tag shows rows too. Other failures may come from the refused section, as a paste without its cut.
+                else if !PLAIN_KINDS.contains(e.kind) { replies.push("[${s.path}]: ${e.message}") }
+            },
+        }
+    }
+    if !replies.is_empty() { fail unseen(std.text.join(replies, "\n\n")) }
+    for i in 0..staged.len() {
+        if staged[i].op != .Noop { continue }
+        let path = staged[i].target.display.clone()
+        let key = match staged[i].source { .Some(s) => s.key.clone(), .None => path.clone() }
+        let count: u64 = 0
+        let stop = false
+        omp.files.FileState.with(session) { mut own =>
+            let (n, again) = own.snapshots.record_noop(key, omp.files.payload_hash(input))
+            count = n
+            stop = again
+        }
+        if stop { fail rejected("no_change", no_change_again(path, count)) }
+        if sections.len() > 1 { fail rejected("no_change", no_change_hint(path)) }
+        staged[i].reply = .Some(no_change_hint(path))
+    }
+    staged
+}
+
+/// Previews each section. `streaming` tells that the payload is still being written.
+pub fn preview_hashline(input: str, rules: Rules, streaming: bool, session: str) -> Vec<Shown> needs { std.sys.Fs, std.sys.Random, omp.files.FileState } {
+    let sections = match (try hash_sections(input, rules.cwd)) {
+        .Ok(s) => s,
+        .Err(e) => return if streaming || input.is_empty() { [] } else { [Shown { error: .Some(e.message.clone()) }] },
+    }
+    // The last section counts once it has an op.
+    if streaming && sections.len() > 1 && !sections[sections.len() - 1].body.split("\n").any({ r => parse_op(r).is_some() }) { sections.truncate(sections.len() - 1) }
+    let clip = Clipboard {}
+    omp.files.FileState.with(session) { mut own => clip.named = own.snapshots.registers.clone() }
+    let shown: Vec<Shown> = []
+    for i in 0..sections.len() {
+        let one = match (try preview_tagged(sections[i], rules, streaming, session, mut clip)) {
+            .Ok(s) => s,
+            .Err(e) => {
+                if (streaming || sections.len() > 1) && i + 1 == sections.len() { continue }
+                Shown { path: sections[i].path.clone(), error: .Some(e.message.clone()) }
+            },
+        }
+        shown.push(one)
+    }
+    shown
+}
+
+priv fn preview_tagged(s: HashSection, rules: Rules, streaming: bool, session: str, mut clip: Clipboard) -> Shown
+    needs { std.sys.Fs, omp.files.FileState } fails { EditError } {
+    let target = rules.resolve(s.path)?
+    if tagged_target(s, target, rules, session)? is .Some(t) { target = t.clone() }
+    let path = target.display.clone()
+    let source = match (try rules.read(target)) {
+        .Ok(found) => found ?? fail apply_error("File not found: $path"),
+        .Err(e) => {
+            if e.kind != "invalid_utf8" || s.tag.is_none() || s.parse(streaming)?.whole != .Some(.Remove) { fail e }
+            return Shown { path, diff: .Some(""), op: .Some(.Delete) }
+        },
+    }
+    let parsed = s.parse(streaming)?
+    let removes = parsed.whole == .Some(.Remove)
+    let out = Shown { path: path.clone(), op: .Some(if removes { .Delete } else { .Update }) }
+    if parsed.whole is .Some(.MoveTo(to)) { if !streaming { out.rename = .Some(to.clone()) } }
+    if streaming {
+        let (diff, first) = arriving_diff(source.text, parsed.edits, mut clip)
+        if diff.is_empty() && parsed.whole.is_none() { fail apply_error("No changes would be made to $path.") }
+        out.diff = .Some(diff)
+        out.first = first
+        return out
+    }
+    let .Some(tag) = s.tag else { fail missing_tag(session, path, source, parsed.edits) }
+    let applied = apply_in_session(session, path, source, tag, parsed.edits, mut clip, .None)?
+    if removes || applied.text == source.text {
+        if parsed.whole.is_none() { fail apply_error("No changes would be made to $path.") }
+        out.diff = .Some("")
+        return out
+    }
+    let diff = LineDiff.of(source.text, applied.text).numbered(2, false)
+    out.diff = .Some(diff.diff)
+    out.first = if applied.first.is_some() { applied.first } else { diff.first }
+    out
+}
+
+/// The rows an edit adds and removes, op by op, while it is still being written.
+priv fn arriving_diff(text: str, edits: Vec<LineEdit>, mut clip: Clipboard) -> (str, Option<u64>) {
+    let lines = text.split("\n")
+    let unused: Vec<str> = []
+    let blocks = (try resolve_blocks(edits, lines, true, mut unused)).ok() ?? []
+    let trial = clip.clone()
+    let plain: Vec<LineEdit> = []
+    match (try resolve_pastes(blocks, lines, mut trial, true, mut unused)) {
+        .Ok(p) => {
+            clip = trial
+            plain = p
+        },
+        .Err(_) => plain = blocks.filter({ e => match e.act { .Cut | .Paste => false, _ => true } }),
+    }
+    let rows: Vec<str> = []
+    let first: Option<u64> = .None
+    let i: u64 = 0
+    while i < plain.len() {
+        let removed: Vec<u64> = []
+        let added: Vec<str> = []
+        let start: Option<u64> = .None
+        let row = plain[i].row
+        while i < plain.len() && plain[i].row == row {
+            match plain[i].act {
+                .Delete { line } => removed.push(line),
+                .Insert { at, text: body } => {
+                    if start.is_none() { start = .Some(match at { .Top => 1, .Bottom => lines.len() + 1, .Before(n) => n, .After(n) => n + 1 }) }
+                    added.push(body.clone())
+                },
+                _ => {},
+            }
+            i += 1
+        }
+        removed.sort()
+        for n in removed { rows.push("-$n|${if n >= 1 && n <= lines.len() { lines[n - 1].clone() } else { "" }}") }
+        let line = start ?? (if removed.is_empty() { 1 } else { removed[0] })
+        if first.is_none() && !(removed.is_empty() && added.is_empty()) { first = .Some(if removed.is_empty() { line } else { removed[0] }) }
+        for body in added {
+            rows.push("+$line|$body")
+            line += 1
+        }
+    }
+    (std.text.join(rows, "\n"), first)
+}
