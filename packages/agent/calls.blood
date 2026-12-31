@@ -1,0 +1,259 @@
+/// The calls of one answer: ids and names put right, arguments checked, run side by side where that is safe, answered in call order.
+namespace omp.agent
+
+const MAX_ID: u64 = 64
+const MAX_SIDE_BY_SIDE: u64 = 8
+/// How long a tool may take to notice a stop before it is left behind.
+const STOP_GRACE_MS: u64 = 3_000
+
+/// A call that is ready to run, or the reason why it is not.
+priv struct Ready {
+    call: omp.core.ToolCall
+    known: bool
+    fault: Option<str>
+}
+
+/// Gives every call an id of its own within the run. `used` holds the ids of earlier answers.
+pub fn unique_ids(mut m: omp.core.Message, mut used: Set<str>) needs { std.sys.Random } {
+    let reserved: Set<str> = Set.new()
+    for c in m.calls() { reserved.insert(c.id.clone()) }
+    for i in 0..m.content.len() {
+        let .Call(old) = m.content[i] else { continue }
+        let call = old.clone()
+        let id = call.id.clone()
+        if id.trim().is_empty() {
+            while id.trim().is_empty() || used.contains(id) || reserved.contains(id) { id = "call_${random_hex(12)}" }
+        } else {
+            let n: u64 = 1
+            while used.contains(id) {
+                id = suffixed(call.id, "_dup$n")
+                if reserved.contains(id) { id = call.id.clone() }
+                n += 1
+            }
+        }
+        used.insert(id.clone())
+        if id != call.id {
+            call.id = id
+            m.content[i] = .Call { call }
+        }
+    }
+}
+
+/// Composite ids (`call|item`) get the suffix on every part, each within the length limit.
+priv fn suffixed(id: str, suffix: str) -> str {
+    let parts: Vec<str> = []
+    for p in id.split("|") { parts.push("${omp.core.clip(p, MAX_ID - suffix.len())}$suffix") }
+    std.text.join(parts, "|")
+}
+
+priv fn random_hex(bytes: u64) -> str needs { std.sys.Random } { std.text.to_hex(std.sys.Random.bytes(bytes) ?? [7u8].to_vec()) }
+
+/// `Tool <name> not found`, with the offered tools that end on the same word.
+pub fn unknown_tool(name: str, specs: Vec<omp.core.ToolSpec>) -> str {
+    let tails: Vec<str> = []
+    for mark in ["__", "_"] {
+        let parts = name.split(mark)
+        let tail = parts[parts.len() - 1].clone()
+        if parts.len() > 1 && tail.len() >= 3 && !tails.contains(tail) { tails.push(tail) }
+    }
+    if tails.len() == 2 && tails[1].len() > tails[0].len() { tails.reverse() }
+    let near: Vec<str> = []
+    for tail in tails {
+        for s in specs {
+            let names: Vec<str> = [s.name.clone()]
+            if s.wire_name is .Some(w) { names.push(w.clone()) }
+            for candidate in names {
+                if candidate == name || near.contains(candidate) { continue }
+                if candidate == tail || candidate.ends_with("_$tail") { near.push(candidate.clone()) }
+            }
+        }
+    }
+    if near.is_empty() { return "Tool $name not found" }
+    if near.len() == 1 { return "Tool $name not found. Did you mean ${near[0]}?" }
+    near.truncate(3)
+    "Tool $name not found. Closest available: ${std.text.join(near, ", ")}"
+}
+
+priv fn spec_for(name: str, specs: Vec<omp.core.ToolSpec>) -> Option<omp.core.ToolSpec> {
+    for s in specs { if s.name == name { return .Some(s.clone()) } }
+    for s in specs { if s.wire_name == .Some(name.clone()) { return .Some(s.clone()) } }
+    .None
+}
+
+/// Notes the intent of every call on the message, before anybody sees it.
+priv fn note_intents(mut m: omp.core.Message, specs: Vec<omp.core.ToolSpec>) {
+    for i in 0..m.content.len() {
+        let .Call(old) = m.content[i] else { continue }
+        let call = old.clone()
+        let schema: std.json.Value = match spec_for(call.name, specs) { .Some(s) => s.parameters.clone(), .None => .Null }
+        let (why, _) = split_intent(call.arguments, schema)
+        let .Some(text) = why else { continue }
+        if omp.core.field(call.carry, "intent") is .None { call.carry.push(("intent", .Str(text.clone()))) }
+        m.content[i] = .Call { call }
+    }
+}
+
+priv fn ready(call: omp.core.ToolCall, specs: Vec<omp.core.ToolSpec>, intent: bool) -> Ready {
+    let .Some(spec) = spec_for(call.name, specs) else { return Ready { call: call.clone(), known: false, fault: .Some(unknown_tool(call.name, specs)) } }
+    let args = if intent { split_intent(call.arguments, spec.parameters).1 } else { call.arguments.clone() }
+    let next = omp.core.ToolCall { id: call.id.clone(), name: spec.name.clone(), arguments: args.clone(), carry: call.carry.clone() }
+    match (try checked(call.name, spec.parameters, args)) {
+        .Ok(good) => {
+            next.arguments = good.clone()
+            Ready { call: next, known: true, fault: .None }
+        },
+        .Err(e) => Ready { call: next, known: true, fault: .Some(e.message.clone()) },
+    }
+}
+
+priv fn details_of(fields: Vec<(str, std.json.Value)>) -> Option<std.json.Value> {
+    let o = omp.core.Obj.new()
+    for (k, v) in fields { o.put(k, v.clone()) }
+    .Some(omp.core.Obj.done(move o))
+}
+
+priv fn error_result(text: str) -> omp.core.ToolResult { omp.core.ToolResult { content: [omp.core.Block.text(text)], details: details_of([]), is_error: true } }
+
+/// An error without a word would be refused by some providers.
+priv fn never_empty(r: omp.core.ToolResult) -> omp.core.ToolResult {
+    if !r.is_error { return r.clone() }
+    for b in r.content {
+        match b {
+            .Text { text, .. } => if !text.trim().is_empty() { return r.clone() },
+            _ => return r.clone(),
+        }
+    }
+    omp.core.ToolResult { content: [omp.core.Block.text("Tool failed with no output.")], ..r.clone() }
+}
+
+/// Runs the tool. It should notice a stop itself; one that does not is left behind after a grace time.
+priv fn perform(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { omp.core.Tools, omp.core.Front, std.sys.Clock, std.tasks.Tasks }
+{
+    let timer = std.time.Timer.start()
+    let stopped_at: Option<u64> = .None
+    let nap: i64 = 1
+    never_empty(omp.core.beside({ => omp.core.Tools.call(call, ctx) }, { =>
+        if stopped_at is .None && omp.core.Front.stopped() { stopped_at = .Some(timer.elapsed_ms()) }
+        if stopped_at is .Some(at) && timer.elapsed_ms() >= at + STOP_GRACE_MS { return .Some(error_result("Tool execution was aborted: $INTERRUPTED")) }
+        std.tasks.sleep(std.time.millis(nap)) ?? ()
+        if nap < 50 { nap *= 2 }
+        .None
+    }))
+}
+
+/// Results that wait for their turn in the conversation.
+priv struct Waiting {
+    done: Vec<Option<omp.core.Message>>
+    next: u64 = 0
+    busy: bool = false
+}
+
+/// Hands on every result whose predecessors are through. Only one task at a time does it, so the order holds.
+priv fn hand_on(w: std.sync.Shared<std.sync.Mutex<Waiting>>, index: u64, m: omp.core.Message) needs { omp.core.Front, omp.core.Session } {
+    let mine = std.sync.Shared.with_mutex(w) { mut s =>
+        s.done[index] = .Some(m.clone())
+        let free = !s.busy
+        if free { s.busy = true }
+        free
+    }
+    if !mine { return }
+    loop {
+        let due: Option<omp.core.Message> = std.sync.Shared.with_mutex(w) { mut s =>
+            let found: Option<omp.core.Message> = if s.next < s.done.len() { s.done[s.next].clone() } else { .None }
+            if found is .Some(_) { s.next += 1 } else { s.busy = false }
+            found
+        }
+        let .Some(message) = due else { return }
+        publish(message)
+    }
+}
+
+/// Runs the calls of `answer` and gives their results in call order, already shown and stored.
+priv fn run_calls(answer: omp.core.Message, specs: Vec<omp.core.ToolSpec>, o: Options) -> Vec<omp.core.Message>
+    needs { omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, std.sys.Clock, std.tasks.Tasks }
+{
+    let calls: Vec<Ready> = []
+    for c in answer.calls() { calls.push(ready(c, specs, o.intent)) }
+    let blank: Vec<Option<omp.core.Message>> = []
+    for _ in calls { blank.push(.None) }
+    let waiting = std.sync.Shared.new_mutex<Waiting>(Waiting { done: move blank })
+    let from: u64 = 0
+    while from < calls.len() {
+        let to = from + 1
+        if may_share(calls[from], o) { while to < calls.len() && may_share(calls[to], o) { to += 1 } }
+        let base = from
+        let _ = std.tasks.for_n_bounded(to - from, MAX_SIDE_BY_SIDE, { k =>
+            let i = base + k
+            hand_on(waiting, i, run_one(calls[i], o))
+            true
+        })
+        from = to
+    }
+    let results = std.sync.Shared.with_mutex(waiting) { mut s =>
+        let out: Vec<omp.core.Message> = []
+        for m in s.done { if m is .Some(x) { out.push(x.clone()) } }
+        out
+    }
+    waiting.release_mutex()
+    results
+}
+
+/// Whether a call may run beside its neighbours. A question to a person is asked alone.
+priv fn may_share(r: Ready, o: Options) -> bool needs { omp.core.Tools, omp.core.Settings, Memo } {
+    if r.fault is .Some(_) { return true }
+    omp.core.Tools.parallel(r.call) && decision_for(r.call, omp.core.Tools.risk(r.call, o.context), o.auto_approve).policy != .Prompt
+}
+
+priv fn run_one(r: Ready, o: Options) -> omp.core.Message
+    needs { omp.core.Tools, omp.core.Front, omp.core.Settings, Memo, std.sys.Clock, std.tasks.Tasks }
+{
+    omp.core.Front.emit(.ToolStart { call: r.call.clone() })
+    let result = if omp.core.Front.stopped() {
+        error_result("Tool was not executed because the run was aborted: $INTERRUPTED.")
+    } else if r.fault is .Some(why) {
+        let bad = error_result(why)
+        if r.known { bad.details = details_of([("isError", .Bool(true)), ("error", .Str(why.clone()))]) }
+        bad
+    } else {
+        let risk = omp.core.Tools.risk(r.call, o.context)
+        match refusal(r.call, risk, decision_for(r.call, risk, o.auto_approve), o.context.interactive) {
+            .Some(why) => error_result(why),
+            .None => perform(r.call, o.context),
+        }
+    }
+    omp.core.Front.emit(.ToolEnd { call: r.call.clone(), result: result.clone() })
+    result.to_message(r.call, now_ms())
+}
+
+@derive(Copy, Eq, Show)
+priv enum Unrun { Aborted, Error, Skipped, Length }
+
+/// The result of a call that never ran. Providers want one for every call.
+priv fn unrun_result(why: Unrun, detail: str) -> omp.core.ToolResult {
+    let text = match why {
+        .Aborted => "Tool execution was aborted",
+        .Length => "Tool call was not executed because the assistant hit its output token limit (stop_reason: length) before the arguments could complete; the recorded arguments are truncated and unsafe to run. Do NOT retry by re-emitting the same large payload — split the work into several smaller tool calls (e.g. for `write`/`edit`, write the first chunk then append the rest with subsequent `edit` insert ops, or break the file into multiple `write` targets)",
+        .Skipped => "Tool call was not executed because the assistant ended its turn",
+        .Error => "Tool call was not executed because the provider stream ended with an error before the tool could run",
+    }
+    let source = match why { .Aborted => "assistant_stop_aborted", .Error => "assistant_stop_error", .Length => "assistant_stop_length", .Skipped => "assistant_stop_skipped" }
+    let details: Vec<(str, std.json.Value)> = [("__synthetic", .Bool(true)), ("source", .Str(source.clone())), ("executed", .Bool(false))]
+    if why == .Error && !detail.is_empty() { details.push(("upstreamError", .Str(detail.clone()))) }
+    omp.core.ToolResult { content: [omp.core.Block.text(if detail.is_empty() { "$text." } else { "$text: $detail" })], details: details_of(details), is_error: true }
+}
+
+priv fn answer_unrun(answer: omp.core.Message, why: Unrun, detail: str) -> Vec<omp.core.Message>
+    needs { omp.core.Front, omp.core.Session, std.sys.Clock }
+{
+    let out: Vec<omp.core.Message> = []
+    for call in answer.calls() {
+        let result = unrun_result(why, detail)
+        omp.core.Front.emit(.ToolStart { call: call.clone() })
+        omp.core.Front.emit(.ToolEnd { call: call.clone(), result: result.clone() })
+        let m = result.to_message(call, now_ms())
+        publish(m)
+        out.push(m)
+    }
+    out
+}

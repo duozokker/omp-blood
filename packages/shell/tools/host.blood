@@ -1,0 +1,304 @@
+/// What a builtin utility sees of the shell that runs it: working directory, environment and three descriptors.
+/// Mirrors `crates/builtins/src/host.rs`. Nothing here touches process-wide state, so utilities may run beside each other.
+namespace omp.shell.tools
+
+/// The machine below the utilities. All of it is without state.
+pub layer Machine = { std.sys.SystemFs, std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live }
+
+/// How a utility is connected. The descriptors stay the caller's: a utility neither closes nor keeps them.
+pub struct Io {
+    pub cwd: str
+    /// The exported variables of the shell, not those of this process.
+    pub env: Vec<(str, str)> = []
+    pub stdin: i32 = 0
+    pub stdout: i32 = 1
+    pub stderr: i32 = 2
+    /// The reading end of a pipe. Once the caller closes the writing end, the utility stops with status 130.
+    pub cancel: i32 = -1
+    /// Whether an option that is not ported runs the program of that name from `PATH`, as upstream does.
+    pub defer: bool = true
+}
+
+pub fn Io.var(io: Io, name: str) -> Option<str> {
+    for (k, v) in io.env { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn Io.set_var(mut io: Io, name: str, value: str) {
+    for i in 0..io.env.len() { if io.env[i].0 == name { io.env[i] = (name.clone(), value.clone()); return } }
+    io.env.push((name.clone(), value.clone()))
+}
+
+/// One running utility: its streams, buffered, and its exit status so far.
+pub struct Host {
+    pub io: Io
+    pub name: str
+    pub code: u8 = 0
+    /// Nobody reads the output any more, or the caller gave up: long loops end on this.
+    pub stopped: bool = false
+    priv out: std.bytes.Bytes
+}
+
+/// Ends a utility early: bad usage, or an option that is not ported.
+@derive(Copy, Show)
+pub enum Quit { Code { code: u8 }, Defer }
+
+priv const OUT_LIMIT: u64 = 65536
+
+pub fn Host.new(name: str, move io: Io) -> Host { Host { io: move io, name: name.clone(), out: std.bytes.Bytes.new() } }
+
+pub fn Host.put(mut h: Host, bytes: [u8]) needs { std.os.Libc } {
+    if h.stopped { return }
+    h.out.push_bytes(bytes)
+    if h.out.len() >= OUT_LIMIT { h.flush() }
+}
+
+pub fn Host.byte(mut h: Host, b: u8) needs { std.os.Libc } {
+    if h.stopped { return }
+    h.out.push_byte(b)
+    if h.out.len() >= OUT_LIMIT { h.flush() }
+}
+
+/// Text plus a newline.
+pub fn Host.line(mut h: Host, text: str) needs { std.os.Libc } {
+    h.put(text)
+    h.byte('\n')
+}
+
+pub fn Host.flush(mut h: Host) needs { std.os.Libc } {
+    if h.out.is_empty() { return }
+    let bytes = std.mem.replace(mut h.out, std.bytes.Bytes.new())
+    if h.stopped { return }
+    if (try write_fd(h.io.stdout, bytes.view_of(), h.io.cancel)) is .Err(std.os.Errno { code }) {
+        h.stopped = true
+        if code == std.os.ECANCELED { h.code = 130 }
+        else if code == std.os.EPIPE { h.code = 141 }
+        else {
+            h.code = 1
+            let _ = try write_fd(h.io.stderr, "${h.name}: write error: ${std.os.Errno.message(.{ code })}\n", -1)
+        }
+    }
+}
+
+/// Writes everything, unless the caller gives up meanwhile.
+pub fn write_fd(fd: i32, bytes: [u8], cancel: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + OUT_LIMIT, bytes.len())
+        match (try std.os.Libc.write(fd, bytes[at..end])) {
+            .Ok(n) => at += n.to_u64(),
+            .Err(e) => if e.code != std.os.EINTR && e.code != std.os.EAGAIN { fail e },
+        }
+        if cancelled(cancel) { fail std.os.Errno { code: std.os.ECANCELED } }
+    }
+}
+
+/// Raw text for the error stream. What was printed before it goes out first, so both keep their order.
+pub fn Host.warn_raw(mut h: Host, text: str) needs { std.os.Libc } {
+    h.flush()
+    let _ = try write_fd(h.io.stderr, text, -1)
+}
+
+/// `name: message` on the error stream; the status becomes 1.
+pub fn Host.error(mut h: Host, message: str) needs { std.os.Libc } {
+    h.warn_raw("${h.name}: $message\n")
+    if h.code == 0 { h.code = 1 }
+}
+
+/// GNU's two lines for a wrong command line.
+pub fn Host.usage(mut h: Host, message: str, code: u8) -> Quit needs { std.os.Libc } {
+    h.warn_raw("${h.name}: $message\nTry '${h.name} --help' for more information.\n")
+    Quit.Code { code }
+}
+
+/// `name: message`, and the utility is over.
+pub fn Host.fatal(mut h: Host, message: str, code: u8) -> Quit needs { std.os.Libc } {
+    h.warn_raw("${h.name}: $message\n")
+    Quit.Code { code }
+}
+
+/// Where a path a person wrote points to from here.
+pub fn Host.path(h: Host, path: str) -> str { at_cwd(h.io.cwd, path) }
+
+pub fn at_cwd(cwd: str, path: str) -> str {
+    if path.starts_with("/") || path.is_empty() { return path.clone() }
+    if cwd.ends_with("/") { "$cwd$path" } else { "$cwd/$path" }
+}
+
+/// Whether the caller gave up.
+pub fn Host.tick(mut h: Host) -> bool needs { std.os.Libc } {
+    if !h.stopped && cancelled(h.io.cancel) {
+        h.stopped = true
+        h.code = 130
+    }
+    h.stopped
+}
+
+pub fn cancelled(fd: i32) -> bool needs { std.os.Libc } {
+    if fd < 0 { return false }
+    let set = std.os.poll_batch(fd, std.os.POLLIN)
+    ((try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), 0)).ok() ?? 0) > 0
+}
+
+/// An open input, read in blocks.
+pub struct Input {
+    pub fd: i32
+    priv own: bool
+    priv cancel: i32
+    priv buf: std.bytes.Bytes
+    priv at: u64 = 0
+    pub ended: bool = false
+    /// Set when reading failed; the text is the system's.
+    pub failed: Option<str> = .None
+}
+
+pub fn errno_text(e: std.os.Errno) -> str { e.message() }
+
+/// Opens a file for reading; `-` and `/dev/stdin` are the utility's own input.
+pub fn Host.open(h: Host, path: str) -> Input needs { std.os.Libc } fails { std.os.Errno } {
+    if path == "-" || path == "/dev/stdin" { return h.input() }
+    if path.is_empty() { fail std.os.Errno { code: std.os.ENOENT } }
+    let fd = std.os.into_raw(std.os.open_bytes(h.path(path), std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?)
+    Input { fd, own: true, cancel: h.io.cancel, buf: std.bytes.Bytes.new() }
+}
+
+pub fn Host.input(h: Host) -> Input { Input { fd: h.io.stdin, own: false, cancel: h.io.cancel, buf: std.bytes.Bytes.new() } }
+
+pub fn Input.close(mut f: Input) needs { std.os.Libc } {
+    if f.own { std.sys.close_raw(f.fd) }
+    f.own = false
+    f.ended = true
+}
+
+/// Reads the next block behind what is still unread. False at the end.
+priv fn Input.fill(mut f: Input) -> bool needs { std.os.Libc } {
+    if f.ended { return false }
+    if f.at > 0 {
+        f.buf.consume(f.at)
+        f.at = 0
+    }
+    if f.cancel >= 0 && !wait_readable(f.fd, f.cancel) {
+        f.ended = true
+        return false
+    }
+    let fd = std.os.from_raw(f.fd)
+    let got = try f.buf.read_from_fd_upto(fd, OUT_LIMIT)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => if n == 0 { f.ended = true },
+        .Err(e) => {
+            if e.code == std.os.EINTR { return true }
+            f.failed = .Some(errno_text(e))
+            f.ended = true
+        },
+    }
+    !f.ended
+}
+
+/// Waits until there is something to read, or the caller gave up (false).
+priv fn wait_readable(fd: i32, cancel: i32) -> bool needs { std.os.Libc } {
+    loop {
+        if cancelled(cancel) { return false }
+        let set = std.os.poll_batch(fd, std.os.POLLIN)
+        match (try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), 50)) {
+            .Ok(n) => if n > 0 { return true },
+            .Err(e) => if e.code != std.os.EINTR { return true },
+        }
+    }
+}
+
+/// The next block, or false at the end. `into` is replaced.
+pub fn Input.chunk(mut f: Input, mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    into.clear()
+    if f.at >= f.buf.len() { while !f.ended && f.at >= f.buf.len() { let _ = f.fill() } }
+    if f.at >= f.buf.len() { return false }
+    into.push_bytes(f.buf.view_range(f.at, f.buf.len()))
+    f.at = f.buf.len()
+    true
+}
+
+/// The next record without its end mark, or false at the end. `Input.closed` tells whether the mark was there.
+pub fn Input.record(mut f: Input, mark: u8, mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    into.clear()
+    let from = f.at
+    loop {
+        let rest = f.buf.view_range(from, f.buf.len())
+        if std.bytes.find_byte_opt(rest, mark) is .Some(n) {
+            into.push_bytes(f.buf.view_range(f.at, from + n))
+            f.at = from + n + 1
+            return true
+        }
+        into.push_bytes(f.buf.view_range(f.at, f.buf.len()))
+        f.at = f.buf.len()
+        if !f.fill() && f.at >= f.buf.len() { return !into.is_empty() }
+        from = f.at
+    }
+}
+
+pub fn Input.line(mut f: Input, mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } { f.record('\n', mut into) }
+
+/// Everything that is left.
+pub fn Input.rest(mut f: Input) -> std.bytes.Bytes needs { std.os.Libc } {
+    while f.fill() {}
+    let all = std.mem.replace(mut f.buf, std.bytes.Bytes.new())
+    if f.at > 0 { all.consume(f.at) }
+    f.at = 0
+    all
+}
+
+/// Gives bytes back that the next read answers again. A file of the caller is also set back, so that the next command
+/// of a list (`(head -1; cat) < file`) goes on where this one stopped.
+pub fn Input.unread(mut f: Input, bytes: [u8]) needs { std.os.Libc } {
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(bytes)
+    rest.push_bytes(f.buf.view_range(f.at, f.buf.len()))
+    if !f.own && f.seek(-(rest.len().to_i64()), 1) { rest.clear() }
+    f.buf = rest
+    f.at = 0
+    f.ended = false
+}
+
+/// `lseek`; false where the input has no position.
+pub fn Input.seek(f: Input, offset: i64, whence: i32) -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(f.fd)
+    let ok = (try fd.lseek(offset, whence)).is_ok()
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+/// Sleeps, and wakes early when the caller gives up.
+pub fn nap(mut h: Host, ns: u64) needs { std.os.Libc, std.sys.Clock } {
+    let left = ns
+    while left > 0 && !h.tick() {
+        let part = std.num.min(left, 50_000_000)
+        std.time.sleep(std.time.nanos(part))
+        left -= part
+    }
+}
+
+/// A decimal number of seconds as nanoseconds.
+pub fn seconds_ns(text: str) -> Option<u64> {
+    let n = std.num.parse_f64(text) ?? { return .None }
+    if !(n >= 0.0) { return .None }
+    if n > 9_000_000_000.0 { return .Some(9_000_000_000_000_000_000) }
+    .Some((n * 1_000_000_000.0).to_u64())
+}
+
+/// `stat`, or `lstat` when `follow` is off, for a path as a person wrote it.
+pub fn Host.stat(h: Host, path: str, follow: bool) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    if path.is_empty() { fail std.os.Errno { code: std.os.ENOENT } }
+    if follow { std.os.stat_bytes(h.path(path))? } else { std.os.lstat_bytes(h.path(path))? }
+}
+
+pub const TYPE_MASK: u16 = 61440
+pub const TYPE_DIR: u16 = 16384
+pub const TYPE_FILE: u16 = 32768
+pub const TYPE_LINK: u16 = 40960
+
+pub fn is_dir(st: std.sys.CStat) -> bool { (std.sys.stat_mode(st) & TYPE_MASK) == TYPE_DIR }
+pub fn is_file(st: std.sys.CStat) -> bool { (std.sys.stat_mode(st) & TYPE_MASK) == TYPE_FILE }
+pub fn is_link(st: std.sys.CStat) -> bool { (std.sys.stat_mode(st) & TYPE_MASK) == TYPE_LINK }
+
+pub fn Host.is_dir(h: Host, path: str) -> bool needs { std.os.Libc } {
+    match (try h.stat(path, true)) { .Ok(st) => is_dir(st), .Err(_) => false }
+}
