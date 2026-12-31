@@ -100,6 +100,8 @@ priv struct Plan {
     timeout_s: Option<u64>
     /// What the model asked for, when it is not what it gets.
     requested: Option<str> = .None
+    /// Whether the model named the timeout itself.
+    explicit_timeout: bool = false
     notices: Vec<str> = []
     /// `;` when a leading `cd dir;` was taken off.
     separator: str = ""
@@ -130,6 +132,7 @@ priv fn Plan.set_timeout(mut p: Plan, asked: Option<std.json.Value>, cap: u64) {
         return
     }
     let .Some(wanted) = value.as_f64() else { return }
+    p.explicit_timeout = true
     if wanted == 0.0 {
         p.timeout_s = if cap > 0 { .Some(ceiling) } else { .None }
         if cap == 0 { return }
@@ -142,8 +145,6 @@ priv fn Plan.set_timeout(mut p: Plan, asked: Option<std.json.Value>, cap: u64) {
     p.notices.push("[timeout clamped: ${value.encode()}s → ${given}s]")
 }
 
-priv fn owner_of(ctx: omp.core.ToolContext) -> str { "${ctx.session_id}/${ctx.agent}" }
-
 priv fn run_plan(call: omp.core.ToolCall, ctx: omp.core.ToolContext, plan: Plan) -> omp.core.ToolResult
     needs {
         Shells, omp.core.Settings, omp.core.Front, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads
@@ -154,24 +155,60 @@ priv fn run_plan(call: omp.core.ToolCall, ctx: omp.core.ToolContext, plan: Plan)
         "OMP_BASH_SESSION=${ctx.session_id}@${std.sys.Process.pid()}"
     ]
     let timeout_ms: Option<u64> = if plan.timeout_s is .Some(s) { .Some(s * 1000) } else { .None }
-    let started = start_run(Order { command: plan.command.clone(), cwd: plan.cwd.clone(), owner: owner_of(ctx), env, timeout_ms })?
-    wait_for(call, started.number)
+    let started = start_run(Order { command: plan.command.clone(), cwd: plan.cwd.clone(), owner: owner_of(ctx), env, timeout_ms, whole_timeout: plan.explicit_timeout })?
+    // Before the deadline, so the model hears of it while the command may still finish.
+    let window = std.num.min(FOREGROUND_MS, (timeout_ms ?? FOREGROUND_MS + 1000).saturating_sub(1000))
+    if !wait_for(call, started.number, window) { return backgrounded(started, plan, ctx) }
     let done = with_run(started.number, { mut r => r.clone() })
     let .Some(run) = done else { return omp.core.ToolResult.error("[missing exit status]") }
+    let result = finish(run, plan, started.forked, ctx)
     if !run.has_leftovers() { forget_when_over(started.number) }
-    finish(run, plan, started.forked, ctx)
+    result
 }
 
-/// Waits until the command itself is over and shows its output meanwhile.
-priv fn wait_for(call: omp.core.ToolCall, number: u64) needs { Shells, omp.core.Front, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// The answer for a command that goes on without its call.
+priv fn backgrounded(started: Started, plan: Plan, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let id = promote(plan, ctx, started)
+    let lines: Vec<str> = []
+    let so_far = with_run(started.number, { mut r => r.output.end(LIVE_BYTES) }) ?? ""
+    if !so_far.trim_end().is_empty() {
+        lines.push(so_far.trim_end())
+        lines.push("")
+    }
+    if !plan.notices.is_empty() {
+        for n in plan.notices { lines.push(n.clone()) }
+        lines.push("")
+    }
+    let until = if plan.timeout_s is .Some(s) { "deadline ${s}s total" } else { "no deadline" }
+    lines.push("[backgrounded as $id, $until; result arrives as follow-up; never poll]")
+    let job = omp.core.Obj.new()
+    job.text("state", "running")
+    job.text("jobId", id)
+    job.text("type", "bash")
+    let details = omp.core.Obj.new()
+    details.put("async", omp.core.Obj.done(move job))
+    plan.put_timeout(mut details)
+    omp.core.ToolResult { content: [omp.core.Block.text(std.text.join(lines, "\n"))], details: .Some(omp.core.Obj.done(move details)) }
+}
+
+priv fn Plan.put_timeout(p: Plan, mut details: omp.core.Obj) {
+    if p.timeout_s is .Some(s) { details.uint("timeoutSeconds", s) } else { details.flag("timeoutDisabled", true) }
+    if p.requested is .Some(n) { details.put("requestedTimeoutSeconds", std.json.Value.parse(n) ?? .Null) }
+}
+
+/// Waits until the command itself is over and shows its output meanwhile. False when it takes longer than `window_ms`.
+priv fn wait_for(call: omp.core.ToolCall, number: u64, window_ms: u64) -> bool needs { Shells, omp.core.Front, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let timer = std.time.Timer.start()
     let shown = 0u64
     let shown_at = 0u64
     loop {
-        if with_run(number, { mut r => r.settled }) ?? true { return }
+        if with_run(number, { mut r => r.settled }) ?? true { return true }
         let now = timer.elapsed_ms()
+        let stopped = omp.core.Front.stopped()
+        if stopped { let _ = with_run(number, { mut r => r.cancel() }) } else if now >= window_ms { return false }
         std.sys.Clock.sleep(std.time.millis(if now < 100 { 2 } else { 15 }))
-        if omp.core.Front.stopped() { let _ = with_run(number, { mut r => r.cancel() }) }
         if now - shown_at < UPDATE_MS { continue }
         let news = with_run<Option<str>>(number, { mut r => if r.output.bytes == shown { .None } else { .Some(r.output.end(LIVE_BYTES)) } }) ?? .None
         if news is .Some(text) {
@@ -212,7 +249,9 @@ priv fn save_artifact(ctx: omp.core.ToolContext, text: str) -> Option<str> needs
 }
 
 /// The result of a command that is over, in upstream's words.
-priv fn finish(run: Run, plan: Plan, forked: bool, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { omp.core.Settings, std.sys.Fs } {
+priv fn finish(run: Run, plan: Plan, forked: bool, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
     let limits = OutputLimits.of_settings()
     let whole = plain_syntax_errors(run.output.text(), run.command)
     let artifact = if needs_artifact(whole, limits) { save_artifact(ctx, whole) } else { Option<str>.None }
@@ -220,8 +259,7 @@ priv fn finish(run: Run, plan: Plan, forked: bool, ctx: omp.core.ToolContext) ->
     let took = run.ended_ms.saturating_sub(run.started_ms)
     let details = omp.core.Obj.new()
     details.flag("wallTimeNoticeEmitted", took >= LONG_MS)
-    if plan.timeout_s is .Some(s) { details.uint("timeoutSeconds", s) } else { details.flag("timeoutDisabled", true) }
-    if plan.requested is .Some(n) { details.put("requestedTimeoutSeconds", std.json.Value.parse(n) ?? .Null) }
+    plan.put_timeout(mut details)
     details.uint("wallTimeMs", took)
     if shown.meta is .Some(m) { details.put("meta", m.clone()) }
     if plan.cwd != ctx.cwd { details.text("cwd", plan.cwd) }
@@ -251,6 +289,11 @@ priv fn finish(run: Run, plan: Plan, forked: bool, ctx: omp.core.ToolContext) ->
         },
     }
     if forked { notices.push("[shell busy; state not kept]") }
+    if publish_leftovers(run, plan, ctx) is .Some(left) {
+        notices.push(left.0.clone())
+        details.list("backgroundJobs", left.1.clone())
+        if forked { notices.push("[jobs invisible to later bash calls' wait, jobs and %N]") }
+    }
     if !notices.is_empty() { text = "$text\n\n${std.text.join(notices, "\n")}" }
     if run.ending == .Exited && code != 0 { text = "$text\n\n[exit code $code]" }
     if !shown.note.is_empty() { text = "$text\n\n${shown.note}" }
