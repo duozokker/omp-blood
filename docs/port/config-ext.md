@@ -998,76 +998,76 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Discovery: providers and merging
 
-- [ ] EXT-812 (P1) Providers have fixed priorities (native 100, omp-plugins 90, claude 80, agent-plugins 75, agents/claude-plugins/codex 70, opencode 55, agents-md/claude-md 10, custom-context 9, mcp-json/ssh-json 5, ssh-config 3, builtin-defaults 1); items load in parallel, deduplicate by capability key, highest priority wins, losers are marked shadowed. packages/coding-agent/src/capability/index.ts:216
+- [x] EXT-812 (P1) Providers have fixed priorities (native 100, omp-plugins 90, claude 80, agent-plugins 75, agents/claude-plugins/codex 70, opencode 55, agents-md/claude-md 10, custom-context 9, mcp-json/ssh-json 5, ssh-config 3, builtin-defaults 1); items load in parallel, deduplicate by capability key, highest priority wins, losers are marked shadowed. packages/coding-agent/src/capability/index.ts:216
 - [ ] EXT-813 (P2) A failing provider adds warning `[<Provider>] Failed to load: <err>` and the others still load; invalid items warn `Invalid item at <path>: <reason>`. packages/coding-agent/src/capability/index.ts:148
 - [ ] EXT-814 (P2) `disabledProviders` removes a whole source (context, MCP, commands, skills, hooks, tools, settings); ids share the list with model provider ids. packages/coding-agent/src/capability/index.ts:300
-- [ ] EXT-815 (P2) `disabledExtensions` ids (`context-file:<level>:<name>`, `skill:<n>`, `rule:<n>`, `mcp:<n>`, `hook:<type>:<tool>:<name>`, `tool:<n>`, `slash-command:<n>`, `prompt:<n>`, `instruction:<n>`, `extension-module:<n>`) drop single items before dedup, so a shadowed one takes its place. packages/coding-agent/src/capability/index.ts:186
-- [ ] EXT-816 (P2) Untrusted projects contribute no project-level items. packages/coding-agent/src/capability/index.ts:185
-- [ ] EXT-817 (P2) Project walks stop at the repository root (else home), never treat home, temp dirs or another user's `.omp` (one holding a foreign `agent/` dir) as a project. packages/coding-agent/src/discovery/builtin.ts:126
+- [x] EXT-815 (P2) `disabledExtensions` ids (`context-file:<level>:<name>`, `skill:<n>`, `rule:<n>`, `mcp:<n>`, `hook:<type>:<tool>:<name>`, `tool:<n>`, `slash-command:<n>`, `prompt:<n>`, `instruction:<n>`, `extension-module:<n>`) drop single items before dedup, so a shadowed one takes its place. packages/coding-agent/src/capability/index.ts:186
+- [x] EXT-816 (P2) Untrusted projects contribute no project-level items. packages/coding-agent/src/capability/index.ts:185
+- [x] EXT-817 (P2) Project walks stop at the repository root (else home), never treat home, temp dirs or another user's `.omp` (one holding a foreign `agent/` dir) as a project. packages/coding-agent/src/discovery/builtin.ts:126
 
 ### Context files
 
-- [ ] EXT-818 (P1) Native: `<agentDir>/AGENTS.md` (user) and `AGENTS.md` in the nearest non-empty `.omp/` from cwd to repo root (project); no fallback to a farther `.omp`. packages/coding-agent/src/discovery/builtin.ts:880
-- [ ] EXT-819 (P1) Standalone `AGENTS.md` and `CLAUDE.md` load from every directory from cwd up to the repo root (to home when the repo is below home), skipping dot-directories and empty files. packages/coding-agent/src/discovery/helpers.ts:733
-- [ ] EXT-820 (P1) `.claude/CLAUDE.md` is read only from cwd's `.claude/`. packages/coding-agent/src/discovery/claude.ts:80
-- [ ] EXT-821 (P1) One user-level context file survives across providers; one project file per depth (cwd = 0), higher priority wins; different depths all load. packages/coding-agent/src/capability/context-file.ts:36
-- [ ] EXT-822 (P1) Context files are injected in the system prompt's project instructions (`<repo-rules>` in the default template); farther ancestors come before nearer ones. packages/coding-agent/src/system-prompt.ts:395
-- [ ] EXT-823 (P2) A farther file whose whole content is contained in a later closer file is dropped after import expansion. packages/coding-agent/src/system-prompt.ts:395
-- [ ] EXT-824 (P2) `.agent/AGENTS.md` and `.agents/AGENTS.md` load from project ancestors and home (under WSL also the Windows profile home). packages/coding-agent/src/discovery/agents.ts:270
-- [ ] EXT-825 (P2) `@path` tokens (at line start or after space/tab) expand inline relative to the importing file, `~` to home, `\\ ` is a space in the path, trailing `.,;:!?)]}"'` trimmed. packages/coding-agent/src/discovery/at-imports.ts:45
-- [ ] EXT-826 (P2) `@` imports are not expanded in fenced code or inline code; recurse up to 5 hops and 256 expansions; cycles in the chain and unreadable targets leave the literal token. packages/coding-agent/src/discovery/at-imports.ts:36
-- [ ] EXT-827 (P2) `contextFiles.extra` names load additively (beside the scope winner) from the same walk, the primary checkout of a linked worktree and the agent dir (not when the list comes from project config). packages/coding-agent/src/discovery/custom-context-files.ts:60
-- [ ] EXT-828 (P2) Task subagents never receive context files named `AGENTS.md` (any case); main sessions and advisors do. packages/coding-agent/src/system-prompt.ts:382
-- [ ] EXT-829 (P2) `SYSTEM.md` / `SYSTEM_TEMPLATE.md` from nearest `.omp` or agent dir (also `.agent(s)`) replace or template the system prompt; project beats user; empty template warns `Ignoring empty system prompt template at <path>`. packages/coding-agent/src/discovery/builtin.ts:262
-- [ ] EXT-830 (P2) `model-instructions/*.md` under config dirs add text only while a model matching their globs is active, at a named anchor; parse errors become warnings. packages/coding-agent/src/discovery/builtin.ts:640
+- [x] EXT-818 (P1) Native: `<agentDir>/AGENTS.md` (user) and `AGENTS.md` in the nearest non-empty `.omp/` from cwd to repo root (project); no fallback to a farther `.omp`. packages/coding-agent/src/discovery/builtin.ts:880
+- [x] EXT-819 (P1) Standalone `AGENTS.md` and `CLAUDE.md` load from every directory from cwd up to the repo root (to home when the repo is below home), skipping dot-directories and empty files. packages/coding-agent/src/discovery/helpers.ts:733
+- [x] EXT-820 (P1) `.claude/CLAUDE.md` is read only from cwd's `.claude/`. packages/coding-agent/src/discovery/claude.ts:80
+- [x] EXT-821 (P1) One user-level context file survives across providers; one project file per depth (cwd = 0), higher priority wins; different depths all load. packages/coding-agent/src/capability/context-file.ts:36
+- [x] EXT-822 (P1) Context files are injected in the system prompt's project instructions (`<repo-rules>` in the default template); farther ancestors come before nearer ones. packages/coding-agent/src/system-prompt.ts:395
+- [x] EXT-823 (P2) A farther file whose whole content is contained in a later closer file is dropped after import expansion. packages/coding-agent/src/system-prompt.ts:395
+- [x] EXT-824 (P2) `.agent/AGENTS.md` and `.agents/AGENTS.md` load from project ancestors and home (under WSL also the Windows profile home). packages/coding-agent/src/discovery/agents.ts:270
+- [x] EXT-825 (P2) `@path` tokens (at line start or after space/tab) expand inline relative to the importing file, `~` to home, `\\ ` is a space in the path, trailing `.,;:!?)]}"'` trimmed. packages/coding-agent/src/discovery/at-imports.ts:45
+- [x] EXT-826 (P2) `@` imports are not expanded in fenced code or inline code; recurse up to 5 hops and 256 expansions; cycles in the chain and unreadable targets leave the literal token. packages/coding-agent/src/discovery/at-imports.ts:36
+- [x] EXT-827 (P2) `contextFiles.extra` names load additively (beside the scope winner) from the same walk, the primary checkout of a linked worktree and the agent dir (not when the list comes from project config). packages/coding-agent/src/discovery/custom-context-files.ts:60
+- [x] EXT-828 (P2) Task subagents never receive context files named `AGENTS.md` (any case); main sessions and advisors do. packages/coding-agent/src/system-prompt.ts:382
+- [x] EXT-829 (P2) `SYSTEM.md` / `SYSTEM_TEMPLATE.md` from nearest `.omp` or agent dir (also `.agent(s)`) replace or template the system prompt; project beats user; empty template warns `Ignoring empty system prompt template at <path>`. packages/coding-agent/src/discovery/builtin.ts:262
+- [x] EXT-830 (P2) `model-instructions/*.md` under config dirs add text only while a model matching their globs is active, at a named anchor; parse errors become warnings. packages/coding-agent/src/discovery/builtin.ts:640
 - [ ] EXT-831 (P3) `instructions/*.md` (frontmatter `applyTo`) are discovered as instruction items. packages/coding-agent/src/discovery/builtin.ts:605
 
 ### Foreign tool config import
 
 - [ ] EXT-832 (P1) Claude Code: `.claude/skills/*/SKILL.md` (ancestors, not home), `.claude/commands/**/*.md`, `.claude/CLAUDE.md`, `.claude/.mcp.json` then `.claude/mcp.json` (first that declares servers wins). No `~/.claude` user files. packages/coding-agent/src/discovery/claude.ts:32
-- [ ] EXT-833 (P2) Nested Claude commands are also aliased `dir:name`; `commands.enableClaudeProject=false` disables them. packages/coding-agent/src/discovery/claude.ts:155
+- [x] EXT-833 (P2) Nested Claude commands are also aliased `dir:name`; `commands.enableClaudeProject=false` disables them. packages/coding-agent/src/discovery/claude.ts:155
 - [ ] EXT-834 (P2) Codex: `.codex/config.toml` `[mcp_servers.*]` (project) and `.codex/skills/`; unparsable TOML warns. packages/coding-agent/src/discovery/codex.ts:30
 - [ ] EXT-835 (P2) Codex server mapping: `env_vars` forwarded from env, `env_http_headers`, `bearer_token_env_var` → `Authorization: Bearer`, `tool_timeout_sec`×1000, url → http, command → stdio, `enabled=false` kept as disabled, relative cwd rooted at `.codex`. packages/coding-agent/src/discovery/codex.ts:75
 - [ ] EXT-836 (P2) OpenCode: `opencode.json[c]` and `.opencode/opencode.json[c]` `mcp` (or `mcp.servers`) deep-merged by name in that order, `{env:X}` and `{file:path}` substituted (commented lines skipped). packages/coding-agent/src/discovery/opencode.ts:40
 - [ ] EXT-837 (P2) OpenCode mapping: `local`→stdio, `remote`→http, command arrays split into command+args, `environment` or `env`, oauth fields copied. packages/coding-agent/src/discovery/opencode.ts:200
-- [ ] EXT-838 (P2) OpenCode `.opencode/skills/` and `.opencode/commands/*.md` (frontmatter name/description/`side`), gated by `commands.enableOpencodeProject`. packages/coding-agent/src/discovery/opencode.ts:240
+- [x] EXT-838 (P2) OpenCode `.opencode/skills/` and `.opencode/commands/*.md` (frontmatter name/description/`side`), gated by `commands.enableOpencodeProject`. packages/coding-agent/src/discovery/opencode.ts:240
 - [ ] EXT-839 (P2) Standalone project `mcp.json` / `.mcp.json` at cwd (priority 5) with `${VAR}` expansion; parse failure warns `Failed to parse JSON in <path>`. packages/coding-agent/src/discovery/mcp-json.ts:160
 - [ ] EXT-840 (P2) `${VAR}` and `${VAR:-default}` expand in server configs; unknown variables stay literal; default also applies to empty values. packages/coding-agent/src/discovery/helpers.ts:430
 - [ ] EXT-841 (P2) `.agent(s)/{skills,rules,prompts,commands}` load from project ancestors and home. packages/coding-agent/src/discovery/agents.ts:110
-- [ ] EXT-842 (P3) SSH hosts come from managed omp `ssh.json` paths, cwd `ssh.json`/`.ssh.json` (`hosts` map with `host,username,port,compat,key|keyPath,description`; `Missing host for SSH entry: <n>`). packages/coding-agent/src/discovery/ssh.ts:25
-- [ ] EXT-843 (P3) SSH aliases also come from `~/.ssh/config` and `/etc/ssh/ssh_config` (Include up to 16 deep, wildcard and negated hosts skipped). packages/coding-agent/src/discovery/ssh-config.ts:12
+- [x] EXT-842 (P3) SSH hosts come from managed omp `ssh.json` paths, cwd `ssh.json`/`.ssh.json` (`hosts` map with `host,username,port,compat,key|keyPath,description`; `Missing host for SSH entry: <n>`). packages/coding-agent/src/discovery/ssh.ts:25
+- [x] EXT-843 (P3) SSH aliases also come from `~/.ssh/config` and `/etc/ssh/ssh_config` (Include up to 16 deep, wildcard and negated hosts skipped). packages/coding-agent/src/discovery/ssh-config.ts:12
 
 ### Rules and rulebook
 
-- [ ] EXT-844 (P1) Rules load from `.omp/rules/*.{md,mdc}` and `<agentDir>/rules`, plus `.agent(s)/rules`; name = file name without extension; first by priority wins per name. packages/coding-agent/src/discovery/builtin.ts:340
+- [x] EXT-844 (P1) Rules load from `.omp/rules/*.{md,mdc}` and `<agentDir>/rules`, plus `.agent(s)/rules`; name = file name without extension; first by priority wins per name. packages/coding-agent/src/discovery/builtin.ts:340
 - [ ] EXT-845 (P1) Frontmatter `alwaysApply: true` puts the body in the system prompt `<generic-rules>`; a `description` lists `- name (globs): description` in `<domain-rules>`, readable as `rule://<name>`; neither and no condition = unused. packages/coding-agent/src/capability/rule-buckets.ts:30
-- [ ] EXT-846 (P1) Top-level `RULES.md` (agent dir and nearest `.omp`) is always-apply whatever its frontmatter, named `RULES` and `RULES@project`. packages/coding-agent/src/discovery/builtin.ts:370
-- [ ] EXT-847 (P2) `enabled: false` removes a rule; `ttsr.disabledRules` drops names; `ttsr.builtinRules=false` drops bundled ones. packages/coding-agent/src/capability/rule-buckets.ts:57
-- [ ] EXT-848 (P2) `agents` frontmatter (globs, comma lists, `main`, `sub`) restricts a rule to matching agents. packages/coding-agent/src/capability/rule.ts:170
-- [ ] EXT-849 (P2) `condition` (regex, also legacy `ttsr_trigger`/`ttsrTrigger`), `astCondition`, `question` make a rule stream-triggered instead of listed. packages/coding-agent/src/capability/rule-buckets.ts:75
-- [ ] EXT-850 (P2) A `condition` that looks like a file glob (`*.rs`) becomes scope `tool:edit(glob)`, `tool:write(glob)` with condition `.*`. packages/coding-agent/src/capability/rule.ts:200
-- [ ] EXT-851 (P2) `scope` splits on top-level commas (parens/brackets/quotes respected, stray quotes stripped). packages/coding-agent/src/capability/rule.ts:100
-- [ ] EXT-852 (P2) `interruptMode` never|prose-only|tool-only|always and `repeatMode` once|after-gap|always are honoured; other values ignored. packages/coding-agent/src/discovery/helpers.ts:150
+- [x] EXT-846 (P1) Top-level `RULES.md` (agent dir and nearest `.omp`) is always-apply whatever its frontmatter, named `RULES` and `RULES@project`. packages/coding-agent/src/discovery/builtin.ts:370
+- [x] EXT-847 (P2) `enabled: false` removes a rule; `ttsr.disabledRules` drops names; `ttsr.builtinRules=false` drops bundled ones. packages/coding-agent/src/capability/rule-buckets.ts:57
+- [x] EXT-848 (P2) `agents` frontmatter (globs, comma lists, `main`, `sub`) restricts a rule to matching agents. packages/coding-agent/src/capability/rule.ts:170
+- [x] EXT-849 (P2) `condition` (regex, also legacy `ttsr_trigger`/`ttsrTrigger`), `astCondition`, `question` make a rule stream-triggered instead of listed. packages/coding-agent/src/capability/rule-buckets.ts:75
+- [x] EXT-850 (P2) A `condition` that looks like a file glob (`*.rs`) becomes scope `tool:edit(glob)`, `tool:write(glob)` with condition `.*`. packages/coding-agent/src/capability/rule.ts:200
+- [x] EXT-851 (P2) `scope` splits on top-level commas (parens/brackets/quotes respected, stray quotes stripped). packages/coding-agent/src/capability/rule.ts:100
+- [x] EXT-852 (P2) `interruptMode` never|prose-only|tool-only|always and `repeatMode` once|after-gap|always are honoured; other values ignored. packages/coding-agent/src/discovery/helpers.ts:150
 - [ ] EXT-853 (P2) Rule regexes are linear-time; a leading `(?i)`/`(?m)`/`(?s)` group is translated to flags. packages/coding-agent/src/capability/rule.ts:330
-- [ ] EXT-854 (P2) 26 bundled rules (go-*, rs-*, ts-*) ship at lowest priority and any same-named rule overrides them. packages/coding-agent/src/discovery/builtin-defaults.ts:12
+- [x] EXT-854 (P2) 26 bundled rules (go-*, rs-*, ts-*) ship at lowest priority and any same-named rule overrides them. packages/coding-agent/src/discovery/builtin-defaults.ts:12
 
 ### Skills
 
 - [x] EXT-855 (P1) A skill is `<dir>/<name>/SKILL.md` (one level, symlinks followed, dot entries skipped) with frontmatter `name` (default dir name), `description`, `hide`, `disable-model-invocation`, `enabled`. packages/coding-agent/src/discovery/helpers.ts:330
 - [x] EXT-856 (P1) Native skills come from `.omp/skills` in every ancestor up to repo root and `<agentDir>/skills`; without `description` they are skipped. packages/coding-agent/src/discovery/builtin.ts:310
-- [ ] EXT-857 (P1) The system prompt lists non-hidden skills as `- name: description` (description collapsed to one line, never cut) under `Matching skill → MUST read skill://<name> first.`. packages/coding-agent/src/extensibility/skill-descriptions.ts:549
-- [ ] EXT-858 (P1) `/skill:<name> args` injects the SKILL.md body without frontmatter using `prompts/skills/user-invocation.md` (body, baseDir, userArgs). packages/coding-agent/src/extensibility/skills.ts:1060
+- [x] EXT-857 (P1) The system prompt lists non-hidden skills as `- name: description` (description collapsed to one line, never cut) under `Matching skill → MUST read skill://<name> first.`. packages/coding-agent/src/extensibility/skill-descriptions.ts:549
+- [x] EXT-858 (P1) `/skill:<name> args` injects the SKILL.md body without frontmatter using `prompts/skills/user-invocation.md` (body, baseDir, userArgs). packages/coding-agent/src/extensibility/skills.ts:1060
 - [x] EXT-859 (P2) `/skill:` tokens are also recognised mid-message, not inside other slash commands or `!`/`$` execution drafts. packages/coding-agent/src/extensibility/skill-tokens.ts:8
-- [ ] EXT-860 (P2) `skills.enableSkillCommands=false` removes the `/skill:` commands. packages/coding-agent/src/extensibility/settings.ts:52
+- [x] EXT-860 (P2) `skills.enableSkillCommands=false` removes the `/skill:` commands. packages/coding-agent/src/extensibility/settings.ts:52
 - [x] EXT-861 (P2) Same file reached twice (realpath) loads once; same name and identical body loads once; differing body is renamed `<plugin-or-provider>/<name>` (`~2`…) with warning `name collision: … available as "…"`. packages/coding-agent/src/extensibility/skills.ts:100
-- [ ] EXT-862 (P2) Registry-installed (skillshare) and `skills.customDirectories` skills take the bare name over others, which are renamed. packages/coding-agent/src/extensibility/skills.ts:140
+- [x] EXT-862 (P2) Registry-installed (skillshare) and `skills.customDirectories` skills take the bare name over others, which are renamed. packages/coding-agent/src/extensibility/skills.ts:140
 - [x] EXT-863 (P2) `skills.includeSkills`/`ignoredSkills` are name globs; `manualSkills` hides matches from the model but keeps `skill://` and `/skill:`. packages/coding-agent/src/extensibility/skills.ts:330
 - [x] EXT-864 (P2) Names containing a path separator are skipped with a warning. packages/coding-agent/src/discovery/helpers.ts:360
 - [x] EXT-865 (P2) Explicit skill paths must exist and be a dir or `SKILL.md`: `Skill path does not exist`, `Skill file must be named SKILL.md`. packages/coding-agent/src/extensibility/skills.ts:260
 - [x] EXT-866 (P2) Managed (auto-learn) skills in `<agentDir>/managed-skills` have lowest priority and never override an authored name; their descriptions are sanitised. packages/coding-agent/src/extensibility/skills.ts:470
 - [ ] EXT-867 (P2) Skill set changes mid-session send a `skill-notice` listing only added/updated/removed skills. packages/coding-agent/src/prompts/system/skill-notice.md:1
-- [ ] EXT-868 (P2) An invoked skill whose file moved (plugin update) is rediscovered; if gone: `Unknown skill: <name>`. packages/coding-agent/src/extensibility/skills.ts:1010
-- [ ] EXT-869 (P2) Registry skills load from `skills.lock.json` (ancestors' `.omp` and agent dir) only when the store directory matches the recorded integrity; reads are confined to it. packages/coding-agent/src/discovery/skillshare.ts:20
+- [x] EXT-868 (P2) An invoked skill whose file moved (plugin update) is rediscovered; if gone: `Unknown skill: <name>`. packages/coding-agent/src/extensibility/skills.ts:1010
+- [x] EXT-869 (P2) Registry skills load from `skills.lock.json` (ancestors' `.omp` and agent dir) only when the store directory matches the recorded integrity; reads are confined to it. packages/coding-agent/src/discovery/skillshare.ts:20
 - [ ] EXT-870 (P3) `omp skill` installs, searches and publishes against `skills.registryUrl` (default https://skills.omp.sh). packages/coding-agent/src/cli/skill-cli.ts:1
 
 ### Stream rules (TTSR)
@@ -1180,9 +1180,9 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Slash commands and custom commands
 
-- [ ] EXT-961 (P1) A `/name args` input that matches a markdown command file is replaced by its body: `$1…`, `$ARGUMENTS`, template variables; args are appended when the body names none. packages/coding-agent/src/extensibility/slash-commands.ts:129
-- [ ] EXT-962 (P2) Markdown commands come from `.omp/commands`, `<agentDir>/commands` and foreign tool folders; `description` (else first body line, cut at 60 chars), `argument-hint`, and `side: true` (answered as `/btw` side question) frontmatter. packages/coding-agent/src/extensibility/slash-commands.ts:35
-- [ ] EXT-963 (P2) Bundled template command `/init` exists unless a user or project file of that name shadows it. packages/coding-agent/src/task/commands.ts:17
+- [x] EXT-961 (P1) A `/name args` input that matches a markdown command file is replaced by its body: `$1…`, `$ARGUMENTS`, template variables; args are appended when the body names none. packages/coding-agent/src/extensibility/slash-commands.ts:129
+- [x] EXT-962 (P2) Markdown commands come from `.omp/commands`, `<agentDir>/commands` and foreign tool folders; `description` (else first body line, cut at 60 chars), `argument-hint`, and `side: true` (answered as `/btw` side question) frontmatter. packages/coding-agent/src/extensibility/slash-commands.ts:35
+- [x] EXT-963 (P2) Bundled template command `/init` exists unless a user or project file of that name shadows it. packages/coding-agent/src/task/commands.ts:17
 - [ ] EXT-964 (P2) Code commands are `<agentDir>/commands/<name>/index.{ts,js,mjs,cjs}` (also project/config dirs) exporting `factory(api)` with `name,description,execute`; errors `Command must export a default function`, `Command "<n>" must have a description|an execute function`. packages/coding-agent/src/extensibility/custom-commands/loader.ts:61
 - [ ] EXT-965 (P2) Bundled code commands `/review`, `/green` (CI) and `/annotate`; user commands may override them; two user/project commands of one name report `Command name "<n>" conflicts with existing command`. packages/coding-agent/src/extensibility/custom-commands/loader.ts:242
 - [ ] EXT-966 (P2) A command's `execute` returning a string sends it to the model as the prompt; returning nothing handles it locally. packages/coding-agent/src/extensibility/custom-commands/types.ts:5
