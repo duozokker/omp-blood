@@ -398,3 +398,56 @@
 - [ ] WIRE-000 (P2) OpenRouter-reported cost overrides computed cost where given. packages/ai/src/providers/openai-shared.ts:496
 - [ ] WIRE-000 (P2) GitHub Copilot requests add the editor headers, `X-Initiator` user or agent from the last message, a vision header when images are present, and count premium requests. packages/ai/src/providers/github-copilot-headers.ts:305
 - [ ] WIRE-000 (P2) Copilot's billed usage (AI units) reported in the stream is recorded on usage. packages/ai/src/providers/github-copilot-billing.ts:26
+
+### Amazon Bedrock
+- [ ] WIRE-000 (P2) Uses the Converse stream over HTTPS at `bedrock-runtime.<region>.amazonaws.com`; region comes from the ARN in the model id, an inference-profile geography, the environment, the guardrail ARN or the base URL, else us-east-1. packages/ai/src/providers/amazon-bedrock.ts:422
+- [ ] WIRE-000 (P2) Auth: a Bedrock API key (option or AWS_BEARER_TOKEN_BEDROCK) goes as Bearer and wins; otherwise SigV4 with resolved credentials; AWS_BEDROCK_SKIP_AUTH disables real signing. packages/ai/src/providers/amazon-bedrock.ts:270
+- [ ] WIRE-000 (P2) Credential chain: environment keys, then the profile (shared credentials and config files: static keys, role_arn with source_profile/credential_source/web identity, SSO, credential_process), then web identity, container and IMDS (off with AWS_EC2_METADATA_DISABLED=true); role chain cycles are errors. packages/ai/src/providers/aws-credentials.ts:127
+- [ ] WIRE-000 (P2) SSO tokens are read from `~/.aws/sso/cache`, refreshed and written back; missing or expired says to run `aws sso login`. packages/ai/src/providers/aws-credentials.ts:450
+- [ ] WIRE-000 (P2) Temporary credentials are cached until their Expiration (a missing or invalid one is an error) and dropped after an auth failure so the next try resolves afresh. packages/ai/src/providers/aws-credentials.ts:69
+- [ ] WIRE-000 (P2) Requests are SigV4-signed with host, x-amz-date, content hash and security token; caller headers cannot override those or content-type, accept, authorization, content-length. packages/ai/src/providers/aws-sigv4.ts:167
+- [ ] WIRE-000 (P2) The binary AWS event stream is decoded with prelude and message CRC32 checks. packages/ai/src/providers/aws-eventstream.ts:46
+- [ ] WIRE-000 (P2) Stream exceptions fail with `<code>: <message>` and a status from the exception name (400 by default). packages/ai/src/providers/amazon-bedrock.ts:97
+- [ ] WIRE-000 (P2) Stop reasons: end_turn/stop_sequence to stop; max_tokens/model_context_window_exceeded to length; tool_use to toolUse; anything else error, `guardrail_intervened` with `Response blocked by Amazon Bedrock guardrail (stop reason: …).`. packages/ai/src/providers/amazon-bedrock.ts:1133
+- [ ] WIRE-000 (P2) Cache points (at most 2, ttl 1h for long retention) are used for models with explicit prompt caching or AWS_BEDROCK_FORCE_CACHE, none when retention is none. packages/ai/src/providers/amazon-bedrock.ts:1449
+- [ ] WIRE-000 (P2) Thinking: adaptive models send `thinking: {type: adaptive}` with an effort; budget models send budget_tokens (1024/2048/8192/16384/32768/32768 for minimal…max, overridable), interleaved-thinking beta when asked. packages/ai/src/providers/amazon-bedrock.ts:1798
+- [ ] WIRE-000 (P2) tool choice `none` with tool blocks in history and no tools sends a placeholder `__no_tools__` tool so Bedrock accepts the request. packages/ai/src/providers/amazon-bedrock.ts:562
+- [ ] WIRE-000 (P3) Guardrails: identifier, version (default DRAFT) and trace are sent as config and headers. packages/ai/src/providers/amazon-bedrock.ts:1771
+- [ ] WIRE-000 (P3) Request metadata (at most 16 sanitised entries) is sent in `x-amzn-bedrock-request-metadata`. packages/ai/src/providers/amazon-bedrock.ts:627
+- [ ] WIRE-000 (P3) Anthropic compaction on Bedrock uses InvokeModelWithResponseStream with the Anthropic body; a stream ending before message_stop is an error. packages/ai/src/providers/amazon-bedrock.ts:733
+- [ ] WIRE-000 (P3) Bedrock Mantle endpoints are reached with their own bearer or SigV4 fetch wrapper. packages/ai/src/providers/bedrock-mantle.ts:19
+
+### Google Generative AI, Vertex and Gemini interactions
+- [ ] WIRE-000 (P1) Generative AI posts to `/models/<id>:streamGenerateContent?alt=sse` with `x-goog-api-key`; a missing key is a missing-API-key error. packages/ai/src/providers/google.ts:41
+- [ ] WIRE-000 (P1) History maps to contents with model/user roles, functionCall and functionResponse parts; thought signatures are replayed only for the same provider and model and only when valid base64, with a skip-validator sentinel where Gemini demands one. packages/ai/src/providers/google-shared.ts:166
+- [ ] WIRE-000 (P1) STOP maps to stop (toolUse with calls), MAX_TOKENS to length; safety, blocklist, recitation, malformed call and other reasons fail with `Generation failed with finish reason: <reason>`. packages/ai/src/providers/google-shared.ts:1071
+- [ ] WIRE-000 (P1) A stream without finishReason fails with `Google API stream ended without a finish reason (connection dropped or response truncated)`. packages/ai/src/providers/google-shared.ts:1091
+- [ ] WIRE-000 (P1) STOP with no meaningful content is retried twice (500 ms, 1000 ms) then fails with `Google API returned an empty response (finishReason STOP with no content) after 3 attempts`. packages/ai/src/providers/google-shared.ts:1424
+- [ ] WIRE-000 (P1) Usage comes from usageMetadata (prompt, cached, candidates, thoughts) with cost computed from the catalog. packages/ai/src/providers/google-shared.ts:571
+- [ ] WIRE-000 (P1) Tool choice maps auto/none/any; tool parameters are converted to Google's schema subset. packages/ai/src/providers/google-shared.ts:456
+- [ ] WIRE-000 (P2) `finishReason: CONTINUATION` with a token resends the request to continue, at most 4 times, summing usage. packages/ai/src/providers/google-shared.ts:517
+- [ ] WIRE-000 (P2) In-stream error objects become API errors with their code; a provider error is retried once. packages/ai/src/providers/google-shared.ts:1454
+- [ ] WIRE-000 (P2) Thinking config sends level or budget tokens according to the model, and includes thoughts when asked. packages/ai/src/providers/google-shared.ts:1172
+- [ ] WIRE-000 (P2) cachedContent must not be blank and replaces the parts of the request it caches. packages/ai/src/providers/google-shared.ts:1189
+- [ ] WIRE-000 (P2) Vertex with an API key uses the express endpoint `publishers/google/models/<id>`; otherwise project and location are required (`Vertex AI requires a project ID. …`, `Vertex AI requires a location. …`) and a Bearer token is used. packages/ai/src/providers/google-vertex.ts:130
+- [ ] WIRE-000 (P2) Application Default Credentials: GOOGLE_CLOUD_ACCESS_TOKEN, GOOGLE_APPLICATION_CREDENTIALS (missing file is an error) or the gcloud file; service account, user refresh and impersonation types; none says to run `gcloud auth application-default login`. packages/ai/src/providers/google-auth.ts:318
+- [ ] WIRE-000 (P2) Access tokens are cached and refreshed 60 s before expiry (GOOGLE_VERTEX_REFRESH_SKEW_MS). packages/ai/src/providers/google-auth.ts:11
+- [ ] WIRE-000 (P3) Gemini interactions transport (`/interactions:createPerUserQuota`, store false) for the AI Ultra plan; non-subscribers get the upgrade message; a non-completed status fails with `Gemini interaction ended with status <status>`. packages/ai/src/providers/google-interactions.ts:78
+- [ ] WIRE-000 (P3) Partial streamed function-call arguments are assembled by path, and contradictory fragments are errors. packages/ai/src/providers/google-partial-args.ts:96
+
+### Ollama
+- [ ] WIRE-000 (P1) Native chat posts to `<base>/api/chat` streaming, with messages, tools (sanitised schemas), `think` and `options` (num_predict, temperature, top_p, top_k; num_predict capped at 65536 on ollama-cloud). packages/ai/src/providers/ollama.ts:320
+- [ ] WIRE-000 (P1) Images are sent as base64 in the message `images` array. packages/ai/src/providers/ollama.ts:193
+- [ ] WIRE-000 (P1) Errors read `HTTP <status> from <base>/api/chat` or `Ollama stream error: …`; retries wait 2 s, 5 s, 10 s. packages/ai/src/providers/ollama.ts:464
+- [ ] WIRE-000 (P1) Empty `length` result says `Model returned no content: prompt filled the context window; raise Ollama num_ctx or shorten the prompt.` packages/ai/src/providers/ollama.ts:452
+- [ ] WIRE-000 (P2) `done_reason: load` with no output says the model was loaded but generated nothing because there was no user-role message. packages/ai/src/providers/ollama.ts:454
+- [ ] WIRE-000 (P2) A 5xx llama.cpp tool-call parse failure is not retried blindly at the transport level. packages/ai/src/providers/ollama.ts:362
+- [ ] WIRE-000 (P2) A forced tool choice is emulated by sending only the selected tool. packages/ai/src/providers/ollama.ts:323
+
+### Kiro
+- [ ] WIRE-000 (P2) Requests go to the regional Kiro runtime with the OAuth or API-key credential (profileArn for OAuth) and are read as an AWS event stream; missing credential is 401 `Kiro credential is missing`. packages/ai/src/providers/kiro/stream.ts:390
+- [ ] WIRE-000 (P2) Timeouts read `Kiro stream timed out while waiting for the first visible output` and `… for the next event`. packages/ai/src/providers/kiro/stream.ts:41
+- [ ] WIRE-000 (P2) Tool events are validated (missing toolUseId or name, data after completion, malformed JSON are errors). packages/ai/src/providers/kiro/stream.ts:279
+- [ ] WIRE-000 (P2) History is reshaped into alternating user/assistant turns with the embedded prompts for continuation, joined content, historical tool descriptions; old images become `(image omitted from history)`. packages/ai/src/providers/kiro/transform.ts:71
+- [ ] WIRE-000 (P2) Size limits: tool results over 800000 bytes are truncated; the request budget is 850000 bytes per 200k context, older then current results shrink to 25000, else `Kiro request exceeds local limit of N UTF-8 bytes` (a context overflow). packages/ai/src/providers/kiro/transform.ts:77
+- [ ] WIRE-000 (P2) Context tokens come from the context usage percentage and credits are recorded; without token usage the counts stay unknown. packages/ai/src/providers/kiro/stream.ts:350
