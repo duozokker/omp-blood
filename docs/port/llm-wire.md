@@ -356,3 +356,45 @@
 - [ ] WIRE-000 (P3) The WebSocket transport to the Responses API chains on the connection, rejects an injected previous_response_id or `background: true`, and falls back to SSE when nothing was sent yet. packages/ai/src/providers/openai-responses.ts:737
 - [ ] WIRE-000 (P3) OpenRouter responses without error detail are looked up in the generation API to recover the upstream error text. packages/ai/src/providers/openai-responses.ts:1445
 - [ ] WIRE-000 (P3) Computer-use calls keep their actions and pending safety checks as provider metadata and are replayed as computer_call items. packages/ai/src/providers/openai-shared.ts:4090
+
+### OpenAI Codex (ChatGPT sign-in): request and transport
+- [ ] WIRE-000 (P1) Requests go to `<base>/codex/responses` with `Authorization: Bearer <oauth token>`, the account id, session and thread headers, a version header and User-Agent; `x-api-key` is removed; logged headers redact authorization, account, session, thread and turn values. packages/ai/src/providers/openai-codex-responses.ts:4519
+- [ ] WIRE-000 (P1) The body has model, input, stream, prompt_cache_key, the first system prompt as `instructions` and further ones as developer messages; unsupported sampling and output-cap parameters are not sent. packages/ai/src/providers/openai-codex-responses.ts:1619
+- [ ] WIRE-000 (P1) Input is replayed without item_reference and without item ids (computer/video calls keep theirs); call ids are sanitised to at most 64 characters with a hash. packages/ai/src/providers/openai-codex/request-transformer.ts:259
+- [ ] WIRE-000 (P1) Unpaired items are repaired: a call without output gets the interrupted-result text; an output without a call becomes an assistant message `[Previous <tool> result; call_id=…]: …` cut at 16000 characters with `...[truncated]`. packages/ai/src/providers/openai-codex/request-transformer.ts:212
+- [ ] WIRE-000 (P1) Effort maps to none/minimal/low/medium/high/xhigh/max through the model's effort map; an invalid mapped value is an error; reasoning summary defaults to `auto` when supported. packages/ai/src/providers/openai-codex/request-transformer.ts:148
+- [ ] WIRE-000 (P1) WebSocket is the preferred transport (handshake header `OpenAI-Beta` for responses websockets), turned off by model preferWebsockets false, the websocket env override or option preferWebsockets false, and for the rest of the session after a fallback; otherwise HTTP SSE. packages/ai/src/providers/openai-codex-responses.ts:3734
+- [ ] WIRE-000 (P2) Over WebSocket, an append-only follow-up sends only new input with previous_response_id; any other history change sends the full transcript. packages/ai/src/providers/openai-codex-responses.ts:4005
+- [ ] WIRE-000 (P2) WebSocket limits: connect 10 s, ping every 10 s, pong 60 s, idle and first event 300 s, queue 4096, reuse only if idle under 30 s; each overridable by its PI_CODEX_WEBSOCKET_* variable. packages/ai/src/providers/openai-codex-responses.ts:298
+- [ ] WIRE-000 (P2) The `x-codex-turn-state` response header is stored and sent back only within the same turn; `x-models-etag` is remembered and sent on later requests. packages/ai/src/providers/openai-codex-responses.ts:1115
+- [ ] WIRE-000 (P2) Client metadata and a turn metadata blob (installation, thread, window, turn ids) accompany each request; caller clientMetadata is merged in. packages/ai/src/providers/openai-codex-responses.ts:658
+- [ ] WIRE-000 (P2) Responses-lite mode is chosen by the option or PI_CODEX_RESPONSES_LITE and marked by a header (client metadata on WebSocket). packages/ai/src/providers/openai-codex/request-transformer.ts:112
+- [ ] WIRE-000 (P2) Accounts whose model entry grants it send `access_programs: {cyber: "daybreak_blue"}` (setting can turn this off); a rejection drops it, warns and retries, and it stays off for that account and model. packages/ai/src/providers/openai-codex/access-programs.ts:48
+- [ ] WIRE-000 (P2) A connection can be prewarmed before the first prompt so the first turn skips the handshake. packages/ai/src/providers/openai-codex-responses.ts:3562
+- [ ] WIRE-000 (P3) Computer and video tool items are rewritten into the message forms Codex accepts on replay. packages/ai/src/providers/openai-codex-responses.ts:1173
+
+### OpenAI Codex: streaming, retry and errors
+- [ ] WIRE-000 (P1) HTTP errors: usage_limit_reached/usage_not_included read `You have hit your ChatGPT usage limit (<plan> plan). Try again in ~N min.`; 429 or rate_limit_exceeded read `ChatGPT rate limit exceeded. Try again in ~N min.` using the x-codex primary/secondary reset headers. packages/ai/src/providers/openai-codex/response-handler.ts:78
+- [ ] WIRE-000 (P1) A stream that ends without a terminal event fails with `Codex stream ended before terminal completion event` and is retried. packages/ai/src/providers/openai-codex-responses.ts:2336
+- [ ] WIRE-000 (P1) Provider errors are retried up to 5 times from 500 ms: codes model_error, server_error, internal_error, upstream_stream_break/truncated, or messages about retrying, overload or internal errors; a 5-minute budget bounds rate-limit waits. packages/ai/src/providers/openai-codex-responses.ts:340
+- [ ] WIRE-000 (P1) WebSocket transport failures (closed, send/ping failed, pong or idle or first-event timeout, queue overflow, bad JSON) are retried within the websocket retry budget and then fall back to SSE; failures are prefixed `Codex websocket transport error`. packages/ai/src/providers/openai-codex-responses.ts:1086
+- [ ] WIRE-000 (P2) An expired previous_response_id is retried with the full transcript; the connection-limit error reconnects; a busy native turn lane retries as an independent turn. packages/ai/src/providers/openai-codex-responses.ts:3226
+- [ ] WIRE-000 (P2) Tool arguments degenerating into whitespace (256 delta events or 16384 characters) abort the response and retry at most 2 times, 250 ms apart. packages/ai/src/providers/openai-codex-responses.ts:373
+- [ ] WIRE-000 (P2) Messages typed while the model is answering can be steered into the running response; accepted steering is carried into the follow-up request, a rejected or unacknowledged one is sent normally, and lanes without support are remembered for 4 hours. packages/ai/src/providers/openai-codex/live-steering.ts:61
+- [ ] WIRE-000 (P2) Usage and cost follow the served service tier; a tier that was not offered is dropped from the record. packages/ai/src/providers/openai-codex-responses.ts:1265
+- [ ] WIRE-000 (P2) Compaction for Codex and Responses models streams through the provider's own compaction request, reusing the live input prefix. packages/ai/src/providers/openai-codex-responses.ts:1762
+- [ ] WIRE-000 (P2) Changing effort mid-session keeps the cached prefix: the request head keeps the original effort and the change is carried as a configuration update anchored in history. packages/ai/src/providers/openai-configuration-update.ts:204
+- [ ] WIRE-000 (P2) A 400 pointing at an `additional_tools` input item disables that form for the provider/model and resends all tools at the head. packages/ai/src/providers/responses-tool-controls.ts:18
+
+### Azure OpenAI Responses
+- [ ] WIRE-000 (P2) Base URL comes from azureBaseUrl, AZURE_OPENAI_BASE_URL, AZURE_OPENAI_RESOURCE_NAME (`https://<name>.openai.azure.com/openai/v1`) or the model; none set is `Azure OpenAI base URL is required. …`. packages/ai/src/providers/azure-openai-responses.ts:279
+- [ ] WIRE-000 (P2) Requests go to `<base>/responses?api-version=<v1 by default>` with the key in the `api-key` header, never Bearer. packages/ai/src/providers/azure-openai-responses.ts:339
+- [ ] WIRE-000 (P2) The deployment name is the option, else the AZURE_OPENAI_DEPLOYMENT_NAME_MAP entry for the model id, else the model id. packages/ai/src/providers/azure-openai-responses.ts:55
+- [ ] WIRE-000 (P2) Streaming, history, effort fallback and timeouts behave as OpenAI Responses (`Azure OpenAI responses stream timed out while waiting for the first event`). packages/ai/src/providers/azure-openai-responses.ts:53
+
+### OpenRouter, Copilot and attribution headers
+- [ ] WIRE-000 (P1) OpenRouter requests send HTTP-Referer, X-OpenRouter-Title, `X-OpenRouter-Categories: cli-agent`, `X-OpenRouter-Cache: true` with TTL 3600 and the omp User-Agent. packages/ai/src/utils/openrouter-headers.ts:3
+- [ ] WIRE-000 (P2) The openrouterVariant setting is appended to the model id, and Responses requests carry `session_id` (parent session first, hashed above 256 characters). packages/ai/src/providers/openai-shared.ts:606
+- [ ] WIRE-000 (P2) OpenRouter-reported cost overrides computed cost where given. packages/ai/src/providers/openai-shared.ts:496
+- [ ] WIRE-000 (P2) GitHub Copilot requests add the editor headers, `X-Initiator` user or agent from the last message, a vision header when images are present, and count premium requests. packages/ai/src/providers/github-copilot-headers.ts:305
+- [ ] WIRE-000 (P2) Copilot's billed usage (AI units) reported in the stream is recorded on usage. packages/ai/src/providers/github-copilot-billing.ts:26
