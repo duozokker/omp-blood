@@ -1,0 +1,119 @@
+namespace omp.auth
+
+priv fn oauth(provider: str, json: str) -> Login { Login.of_oauth(provider, std.json.Value.parse(json) ?? .Null) }
+
+test "sealed text opens with its own key only" {
+    provide { std.sys.Random.Live } {
+        let .Some(k) = MasterKey.parse("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=") else { fail NotFound {} }
+        let .Some(other) = MasterKey.parse("BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=") else { fail NotFound {} }
+        let s = k.seal("{\"key\":\"x\"}")?
+        assert k.open(s) == .Some("{\"key\":\"x\"}")
+        assert other.open(s) is .None
+        assert MasterKey.parse("AAEC") is .None
+    }
+}
+
+test "accounts of one address in two organizations stay apart, and a renewed one keeps its row" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let a = Book.save(oauth("anthropic", r#"{"access":"a1","refresh":"r1","expires":1,"email":"A@x.io","orgId":"o1"}"#))?
+            let b = Book.save(oauth("anthropic", r#"{"access":"b1","refresh":"r2","expires":1,"email":"a@x.io","orgId":"o2"}"#))?
+            assert a != b
+            assert Book.save(oauth("anthropic", r#"{"access":"a2","refresh":"r3","expires":2,"email":"a@x.io","orgId":"o1"}"#))? == a
+            let all = Book.logins("anthropic", false)
+            assert all.len() == 2 && all[0].access() == "a2" && all[0].identity == .Some("email:a@x.io|org:o1")
+            assert Book.disable(a, "invalid_grant", .Null, "")
+            assert Book.logins("anthropic", false).len() == 1 && Book.logins("anthropic", true)[0].disabled == .Some("invalid_grant")
+            // Signing in again clears the tombstone.
+            let _ = Book.save(oauth("anthropic", r#"{"access":"a3","refresh":"r4","expires":2,"email":"a@x.io","orgId":"o1"}"#))?
+            assert Book.logins("anthropic", true).is_empty() && Book.logins("", false).len() == 2
+        }
+    }
+}
+
+test "an oauth login retires plain keys, and a changed row is not overwritten" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let _ = Book.save(Login.of_key("devin", "k", true))?
+            let old = std.json.Value.parse(r#"{"access":"a","refresh":"r","expires":1}"#)?
+            let id = Book.save(Login.of_oauth("devin", old))?
+            assert Book.logins("devin", false).len() == 1
+            let new = std.json.Value.parse(r#"{"access":"b","refresh":"r","expires":2}"#)?
+            assert !Book.swap(id, new, new, "")
+            assert !Book.swap(id, old, new, "me")
+            assert Book.lease(id, "me", 9_000_000_000_000) && !Book.lease(id, "you", 9_000_000_000_000)
+            // The order of the keys does not matter.
+            assert Book.swap(id, std.json.Value.parse(r#"{"expires":1,"refresh":"r","access":"a"}"#)?, new, "me")
+            Book.release(id, "me")
+            assert Book.lease(id, "you", 9_000_000_000_000)
+            assert Book.logins("devin", false)[0].access() == "b"
+        }
+    }
+}
+
+test "blocks run out, and a codex block of all meters covers both" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let later = now_ms().to_i64() + 60_000
+            Book.block(Block { login: 1, provider_key: "x:oauth", scope: "", until_ms: later })
+            Book.block(Block { login: 1, provider_key: "x:oauth", scope: "", until_ms: later - 9 })
+            Book.block(Block { login: 2, provider_key: "x:oauth", scope: "", until_ms: 5 })
+            let live = Book.blocks("x:oauth")
+            assert live.len() == 1 && live[0].until_ms == later
+            Book.block(Block { login: 7, provider_key: "openai-codex:oauth", scope: "shared", until_ms: later })
+            assert Book.blocks("openai-codex:oauth").len() == 3
+            Book.unblock(7, "openai-codex:oauth", "chat")
+            assert Book.blocks("openai-codex:oauth").len() == 2
+        }
+    }
+}
+
+/// A file as upstream leaves it: with a trigger that `bsqlite` cannot write past. The trigger text is put in under the
+/// name of a harmless one of the same length, because no engine at hand writes it.
+priv fn make_foreign(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, NotFound } {
+    let body = "INSERT INTO cache VALUES ('a','b',1) ON CONFLICT(key) DO NOTHING"
+    let filler = "SELECT '${"x".repeat(body.len() - 9)}'"
+    {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TRIGGER foreign_one AFTER INSERT ON auth_credential_refresh_leases BEGIN $filler; END")?
+        let _ = db.exec("PRAGMA journal_mode=DELETE")?
+    }
+    let bytes = std.sys.Fs.read(path)?
+    let from = std.bytes.of_str(filler)
+    let to = std.bytes.of_str(body)
+    let at: u64 = 0
+    while at + from.len() <= bytes.len() && bytes.slice(at, at + from.len()) != from { at += 1 }
+    if at + from.len() > bytes.len() { fail NotFound {} }
+    for i in 0..to.len() { bytes[at + i] = to[i] }
+    std.sys.Fs.write(path, bytes)?
+}
+
+test "a file only upstream can write stays untouched, and its newer logins are taken over once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "agent.db")
+        provide { Book.File(path, .None, false) } {
+            let _ = Book.save(Login.of_key("deepseek", "k1", true))?
+            let _ = Book.save(oauth("anthropic", r#"{"access":"a1","refresh":"r1","expires":1,"email":"a@x.io","orgId":"o1"}"#))?
+        }
+        make_foreign(path)?
+        let before = std.sys.Fs.read(path)?
+        provide { Book.File(path, .None, false) } {
+            assert Book.logins("", false).len() == 2
+            assert Book.disable(Book.logins("deepseek", false)[0].id, "logged out by user", .Null, "")
+        }
+        provide { Book.File(path, .None, false) } {
+            assert Book.logins("deepseek", false).is_empty() && Book.logins("anthropic", false)[0].access() == "a1"
+        }
+        assert std.sys.Fs.read(path)? == before
+        assert std.sys.Fs.exists(own_path(path))?
+    }
+}

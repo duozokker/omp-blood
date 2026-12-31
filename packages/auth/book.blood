@@ -1,0 +1,129 @@
+/// The service that keeps logins, and what a running program remembers about them.
+namespace omp.auth
+
+/// What only this process knows: keys from the command line and from `models.yml`, and which login a session uses.
+pub struct Memory {
+    /// `--api-key`, by provider. Wins over everything.
+    pub runtime: Map<str, str>
+    /// `providers.<id>.apiKey` of `models.yml`, unresolved.
+    pub config: Map<str, str>
+    /// The same for providers with a login of their own: it ranks below stored logins.
+    pub fallback: Map<str, str>
+    /// The login a session stays with, by `provider` and session id.
+    pub pins: Map<str, i64>
+    /// Where the next session without a login starts looking, by provider and kind.
+    pub turns: Map<str, u64>
+}
+
+pub fn Memory.new() -> Memory { Memory { runtime: Map.new(), config: Map.new(), fallback: Map.new(), pins: Map.new(), turns: Map.new() } }
+
+/// Logins on disk, shared with every other omp of this user. A login that cannot be opened is not listed.
+pub shareable service Book {
+    /// The logins of a provider, or of all for `""`; the ones out of use when `is_disabled`.
+    fn logins(provider: str, is_disabled: bool) -> Vec<Login>;
+    /// Whether an active login is sealed under a key this machine does not hold.
+    fn is_sealed(provider: str) -> bool;
+    /// Adds a login or renews the one of the same account, and answers its id.
+    fn save(login: Login) -> i64 fails { AuthError };
+    fn replace_all(provider: str, logins: Vec<Login>) fails { AuthError };
+    /// Renews a login if it still holds `expected` and `owner`, when given, has its lease.
+    fn swap(id: i64, expected: std.json.Value, data: std.json.Value, owner: str) -> bool;
+    /// Takes a login out of use. With `expected`, only if it still holds that.
+    fn disable(id: i64, cause: str, expected: std.json.Value, owner: str) -> bool;
+    fn blocks(provider_key: str) -> Vec<Block>;
+    fn block(b: Block);
+    fn unblock(login: i64, provider_key: str, scope: str);
+    fn lease(id: i64, owner: str, until_ms: i64) -> bool;
+    fn release(id: i64, owner: str);
+    /// A cached text; also one past its time when `is_stale_ok`.
+    fn cached(key: str, is_stale_ok: bool) -> Option<str>;
+    fn cache(key: str, value: str, until_s: i64);
+    fn memory(edit: |mut Memory| -> ());
+}
+
+priv fn store_error(e: bsqlite.Error) -> AuthError { AuthError.of("The credential store failed: ${bsqlite.error_text(e)}") }
+
+priv fn close_db(move m: std.sync.Mutex<bsqlite.Database>) needs { std.sys.Fs } { bsqlite.Database.close(std.sync.Mutex.into_inner(move m)) }
+
+priv fn open_shared(path: str, key: Option<MasterKey>, seals: bool) -> std.sync.Mutex<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let why = match move (try open_db(path)) {
+        .Ok(db) => return std.sync.Mutex.new<bsqlite.Database>(move db),
+        .Err(e) => bsqlite.error_text(e),
+    }
+    // A file that upstream has written is readable here but not writable.
+    let theirs = match move (try bsqlite.Database.open(path)) { .Ok(db) => move db, .Err(_) => fail AuthError.of("Could not open $path: $why") }
+    defer bsqlite.Database.close(move theirs)
+    let own = own_path(path)
+    match move (try open_db(own)) {
+        .Ok(db) => {
+            let _: Option<()> = try adopt(mut db, mut theirs, key, seals)
+            std.sync.Mutex.new<bsqlite.Database>(move db)
+        },
+        .Err(e) => fail AuthError.of("Could not open $own: ${bsqlite.error_text(e)}"),
+    }
+}
+
+/// Logins in the SQLite file `path`, upstream's `agent.db`. A file that upstream itself has written cannot be written here: it
+/// stays untouched, and `own_path` beside it takes over its logins, now and whenever upstream has newer ones. `key` opens sealed rows, `seals` also seals what is written.
+pub layer Book.File(path: str, key: Option<MasterKey>, seals: bool): Book needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let file: std.sync.Mutex<bsqlite.Database> = open_shared(path, key, seals)?
+    defer close_db(move file)
+    let mind: std.sync.Mutex<Memory> = std.sync.Mutex.new<Memory>(Memory.new())
+
+    fn logins(provider: str, is_disabled: bool) -> Vec<Login> {
+        let all: Vec<Login> = file.with { mut db => read_logins(mut db, key, provider, is_disabled) ?? [] }
+        all.filter({ l => is_disabled || !(l.data is .Null) })
+    }
+    fn is_sealed(provider: str) -> bool {
+        file.with { mut db =>
+            for r in read_rows(mut db, "WHERE provider = ? AND disabled_cause IS NULL AND salt IS NOT NULL", [t(provider)]) ?? [] {
+                if opened(r, key).data is .Null { return true }
+            }
+            false
+        }
+    }
+    fn save(login: Login) -> i64 fails { AuthError } {
+        let text = text_for(login, key, seals)?
+        match file.with({ mut db => try upsert(mut db, key, login, text) }) {
+            .Ok(id) => id,
+            .Err(e) => fail store_error(e),
+        }
+    }
+    fn replace_all(provider: str, logins: Vec<Login>) fails { AuthError } {
+        let texts: Vec<Text> = []
+        for l in logins { texts.push(text_for(l, key, seals)?) }
+        if file.with({ mut db => try replace_rows(mut db, key, provider, logins, texts) }) is .Err(e) { fail store_error(e) }
+    }
+    fn swap(id: i64, expected: std.json.Value, data: std.json.Value, owner: str) -> bool {
+        let new = Login.of_oauth("", data)
+        let .Ok(text) = try text_for(new, key, seals) else { return false }
+        file.with { mut db => swap_row(mut db, key, id, expected, new, text, owner) ?? false }
+    }
+    fn disable(id: i64, cause: str, expected: std.json.Value, owner: str) -> bool {
+        file.with { mut db =>
+            if !(expected is .Null) && !((unchanged(mut db, key, id, expected, owner) ?? .None) is .Some(_)) { return false }
+            disable_row(mut db, id, cause) ?? false
+        }
+    }
+    fn blocks(provider_key: str) -> Vec<Block> { file.with { mut db => read_blocks(mut db, provider_key) ?? [] } }
+    fn block(b: Block) { file.with { mut db => put_block(mut db, b) ?? () } }
+    fn unblock(login: i64, provider_key: str, scope: str) {
+        file.with { mut db => let _ = try db.exec_params("DELETE FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ?", [n(login), t(provider_key), t(scope)]) }
+    }
+    fn lease(id: i64, owner: str, until_ms: i64) -> bool { file.with { mut db => take_lease(mut db, id, owner, until_ms) ?? false } }
+    fn release(id: i64, owner: str) {
+        file.with { mut db => let _ = try db.exec_params("DELETE FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ?", [n(id), t(owner)]) }
+    }
+    fn cached(key: str, is_stale_ok: bool) -> Option<str> {
+        file.with { mut db =>
+            let rows = db.query_params("SELECT value FROM cache WHERE key = ? AND expires_at > ?", [t(key), n(if is_stale_ok { -1 } else { epoch() })]) catch { _ => return .None }
+            if rows.is_empty() { .None } else { rows.rows[0].vals[0].as_str() }
+        }
+    }
+    fn cache(key: str, value: str, until_s: i64) {
+        file.with { mut db =>
+            let _ = try db.exec_params("INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at", [t(key), t(value), n(until_s)])
+        }
+    }
+    fn memory(edit: |mut Memory| -> ()) { mind.with { mut m => edit(mut m) } }
+}
