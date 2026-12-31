@@ -1,0 +1,522 @@
+/// Repairs of tool arguments a model almost got right. Every one is a change of shape that the schema asks for;
+/// the schema still decides whether the result is accepted. After upstream's `utils/validation.ts`.
+namespace omp.agent
+
+const CONTENT_KEYS: [str; 7] = ["content", "input", "body", "text", "command", "code", "payload"]
+const NAME_KEYS: [str; 10] = ["path", "paths", "file", "file_path", "filePath", "filepath", "url", "uri", "title", "label"]
+const MAX_FLAT_INDEX: u64 = 100_000
+
+priv fn is_content(key: str) -> bool { CONTENT_KEYS.any({ k => k == key }) }
+priv fn is_name(key: str) -> bool { NAME_KEYS.any({ k => k == key }) }
+
+/// The object with every field passed through `f`.
+priv fn map_fields(v: std.json.Value, f: (str, std.json.Value) -> std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(v) { k, x => o.put(k, f(k, x)) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn map_items(v: std.json.Value, f: (u64, std.json.Value) -> std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    if v is .List(items) { for i in 0..items.len() { out.push(f(i, items[i])) } }
+    omp.core.list(move out)
+}
+
+priv fn parse_json(text: str) -> Option<std.json.Value> { (try std.json.Value.parse(text)).ok() }
+
+/// Names that arrived JSON-encoded once too often: `"\"op\""` is `op`.
+pub fn plain_keys(v: std.json.Value) -> std.json.Value {
+    if v.is_array() { return map_items(v, { _, x => plain_keys(x) }) }
+    if !v.is_object() { return v.clone() }
+    let o = omp.core.Obj.new()
+    let taken: Vec<str> = []
+    omp.core.each_field(v) { key, x =>
+        let name = key.clone()
+        for _ in 0..3 {
+            if name.len() < 2 || !name.starts_with("\"") || !name.ends_with("\"") { break }
+            let .Some(.Str(inner)) = parse_json(name) else { break }
+            name = inner.clone()
+        }
+        if name != key && (has_key(v, name) || taken.contains(name)) { name = key.clone() }
+        taken.push(name.clone())
+        o.put(name, plain_keys(x))
+    }
+    omp.core.Obj.done(move o)
+}
+
+/// Line ends hanging off paths, addresses and titles.
+pub fn trimmed_names(v: std.json.Value) -> std.json.Value {
+    if v.is_array() { return map_items(v, { _, x => trimmed_names(x) }) }
+    if !v.is_object() { return v.clone() }
+    map_fields(v) { key, x =>
+        if is_content(key) { return x.clone() }
+        if !is_name(key) { return trimmed_names(x) }
+        match x {
+            .Str(s) => .Str(without_line_end(s)),
+            .List(_) => map_items(x, { _, item => if item is .Str(s) { .Str(without_line_end(s)) } else { trimmed_names(item) } }),
+            _ => trimmed_names(x),
+        }
+    }
+}
+
+priv fn without_line_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') { end -= 1 }
+    s[0..end].clone()
+}
+
+/// Spaces around a text that is one of the allowed values without them.
+pub fn trimmed_enums(schema: std.json.Value, v: std.json.Value, root: std.json.Value, depth: u64) -> std.json.Value {
+    if v.is_null() || !schema.is_object() || depth > 32 { return v.clone() }
+    if omp.core.text_at(schema, "$$ref") is .Some(ref) {
+        return match resolve_ref(root, ref) { .Some(target) => trimmed_enums(target, v, root, depth + 1), .None => v.clone() }
+    }
+    for word in ["anyOf", "oneOf"] {
+        let branches = omp.core.items_at(schema, word)
+        if branches.any({ b => fits(b, v, root) }) { continue }
+        for branch in branches {
+            let next = trimmed_enums(branch, v, root, depth + 1)
+            if fits(branch, next, root) { return next }
+        }
+    }
+    let now = v.clone()
+    for branch in omp.core.items_at(schema, "allOf") { now = trimmed_enums(branch, now, root, depth + 1) }
+    match now {
+        .Str(s) => {
+            let bare = s.trim()
+            if bare == s { return now }
+            let allowed = strings_at(schema, "enum")
+            if (allowed.contains(bare) && !allowed.contains(s)) || omp.core.text_at(schema, "const") == .Some(bare.clone()) { .Str(bare.clone()) } else { now }
+        },
+        .List(_) => {
+            let first = omp.core.items_at(schema, "prefixItems")
+            let rest = omp.core.at(schema, "items") ?? .Null
+            map_items(now, { i, x => trimmed_enums(if i < first.len() { first[i] } else { rest }, x, root, depth + 1) })
+        },
+        .Object { .. } => {
+            let props = omp.core.at(schema, "properties") ?? .Null
+            map_fields(now, { key, x => trimmed_enums(omp.core.at(props, key) ?? .Null, x, root, depth + 1) })
+        },
+        _ => now,
+    }
+}
+
+/// A list sent as JSON text where the schema takes both a text and a list.
+pub fn unpacked_lists(schema: std.json.Value, v: std.json.Value) -> std.json.Value {
+    if !schema.is_object() { return v.clone() }
+    match v {
+        .Str(s) => {
+            if !s.trim().starts_with("[") { return v.clone() }
+            let whole = types_of(schema)
+            let lists: Vec<std.json.Value> = []
+            let takes_text = whole.contains("string")
+            if whole.contains("array") { lists.push(schema.clone()) }
+            for word in ["anyOf", "oneOf"] {
+                for branch in omp.core.items_at(schema, word) {
+                    let types = types_of(branch)
+                    if types.contains("string") { takes_text = true }
+                    if types.contains("array") { lists.push(branch.clone()) }
+                }
+            }
+            if !takes_text || lists.is_empty() { return v.clone() }
+            let .Some(found) = parse_json(s.trim()) else { return v.clone() }
+            let list = plain_keys(found)
+            if list.is_array() && lists.any({ l => fits(l, list, l) }) { list } else { v.clone() }
+        },
+        .List(_) => {
+            let item = omp.core.at(schema, "items") ?? .Null
+            map_items(v, { _, x => unpacked_lists(item, x) })
+        },
+        .Object { .. } => {
+            let props = omp.core.at(schema, "properties") ?? .Null
+            map_fields(v, { key, x => unpacked_lists(omp.core.at(props, key) ?? .Null, x) })
+        },
+        _ => v.clone(),
+    }
+}
+
+/// The only text of a call to a tool that takes exactly one, whatever the model named it.
+pub fn lone_text(schema: std.json.Value, v: std.json.Value) -> std.json.Value {
+    let props = omp.core.at(schema, "properties") ?? .Null
+    let names = keys_of(props)
+    let required = strings_at(schema, "required")
+    if omp.core.text_or(schema, "type", "") != "object" || names.len() != 1 || required.len() != 1 || required[0] != names[0] { return v.clone() }
+    if omp.core.text_or(omp.core.at(props, names[0]) ?? .Null, "type", "") != "string" || !v.is_object() || has_key(v, names[0]) { return v.clone() }
+    let texts: Vec<str> = []
+    omp.core.each_field(v) { k, x => if x.is_str() { texts.push(k.clone()) } }
+    if texts.len() != 1 { return v.clone() }
+    let o = omp.core.Obj.new()
+    omp.core.each_field(v) { k, x => if k != texts[0] { o.put(k, x.clone()) } }
+    o.put(names[0], omp.core.at(v, texts[0]) ?? .Null)
+    omp.core.Obj.done(move o)
+}
+
+/// One step of `questions[0].id`: a name, or an index.
+priv enum Step { Name { name: str }, At { index: u64 } }
+
+priv fn flat_steps(key: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let bytes: [u8] = key
+    let i: u64 = 0
+    let indexed = false
+    while i < bytes.len() {
+        if bytes[i] == '[' && !out.is_empty() {
+            let from = i + 1
+            i = from
+            while i < bytes.len() && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+            if i == from || i >= bytes.len() || bytes[i] != ']' { return [] }
+            let index: Option<u64> = try std.num.parse_u64(key[from..i])
+            let .Some(n) = index else { return [] }
+            if n > MAX_FLAT_INDEX { return [] }
+            out.push(.At { index: n })
+            indexed = true
+            i += 1
+            continue
+        }
+        if !out.is_empty() {
+            if bytes[i] != '.' { return [] }
+            i += 1
+        }
+        let from = i
+        while i < bytes.len() && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == '_' || bytes[i] == '$') { i += 1 }
+        if i == from || std.text.is_ascii_digit(bytes[from]) { return [] }
+        out.push(.Name { name: key[from..i].clone() })
+    }
+    if indexed { out } else { [] }
+}
+
+/// `node` with `value` at the end of the steps from `i` on; `.None` when the shapes clash.
+priv fn grown(node: Option<std.json.Value>, steps: Vec<Step>, i: u64, value: std.json.Value) -> Option<std.json.Value> {
+    if i == steps.len() { return .Some(value.clone()) }
+    match steps[i] {
+        .Name(name) => {
+            let have = node ?? omp.core.Obj.done(omp.core.Obj.new())
+            if !have.is_object() { return .None }
+            let .Some(child) = grown(omp.core.at(have, name), steps, i + 1, value) else { return .None }
+            let o = omp.core.Obj.new()
+            omp.core.each_field(have) { k, x => o.put(k, x.clone()) }
+            o.put(name, child.clone())
+            .Some(omp.core.Obj.done(move o))
+        },
+        .At(index) => {
+            let items: Vec<std.json.Value> = []
+            match node {
+                .None => {},
+                .Some(.List { items: have }) => for k in 0..have.len() { items.push(have[k].clone()) },
+                .Some(_) => return .None,
+            }
+            while items.len() <= index { items.push(.Null) }
+            let old: Option<std.json.Value> = if items[index].is_null() { .None } else { .Some(items[index].clone()) }
+            let .Some(child) = grown(old, steps, i + 1, value) else { return .None }
+            items[index] = child.clone()
+            .Some(omp.core.list(move items))
+        },
+    }
+}
+
+/// Lists written as flat keys, `questions[0].id`, put together again.
+pub fn unflattened(v: std.json.Value) -> std.json.Value {
+    if !v.is_object() || !keys_of(v).any({ k => !flat_steps(k).is_empty() }) { return v.clone() }
+    let out = omp.core.Obj.done(omp.core.Obj.new())
+    for key in keys_of(v) {
+        let steps = flat_steps(key)
+        let x = omp.core.at(v, key) ?? .Null
+        if steps.is_empty() {
+            if has_key(out, key) { return v.clone() }
+            steps = [Step.Name { name: key.clone() }].to_vec()
+        }
+        match grown(.Some(out.clone()), steps, 0, x) { .Some(next) => out = next.clone(), .None => return v.clone() }
+    }
+    out
+}
+
+/// Placeholders for "no value": `null`, `"null"` and `""` in optional fields go, defaults come in for required ones.
+pub fn without_blanks(schema: std.json.Value, v: std.json.Value, root: std.json.Value, is_root: bool, in_content: bool, guess: bool) -> std.json.Value {
+    if v.is_null() || !schema.is_object() { return v.clone() }
+    for word in ["anyOf", "oneOf"] {
+        let branches = omp.core.items_at(schema, word)
+        if branches.is_empty() { continue }
+        let next = without_blanks_in_union(schema, branches, v, root, is_root, in_content, guess)
+        if !same_json(next, v) { return next }
+    }
+    let now = v.clone()
+    for branch in omp.core.items_at(schema, "allOf") { now = without_blanks(branch, now, root, is_root, in_content, guess) }
+    if !same_json(now, v) { return now }
+    let kind = omp.core.text_or(schema, "type", "")
+    match v {
+        .List(_) => {
+            let item = omp.core.at(schema, "items") ?? .Null
+            map_items(v, { _, x => without_blanks(item, x, root, false, in_content, guess) })
+        },
+        .Str(s) if kind == "number" || kind == "integer" => number_text(s, [kind]) ?? v.clone(),
+        .Object { .. } if kind == "object" => without_blank_fields(schema, v, root, is_root, in_content, guess),
+        _ => v.clone(),
+    }
+}
+
+priv fn without_blanks_in_union(
+    schema: std.json.Value, branches: Vec<std.json.Value>, v: std.json.Value, root: std.json.Value, is_root: bool, in_content: bool, guess: bool,
+) -> std.json.Value {
+    for branch in branches {
+        if !fits(branch, v, root) { continue }
+        let next = without_blanks(branch, v, root, is_root, in_content, guess)
+        if fits(branch, next, root) && fits(schema, next, root) { return next }
+    }
+    let chosen = tagged_branch(branches, v)
+    for i in 0..branches.len() {
+        let next = without_blanks(branches[i], v, root, is_root, in_content, guess || chosen != .Some(i))
+        if same_json(next, v) { continue }
+        if fits(branches[i], next, root) { return next }
+        let fixed = repaired(branches[i], next, root, is_root, in_content, guess || chosen != .Some(i))
+        if fits(branches[i], fixed, root) { return fixed }
+    }
+    v.clone()
+}
+
+priv fn without_blank_fields(schema: std.json.Value, v: std.json.Value, root: std.json.Value, is_root: bool, in_content: bool, guess: bool) -> std.json.Value {
+    let props = omp.core.at(schema, "properties") ?? .Null
+    if !props.is_object() { return v.clone() }
+    let required = strings_at(schema, "required")
+    let closed = omp.core.flag_at(schema, "additionalProperties") == .Some(false)
+    let o = omp.core.Obj.new()
+    omp.core.each_field(v) { key, x =>
+        let says_null = x.as_str() == .Some("null")
+        let .Some(prop) = omp.core.at(props, key) else {
+            if is_root || guess || !closed || !(x.is_null() || says_null) { o.put(key, x.clone()) }
+            return
+        }
+        let needed = required.contains(key)
+        let blank = x.is_null() || (says_null && !(is_content(key) && fits(prop, x, root)))
+        let taken_null = x.is_null() && fits(prop, .Null, root)
+        let refused_empty = x.as_str() == .Some("") && !needed && !fits(prop, x, root)
+        if !needed && ((blank && !taken_null) || refused_empty) { return }
+        if taken_null && !needed {
+            o.put(key, x.clone())
+            return
+        }
+        if blank && omp.core.at(prop, "default") is .Some(usual) {
+            o.put(key, usual.clone())
+            return
+        }
+        o.put(key, without_blanks(prop, x, root, false, in_content || is_content(key), guess))
+    }
+    omp.core.Obj.done(move o)
+}
+
+/// Rounds of repair against what the validator reports, until it is content or nothing changes any more.
+pub fn repaired(schema: std.json.Value, v: std.json.Value, root: std.json.Value, is_root: bool, in_content: bool, guess: bool) -> std.json.Value {
+    let now = v.clone()
+    for _ in 0..5 {
+        let issues = schema_issues(schema, now, root)
+        if issues.is_empty() { break }
+        let next = now.clone()
+        for issue in issues { next = with_issue_fixed(next, issue, guess) }
+        next = trimmed_enums(schema, without_blanks(schema, plain_keys(next), root, is_root, in_content, guess), root, 0)
+        if !in_content { next = trimmed_names(next) }
+        next = unpacked_lists(schema, next)
+        if is_root { next = lone_text(schema, next) }
+        if same_json(next, now) { break }
+        now = next
+    }
+    now
+}
+
+priv fn with_issue_fixed(v: std.json.Value, issue: Issue, guess: bool) -> std.json.Value {
+    let unsure = issue.guess || guess
+    match issue.keyword {
+        "additionalProperties" => if unsure { v.clone() } else { edited(v, issue.path, 0, { _ => .None }) },
+        "type" => edited(v, issue.path, 0, { x =>
+            if as_type(x, issue.types, 0) is .Some(y) { return .Some(y.clone()) }
+            if !issue.types.contains("array") || unsure { return .Some(x.clone()) }
+            let object: Option<std.json.Value> = match x { .Str(s) => from_json_text(s, ["object"].to_vec(), 0), _ => .None }
+            match object {
+                .Some(o) => .Some(omp.core.list([o.clone()].to_vec())),
+                .None => .Some(if looks_like_json(x.as_str() ?? "") { x.clone() } else { omp.core.list([x.clone()].to_vec()) }),
+            }
+        }),
+        _ => v.clone(),
+    }
+}
+
+/// `v` with the value at `path` replaced by `f`, or taken out when `f` answers none. A path that leads nowhere changes nothing.
+priv fn edited(v: std.json.Value, path: Vec<str>, i: u64, f: std.json.Value -> Option<std.json.Value>) -> std.json.Value {
+    if i == path.len() { return f(v) ?? .Null }
+    match v {
+        .Object { .. } => {
+            let o = omp.core.Obj.new()
+            omp.core.each_field(v) { k, x =>
+                if k != path[i] { o.put(k, x.clone()) }
+                    else if i + 1 < path.len() { o.put(k, edited(x, path, i + 1, f)) }
+                    else if f(x) is .Some(y) { o.put(k, y.clone()) }
+            }
+            omp.core.Obj.done(move o)
+        },
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for k in 0..items.len() {
+                if "$k" != path[i] { out.push(items[k].clone()) }
+                    else if i + 1 < path.len() { out.push(edited(items[k], path, i + 1, f)) }
+                    else if f(items[k]) is .Some(y) { out.push(y.clone()) }
+            }
+            omp.core.list(move out)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// The value as one of `types`, when it says the same in another JSON type.
+pub fn as_type(v: std.json.Value, types: Vec<str>, depth: u64) -> Option<std.json.Value> {
+    let truth: Option<bool> = if !types.contains("boolean") { .None } else {
+        match v {
+            .Number(_) => match v.as_f64() { .Some(n) if n == 0.0 => .Some(false), .Some(n) if n == 1.0 => .Some(true), _ => .None },
+            .Str(s) => match std.text.ascii_lower_str(s.trim()) { "true" | "1" | "yes" | "on" => .Some(true), "false" | "0" | "no" | "off" => .Some(false), _ => .None },
+            _ => .None,
+        }
+    }
+    if v is .Str(s) {
+        if from_json_text(s, types, depth) is .Some(found) { return .Some(found.clone()) }
+        return match truth { .Some(b) => .Some(.Bool(b)), .None => .None }
+    }
+    if truth is .Some(b) { return .Some(.Bool(b)) }
+    if v is .Bool(b) && (types.contains("number") || types.contains("integer")) { return .Some(std.json.Value.from_u64(if b { 1 } else { 0 })) }
+    if types.contains("string") && !v.is_null() { return .Some(.Str(v.encode())) }
+    .None
+}
+
+priv fn number_text(text: str, types: [str]) -> Option<std.json.Value> {
+    let bare = text.trim()
+    let digits = if bare.starts_with("+") || bare.starts_with("-") { bare[1..].clone() } else { bare.clone() }
+    if digits.is_empty() || !std.text.is_ascii_digit(digits.byte(0)) || !std.text.is_ascii_digit(digits.byte(digits.len() - 1)) { return .None }
+    for b in std.bytes.of_str(digits) { if !std.text.is_ascii_digit(b) && b != '.' && b != 'e' && b != 'E' && b != '+' && b != '-' { return .None } }
+    let parsed: Option<f64> = try std.num.parse_f64(if bare.starts_with("+") { digits } else { bare })
+    let .Some(n) = parsed else { return .None }
+    if !std.f64.is_finite(n) { return .None }
+    let whole = std.f64.floor(n) == n
+    if !types.any({ t => t == "number" || (t == "integer" && whole) }) { return .None }
+    .Some(if whole && std.f64.abs(n) < 9_000_000_000_000_000.0 { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) })
+}
+
+/// JSON inside a text, when it holds one of `types`. Broken JSON is healed as far as one slip goes.
+priv fn from_json_text(raw: str, types: Vec<str>, depth: u64) -> Option<std.json.Value> {
+    let text = raw.trim()
+    if text.is_empty() { return .None }
+    if number_text(text, types.view_of()) is .Some(n) { return .Some(n.clone()) }
+    let holds = looks_like_json(text)
+    let quoted = text.starts_with("\"") && !types.contains("string")
+    if !holds && !quoted && text != "true" && text != "false" && text != "null" { return .None }
+    let tries: Vec<Option<std.json.Value>> = [parse_json(text)]
+    if tries[0] is .None && holds {
+        tries.push(parse_json(with_controls_escaped(text)))
+        tries.push(leading_container(text))
+        tries.push(healed(text))
+    }
+    for found in tries {
+        let .Some(x) = found else { continue }
+        if x.is_null() && text == "null" { return .Some(.Null) }
+        if is_any_type(x, types) { return .Some(x.clone()) }
+        if x is .Str(inner) && !types.contains("string") && depth < 3 { return from_json_text(inner, types, depth + 1) }
+    }
+    .None
+}
+
+priv fn looks_like_json(raw: str) -> bool {
+    let text = raw.trim()
+    if text.starts_with("{") {
+        let body = text[1..].trim()
+        return body.starts_with("\"") || body.contains(":") || body.starts_with("}")
+    }
+    if !text.starts_with("[") { return false }
+    let body = text[1..].trim()
+    for start in ["{", "[", "\"", "]", "true", "false", "null"] { if body.starts_with(start) { return true } }
+    let end: u64 = 0
+    while end < body.len() && body.byte(end) != ',' && body.byte(end) != ']' { end += 1 }
+    parse_json(body[0..end].trim()) is .Some(.Number { .. })
+}
+
+/// Raw line ends and other control characters inside string literals, escaped.
+priv fn with_controls_escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let inside = false
+    let escaped = false
+    for b in std.bytes.of_str(text) {
+        if inside && !escaped && b < 0x20 {
+            match b {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => {
+                    out.push_str("\\u00")
+                    out.push_str(std.text.to_hex([b].to_vec()))
+                },
+            }
+            continue
+        }
+        if escaped { escaped = false } else if b == '\\' && inside { escaped = true } else if b == '"' { inside = !inside }
+        out.push_byte(b)
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// `\n`, `\t` and `\r` written out between the tokens, as blanks.
+priv fn without_loose_escapes(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    let inside = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1]
+            if !inside && (next == 'n' || next == 't' || next == 'r') { out.push_byte(' ') } else {
+                out.push_byte(b)
+                out.push_byte(next)
+            }
+            i += 2
+            continue
+        }
+        if b == '"' { inside = !inside }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// The balanced object or list at the start, with whatever follows it dropped.
+priv fn leading_container(text: str) -> Option<std.json.Value> {
+    let bytes: [u8] = text
+    let open = bytes[0]
+    let close: u8 = if open == '{' { '}' } else { ']' }
+    let depth: u64 = 0
+    let inside = false
+    let escaped = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if inside {
+            if escaped { escaped = false } else if b == '\\' { escaped = true } else if b == '"' { inside = false }
+            continue
+        }
+        if b == '"' { inside = true }
+        if b == open { depth += 1 }
+        if b != close || depth == 0 { continue }
+        depth -= 1
+        if depth > 0 { continue }
+        let part = text[0..i + 1].clone()
+        for candidate in [part.clone(), without_loose_escapes(part), with_controls_escaped(part)] {
+            if parse_json(candidate) is .Some(found) { return .Some(found.clone()) }
+        }
+        return healed(part)
+    }
+    .None
+}
+
+/// One bracket too many or a wrong one within the last seven characters.
+priv fn healed(text: str) -> Option<std.json.Value> {
+    let from = text.floor_char_boundary(text.len().saturating_sub(7))
+    for swap in ["", "[", "]", "{", "}"] {
+        for i in from..text.len() {
+            if !text.is_char_boundary(i) || !text.is_char_boundary(i + 1) { continue }
+            if parse_json("${text[0..i]}$swap${text[i + 1..]}") is .Some(found) { return .Some(found.clone()) }
+        }
+    }
+    .None
+}

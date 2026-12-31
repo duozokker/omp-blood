@@ -1,0 +1,389 @@
+/// What a command prints: cleaned while it streams, kept up to a limit, and cut down to what a model should read.
+namespace omp.shell
+
+/// Upstream's `tools.artifact*` and `tools.outputMaxColumns` settings, in bytes.
+pub struct OutputLimits {
+    /// Output up to this size is shown whole.
+    pub inline: u64 = 51_200
+    pub head: u64 = 20_480
+    pub tail: u64 = 20_480
+    pub lines: u64 = 500
+    pub columns: u64 = 768
+}
+
+priv fn setting_kb(key: str, fallback: u64) -> u64 needs { omp.core.Settings } { omp.core.setting_uint(key, fallback) * 1024 }
+
+pub fn OutputLimits.of_settings() -> OutputLimits needs { omp.core.Settings } {
+    OutputLimits {
+        inline: setting_kb("tools.artifactSpillThreshold", 50), head: setting_kb("tools.artifactHeadBytes", 20)
+        tail: setting_kb("tools.artifactTailBytes", 20), lines: omp.core.setting_uint("tools.artifactTailLines", 500)
+        columns: omp.core.setting_uint("tools.outputMaxColumns", 768)
+    }
+}
+
+/// More than this is not kept: the first part and the end stay.
+priv const KEPT_HEAD: u64 = 3 * 1024 * 1024
+priv const KEPT_TAIL: u64 = 13 * 1024 * 1024
+priv const TAIL_SLACK: u64 = 4 * 1024 * 1024
+
+/// The output of a command so far.
+pub struct Output {
+    priv head: std.bytes.Bytes
+    priv tail: std.bytes.Bytes
+    /// Bytes and line ends in all, the dropped ones included.
+    pub bytes: u64 = 0
+    pub newlines: u64 = 0
+    priv strings: ansi.Pending = .None
+    /// An escape sequence whose end has not come yet.
+    priv held: std.bytes.Bytes
+    priv after_return: bool = false
+}
+
+pub fn Output.new() -> Output { Output { head: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new(), held: std.bytes.Bytes.new() } }
+
+/// Where an unfinished escape sequence or character at the end of `b` begins.
+priv fn whole_until(b: [u8]) -> u64 {
+    let n = b.len()
+    let from = n.saturating_sub(64)
+    for back in from..n {
+        let i = n - 1 - (back - from)
+        if b[i] == 0x1B { return if ansi.sequence_end(b, i) >= n && !ends_sequence(b, i) { i } else { n } }
+    }
+    // A character of which only the first bytes came.
+    for k in 1..4 {
+        if k > n { break }
+        let c = b[n - k]
+        if c & 0xC0 == 0x80 { continue }
+        let want = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { 1 }
+        return if want > k { n - k } else { n }
+    }
+    n
+}
+
+/// Whether the sequence at `at`, which reaches to the end of `b`, is complete.
+priv fn ends_sequence(b: [u8], at: u64) -> bool {
+    let n = b.len()
+    if n - at < 2 { return false }
+    let last = b[n - 1]
+    if b[at + 1] == '[' { return n - at > 2 && last >= 0x40 && last <= 0x7E }
+    // The text of a control string is dropped by the scanner's own memory.
+    if b[at + 1] == ']' || b[at + 1] == 'P' || b[at + 1] == '_' || b[at + 1] == '^' || b[at + 1] == 'X' { return true }
+    last >= 0x30 && last <= 0x7E
+}
+
+/// Takes in the next piece: without escape sequences and control characters, and with every kind of line end as `\n`.
+pub fn Output.add(mut o: Output, piece: [u8]) {
+    o.held.push_bytes(piece)
+    let cut = whole_until(o.held.view_of())
+    let ready = std.bytes.Bytes.new()
+    ansi.strip_into(o.held.view_of()[0..cut], mut o.strings, .All, mut ready)
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(o.held.view_of()[cut..o.held.len()])
+    o.held = rest
+    let clean = std.bytes.Bytes.with_capacity(ready.len())
+    for b in ready.view_of() {
+        let returned = o.after_return
+        o.after_return = b == '\r'
+        if b == '\r' || (b == '\n' && !returned) {
+            clean.push_byte('\n')
+            o.newlines = o.newlines + 1
+        } else if b == '\t' || (b >= 0x20 && b != 0x7F) { clean.push_byte(b) }
+    }
+    o.keep(clean.view_of())
+}
+
+priv fn Output.keep(mut o: Output, clean: [u8]) {
+    o.bytes = o.bytes + clean.len()
+    let room = if o.tail.is_empty() { std.num.min(KEPT_HEAD - o.head.len(), clean.len()) } else { 0 }
+    o.head.push_bytes(clean[0..room])
+    o.tail.push_bytes(clean[room..clean.len()])
+    if o.tail.len() > KEPT_TAIL + TAIL_SLACK {
+        let kept = std.bytes.Bytes.new()
+        kept.push_bytes(o.tail.view_of()[o.tail.len() - KEPT_TAIL..o.tail.len()])
+        o.tail = kept
+    }
+}
+
+/// How much was too much to keep.
+pub fn Output.dropped(o: Output) -> u64 { o.bytes - o.head.len() - o.tail.len() }
+
+/// The kept output, with a line that says so where a part of it was dropped.
+pub fn Output.text(o: Output) -> str {
+    let all = std.bytes.Bytes.with_capacity(o.head.len() + o.tail.len())
+    all.push_bytes(o.head.view_of())
+    if o.dropped() > 0 {
+        all.push_str("\n[ARTIFACT TRUNCATED: kept first ${format_bytes(o.head.len())} + last ${format_bytes(o.tail.len())} of ${format_bytes(o.bytes)}; ${format_bytes(o.dropped())} elided from the middle]\n")
+    }
+    all.push_bytes(o.tail.view_of())
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+/// The last `max` bytes, for a live view.
+pub fn Output.end(o: Output, max: u64) -> str {
+    if o.bytes <= max { return o.text() }
+    let from = if o.tail.len() >= max { o.tail.view_of() } else { o.head.view_of() }
+    let both = std.bytes.Bytes.new()
+    if o.tail.len() < max {
+        both.push_bytes(from[from.len().saturating_sub(max - o.tail.len())..from.len()])
+        both.push_bytes(o.tail.view_of())
+    } else { both.push_bytes(from[from.len() - max..from.len()]) }
+    tail_bytes(std.text.from_utf8_lossy(both.view_of()), max)
+}
+
+/// `512B`, `50.0KB`, `1.5MB`.
+pub fn format_bytes(n: u64) -> str {
+    if n < 1024 { return "${n}B" }
+    let size = n.to_f64() / 1024.0
+    for unit in ["KB", "MB", "GB"] {
+        if size < 1024.0 || unit == "GB" { return "${std.text.fmt_f64_fixed(size, 1)}$unit" }
+        size = size / 1024.0
+    }
+    ""
+}
+
+/// `39000` as `39,000`.
+priv fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn count_newlines(text: str) -> u64 {
+    let n = 0u64
+    for b in std.bytes.of_str(text) { if b == '\n' { n = n + 1 } }
+    n
+}
+
+/// The last `max` bytes of the text, from a character boundary on.
+priv fn tail_bytes(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let from = text.len() - max
+    while from < text.len() && text.byte(from) & 0xC0 == 0x80 { from = from + 1 }
+    text[from..text.len()].clone()
+}
+
+/// The first `max` lines with their line ends.
+priv fn first_lines(text: str, max: u64) -> str {
+    let seen = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) != '\n' { continue }
+        seen = seen + 1
+        if seen == max { return text[0..i + 1].clone() }
+    }
+    text.clone()
+}
+
+/// The last `max` lines. A line end at the very end does not begin another one.
+priv fn last_lines(text: str, max: u64) -> str {
+    let seen = 0u64
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    for back in 0..end {
+        let i = end - 1 - back
+        if text.byte(i) != '\n' { continue }
+        seen = seen + 1
+        if seen == max { return text[i + 1..text.len()].clone() }
+    }
+    text.clone()
+}
+
+/// Output cut down for the model, and what was cut.
+pub struct Shown {
+    pub text: str
+    /// Goes below everything else, such as `[Showing lines 1-500 and … elided. Read local://0.log for full output]`.
+    pub note: str = ""
+    /// Upstream's `details.meta`.
+    pub meta: Option<std.json.Value> = .None
+}
+
+/// Whether something of the output is missing in what [[omp.shell.shorten]] makes of it, so the whole should be saved.
+pub fn needs_artifact(text: str, limits: OutputLimits) -> bool {
+    if text.len() > limits.inline { return true }
+    if limits.columns == 0 { return false }
+    for line in text.split("\n") { if line.len() > limits.columns { return true } }
+    false
+}
+
+priv struct Capped { text: str, first: u64 = 0, last: u64 = 0, dropped: u64 = 0 }
+
+/// Every line cut to `max` bytes.
+priv fn cap_columns(text: str, max: u64) -> Capped {
+    let c = Capped { text: "" }
+    if max == 0 {
+        c.text = text.clone()
+        return c
+    }
+    let number = 0u64
+    for line in text.split("\n") {
+        number = number + 1
+        if number > 1 { c.text.push("\n") }
+        if line.len() <= max {
+            c.text.push(line)
+            continue
+        }
+        let kept = omp.core.clip(line, max.saturating_sub(3))
+        c.dropped = c.dropped + line.len() - kept.len()
+        c.text.push(kept)
+        c.text.push("…")
+        if c.first == 0 { c.first = number }
+        c.last = number
+    }
+    c
+}
+
+/// Cuts long lines, and the middle out of long output. `artifact` names the saved whole, such as `3`; `lost` is what of
+/// it could not be kept.
+pub fn shorten(text: str, limits: OutputLimits, artifact: Option<str>, lost: u64 = 0) -> Shown {
+    let capped = cap_columns(text, limits.columns)
+    let notes: Vec<str> = []
+    let meta = omp.core.Obj.new()
+    let shown = capped.text.clone()
+    if capped.text.len() > limits.inline {
+        let cut = cut_middle(capped.text, limits)
+        shown = cut.text.clone()
+        let note = cut.note.clone()
+        if artifact is .Some(id) {
+            note.push(". ")
+            note.push(if lost > 0 {
+                "Read local://$id.log for a head/tail sample of the output; ${format_bytes(lost)} from its middle was not saved"
+            } else { "Read local://$id.log for full output" })
+        }
+        notes.push(note)
+        let t = cut.meta.clone()
+        if t is .Some(v) {
+            let o = omp.core.Obj.new()
+            omp.core.each_field(v) { key, value => o.put(key, value.clone()) }
+            o.text_opt("artifactId", artifact)
+            meta.put("truncation", omp.core.Obj.done(move o))
+        }
+    }
+    if capped.first > 0 {
+        let note = "Some lines truncated to ${limits.columns} bytes"
+        if artifact is .Some(id) {
+            if lost == 0 {
+                note.push(". Use local://$id.log:raw:${capped.first}-${capped.last} to read ")
+                note.push(if capped.first == capped.last { "line ${capped.first} whole" } else { "lines ${capped.first}-${capped.last} whole" })
+            }
+        }
+        notes.push(note)
+        meta.put("limits", column_meta(limits.columns, capped, artifact))
+    }
+    if notes.is_empty() { return Shown { text: shown } }
+    Shown { text: shown, note: "[${std.text.join(notes, ". ")}]", meta: .Some(omp.core.Obj.done(move meta)) }
+}
+
+priv fn column_meta(max: u64, c: Capped, artifact: Option<str>) -> std.json.Value {
+    let lines = omp.core.Obj.new()
+    lines.uint("first", c.first)
+    lines.uint("last", c.last)
+    let column = omp.core.Obj.new()
+    column.uint("maxColumn", max)
+    column.text("unit", "bytes")
+    column.text_opt("artifactId", artifact)
+    column.put("lines", omp.core.Obj.done(move lines))
+    let limits = omp.core.Obj.new()
+    limits.put("columnTruncated", omp.core.Obj.done(move column))
+    omp.core.Obj.done(move limits)
+}
+
+/// Head and tail with `[…Nln elided…]` between them. The note has no brackets yet.
+priv fn cut_middle(text: str, limits: OutputLimits) -> Shown {
+    let head = first_lines(omp.core.clip(text, limits.head), limits.lines)
+    let tail = last_lines(tail_bytes(text, limits.tail), limits.lines)
+    // Whole lines only, unless a window is one piece of a line.
+    if !head.ends_with("\n") { if (try head.rfind("\n")) is .Ok(at) { head = head[0..at + 1].clone() } }
+    let cuts_line = tail.len() < text.len() && text.byte(text.len() - tail.len() - 1) != '\n'
+    if cuts_line {
+        let at = tail.find("\n") ?? tail.len()
+        if at + 1 < tail.len() { tail = tail[at + 1..tail.len()].clone() }
+    }
+    let total = count_newlines(text) + 1
+    let head_lines = count_newlines(head) + (if head.is_empty() || head.ends_with("\n") { 0 } else { 1 })
+    let tail_lines = count_newlines(tail) + 1
+    let gone_bytes = text.len() - head.len() - tail.len()
+    let gone_lines = total.saturating_sub(head_lines + tail_lines)
+    let marker = if gone_lines <= 1 { "[…${gone_bytes}B elided…]" } else { "[…${gone_lines}ln elided…]" }
+    let out = head.clone()
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    out.push(marker)
+    if !tail.starts_with("\n") { out.push("\n") }
+    out.push(tail)
+    // The empty rest after a last line end is no line.
+    let ends = if tail.ends_with("\n") { 1u64 } else { 0 }
+    let last = total - ends
+    let shown_tail = tail_lines - ends
+    let s = if gone_lines == 1 { "" } else { "s" }
+    let note = "Showing lines 1-$head_lines and ${last - shown_tail + 1}-$last of $last; ${grouped(gone_lines)} middle line$s (${format_bytes(gone_bytes)}) elided"
+    let m = omp.core.Obj.new()
+    m.text("direction", "middle")
+    m.text("truncatedBy", "middle")
+    m.uint("totalLines", last)
+    m.uint("totalBytes", text.len())
+    m.uint("outputLines", head_lines + 1 + tail_lines)
+    m.uint("outputBytes", out.len())
+    m.put("headRange", line_range(1, head_lines))
+    m.put("tailRange", line_range(last - shown_tail + 1, last))
+    m.uint("elidedBytes", gone_bytes)
+    m.uint("elidedLines", gone_lines)
+    Shown { text: out, note, meta: .Some(omp.core.Obj.done(move m)) }
+}
+
+priv fn line_range(start: u64, end: u64) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.uint("start", start)
+    o.uint("end", end)
+    omp.core.Obj.done(move o)
+}
+
+priv fn cleaned(pieces: Vec<str>) -> str {
+    let o = Output.new()
+    for p in pieces { o.add(std.bytes.of_str(p).view_of()) }
+    o.text()
+}
+
+test "output loses colours and control characters and every line end becomes a newline" {
+    assert cleaned(["a\rb\r\nc\x1b[31mred\x1b[0m\x07\n"]) == "a\nb\ncred\n"
+    // Cut anywhere, it is the same.
+    assert cleaned(["a\r", "\nb\x1b", "[3", "1mc", "\x1b]0;title", "\x07d"]) == "a\nbcd"
+    let o = Output.new()
+    o.add([0xE2u8, 0x82u8])
+    o.add([0xACu8, 0x21u8])
+    assert o.text() == "€!"
+}
+
+priv fn numbers(n: u64) -> str {
+    let text = ""
+    for i in 1..n + 1 { text.push("$i\n") }
+    text
+}
+
+test "long output keeps 500 lines at each end, as upstream shows `seq 1 40000`" {
+    let text = numbers(40000)
+    let s = shorten(text, OutputLimits {}, .Some("0"))
+    assert s.note == "[Showing lines 1-500 and 39501-40000 of 40000; 39,000 middle lines (218.8KB) elided. Read local://0.log for full output]"
+    assert s.text.starts_with("1\n2\n") && s.text.contains("\n500\n[…39000ln elided…]\n39501\n") && s.text.ends_with("\n40000\n")
+    assert needs_artifact(text, OutputLimits {})
+}
+
+test "output below the limit stays whole" {
+    let text = numbers(9000)
+    let s = shorten(text, OutputLimits {}, .None)
+    assert s.text == text && s.note.is_empty() && s.meta is .None
+    assert !needs_artifact(text, OutputLimits {})
+}
+
+test "a long line is cut at 768 bytes and the note says where to read it" {
+    let s = shorten("${std.text.repeat("x", 5000)}\nshort", OutputLimits {}, .Some("1"))
+    assert s.text == "${std.text.repeat("x", 765)}…\nshort"
+    assert s.note == "[Some lines truncated to 768 bytes. Use local://1.log:raw:1-1 to read line 1 whole]"
+}
+
+test "sizes read as upstream writes them" {
+    assert format_bytes(512) == "512B"
+    assert format_bytes(51200) == "50.0KB"
+    assert format_bytes(1_572_864) == "1.5MB"
+    assert grouped(39000) == "39,000" && grouped(999) == "999" && grouped(1234567) == "1,234,567"
+}
