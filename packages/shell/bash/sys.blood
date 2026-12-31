@@ -1,37 +1,442 @@
+/// The machine under the shell: descriptors, processes, and the units that one command consists of.
+///
+/// Subshells and pipeline stages are threads of this process, each a *unit* with an id of its own. A signal to a unit
+/// reaches what runs in it and below it. Programs are real processes in a session of their own.
 namespace omp.shell.bash
 
 /// What the engine asks of the machine. All of it is without state, so subshells may use it on threads of their own.
-pub layer Machine = { std.sys.SystemFs, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, std.sys.Clock.Live }
+pub layer Machine = { std.sys.SystemFs, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio }
 
-priv struct Spike { depth: u64, name: str }
+/// Descriptors of the shell itself live above every number a script is likely to use.
+priv const FIRST_FD: i32 = 100
+priv const DUP_ABOVE: i32 = if std.os.linux() { 1030 } else { 67 }
 
-priv fn spike(move s: Spike) -> u64 needs { Machine } {
-    if s.depth == 0 {
-        let pair = std.sys.PipePair { read: -1, write: -1 }
-        std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC) ?? 0
-        let acts = std.sys.SpawnActions { words: [0; 12] }
-        let _ = std.sys.ProcSys.actions_init(mut acts)
-        let _ = std.sys.ProcSys.actions_dup(mut acts, pair.write, 1)
-        let _ = std.sys.actions_dir(mut acts, "/usr")
-        let pid = std.sys.SpawnPid { value: 0 }
-        let rc = std.sys.ProcSys.spawn_attrs(mut pid, "/bin/pwd", .Some(acts), .None, ["pwd"], []) ?? 99
-        let _ = std.sys.ProcSys.actions_destroy(mut acts)
-        std.sys.close_raw(pair.write)
-        let buf: Vec<u8> = Vec.filled(64, 0)
-        let n = std.sys.read_raw(pair.read, mut buf) ?? 0
-        let st = std.sys.SpawnStatus { value: 0 }
-        let _ = std.sys.ProcSys.wait(pid.value, mut st, 0) ?? 0
-        std.sys.close_raw(pair.read)
-        return n * 10 + rc.to_u64()
-    }
-    match std.sys.Thread.spawn(Spike { depth: s.depth - 1, name: s.name.clone() }, spike) {
-        .Ok(t) => std.sys.Thread.join(move t) + 1000,
-        .Err(_) => 7,
+pub const HUP: i32 = 1
+pub const INT: i32 = 2
+pub const KILL: i32 = 9
+pub const PIPE: i32 = 13
+pub const TERM: i32 = 15
+
+priv struct Unit {
+    id: u64
+    parent: u64
+    /// The signal that ends it, 0 while it may go on.
+    stop: i32 = 0
+    /// Signals for which it has a trap, and those that came.
+    trapped: Vec<i32> = []
+    came: Vec<i32> = []
+    /// A pipe whose writing end closes when the unit has to stop, for whoever waits on descriptors.
+    bell: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+    status: Option<u8> = .None
+}
+
+/// A program that was started and what became of it.
+priv struct Child { pid: i32, unit: u64, status: Option<u8> = .None, signal: i32 = 0 }
+
+/// How a program ended; `signal` is 0 when it ended by itself.
+@derive(Copy)
+pub struct Ended { pub status: u8, pub signal: i32 = 0 }
+
+pub linear struct World {
+    priv next: u64
+    /// Units from this id on belong to the current command of the session.
+    priv since: u64
+    priv units: Vec<Unit>
+    priv children: Vec<Child>
+    priv threads: Vec<std.sys.Thread<u8>>
+}
+
+/// One unit's hand on the world all units of a session share.
+pub linear struct Control { priv world: std.sync.Shared<std.sync.Mutex<World>>, pub unit: u64 }
+
+pub fn Control.new() -> Control {
+    let w = World { next: SELF + 1, since: SELF + 1, units: [Unit { id: SELF, parent: 0 }], children: [], threads: Vec.new_linear() }
+    Control { world: std.sync.Shared.new_mutex(move w), unit: SELF }
+}
+
+/// A hand for another unit.
+pub fn Control.of(c: Control, unit: u64) -> Control { Control { world: std.sync.Shared.share(c.world), unit } }
+
+/// Puts the hand down; the last one ends the world.
+pub fn Control.drop(move c: Control) needs { Machine } {
+    let Control { world, .. } = move c
+    std.sync.Shared.release_mutex_with(move world, { move w =>
+        let World { threads, units, .. } = move w
+        for u in units {
+            std.sys.close_raw(u.bell.read)
+            std.sys.close_raw(u.bell.write)
+        }
+        threads.drain_with { move t => let _ = std.sys.Thread.join(move t) }
+    })
+}
+
+/// A new unit below this one.
+pub fn Control.open(c: Control) -> u64 {
+    let parent = c.unit
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        let id = w.next
+        w.next += 1
+        let stop = 0i32
+        for u in w.units { if u.id == parent { stop = u.stop } }
+        w.units.push(Unit { id, parent, stop })
+        id
     }
 }
 
-test "threads nest" {
+/// The unit is over. With `keep` its status can still be asked for.
+pub fn Control.close(c: Control, unit: u64, status: u8, keep: bool) needs { Machine } {
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for i in 0..w.units.len() {
+            if w.units[i].id != unit { continue }
+            std.sys.close_raw(w.units[i].bell.read)
+            std.sys.close_raw(w.units[i].bell.write)
+            w.units[i].bell = std.sys.PipePair { read: -1, write: -1 }
+            w.units[i].status = .Some(status)
+            if !keep { let _ = w.units.remove(i) ?? Unit { id: 0, parent: 0 } }
+            return
+        }
+    }
+}
+
+pub fn Control.forget(c: Control, unit: u64) {
+    std.sync.Shared.with_mutex(c.world) { mut w => w.units.retain { u => u.id != unit || u.status is .None } }
+}
+
+pub fn Control.status_of(c: Control, unit: u64) -> Option<u8> {
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for u in w.units { if u.id == unit { return u.status } }
+        .Some(127u8)
+    }
+}
+
+/// The signal this unit has to end on, or 0.
+pub fn Control.stopped(c: Control) -> i32 {
+    let unit = c.unit
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for u in w.units { if u.id == unit { return u.stop } }
+        0i32
+    }
+}
+
+/// Which signals the unit has traps for.
+pub fn Control.trapping(c: Control, signals: Vec<i32>) {
+    let unit = c.unit
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for i in 0..w.units.len() { if w.units[i].id == unit { w.units[i].trapped = signals.clone() } }
+    }
+}
+
+/// The trapped signals that came since the last time.
+pub fn Control.arrived(c: Control) -> Vec<i32> {
+    let unit = c.unit
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for i in 0..w.units.len() {
+            if w.units[i].id == unit && !w.units[i].came.is_empty() { return std.mem.replace(mut w.units[i].came, []) }
+        }
+        let none: Vec<i32> = []
+        none
+    }
+}
+
+pub fn Control.has_arrived(c: Control) -> bool {
+    let unit = c.unit
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for u in w.units { if u.id == unit { return !u.came.is_empty() || u.stop != 0 } }
+        false
+    }
+}
+
+priv fn below(units: [Unit], top: u64) -> Vec<u64> {
+    let ids: Vec<u64> = [top]
+    // Children come after their parents.
+    for u in units { if ids.contains(u.parent) && !ids.contains(u.id) { ids.push(u.id) } }
+    ids
+}
+
+/// The only place that signals a process: one this shell started and has not reaped, never 0, 1 or a group by number.
+/// `group` reaches what the program started too; it leads a session of its own.
+priv fn World.send(w: World, pid: i32, signal: i32, group: bool) -> bool needs { std.sys.ProcSys } {
+    if pid <= 1 { return false }
+    for ch in w.children {
+        if ch.pid != pid { continue }
+        if ch.status is .Some(_) { return false }
+        if group && std.sys.ProcSys.kill(-pid, signal) == 0 { return true }
+        return std.sys.ProcSys.kill(pid, signal) == 0
+    }
+    false
+}
+
+/// Sends `signal` to a program of this session. False when there is none with that id.
+pub fn Control.signal_child(c: Control, pid: u64, signal: i32) -> bool needs { std.sys.ProcSys } {
+    if pid <= 1 || pid > std.sys.PID_MAX { return false }
+    std.sync.Shared.with_mutex(c.world) { mut w => w.send(pid.to_i32(), signal, true) }
+}
+
+/// Signals a unit and all in it. A trap of the unit catches the signal; else everything in it ends.
+pub fn Control.signal_unit(c: Control, unit: u64, signal: i32) -> bool needs { Machine } {
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        let ids = below(w.units, unit)
+        let found = false
+        for i in 0..w.units.len() {
+            if w.units[i].id != unit || w.units[i].status is .Some(_) { continue }
+            found = true
+            if signal == 0 { return true }
+            if signal != KILL && w.units[i].trapped.contains(signal) {
+                w.units[i].came.push(signal)
+                return true
+            }
+        }
+        if !found || signal == 0 { return found }
+        for i in 0..w.units.len() {
+            if !ids.contains(w.units[i].id) || w.units[i].status is .Some(_) { continue }
+            w.units[i].stop = signal
+            std.sys.close_raw(w.units[i].bell.write)
+            w.units[i].bell.write = -1
+        }
+        for ch in w.children { if ids.contains(ch.unit) && ch.status is .None { let _ = w.send(ch.pid, signal, true) } }
+        true
+    }
+}
+
+/// Ends the current command of a session with all it started. Jobs of earlier commands go on.
+pub fn Control.cancel(c: Control, signal: i32) needs { Machine } {
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        let since = w.since
+        for i in 0..w.units.len() {
+            if w.units[i].id != SELF && w.units[i].id < since || w.units[i].status is .Some(_) && w.units[i].id != SELF { continue }
+            w.units[i].stop = signal
+            std.sys.close_raw(w.units[i].bell.write)
+            w.units[i].bell.write = -1
+        }
+        for ch in w.children { if (ch.unit == SELF || ch.unit >= since) && ch.status is .None { let _ = w.send(ch.pid, signal, true) } }
+    }
+}
+
+/// Lets a unit that was stopped go on, for the next command of a session.
+pub fn Control.revive(c: Control) needs { Machine } {
+    let unit = c.unit
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for i in 0..w.units.len() {
+            if w.units[i].id != unit { continue }
+            if unit == SELF { w.since = w.next }
+            w.units[i].stop = 0
+            w.units[i].came = []
+            std.sys.close_raw(w.units[i].bell.read)
+            std.sys.close_raw(w.units[i].bell.write)
+            w.units[i].bell = std.sys.PipePair { read: -1, write: -1 }
+        }
+        // Threads that have ended need no more than a join.
+        let still: Vec<std.sys.Thread<u8>> = Vec.new_linear()
+        let all = std.mem.replace(mut w.threads, Vec.new_linear())
+        all.drain_with { move t => if std.sys.Thread.is_finished(t) { let _ = std.sys.Thread.join(move t) } else { still.push_linear(move t) } }
+        let empty = std.mem.replace(mut w.threads, move still)
+        empty.drain_with { move t => let _ = std.sys.Thread.join(move t) }
+    }
+}
+
+/// Keeps the thread of a background job, to be joined when the session ends.
+pub fn Control.keep(c: Control, move t: std.sys.Thread<u8>) {
+    std.sync.Shared.with_mutex(c.world) { mut w => w.threads.push_linear(move t) }
+}
+
+/// A descriptor that becomes readable when this unit has to stop.
+pub fn Control.bell(c: Control) -> i32 needs { Machine } {
+    let unit = c.unit
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for i in 0..w.units.len() {
+            if w.units[i].id != unit { continue }
+            if w.units[i].bell.read < 0 {
+                w.units[i].bell = pipe_raw() ?? std.sys.PipePair { read: -1, write: -1 }
+                if w.units[i].stop != 0 {
+                    std.sys.close_raw(w.units[i].bell.write)
+                    w.units[i].bell.write = -1
+                }
+            }
+            return w.units[i].bell.read
+        }
+        -1i32
+    }
+}
+
+priv fn World.launch(mut w: World, unit: u64, l: Launch, acts: std.sys.SpawnActions, attrs: std.sys.SpawnAttrs) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    for u in w.units { if u.id == unit && u.stop != 0 { fail std.os.Errno { code: std.os.ECANCELED } } }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let code = std.sys.ProcSys.spawn_attrs(mut pid, l.program, .Some(acts), .Some(attrs), l.argv, l.env)?
+    if code != 0 { fail std.os.Errno { code } }
+    w.children.push(Child { pid: pid.value, unit })
+    pid.value
+}
+
+/// A program to start.
+pub struct Launch {
+    pub program: str
+    pub argv: Vec<str>
+    pub env: Vec<str>
+    pub cwd: str
+    pub slots: Vec<Slot>
+}
+
+/// Starts a program in a session of its own, with exactly the shell's descriptors.
+pub fn Control.start(c: Control, l: Launch) -> i32 needs { Machine } fails { std.os.Errno } {
+    let acts = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut acts)
+    // A number that is itself above the first of ours is set last, when nothing reads from it any more.
+    for high in [false, true] {
+        for s in l.slots { if (s.fd >= FIRST_FD.to_u64()) == high { let _ = std.sys.ProcSys.actions_dup(mut acts, s.real, s.fd.to_i32()) } }
+    }
+    // A closed standard descriptor must not become the one of this process. Opened the wrong way round it fails too.
+    for fd in 0u64..3 {
+        let there = false
+        for s in l.slots { if s.fd == fd { there = true } }
+        if !there { let _ = std.sys.ProcSys.actions_open(mut acts, fd.to_i32(), "/dev/null", if fd == 0 { std.os.O_WRONLY } else { std.os.O_RDONLY }, 0) }
+    }
+    let _ = std.sys.actions_dir(mut acts, l.cwd)
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let set = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = 1u64 << (PIPE - 1).to_u64()
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut set)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSID)
+    let unit = c.unit
+    let made = std.sync.Shared.with_mutex(c.world) { mut w => try w.launch(unit, l, acts, attrs) }
+    let _ = std.sys.ProcSys.actions_destroy(mut acts)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    made?
+}
+
+/// The shell's number for how a process ended.
+priv fn status_number(bits: i32) -> u8 {
+    let sig = bits & 127
+    if sig != 0 { (128 + sig).to_u8() } else { ((bits >> 8) & 255).to_u8() }
+}
+
+/// Waits for a program to end and takes it off the list.
+pub fn Control.wait(c: Control, pid: i32) -> Ended needs { Machine } {
+    if pid <= 1 { return Ended { status: 127 } }
+    // It stays a zombie until the lock is held, so its id cannot go to a stranger while somebody signals it.
+    let _ = try std.sys.wait_no_reap(std.sys.P_PID, pid, false)
+    let status = c.reap(pid) ?? 127
+    let signal = std.sync.Shared.with_mutex(c.world) { mut w =>
+        for ch in w.children { if ch.pid == pid { return ch.signal } }
+        0i32
+    }
+    c.forget_child(pid)
+    Ended { status, signal }
+}
+
+/// The status of a program that has ended, or nothing while it runs.
+pub fn Control.reap(c: Control, pid: i32) -> Option<u8> needs { Machine } {
+    if pid <= 1 { return .Some(127) }
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for i in 0..w.children.len() {
+            if w.children[i].pid != pid { continue }
+            if w.children[i].status is .Some(s) { return .Some(s) }
+            let status = std.sys.SpawnStatus { value: 0 }
+            match (try std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)) {
+                .Ok(got) => if got == pid {
+                    w.children[i].status = .Some(status_number(status.value))
+                    w.children[i].signal = status.value & 127
+                },
+                .Err(e) => if e.code != std.os.EINTR { w.children[i].status = .Some(127) },
+            }
+            return w.children[i].status
+        }
+        .Some(127u8)
+    }
+}
+
+pub fn Control.forget_child(c: Control, pid: i32) {
+    std.sync.Shared.with_mutex(c.world) { mut w => w.children.retain { ch => ch.pid != pid || ch.status is .None } }
+}
+
+/// Moves a descriptor out of the way of the script's numbers.
+pub fn lift(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let high = try std.os.Libc.fcntl(raw, DUP_ABOVE, FIRST_FD)
+    std.sys.close_raw(raw)
+    high?
+}
+
+/// Another descriptor of the same open file.
+pub fn twin(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } { std.os.Libc.fcntl(raw, DUP_ABOVE, FIRST_FD)? }
+
+pub fn pipe_raw() -> std.sys.PipePair needs { Machine } fails { std.os.Errno } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?
+    std.sys.PipePair { read: lift(pair.read)?, write: lift(pair.write)? }
+}
+
+pub fn open_raw(path: str, flags: i32, mode: u32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    lift(std.os.into_raw(std.os.open_bytes(bytes_of(path), flags | std.os.O_CLOEXEC, mode)?))?
+}
+
+/// Waits until `fd` is ready. False when the unit has to stop, or `until` (of the clock) has passed.
+pub fn Control.ready(c: Control, fd: i32, events: i16, until: Option<u64>) -> bool needs { Machine } {
+    let set = std.os.poll_batch(fd, events)
+    set.items[1] = std.os.PollFd { fd: c.bell(), events: std.os.POLLIN, revents: 0 }
+    loop {
+        let wait_ms = -1i32
+        if until is .Some(end) {
+            let now = std.sys.Clock.now()
+            wait_ms = if now >= end { 0 } else { std.num.min((end - now) / 1_000_000 + 1, 1_000_000).to_i32() }
+        }
+        match (try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(2), wait_ms)) {
+            .Ok(n) => {
+                if set.items[1].revents != 0 { return false }
+                if set.items[0].revents != 0 { return true }
+                if n == 0 && until is .Some(end) && std.sys.Clock.now() >= end { return false }
+            },
+            .Err(e) => if e.code != std.os.EINTR { return true },
+        }
+    }
+}
+
+/// Writes all of `bytes`, unless the unit has to stop meanwhile.
+pub fn Control.write(c: Control, fd: i32, bytes: [u8]) needs { Machine } fails { std.os.Errno } {
+    let at = 0u64
+    while at < bytes.len() {
+        if !c.ready(fd, std.os.POLLOUT, .None) { fail std.os.Errno { code: std.os.ECANCELED } }
+        // So much always fits when a pipe is ready.
+        match (try std.os.Libc.write(fd, bytes[at..std.num.min(at + 4096, bytes.len())])) {
+            .Ok(n) => at += n.to_u64(),
+            .Err(e) => if e.code != std.os.EINTR && e.code != std.os.EAGAIN { fail e },
+        }
+    }
+}
+
+/// Everything up to the end of `fd`.
+pub fn Control.drain(c: Control, fd: i32) -> Vec<u8> needs { Machine } {
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        if !c.ready(fd, std.os.POLLIN, .None) { return out }
+        match (try std.sys.read_raw(fd, mut buf)) {
+            .Ok(n) => {
+                if n == 0 { return out }
+                out.push_bytes(buf[0..n])
+            },
+            .Err(_) => return out,
+        }
+    }
+}
+
+test "a program is started, answers and is reaped; nobody else is ever signalled" {
     provide { Machine } {
-        assert spike(Spike { depth: 3, name: "x" }) == 3050
+        let c = Control.new()
+        let pair = pipe_raw() ?? std.sys.PipePair { read: -1, write: -1 }
+        let l = Launch { program: "/bin/sh", argv: ["sh", "-c", "pwd; exit 3"], env: [], cwd: "/usr", slots: [Slot { fd: 1, real: pair.write }] }
+        let pid = c.start(l) ?? 0
+        std.sys.close_raw(pair.write)
+        assert text_of(c.drain(pair.read)) == "/usr\n"
+        assert c.wait(pid).status == 3
+        std.sys.close_raw(pair.read)
+        // Reaped, unknown and forbidden ids.
+        for id in [pid.to_u64(), 0, 1, 2, SELF, 4294967295] { assert !c.signal_child(id, TERM) && !c.signal_child(id, 0) }
+        assert !c.signal_unit(0, TERM)
+        let nap = Launch { program: "/bin/sleep", argv: ["sleep", "30"], env: [], cwd: "/", slots: [] }
+        let sleeper = c.start(nap) ?? 0
+        assert c.reap(sleeper) is .None
+        assert c.signal_unit(SELF, TERM) && c.stopped() == TERM
+        assert c.wait(sleeper).signal == TERM
+        c.drop()
     }
 }

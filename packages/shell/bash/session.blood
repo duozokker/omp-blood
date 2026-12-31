@@ -1,0 +1,357 @@
+/// The bash engine: a shell that lives in this process and keeps its state between commands.
+///
+///     let s = Session.open(SessionOptions { cwd, env })
+///     let exit = s.run("cd /tmp && ls | wc -l", RunOptions { timeout_ms: 5000 }) { bytes => … }
+///     s.close()
+///
+/// `env` is a list of `NAME=value`. `run` blocks and hands the output to the closure as it comes, both streams in one.
+/// `check(command)` says beforehand what this engine cannot run; `run` answers the same as `exit.unsupported` before
+/// anything of the command ran, so that the caller can give it to the system's bash. Another thread ends a running
+/// command through a [[Stopper]] from `s.stopper()`. Needs [[Machine]], which has no state.
+namespace omp.shell.bash
+
+pub struct SessionOptions {
+    pub cwd: str
+    pub env: Vec<str> = []
+    /// `$0`.
+    pub name: str = "bash"
+}
+
+pub struct RunOptions {
+    /// 0 for none.
+    pub timeout_ms: u64 = 0
+    /// Where this command starts; the folder of the last command when empty.
+    pub cwd: str = ""
+    /// Variables for this command only, as `NAME=value`.
+    pub env: Vec<str> = []
+    /// `$1`, `$2`, …
+    pub args: Vec<str> = []
+    /// What the command reads; nothing when absent.
+    pub stdin: Option<str> = .None
+}
+
+/// How a command ended.
+pub struct Exit {
+    pub code: u8 = 0
+    pub timed_out: bool = false
+    pub cancelled: bool = false
+    /// `exit`, or a failure under `set -e`, ended it.
+    pub left: bool = false
+    /// What the engine cannot do; nothing ran.
+    pub unsupported: Option<str> = .None
+    /// The folder the shell stands in now.
+    pub cwd: str = ""
+}
+
+pub linear struct Session { priv sh: Option<Shell>, priv c: Control }
+
+/// Ends the current command of a session from another thread.
+pub linear struct Stopper { priv c: Control }
+
+pub fn Stopper.stop(s: Stopper) needs { Machine } { s.c.cancel(TERM) }
+pub fn Stopper.drop(move s: Stopper) needs { Machine } {
+    let Stopper { c } = move s
+    c.drop()
+}
+
+/// A shell that knows nothing yet.
+pub fn Shell.bare(cwd: str) -> Shell needs { Machine } {
+    let shopts: Map<str, bool> = Map.new()
+    for (name, on) in SHOPTS { shopts.insert(name.clone(), on) }
+    Shell {
+        scopes: [Scope { vars: Map.new() }], functions: Map.new(), aliases: Map.new(), shopts: move shopts, cwd: cwd.clone(), hashed: Map.new()
+        opts: BRACES | HASHALL | INTERACTIVE_COMMENTS, started_ns: std.sys.Clock.now().to_i64(), seed: std.sys.Clock.now() % 2147483646 + 1
+    }
+}
+
+/// Variables that point `git` to another repository: a hook that started this process must not steer its commands.
+priv const GIT_PLACES: [str; 7] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX"]
+
+priv fn status_line(text: str, name: str) -> str {
+    for line in text.split("\n") { if line.starts_with("$name:") { return line[name.len() + 1..].trim().clone() } }
+    ""
+}
+
+priv fn column(s: str, n: u64) -> str {
+    let f: Vec<str> = s.split("\t")
+    if n < f.len() { f[n].clone() } else { "" }
+}
+
+pub fn Session.open(o: SessionOptions) -> Session needs { Machine } {
+    let _ = std.sys.ProcSys.signal(PIPE, std.sys.SIG_IGN)
+    let sh = Shell.bare(o.cwd)
+    sh.name = o.name.clone()
+    for line in o.env {
+        let .Ok(p) = (try line.split_once("=")) else { continue }
+        if listed(GIT_PLACES, p.before) || p.before == "SHELLOPTS" || p.before == "BASHOPTS" { continue }
+        if p.before.starts_with("BASH_FUNC_") && p.before.ends_with("%%") {
+            sh.import_function(p.before[10..p.before.len() - 2].clone(), p.after)
+            continue
+        }
+        if !is_name(p.before) { continue }
+        sh.scopes[0].vars.insert(p.before.clone(), Var { value: .Text(p.after.clone()), exported: true })
+    }
+    let me = std.text.from_utf8_lossy((std.sys.Fs.read("/proc/self/status") ?? []).view_of())
+    let mask = 0u32
+    let digits = status_line(me, "Umask")
+    for i in 0..digits.len() { mask = mask * 8 + hex_value(digits.byte(i)) }
+    if digits.is_empty() { mask = 18 }
+    sh.mask = mask
+    sh.real_mask = mask
+    let uid = status_line(me, "Uid")
+    let gid = status_line(me, "Gid")
+    let groups: Vec<(i64, str)> = [(0, column(gid, 1))]
+    for g in status_line(me, "Groups").split(" ") { if !g.is_empty() && g != groups[0].1 { groups.push((groups.len().to_i64(), g.clone())) } }
+    let fixed: Vec<(str, Value, bool)> = [
+        ("UID", .Text(column(uid, 0)), true), ("EUID", .Text(column(uid, 1)), true), ("PPID", .Text(status_line(me, "PPid")), true), ("GROUPS", .List(move groups), false)
+        ("BASH_VERSION", .Text("5.3.0(1)-release"), false), ("BASH_VERSINFO", .List([(0, "5"), (1, "3"), (2, "0"), (3, "1"), (4, "release"), (5, "x86_64-pc-linux-gnu")]), true)
+        ("HOSTTYPE", .Text("x86_64"), false), ("OSTYPE", .Text("linux-gnu"), false), ("MACHTYPE", .Text("x86_64-pc-linux-gnu"), false), ("BASH", .Text("/bin/bash"), false)
+        ("HOSTNAME", .Text((std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "localhost").trim().clone()), false), ("PS4", .Text("+ "), false)
+        ("OPTIND", .Text("1"), false), ("OPTERR", .Text("1"), false)
+    ]
+    for (name, value, readonly) in fixed {
+        if name == "PS4" && sh.scopes[0].vars.contains(name) { continue }
+        sh.scopes[0].vars.insert(name.clone(), Var { value: value.clone(), readonly })
+    }
+    sh.scopes[0].vars.insert("IFS", Var.of(" \t\n"))
+    if sh.scopes[0].vars.lookup("PS4") is .Some(_) {}
+    let depth = std.text.parse_u64(sh.text_or("SHLVL", "0")) ?? 0
+    sh.scopes[0].vars.insert("SHLVL", Var { value: .Text("${depth + 1}"), exported: true })
+    sh.scopes[0].vars.insert("PWD", Var { value: .Text(o.cwd.clone()), exported: true })
+    if !sh.scopes[0].vars.contains("OLDPWD") { sh.scopes[0].vars.insert("OLDPWD", Var { exported: true }) }
+    if !sh.scopes[0].vars.contains("PATH") { sh.scopes[0].vars.insert("PATH", Var.of("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")) }
+    Session { sh: .Some(move sh), c: Control.new() }
+}
+
+priv fn Shell.import_function(mut sh: Shell, name: str, text: str) {
+    if !text.starts_with("() {") { return }
+    let got = parse("$name $text", Map.new())
+    if !(got.error is .None) || got.script.items.len() != 1 || got.script.items[0].first.nodes.len() != 1 { return }
+    match got.script.items[0].first.nodes[0].command {
+        .Function { body, text: source, .. } => sh.functions.insert(name.clone(), Function { body: body[0].clone(), text: source.clone(), file: "environment", exported: true }),
+        _ => {},
+    }
+}
+
+/// What this engine cannot do in `command`, or nothing.
+pub fn check(command: str) -> Option<str> { refusal(parse(command, Map.new())) }
+
+priv fn refusal(p: Parsed) -> Option<str> {
+    if p.unsupported is .Some(what) { return .Some(what.clone()) }
+    let found: Option<str> = .None
+    for i in p.script.items { missing_in(i, mut found) }
+    found
+}
+
+priv fn missing_in(i: Item, mut found: Option<str>) {
+    let lines: Vec<Pipeline> = [i.first.clone()]
+    for (_, p) in i.rest { lines.push(p.clone()) }
+    for l in lines { for n in l.nodes { missing_node(n, mut found) } }
+}
+
+priv fn missing_script(s: Script, mut found: Option<str>) { for i in s.items { missing_in(i, mut found) } }
+
+priv fn missing_node(n: Node, mut found: Option<str>) {
+    match n.command {
+        .Simple { args, .. } => if args.len() > 0 && args[0] is .Word(w) && w.plain() is .Some(name) && listed(MISSING, name) { found = .Some(name) },
+        .Group(s) | .Subshell(s) => missing_script(s, mut found),
+        .If { arms, other } => {
+            for a in arms {
+                missing_script(a.check, mut found)
+                missing_script(a.body, mut found)
+            }
+            if other is .Some(s) { missing_script(s, mut found) }
+        },
+        .Loop { check, body, .. } => {
+            missing_script(check, mut found)
+            missing_script(body, mut found)
+        },
+        .For { body, .. } | .ForArith { body, .. } => missing_script(body, mut found),
+        .Case { arms, .. } => for a in arms { missing_script(a.body, mut found) },
+        .Function { body, .. } => for b in body { missing_node(b, mut found) },
+        _ => {},
+    }
+}
+
+priv linear struct Turn { sh: Shell, c: Control, command: str, done: i32 }
+priv struct Over { sh: Shell, left: bool, stopped: i32 }
+
+/// Runs a command in the thread that owns the shell meanwhile.
+priv fn run_turn(move t: Turn) -> Over needs { Machine } {
+    let Turn { sh, c, command, done } = move t
+    let run = try sh.run_text(c, command, "-c: ")
+    let stopped = match run { .Err(.Stop(n)) => n, _ => c.stopped() }
+    let left = run is .Err(.Exit)
+    if stopped != 0 {
+        sh.status = (128 + stopped).to_u8()
+        c.revive()
+    }
+    sh.excused = 0
+    sh.loops = 0
+    sh.frames = []
+    while sh.scopes.len() > 1 { let _ = sh.scopes.pop() ?? Scope { vars: Map.new() } }
+    sh.look_at_jobs(c)
+    // The exit trap belongs to the shell; `exit` runs it, the end of a command does not.
+    if left || stopped != 0 { sh.status = sh.leave(c) }
+    sh.hang_up()
+    std.sys.close_raw(done)
+    c.drop()
+    Over { sh: move sh, left, stopped }
+}
+
+/// The command could not start; the caller may try the system's shell.
+priv fn Session.give_up(mut s: Session, move sh: Shell, why: str) -> Exit {
+    s.sh = .Some(move sh)
+    Exit { code: 1, unsupported: .Some(why.clone()) }
+}
+
+priv linear struct Sink { fd: i32, c: Control }
+
+priv fn run_sink(move s: Sink) -> u8 needs { Machine } {
+    let Sink { fd, c } = move s
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    while c.ready(fd, std.os.POLLIN, .None) && (std.sys.read_raw(fd, mut buf) ?? 0) > 0 {}
+    std.sys.close_raw(fd)
+    c.close(c.unit, 0, false)
+    c.drop()
+    0
+}
+
+/// Runs a command to its end. Jobs it left in the background go on.
+pub fn Session.run(mut s: Session, command: str, o: RunOptions = RunOptions {}, on_output: |[u8]| -> ()) -> Exit needs { Machine } {
+    let .Some(old) = std.mem.replace(mut s.sh, .None) else { return Exit { code: 1 } }
+    let sh = move old
+    let got = refusal(parse(command, if sh.shopt("expand_aliases") { sh.aliases.clone() } else { Map.new() }))
+    if got is .Some(what) {
+        s.sh = .Some(move sh)
+        return Exit { code: 2, unsupported: .Some(what) }
+    }
+    s.c.revive()
+    let out = pipe_raw() ?? { return s.give_up(move sh, "no descriptors left") }
+    let bell = pipe_raw() ?? { return s.give_up(move sh, "no descriptors left") }
+    let input = match o.stdin { .Some(text) => text_file(bytes_of(text)) ?? -1, .None => open_raw("/dev/null", std.os.O_RDONLY, 0) ?? -1 }
+    sh.slots = [Slot { fd: 0, real: input }, Slot { fd: 1, real: out.write }, Slot { fd: 2, real: twin(out.write) ?? -1 }]
+    if !o.cwd.is_empty() && o.cwd != sh.cwd {
+        sh.cwd = o.cwd.clone()
+        sh.set("PWD", o.cwd)
+    }
+    sh.args = o.args.clone()
+    sh.file = sh.name.clone()
+    sh.turn(ERREXIT, false)
+    // Variables of one command are put back behind it.
+    let before: Vec<(str, Option<Var>)> = []
+    for line in o.env {
+        let .Ok(p) = (try line.split_once("=")) else { continue }
+        before.push((p.before.clone(), sh.scopes[0].vars.lookup(p.before)))
+        sh.scopes[0].vars.insert(p.before.clone(), Var { value: .Text(p.after.clone()), exported: true })
+    }
+    let turn = Turn { sh: move sh, c: s.c.of(SELF), command: command.clone(), done: bell.write }
+    let thread = match std.sys.Thread.spawn(move turn, std.sys.Thread.Options { stack_bytes: .Some(STACK) }, run_turn) {
+        .Ok(t) => move t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Turn { sh: back, c, .. } = move arg
+            c.drop()
+            back.hang_up()
+            for raw in [out.read, bell.read, bell.write] { std.sys.close_raw(raw) }
+            return s.give_up(move back, "no thread for the command")
+        },
+    }
+    let end: Option<u64> = if o.timeout_ms > 0 { .Some(std.sys.Clock.now() + o.timeout_ms * 1_000_000) } else { .None }
+    let killed = 0u64
+    let timed_out = false
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    let over = false
+    let closed = false
+    loop {
+        let set = std.os.poll_batch(out.read, std.os.POLLIN)
+        set.items[1] = std.os.PollFd { fd: if over { -1 } else { bell.read }, events: std.os.POLLIN, revents: 0 }
+        let wait_ms = if over { 0i32 } else { -1 }
+        if !over && end is .Some(stop) {
+            let now = std.sys.Clock.now()
+            if now >= stop {
+                timed_out = true
+                // Two seconds to end by itself, then for good.
+                s.c.cancel(if killed == 0 { TERM } else { KILL })
+                killed += 1
+                end = .Some(now + 2_000_000_000)
+                continue
+            }
+            wait_ms = std.num.min((stop - now) / 1_000_000 + 1, 1_000_000).to_i32()
+        }
+        if (try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(2), wait_ms)) is .Err(e) && e.code != std.os.EINTR { break }
+        if set.items[0].revents != 0 {
+            let n = std.sys.read_raw(out.read, mut buf) ?? 0
+            if n > 0 {
+                on_output(buf[0..n])
+                continue
+            }
+            closed = true
+            if over { break }
+            // Everybody closed the output, but the command still runs.
+            let quiet = std.os.poll_batch(bell.read, std.os.POLLIN)
+            let _ = try std.os.Libc.poll(mut quiet, std.ffi.CNfds.from_u64(1), if wait_ms < 0 || wait_ms > 100 { 100 } else { wait_ms })
+            if quiet.items[0].revents != 0 { break }
+            continue
+        }
+        if over { break }
+        if set.items[1].revents != 0 { over = true }
+    }
+    let Over { sh: back, left, stopped } = std.sys.Thread.join(move thread)
+    if closed { std.sys.close_raw(out.read) } else {
+        // A job in the background still writes there. It goes on, but nobody reads it any more.
+        let unit = s.c.open()
+        match std.sys.Thread.spawn(Sink { fd: out.read, c: s.c.of(unit) }, run_sink) {
+            .Ok(t) => s.c.keep(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let Sink { fd, c } = move arg
+                std.sys.close_raw(fd)
+                c.drop()
+            },
+        }
+    }
+    std.sys.close_raw(bell.read)
+    for (name, old) in before {
+        match old { .Some(v) => back.scopes[0].vars.insert(name.clone(), v.clone()), .None => { let _ = back.scopes[0].vars.shift_remove(name) } }
+    }
+    let exit = Exit { code: back.status, timed_out, cancelled: stopped != 0 && !timed_out, left, cwd: back.cwd.clone() }
+    s.sh = .Some(move back)
+    exit
+}
+
+/// Room for deep recursion; only what is used is ever taken.
+pub const STACK: u64 = 512 * 1024 * 1024
+
+pub fn Session.stopper(s: Session) -> Stopper { Stopper { c: s.c.of(SELF) } }
+
+pub fn Session.cwd(s: Session) -> str { if s.sh is .Some(sh) { sh.cwd.clone() } else { "" } }
+
+/// Ends the shell with everything it still runs.
+pub fn Session.close(move s: Session) needs { Machine } {
+    let Session { c, .. } = move s
+    let _ = c.signal_unit(SELF, KILL)
+    c.drop()
+}
+
+/// A command run in a shell of its own, for tests and one-off calls: its output and how it ended.
+pub fn run_once(command: str, o: SessionOptions, r: RunOptions = RunOptions {}) -> (str, Exit) needs { Machine } {
+    let s = Session.open(o)
+    let out: Vec<u8> = []
+    let exit = s.run(command, r) { bytes => out.push_bytes(bytes) }
+    s.close()
+    (text_of(out), exit)
+}
+
+test "a session keeps what a command changed" {
+    provide { Machine } {
+        let s = Session.open(SessionOptions { cwd: "/", env: ["PATH=/usr/bin:/bin", "HOME=/tmp"] })
+        let out = ""
+        let e = s.run("x=5; cd /usr; f() { echo \"f $$1 $$x\"; }; set -u", RunOptions {}) { b => out.push(text_of(b)) }
+        assert e.code == 0 && e.cwd == "/usr" && out == ""
+        let e = s.run("f a | tr a-z A-Z; /bin/pwd; exit 3", RunOptions {}) { b => out.push(text_of(b)) }
+        assert out == "F A 5\n/usr\n"
+        assert e.code == 3 && e.left
+        s.close()
+    }
+}
