@@ -6,3 +6,356 @@ namespace omp.modes
 pub struct HostError { pub message: str, pub code: str = "" }
 
 pub fn refused(why: str) -> HostError { HostError { message: why.clone() } }
+
+/// Words of the user on their way to the agent.
+pub struct Input {
+    pub text: str
+    pub images: Vec<omp.core.Block> = []
+    /// The command they came with: `prompt`, `steer`, `follow_up` or `abort_and_prompt`.
+    pub how: str = "prompt"
+}
+
+/// What became of an input before any model was asked.
+pub enum Admitted {
+    /// A slash command or a hook dealt with it.
+    Local,
+    /// A slash command dealt with it and will start a turn of its own, through `RpcLink.push`.
+    LocalTurn,
+    /// These go to the agent, the user's own message last.
+    Turn { messages: Vec<omp.core.Message> },
+    Dropped,
+}
+
+/// The session behind the protocol. `omp.modes` does the queues, dialogs, frames and argument checks itself.
+pub shareable service Host {
+    /// Runs once after `ready`, before any command: extensions may ask the client something here.
+    fn start() {}
+    /// Hooks, slash commands, templates and attachments. Runs one input after the other, beside other commands.
+    fn admit(input: Input) -> Admitted fails { HostError };
+    /// One turn from its first event to its last yield, retries included. Without messages the conversation goes on as it is.
+    fn run(messages: Vec<omp.core.Message>);
+    /// Every other command of upstream's `docs/rpc.md`. The answer is its `data`, `Null` when it has none.
+    fn call(command: str, args: std.json.Value) -> std.json.Value fails { HostError };
+    /// Whether something in the background can still start a turn.
+    fn waits() -> bool { false }
+    /// Whether the conversation is being compacted.
+    fn compacts() -> bool { false }
+    /// Whether asking again may help after this failed answer.
+    fn transient(_answer: omp.core.Message) -> bool { false }
+    /// The client is gone. Answers what kept the session file from being written.
+    fn close() -> Option<str> { .None }
+}
+
+/// A user message, or a few that belong together, waiting for its place in a turn.
+pub struct Queued {
+    /// What was typed, before commands and templates changed it.
+    pub typed: str = ""
+    /// The user's own message is the last one.
+    pub messages: Vec<omp.core.Message>
+    /// False for what an extension or the agent itself queued.
+    pub by_user: bool = true
+    priv key: u64 = 0
+}
+
+priv fn chip(q: Queued) -> str { if q.messages.is_empty() { "" } else { q.messages[q.messages.len() - 1].text() } }
+
+/// `text` and, when there are some, `images`.
+priv fn draft(q: Queued, images: bool) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("text", if q.typed.is_empty() { chip(q) } else { q.typed })
+    let all = images_of(q)
+    if images && !all.is_empty() { o.list("images", move all) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn images_of(q: Queued) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for m in q.messages { for b in m.content { if b is .Image { .. } { out.push(b.to_json()) } } }
+    out
+}
+
+/// A prompt whose `prompt_result` is owed.
+priv struct Ticket {
+    name: u64
+    id: Option<std.json.Value>
+    /// The turn it began, or 0: not yet, or its message is queued under `key`.
+    turn: u64 = 0
+    key: u64 = 0
+    /// Whether the response went out; the result must come after it.
+    answered: bool = false
+    result: Option<omp.core.Obj> = .None
+}
+
+/// A question to the client: a dialog, a host tool or a host URI.
+priv struct Ask {
+    id: str
+    answer: Option<std.json.Value> = .None
+    updates: Vec<std.json.Value> = []
+}
+
+/// Everything the tasks of RPC mode share.
+priv struct Desk {
+    feed: EventFeed = EventFeed.new()
+    /// `Host.start` is over.
+    open: bool = false
+    /// The client is gone.
+    gone: bool = false
+    closing: bool = false
+    whole_frames: bool = false
+
+    running: bool = false
+    stop: bool = false
+    /// After an abort the queues wait for the next input.
+    held: bool = false
+    /// Turns so far; the running one has this number.
+    turn: u64 = 0
+    next: Option<Vec<omp.core.Message>> = .None
+    /// Why the cost limit refused a request of this turn.
+    capped: str = ""
+    /// The answer that failed in this turn.
+    failed: Option<omp.core.Message> = .None
+    /// Something happened since the last `session_settled`.
+    active: bool = false
+    /// Session changes in progress.
+    holds: u64 = 0
+
+    steering: Vec<Queued> = []
+    follow_up: Vec<Queued> = []
+    keys: u64 = 0
+    tickets: Vec<Ticket> = []
+
+    /// Commands read so far, and the first one no abort has made void.
+    seen: u64 = 0
+    valid: u64 = 0
+    aborts: u64 = 0
+
+    ids: u64 = 0
+    asks: Vec<Ask> = []
+    ask_dialogs: bool = false
+    tools: Vec<omp.core.ToolSpec> = []
+    schemes: Vec<HostScheme> = []
+}
+
+/// The connection to one RPC client. The program makes it, provides `Front.Rpc(link)` and calls `serve_rpc(link)`.
+pub struct RpcLink {
+    priv desk: std.sync.Shared<std.sync.Mutex<Desk>>
+    priv out: std.sync.Channel<std.json.Value>
+    /// Wakes the task that runs turns.
+    priv bell: std.sync.Channel<bool>
+}
+
+pub fn RpcLink.new() -> RpcLink {
+    RpcLink {
+        desk: std.sync.Shared.new_mutex<Desk>(Desk {}), out: std.sync.Channel.new<std.json.Value>(4096), bell: std.sync.Channel.new<bool>(64)
+    }
+}
+
+pub fn RpcLink.release(move l: RpcLink) {
+    let RpcLink { desk, out, bell } = move l
+    std.sync.Shared.release_mutex(move desk)
+    std.sync.Channel.release(move out)
+    std.sync.Channel.release(move bell)
+}
+
+/// Writes a frame that is no session event: `command_output`, `session_info_update`, `subagent_lifecycle` and the like.
+pub fn RpcLink.send(l: RpcLink, frame: std.json.Value) { let _ = l.out.send(frame.clone()) }
+
+priv fn send_all(l: RpcLink, frames: Vec<std.json.Value>) { for f in frames { l.send(f) } }
+
+/// Queues a message from inside the program, such as the result of a background job. An idle session starts a turn with it.
+pub fn RpcLink.push(l: RpcLink, message: Queued, follow_up: bool) {
+    let frames = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let _ = enqueue(mut d, message, follow_up)
+        queue_frames(mut d)
+    }
+    send_all(l, frames)
+    let _ = l.bell.try_send(true)
+}
+
+/// Whether the client turned `ask` dialogs on (`set_ask_dialog`). Without them questions come one by one.
+pub fn RpcLink.asks_together(l: RpcLink) -> bool { std.sync.Shared.with_mutex(l.desk) { mut d => d.ask_dialogs } }
+
+priv fn enqueue(mut d: Desk, message: Queued, follow_up: bool) -> u64 {
+    d.keys += 1
+    d.held = false
+    d.active = true
+    let q = Queued { key: d.keys, ..message.clone() }
+    if follow_up { d.follow_up.push(q) } else { d.steering.push(q) }
+    d.keys
+}
+
+priv fn chips(list: Vec<Queued>) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in list { out.push(chip(q)) }
+    out
+}
+
+/// The `queue_update` after a change.
+priv fn queue_frames(mut d: Desk) -> Vec<std.json.Value> {
+    frames_of(mut d, .QueueUpdate { steering: chips(d.steering), follow_up: chips(d.follow_up) })
+}
+
+/// The next messages of a queue: the first entry, or all of them.
+priv fn take(mut d: Desk, follow_up: bool, all: bool) -> Vec<omp.core.Message> {
+    let out: Vec<omp.core.Message> = []
+    loop {
+        let first = if follow_up { try d.follow_up.remove(0) } else { try d.steering.remove(0) }
+        let .Ok(q) = first else { return out }
+        for m in q.messages { out.push(m.clone()) }
+        if !all { return out }
+    }
+}
+
+priv fn is_queued(d: Desk, key: u64) -> bool { d.steering.any({ q => q.key == key }) || d.follow_up.any({ q => q.key == key }) }
+
+/// Begins a turn. The runner is told by the bell.
+priv fn begin(mut d: Desk, messages: Vec<omp.core.Message>) {
+    d.turn += 1
+    d.running = true
+    d.stop = false
+    d.held = false
+    d.capped = ""
+    d.failed = .None
+    d.active = true
+    d.next = .Some(messages.clone())
+}
+
+/// The messages of the turn to run now, or none when the agent has nothing to do.
+priv fn next_turn(mut d: Desk, all_steering: bool, all_follow_up: bool) -> Option<Vec<omp.core.Message>> {
+    if d.closing {
+        d.running = false
+        return .None
+    }
+    if d.next is .None {
+        if d.held || (d.steering.is_empty() && d.follow_up.is_empty()) {
+            d.running = false
+            d.stop = false
+            return .None
+        }
+        let queued = if d.steering.is_empty() { take(mut d, true, all_follow_up) } else { take(mut d, false, all_steering) }
+        begin(mut d, queued)
+    }
+    let messages = d.next.clone()
+    d.next = .None
+    messages
+}
+
+/// The frames of an event, and the results of the prompts it ends while the run itself goes on.
+priv fn frames_of(mut d: Desk, event: omp.core.Event) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if d.feed.frame(event) is .Some(f) { out.push(f) }
+    match event {
+        .AgentStart => d.active = true,
+        .Notice { text, source, .. } if source == "cost-gate" => d.capped = text.clone(),
+        .AgentEnd { messages } => {
+            for m in messages { d.failed = if m.role == .Assistant && m.stop == .Error { .Some(m.clone()) } else { .None } }
+            yielded(mut d, outcome(messages, d.capped))
+        },
+        .Other { kind, data } if kind == "agent_pause" && omp.core.flag_at(data, "yielded") == .Some(true) => {
+            let messages: Vec<omp.core.Message> = []
+            for v in omp.core.items_at(data, "messages") { if omp.core.Message.from_json(v) is .Some(m) { messages.push(m) } }
+            yielded(mut d, outcome(messages, d.capped))
+            out.append_move(results(mut d, false, false))
+        },
+        _ => {},
+    }
+    out
+}
+
+/// How a run went, by its last answer: `status` and `error`.
+priv fn outcome(messages: Vec<omp.core.Message>, capped: str) -> omp.core.Obj {
+    let o = omp.core.Obj.new()
+    if !capped.is_empty() {
+        o.text("status", "error")
+        o.put("error", prompt_error(capped, "cost_cap"))
+        return o
+    }
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let m = messages[i]
+        if m.role != .Assistant { continue }
+        if m.stop == .Error {
+            o.text("status", "error")
+            o.put("error", provider_error(m))
+            return o
+        }
+        o.text("status", if m.stop == .Aborted { "aborted" } else { "completed" })
+        return o
+    }
+    o.text("status", "completed")
+    o
+}
+
+priv fn prompt_error(message: str, code: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("message", message)
+    o.flag("retryable", false)
+    if !code.is_empty() { o.text("code", code) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn provider_error(m: omp.core.Message) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    let all = m.to_json()
+    o.text("message", m.error ?? "Provider request failed")
+    for key in ["provider", "model"] {
+        let value = omp.core.text_or(all, key, "")
+        if !value.is_empty() { o.text(key, value) }
+    }
+    o.flag("retryable", false)
+    if omp.core.uint_at(all, "errorStatus") is .Some(status) { o.uint("httpStatus", status) }
+    omp.core.Obj.done(move o)
+}
+
+/// The agent yielded: every prompt it has dealt with has its result.
+priv fn yielded(mut d: Desk, how: omp.core.Obj) {
+    for i in 0..d.tickets.len() {
+        if d.tickets[i].result is .Some(_) { continue }
+        let key = d.tickets[i].key
+        let mine = if key > 0 { !is_queued(d, key) } else { d.tickets[i].turn == d.turn && d.turn > 0 }
+        if mine { d.tickets[i].result = .Some(how.clone()) }
+    }
+}
+
+/// Ends the prompts that no run will end: all of them, or those whose message was taken out of a queue.
+priv fn abort_open(mut d: Desk, only_taken: bool) {
+    for i in 0..d.tickets.len() {
+        if d.tickets[i].result is .Some(_) { continue }
+        if only_taken && (d.tickets[i].key == 0 || is_queued(d, d.tickets[i].key)) { continue }
+        let o = omp.core.Obj.new()
+        o.text("status", "aborted")
+        d.tickets[i].result = .Some(o)
+    }
+}
+
+priv fn is_busy(d: Desk) -> bool { d.running || d.next is .Some(_) || !d.steering.is_empty() || !d.follow_up.is_empty() || d.holds > 0 }
+
+/// The `prompt_result` frames that can go out now. `again`: asking again may help after what went wrong.
+priv fn results(mut d: Desk, settled: bool, again: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let left: Vec<Ticket> = []
+    for t in d.tickets {
+        if !t.answered || t.result is .None {
+            left.push(t.clone())
+            continue
+        }
+        let o = omp.core.Obj.new()
+        o.text("type", "prompt_result")
+        if t.id is .Some(id) { o.put("id", id.clone()) }
+        let how = omp.core.Obj.done(t.result.clone() ?? omp.core.Obj.new())
+        o.flag("agentInvoked", omp.core.flag_at(how, "agentInvoked") ?? true)
+        o.text("status", omp.core.text_or(how, "status", "completed"))
+        o.flag("sessionSettled", settled)
+        if omp.core.at(how, "error") is .Some(e) {
+            let why = omp.core.Obj.new()
+            omp.core.each_field(e) { k, v => why.put(k, v.clone()) }
+            if again && omp.core.at(e, "code") is .None { why.flag("retryable", true) }
+            o.put("error", omp.core.Obj.done(move why))
+        }
+        out.push(omp.core.Obj.done(move o))
+    }
+    d.tickets = left
+    if !out.is_empty() && !settled { d.active = true }
+    out
+}

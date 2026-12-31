@@ -188,36 +188,36 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 ### RPC: transport and lifecycle
 
 - [ ] CLI-121 (P1) `omp --mode rpc` speaks one JSON object per line on stdin/stdout; `@file` arguments fail `Error: @file arguments are not supported in RPC mode`. docs/rpc.md:19
-- [ ] CLI-122 (P1) First frame: `{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:1
-- [ ] CLI-123 (P1) Responses are `{id?,type:"response",command,success:true,data?}` or `{…,success:false,error,code?}`; `id` is echoed. docs/rpc.md:340
-- [ ] CLI-124 (P1) Malformed or non-UTF-8 lines and records over 64 MiB yield `command:"parse"` failures without `id`, the oversized record skipped to its newline; the loop continues. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2182
-- [ ] CLI-125 (P1) Unknown commands answer `Unknown command: <type>` with the request id. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3531
-- [ ] CLI-126 (P1) Commands run serially in arrival order; `bash`, `live_start`, `predict_word`, `prompt`/`steer_subagent` admission, extension UI and host tool/URI replies, `abort_branch_summary` and `btw_cancel` do not block the queue. docs/rpc.md:1066
-- [ ] CLI-127 (P1) stdin EOF rejects pending UI/host requests, finishes accepted commands, disposes the session, flushes output and exits 0 (1 if persistence still failing). docs/rpc.md:40
-- [ ] CLI-128 (P2) While extensions run `session_start` after `ready`, only `extension_ui_response` and `set_ask_dialog` are handled; other frames wait in order. docs/rpc.md:39
+- [x] CLI-122 (P1) First frame: `{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:1
+- [x] CLI-123 (P1) Responses are `{id?,type:"response",command,success:true,data?}` or `{…,success:false,error,code?}`; `id` is echoed. docs/rpc.md:340
+- [x] CLI-124 (P1) Malformed or non-UTF-8 lines and records over 64 MiB yield `command:"parse"` failures without `id`, the oversized record skipped to its newline; the loop continues. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2182
+- [x] CLI-125 (P1) Unknown commands answer `Unknown command: <type>` with the request id. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3531
+- [x] CLI-126 (P1) Commands run serially in arrival order; `bash`, `live_start`, `predict_word`, `prompt`/`steer_subagent` admission, extension UI and host tool/URI replies, `abort_branch_summary` and `btw_cancel` do not block the queue. docs/rpc.md:1066
+- [x] CLI-127 (P1) stdin EOF rejects pending UI/host requests, finishes accepted commands, disposes the session, flushes output and exits 0 (1 if persistence still failing). docs/rpc.md:40
+- [x] CLI-128 (P2) While extensions run `session_start` after `ready`, only `extension_ui_response` and `set_ask_dialog` are handled; other frames wait in order. docs/rpc.md:39
 - [ ] CLI-129 (P2) A startup resume whose saved model cannot be restored writes `{"type":"notice","level":"error","message":"Could not restore model <p/id>","source":"session-model-restore"}` and exits 1 without `ready`. packages/coding-agent/src/main.ts:276
-- [ ] CLI-130 (P2) `negotiate_protocol {protocolVersion:2}` enables lossless chunking; other versions fail `Unsupported RPC protocol version: <v>`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2527
-- [ ] CLI-131 (P2) v2 frames over 1 MiB are sent as uninterrupted `rpc_chunk{chunkId,index,count,byteLength,data(base64)}` sequences (limit 64 MiB). packages/coding-agent/src/modes/rpc/rpc-frame.ts:1
-- [ ] CLI-132 (P2) v1 oversized responses become `success:false, error:"RPC response exceeded the transport limit"`; oversized events have strings/arrays elided; v2 over 64 MiB gives `rpc_frame_error` for events. docs/rpc.md:82
-- [ ] CLI-133 (P2) Oversized `agent_end` drops leading messages already sent in `message_end` and adds `messageCount`. packages/coding-agent/src/modes/rpc/rpc-frame.ts:1
+- [x] CLI-130 (P2) `negotiate_protocol {protocolVersion:2}` enables lossless chunking; other versions fail `Unsupported RPC protocol version: <v>`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2527
+- [x] CLI-131 (P2) v2 frames over 1 MiB are sent as uninterrupted `rpc_chunk{chunkId,index,count,byteLength,data(base64)}` sequences (limit 64 MiB). packages/coding-agent/src/modes/rpc/rpc-frame.ts:1
+- [x] CLI-132 (P2) v1 oversized responses become `success:false, error:"RPC response exceeded the transport limit"`; oversized events have strings/arrays elided; v2 over 64 MiB gives `rpc_frame_error` for events. docs/rpc.md:82
+- [x] CLI-133 (P2) Oversized `agent_end` drops leading messages already sent in `message_end` and adds `messageCount`. packages/coding-agent/src/modes/rpc/rpc-frame.ts:1
 - [ ] CLI-134 (P2) Backpressured output spills to private temp files (16 MiB each, 128 MiB total undelivered), merging consecutive delta updates; overflow or write failure disposes and exits 1; 30 s without a completed write at shutdown fails delivery. packages/coding-agent/src/modes/rpc/rpc-output.ts:1
 - [ ] CLI-135 (P2) Persistence errors emit `{"type":"notice","level":"error",message,"source":"session-persistence"}` plus a stderr line. docs/rpc.md:1945
 - [ ] CLI-136 (P2) Extension errors emit `{"type":"extension_error",extensionPath,event,error}`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2278
 
 ### RPC: prompting and queue
 
-- [ ] CLI-137 (P1) `prompt {message,images?,streamingBehavior?:"steer"|"followUp"}` answers once admitted (not when the run ends); local-only handling adds `data:{agentInvoked:false}`. docs/rpc.md:366
-- [ ] CLI-138 (P1) Every other accepted `prompt`/`abort_and_prompt` ends in exactly one `prompt_result {id,agentInvoked,status:"completed"|"aborted"|"error",error?,sessionSettled}` written after its response. packages/coding-agent/src/modes/rpc/rpc-prompt-results.ts:1
-- [ ] CLI-139 (P1) `prompt_result.error` is `{message,provider?,model?,httpStatus?,retryable,code?}` with `code:"cost_cap"` when the cost limit refused the request; a failed provider turn still has `success:true` and ends with `stopReason:"error"`. docs/rpc.md:390
-- [ ] CLI-140 (P1) `abort` stops the current turn, goal continuation and not-yet-admitted input. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2585
-- [ ] CLI-141 (P1) `steer` injects into the running turn, `follow_up` queues for after it (both take images). packages/coding-agent/src/modes/rpc/rpc-mode.ts:2558
-- [ ] CLI-142 (P2) A prompt during a self-started turn without `streamingBehavior` waits for it; during another client prompt without it fails. docs/rpc.md:1085
-- [ ] CLI-143 (P2) `session_settled` is emitted once per stretch of activity when no run, queue or background job can wake the session; `get_state.isSettled` uses the same predicate. packages/coding-agent/src/modes/rpc/rpc-session-settle.ts:1
-- [ ] CLI-144 (P2) `abort_and_prompt` aborts, then runs the new prompt. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2634
-- [ ] CLI-145 (P2) `remove_queued_message {message,queue:"steering"|"followUp"}` returns `{removed,images?,imagesDropped?}`, matching original submitted text then chip text; errors `message must be a string`, `queue must be "steering" or "followUp"`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2564
-- [ ] CLI-146 (P2) `promote_queued_message {message}` moves a follow-up to steering, returns `{promoted}`, starts a turn if idle. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2578
-- [ ] CLI-147 (P2) `abort_and_restore_queue` returns withdrawn `{steering:[{text,images?}],followUp:[…]}` oldest first, dropping images (`imagesDropped`) then entries (`truncated`) to fit; agent/extension messages are recorded in the transcript instead. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2593
-- [ ] CLI-148 (P2) `abort_and_deliver_queue` returns `{aborted}` (false when nothing streaming or queued); `resume` continues the conversation, failing `Nothing to resume`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2608
+- [x] CLI-137 (P1) `prompt {message,images?,streamingBehavior?:"steer"|"followUp"}` answers once admitted (not when the run ends); local-only handling adds `data:{agentInvoked:false}`. docs/rpc.md:366
+- [x] CLI-138 (P1) Every other accepted `prompt`/`abort_and_prompt` ends in exactly one `prompt_result {id,agentInvoked,status:"completed"|"aborted"|"error",error?,sessionSettled}` written after its response. packages/coding-agent/src/modes/rpc/rpc-prompt-results.ts:1
+- [x] CLI-139 (P1) `prompt_result.error` is `{message,provider?,model?,httpStatus?,retryable,code?}` with `code:"cost_cap"` when the cost limit refused the request; a failed provider turn still has `success:true` and ends with `stopReason:"error"`. docs/rpc.md:390
+- [x] CLI-140 (P1) `abort` stops the current turn, goal continuation and not-yet-admitted input. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2585
+- [x] CLI-141 (P1) `steer` injects into the running turn, `follow_up` queues for after it (both take images). packages/coding-agent/src/modes/rpc/rpc-mode.ts:2558
+- [x] CLI-142 (P2) A prompt during a self-started turn without `streamingBehavior` waits for it; during another client prompt without it fails. docs/rpc.md:1085
+- [x] CLI-143 (P2) `session_settled` is emitted once per stretch of activity when no run, queue or background job can wake the session; `get_state.isSettled` uses the same predicate. packages/coding-agent/src/modes/rpc/rpc-session-settle.ts:1
+- [x] CLI-144 (P2) `abort_and_prompt` aborts, then runs the new prompt. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2634
+- [x] CLI-145 (P2) `remove_queued_message {message,queue:"steering"|"followUp"}` returns `{removed,images?,imagesDropped?}`, matching original submitted text then chip text; errors `message must be a string`, `queue must be "steering" or "followUp"`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2564
+- [x] CLI-146 (P2) `promote_queued_message {message}` moves a follow-up to steering, returns `{promoted}`, starts a turn if idle. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2578
+- [x] CLI-147 (P2) `abort_and_restore_queue` returns withdrawn `{steering:[{text,images?}],followUp:[…]}` oldest first, dropping images (`imagesDropped`) then entries (`truncated`) to fit; agent/extension messages are recorded in the transcript instead. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2593
+- [x] CLI-148 (P2) `abort_and_deliver_queue` returns `{aborted}` (false when nothing streaming or queued); `resume` continues the conversation, failing `Nothing to resume`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2608
 - [ ] CLI-149 (P2) `set_steering_mode`/`set_follow_up_mode` (`all|one-at-a-time`, default one-at-a-time) and `set_interrupt_mode` (`immediate|wait`, default immediate) are session-only. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3189
 - [ ] CLI-150 (P2) Builtin slash commands sent as prompts run over RPC with `command_output`, `session_info_update` and `config_update` side frames. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2537
 - [ ] CLI-151 (P2) Prompting `/loop [prompt|off]` runs loop mode (re-sends after each yield; `reset` loop mode refused); changes emit `loop_updated {loop}` and end reasons a `notice` with `source:"loop"`. packages/coding-agent/src/modes/rpc/rpc-loop.ts:1
@@ -240,7 +240,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 ### RPC: sessions, history, bash
 
 - [ ] CLI-164 (P1) `new_session {parentSession?,sessionId?}` returns `{cancelled}`; a taken or malformed id fails and keeps the current session. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2678
-- [ ] CLI-165 (P1) `get_messages` returns all messages; `get_messages_page {cursor?,limit? (default 100, 1–256)}` returns `{messages,totalMessages,nextCursor?}` with codes `session_busy`, `stale_cursor`, about 768 KiB of content per page. packages/coding-agent/src/modes/rpc/rpc-messages.ts:1
+- [x] CLI-165 (P1) `get_messages` returns all messages; `get_messages_page {cursor?,limit? (default 100, 1–256)}` returns `{messages,totalMessages,nextCursor?}` with codes `session_busy`, `stale_cursor`, about 768 KiB of content per page. packages/coding-agent/src/modes/rpc/rpc-messages.ts:1
 - [ ] CLI-166 (P1) `bash {command,excludeFromContext?}` runs concurrently and answers when done (recorded in the transcript; excluded from context like `!!` when true, non-boolean rejected); `abort_bash` cancels. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3248
 - [ ] CLI-167 (P2) `switch_session {sessionPath|sessionId, provider?,modelId?}`: `Give sessionPath or sessionId, not both`, `sessionPath or sessionId is required`, `Session "<id>" not found`, `provider and modelId must be given together`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:1150
 - [ ] CLI-168 (P2) `open_session {sessionDir?,sessionId?,provider?,modelId?}` → `{cancelled,resumed,sessionId,sessionFile}`: newest session of the dir, else new; needs persistence (`open_session requires session persistence (omit --no-session)`). packages/coding-agent/src/modes/rpc/rpc-mode.ts:1065
@@ -253,24 +253,24 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 ### RPC: events
 
-- [ ] CLI-175 (P1) Every session event is forwarded; `message_start/update/end` carry a process-unique `messageId`. packages/coding-agent/src/modes/rpc/rpc-session-events.ts:1
-- [ ] CLI-176 (P2) `set_event_filter {events:string[]|null, messageUpdates?:"full"|"delta"}` filters session events only and echoes the selection; errors `events must be null or an array of non-empty event type strings`, `messageUpdates must be "full" or "delta"`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3049
-- [ ] CLI-177 (P2) Delta mode sends `{type,messageId,message:{role},assistantMessageEvent}` without `partial`, adding emptied `block` shells on `*_start`, `block` metadata on `*_end` and full `message` on restart. packages/coding-agent/src/modes/rpc/rpc-session-events.ts:1
+- [x] CLI-175 (P1) Every session event is forwarded; `message_start/update/end` carry a process-unique `messageId`. packages/coding-agent/src/modes/rpc/rpc-session-events.ts:1
+- [x] CLI-176 (P2) `set_event_filter {events:string[]|null, messageUpdates?:"full"|"delta"}` filters session events only and echoes the selection; errors `events must be null or an array of non-empty event type strings`, `messageUpdates must be "full" or "delta"`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3049
+- [x] CLI-177 (P2) Delta mode sends `{type,messageId,message:{role},assistantMessageEvent}` without `partial`, adding emptied `block` shells on `*_start`, `block` metadata on `*_end` and full `message` on restart. packages/coding-agent/src/modes/rpc/rpc-session-events.ts:1
 - [ ] CLI-178 (P2) `queue_update {steering,followUp,liveSteered}` is sent only when the queue snapshot changes. packages/coding-agent/src/session/agent-session-events.ts:130
 
 ### RPC: extension UI, host tools, host URIs
 
-- [ ] CLI-179 (P1) Dialogs are `extension_ui_request {id,method:select|confirm|input|editor|cancel…,timeout?}` answered by `extension_ui_response {id,value|confirmed|cancelled,timedOut?}`; unknown ids ignored. packages/coding-agent/src/modes/rpc/rpc-types.ts:1
+- [x] CLI-179 (P1) Dialogs are `extension_ui_request {id,method:select|confirm|input|editor|cancel…,timeout?}` answered by `extension_ui_response {id,value|confirmed|cancelled,timedOut?}`; unknown ids ignored. packages/coding-agent/src/modes/rpc/rpc-types.ts:1
 - [ ] CLI-180 (P2) `select` carries `options`, `optionDetails?`, `initialIndex?`, `selectionMarker?`, `checkedIndices?`, `markableCount?`, `approval?`, `toolCallId?`, `parentToolCallId?`; plan approval adds `planFilePath` with options `Approve and execute` / `Refine plan`. docs/rpc.md:1098
 - [ ] CLI-181 (P2) Presentation requests `notify`, `setStatus`, `setWidget`, `setTitle` (only with `PI_RPC_EMIT_TITLE=1`), `set_editor_text` are fire-and-forget; component/custom UI is unsupported (`getEditorText()` is empty). docs/rpc.md:1145
 - [ ] CLI-182 (P2) Timeout or abort emits `{method:"cancel",targetId}` and resolves select/input to undefined, confirm to false, ask to the recommended option. docs/rpc.md:1170
 - [ ] CLI-183 (P2) `set_ask_dialog {enabled}` opts into `ask` requests carrying all questions; answers must match order/ids (`Ask dialog response must carry <n> answers in question order` and per-answer errors). packages/coding-agent/src/modes/rpc/rpc-mode.ts:1319
 - [ ] CLI-184 (P2) In rpc-ui the `ask` tool and `ui.formDialog` send one `form {html,timeout?}` request answered with `data` by control name, validated (unknown fields, disabled options, required/min/max/pattern) or the call fails. packages/coding-agent/src/modes/rpc/rpc-mode.ts:1400
 - [ ] CLI-185 (P2) `--no-ui` runs extensions headless (`ctx.hasUI=false`, dialogs default, approvals fail closed); `rpc-ui` still serves tool UI; with another mode it fails `Error: --no-ui requires --mode rpc or --mode rpc-ui`. packages/coding-agent/src/main.ts:352
-- [ ] CLI-186 (P2) `set_host_tools {tools:[{name,label?,description,parameters,hidden?,loadMode?,readsSkillUris?}]}` → `{toolNames}`, replacing the set; names unique, not `mcp__`, not an existing tool; `Host tool at index N must provide a non-empty name` etc. packages/coding-agent/src/modes/rpc/rpc-mode.ts:1194
-- [ ] CLI-187 (P2) A host tool call emits `host_tool_call {id,toolCallId,toolName,arguments}`, accepts `host_tool_update` and `host_tool_result {result,isError?}`, and `host_tool_cancel {targetId}` on abort. packages/coding-agent/src/modes/rpc/host-tools.ts:1
-- [ ] CLI-188 (P2) `set_host_uri_schemes {schemes:[{scheme,description?,writable?,immutable?}]}` → `{schemes}`; lowercased, `[a-z][a-z0-9+.-]*`, built-ins rejected `Host URI scheme is reserved by OMP: <s>://`. packages/coding-agent/src/modes/rpc/host-uris.ts:1
-- [ ] CLI-189 (P2) Reads/writes of host schemes emit `host_uri_request {id,operation,url,content?}`, answered `host_uri_result {content?,contentType?,notes?,immutable?,isError?,error?}`; `edit` cannot target them; abort sends `host_uri_cancel`. packages/coding-agent/src/modes/rpc/host-uris.ts:1
+- [x] CLI-186 (P2) `set_host_tools {tools:[{name,label?,description,parameters,hidden?,loadMode?,readsSkillUris?}]}` → `{toolNames}`, replacing the set; names unique, not `mcp__`, not an existing tool; `Host tool at index N must provide a non-empty name` etc. packages/coding-agent/src/modes/rpc/rpc-mode.ts:1194
+- [x] CLI-187 (P2) A host tool call emits `host_tool_call {id,toolCallId,toolName,arguments}`, accepts `host_tool_update` and `host_tool_result {result,isError?}`, and `host_tool_cancel {targetId}` on abort. packages/coding-agent/src/modes/rpc/host-tools.ts:1
+- [x] CLI-188 (P2) `set_host_uri_schemes {schemes:[{scheme,description?,writable?,immutable?}]}` → `{schemes}`; lowercased, `[a-z][a-z0-9+.-]*`, built-ins rejected `Host URI scheme is reserved by OMP: <s>://`. packages/coding-agent/src/modes/rpc/host-uris.ts:1
+- [x] CLI-189 (P2) Reads/writes of host schemes emit `host_uri_request {id,operation,url,content?}`, answered `host_uri_result {content?,contentType?,notes?,immutable?,isError?,error?}`; `edit` cannot target them; abort sends `host_uri_cancel`. packages/coding-agent/src/modes/rpc/host-uris.ts:1
 
 ### RPC: login, subagents, btw, voice, prediction
 
