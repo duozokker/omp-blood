@@ -1,0 +1,224 @@
+/// The one thing the tools remember between calls: the shell of each session and every command that still runs.
+namespace omp.shell
+
+/// A session's shell. Its state lies in a folder only this user can read, because exported variables may hold keys.
+priv struct Shell {
+    key: str
+    folder: str
+    /// The command that holds it.
+    holder: u64 = 0
+}
+
+/// A command and the thread that attends it.
+priv linear struct Tracked {
+    number: u64
+    run: std.sync.Shared<std.sync.Mutex<Run>>
+    thread: std.sys.Thread<()>
+}
+
+pub linear struct Desk {
+    /// omp's own environment.
+    priv env: Vec<str>
+    /// Made with the first command.
+    priv folder: str
+    priv shells: Vec<Shell>
+    priv runs: Vec<Tracked>
+    priv next: u64
+    priv jobs: Vec<Job>
+    /// Names jobs had; none is given twice.
+    priv names: Vec<str>
+}
+
+pub shareable service Shells { fn desk() -> std.sync.Shared<std.sync.Mutex<Desk>>; }
+
+/// `env` is omp's own environment, from [[omp.shell.read_env]]. When the layer ends, so does every command.
+pub layer Shells.Live(env: Vec<str>): Shells needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = open_desk(env)
+    defer let_go_desk(move desk)
+
+    fn desk() -> std.sync.Shared<std.sync.Mutex<Desk>> { std.sync.Shared.share(desk) }
+}
+
+priv fn open_desk(env: Vec<str>) -> std.sync.Shared<std.sync.Mutex<Desk>> {
+    std.sync.Shared.new_mutex(Desk { env: env.clone(), folder: "", shells: [], runs: Vec.new_linear<Tracked>(), next: 1, jobs: [], names: [] })
+}
+
+/// Works on the desk while everyone else waits. Keep `f` short.
+priv fn at_desk<R: ?Discard>(f: (mut Desk) -> R) -> R needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let desk = Shells.desk()
+    defer let_go_desk(move desk)
+    std.sync.Shared.with_mutex(desk, f)
+}
+
+/// The last one to let go closes it.
+priv fn let_go_desk(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    std.sync.Shared.release_mutex_with(move desk, |move d| close_desk(move d))
+}
+
+/// Ends every command and removes the folder.
+priv fn close_desk(move d: Desk) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Desk { runs, folder, .. } = move d
+    for t in runs.view_linear() { std.sync.Shared.with_mutex(t.run) { mut r => r.cancel() } }
+    runs.drain_with(|move t| forget(move t))
+    if !folder.is_empty() { std.sys.Fs.remove_tree(folder) ?? () }
+}
+
+priv fn forget(move t: Tracked) {
+    let Tracked { number: _, run, thread } = move t
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move run)
+}
+
+/// Works on one command's record. `.None` when it is forgotten.
+pub fn with_run<R>(number: u64, f: (mut Run) -> R) -> Option<R> needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let found: Option<std.sync.Shared<std.sync.Mutex<Run>>> = at_desk { mut d =>
+        for t in d.runs.view_linear() { if t.number == number { return .Some(std.sync.Shared.share(t.run)) } }
+        .None
+    }
+    match move found {
+        .None => .None,
+        .Some(run) => {
+            defer std.sync.Shared.release_mutex(move run)
+            .Some(std.sync.Shared.with_mutex(run, f))
+        },
+    }
+}
+
+/// The numbers of all commands that are remembered, oldest first.
+pub fn run_numbers() -> Vec<u64> needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    at_desk { mut d =>
+        let out: Vec<u64> = []
+        for t in d.runs.view_linear() { out.push(t.number) }
+        out
+    }
+}
+
+/// Drops the record of a command that is over.
+pub fn forget_run(number: u64) needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !(with_run(number, { mut r => r.over }) ?? false) { return }
+    let gone = Vec.new_linear<Tracked>()
+    at_desk { mut d =>
+        let rest = Vec.new_linear<Tracked>()
+        while (try d.runs.pop_linear()) is .Ok(t) { if t.number == number { gone.push_linear(move t) } else { rest.push_linear(move t) } }
+        while (try rest.pop_linear()) is .Ok(t) { d.runs.push_linear(move t) }
+        rest.drain_with(|move t| forget(move t))
+    }
+    gone.drain_with(|move t| forget(move t))
+}
+
+/// What to run.
+pub struct Order {
+    pub command: str
+    /// An existing folder.
+    pub cwd: str
+    /// The session or subagent. Commands of one owner share a shell.
+    pub owner: str
+    /// Set for this command only, over the standing environment.
+    pub env: Vec<str> = []
+    /// `.None`: it may take forever.
+    pub timeout_ms: Option<u64> = .None
+    /// Whether that counts for what the command leaves running, too.
+    pub whole_timeout: bool = false
+    /// A person's own `!` command keeps their locale.
+    pub own_locale: bool = false
+}
+
+pub struct Started {
+    pub number: u64
+    /// The session's shell was busy: this command began with its state but leaves none.
+    pub forked: bool
+}
+
+/// Starts a command in its owner's shell. Watch it with [[omp.shell.with_run]].
+pub fn start_run(order: Order) -> Started
+    needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { std.sys.IoError }
+{
+    let base = at_desk { mut d => d.env.clone() }
+    let fixed = command_env(base, order.own_locale)
+    overlay_env(mut fixed, order.env)
+    let shell = open_shell(order.owner, fixed, base)?
+    let number = at_desk { mut d =>
+        d.next = d.next + 1
+        d.next - 1
+    }
+    let keeps = take_shell(order.owner, number)
+    let folder = shell.folder.clone()
+    std.sys.Fs.write("$folder/command.$number", std.bytes.of_str(order.command))?
+    let cmd = std.sys.command(shell_path(base))
+    cmd.args = ["--norc", "--noprofile", "-c", PROGRAM.clone(), "bash", "$folder/prelude", folder.clone(), "$number", if keeps { "1" } else { "0" }]
+    cmd.cwd = order.cwd.clone()
+    // After the first command the state holds the whole environment, without what was unset.
+    let env: Vec<str> = if (std.sys.Fs.exists("$folder/state") ?? false) { [] } else { base }
+    overlay_env(mut env, fixed)
+    cmd.env = .Some(env)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true
+    })?
+    let run = Run {
+        number, command: order.command.clone(), cwd: order.cwd.clone(), owner: order.owner.clone(), started_ms: wall_ms()
+        output: Output.new(), report: std.bytes.Bytes.new(), pid: child.pid().to_u64(), deadline_ms: order.timeout_ms, whole_deadline: order.whole_timeout, keeps
+    }
+    let shared = std.sync.Shared.new_mutex(move run)
+    let work = Work { run: std.sync.Shared.share(shared), child: move child, folder }
+    match std.sys.Thread.spawn(move work, std.sys.Thread.Options { name: .Some("omp-shell") }, { move w => attend(move w) }) {
+        .Ok(thread) => {
+            let desk = Shells.desk()
+            defer let_go_desk(move desk)
+            std.sync.Shared.with_mutex(desk) { mut d => d.runs.push_linear(Tracked { number, run: move shared, thread: move thread }) }
+        },
+        .Err(std.sys.Thread.SpawnError { arg, error }) => {
+            let Work { run, child, folder: _ } = move arg
+            child.abort()
+            std.sync.Shared.release_mutex(move run)
+            std.sync.Shared.release_mutex(move shared)
+            fail error
+        },
+    }
+    Started { number, forked: !keeps }
+}
+
+priv fn shell_path(env: Vec<str>) -> str {
+    let own = env_value(env, "SHELL") ?? ""
+    if own.ends_with("/bash") { own } else { "bash" }
+}
+
+/// The shell of `owner`, made when it has none yet.
+priv fn open_shell(owner: str, fixed: Vec<str>, env: Vec<str>) -> Shell
+    needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError }
+{
+    let known: Option<Shell> = at_desk { mut d =>
+        for s in d.shells { if s.key == owner { return .Some(s.clone()) } }
+        .None
+    }
+    if known is .Some(s) { return s }
+    let top = at_desk { mut d => d.folder.clone() }
+    if top.is_empty() {
+        let mark = ""
+        for b in std.sys.Random.bytes(8) ?? [] { mark.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+        top = std.path.join(env_value(env, "TMPDIR") ?? "/tmp", "omp-shell-$mark")
+        std.sys.Fs.create_dir_mode(top, 0o700)?
+        at_desk { mut d => d.folder = top.clone() }
+    }
+    let count = at_desk { mut d => d.shells.len() }
+    let shell = Shell { key: owner.clone(), folder: "$top/$count" }
+    std.sys.Fs.create_dir_mode(shell.folder, 0o700)?
+    std.sys.Fs.write("${shell.folder}/prelude", std.bytes.of_str(prelude(fixed)))?
+    at_desk { mut d => d.shells.push(shell.clone()) }
+    shell
+}
+
+/// Makes command `number` the holder of its owner's shell, unless another one still runs in it.
+priv fn take_shell(owner: str, number: u64) -> bool needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let holder = at_desk { mut d =>
+        for s in d.shells { if s.key == owner { return s.holder } }
+        0
+    }
+    if holder != 0 && !(with_run(holder, { mut r => r.settled }) ?? true) { return false }
+    at_desk { mut d =>
+        for i in 0..d.shells.len() { if d.shells[i].key == owner && d.shells[i].holder == holder {
+            d.shells[i].holder = number
+            return true
+        } }
+        false
+    }
+}
