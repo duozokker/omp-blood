@@ -21,6 +21,7 @@ Settled by the orchestrator so that no worker has to guess. Reopen one only with
 | D15 | Error texts | Upstream's words. Own words only where upstream shows a JavaScript stack or a Bun message. |
 | D16 | Concurrency inside a turn | Never `fork` a block that calls services inside a turn; use `omp.core.beside`. |
 | D17 | HTML export viewer | The exported page loads the viewer script from the same hosted address as upstream; the port ships no copy of its own. |
+| D18 | Token counts | A slice of its own (`packages/util/tokens*`) ports upstream's tokenizers. Until it is there everybody calls one function, `omp.core.token_estimate`, which counts bytes / 4 as upstream does for an unknown encoding; nobody writes a second estimate. |
 
 ## Packages
 

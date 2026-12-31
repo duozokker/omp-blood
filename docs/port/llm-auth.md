@@ -433,3 +433,27 @@ A port must first get right: the provider policy files read verbatim, the `agent
 - [ ] AUTH-334 (P2) Changing broker settings swaps the credential store live (`Auth credential store switched after broker settings change`); failure keeps the current one with `Auth broker change not applied; keeping the current credential store` packages/coding-agent/src/session/auth-broker-config.ts:228
 - [ ] AUTH-335 (P2) Non-interactive startup retries an unreachable broker printing `Waiting for auth broker at <url> (<msg>); retrying for up to <n>s...` packages/coding-agent/src/session/auth-broker-config.ts:353
 - [ ] AUTH-336 (P2) An unreachable broker is a startup error that states it will not fall back to local credentials and names `omp auth-broker serve` and `omp config reset auth.broker.url`/`auth.broker.token` packages/coding-agent/src/session/auth-broker-config.ts:437
+
+### CLI: token
+
+- [ ] AUTH-337 (P2) `omp token <provider>` prints the resolved access token or key; --raw skips unpacking nested JSON credentials; --force-refresh refreshes first packages/coding-agent/src/commands/token.ts:66
+- [ ] AUTH-338 (P3) `omp token <p> --list` prints accounts as `N. email (org)` (else `credential #id`); --account N picks one, else `Invalid --account N. Provider \"p\" has K OAuth account(s) (1-K).`; none: `No OAuth accounts found for provider \"p\".` packages/coding-agent/src/commands/token.ts:92
+- [ ] AUTH-339 (P3) `omp token` handles managed MCP OAuth ids and refuses ones of another profile (`Managed MCP credential … belongs to profile …`) packages/coding-agent/src/commands/token.ts:92
+
+### Judgment (decision models)
+
+- [ ] AUTH-340 (P2) A judgment request is {state (string/object/array), questions map, images?}; question types choice {instructions, criteria label→description}, noul {true/false criteria}, score (2+ ordered levels), box {image index} packages/ai/src/judgment/types.ts:1
+- [ ] AUTH-341 (P2) Answers are choice {choice, probabilities, confidence}, noul {noul 0..1}, score {score, probabilities, confidence} or box {top,bottom,left,right, confidence}, plus usage and optional gatewayRoute packages/ai/src/judgment/types.ts:1
+- [ ] AUTH-342 (P2) Native wires by model api: typesafe POST /v1/systemone, openrouter-decisions, workers-ai, openai-decisions /decisions, google-decisions (x-goog-api-key), liquid, nace, ollama, subq, stencil; defaults jev-latest, TYPESAFE_BASE_URL and TYPESAFE_DEFAULT_MODEL override packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-343 (P2) Native calls use 10s timeout and 3 attempts with 500ms doubling backoff (cap 5s, honoring Retry-After) on network, 408, 429, 5xx, but not on gateway `upstream_credentials_exhausted` 502; errors read `<provider/model> API error (status): body` packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-344 (P2) Auth failures go through the shared credential retry policy, so judgment keys rotate like chat keys packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-345 (P2) Secrets in state are redacted before sending packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-346 (P2) Requests over a model's question cap are chunked, 4 in parallel; a failed chunk aborts the rest and reports partial usage packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-347 (P2) Missing, wrong-type, refused or out-of-range answers fail the call (`refused to answer question \"x\"`, `missing a \"t\" answer`, `malformed judgment response`) while still reporting billed usage packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-348 (P2) Without a native judge, a chat model answers via templated prompt (max 4096 tokens, temperature 0, reasoning off), up to 2 re-asks using a forced `submit_judgment` tool packages/ai/src/judgment/chat.ts:1
+- [ ] AUTH-349 (P2) Text replies parse as first matching option label, yes/true vs no/false by first position, first in-range level integer; multi-question replies are `id: answer` lines; state is rendered as XML-ish tags with YAML, guarded as untrusted data packages/ai/src/judgment/text.ts:1
+- [ ] AUTH-350 (P3) Images are validated per wire and model (count, mime, bytes, total bytes, pixels, side, 32x32 patches) with exact limit messages; unsupported backends say `does not support image inputs`; box questions need a valid image index packages/ai/src/judgment/native.ts:1
+- [ ] AUTH-351 (P3) typesafe image input needs opt-in and header TypeSafe-Danger-Zone-Images: true and sends images as named assets; unreferenced assets are rejected packages/ai/src/judgment/systemone.ts:1
+- [ ] AUTH-352 (P3) Ids not matching [A-Za-z0-9_-]{1,64} are remapped to portable keys and back for wires that require it packages/ai/src/judgment/systemone.ts:1
+- [ ] AUTH-353 (P3) Workers AI takes the account id from the credential or CLOUDFLARE_ACCOUNT_ID, else errors telling to log in again packages/ai/src/judgment/systemone.ts:1
+- [ ] AUTH-354 (P3) Each judgment attempt in callers is bounded by judgment.attemptTimeoutMs (3000) packages/coding-agent/src/config/model-settings.ts:216

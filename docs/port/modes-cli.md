@@ -477,3 +477,44 @@ The `omp` program routes argv through a lazy command table (`launch` is the defa
 - [ ] CLI-370 (P2) Daemon modules: agents, blob, disasm, infer, judgment, lsp, mcp, mutex, perf, predict, provider-slots, session-leases, speech, transcripts, each a versioned kind serving clients over tunnels or calls. packages/coding-agent/src/daemon/modules/index.ts:1
 - [ ] CLI-371 (P2) Supervised background processes started by the agent run as daemon units, visible to `omp ps` and `/ps` across sessions, with logs, stop signals, send-input and PTY support. packages/coding-agent/src/launch/services.ts:1
 - [ ] CLI-372 (P3) Captured process output is rendered through a terminal line model (carriage returns, cursor moves, escapes) before it is shown or matched. packages/coding-agent/src/launch/terminal-output.ts:1
+
+### SDK: createAgentSession
+
+- [ ] CLI-373 (P1) `createAgentSession(options)` needs no input: omitted values are discovered (cwd, `~/.omp/agent`, auth store, model registry with `models.yml` and background refresh, settings cloned per cwd, a file-backed session, skills, rules, context files, templates, slash commands, extensions, built-in tools, MCP and LSP). packages/coding-agent/src/sdk.ts:2194
+- [ ] CLI-374 (P1) It returns `session`, `extensionsResult`, `setToolUIContext`, `mcpManager?`, `modelFallbackMessage?`, `lspServers?` (name, status `connecting|ready|error|available`, fileTypes, error), `startBackgroundModelDiscovery?`, `eventBus`, `subagentEventBus?`. packages/coding-agent/src/sdk.ts:1318
+- [ ] CLI-375 (P1) Without an explicit model: the resumed session's model if usable, else `modelRoles.default`, else the first authenticated provider default; a failed restore sets `modelFallbackMessage`. Construction succeeds without any model; prompting fails. docs/sdk.md:180
+- [ ] CLI-376 (P1) `session.prompt(text, options)` expands slash commands and templates; while streaming it queues as `steer` or `followUp`; a turn the agent started itself is waited out; a second client prompt in flight is rejected; idle validates model and key and starts a turn. docs/sdk.md:240
+- [ ] CLI-377 (P1) `agent_end` fires once per run when nothing can resume it; a model loop that stops while the run goes on emits `agent_pause{messages,yielded,awaiting}`; RPC, JSON, collab and extensions keep per-loop `agent_end` with `isTerminal:false`/`willContinue`. docs/sdk.md:225
+- [ ] CLI-378 (P2) Messages can be delivered `steer`, `followUp` or `aside` (next step boundary; ends a running interruptible wait; starts a turn when idle). docs/sdk.md:255
+- [ ] CLI-379 (P2) `restrictToolNames` turns `toolNames` into an allowlist and disables ambient MCP, extensions, custom commands and LSP; `requireYieldTool`, `outputSchema`, `outputSchemaMode`, `taskDepth` and `parentTaskPrefix` shape subagent sessions. docs/sdk.md:330
+- [ ] CLI-380 (P2) Idle recap and idle compaction run only after the owner calls `enableIdleMaintenance`; the TUI does, SDK, RPC and print sessions do not. docs/sdk.md:265
+- [ ] CLI-381 (P1) `dispose()` is idempotent: emits `session_shutdown` once, aborts turn, retries and compaction, tears down jobs, kernels, browser, MCP and memory with bounded waits, flushes and closes the session file, drops an empty moved session. docs/sdk.md:280
+- [ ] CLI-382 (P2) `hasUI` defaults false; `interactivePrompts` (default `hasUI`) enables `ask` without UI startup work. docs/sdk.md:360
+- [ ] CLI-383 (P2) Startup warms the model API origin with a credential-less HEAD (first-party endpoints only, at most every 30 s per origin); LSP servers are warmed only for a UI session with `lsp.lazy=false` (default true), else reported `available`. docs/sdk.md:420
+- [ ] CLI-384 (P3) A supplied `modelRegistry` must use the supplied `authStorage`; several top-level sessions in one process need private `AgentRegistry` instances; newest session drives process-wide settings effects. docs/sdk.md:170
+
+### Exit codes and signals
+
+- [ ] CLI-385 (P1) Exit 0 is success; 1 is a runtime failure (provider error, failed command, unexpected error `Error: <message>`). packages/coding-agent/src/cli.ts:600
+- [ ] CLI-386 (P1) Exit 2 is a usage error: unknown or invalid flag, bad command usage, or interactive mode without a TTY (`Error: interactive mode requires a terminal, but stdin is not a TTY.` plus `Pass a prompt (`omp -p "…"`), pipe one on stdin, or use `--mode rpc`.`). packages/coding-agent/src/main.ts:355
+- [ ] CLI-387 (P2) Print mode exits 3 when the cost cap stops the run; an `--output-schema` run that ends without a result exits 4. packages/coding-agent/src/modes/print-mode.ts:88
+- [ ] CLI-388 (P1) SIGINT runs cleanup and exits 130, SIGTERM exits 143 printing `[Stopped by SIGTERM]`, SIGHUP exits 129 printing `[Stopped by SIGHUP]`; long-running services (broker, gateway, daemon) exit 0 on SIGINT/SIGTERM. packages/utils/src/postmortem.ts:820
+- [ ] CLI-389 (P2) After a fatal error, SIGTERM or SIGHUP the program prints a ready-to-run resume command for the interrupted session. packages/utils/src/postmortem.ts:145
+- [ ] CLI-390 (P2) Uncaught errors and unhandled rejections run cleanup within a deadline, report `Fatal Error`/`Uncaught Exception` and exit 1; broken IPC pipes and already-closed sockets are ignored. packages/utils/src/postmortem.ts:750
+- [ ] CLI-391 (P3) SIGUSR1 opens the inspector once; SIGUSR2 runs the debug handler used by `omp debug`. packages/utils/src/postmortem.ts:828
+- [ ] CLI-392 (P3) A too-old runtime fails at start with `error: Bun runtime must be >= <v>` (no equivalent is needed in a native binary; recorded as upstream behaviour). packages/coding-agent/src/cli.ts:77
+
+### Environment variables
+
+- [ ] CLI-393 (P1) Model roles `smol`, `slow`, `plan` can be overridden per run with `PI_SMOL_MODEL`, `PI_SLOW_MODEL`, `PI_PLAN_MODEL` (CLI flags win). docs/environment-variables.md:525
+- [ ] CLI-394 (P1) Provider keys and tokens are read from the documented variables (`ANTHROPIC_API_KEY`, `ANTHROPIC_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` and the other provider names in section 1), after stored credentials per the auth order. docs/environment-variables.md:33
+- [ ] CLI-395 (P2) `PI_CODING_AGENT_SESSION_DIR` sets the initial session directory; `PI_CONFIG_FILES` is a `:`-separated list of settings overlays loaded before `--config`. docs/environment-variables.md:639
+- [ ] CLI-396 (P2) `PI_NO_TITLE` disables automatic titles; `OMP_SKIP_SETUP` (not `0|false|no`) skips setup scenes; `PI_RPC_EMIT_TITLE` enables title events in RPC. docs/environment-variables.md:525
+- [ ] CLI-397 (P2) `PI_PY`/`PI_JS` override the eval languages; `PI_PYTHON_SKIP_CHECK`, `PI_PYTHON_IPC_TRACE`, `VIRTUAL_ENV`, `CONDA_PREFIX` steer the Python kernel. docs/environment-variables.md:508
+- [ ] CLI-398 (P2) Shell tool: `CI=true` is injected unless `PI_BASH_NO_CI`; `PI_BASH_NO_LOGIN` drops login mode; `PI_SHELL_PREFIX` prefixes commands (`CLAUDE_*` aliases accepted); `VISUAL` then `EDITOR` is the external editor. docs/environment-variables.md:663
+- [ ] CLI-399 (P1) Commands run for a session get `PI_SESSION_ID`, `PI_SESSION_FILE` (empty when not persisted) and, for bash calls, `PI_TOOL_CALL_ID`. docs/environment-variables.md:680
+- [ ] CLI-400 (P2) `PI_STREAM_FIRST_EVENT_TIMEOUT_MS`, `PI_STREAM_IDLE_TIMEOUT_MS` and the `PI_OPENAI_STREAM_*` variants override stream timeouts (`0` disables); `PI_CACHE_RETENTION` is `long|short|none`. docs/environment-variables.md:397
+- [ ] CLI-401 (P2) `OMP_MCP_TIMEOUT_MS` (30000), `OMP_MCP_STARTUP_TIMEOUT_MS` (250), `OMP_MCP_REQUIRE_READY=1` control MCP waits; `PI_NO_PTY=1` disables PTY bash; `PI_DISABLE_UUTILS_BUILTINS`, `PI_DISABLE_WARM_PYTHON`, `PI_DISABLE_LSPMUX`. docs/environment-variables.md:525
+- [ ] CLI-402 (P2) `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` and `NODE_EXTRA_CA_CERTS` apply to outbound requests; `PI_REQUEST_COMPRESSION=0|false|no|off` sends bodies uncompressed. docs/environment-variables.md:171
+- [ ] CLI-403 (P3) Every other documented variable (task output limits, edit and intent overrides, Codex websocket tuning, Hindsight, browser relay, spotlight experiment, TUI flags, OpenTelemetry `OTEL_*`) is honoured with its documented default, boolean parsing and precedence over settings. docs/environment-variables.md:1
+- [ ] CLI-404 (P3) `PI_TIMING` prints timing spans to stderr and `PI_DEBUG_STARTUP` streams `[startup] <phase>:start|done` markers. docs/environment-variables.md:525
