@@ -1,0 +1,117 @@
+/// What some providers do besides their declared requests: reading who signed in, trading the token for a key.
+namespace omp.auth
+
+/// The versions upstream presents to Anthropic.
+priv const AXIOS_VERSION: str = "1.15.2"
+
+priv fn claude_code_version() -> str needs { std.sys.Env } { env("PI_AI_CLAUDE_CODE_VERSION") ?? "2.1.336" }
+
+/// Runs the hook a rule names after a login (`is_login`) or a refresh. `raw` is the token answer, `before` the stored login.
+priv fn after_grant(hook: str, login: std.json.Value, raw: std.json.Value, is_login: bool, before: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Clock, http.Client } fails { AuthError }
+{
+    match hook {
+        "" | "gitlab-duo-clear-cache" => login.clone(),
+        // Stored without its identity, as upstream does when Devin does not tell it.
+        "devin-identity" => login.clone(),
+        "openai-codex-profile" => codex_profile(login, raw, is_login, before)?,
+        "anthropic-identity" => anthropic_identity(login, is_login),
+        "zai-project-token" => {
+            let business = zai_business_token(omp.core.text_or(login, "access", ""))?
+            zai_project_token(login, business)?
+        },
+        "muse-code-key" => muse_key(login)?,
+        other => fail AuthError.of("auth rules reference unknown after-exchange hook \"$other\""),
+    }
+}
+
+/// Account, address and plan of a ChatGPT login stand in its tokens.
+priv fn codex_profile(login: std.json.Value, raw: std.json.Value, is_login: bool, before: std.json.Value) -> std.json.Value fails { AuthError } {
+    let own = jwt_claims(omp.core.text_or(login, "access", ""))
+    let other = jwt_claims(omp.core.text_or(raw, "id_token", ""))
+    let account = claim_of(own, other, "https://api.openai.com/auth", "chatgpt_account_id")
+    let email = std.text.ascii_lower_str(claim_of(own, other, "https://api.openai.com/profile", "email"))
+    let plan = std.text.ascii_lower_str(claim_of(own, other, "https://api.openai.com/auth", "chatgpt_plan_type"))
+    if is_login && account.is_empty() && email.is_empty() { fail AuthError.of("Failed to extract account identity from token") }
+    if account.is_empty() { account = omp.core.text_or(before, "accountId", "") }
+    if email.is_empty() { email = omp.core.text_or(before, "email", "") }
+    let org = if is_login { account.clone() } else { omp.core.text_or(before, "orgId", "") }
+    let org_name = if is_login { plan } else { omp.core.text_or(before, "orgName", "") }
+    with_texts(login, [("accountId", account), ("email", email), ("orgId", org), ("orgName", org_name)])
+}
+
+priv fn claim_of(first: std.json.Value, second: std.json.Value, outer: str, key: str) -> str {
+    let a = claim_in(first, outer, key)
+    if a.is_empty() { claim_in(second, outer, key) } else { a }
+}
+
+/// Sets the fields that have a text.
+priv fn with_texts(login: std.json.Value, fields: Vec<(str, str)>) -> std.json.Value {
+    let set: Vec<(str, std.json.Value)> = []
+    for (k, v) in fields { if !v.is_empty() { set.push((k.clone(), .Str(v.clone()))) } }
+    with_fields(login, set)
+}
+
+/// The organization is taken at login only: changing it later would make the stored login another account.
+priv fn anthropic_identity(login: std.json.Value, is_login: bool) -> std.json.Value needs { std.sys.Env, http.Client } {
+    if has_text(login, "accountId") && has_text(login, "email") && (!is_login || has_text(login, "orgId")) { return login.clone() }
+    let headers: Vec<(str, str)> = [
+        ("Accept", "application/json, text/plain, */*"), bearer(omp.core.text_or(login, "access", "")), ("Content-Type", "application/json"),
+        ("User-Agent", "claude-code/${claude_code_version()}"), ("anthropic-beta", "oauth-2025-04-20"),
+    ]
+    let url = "https://api.anthropic.com/api/claude_cli/bootstrap?entrypoint=cli&model=claude-opus-4-8"
+    let .Ok(a) = try call(.Get, url, headers, .None) else { return login.clone() }
+    let .Some(who) = omp.core.at(a.body, "oauth_account") else { return login.clone() }
+    if !is_good(a) { return login.clone() }
+    let found: Vec<(str, str)> = []
+    for (key, from, only_login) in [("accountId", "account_uuid", false), ("email", "account_email", false), ("orgId", "organization_uuid", true), ("orgName", "organization_name", true)] {
+        if !has_text(login, key) && (is_login || !only_login) { found.push((key.clone(), omp.core.text_or(who, from, ""))) }
+    }
+    with_texts(login, found)
+}
+
+/// Where xAI trades tokens, from its published settings. It gets every refresh token, so only HTTPS on x.ai will do.
+priv fn xai_token_endpoint() -> str needs { http.Client } fails { AuthError } {
+    let a = match move (try call(.Get, "https://auth.x.ai/.well-known/openid-configuration", [("Accept", "application/json")], .None, 15_000)) {
+        .Ok(a) => move a,
+        .Err(e) => fail AuthError { message: "xAI OIDC discovery failed: ${e.message}", code: e.code.clone() },
+    }
+    if a.status != 200 { fail AuthError { message: "xAI OIDC discovery returned status ${a.status}.", status: a.status } }
+    if !a.body.is_object() { fail AuthError.of("xAI OIDC discovery response was not a JSON object.") }
+    let url = omp.core.text_or(a.body, "token_endpoint", "").trim()
+    if url.is_empty() { fail AuthError.of("xAI OIDC discovery response was missing token_endpoint.") }
+    let host = std.text.ascii_lower_str((http.parse_url(url) ?? fail AuthError.of("Invalid xAI token_endpoint: $url")).host)
+    if !url.starts_with("https://") || !(host == "x.ai" || host.ends_with(".x.ai")) { fail AuthError.of("Invalid xAI token_endpoint: $url") }
+    url
+}
+
+/// Trades the sign-in of a Muse subscription for its model key. A login that already carries one keeps it: the endpoint is rate-limited.
+priv fn muse_key(login: std.json.Value) -> std.json.Value needs { http.Client } fails { AuthError } {
+    let access = omp.core.text_or(login, "access", "")
+    let kept = std.json.Value.parse(access) ?? .Null
+    if !omp.core.text_or(kept, "apiKey", "").trim().is_empty() && !omp.core.text_or(kept, "oauthAccessToken", "").trim().is_empty() { return login.clone() }
+    let ask = omp.core.Obj.new()
+    ask.flag("onboard", true)
+    let a = call(.Post, "https://api.meta.ai/muse-code/key", [("Accept", "application/json"), bearer(access), ("x-api-version", "1.0.0")], .Json { value: omp.core.Obj.done(move ask) }, 20_000)?
+    if !is_good(a) { fail AuthError { message: "Muse Code key exchange failed: ${a.status} ${omp.core.clip(a.text, 500)}".trim(), status: a.status } }
+    if !a.body.is_object() { fail AuthError.of("Muse Code key exchange returned invalid JSON") }
+    if omp.core.flag_at(a.body, "is_subs_active") == .Some(false) { fail AuthError { message: "invalid_grant: Muse Code subscription is inactive", status: 403 } }
+    let key = omp.core.text_or(a.body, "api_key", "").trim()
+    if key.is_empty() {
+        let url = omp.core.text_or(a.body, "action_url", "").trim()
+        if url.is_empty() { url = omp.core.text_or(a.body, "require_payment_action_url", "").trim() }
+        if !url.is_empty() { fail AuthError.of("Muse Code subscription is required: $url") }
+        if omp.core.flag_at(a.body, "require_payment") == .Some(true) { fail AuthError.of("Muse Code subscription is required") }
+        fail AuthError.of("Muse Code key response is missing api_key")
+    }
+    let email = std.text.ascii_lower_str(omp.core.text_or(a.body, "user_email", "").trim())
+    let user = omp.core.text_or(a.body, "user_id", "").trim()
+    if user.is_empty() { user = email.clone() }
+    if user.is_empty() { fail AuthError.of("Muse Code key response is missing a stable account identity") }
+    let both = omp.core.Obj.new()
+    both.text("oauthAccessToken", access)
+    both.text("apiKey", key)
+    with_texts(login, [("access", omp.core.Obj.encode(move both)), ("accountId", user), ("email", email)])
+}
+
+priv fn has_text(v: std.json.Value, key: str) -> bool { !omp.core.text_or(v, key, "").is_empty() }
