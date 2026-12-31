@@ -65,31 +65,46 @@ const settings: Record<string, any> = {
 	low: { reasoning: "low", maxTokens: 2000, cacheRetention: "long", stopSequences: ["a", "b", "c", "d", "e"] },
 	off: { disableReasoning: true, temperature: 0.5, cacheRetention: "none", maxTokens: 100 },
 	forced: { reasoning: "medium", toolChoice: { type: "tool", name: "read" }, hideThinkingSummary: true },
-	none: { toolChoice: "none", serviceTier: "priority", sessionId: "s-1" },
-	budget: { reasoning: "high", thinkingBudgets: { high: 3000 }, maxTokens: 500, fallbacks: [{ model: "claude-opus-4-5", output_config: { effort: "low" } }], taskBudget: { type: "tokens", total: 50000 }, betas: ["my-beta"] },
+	none: { toolChoice: "none", serviceTier: "priority"},
+	budget: { reasoning: "high", thinkingBudgets: { high: 3000 }, maxTokens: 500, fallbacks: [{ model: "claude-opus-4-5", output_config: { effort: "low" } }], taskBudget: { type: "tokens", total: 50000 } },
 };
 
+async function plain(body: any, encoding?: string): Promise<string> {
+	if (typeof body === "string") return body;
+	const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+	return new TextDecoder().decode(encoding === "gzip" ? Bun.gunzipSync(bytes) : encoding === "zstd" ? Bun.zstdDecompressSync(bytes) : bytes);
+}
 async function caught(model: any, messages: any[], options: any, withTools: boolean) {
 	let seen: any;
 	const context: any = { systemPrompt: ["You are helpful.", "<project-context>\nx"], messages, ...(withTools && { tools }) };
 	const fetch = async (url: any, init: any) => {
 		const headers = Object.fromEntries(new Headers(init?.headers ?? url.headers));
-		seen ??= { url: String(url.url ?? url), headers, body: JSON.parse(typeof init?.body === "string" ? init.body : new TextDecoder().decode(init.body)) };
+		seen ??= { url: String(url.url ?? url), headers, body: JSON.parse(await plain(init.body, headers["content-encoding"])) };
 		return new Response('{"type":"error","error":{"type":"invalid_request_error","message":"stop"}}', { status: 400, headers: { "content-type": "application/json" } });
 	};
-	const answer = await streamSimple(model, context, { apiKey: "test-key", ...options, fetch } as any).result();
-	return seen ?? { error: answer.errorMessage };
+	const stop = new AbortController();
+	let running: Promise<any>;
+	try {
+		running = streamSimple(model, context, { apiKey: "test-key", sessionId: "s-1", ...options, fetch, signal: stop.signal } as any).result();
+	} catch (error: any) {
+		return { error: error.message };
+	}
+	// The first request is all that counts; upstream would go on trying.
+	const answer: any = await Promise.race([running, (async () => { for (let i = 0; i < 1000 && !seen; i++) await Bun.sleep(10); })()]);
+	stop.abort();
+	running.catch(() => {});
+	return seen ?? { error: answer?.errorMessage ?? "nothing sent" };
 }
-const cases = [];
+const cases: Promise<any>[] = [];
 let n = 0;
 for (const model of Object.keys(models)) for (const talk of Object.keys(talks)) {
 	const setting = Object.keys(settings)[n++ % 7]!;
 	const messages = JSON.parse(JSON.stringify(talks[talk]!(models[model])));
-	cases.push({ model, talk, setting, messages, ...(await caught({ ...models[model] }, structuredClone(messages), settings[setting], talk !== "hello")) });
+	cases.push(caught({ ...models[model] }, structuredClone(messages), settings[setting], talk !== "hello").then(out => ({ model, talk, setting, messages, ...out })));
 }
 for (const setting of Object.keys(settings)) for (const model of ["anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-8", "loose"]) {
 	const messages = JSON.parse(JSON.stringify(talks.loop!(models[model])));
-	cases.push({ model, talk: "loop", setting, messages, ...(await caught({ ...models[model] }, structuredClone(messages), settings[setting], true)) });
+	cases.push(caught({ ...models[model] }, structuredClone(messages), settings[setting], true).then(out => ({ model, talk: "loop", setting, messages, ...out })));
 }
-console.log(JSON.stringify({ models, settings, tools, cases }));
+console.log(JSON.stringify({ models, settings, tools, cases: await Promise.all(cases) }));
 process.exit(0);
