@@ -1,0 +1,324 @@
+/// `read data.json?q=<filter>`: runs jq over a file, or over a text that is none, and pages what comes out.
+namespace omp.files
+
+/// What stands behind the `?`.
+pub struct JsonQuery {
+    pub filter: str
+    pub raw: bool
+    pub compact: bool
+    /// `(offset, limit)` when only some of the results are wanted.
+    pub page: Option<(u64, u64)>
+}
+
+priv const CAPTURE_AT_MOST: u64 = 5_242_880
+priv const QUERY_SECONDS: u64 = 30
+/// What a thread has as its stack.
+priv const JQ_STACK: u64 = 8_388_608
+pub const IMAGE_QUESTION_ONLY: str = "The ?q= selector only supports images (raster files, .svg:img, file-backed image URLs, PDF page screenshots)."
+
+/// Cuts at the first `?`: the file and its query.
+pub fn split_query(text: str) -> Option<(str, str)> {
+    let at = (try text.find("?")).ok() ?? return .None
+    .Some((text[0..at].clone(), text[at + 1..text.len()].clone()))
+}
+
+/// The value of a parameter as browsers decode it.
+priv fn query_value(query: str, name: str) -> Option<str> {
+    for pair in query.split("&") {
+        if pair == name { return .Some("") }
+        if pair.starts_with("$name=") { return .Some(form_decoded(pair[name.len() + 1..pair.len()].clone())) }
+    }
+    .None
+}
+
+priv fn form_decoded(text: str) -> str {
+    let spaced = text.replace("+", " ")
+    percent_decoded(spaced) ?? spaced
+}
+
+/// The question a query asks about a picture.
+pub fn picture_question(query: str) -> Option<str> { match query_value(query, "q") { .Some(q) if !q.is_empty() => .Some(q), _ => .None } }
+
+/// `.None` when none of the parameters is one of a JSON query.
+pub fn parse_json_query(query: str) -> Option<JsonQuery> {
+    let filter: Option<str> = .None
+    for pair in query.split("&") {
+        if filter is .None && (pair.starts_with("q=") || pair.starts_with("query=")) { filter = .Some(pair[(if pair.starts_with("q=") { 2u64 } else { 6u64 })..pair.len()].clone()) }
+    }
+    if filter is .None && !["raw", "compact", "offset", "limit"].any({ n => query_value(query, n) is .Some(_) }) { return .None }
+    let sent = match filter { .Some(f) if !f.is_empty() => f, _ => ".".clone() }
+    let offset = count_of(query_value(query, "offset"), 0)
+    let limit = count_of(query_value(query, "limit"), 1)
+    .Some(JsonQuery {
+        // A `+` is jq's, and a lone `%` is its modulo.
+        filter: percent_decoded(sent) ?? sent
+        raw: is_on(query_value(query, "raw")), compact: is_on(query_value(query, "compact"))
+        page: if offset is .None && limit is .None { .None } else { .Some((offset ?? 0, std.num.min(limit ?? 100, 1000))) }
+    })
+}
+
+priv fn is_on(value: Option<str>) -> bool { match value { .Some(v) => v.lower() == "true" || v == "1", .None => false } }
+
+/// The number a value begins with.
+priv fn count_of(value: Option<str>, least: u64) -> Option<u64> {
+    let text = value ?? return .None
+    let digits = text.trim()
+    let n: u64 = 0
+    while n < digits.len() && digits.byte(n) >= '0' && digits.byte(n) <= '9' { n += 1 }
+    let v: Option<u64> = try digits[0..n].parse_u64()
+    if v is .Some(known) { if known >= least { return v } }
+    .None
+}
+
+/// A file that takes a query: one named like JSON, or one that begins like it. Pictures keep their own `?q=`.
+pub fn takes_json_query(path: str) -> bool needs { std.sys.Fs } {
+    let head = (head_of(path, 65_536) ?? return false).view_of()
+    if any_picture(head) is .Some(_) { return false }
+    has_json_name(path) || opens_like_json(head)
+}
+
+/// `x.json`, `x.jsonl`, `x.ndjson` and copies of them like `x.json.bak` and `x.jsonl~`.
+priv fn has_json_name(path: str) -> bool {
+    let name = (std.path.file_name(path) ?? "").lower()
+    for ending in [".json", ".jsonl", ".ndjson"] {
+        let from: u64 = 0
+        while (try name[from..name.len()].find(ending)) is .Ok(at) {
+            let end = from + at + ending.len()
+            if end == name.len() || name.byte(end) == '.' || name.byte(end) == '~' { return true }
+            from = end
+        }
+    }
+    false
+}
+
+priv fn opens_like_json(head: [u8]) -> bool {
+    let i: u64 = if std.bytes.starts_with(head, "\u{feff}") { 3 } else { 0 }
+    while i < head.len && (head[i] == ' ' || head[i] == '\t' || head[i] == '\n' || head[i] == '\r') { i += 1 }
+    i < head.len && (head[i] == '{' || head[i] == '[')
+}
+
+/// What one run printed. It is stopped once it printed enough.
+priv struct Captured {
+    input: str
+    out: str = ""
+    err: str = ""
+    lines: u64 = 0
+    /// Enough results for the page asked for.
+    full: bool = false
+    /// More than is ever kept.
+    capped: bool = false
+}
+
+priv layer Capture(kept: std.sync.Shared<std.sync.Mutex<Captured>>, lines_at_most: u64): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(kept) { mut k =>
+            let n = k.input.len()
+            into.push_str(k.input)
+            k.input = ""
+            n
+        }
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let enough = std.sync.Shared.with_mutex(kept) { mut k =>
+            let text = std.text.from_utf8_lossy(bytes)
+            if k.out.len() + text.len() >= CAPTURE_AT_MOST {
+                k.capped = true
+                let to = CAPTURE_AT_MOST - k.out.len()
+                while to > 0 && to < text.len() && (text.byte(to) & 0xc0) == 0x80 { to -= 1 }
+                text = text[0..std.num.min(to, text.len())].clone()
+            }
+            k.out.push(text)
+            k.lines += std.text.count(text, "\n")
+            if k.lines >= lines_at_most { k.full = true }
+            k.full || k.capped
+        }
+        if enough { fail std.sys.io_of(std.os.EPIPE, "") }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sync.Shared.with_mutex(kept) { mut k => k.err.push(std.text.from_utf8_lossy(bytes)) } }
+    fn eprintln(s: str) { std.sync.Shared.with_mutex(kept) { mut k => k.err.push("$s\n") } }
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+priv layer Until(end: u64): omp.jq.Stop needs { std.sys.Clock } {
+    fn asked() -> bool { std.sys.Clock.now() > end }
+}
+
+/// Runs jq over `text`, or over the file at `path` when there is none.
+priv fn run_jq(path: str, text: Option<str>, filter: str, flags: Vec<str>, lines_at_most: u64) -> Captured needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolFault } {
+    let args = flags.clone()
+    args.push("--")
+    args.push(filter.clone())
+    if text is .None { args.push(path.clone()) }
+    let kept = std.sync.Shared.new_mutex(Captured { input: match text { .Some(t) => t.clone(), .None => "" } })
+    defer std.sync.Shared.release_mutex(move kept)
+    let end = std.sys.Clock.now() + QUERY_SECONDS * 1_000_000_000
+    let code = provide { Capture(kept, lines_at_most), Until(end) } { omp.jq.exec(args, JQ_STACK) }
+    let got = std.sync.Shared.with_mutex(kept) { mut k => k.clone() }
+    got.err = bounded_errors(got.err)
+    if got.full || got.capped { return got }
+    if std.sys.Clock.now() > end { fail fault("JSON query timed out after $QUERY_SECONDS seconds") }
+    if code != 0 { fail fault("Failed to execute JSON query: ${if got.err.is_empty() { "jq exited with code $code" } else { got.err }}") }
+    got
+}
+
+/// jq quotes the value it stumbled over; the middle of a long line goes, and of many lines the first.
+priv fn bounded_errors(text: str) -> str {
+    let lines: Vec<str> = []
+    for l in omp.util.sanitize_text(text).trim().split("\n") { lines.push(match middle_cut(l, 256, 3000) { .Some((cut, _)) => cut.clone(), .None => l.clone() }) }
+    while lines.len() > 1 && std.text.join(lines, "\n").len() > 8192 { let _ = try lines.remove(0) }
+    std.text.join(lines, "\n")
+}
+
+/// The results of a query as text.
+pub fn json_answer(path: str, text: Option<str>, q: JsonQuery) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolFault } {
+    let (out, err): (str, str) = match q.page {
+        .None => {
+            let flags: Vec<str> = []
+            if q.raw { flags.push("-r") }
+            if q.compact { flags.push("-c") }
+            let got = run_jq(path, text, q.filter, flags, 18446744073709551615)?
+            (if got.out.ends_with("\n") { got.out[0..got.out.len() - 1].clone() } else { got.out }, got.err)
+        },
+        .Some((offset, limit)) => {
+            let got = run_jq(path, text, q.filter, ["-c"], offset + limit + 1)?
+            let values: Vec<str> = []
+            for v in got.out.split("\n") { values.push(v.clone()) }
+            // Behind the last line end stands nothing, or a value that was cut off.
+            let tail = values.pop() ?? ""
+            let stopped = got.full || got.capped
+            if !tail.is_empty() && !stopped { values.push(tail) }
+            if got.capped && !got.full && values.len() <= offset { fail fault("JSON query output before the requested page exceeds 5 MB; narrow the filter or stream large arrays with .[]") }
+            (if !stopped && values.len() == 1 && values[0].starts_with("[") { array_page(values[0], q, offset, limit) } else { stream_page(values, q, offset, limit, stopped || values.len() > offset + limit) }, got.err)
+        },
+    }
+    if err.is_empty() { return out }
+    if out.is_empty() { "[jq stderr: $err]" } else { "[jq stderr: $err]\n$out" }
+}
+
+/// Some elements of the one array a filter gave.
+priv fn array_page(array: str, q: JsonQuery, offset: u64, limit: u64) -> str {
+    let items = elements(array)
+    let from = std.num.min(offset, items.len())
+    let to = std.num.min(from + limit, items.len())
+    let text = laid_out("[${std.text.join(items[from..to].to_vec(), ",")}]", q)
+    if to < items.len() { text.push("\n${go_on(q, limit, to, "${items.len() - to} more items")}") }
+    text
+}
+
+/// Some of the values a filter gave one by one.
+priv fn stream_page(values: Vec<str>, q: JsonQuery, offset: u64, limit: u64, more: bool) -> str {
+    let from = std.num.min(offset, values.len())
+    let to = std.num.min(from + limit, values.len())
+    let lines: Vec<str> = []
+    for v in values[from..to] {
+        lines.push(if q.raw && v.starts_with("\"") { (try std.json.decode<str>(v)).ok() ?? v.clone() } else { laid_out(v, q) })
+    }
+    if more { lines.push(go_on(q, limit, to, "more results")) }
+    else if from == to && offset > 0 { lines.push("[offset $offset is past the last result (${values.len()} total)]") }
+    std.text.join(lines, "\n")
+}
+
+priv fn go_on(q: JsonQuery, limit: u64, next: u64, what: str) -> str {
+    let flags = "${if q.raw { "&raw=true" } else { "" }}${if q.compact { "&compact=true" } else { "" }}"
+    "[$what; append ?q=${q.filter.replace("%", "%25").replace("&", "%26")}$flags&limit=$limit&offset=$next to continue]"
+}
+
+/// The end of the string that opens at `from`.
+priv fn string_end(text: str, from: u64) -> u64 {
+    let i = from + 1
+    while i < text.len() {
+        if text.byte(i) == '\\' { i += 1 } else if text.byte(i) == '"' { return i }
+        i += 1
+    }
+    text.len() - 1
+}
+
+priv fn elements(array: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 1
+    let i: u64 = 0
+    while i < array.len() {
+        match array.byte(i) {
+            '"' => i = string_end(array, i),
+            '[' | '{' => depth += 1,
+            ']' | '}' => {
+                depth -= 1
+                if depth == 0 && i > from { out.push(array[from..i].clone()) }
+            },
+            ',' if depth == 1 => {
+                out.push(array[from..i].clone())
+                from = i + 1
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    out
+}
+
+/// One compact value as jq prints it. The text stays the value's own: a number keeps its spelling.
+priv fn laid_out(value: str, q: JsonQuery) -> str {
+    if q.compact { return value.clone() }
+    let out = ""
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        match c {
+            '"' => {
+                let end = string_end(value, i)
+                out.push(value[i..end + 1])
+                i = end
+            },
+            '{' | '[' => if i + 1 < value.len() && value.byte(i + 1) == c + 2 {
+                out.push(value[i..i + 2])
+                i += 1
+            } else {
+                depth += 1
+                out.push(value[i..i + 1])
+                out.push("\n${"  ".repeat(depth)}")
+            },
+            '}' | ']' => {
+                depth -= 1
+                out.push("\n${"  ".repeat(depth)}")
+                out.push(value[i..i + 1])
+            },
+            ',' => out.push(",\n${"  ".repeat(depth)}"),
+            ':' => out.push(": "),
+            _ => {
+                let from = i
+                while i + 1 < value.len() && !",:}]".contains(value[i + 1..i + 2]) { i += 1 }
+                out.push(value[from..i + 1])
+            },
+        }
+        i += 1
+    }
+    out
+}
+
+/// The answer as a reading; `r` holds what is known of its source. Only a selector numbers its lines.
+pub fn json_reading(move r: Reading, answer: str, sel: Selector, ctx: omp.core.ToolContext) -> Reading needs { std.sys.Fs, std.sys.Env, omp.core.Settings, FileState } {
+    if !(sel is .None) { return Reading.made(move r, Made { text: answer.clone(), label: "JSON query output" }, sel, ctx) }
+    let max = std.num.min(DEFAULT_MAX_BYTES, page_options(ctx).threshold)
+    let text = answer.clone()
+    if head_cut(answer, max, DEFAULT_MAX_LINES) is .Some((first, whole_cut)) {
+        let (head, cut) = (first.clone(), whole_cut.clone())
+        if cut.partial {
+            // The one line that is too long: its start.
+            let end = std.bytes.find_byte(answer, 0, answer.len(), '\n')
+            let to = std.num.min(end, max)
+            while to > 0 && to < answer.len() && (answer.byte(to) & 0xc0) == 0x80 { to -= 1 }
+            head = answer[0..to].clone()
+            cut.total_bytes = end
+            cut.shown_lines = 1
+            cut.shown_bytes = to
+        }
+        r.details.put("truncation", truncation_json(cut, cut.total_lines, .None))
+        if !cut.partial { cut.max_bytes = .Some(max) }
+        r.meta.truncation = .Some(cut)
+        text = head
+    }
+    r.content = [omp.core.Block.text(text)]
+    r
+}

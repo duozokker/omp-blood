@@ -1,0 +1,361 @@
+/// The `sharpshooter` backend: a model takes decisions about the project out of what the person writes, and every few minutes another
+/// call works them into `architecture.md`, `product.md` and `style.md`, which go into the prompt.
+namespace omp.memory
+
+priv const DECISION_FILES: [str; 3] = ["architecture.md", "product.md", "style.md"]
+priv const FILE_LINES: u64 = 120
+priv const KINDS: str = " architecture_decision product_decision style_decision constraint rejected_approach correction "
+
+/// The models are asked through `omp.core.Side`, which has no tools. What the tool would be called with is the answer instead.
+priv const AS_JSON: str = "There are no tools in this conversation. Answer with the JSON object of the arguments and nothing else"
+
+/// A prompt with what was said just before it.
+pub struct Prompted { pub prompt: str, pub before: str, pub answer: str }
+
+/// A decision that waits, and its file.
+priv struct Decision { file: str, session: str, at: i64, body: std.json.Value }
+
+priv fn decisions_dir(cwd: str) -> str needs { std.sys.Env } { std.path.join(memories_dir(), "sharpshooter/${project_word(cwd)}") }
+
+priv fn decision_file(cwd: str, name: str) -> str needs { std.sys.Fs, std.sys.Env } { text_in(std.path.join(decisions_dir(cwd), name)) ?? "" }
+
+priv fn decision_block(cwd: str) -> str needs { omp.core.Settings, std.sys.Fs, std.sys.Env } {
+    let parts: Vec<str> = ["Project decision memory (sharpshooter). These are friction-earned decisions; follow them unless the user overrides."]
+    for name in DECISION_FILES {
+        let t = decision_file(cwd, name).trim().clone()
+        if !t.is_empty() { parts.push("## ${name[0..name.len() - 3]}\n\n$t") }
+    }
+    if parts.len() == 1 { "" } else { cut_tokens(std.text.join(parts, "\n\n"), omp.core.setting_uint("sharpshooter.injectionTokenLimit", 15000)) }
+}
+
+/// At four characters a token, with `…` where it was cut.
+priv fn cut_tokens(text: str, tokens: u64) -> str {
+    if omp.util.utf16_len(text) <= tokens * 4 { return text.clone() }
+    "${omp.util.utf16_prefix(text, tokens * 4 - 1).trim_end()}…"
+}
+
+/// The prompts of a turn that may hold a decision go on the list for [[settle]].
+priv fn note_prompts(ctx: omp.core.ToolContext) needs { omp.core.Settings, omp.core.Session, Desk } {
+    let talk: Vec<(str, str)> = []
+    for e in omp.core.Session.branch() {
+        if e.kind != "message" { continue }
+        let m = omp.core.Message.from_json(omp.core.at(e.body, "message") ?? continue) ?? continue
+        if m.role == .User || m.role == .Assistant { talk.push((m.role.name(), m.text().trim().clone())) }
+    }
+    let users = talk.filter({ t => t.0 == "user" }).len()
+    let held = Desk.held()
+    // A session that goes on here starts with its last prompt: the earlier ones had their turn.
+    let skip = if held.session == ctx.session_id && held.found > 0 { held.found } else if users > 0 { users - 1 } else { 0 }
+    let least = omp.core.setting_uint("sharpshooter.minPromptLength", 16)
+    let found: Vec<Prompted> = []
+    let (seen, before, answer) = (0u64, "", "")
+    for (role, said) in talk {
+        if role != "user" { answer = said.clone(); continue }
+        seen += 1
+        if seen > skip && !said.starts_with("/") && std.text.grapheme_count(said) >= (if least < 2 { 2 } else { least }) {
+            found.push(Prompted { prompt: said.clone(), before: context_line(before, 400), answer: context_line(answer, 800) })
+        }
+        before = said.clone()
+    }
+    change({ mut h =>
+        h.session = ctx.session_id.clone()
+        h.found = users
+        h.prompts.append_cloned(found)
+    })
+}
+
+priv fn context_line(text: str, most: u64) -> str { prefix(swap(swap(text, r"(?s)(```|~~~).*?\1", "[code omitted]"), r"\s+", " ").trim(), most) }
+
+/// Looks for decisions in the prompts that wait, and works all of them into the files when it is time.
+priv fn settle_decisions(ctx: omp.core.ToolContext) needs { omp.core.Settings, omp.core.Side, Desk, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if ctx.depth > 0 { return }
+    let prompts: Vec<Prompted> = []
+    change({ mut h =>
+        prompts = h.prompts.clone()
+        h.prompts = []
+    })
+    for p in prompts { find_decisions(p, ctx) }
+    let _ = merge_decisions(ctx, false)
+}
+
+priv fn decision_model() -> str needs { omp.core.Settings } {
+    let named = omp.core.setting_text("sharpshooter.model", "")
+    if named.is_empty() { "smol" } else { named }
+}
+
+priv fn find_decisions(p: Prompted, ctx: omp.core.ToolContext) needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let vars = omp.core.Obj.new()
+    vars.text("prompt", p.prompt)
+    if !p.before.is_empty() { vars.text("previousHuman", p.before) }
+    if !p.answer.is_empty() { vars.text("assistantContext", p.answer) }
+    let form = r#"{"deltas":[{"kind":"","statement":"","rejectedAlternative":"","rationale":"","source":"","evidence":"","friction":{"corrective":false,"regression":false,"subtle":false}}]}"#
+    let v = (try ask_model(decision_model(), "sharpshooter-extract-system.md", omp.core.Obj.new().done(), "$AS_JSON, in this form: $form", "sharpshooter-extract-input.md", vars.done(), "sharpshooter extraction")).ok() ?? return
+    for raw in omp.core.items_at(v, "deltas") {
+        let .Some(d) = admitted(raw, p.prompt, ctx.session_id, std.sys.Clock.wall().ns / 1000000) else { continue }
+        let word = swap(swap(ctx.session_id, "[^A-Za-z0-9_-]+", "-"), r"\A-+|-+\z", "")
+        let nonce = match (try std.Uuid.v4()) { .Ok(u) => u.text()[0..4].clone(), .Err(_) => "0000" }
+        let name = "${left_pad(base36((std.sys.Clock.wall().ns / 1000000).to_u64()), 10)}-$nonce.json"
+        let _ = try write_text(std.path.join(decisions_dir(ctx.cwd), "queue/${if word.is_empty() { "session" } else { word }}/$name"), d.encode())
+    }
+}
+
+priv fn left_pad(text: str, width: u64) -> str { if text.len() >= width { text.clone() } else { "${"0".repeat(width - text.len())}$text" } }
+
+/// A decision as it is queued, or none when the answer does not prove it with words of the prompt.
+priv fn admitted(raw: std.json.Value, prompt: str, session: str, now: i64) -> Option<std.json.Value> {
+    let statement = omp.core.text_at(raw, "statement")?.trim().clone()
+    let evidence = omp.core.text_at(raw, "evidence")?
+    let (kind, source) = (omp.core.text_at(raw, "kind")?, omp.core.text_at(raw, "source")?)
+    if statement.is_empty() || evidence.is_empty() || !prompt.contains(evidence) { return .None }
+    if kind.contains(" ") || !KINDS.contains(" $kind ") || (source != "explicit_user" && source != "contextual_resolution") { return .None }
+    let friction = omp.core.at(raw, "friction")?
+    let f = omp.core.Obj.new()
+    for k in ["corrective", "regression", "subtle"] { match omp.core.at(friction, k) { .Some(.Bool(b)) => f.flag(k, b), _ => return .None } }
+    let o = omp.core.Obj.new()
+    o.uint("v", 1)
+    o.text("kind", kind)
+    o.text("statement", redact(statement))
+    for k in ["rejectedAlternative", "rationale"] {
+        let t = omp.core.text_or(raw, k, "").trim().clone()
+        if !t.is_empty() { o.text(k, redact(t)) }
+    }
+    o.text("source", source)
+    o.text("evidence", redact(evidence))
+    o.put("friction", f.done())
+    o.text("sessionId", session)
+    o.uint("ts", now.to_u64())
+    .Some(o.done())
+}
+
+/// What waits: sessions by their oldest decision, each from old to new. Files of another form stay where they are.
+priv fn waiting_decisions(cwd: str) -> Vec<Decision> needs { std.sys.Fs, std.sys.Env } {
+    let root = std.path.join(decisions_dir(cwd), "queue")
+    let groups: Vec<Vec<Decision>> = []
+    for s in std.sys.Fs.list(root) ?? [] {
+        if !finds(r"\A[A-Za-z0-9_-]+\z", s.name) { continue }
+        let names = (std.sys.Fs.list(std.path.join(root, s.name)) ?? []).map({ f => f.name.clone() }).filter({ n => n.ends_with(".json") })
+        names.sort_by { a, b => a.cmp(b) }
+        let group: Vec<Decision> = []
+        for n in names {
+            let file = std.path.join(root, "${s.name}/$n")
+            let v = std.json.Value.parse(text_in(file) ?? "") ?? continue
+            if omp.core.uint_at(v, "v") != .Some(1) || omp.core.text_at(v, "statement") is .None { continue }
+            group.push(Decision { file, session: s.name.clone(), at: (omp.core.uint_at(v, "ts") ?? 0).to_i64(), body: v.clone() })
+        }
+        if !group.is_empty() { groups.push(group) }
+    }
+    groups.sort_by { a, b => a[0].at.cmp(b[0].at) }
+    let out: Vec<Decision> = []
+    for g in groups { out.append_cloned(g) }
+    out
+}
+
+priv fn sessions_of(all: Vec<Decision>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in all { push_new(mut out, d.session) }
+    out
+}
+
+priv fn friction_of(d: std.json.Value) -> str {
+    let f = omp.core.at(d, "friction") ?? .Null
+    std.text.join(["corrective", "regression", "subtle"].to_vec().map({ k => "$k=${omp.core.at(f, k) is .Some(.Bool(true))}" }), ", ")
+}
+
+priv fn quoted_field(d: Decision, key: str) -> str { std.json.Value.Str(omp.core.text_or(d.body, key, "")).encode() }
+
+/// The decisions as the model reads them.
+priv fn told_decisions(all: Vec<Decision>) -> str {
+    let parts = sessions_of(all).map({ s =>
+        let lines = all.filter({ d => d.session == s }).map({ d =>
+            let more = ""
+            for k in ["rejectedAlternative", "rationale"] { if omp.core.text_at(d.body, k) is .Some(_) { more.push("; $k=${quoted_field(d, k)}") } }
+            "- kind=${omp.core.text_or(d.body, "kind", "")}; statement=${quoted_field(d, "statement")}; evidence=${quoted_field(d, "evidence")}; source=${omp.core.text_or(d.body, "source", "")}; friction(${friction_of(d.body)})$more"
+        })
+        "### session $s\n${std.text.join(lines, "\n")}"
+    })
+    std.text.join(parts, "\n\n")
+}
+
+priv fn state_of(cwd: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let v = std.json.Value.parse(text_in(std.path.join(decisions_dir(cwd), "state.json")) ?? "") ?? .Null
+    if omp.core.uint_at(v, "v") == .Some(1) { return v.clone() }
+    let o = omp.core.Obj.new()
+    o.uint("v", 1)
+    o.uint("lastConsolidatedAt", 0)
+    o.done()
+}
+
+priv fn ms_at(v: std.json.Value, key: str) -> i64 { (omp.core.uint_at(v, key) ?? 0).to_i64() }
+
+/// Failures since the last time it worked.
+priv fn failures_in(state: std.json.Value) -> u64 {
+    let e = omp.core.at(state, "lastError") ?? return 0
+    if ms_at(e, "at") < ms_at(state, "lastConsolidatedAt") { 0 } else { omp.core.uint_at(e, "failures") ?? 1 }
+}
+
+/// One interval after the last time; after failures the wait doubles, from a minute up to six hours.
+priv fn next_merge(state: std.json.Value, minutes: u64) -> i64 {
+    let interval = minutes.to_i64() * 60000
+    let next = ms_at(state, "lastConsolidatedAt") + interval
+    let n = failures_in(state)
+    if n == 0 { return next }
+    let wait = if interval < 60000 { 60000 } else { interval }
+    for _i in 1..n { if wait < 21600000 { wait = wait * 2 } }
+    let again = ms_at(omp.core.at(state, "lastError") ?? .Null, "at") + (if wait > 21600000 { 21600000 } else { wait })
+    if again > next { again } else { next }
+}
+
+/// Works the waiting decisions into the files. Answers what went wrong, or an empty text. Only one process at a time does it.
+priv fn merge_decisions(ctx: omp.core.ToolContext, forced: bool) -> str needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = decisions_dir(ctx.cwd)
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { return "$e" }
+    omp.util.with_file_lock(std.path.join(dir, "consolidate"), { => merge_locked(ctx, forced) }, omp.util.LockPatience { tries: 2, pause_ms: 1 }) catch {
+        // Another process does it.
+        omp.util.LockBusy { .. } => "",
+        e => "$e",
+    }
+}
+
+priv fn merge_locked(ctx: omp.core.ToolContext, forced: bool) -> str needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let state = state_of(ctx.cwd)
+    let now = std.sys.Clock.wall().ns / 1000000
+    if !forced && now < next_merge(state, omp.core.setting_uint("sharpshooter.intervalMinutes", 5)) { return "" }
+    let all = waiting_decisions(ctx.cwd)
+    let next = omp.core.Obj.new()
+    next.uint("v", 1)
+    if all.is_empty() {
+        next.uint("lastConsolidatedAt", now.to_u64())
+        for k in ["lastResult", "lastError"] { if omp.core.at(state, k) is .Some(x) { next.put(k, x.clone()) } }
+        write_state(ctx.cwd, next.done())
+        return ""
+    }
+    match (try rewrite_files(ctx.cwd, all)) {
+        .Ok(_) => {
+            next.uint("lastConsolidatedAt", now.to_u64())
+            let r = omp.core.Obj.new()
+            r.uint("at", now.to_u64())
+            r.uint("sessions", sessions_of(all).len())
+            r.uint("deltas", all.len())
+            r.text("model", decision_model())
+            next.put("lastResult", r.done())
+            write_state(ctx.cwd, next.done())
+            for d in all { let _ = try std.sys.Fs.remove(d.file) }
+            for s in sessions_of(all) { let _ = try std.sys.Fs.remove(std.path.join(decisions_dir(ctx.cwd), "queue/$s")) }
+            ""
+        },
+        .Err(e) => {
+            next.uint("lastConsolidatedAt", ms_at(state, "lastConsolidatedAt").to_u64())
+            if omp.core.at(state, "lastResult") is .Some(r) { next.put("lastResult", r.clone()) }
+            let x = omp.core.Obj.new()
+            x.uint("at", now.to_u64())
+            x.text("message", e.message)
+            x.uint("failures", failures_in(state) + 1)
+            next.put("lastError", x.done())
+            write_state(ctx.cwd, next.done())
+            e.message.clone()
+        },
+    }
+}
+
+priv fn write_state(cwd: str, v: std.json.Value) needs { std.sys.Fs, std.sys.Env } { let _ = try write_text(std.path.join(decisions_dir(cwd), "state.json"), "${indented(v)}\n") }
+
+/// With a tab for each level, as upstream writes the file.
+priv fn indented(v: std.json.Value) -> str {
+    let lines = std.json.encode_pretty(v).split("\n").map({ l =>
+        let text = l.trim_start()
+        "${"\t".repeat((l.len() - text.len()) / 2)}$text"
+    })
+    std.text.join(lines, "\n")
+}
+
+priv fn rewrite_files(cwd: str, all: Vec<Decision>) needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    let vars = omp.core.Obj.new()
+    for word in ["architecture", "product", "style"] { vars.text(word, decision_file(cwd, "$word.md")) }
+    let docs: Vec<str> = []
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let t = (text_in(std.path.join(cwd, name)) ?? "").trim().clone()
+        if !t.is_empty() { docs.push("--- $name ---\n$t") }
+    }
+    vars.text("projectDocs", cut_tokens(std.text.join(docs, "\n\n"), 6000))
+    vars.text("sessions", told_decisions(all))
+    let limits = omp.core.Obj.new()
+    limits.uint("maxFileLines", FILE_LINES)
+    let form = r#"{"files":[{"name":"architecture.md","content":""},{"name":"product.md","content":""},{"name":"style.md","content":""}]}"#
+    let v = ask_model(decision_model(), "sharpshooter-consolidate-system.md", limits.done(), "$AS_JSON, in this form: $form", "sharpshooter-consolidate-input.md", vars.done(), "sharpshooter consolidation")?
+    let files = new_files(v, DECISION_FILES.any({ n => !decision_file(cwd, n).trim().is_empty() }))?
+    for (name, text) in files { write_text(std.path.join(decisions_dir(cwd), name), text) catch { e => fail trouble("$e") } }
+}
+
+/// The files of an answer, when it may replace the ones that are there.
+priv fn new_files(v: std.json.Value, had_text: bool) -> Vec<(str, str)> fails { Trouble } {
+    if !(omp.core.at(v, "files") is .Some(.List { .. })) { fail trouble("replace_memory_files requires a files array") }
+    let out: Vec<(str, str)> = []
+    for f in omp.core.items_at(v, "files") {
+        let name = omp.core.text_or(f, "name", "")
+        let .Some(raw) = omp.core.text_at(f, "content") else { fail trouble("replace_memory_files contains an invalid file entry") }
+        if !DECISION_FILES.any({ n => n == name }) { fail trouble("replace_memory_files contains an invalid file entry") }
+        if out.any({ o => o.0 == name }) { fail trouble("replace_memory_files contains duplicate $name") }
+        let text = redact(raw)
+        if text.trim_end().split("\n").len() > FILE_LINES { fail trouble("$name exceeds the $FILE_LINES-line limit") }
+        out.push((name, text))
+    }
+    if had_text && !out.any({ o => !o.1.trim().is_empty() }) { fail trouble("replace_memory_files returned all-empty content; refusing to wipe memory files") }
+    out
+}
+
+priv fn time_or_never(ms: i64) -> str { if ms == 0 { "never" } else { omp.session.iso(std.time.Timestamp { ns: ms * 1000000 }) } }
+
+priv fn last_error_line(state: std.json.Value) -> str {
+    let e = omp.core.at(state, "lastError") ?? return "- Last error: none"
+    "- Last error: ${time_or_never(ms_at(e, "at"))} — ${omp.core.text_or(e, "message", "")}"
+}
+
+priv fn line_count(text: str) -> u64 { if text.trim_end().is_empty() { 0 } else { text.trim_end().split("\n").len() } }
+
+priv fn decision_status(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let files = std.text.join(DECISION_FILES.to_vec().map({ n => "$n: ${line_count(decision_file(cwd, n))} lines" }), ", ")
+    "$files; queue: ${waiting_decisions(cwd).len()}; last consolidated: ${time_or_never(ms_at(state_of(cwd), "lastConsolidatedAt"))}"
+}
+
+priv fn decision_stats(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = ["# Sharpshooter Memory Stats", "", "## Files"]
+    for n in DECISION_FILES { let t = decision_file(cwd, n); out.push("- $n: ${line_count(t)} lines, ${t.len()} bytes") }
+    let all = waiting_decisions(cwd)
+    let sessions = sessions_of(all)
+    for l in ["", "## Queue", "- Total: ${all.len()} deltas across ${sessions.len()} sessions"] { out.push(l.clone()) }
+    for s in sessions { out.push("- $s: ${all.filter({ d => d.session == s }).len()} deltas") }
+    for l in ["", "## Consolidation"] { out.push(l.clone()) }
+    let state = state_of(cwd)
+    out.push(match omp.core.at(state, "lastResult") {
+        .Some(r) => "- Last result: ${time_or_never(ms_at(r, "at"))} — ${ms_at(r, "sessions")} sessions, ${ms_at(r, "deltas")} deltas, ${omp.core.text_or(r, "model", "")}",
+        .None => "- Last result: none",
+    })
+    out.push(last_error_line(state))
+    std.text.join(out, "\n")
+}
+
+priv fn decision_diagnosis(cwd: str) -> str needs { omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let state = state_of(cwd)
+    let minutes = omp.core.setting_uint("sharpshooter.intervalMinutes", 5)
+    let due = next_merge(state, minutes) - std.sys.Clock.wall().ns / 1000000
+    std.text.join(["# Sharpshooter Diagnostics", "", "- Model: ${decision_model()}", "- Interval: $minutes minutes", "- Lock: ${std.path.join(decisions_dir(cwd), "consolidate")}", "- Due in: ${if due > 0 { (due + 999) / 1000 } else { 0 }} seconds", last_error_line(state)], "\n")
+}
+
+priv fn decision_queue(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let all = waiting_decisions(cwd)
+    if all.is_empty() { return "Queue is empty." }
+    let out: Vec<str> = ["# Pending Sharpshooter Deltas"]
+    for s in sessions_of(all) {
+        out.push("\n## Session $s")
+        for d in all { if d.session == s { out.push("- `${omp.core.text_or(d.body, "kind", "")}` ${omp.core.text_or(d.body, "statement", "")} _(friction: ${friction_of(d.body)})_") } }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Lines of the files that contain the text, whatever its case.
+priv fn decision_lines(cwd: str, query: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    if query.is_empty() { return out }
+    for n in DECISION_FILES { for l in decision_file(cwd, n).split("\n") { if std.text.lower(l).contains(std.text.lower(query)) { out.push((l.trim_end().clone(), n.clone())) } } }
+    out
+}

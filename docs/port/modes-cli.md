@@ -511,14 +511,14 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 - [ ] CLI-365 (P1) One per-user daemon (`__omp_worker_daemon`) is started on demand by clients and hosts shared services as units of scope `global|project|session`; its directory (`OMP_DAEMON_DIR` override) holds `daemon.db`, `token`, `daemon.lock`, `handover.json`, `launch.claim`, `start-failure.json`, `units/<id>` logs and `modules/<kind>` state. packages/coding-agent/src/daemon/paths.ts:1
 - [ ] CLI-366 (P2) The control protocol is request/response `{id,op}` → `{id,ok,result|error}` with a token hello; ops `ping list describe watch open release stop detach restart mode logs wait send cancel call attach register unregister subscribe upgrade shutdown`; frames up to 16 MiB; `OMP_DAEMON_TCP=host:port` adds TCP (bad values: `… must be host:port, got …`, `… has an invalid port: …`). packages/coding-agent/src/daemon/protocol.ts:69
-- [ ] CLI-367 (P2) The daemon exits after 3 s with no connection and no unit holding it; restored units wait 15 s for clients before idle timers resume. packages/coding-agent/src/daemon/protocol.ts:35
+- [x] CLI-367 (P2) The daemon exits after 3 s with no connection and no unit holding it; restored units wait 15 s for clients before idle timers resume. packages/coding-agent/src/daemon/protocol.ts:35
 - [ ] CLI-368 (P2) Only one daemon holds the lock; a newer client build asks it to `upgrade`, re-executing in place and keeping its children; refusals are `no-exe`, `not-newer`, `busy`. packages/coding-agent/src/daemon/server.ts:600
 - [ ] CLI-369 (P2) Client limits: dial 250 ms, start 10 s, hello 10 s, request 30 s, module open 120 s, module call 5 min, reconnect backoff 50 ms to 2 s. packages/coding-agent/src/daemon/client.ts:62
 - [ ] CLI-370 (P2) A unit has state `starting|running|ready|restarting|stopping|exited|failed`, restart `no|on-failure|always`, hold `leases|persist|detached`, idle timeout with `stop|flush-stop`, and readiness by log regex and/or TCP port with a timeout. packages/coding-agent/src/daemon/daemon-types.ts:1
 - [ ] CLI-371 (P2) Daemon modules: agents, blob, disasm, infer, judgment, lsp, mcp, mutex, perf, predict, provider-slots, session-leases, speech, transcripts, each a versioned kind serving clients over tunnels or calls. packages/coding-agent/src/daemon/modules/index.ts:1
 - [ ] CLI-372 (P2) Supervised background processes started by the agent run as daemon units, visible to `omp ps` and `/ps` across sessions, with logs, stop signals, send-input and PTY support. packages/coding-agent/src/launch/services.ts:1
-- [ ] CLI-373 (P3) A daemon that fails to start is remembered and retried with growing delays from 5 s. packages/coding-agent/src/daemon/start-failure.ts:1
-- [ ] CLI-374 (P3) Captured process output is rendered through a terminal line model (carriage returns, cursor moves, escapes) before it is shown or matched. packages/coding-agent/src/launch/terminal-output.ts:1
+- [x] CLI-373 (P3) A daemon that fails to start is remembered and retried with growing delays from 5 s. packages/coding-agent/src/daemon/start-failure.ts:1
+- [x] CLI-374 (P3) Captured process output is rendered through a terminal line model (carriage returns, cursor moves, escapes) before it is shown or matched. packages/coding-agent/src/launch/terminal-output.ts:1
 
 ### SDK: createAgentSession
 

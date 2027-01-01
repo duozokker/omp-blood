@@ -12,6 +12,8 @@ pub struct ChildRun {
     /// Model patterns to try in order, and the role they came from.
     pub models: Vec<str>
     pub role: Option<str>
+    /// How hard the caller wants it to think (`lo`, `med`, `hi`), for [[omp.tasks.child_level]].
+    pub effort: str = ""
     /// What to run on when none of them can be used.
     pub fallback: Option<omp.core.Model>
     /// Goes behind the blocks of the normal system prompt.
@@ -42,7 +44,7 @@ pub struct ChildEnd {
 
 /// Runs started agents until [[omp.tasks.close_agents]]. The program calls it once, in a task beside its main turn; `run` does one
 /// turn with the agent loop, with the layer `omp.core.Front.Child(r.id)` as its front.
-pub fn run_agents(run: (ChildRun) -> ChildEnd) needs { Crew, Checker, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_agents(run: (ChildRun) -> ChildEnd) needs { Crew, Checker, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while !at_table({ mut t => t.closing }) {
@@ -72,26 +74,38 @@ pub fn close_agents() needs { Crew, std.sys.Clock } {
     Crew.ring()
 }
 
-/// How many agents may start now. `task.maxConcurrency` may change at any time; `0` is no bound.
-priv fn startable() -> u64 needs { Crew, omp.core.Settings } {
-    let most = omp.core.setting_uint("task.maxConcurrency", 32)
-    at_table { mut t =>
-        let busy: u64 = 0
-        for j in t.jobs { if j.state == .Running && !j.queued { busy += 1 } }
-        if most == 0 { t.queue.len() } else { std.num.min(t.queue.len(), most.saturating_sub(busy)) }
+/// Which places of the queue may start now, the longest waiting first. Each owner has `most` places for the agents it starts
+/// with `task`, `0` is no bound. Counted for each owner, because an agent that waits for its own agents keeps its place.
+priv fn ready_places(t: Table, most: u64) -> Vec<u64> {
+    let busy: Map<str, u64> = Map.new()
+    for j in t.jobs { if j.limited && j.state == .Running && !j.queued { busy.insert(j.owner.clone(), (busy.get(j.owner) ?? 0) + 1) } }
+    let out: Vec<u64> = []
+    for i in 0..t.queue.len() {
+        let a = t.queue[i]
+        if most > 0 && t.jobs.find({ j => j.id == a.job && j.limited }) is .Some(j) {
+            let n = busy.get(j.owner) ?? 0
+            if n >= most { continue }
+            busy.insert(j.owner.clone(), n + 1)
+        }
+        out.push(i)
     }
+    out
 }
 
-/// The next agent that may start now, marked as running. `.None` when nobody waits or `task.maxConcurrency` are at work.
+/// How many agents may start now. `task.maxConcurrency` may change at any time.
+priv fn startable() -> u64 needs { Crew, omp.core.Settings } {
+    let most = omp.core.setting_uint("task.maxConcurrency", 32)
+    at_table { mut t => ready_places(t, most).len() }
+}
+
+/// The next agent that may start now, marked as running.
 priv fn next_child() -> Option<Assignment> needs { Crew, omp.core.Settings, std.sys.Clock } {
     let most = omp.core.setting_uint("task.maxConcurrency", 32)
     let now = wall()
     at_table { mut t =>
-        if t.queue.is_empty() { return .None }
-        let busy: u64 = 0
-        for j in t.jobs { if j.state == .Running && !j.queued { busy += 1 } }
-        if most > 0 && busy >= most { return .None }
-        let a = t.queue.remove(0) ?? return .None
+        let ready = ready_places(t, most)
+        if ready.is_empty() { return .None }
+        let a = t.queue.remove(ready[0]) ?? return .None
         for i in 0..t.jobs.len() { if t.jobs[i].id == a.job { t.jobs[i].queued = false } }
         for i in 0..t.members.len() { if t.members[i].id == a.agent {
             let m = t.members[i].clone()
@@ -109,10 +123,22 @@ priv fn next_child() -> Option<Assignment> needs { Crew, omp.core.Settings, std.
 }
 
 /// Runs an assignment to its end.
-priv fn work(a: Assignment, run: (ChildRun) -> ChildEnd) needs { Crew, Checker, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Clock } {
+priv fn work(a: Assignment, run: (ChildRun) -> ChildEnd) needs { Crew, Checker, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let m = find_member(a.agent) ?? return
+    let copy: Option<omp.git.Space> = .None
+    if a.first && m.wish.isolated {
+        match open_copy(m) {
+            .Ok(s) => { copy = .Some(s) },
+            .Err(why) => {
+                settle(a, m, ChildEnd { kind: .Failed, error: why }, .None)
+                Crew.ring()
+                return
+            },
+        }
+        m = find_member(a.agent) ?? return
+    }
     let turn = ChildRun {
-        id: m.id.clone(), depth: m.depth, agent: m.agent.clone(), cwd: m.cwd.clone(), file: m.file.clone(), models: m.models.clone(), role: m.role.clone()
+        id: m.id.clone(), depth: m.depth, agent: m.agent.clone(), cwd: m.cwd.clone(), file: m.file.clone(), models: m.models.clone(), role: m.role.clone(), effort: m.wish.effort.clone()
         fallback: m.parent_ctx.model.clone(), briefing: briefing(m), prompt: a.prompt.clone()
         may_spawn: may_spawn_at(m.depth) && !(m.agent.spawns.clone() ?? []).is_empty()
     }
@@ -136,7 +162,7 @@ priv fn work(a: Assignment, run: (ChildRun) -> ChildEnd) needs { Crew, Checker, 
             after = find_member(a.agent) ?? after
         }
     }
-    settle(a, after, end)
+    settle(a, after, end, copy)
     Crew.ring()
 }
 
@@ -186,7 +212,7 @@ priv fn briefing(m: Member) -> str needs { Crew, omp.core.Settings } {
         .None => (false, std.json.Value.Null, false),
     }
     briefing_text([
-        ("agent", .Str(m.agent.role.clone())), ("context", .Str(m.wish.context.clone())), ("cwd", .Str(m.cwd.clone())), ("structured", .Bool(owed))
+        ("agent", .Str(m.agent.role.clone())), ("context", .Str(m.wish.context.clone())), ("cwd", .Str(m.cwd.clone())), ("worktree", .Str(if m.stuck == "isolated" { m.cwd.clone() } else { "" })), ("structured", .Bool(owed))
         ("outputSchema", schema_text), ("outputSchemaOverridesAgent", .Bool(overrides))
         ("planReference", .Str(m.plan.1.clone())), ("planReferencePath", .Str(m.plan.0.clone()))
         ("pendingJobs", .Str(omp.core.setting_text("task.pendingJobs", "handoff"))), ("ircSelfId", .Str(if may_message(m.depth) { m.id.clone() } else { "" }))
@@ -282,7 +308,7 @@ priv fn keep_data(output: str, r: RunResult) needs { std.sys.Fs } {
 }
 
 /// Writes the result down and closes the job.
-priv fn settle(a: Assignment, m: Member, end: ChildEnd) needs { Crew, Checker, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Clock } {
+priv fn settle(a: Assignment, m: Member, end: ChildEnd, copy: Option<omp.git.Space>) needs { Crew, Checker, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let now = wall()
     let p = m.progress
     let max_ms = omp.core.setting_uint("task.maxRuntimeMs", 0)
@@ -313,6 +339,7 @@ priv fn settle(a: Assignment, m: Member, end: ChildEnd) needs { Crew, Checker, o
         },
     }
     if m.contract is .Some(c) && (a.first || !m.submission.items.is_empty()) { close_contract(c, m, end, mut r) }
+    if copy is .Some(s) { bring_back(s, std.path.parent(m.output) ?? ".", mut r) }
     // A conversation with a peer does not replace the report its parent got.
     if a.first || (r.exit == 0 && a.sender == m.parent) {
         if (try std.sys.Fs.write_atomic(m.output, r.output)) is .Ok(_) { r.path = m.output.clone() }
@@ -325,7 +352,7 @@ priv fn settle(a: Assignment, m: Member, end: ChildEnd) needs { Crew, Checker, o
     let turn: Option<str> = if worker is .Some(w) && w.job == a.job && !a.job.is_empty() { .Some(finish_turn(w, m, r, end)) } else { .None }
     let text = if turn is .Some(t) { t } else if !a.first { woken_text(r, end, wrote_since(m.id, a.sender, m.started_ms)) } else if blocking { r.envelope() } else { "${r.envelope()}\n\n${follow_up(r, may_message(m.depth - 1))}" }
     change_member(m.id) { mut x =>
-        if x.standing != .Aborted { x.standing = .Idle }
+        if x.standing != .Aborted { x.standing = if copy is .Some(_) { .Parked } else { .Idle } }
         x.stop = ""
         x.seen_ms = now
         x.progress.tool = ""
