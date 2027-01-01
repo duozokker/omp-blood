@@ -385,8 +385,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-275 (P3) The clients file is re-read on a timer; a rejected new file refuses every client token until fixed (logged error) packages/coding-agent/src/cli/auth-gateway-cli.ts:157
 - [x] AUTH-276 (P3) A scoped client may call only granted models (exact provider/id or provider/*; [] none), and `accounts` pins per-provider OAuth accounts with no sibling or API-key fallback and doubles as a provider allow-list packages/ai/src/auth-gateway/clients.ts:1
 - [x] AUTH-277 (P3) Scoped clients get 403 on gateway-wide routes /v1/usage and /v1/credentials/check, and their chat requests lose attribution, billing, transport options and upstream headers packages/ai/src/auth-gateway/server.ts:995
-- [ ] AUTH-278 (P3) A removed client is refused on its next request or tunnel turn; requests already admitted keep their restriction until they finish packages/ai/src/auth-gateway/clients.ts:1
-- [ ] AUTH-279 (P3) Server idle timeout is 255s; client disconnects answer 499 `request_aborted` `client closed request` packages/ai/src/auth-gateway/server.ts:1180
+- [x] AUTH-278 (P3) A removed client is refused on its next request or tunnel turn; requests already admitted keep their restriction until they finish packages/ai/src/auth-gateway/clients.ts:1
+- [x] AUTH-279 (P3) Server idle timeout is 255s; client disconnects answer 499 `request_aborted` `client closed request` packages/ai/src/auth-gateway/server.ts:1180
 
 ### Auth gateway: routes
 
@@ -400,8 +400,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-287 (P3) GET /v1/models lists each served model once as provider/id with owned_by, api, display_name, context_length, max_output_tokens, input_modalities (no video), supports_tools only when false, kind when not chat packages/ai/src/auth-gateway/server.ts:838
 - [x] AUTH-288 (P3) GET /v1/usage and /v1/credentials/check expose usage reports and per-credential health packages/ai/src/auth-gateway/server.ts:994
 - [ ] AUTH-289 (P3) Media routes: images generations/edits, audio speech/transcriptions, embeddings, rerank, videos and systemone (/v1/systemone and /alpha/decisions), each with 400/404 model errors packages/ai/src/auth-gateway/server.ts:1022
-- [ ] AUTH-290 (P3) /v1/spotlight proxies to Stencil Cloud: 415 for encodings other than identity/gzip/zstd, 413 oversize, 504 after 120s, 502 unreachable packages/ai/src/auth-gateway/routes/spotlight.ts:24
-- [ ] AUTH-291 (P3) GET /v1/tunnel upgrades to a WebSocket delta tunnel (426 without the subprotocol) that routes each REQ like a POST, re-checking client admission per turn packages/ai/src/auth-gateway/server.ts:1146
+- [x] AUTH-290 (P3) /v1/spotlight proxies to Stencil Cloud: 415 for encodings other than identity/gzip/zstd, 413 oversize, 504 after 120s, 502 unreachable packages/ai/src/auth-gateway/routes/spotlight.ts:24
+- [x] AUTH-291 (P3) GET /v1/tunnel upgrades to a WebSocket delta tunnel (426 without the subprotocol) that routes each REQ like a POST, re-checking client admission per turn packages/ai/src/auth-gateway/server.ts:1146
 - [ ] AUTH-292 (P3) Provider session state is kept server-side per conversation in an LRU with a 1024 MB budget (--session-memory), never shared across scoped clients, closing providers on eviction packages/ai/src/auth-gateway/session-state.ts:36
 - [x] AUTH-293 (P3) `omp auth-gateway stdio` takes one JSON {id,path,body} per line and replies by id; payloads over 32 MiB get 413 `Request payload exceeds the 32 MiB limit` packages/ai/src/auth-gateway/stdio.ts:1
 - [ ] AUTH-294 (P3) Unknown routes 404 `No route: M /path`, handler crashes 500 `internal error` packages/ai/src/auth-gateway/server.ts:1083

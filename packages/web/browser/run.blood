@@ -1,0 +1,393 @@
+/// `tab.run`: JavaScript of the model with the tab, its page and the browser in its hands.
+///
+/// The code runs in a process of its own beside the tab, `assets/tab-host.mjs`, which holds upstream's runtime for cells and
+/// Puppeteer. `page` and `browser` talk to Chromium over a second connection; the helpers of `tab` come back here as calls, in
+/// JSON lines. The process lives as long as its tab, so what one run puts into `globalThis` is there for the next.
+namespace omp.web.browser
+
+/// The process beside the tab `name`, between two runs.
+pub linear struct Hosted { name: str, runner: omp.code.eval.Runner }
+
+pub fn Hosted.end(move h: Hosted) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { let Hosted { runner, .. } = move h; runner.finish() }
+
+/// How long the code may take to end after its time, or after it was told to stop.
+priv const GRACE_MS: u64 = 750
+/// Between two looks for dialogs the page shows.
+priv const LOOK_EVERY_MS: u64 = 500
+/// A wait of the code is tried for so long at a time, so that what it waits for can be called beside it.
+priv const SLICE_MS: u64 = 100
+priv const RENEW_MS: u64 = 10_000
+
+/// The host speaks on descriptors of its own, so that nothing the code prints passes for its lines.
+priv const HOST_SHELL: str = "exec 3>&1 4<&0 1>&2 0</dev/null; exec \"$$@\""
+priv const WAITS: str = "waitFor waitForSelector waitForText waitForUrl waitForDownload"
+priv const RESETS: str = "Tab state set since it was opened was reset (tab.route routes, emulation and user agent, init scripts, element ids, the mapping of positions on a scaled screenshot, the request log, HAR recording, run globals), any open dialog was dismissed, and any page still loading was stopped."
+/// Elements of the code are known to the page kit under their node's number plus this, out of the way of those `observe` gives.
+priv const NODES_FROM: u64 = 1_000_000
+
+/// What to run and where.
+pub struct Order { pub code: str = "", pub fn_text: str = "", pub args: std.json.Value = .Null, pub ms: u64, pub at: Place }
+
+/// What the code has shown so far.
+pub struct Output { pub entries: Vec<str> = [], pub shots: Vec<Shot> = [], pub news: Vec<str> = [], priv text: str = "" }
+
+pub enum Ran {
+    Value(Option<std.json.Value>),
+    Threw(str),
+    /// Its time was up; what it was at.
+    Late(str),
+    /// Its time was up, and it does not even answer.
+    Hung,
+    /// Stopped by the user. `true`: the host ended the run properly.
+    Stopped(bool),
+    /// The process ended by itself.
+    Died(str),
+    /// The page is gone.
+    Lost(Fault),
+}
+
+/// A helper the code waits for.
+priv struct Asked { id: str, chain: Vec<Step>, since: u64 = 0, slice: u64 = SLICE_MS }
+
+priv fn Output.flush(mut o: Output) {
+    if o.text.is_empty() { return }
+    o.entries.push(if o.text.ends_with("\n") { o.text[0..o.text.len() - 1].clone() } else { o.text.clone() })
+    o.text = ""
+}
+
+priv fn Output.entry(mut o: Output, text: str) { o.flush(); o.entries.push(text.clone()) }
+
+/// What a run adds when it ran out of time and could have had more.
+priv fn budget_hint(ms: u64) -> str {
+    if ms >= MOST_SECONDS * 1_000 { return "" }
+    " To give long page work more time, raise the Eval cell's `timeout` or pass `timeout` to `tab.run` (seconds, at most $MOST_SECONDS); also raise or disable `tools.maxTimeout` if it caps that budget."
+}
+
+// The process
+
+/// `bun`, else `node`, from the path, and what comes before the script.
+priv fn js_program(env: Vec<str>) -> Option<(str, Vec<str>)> needs { std.sys.Fs } {
+    for name in ["bun", "node"] {
+        for dir in (omp.shell.env_value(env, "PATH") ?? "").split(":") {
+            let program = std.path.join(dir, name)
+            if !dir.starts_with("/") || !(std.sys.Fs.exists(program) ?? false) { continue }
+            return .Some((program, if name == "bun" { [] } else { ["--experimental-vm-modules", "--no-warnings"] }))
+        }
+    }
+    .None
+}
+
+/// The script, in a folder only this user can read. Written for the first run.
+priv fn host_script() -> str needs { Tabs, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let folder = ""
+    Tabs.with { mut p => folder = p.folder.clone() }
+    let path = std.path.join(folder, "tab-host.mjs")
+    if !folder.is_empty() && (std.sys.Fs.exists(path) ?? false) { return path }
+    folder = std.path.join(std.sys.temp_dir(), "omp-browser-${chance_name()}")
+    path = std.path.join(folder, "tab-host.mjs")
+    std.sys.Fs.create_dir_mode(folder, 0o700) ?? fail fault("Could not create $folder")
+    std.sys.Fs.write(path, std.bytes.of_str(tab_host())) ?? fail fault("Could not write $path")
+    Tabs.with { mut p => p.folder = folder.clone() }
+    path
+}
+
+priv fn start_host() -> omp.code.eval.Runner needs { Tabs, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Fault } {
+    let env = omp.shell.read_env()
+    let (program, before) = js_program(env) ?? fail fault("tab.run() needs `bun` or `node` on PATH; call the helpers one by one instead")
+    let script = host_script()?
+    let args: Vec<str> = ["-c", HOST_SHELL, "sh", program.clone()]
+    args.append_cloned(before)
+    args.push(script.clone())
+    // Bun reads settings and `.env` files where it starts.
+    omp.code.eval.Runner.start("/bin/sh", args, env, std.path.parent(script) ?? "/") catch { e => fail fault("Cannot start $program: ${e.kind}") }
+}
+
+/// The process of a tab that has run code before.
+priv fn take_host(name: str) -> Option<omp.code.eval.Runner> needs { Tabs, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let found = Vec.new_linear<Hosted>()
+    Tabs.with { mut p => for i in 0..p.hosts.len() { if p.hosts[i].name == name { if move (try p.hosts.remove(i)) is .Ok(h) { found.push_linear(move h) }; break } } }
+    let first = try found.remove(0)
+    found.drain_with({ move h => Hosted.end(move h) })
+    match move first {
+        .Ok(h) => { let Hosted { runner, .. } = move h; .Some(move runner) },
+        .Err(_) => .None,
+    }
+}
+
+priv fn keep_host(name: str, move runner: omp.code.eval.Runner) needs { Tabs, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let back: Option<Hosted> = .Some(Hosted { name: name.clone(), runner: move runner })
+    Tabs.with { mut p => if move std.mem.replace<Option<Hosted>>(mut back, .None) is .Some(h) { p.hosts.push_linear(move h) } }
+    if move back is .Some(h) { Hosted.end(move h) }
+}
+
+// What the code asks for
+
+/// The element behind `id(n)` or `ref(id)`.
+pub fn Tab.handle_aim(mut t: Tab, handle: Step, budget: Budget) -> Aim needs { Lines, std.sys.Clock, omp.core.Front } fails { Fault } {
+    let given = handle.arg(0)
+    t.begin("tab.${handle.method}(${given.encode()})", budget.quick)
+    if handle.method == "id" { return t.observed_aim(given)? }
+    let found = Aim { spec: obj([("engine", txt("ariaRef")), ("ref", txt(text_argument(given)))]), shown: given.encode() }
+    if t.count(found)? == 0 { fail fault("Unknown ARIA ref ${given.encode()}. Run tab.ariaSnapshot() to refresh the refs.") }
+    found
+}
+
+/// How the host finds the element `a` on its own connection.
+priv fn Tab.node_answer(mut t: Tab, a: Aim) -> std.json.Value needs { Lines, std.sys.Clock, omp.core.Front } fails { Fault } {
+    let object = t.element_object(a.spec, a.frame)?
+    let session = t.frame(a.frame)?.session.clone()
+    let found = t.ask_in(session, "DOM.describeNode", obj([("objectId", txt(object))]))?
+    obj([("node", deep_or_null(deep_or_null(found, "node"), "backendNodeId")), ("frame", txt(if a.frame.is_empty() { t.main } else { a.frame }))])
+}
+
+/// An element the host knows by its node.
+priv fn Tab.node_aim(mut t: Tab, place: Step) -> Aim needs { Lines, std.sys.Clock, omp.core.Front } fails { Fault } {
+    let (node, frame) = (place.arg(0).as_u64() ?? 0, place.arg(1).as_str() ?? "")
+    if frame == t.main { frame = "" }
+    let id = NODES_FROM + node
+    // The page kit has to be there.
+    let _ = t.kit("forget", [std.json.Value.from_u64(id)], frame)?
+    let is_there = match (try t.on_node(frame, node, REMEMBER, id)) { .Ok(v) => v.as_bool() ?? false, .Err(f) => if f.kind == Kind.Protocol || f.kind == Kind.Moved || f.kind == Kind.Page { false } else { fail f.clone() } }
+    if !is_there { fail fault("The element of this handle is no longer in the page; find it again.") }
+    Aim { spec: obj([("engine", txt("id")), ("id", std.json.Value.from_u64(id))]), shown: "handle", frame }
+}
+
+/// Runs one helper. The answer has `value`, or `node` and `frame` for an element, and the address of the page.
+priv fn Tab.served(mut t: Tab, chain: Vec<Step>, at: Place, b: Budget, mut shots: Vec<Shot>) -> std.json.Value
+    needs { Lines, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, omp.core.Front } fails { Fault }
+{
+    let first = chain[0].clone()
+    let is_alone = chain.len() == 1
+    let value: Option<std.json.Value> = match first.method {
+        "arrived" => {
+            t.begin("tab.evaluate()", b.all)
+            t.catch_up()?
+            while !t.traffic.pending_page.is_empty() { let _ = t.hear(50)? }
+            .None
+        },
+        "frame" if is_alone => return obj([("frame", txt(t.find_frame(text_argument(first.arg(0)))?))]),
+        "id" | "ref" if is_alone => { let a = t.handle_aim(first, b)?; return t.node_answer(a)? },
+        "waitFor" | "waitForSelector" if is_alone => {
+            let is_there = (t.on_selector(first, "tab", "", at, b)? ?? .Null).as_bool() ?? false
+            let wants_none = first.method == "waitForSelector" && omp.core.flag_at(wait_options(first.arg(1))?, "detached") == .Some(true)
+            if is_there && !wants_none { let a = Aim.of(first.arg(0), "")?; return t.node_answer(a)? }
+            .Some(.Null)
+        },
+        "node" => {
+            let (a, step) = (t.node_aim(first)?, chain[1].clone())
+            if step.method == "press" { t.press(text_argument(step.arg(0)), .Some(a), b.action)?; .None } else { t.on_element(step, "handle.${step.method}()", a, at, b)? }
+        },
+        "frameId" => t.in_frame(chain[1], text_argument(first.arg(0)), at, b, mut shots)?,
+        _ => t.call(parse_call(chain)?, at, b, mut shots)?,
+    }
+    let fields: Vec<(str, std.json.Value)> = [("url", txt(t.url()))]
+    if value is .Some(v) { fields.push(("value", v)) }
+    obj(move fields)
+}
+
+priv fn Asked.timeout(a: Asked) -> std.json.Value { deep_or_null(a.chain[0].arg(if a.chain[0].method == "waitForDownload" { 0 } else { 1 }), "timeout") }
+
+/// Tries a wait for a moment. `None`: go on waiting.
+priv fn Tab.tried(mut t: Tab, mut a: Asked, at: Place, b: Budget, mut shots: Vec<Shot>) -> Option<Result<std.json.Value, Fault>>
+    needs { Lines, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, omp.core.Front }
+{
+    let given = a.timeout()
+    let (most, passed) = (b.wait(given), now_ms() - a.since)
+    let method = a.chain[0].method.clone()
+    let slice = std.num.max(std.num.min(a.slice, most - std.num.min(most, passed)), 1)
+    let short = Budget { all: slice, quick: slice, action: slice }
+    // The browser is told where to save once, and then asked only when a file is there.
+    let got = if method == "waitForDownload" && a.slice != SLICE_MS && !t.has_load() { Result<std.json.Value, Fault>.Err(Fault { kind: .Timeout, message: "" }) } else { try t.served(a.chain, at, short, mut shots) }
+    let .Err(f) = got else { return .Some(got) }
+    if f.kind != Kind.Timeout { return .Some(got) }
+    passed = now_ms() - a.since
+    let took = " timed out after ${short.wait(given)}ms"
+    if method == "waitFor" && given.is_null() && passed >= FAIL_FAST_MS && f.message.ends_with(NO_MATCH) { return .Some(.Err(Fault { kind: .Timeout, message: f.message.replace(took, " failed fast after ${FAIL_FAST_MS}ms") })) }
+    if passed >= most {
+        let words = if method == "waitForDownload" { "tab.waitForDownload() timed out after ${most}ms; ${t.loads_note(wall_ms() - passed)}" } else { f.message.replace(took, " timed out after ${most}ms") }
+        return .Some(.Err(Fault { kind: .Timeout, message: words }))
+    }
+    // A page that did not even answer in this time gets more of it.
+    if f.message.ends_with(took) { a.slice = std.num.min(a.slice * 2, 3_000) } else if method == "waitForDownload" { a.slice = SLICE_MS + 1 }
+    .None
+}
+
+priv fn reply(mut h: omp.code.eval.Runner, id: str, got: Result<std.json.Value, Fault>) {
+    h.say(match got {
+        .Ok(v) => obj([("type", txt("reply")), ("id", txt(id)), ("ok", .Bool(true)), ("answer", v.clone())]),
+        .Err(f) => obj([("type", txt("reply")), ("id", txt(id)), ("ok", .Bool(false)), ("error", txt(f.message)), ("plain", .Bool(f.kind == Kind.Page)), ("timeout", .Bool(f.kind == Kind.Timeout))]),
+    }.encode())
+}
+
+/// Hears what happened meanwhile, without a wait.
+priv fn Tab.keep_up(mut t: Tab) needs { Lines, std.sys.Clock, omp.core.Front } fails { Fault } { t.begin("tab.run()", GRACE_MS); t.catch_up()? }
+
+/// Tells the code and the model of the dialogs the page newly shows.
+priv fn Tab.look_for_modals(mut t: Tab, mut h: omp.code.eval.Runner, mut out: Output) needs { Lines, std.sys.Clock, omp.core.Front } {
+    for d in t.fresh_modals() {
+        out.news.push(modal_notice(d))
+        let o = omp.core.Obj.new()
+        omp.core.each_field(d, { k, v => if k != "id" { o.put(k, v.clone()) } })
+        h.say(obj([("type", txt("dialog")), ("dialog", omp.core.Obj.done(move o))]).encode())
+    }
+}
+
+/// Lets the host run the code and answers what it asks for until it is done. `ask` answers the other tools.
+pub fn Tab.run_code(mut t: Tab, mut h: omp.code.eval.Runner, o: Order, mut out: Output, ask: (str, std.json.Value) -> Result<std.json.Value, str>) -> Ran
+    needs { Lines, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, omp.core.Front }
+{
+    let (began, budget, errors, id) = (now_ms(), Budget.of(o.ms), t.console.page_errors(), chance_name())
+    let fields: Vec<(str, std.json.Value)> = [("type", txt("run")), ("id", txt(id)), ("name", txt(o.at.tab)), ("timeoutMs", std.json.Value.from_u64(o.ms)), ("cwd", txt(o.at.cwd)), ("roots", no_fields()), ("endpoint", txt(t.endpoint)), ("target", txt(t.target))]
+    if o.fn_text.is_empty() { fields.push(("code", txt(o.code))) } else { fields.push(("fn", txt(o.fn_text))); fields.push(("args", if o.args.is_array() { o.args.clone() } else { omp.core.list([]) })) }
+    h.say(obj(move fields).encode())
+    let (asked, waits): (Vec<Asked>, Vec<Asked>) = ([], [])
+    let looked = began
+    let stop_at: Option<u64> = .None
+    loop {
+        let is_open = h.pump(if asked.is_empty() { 3 } else { 0 })
+        for line in h.lines() {
+            let f = std.json.Value.parse(line) ?? continue
+            match omp.core.text_or(f, "type", "") {
+                "call" => asked.push(Asked { id: omp.core.text_or(f, "id", ""), chain: steps_of(deep_or_null(f, "chain")), since: now_ms() }),
+                "tool" => {
+                    let got = ask(omp.core.text_or(f, "name", ""), deep_or_null(f, "args"))
+                    reply(mut h, omp.core.text_or(f, "id", ""), match got { .Ok(v) => .Ok(v), .Err(why) => .Err(fault(why)) })
+                },
+                "text" => out.text.push(omp.core.text_or(f, "text", "")),
+                "image" => { out.flush(); out.shots.push(Shot { data: omp.core.text_or(f, "data", ""), mime: omp.core.text_or(f, "mimeType", ""), path: "", width: 0, height: 0, bytes: 0 }) },
+                "status" => { let e = deep_or_null(f, "event").encode(); out.entry(std.json.format_pretty(e) ?? e) },
+                "done" if omp.core.text_or(f, "id", "") == id => {
+                    out.flush()
+                    if stop_at is .Some(_) { return .Stopped(true) }
+                    if omp.core.flag_at(f, "ok") ?? false { t.look_for_modals(mut h, mut out); return .Value(omp.core.at(f, "value")) }
+                    let e = deep_or_null(f, "error")
+                    let words = omp.core.text_or(e, "message", "")
+                    if omp.core.flag_at(e, "late") ?? false { return .Late("$words${t.left_behind(errors)}") }
+                    t.look_for_modals(mut h, mut out)
+                    return .Threw(if omp.core.flag_at(e, "lacksPage") ?? false { "$words: tab.run code runs in omp's Bun runtime, not in the page; run page code with tab.evaluate(...)" } else { words })
+                },
+                _ => {},
+            }
+        }
+        if !is_open { return .Died(h.last_words()) }
+        let now = now_ms()
+        if stop_at is .Some(at) { if now >= at { return .Stopped(false) }; continue }
+        if omp.core.Front.stopped() { h.say(r#"{"type":"abort"}"#); stop_at = .Some(now + GRACE_MS); continue }
+        if now >= began + o.ms + GRACE_MS { return .Hung }
+        if !asked.is_empty() {
+            let a = asked[0].clone()
+            let _ = try asked.remove(0)
+            if a.chain.is_empty() { reply(mut h, a.id, .Err(fault("Action 'call' requires a non-empty 'chain'."))); continue }
+            if a.chain.len() == 1 && has_name(WAITS, a.chain[0].method) { waits.push(a); continue }
+            let notes = t.notes.len()
+            let got = try t.served(a.chain, o.at, budget, mut out.shots)
+            // Where a picture was put stands between what the code prints.
+            if a.chain[a.chain.len() - 1].method == "screenshot" { while t.notes.len() > notes { let line = t.notes[notes].clone(); let _ = try t.notes.remove(notes); out.entry(line) } }
+            if got is .Err(f) { if f.kind == Kind.Gone { return .Lost(f.clone()) } }
+            reply(mut h, a.id, got)
+            continue
+        }
+        if !waits.is_empty() {
+            let a = waits[0].clone()
+            let _ = try waits.remove(0)
+            match t.tried(mut a, o.at, budget, mut out.shots) {
+                .Some(got) => { if got is .Err(f) { if f.kind == Kind.Gone { return .Lost(f.clone()) } }; reply(mut h, a.id, got) },
+                .None => waits.push(a),
+            }
+        } else if (try t.keep_up()) is .Err(f) { if f.kind == Kind.Gone { return .Lost(f.clone()) } }
+        if now - looked >= LOOK_EVERY_MS { looked = now; t.look_for_modals(mut h, mut out) }
+    }
+}
+
+/// What may have kept the code from ending.
+priv fn Tab.left_behind(t: Tab, errors_before: u64) -> str {
+    let out = ""
+    if t.dialog is .Some(d) { out.push("; a ${d.kind}(${quoted(first_chars(d.message, 80))}) dialog opened during this run and may still block the page — use tab.handleDialog() or tab.setDialogs(\"accept\"|\"dismiss\")") }
+    let n = t.console.page_errors() - errors_before
+    if n > 0 { out.push("; $n page error(s) since run start — see tab.errors()") }
+    out
+}
+
+/// A new connection to the same page. What was set on the old one is gone with it.
+priv fn Tab.renewed(mut t: Tab, kind: Ground, dialogs: str, allowed: Vec<str>) -> Tab needs { Lines, std.sys.Clock, std.sys.Env, std.sys.Fs, omp.core.Front } fails { Fault } {
+    t.begin_call(GRACE_MS)
+    if t.dialog is .Some(_) { let _ = try t.answer_dialog(false, .None) }
+    t.let_go()
+    t.stop_loading()
+    let n = Tab.of(Lines.open(t.endpoint, RENEW_MS)?, t.target, t.size)
+    n.endpoint = t.endpoint.clone()
+    n.begin_call(RENEW_MS)
+    n.label = "reattaching the tab"
+    let folder = t.loads.folder.clone()
+    let ready: Result<(), Fault> = try {
+        n.attach(kind, dialogs)?
+        if !folder.is_empty() { n.take_downloads(folder)? }
+        if !allowed.is_empty() { n.traffic.allowed = allowed.clone(); n.intercept()? }
+    }
+    if ready is .Err(f) { Tab.leave(move n); fail f.clone() }
+    n.modals = t.modals.clone()
+    move n
+}
+
+priv fn run_tab(name: str, p: std.json.Value, here: Here, ms: u64, ask: (str, std.json.Value) -> Result<std.json.Value, str>) -> Done
+    needs { Tabs, Lines, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
+{
+    let (code, fn_text) = (omp.core.text_or(p, "code", "").trim().clone(), omp.core.text_or(p, "fn", "").trim().clone())
+    if code.is_empty() == fn_text.is_empty() { fail fault("Action 'run' requires exactly one of 'code' or 'fn'.") }
+    let order = Order { code, fn_text, args: deep_or_null(p, "args"), ms, at: Place { tab: name.clone(), cwd: here.cwd.clone(), folder: screenshot_folder(here.cwd) } }
+    let t = take_tab(name, IN_USE, here.owner)?
+    let (kind, dialogs, allowed): (Ground, str, Vec<str>) = (.Connected(""), "", [])
+    Tabs.with { mut k => if k.seat(name) is .Some(i) { kind = k.seats[i].kind.clone(); dialogs = k.seats[i].dialogs.clone(); allowed = k.seats[i].allowed.clone() } }
+    t.tab.begin_call(ms + GRACE_MS)
+    let ready: Result<(), Fault> = try {
+        t.tab.wake(name)?
+        t.tab.catch_up()?
+    }
+    if ready is .Err(f) { put_back(move t); fail f.clone() }
+    let h = match move take_host(name) {
+        .Some(h) => move h,
+        .None => match move (try start_host()) { .Ok(h) => move h, .Err(f) => { put_back(move t); fail f } },
+    }
+    let out = Output {}
+    let ran = t.tab.run_code(mut h, order, mut out, ask)
+    if ran is .Value(_) || ran is .Threw(_) || ran is .Stopped(true) { keep_host(name, move h) } else { h.finish() }
+    let wrong: Option<Fault> = .None
+    let value: Option<std.json.Value> = .None
+    match ran {
+        .Value(v) => value = v.clone(),
+        .Threw(words) => wrong = .Some(fault(words)),
+        .Died(how) => wrong = .Some(fault("The process of tab.run() $how. The next run starts a new one.")),
+        .Lost(f) => wrong = .Some(f.clone()),
+        .Hung => wrong = .Some(Fault { kind: .Timeout, message: "Browser code execution hung past its ${ms}ms budget, so omp released tab ${quoted(name)} (closing its page if omp opened it); open it again with browser.open().${budget_hint(ms)}" }),
+        .Late(words) => match move (try t.tab.renewed(kind, dialogs, allowed)) {
+            .Ok(fresh) => {
+                Tab.leave(std.mem.replace<Tab>(mut t.tab, move fresh))
+                wrong = .Some(Fault { kind: .Timeout, message: "$words. omp reattached the tab to a new worker without reloading its page. $RESETS${budget_hint(ms)}" })
+            },
+            .Err(_) => {
+                t.tab.is_gone = true
+                wrong = .Some(Fault { kind: .Timeout, message: "$words. The tab could not be reattached and was released; open it again with browser.open().${budget_hint(ms)}" })
+            },
+        },
+        .Stopped(_) => {
+            t.tab.begin_call(GRACE_MS)
+            t.tab.let_go()
+            if !t.tab.traffic.pending_page.is_empty() { t.tab.stop_loading() }
+            wrong = .Some(Fault { kind: .Stopped, message: "Operation aborted" })
+        },
+    }
+    let lines = t.tab.modals.held.clone()
+    lines.append_cloned(out.news)
+    t.tab.modals.held = if wrong is .None { [] } else { lines.clone() }
+    lines.append_cloned(out.entries)
+    t.tab.settle_loads()
+    lines.append_cloned(t.tab.notes)
+    let url = t.tab.url()
+    put_back(move t)
+    if ran is .Hung {
+        let _ = try close_tab(name)
+        Tabs.with { mut k => k.killed.push((name.clone(), "Browser code execution hung past its ${ms}ms budget")) }
+    }
+    if wrong is .Some(f) { touch(name); fail f }
+    Done { text: std.text.join(lines, "\n"), shots: out.shots.filter({ s => !s.data.is_empty() }), details: details("run", name, results(url, touch(name), out.shots, value)) }
+}

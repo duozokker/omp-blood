@@ -50,7 +50,7 @@ priv fn with_said<T>(agent: str, job: |mut bsqlite.Database| -> T from { job } f
 pub enum SaidSync {
     /// Everything on disk is indexed: files with new messages, and those messages.
     Synced { files: u64, messages: u64 },
-    /// Another process is at it.
+    /// Another process is at it, or the time was up. The next call goes on.
     Busy,
 }
 
@@ -70,7 +70,7 @@ priv fn passage_of(entry: std.json.Value) -> Option<Passage> {
 }
 
 /// The type at the head of a record, which spares parsing the long ones nobody wants.
-priv fn head_type(line: str) -> str {
+pub fn head_type(line: str) -> str {
     let head = line[0..line.floor_char_boundary(64)].clone()
     let parts = head.split("\"")
     if parts.len() > 3 && parts[0].trim() == "{" && parts[1] == "type" && parts[2].trim() == ":" { parts[3].clone() } else { "" }
@@ -117,11 +117,14 @@ priv fn bytes_at(path: str, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sy
     if done.is_ok() { .Some(into.view_of().to_vec()) } else { .None }
 }
 
-/// Reads one file from `offset` to its last whole line, a step per transaction. `known` is its row, 0 for a new or a
+/// Whether `until`, in Unix milliseconds, has come.
+priv fn is_past(until: Option<i64>) -> bool needs { std.sys.Clock } { match until { .Some(t) => now_ms() >= t, .None => false } }
+
+/// Reads one file from `offset` to its last whole line or until the time is up, a step per transaction. `known` is its row, 0 for a new or a
 /// shrunken one. Answers the messages added; a file without a header is left out.
-priv fn index_file(mut db: bsqlite.Database, path: str, size: u64, known: i64, offset: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn index_file(mut db: bsqlite.Database, path: str, size: u64, known: i64, offset: u64, until: Option<i64>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let (id, at, step, added) = (known, offset, SAID_STEP, 0u64)
-    while at < size {
+    while at < size && !is_past(until) {
         let .Some(bytes) = bytes_at(path, at, if size - at < step { size - at } else { step }) else { break }
         let end = bytes.len()
         while end > 0 && bytes[end - 1] != '\n' { end -= 1 }
@@ -158,8 +161,8 @@ priv fn index_file(mut db: bsqlite.Database, path: str, size: u64, known: i64, o
     added
 }
 
-/// Brings the index up to what is on disk.
-pub fn sync_said(agent: str) -> SaidSync needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+/// Brings the index up to what is on disk, as far as it gets until `until` (Unix milliseconds).
+pub fn sync_said(agent: str, until: Option<i64> = .None) -> SaidSync needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     with_said(agent, { mut db =>
         let .Ok(lock) = (try take_lock("${said_file(agent)}.sync", 1)) else { return .Busy }
         defer std.sys.Fs.close_quiet(move lock)
@@ -170,12 +173,14 @@ pub fn sync_said(agent: str) -> SaidSync needs { std.sys.Fs, std.sys.Clock } fai
         found.sort_by({ a, b => b.0.cmp(a.0) })
         let (files, messages) = (0u64, 0u64)
         for (_, size, path) in found {
+            if is_past(until) { return .Busy }
             let (id, offset) = known.lookup(path) ?? (0, 0)
             let _ = known.remove(path)
             if id != 0 && offset == size { continue }
-            let added = if size < offset { index_file(mut db, path, size, 0, 0)? } else { index_file(mut db, path, size, id, offset)? }
+            let added = if size < offset { index_file(mut db, path, size, 0, 0, until)? } else { index_file(mut db, path, size, id, offset, until)? }
             if added > 0 { files += 1; messages += added }
         }
+        if is_past(until) { return .Busy }
         // No files at all means that the folder cannot be read, not that everything was deleted.
         if !found.is_empty() && !known.is_empty() {
             in_write(mut db, { mut d =>
@@ -250,12 +255,27 @@ pub fn said_in(agent: str, query: str, sessions: Vec<str>, each: u64, w: Within)
     })?
 }
 
-/// Messages of every role in each file that is indexed to its end. `scan` counts only the first 4 KiB.
+/// The files of these sessions, as far as they are indexed: those started in `cwd`, or all.
+pub fn said_files(agent: str, sessions: Vec<str>, cwd: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if sessions.is_empty() { return [] }
+    let args: Vec<bsqlite.OwnedVal> = []
+    for s in sessions { args.push(text_val(s)) }
+    let here = if cwd is .Some(c) { args.push(text_val(c)); " AND cwd = ?" } else { "" }
+    with_said(agent, { mut db => db.query_params("SELECT path FROM files WHERE session_id IN (${marks(sessions.len())})$here", args.view_of())?.rows.map({ r => text_col(r, 0) }) })?
+}
+
+priv const MESSAGE_HEAD: str = "{\"type\":\"message\""
+
+/// Counts the messages of every role in the whole files, from the index where it is current. `scan` counts only the first 4 KiB.
 pub fn count_messages(agent: str, mut list: Vec<Info>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if !(std.sys.Fs.exists(said_file(agent)) ?? false) { return }
-    with_said(agent, { mut db =>
-        let known: Map<str, (u64, u64)> = Map.new()
-        for r in db.query("SELECT path, indexed, messages FROM files")?.rows { known.insert(text_col(r, 0), (int_col(r, 1).to_u64(), int_col(r, 2).to_u64())) }
-        for i in 0..list.len() { if known.lookup(list[i].path) is .Some((indexed, messages)) { if indexed == list[i].size { list[i].messages = messages } } }
-    })?
+    let known: Map<str, (u64, u64)> = Map.new()
+    if std.sys.Fs.exists(said_file(agent)) ?? false {
+        for r in with_said(agent, { mut db => db.query("SELECT path, indexed, messages FROM files")?.rows })? { known.insert(text_col(r, 0), (int_col(r, 1).to_u64(), int_col(r, 2).to_u64())) }
+    }
+    for i in 0..list.len() {
+        let indexed = known.lookup(list[i].path)
+        if indexed is .Some((to, messages)) { if to == list[i].size { list[i].messages = messages; continue } }
+        let text: Option<str> = try std.sys.Fs.read_text(list[i].path)
+        if text is .Some(text) { list[i].messages = count_of("\n$text", "\n$MESSAGE_HEAD") }
+    }
 }
