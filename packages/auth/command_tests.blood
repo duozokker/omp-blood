@@ -1,0 +1,216 @@
+namespace omp.auth
+
+/// A terminal that is a pipe: what is typed goes in, both streams are kept.
+priv struct Screen { typed: Vec<u8>, out: str, err: str }
+
+priv fn screen(typed: str = "") -> std.sync.Shared<std.sync.Mutex<Screen>> { std.sync.Shared.new_mutex(Screen { typed: std.bytes.of_str(typed), out: "", err: "" }) }
+
+priv fn printed(s: std.sync.Shared<std.sync.Mutex<Screen>>) -> Screen { std.sync.Shared.with_mutex(s) { mut x => x.clone() } }
+
+priv fn take_typed(screen: std.sync.Shared<std.sync.Mutex<Screen>>, mut into: std.bytes.Bytes, max: u64) -> u64 {
+    std.sync.Shared.with_mutex(screen) { mut s =>
+        // `STATE` is the state of the page that was shown, as the address the browser ends at carries it.
+        if s.out.contains("state=") {
+            let state = s.out.split("state=")[1].split("&")[0].split("\n")[0].clone()
+            s.typed = std.bytes.of_str((std.text.from_utf8(s.typed) ?? "").replace("STATE", state))
+        }
+        let n = std.num.min(max, s.typed.len())
+        into.push_bytes(s.typed.slice(0, n).view_of())
+        s.typed = s.typed.slice(n, s.typed.len())
+        n
+    }
+}
+
+priv fn words(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bytes)
+    b.to_str() ?? "?"
+}
+
+priv layer std.sys.Stdio.Screen(screen: std.sync.Shared<std.sync.Mutex<Screen>>): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { take_typed(screen, mut into, 65_536) }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        take_typed(screen, mut into, max_bytes)
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { std.sync.Shared.with_mutex(screen) { mut s => s.out.push(words(bytes)) } }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sync.Shared.with_mutex(screen) { mut s => s.err.push(words(bytes)) } }
+    fn eprintln(s: str) { std.sync.Shared.with_mutex(screen) { mut x => x.err.push("$s\n") } }
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+priv const DEV: str = r#"{"access":"test-access","refresh":"test-refresh","expires":1900000000000,"email":"dev@example.com","accountId":"acct-1"}"#
+priv const OTHER: str = r#"{"access":"test-access","refresh":"test-refresh","expires":1900000000000,"email":"other@example.com","accountId":"acct-2"}"#
+priv const STALE: str = r#"{"access":"stale-access","refresh":"stale-refresh","expires":1900000000000,"email":"dev@example.com","accountId":"acct-1"}"#
+priv const KEY_A: str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+priv const KEY_B: str = "BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+
+// upstream: auth-transfer.test.ts
+test "exported logins replace the same accounts on the other machine and leave the rest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "credentials.json")
+        let laptop = screen()
+        defer std.sync.Shared.release_mutex(move laptop)
+        provide { Book.File(std.path.join(dir.path(), "laptop.db"), .None, false) } {
+            let _ = Book.save(Login.of_key("openai", "test-laptop-key", false))?
+            let _ = Book.save(oauth("anthropic", DEV))?
+            provide { std.sys.Stdio.Screen(laptop) } { provide { std.sys.Env.Empty } { assert run_auth_export() == 0 } }
+        }
+        let got = printed(laptop)
+        assert got.out.starts_with("{\n  \"version\": 1,\n  \"credentials\": [\n    {\n      \"provider\": \"openai\",\n      \"credential\": {\n        \"type\": \"api_key\",\n        \"key\": \"test-laptop-key\"\n      }\n    },")
+        assert got.err.starts_with("warning: this output holds live secrets, including 1 OAuth refresh token(s). Providers that rotate")
+        std.sys.write_text(file, got.out)?
+        for is_seeded in [false, true] {
+            provide { Book.File(std.path.join(dir.path(), "cloud-$is_seeded.db"), .None, false) } {
+                if is_seeded {
+                    let _ = Book.save(Login.of_key("openai", "old-key", false))?
+                    let _ = Book.save(oauth("anthropic", STALE))?
+                    let _ = Book.save(oauth("anthropic", OTHER))?
+                }
+                let cloud = screen(got.out)
+                defer std.sync.Shared.release_mutex(move cloud)
+                provide { std.sys.Stdio.Screen(cloud) } { provide { std.sys.Env.Empty } { assert run_auth_import(if is_seeded { file } else { "-" }) == 0 } }
+                assert printed(cloud).err == "Imported 2 credential(s) for openai, anthropic.\n"
+                let keys = Book.logins("openai", false)
+                assert keys.len() == 1 && keys[0].key() == "test-laptop-key"
+                let logins = Book.logins("anthropic", false)
+                assert logins.len() == (if is_seeded { 2 } else { 1 }) && logins.any({ l => same_json(l.data, std.json.Value.parse(DEV) ?? .Null) })
+                assert !logins.any({ l => l.access() == "stale-access" })
+            }
+        }
+    }
+}
+
+test "a document that cannot be imported names the entry" {
+    let cases: Vec<(str, str)> = [
+        ("nope", "x is not valid JSON."), ("[]", "x is not an `omp auth export` document."),
+        (r#"{"version":2,"credentials":[]}"#, "x has export version 2; this omp reads version 1."), (r#"{"credentials":[]}"#, "x has export version undefined; this omp reads version 1."),
+        (r#"{"version":1}"#, "x has no credentials array."), (r#"{"version":1,"credentials":[{}]}"#, "x: credentials[0] has no provider."),
+        (r#"{"version":1,"credentials":[{"provider":"openai"}]}"#, "x: credentials[0] (openai): credential is not an object."),
+        (r#"{"version":1,"credentials":[{"provider":"openai","credential":{"type":"api_key"}}]}"#, "x: credentials[0] (openai): API key credential has no key."),
+        (r#"{"version":1,"credentials":[{"provider":"openai","credential":{"type":"x"}}]}"#, "x: credentials[0] (openai): unknown credential type \"x\"."),
+        (r#"{"version":1,"credentials":[{"provider":"anthropic","credential":{"type":"oauth","access":"a"}}]}"#, "x: credentials[0] (anthropic): OAuth credential needs string access/refresh tokens and a numeric expires."),
+        (r#"{"version":1,"credentials":[{"provider":"anthropic","credential":{"type":"oauth","access":"a","refresh":"__remote__","expires":1}}]}"#, "x: credentials[0] (anthropic): OAuth credential has no refresh token (it comes from an auth-broker snapshot)."),
+    ]
+    for (text, want) in cases {
+        let said = match try parse_export(text, "x") { .Ok(_) => "fine", .Err(e) => e.message.clone() }
+        assert said == want
+    }
+}
+
+test "the key of the store is shown, exchanged, and put back when the rows cannot follow" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "agent.db")
+        let held = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move held)
+        let s = screen("$KEY_B\n")
+        defer std.sync.Shared.release_mutex(move s)
+        provide { Vault.Memory(held), std.sys.Stdio.Screen(s) } {
+            provide { std.sys.Env.Empty } {
+                provide { Book.File(path, MasterKey.parse(KEY_A), true) } {
+                    let _ = Book.save(oauth("anthropic", DEV))?
+                    assert run_auth_key(.None) == 1
+                    Vault.write(KEY_A)?
+                    assert run_auth_key(.None) == 0 && run_auth_key(.Some("short")) == 1 && run_auth_key(.Some("-")) == 0
+                    assert Vault.read()? == .Some(KEY_B)
+                }
+                assert printed(s).out == "$KEY_A\n"
+                assert printed(s).err == "error: this machine's credential vault holds no master key.\nwarning: this key decrypts every encrypted credential in agent.db.\nerror: a master key is 32 bytes, base64-encoded, as `omp auth key` prints it\nStored the master key; re-encrypted 1 credential(s).\n"
+                provide { Book.File(path, MasterKey.parse(KEY_A), true) } { assert Book.is_sealed("anthropic") }
+                provide { Book.File(path, vault_key(), true) } {
+                    assert Book.logins("anthropic", false)[0].access() == "test-access"
+                    // A row nobody can open stops the exchange before the vault changes.
+                    Vault.write(KEY_A)?
+                    let third = "BQECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+                    assert run_auth_key(.Some(third)) == 1 && Vault.read()? == .Some(KEY_A)
+                }
+            }
+        }
+    }
+}
+
+test "omp login lists, asks, stores and says where" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let choices = login_choices()
+        let place: u64 = 0
+        for i in 0..choices.len() { if choices[i].id == "together" { place = i + 1 } }
+        let cases: Vec<(str, str, u8, str, str)> = [
+            ("", "$place\nk-1\n", 0, "\nLogged in to Together\nCredentials saved to /none/.omp/agent/agent.db\n", ""),
+            ("", "x\n", 1, "", "Login failed: Invalid selection: x\n"), ("", "9999\n", 1, "", "Login failed: Invalid selection: 9999\n"), ("", "", 1, "", "Login failed: Login cancelled\n"),
+            ("nope", "", 1, "", "Login failed: Unknown OAuth provider 'nope'. Run `omp login` to pick one.\n"),
+            ("together", "", 1, "", "Login failed: Login cancelled\n"),
+        ]
+        for (provider, typed, code, end, err) in cases {
+            let s = screen(typed)
+            defer std.sync.Shared.release_mutex(move s)
+            provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false), http.Client.Stub(.empty()), std.sys.Stdio.Screen(s) } {
+                http.ClientStubCtrl.on(.Get, .Any, 200, "{}")
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [("HOME", "/none")])?) } { assert run_login(provider, false, { _ => () }) == code }
+                let got = printed(s)
+                assert got.err == err
+                assert got.out.ends_with(end)
+                if provider.is_empty() { assert got.out.starts_with("Select a provider:\n\n  1. ${choices[0].name}\n") && got.out.contains("Enter number (1-${choices.len()}): ") }
+            }
+        }
+    }
+}
+
+test "omp token prints a key, unpacks an object and lists accounts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false), http.Client.Stub(.empty()) } {
+            let _ = Book.save(Login.of_key("openai", "k-1", true))?
+            let _ = Book.save(Login.of_key("otari", r#"{"token":"inner","baseUrl":"u"}"#, true))?
+            let _ = Book.save(oauth("anthropic", DEV))?
+            let _ = Book.save(oauth("anthropic", r#"{"access":"b","refresh":"r","expires":1900000000000,"email":"o@example.com","orgId":"o1","orgName":"Org"}"#))?
+            let _ = Book.save(oauth("mcp_oauth:profile:work:https://m.example", r#"{"access":"m","refresh":"r","expires":1900000000000}"#))?
+            let cases: Vec<(TokenRequest, u8, str, str)> = [
+                (TokenRequest { provider: "OpenAI" }, 0, "k-1\n", ""), (TokenRequest { provider: "otari" }, 0, "inner\n", ""),
+                (TokenRequest { provider: "otari", is_raw: true }, 0, "{\"token\":\"inner\",\"baseUrl\":\"u\"}\n", ""),
+                (TokenRequest { provider: "groq" }, 1, "", "No active credential found for provider \"groq\".\nConfigured providers: anthropic, mcp_oauth:profile:work:https://m.example, openai, otari\n"),
+                (TokenRequest { provider: "anthropic", lists: true }, 0, "1. dev@example.com\n2. o@example.com (Org)\n", ""),
+                (TokenRequest { provider: "anthropic", account: .Some(2) }, 0, "b\n", ""),
+                (TokenRequest { provider: "anthropic", account: .Some(3) }, 1, "", "Invalid --account 3. Provider \"anthropic\" has 2 OAuth account(s) (1-2).\n"),
+                (TokenRequest { provider: "openai", lists: true }, 1, "", "No OAuth accounts found for provider \"openai\".\n--account/--list select among OAuth accounts; this provider has none stored.\n"),
+                (TokenRequest { provider: "mcp_oauth:profile:work:https://m.example" }, 1, "", "Managed MCP credential \"mcp_oauth:profile:work:https://m.example\" belongs to profile \"work\", not the active profile.\n"),
+            ]
+            for (request, code, out, err) in cases {
+                let s = screen()
+                defer std.sync.Shared.release_mutex(move s)
+                provide { std.sys.Stdio.Screen(s) } { provide { std.sys.Env.Empty } { assert run_token(request) == code } }
+                assert printed(s).out == out
+                assert printed(s).err == err
+            }
+        }
+    }
+}
+
+test "omp login shows the page and takes the pasted address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = screen("nonsense\nvscode://gitlab.gitlab-workflow/authentication?code=c-1&state=STATE\n")
+        defer std.sync.Shared.release_mutex(move s)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false), http.Client.Stub(.empty()), std.sys.Stdio.Screen(s) } {
+            http.ClientStubCtrl.on_post("/oauth/token", 200, r#"{"access_token":"a-1","refresh_token":"r-1","expires_in":7200,"created_at":1900000000}"#)
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [("HOME", "/none")])?) } { assert run_login("gitlab-duo-agent", false, { _ => () }) == 0 }
+            assert Book.logins("gitlab-duo-agent", false)[0].access() == "a-1"
+        }
+        let out = printed(s).out
+        assert out.starts_with("\nOpen this URL in your browser:\nhttps://gitlab.com/oauth/authorize?")
+        assert out.contains("Complete GitLab login in your browser.") && out.ends_with("\nLogged in to GitLab Duo Agent\nCredentials saved to /none/.omp/agent/agent.db\n")
+        assert out.contains("Paste the a")
+    }
+}
+
+test "what follows a sign-in: a missing grant, the terms, where to manage it" {
+    let off = login_notes("google-ai-ultra", oauth("google-ai-ultra", r#"{"access":"a","refresh":"r","expires":1,"scope":"openid email"}"#), "`omp login google-ai-ultra`")
+    assert off[0].is_warning && off[0].text.ends_with(" is off: the sign-in did not grant it. Run `omp login google-ai-ultra` to turn it on.")
+    assert off[off.len() - 1].text.starts_with("Manage omp's access: https://")
+}

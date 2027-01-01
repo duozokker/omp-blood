@@ -33,6 +33,8 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   it with `Sockets.Live` over AWS-LC, tests with `Sockets.Live` over `tls.Unaudited`. Set `local: true` only for a server the user configured.
 - Keep to three `fork`s in one function. With a fourth, `bl check` and the package's tests pass and the build of the program
   stops with "UseUninit: reading from an uninitialized or already-moved slot". Give one task two jobs, or split the function.
+  It also comes from a `loop` that overwrites a captured argument and calls a function with a closure and services (`llm/wire/google.blood`):
+  tests pass, the program does not build. Write it as a first call and a `while`.
   The same message comes from a `fork` in a loop that uses a closure parameter or a layer provided in that function. Put the loop in
   a function that takes the services with `needs`.
 - Inside a turn never `fork` a block that calls a service. The compiler copies everything the block can reach into one packet,
@@ -61,3 +63,5 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   beyond that a full build says "[solve] unsupported generics" while `check` is green. So: few layers, each with few `needs`, and
   toolsets are plain functions (see DECISIONS D3), not layers around layers.
 - `std.sys.Host` and an Env or Stdio test layer go into separate `provide`s.
+
+- Files named `*_tests.blood` and `*_spec.blood` are left out of builds, and a `test` block in a product file must not use helpers from them (the build loads it). Product code must never carry such a name; `bl check` and `bl test` stay green and only the build fails.

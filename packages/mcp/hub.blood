@@ -1,0 +1,492 @@
+/// All servers of a session: who is connected, who is being opened, and what they offer.
+namespace omp.mcp
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// Not tried yet, or to be tried again.
+    Waiting,
+    Connecting,
+    Ready,
+    /// Could not be opened. `/mcp reconnect` or a call tries again.
+    Failed,
+    /// Was open and ended. Its tools stay known, and the next call opens it again.
+    Lost,
+}
+
+pub struct Slot {
+    pub server: Server
+    pub state: State = .Waiting
+    /// Added for this session only.
+    pub is_mount: bool = false
+    /// Grows whenever the entry changes; an attempt that began before has no say any more.
+    pub epoch: u64 = 0
+    pub hello: Hello = Hello {}
+    pub tools: Vec<RemoteTool> = []
+    pub resources: Vec<std.json.Value> = []
+    pub templates: Vec<std.json.Value> = []
+    pub prompts: Vec<std.json.Value> = []
+    /// Resources and prompts were asked for since it was opened.
+    pub is_listed: bool = false
+    /// Resource addresses whose changes the server reports.
+    pub watched: Vec<str> = []
+    /// Which revision the server speaks, once known.
+    pub is_modern: Option<bool> = .None
+    /// Why the last attempt failed.
+    pub error: str = ""
+    /// Why the server was opened without its stored login.
+    pub warning: str = ""
+    pub pid: u32 = 0
+    /// Its first attempt ran out of time and one more is due.
+    pub is_second_try: bool = false
+    priv failures: Vec<u64> = []
+    priv refuse_until: u64 = 0
+    priv refused_after: u64 = 0
+    priv last_look: u64 = 0
+}
+
+/// Something the user or the session should hear about.
+pub enum News {
+    Connecting { names: Vec<str> },
+    Connected { name: str, warning: str },
+    Failed { name: str, error: str, path: str },
+    Reconnecting { name: str },
+    Disconnected { name: str },
+    /// The tools, resources or prompts of a server are others now.
+    Changed { name: str, what: str },
+    /// A watched resource changed.
+    Updated { name: str, uri: str },
+    /// Any other notification, for extensions.
+    Said { name: str, method: str, params: std.json.Value },
+}
+
+pub linear struct HubState {
+    pub slots: Vec<Slot>
+    /// The connection of `slots[i]`.
+    pub conns: Vec<Option<Conn>>
+    pub news: Vec<News>
+    pub runners: u64
+    pub is_closing: bool
+    /// When the configuration was last replaced.
+    pub since: u64
+    pub notifications: bool
+}
+
+/// A handle to the servers, shared by everybody who uses them.
+pub struct Hub { pub inner: std.sync.Shared<std.sync.Mutex<HubState>>, pub kept: KeptValues }
+
+priv const CRASHES_MAX: u64 = 5
+priv const CRASH_MS: u64 = 30_000
+priv const NEWS_MAX: u64 = 200
+priv const LOOK_MS: u64 = 250
+
+pub fn Hub.new(servers: Vec<Server>) -> Hub {
+    let state = HubState { slots: [], conns: Vec.new_linear<Option<Conn>>(), news: [], runners: 0, is_closing: false, since: 0, notifications: false }
+    for s in servers { state.add(Slot { server: s.clone() }) }
+    Hub { inner: std.sync.Shared.new_mutex(move state), kept: KeptValues.new() }
+}
+
+pub fn Hub.share(h: Hub) -> Hub { Hub { inner: h.inner.share(), kept: h.kept.share() } }
+
+/// Gives a handle back. The last one ends every server.
+pub fn Hub.release(move h: Hub) needs { std.sys.Process, http.Client } {
+    let Hub { inner, kept } = move h
+    KeptValues.release(move kept)
+    std.sync.Shared.release_mutex_with(move inner) { move state =>
+        let HubState { conns, .. } = move state
+        close_all(move conns)
+    }
+}
+
+/// Ends connections nobody uses any more.
+pub fn close_all(move conns: Vec<Option<Conn>>) needs { std.sys.Process, http.Client } {
+    conns.drain_with({ move c => match move c { .Some(conn) => { conn.close(); Conn.release(move conn) }, .None => {} } })
+}
+
+pub fn close_one(move c: Option<Conn>) needs { std.sys.Process, http.Client } { match move c { .Some(conn) => { conn.close(); Conn.release(move conn) }, .None => {} } }
+
+pub fn HubState.add(mut s: HubState, slot: Slot) {
+    s.slots.push(slot.clone())
+    s.conns.push_linear(.None)
+}
+
+pub fn HubState.index(s: HubState, name: str) -> Option<u64> {
+    for i in 0..s.slots.len() { if s.slots[i].server.name == name { return .Some(i) } }
+    .None
+}
+
+pub fn HubState.tell(mut s: HubState, n: News) {
+    s.news.push(n.clone())
+    if s.news.len() > NEWS_MAX { let _ = try s.news.remove(0) }
+}
+
+/// A look at one server's record.
+pub fn Hub.slot(h: Hub, name: str) -> Option<Slot> {
+    std.sync.Shared.with_mutex(h.inner) { mut s => match s.index(name) { .Some(i) => .Some(s.slots[i].clone()), .None => Option<Slot>.None } }
+}
+
+pub fn Hub.slots(h: Hub) -> Vec<Slot> { std.sync.Shared.with_mutex(h.inner) { mut s => s.slots.clone() } }
+
+/// Changes a server's record, unless its entry was replaced since `epoch`.
+priv fn Hub.note(h: Hub, name: str, epoch: u64, change: |mut Slot| -> ()) -> bool {
+    std.sync.Shared.with_mutex(h.inner) { mut s =>
+        match s.index(name) {
+            .Some(i) if s.slots[i].epoch == epoch => {
+                change(mut s.slots[i])
+                true
+            },
+            _ => false,
+        }
+    }
+}
+
+/// A handle to the connection of a server that is ready.
+pub fn Hub.conn(h: Hub, name: str) -> Option<Conn> {
+    std.sync.Shared.with_mutex(h.inner) { mut s =>
+        let .Some(i) = s.index(name) else { return .None }
+        if !(s.slots[i].state is .Ready) { return .None }
+        match s.conns[i] { .Some(c) => .Some(c.share()), .None => .None }
+    }
+}
+
+/// Records a failed start or a crash. Many in a short time close the door for a while.
+priv fn Slot.note_failure(mut s: Slot, now: u64) {
+    let recent: Vec<u64> = [now]
+    for at in s.failures { if now - at < CRASH_MS { recent.push(at) } }
+    s.failures = recent
+    if s.failures.len() < CRASHES_MAX { return }
+    s.refused_after = s.failures.len()
+    s.refuse_until = now + CRASH_MS
+    s.failures = []
+}
+
+priv fn Slot.refusal(s: Slot, now: u64) -> Option<Fault> {
+    if now >= s.refuse_until { return .None }
+    let last = if s.error.is_empty() { "" } else { ". Last output: ${s.error}" }
+    .Some(Fault {
+        transport: if s.server.is_remote() { "http" } else { "stdio" }, stage: .Connect, failure: .Closed
+        message: "MCP server \"${s.server.name}\" failed ${s.refused_after} times within 30 s; not starting it again for ${(s.refuse_until - now + 999) / 1_000} s$last"
+    })
+}
+
+/// Reserves a server for one attempt and takes its old connection. `.Err` says why there is none.
+priv fn Hub.claim(h: Hub, name: str, is_forced: bool) -> Result<(Slot, Option<Conn>), Fault> needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(h.inner) { mut s =>
+        let .Some(i) = s.index(name) else { return .Err(Fault { stage: .Connect, failure: .Closed, message: "MCP server not connected: $name; the server is not configured in this session" }) }
+        if s.is_closing { return .Err(aborted()) }
+        if is_forced {
+            s.slots[i].failures = []
+            s.slots[i].refuse_until = 0
+        }
+        if s.slots[i].refusal(now) is .Some(f) { return .Err(f.clone()) }
+        s.slots[i].state = .Connecting
+        .Ok((s.slots[i].clone(), std.mem.replace<Option<Conn>>(mut s.conns[i], .None)))
+    }
+}
+
+priv fn Hub.is_current(h: Hub, name: str, epoch: u64) -> bool {
+    std.sync.Shared.with_mutex(h.inner) { mut s => !s.is_closing && (match s.index(name) { .Some(i) => s.slots[i].epoch == epoch, .None => false }) }
+}
+
+/// Opens a server, or opens it anew. Somebody else's attempt is waited for instead. `go_on` lets the caller leave.
+pub fn Hub.open(h: Hub, name: str, around: Around, is_forced: bool, go_on: || -> bool) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks, Logins } fails { Fault } {
+    if h.is_busy(name) {
+        while h.is_busy(name) {
+            if !go_on() { fail aborted() }
+            std.tasks.sleep(std.time.millis(10)) ?? ()
+        }
+        match h.slot(name) {
+            .Some(s) if s.state is .Ready => return,
+            .Some(s) => fail Fault { stage: .Connect, failure: .Closed, message: if s.error.is_empty() { "Connection closed before tools became available" } else { s.error.clone() } },
+            .None => fail aborted(),
+        }
+    }
+    let (slot, old) = h.claim(name, is_forced)?
+    let is_again = old is .Some(_) || slot.is_modern is .Some(_)
+    close_one(move old)
+    if is_again { forget_values(h.kept, slot.server) }
+    match move (try h.arrive(slot, around, { => h.is_current(name, slot.epoch) && go_on() })) {
+        .Ok(o) => h.settle_in(slot, move o),
+        .Err(f) => {
+            h.settle_failure(slot, f)
+            fail f
+        },
+    }
+}
+
+priv fn Hub.is_busy(h: Hub, name: str) -> bool {
+    std.sync.Shared.with_mutex(h.inner) { mut s => match s.index(name) { .Some(i) => s.slots[i].state is .Connecting, .None => false } }
+}
+
+pub linear struct Arrival { pub conn: Conn, pub hello: Hello, pub tools: Vec<RemoteTool>, pub warning: str }
+
+/// Opens a server; one that refuses the login or a header gets fresh values once.
+pub fn Hub.arrive(h: Hub, slot: Slot, around: Around, go_on: || -> bool) -> Arrival needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks, Logins } fails { Fault } {
+    match move (try h.attempt(slot, around, .None, go_on)) {
+        .Ok(a) => move a,
+        .Err(f) => {
+            let is_refused = (f.status == 401 || f.status == 403) && slot.server.is_remote() && f.missing_scope() is .None
+            if !is_refused { fail f }
+            forget_values(h.kept, slot.server)
+            h.attempt(slot, around, .Some(f), go_on)?
+        },
+    }
+}
+
+/// Opens the connection and fetches the tools, both without holding the lock. `refusal` is what the server said to the last login.
+priv fn Hub.attempt(h: Hub, slot: Slot, around: Around, refusal: Option<Fault>, go_on: || -> bool) -> Arrival needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks, Logins } fails { Fault } {
+    let s = slot.server.clone()
+    let login = if s.is_remote() || !(s.auth is .Null) { Logins.token(s, refusal is .Some(_)) } else { Login {} }
+    if refusal is .Some(f) && login.token is .None && !s.headers.any({ p => p.1.starts_with("!") }) { fail f.clone() }
+    if s.is_remote() { s.headers = resolve_pairs(s.headers, s.is_literal, around, h.kept) } else {
+        s.env = resolve_pairs(s.env, s.is_literal, around, h.kept)
+        if login.token is .Some(t) { s.env.push(("OAUTH_ACCESS_TOKEN", t.clone())) }
+    }
+    let Opened { conn, hello } = open(s, around, login.token, slot.is_modern, go_on)?
+    let limits = deadline(match around.timeout_ms { .Some(ms) => .Some(ms), .None => s.timeout }, "tools/list", .Null)
+    match (try conn.list_tools(hello, limits, go_on)) {
+        .Ok(tools) => Arrival { conn: move conn, hello, tools, warning: login.warning },
+        .Err(f) => {
+            conn.close()
+            Conn.release(move conn)
+            fail f
+        },
+    }
+}
+
+/// Puts an open connection in its place, unless the entry was changed or removed meanwhile.
+priv fn Hub.settle_in(h: Hub, slot: Slot, move a: Arrival) needs { std.sys.Process, http.Client } {
+    let Arrival { conn, hello, tools, warning } = move a
+    let pid = conn.pid()
+    let is_modern = conn.is_modern()
+    let name = slot.server.name.clone()
+    let left = std.sync.Shared.with_mutex(h.inner) { mut s =>
+        let .Some(i) = s.index(name) else { return Option.Some(move conn) }
+        if s.slots[i].epoch != slot.epoch || s.is_closing { return Option.Some(move conn) }
+        let had_tools = s.slots[i].state is .Lost
+        s.slots[i].state = .Ready
+        s.slots[i].hello = hello
+        s.slots[i].tools = tools
+        s.slots[i].resources = []
+        s.slots[i].templates = []
+        s.slots[i].prompts = []
+        s.slots[i].watched = []
+        s.slots[i].is_listed = false
+        s.slots[i].is_modern = .Some(is_modern)
+        s.slots[i].error = ""
+        s.slots[i].warning = warning.clone()
+        s.slots[i].pid = pid
+        s.slots[i].is_second_try = false
+        s.tell(.Connected { name: name.clone(), warning })
+        if had_tools { s.tell(.Changed { name: name.clone(), what: "tools" }) }
+        std.mem.replace<Option<Conn>>(mut s.conns[i], .Some(move conn))
+    }
+    close_one(move left)
+}
+
+priv fn Hub.settle_failure(h: Hub, slot: Slot, f: Fault) needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(h.inner) { mut s =>
+        let .Some(i) = s.index(slot.server.name) else { return }
+        if s.slots[i].epoch != slot.epoch { return }
+        s.slots[i].pid = 0
+        if f.failure is .Aborted {
+            s.slots[i].state = if s.slots[i].tools.is_empty() { State.Failed } else { State.Lost }
+            return
+        }
+        s.slots[i].error = f.text()
+        s.slots[i].note_failure(now)
+        s.tell(.Failed { name: slot.server.name.clone(), error: f.text(), path: slot.server.source.path.clone() })
+        // A slow server gets one more chance in the background.
+        if f.failure is .Timeout && !s.slots[i].is_second_try && s.runners > 0 {
+            s.slots[i].is_second_try = true
+            s.slots[i].state = .Waiting
+            s.tell(.Reconnecting { name: slot.server.name.clone() })
+        } else {
+            s.slots[i].state = if s.slots[i].tools.is_empty() { State.Failed } else { State.Lost }
+        }
+    }
+}
+
+/// Marks a connection that ended. The next call opens the server again.
+pub fn Hub.lose(h: Hub, name: str, why: Fault) needs { std.sys.Clock, std.sys.Process, http.Client } {
+    let now = now_ms()
+    let old = std.sync.Shared.with_mutex(h.inner) { mut s =>
+        let .Some(i) = s.index(name) else { return Option<Conn>.None }
+        if !(s.slots[i].state is .Ready) { return Option<Conn>.None }
+        s.slots[i].state = .Lost
+        s.slots[i].error = why.text()
+        s.slots[i].pid = 0
+        if !s.slots[i].server.is_remote() { s.slots[i].note_failure(now) }
+        s.tell(.Disconnected { name: name.clone() })
+        std.mem.replace<Option<Conn>>(mut s.conns[i], .None)
+    }
+    close_one(move old)
+}
+
+/// What a worker does next.
+priv enum Work { Nothing, Open { name: str }, Look { name: str } }
+
+/// Takes the next due piece of work. All servers that wait for their first attempt are announced together.
+priv fn Hub.next_work(h: Hub, only_open: bool) -> Work needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(h.inner) { mut s =>
+        if s.is_closing { return .Nothing }
+        for i in 0..s.slots.len() { if s.slots[i].state is .Waiting && now >= s.slots[i].last_look { s.slots[i].last_look = now + 1_000; return .Open { name: s.slots[i].server.name.clone() } } }
+        if only_open { return .Nothing }
+        for i in 0..s.slots.len() {
+            if !(s.slots[i].state is .Ready) || now < s.slots[i].last_look + LOOK_MS { continue }
+            s.slots[i].last_look = now
+            return .Look { name: s.slots[i].server.name.clone() }
+        }
+        .Nothing
+    }
+}
+
+/// Tells the user which servers are about to be opened, once per batch.
+pub fn Hub.announce(h: Hub) {
+    std.sync.Shared.with_mutex(h.inner) { mut s =>
+        let names: Vec<str> = []
+        for x in s.slots { if x.state is .Waiting && !x.is_second_try { names.push(x.server.name.clone()) } }
+        if !names.is_empty() { s.tell(.Connecting { names }) }
+    }
+}
+
+priv const WORKERS: u64 = 8
+
+/// Opens every server that waits and, unless `until_idle`, keeps an eye on the others until the hub closes.
+pub fn Hub.work(h: Hub, around: Around, until_idle: bool) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks, Logins } {
+    if !until_idle { std.sync.Shared.with_mutex(h.inner) { mut s => s.runners += 1 } }
+    h.announce()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS {
+            tasks.push_linear(fork {
+                let mine = h.share()
+                mine.work_alone(around, until_idle)
+                Hub.release(move mine)
+            })
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    if !until_idle { std.sync.Shared.with_mutex(h.inner) { mut s => s.runners -= 1 } }
+}
+
+priv fn Hub.work_alone(h: Hub, around: Around, until_idle: bool) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks, Logins } {
+    loop {
+        match h.next_work(until_idle) {
+            .Open(name) => {
+                (try h.open(name, around, false, { => true })).ok() ?? ()
+                h.load_extras(name, around)
+            },
+            .Look(name) => h.look(name, around),
+            .Nothing => {
+                let is_over = until_idle || std.sync.Shared.with_mutex(h.inner) { mut s => s.is_closing }
+                if is_over { return }
+                if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { return }
+            },
+        }
+    }
+}
+
+/// Asks every open server to end and every worker to stop.
+pub fn Hub.close(h: Hub) needs { std.sys.Process, http.Client } {
+    let conns = std.sync.Shared.with_mutex(h.inner) { mut s =>
+        s.is_closing = true
+        let none = Vec.new_linear<Option<Conn>>()
+        for _ in 0..s.slots.len() { none.push_linear(.None) }
+        for i in 0..s.slots.len() { s.slots[i].state = .Lost }
+        std.mem.replace<Vec<Option<Conn>>>(mut s.conns, move none)
+    }
+    close_all(move conns)
+}
+
+/// How long one request to a server may take.
+pub fn Slot.limits(s: Slot, around: Around, method: str, args: std.json.Value) -> Deadline {
+    deadline(match around.timeout_ms { .Some(ms) => .Some(ms), .None => s.server.timeout }, method, args)
+}
+
+/// Fetches resources, templates and prompts. A server that cannot list them keeps its tools.
+pub fn Hub.load_extras(h: Hub, name: str, around: Around) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let .Some(slot) = h.slot(name) else { return }
+    h.reload(name, "resources", around)
+    h.subscribe(name, around)
+    h.reload(name, "prompts", around)
+    let _ = h.note(name, slot.epoch, { mut s => s.is_listed = true })
+}
+
+/// Fetches one kind of list anew and tells who listens that it changed.
+pub fn Hub.reload(h: Hub, name: str, what: str, around: Around) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let .Some(slot) = h.slot(name) else { return }
+    let .Some(c) = move h.conn(name) else { return }
+    let limits = slot.limits(around, "", .Null)
+    let done = match what {
+        "tools" => match (try c.list_tools(slot.hello, limits, { => h.is_current(name, slot.epoch) })) { .Ok(tools) => h.note(name, slot.epoch, { mut s => s.tools = tools.clone() }), .Err(_) => false },
+        "prompts" => match (try c.list_all(slot.hello, "prompts", "prompts/list", "prompts", limits, { => h.is_current(name, slot.epoch) })) {
+            .Ok(items) => h.note(name, slot.epoch, { mut s => s.prompts = items.clone() }) && !items.is_empty(),
+            .Err(_) => false,
+        },
+        _ => {
+            // A server may have resources and no templates.
+            let templates = c.list_all(slot.hello, "resources", "resources/templates/list", "resourceTemplates", limits, { => h.is_current(name, slot.epoch) }) ?? []
+            match (try c.list_all(slot.hello, "resources", "resources/list", "resources", limits, { => h.is_current(name, slot.epoch) })) {
+                .Ok(items) => h.note(name, slot.epoch, { mut s => { s.resources = items.clone(); s.templates = templates.clone() } }) && !(items.is_empty() && templates.is_empty()),
+                .Err(_) => false,
+            }
+        },
+    }
+    Conn.release(move c)
+    if done { std.sync.Shared.with_mutex(h.inner) { mut s => s.tell(.Changed { name: name.clone(), what: what.clone() }) } }
+}
+
+/// Brings the subscriptions of a server in line with its resources and the setting. A server of the newer revision has no such request.
+pub fn Hub.subscribe(h: Hub, name: str, around: Around) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let is_on = std.sync.Shared.with_mutex(h.inner) { mut s => s.notifications }
+    let .Some(slot) = h.slot(name) else { return }
+    let can = omp.core.flag_at(omp.core.at(slot.hello.capabilities, "resources") ?? .Null, "subscribe") ?? false
+    if !can || slot.is_modern == .Some(true) { return }
+    let wanted: Vec<str> = []
+    if is_on { for r in slot.resources { if omp.core.text_at(r, "uri") is .Some(uri) { wanted.push(uri.clone()) } } }
+    let now: Vec<str> = []
+    for uri in slot.watched { if wanted.contains(uri) { now.push(uri.clone()) } else { h.tell_subscription(name, slot, "resources/unsubscribe", uri, around) } }
+    for uri in wanted { if !now.contains(uri) && h.tell_subscription(name, slot, "resources/subscribe", uri, around) { now.push(uri.clone()) } }
+    let _ = h.note(name, slot.epoch, { mut s => s.watched = now.clone() })
+}
+
+priv fn Hub.tell_subscription(h: Hub, name: str, slot: Slot, method: str, uri: str, around: Around) -> bool needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let .Some(c) = move h.conn(name) else { return false }
+    let o = omp.core.Obj.new()
+    o.text("uri", uri)
+    let done = (try c.request(Request { method: method.clone(), params: omp.core.Obj.done(move o) }, slot.limits(around, method, .Null), { _ => h.is_current(name, slot.epoch) })) is .Ok(_)
+    Conn.release(move c)
+    done
+}
+
+/// Reads what an open server said by itself and finds out whether it is gone.
+priv fn Hub.look(h: Hub, name: str, around: Around) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let .Some(c) = move h.conn(name) else { return }
+    let ended = c.ended()
+    let notes = c.take_notes()
+    Conn.release(move c)
+    h.hear(name, notes, around)
+    if ended is .Some(f) { h.lose(name, f) }
+}
+
+/// Acts on notifications: changed lists are fetched again, everything is passed on.
+pub fn Hub.hear(h: Hub, name: str, notes: Vec<Note>, around: Around) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let changed: Vec<str> = []
+    for n in notes {
+        let what = match n.method {
+            "notifications/tools/list_changed" => "tools", "notifications/resources/list_changed" => "resources", "notifications/prompts/list_changed" => "prompts", _ => ""
+        }
+        if !what.is_empty() && !changed.contains(what) {
+            changed.push(what.clone())
+            h.reload(name, what, around)
+            if what == "resources" { h.subscribe(name, around) }
+        }
+        std.sync.Shared.with_mutex(h.inner) { mut s =>
+            if n.method == "notifications/resources/updated" && omp.core.text_at(n.params, "uri") is .Some(uri) { s.tell(.Updated { name: name.clone(), uri }) }
+            if n.method != "notifications/cancelled" { s.tell(.Said { name: name.clone(), method: n.method.clone(), params: n.params.clone() }) }
+        }
+    }
+}
