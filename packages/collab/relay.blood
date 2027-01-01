@@ -1,0 +1,235 @@
+/// The connection to a relay room, kept alive over drops.
+///
+///     let line = Line.new()
+///     fork line.run(room, .Host, Patience {}, { heard => … })    // returns when the line is closed for good
+///     line.put(0, frame) …
+///     line.close("{\"t\":\"bye\",…}")
+///
+/// Everything heard is told in the order it came, by the task that runs the line. Sending is safe from any task.
+namespace omp.collab
+
+@derive(Eq, Copy)
+pub enum Role { Host, Guest }
+
+pub enum News {
+    /// Nothing happened; told every few milliseconds while the line is up, for what is due by the clock.
+    Turn,
+    /// Connected, also after a drop.
+    Up,
+    /// The relay made the room anew: everybody who was in it is gone, and their numbers go to others.
+    NewRoom,
+    Joined { peer: u32 },
+    Left { peer: u32 },
+    Said { peer: u32, frame: std.json.Value },
+    /// This guest fell too far behind: what waited for it is dropped, and it must begin again.
+    Behind { peer: u32 },
+    /// Without `again` the line has ended.
+    Down { reason: str, again: bool },
+}
+
+pub struct Line {
+    priv box: std.sync.Shared<std.sync.Mutex<Outbox>>
+    /// Ends the line once its last frames are out.
+    priv ending: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+pub fn Line.new() -> Line { Line { box: std.sync.Shared.new_mutex<Outbox>(Outbox {}), ending: std.sync.Shared.new_mutex<bool>(false) } }
+
+pub fn Line.release(move l: Line) {
+    let Line { box, ending } = move l
+    std.sync.Shared.release_mutex(move box)
+    std.sync.Shared.release_mutex(move ending)
+}
+
+pub fn Line.put(l: Line, peer: u32, frame: str) -> bool { std.sync.Shared.with_mutex(l.box) { mut o => o.put(peer, frame) } }
+pub fn Line.put_latest(l: Line, topic: str, frame: str) -> bool { std.sync.Shared.with_mutex(l.box) { mut o => o.put_latest(topic, frame) } }
+pub fn Line.put_batch(l: Line, peer: u32, frames: Vec<str>) -> bool { std.sync.Shared.with_mutex(l.box) { mut o => o.put_batch(peer, frames) } }
+pub fn Line.mention(l: Line, frame: str) -> bool { std.sync.Shared.with_mutex(l.box) { mut o => o.mention(frame) } }
+/// Whether the guest is still there.
+pub fn Line.serves(l: Line, peer: u32) -> bool { std.sync.Shared.with_mutex(l.box) { mut o => o.serves(peer) } }
+
+/// Ends the line. What waits is dropped, `last` still goes out if the line is up; empty for no last word.
+pub fn Line.close(l: Line, last: str) {
+    std.sync.Shared.with_mutex(l.box) { mut o =>
+        o.clear()
+        if !last.is_empty() { let _ = o.put(0, last) }
+    }
+    std.sync.Shared.with_mutex(l.ending) { mut e => e = true }
+}
+
+priv fn Line.ends(l: Line) -> bool { std.sync.Shared.with_mutex(l.ending) { mut e => e } }
+
+// When to try again.
+
+/// How a line comes back after a drop. Times are in milliseconds of the monotonic clock.
+pub struct Comeback {
+    priv role: Role
+    priv tries: u64 = 0
+    /// Until then the relay may take this host for its own connection that broke off, and refuse it.
+    priv reclaim_until: u64 = 0
+    priv reclaims: u64 = 0
+    /// A guest that was in the room waits for the host to make it again.
+    priv waits_for_room: bool = false
+    /// The next connection is a new room.
+    priv returning: bool = false
+}
+
+const RECLAIM_MS: u64 = 150_000
+const RECLAIM_STEP_MS: u64 = 5_000
+const STEP_MS: u64 = 30_000
+
+/// The pause before try `n`, which begins at 0: 1, 2, 4 … seconds.
+priv fn pause_of(n: u64, most: u64) -> u64 { if n > 10 { most } else { std.num.min(1000 << n, most) } }
+
+pub fn Comeback.new(role: Role) -> Comeback { Comeback { role } }
+
+/// What a closed connection means: the reason in words, and the pause before the next try, or nothing when it is over.
+pub fn Comeback.after(mut c: Comeback, code: u16, reason: str, now_ms: u64) -> (str, Option<u64>) {
+    if code == 4009 && now_ms < c.reclaim_until {
+        c.returning = true
+        c.reclaims += 1
+        return ("the relay still holds this host's previous connection", .Some(pause_of(c.reclaims - 1, RECLAIM_STEP_MS)))
+    }
+    let known = match code { 4001 => "room closed", 4004 => "no such room", 4009 => "a host is already connected for this room", 4029 => "room is full", _ => "" }
+    let words = if !known.is_empty() { known } else if !reason.is_empty() { reason.clone() } else { "connection lost (code $code)" }
+    let room_returns = c.role == .Guest && (code == 4001 || (code == 4004 && c.waits_for_room))
+    if !known.is_empty() && !room_returns { return (words, .None) }
+    if room_returns { c.waits_for_room = true }
+    c.returning = true
+    if c.role == .Host {
+        c.reclaim_until = now_ms + RECLAIM_MS
+        c.reclaims = 0
+    }
+    c.tries += 1
+    (words, .Some(pause_of(c.tries - 1, STEP_MS)))
+}
+
+/// Whether the relay may still refuse a connection that just opened, because it holds the old one.
+priv fn Comeback.is_doubtful(c: Comeback, now_ms: u64) -> bool { c.returning && now_ms < c.reclaim_until }
+
+/// The relay took the connection. Answers whether it is a new room.
+priv fn Comeback.up(mut c: Comeback) -> bool {
+    if !c.waits_for_room { c.tries = 0 }
+    let was = c.returning
+    c.returning = false
+    was
+}
+
+/// Somebody in the room was heard, so it is really there.
+priv fn Comeback.heard(mut c: Comeback) {
+    c.waits_for_room = false
+    c.tries = 0
+}
+
+// The line.
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// How long the reading task waits before it looks at the queue again.
+const TURN_MS: u64 = 15
+
+/// Keeps the line to `room` until it is closed, here or for good by the relay. `tell` hears everything.
+pub fn Line.run(l: Line, room: Room, role: Role, p: Patience, tell: News -> () from { tell })
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    let back = Comeback.new(role)
+    let address = "${room.address()}?role=${if role == .Host { "host" } else { "guest" }}"
+    loop {
+        let (code, reason): (u16, str) = match move (try Wire.open(address, [], p)) {
+            .Ok(wire) => l.serve(move wire, room, role, mut back, p, tell),
+            .Err(e) => (1006, e.message.clone()),
+        }
+        if code == ENDED {
+            tell(.Down { reason, again: false })
+            return
+        }
+        let (words, pause) = back.after(code, reason, now_ms())
+        let .Some(ms) = pause else {
+            tell(.Down { reason: words, again: false })
+            return
+        }
+        tell(.Down { reason: words, again: true })
+        // A quarter more or less, so that not everybody comes back at once.
+        let spread = match (try std.sys.Random.bytes(1)) { .Ok(b) => b[0].to_u64() % 51, .Err(_) => 25 }
+        let until = now_ms() + ms * (75 + spread) / 100
+        while now_ms() < until {
+            if l.ends() {
+                tell(.Down { reason: "closed", again: false })
+                return
+            }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+}
+
+/// No close code of a relay: this side ended the line.
+const ENDED: u16 = 0
+
+/// One connection from its first to its last moment. Answers how it closed.
+priv fn Line.serve(l: Line, move wire: Wire, room: Room, role: Role, mut back: Comeback, p: Patience, tell: News -> () from { tell }) -> (u16, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+{
+    defer Wire.close(move wire)
+    let first: Option<Heard> = .None
+    if back.is_doubtful(now_ms()) {
+        // A relay that refuses a second host does so at once.
+        match wire.next(1000, p) {
+            .Closed { code, reason } => return (code, reason.clone()),
+            .Quiet => {},
+            other => first = .Some(other),
+        }
+    }
+    if back.up() {
+        std.sync.Shared.with_mutex(l.box) { mut o => o.new_room() }
+        tell(.NewRoom)
+    }
+    tell(.Up)
+    loop {
+        tell(.Turn)
+        for peer in std.sync.Shared.with_mutex(l.box, { mut o => o.take_shed() }) { if l.serves(peer) { tell(.Behind { peer }) } }
+        let too_much = std.sync.Shared.with_mutex(l.box) { mut o => o.is_overloaded() }
+        if too_much {
+            let what = if role == .Host { "restart sharing and rejoin" } else { "rejoin" }
+            return (ENDED, "collab send backlog exceeded its limit; $what to resync and check whether pending commands ran before retrying")
+        }
+        let next = std.sync.Shared.with_mutex(l.box) { mut o => o.first() }
+        if next is .Some((id, peer, frame)) {
+            let sealed = match (try room.seal(peer, frame)) { .Ok(x) => x, .Err(e) => return (ENDED, "collab send failed: ${e.message}; rejoin to resync") }
+            if (try wire.send_binary(sealed, p)) is .Err(e) { return wire.last_word(p) ?? (1006, e.message) }
+            std.sync.Shared.with_mutex(l.box) { mut o => o.sent(id) }
+        } else if l.ends() { return (ENDED, "closed") }
+        let got = first ?? wire.next(if next is .Some(_) { 0 } else { TURN_MS }, p)
+        first = .None
+        match got {
+            .Quiet => {},
+            .Closed { code, reason } => return (code, reason.clone()),
+            .Text { text } => l.control(text, tell),
+            .Binary { data } => {
+                let .Some(peer) = peer_of(data) else { continue }
+                let frame: Option<std.json.Value> = match (try room.unseal(data)) { .Ok(text) => (try std.json.Value.parse(text)).ok(), .Err(_) => .None }
+                match frame {
+                    .Some(v) => {
+                        back.heard()
+                        if role == .Guest || l.serves(peer) { tell(.Said { peer, frame: v.clone() }) }
+                    },
+                    // Anybody can send a host rubbish; a guest that cannot read its host has the wrong key.
+                    .None => if role == .Guest { return (ENDED, "bad key or corrupted frame") },
+                }
+            },
+        }
+    }
+}
+
+/// What the relay itself says, in the open.
+priv fn Line.control(l: Line, text: str, tell: News -> () from { tell }) {
+    let .Ok(v) = try std.json.Value.parse(text) else { return }
+    let peer = (omp.core.uint_at(v, "peer") ?? 0).to_u32()
+    match omp.core.text_or(v, "t", "") {
+        "peer-joined" => tell(.Joined { peer }),
+        "peer-left" => {
+            std.sync.Shared.with_mutex(l.box) { mut o => o.retire(peer) }
+            tell(.Left { peer })
+        },
+        _ => {},
+    }
+}

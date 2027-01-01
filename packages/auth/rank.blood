@@ -1,0 +1,127 @@
+/// Comparing the logins of a provider by what is left of their limits. Only what is known already counts: no request waits for it.
+namespace omp.auth
+
+/// How a login stands in the row.
+priv struct Standing {
+    login: Login
+    policy: Option<AccountPolicy> = .None
+    report: Option<UsageReport> = .None
+    /// Blocked until then, or 0.
+    until: i64 = 0
+    /// Its organization does not allow this kind of login.
+    is_barred: bool = false
+    /// Whether the plan has the model; nothing when nobody knows.
+    fits: Option<bool> = .None
+    left: Option<f64> = .None
+    /// The part that is spared, when somebody asked for that.
+    reserve: Option<f64> = .None
+    /// Nothing of the allowance is left: what it still serves costs extra.
+    is_used_up: bool = false
+    is_sparing: bool = false
+    is_boosted: bool = false
+    is_measured: bool = false
+    short_used: f64 = 0.5
+    short_drain: f64 = 0.0
+    long_used: f64 = 0.5
+    long_drain: f64 = 0.0
+}
+
+priv fn priority_of(s: Standing) -> f64 { match s.policy { .Some(p) => p.priority ?? 0.0, .None => 0.0 } }
+
+/// Whether enough is left again for sessions to return.
+priv fn Standing.is_back(s: Standing) -> bool {
+    let above: Option<f64> = match s.policy { .Some(p) => p.reclaim_above_pct, .None => .None }
+    match (above, s.left) { (.Some(pct), .Some(left)) => s.until == 0 && left * 100.0 >= pct, _ => false }
+}
+
+priv fn standings(all: Vec<Login>, provider: str, kind: LoginKind, model: str) -> Vec<Standing> needs { Book, std.sys.Clock } {
+    let blocks = Book.blocks(block_key(provider, kind))
+    let rules = UsageRules {}
+    let usual: f64 = 0.0
+    Book.memory({ mut m => rules = m.usage_rules.clone(); usual = m.reserve_pct })
+    let now = now_ms().to_i64()
+    let need = if kind == .OAuth { plan_need(provider, model) } else { "" }
+    let out: Vec<Standing> = []
+    for l in all { out.push(Standing { login: l.clone(), policy: policy_for(l), until: blocked_until(blocks, l.id, model), is_barred: blocks.any({ b => b.login == l.id && b.scope == "oauth-org-policy" }) }) }
+    let has_policy = out.any({ s => s.policy is .Some(_) })
+    if !is_ranked(provider) && !has_policy { return out }
+    for s in mut out {
+        if s.until == 0 || !need.is_empty() { s.report = known_usage(s.login, rules) }
+        s.left = share_left(s.report, model, now)
+        s.is_used_up = s.left == .Some(0.0)
+        if !need.is_empty() { s.fits = has_plan(need, s.report) }
+        if has_policy {
+            let part = at_most(at_least((match s.policy { .Some(p) => p.reserve_pct ?? usual, .None => usual }) / 100.0, 0.0), 1.0)
+            s.reserve = .Some(part)
+            s.is_sparing = s.left is .Some(_) && (s.left ?? 1.0) <= part + 0.000000001
+        }
+    }
+    out
+}
+
+/// Measures a login for the comparison. One whose limits are used up is blocked until they start again.
+priv fn rate(mut s: Standing, model: str, now: i64, keeps: bool) needs { Book } {
+    let .Some(r) = s.report else { return }
+    let w = compared_windows(r, model, now)
+    s.is_measured = w.short is .Some(_) || w.long is .Some(_)
+    if !is_ranked(r.provider) { s.is_measured = s.left is .Some(_); return }
+    s.is_boosted = has_boost(r, w, model)
+    s.short_used = part_used(w.short)
+    s.long_used = part_used(w.long)
+    s.short_drain = drain_needed(w.short, w.short_ms, now)
+    s.long_drain = drain_needed(w.long, w.long_ms, now)
+    let full = hard_limits(r, model, now).filter({ l => is_spent(l) })
+    if full.is_empty() { return }
+    s.until = last_reset(full, now) ?? now + 60_000
+    if keeps { Book.block(Block { login: s.login.id, provider_key: block_key(r.provider, s.login.kind), scope: limit_scope(r.provider, model), until_ms: s.until }) }
+}
+
+/// When the last of the used up limits starts again.
+priv fn last_reset(full: Vec<UsageLimit>, now: i64) -> Option<i64> {
+    let out: Option<i64> = .None
+    for l in full { if resets_at(l) is .Some(at) { if at > now && at > (out ?? 0) { out = .Some(at) } } }
+    out
+}
+
+/// Whether the session should leave its login for another one, by the rules the person set or because its allowance is gone.
+priv fn is_outdone(row: Vec<Standing>, order: Vec<u64>, pinned: u64) -> bool {
+    let mine = row[pinned]
+    let others = order.filter({ i => i != pinned && row[i].until == 0 })
+    if others.get_cloned(0) is .Some(best) && row[best].is_back() && priority_of(row[best]) > priority_of(mine) { return true }
+    others.any({ i =>
+        let o = row[i]
+        mine.is_sparing && o.left is .Some(_) && o.reserve is .Some(_) && !o.is_sparing || mine.is_used_up && o.report is .Some(_) && !o.is_used_up
+    })
+}
+
+/// Which of two logins goes first.
+priv fn before(a: Standing, b: Standing, by_plan: bool) -> std.Ordering {
+    if (a.until > 0) != (b.until > 0) { return no_first(a.until > 0) }
+    if a.until > 0 { return a.until.cmp(b.until) }
+    if by_plan && a.fits != b.fits { return plan_rank(a.fits).cmp(plan_rank(b.fits)) }
+    if a.is_used_up != b.is_used_up { return no_first(a.is_used_up) }
+    if a.is_sparing != b.is_sparing { return no_first(a.is_sparing) }
+    if a.is_boosted != b.is_boosted { return no_first(b.is_boosted) }
+    // A short window that is nearly full would stop the session in the middle.
+    if (a.short_used >= 0.85) != (b.short_used >= 0.85) { return no_first(a.short_used >= 0.85) }
+    if priority_of(a) != priority_of(b) { return compare_down(priority_of(a), priority_of(b)) }
+    if a.is_measured != b.is_measured { return no_first(b.is_measured) }
+    // What would expire unused goes first.
+    for pair in [(b.long_drain, a.long_drain), (a.long_used, b.long_used), (b.short_drain, a.short_drain), (a.short_used, b.short_used)] {
+        let c = compare_about(pair.0, pair.1)
+        if c != .Equal { return c }
+    }
+    .Equal
+}
+
+/// The one for which it does not hold goes first.
+priv fn no_first(of_first: bool) -> std.Ordering { if of_first { .Greater } else { .Less } }
+priv fn plan_rank(fits: Option<bool>) -> u64 { match fits { .Some(true) => 0, .None => 1, .Some(false) => 2 } }
+priv fn compare_down(a: f64, b: f64) -> std.Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+/// Compares two measures; what differs by less than a millionth is the same.
+priv fn compare_about(a: f64, b: f64) -> std.Ordering {
+    let most = if a > b { a } else { b }
+    let apart = if a > b { a - b } else { b - a }
+    if apart <= at_least(most * 0.000001, 0.000000001) { .Equal } else if a < b { .Less } else { .Greater }
+}

@@ -1,0 +1,221 @@
+/// The model and tool calls of one transcript, as `omp stats` counts them. Mirrors `stats/src/parser.ts`.
+namespace omp.session
+
+struct ModelCall {
+    entry: str
+    model: str
+    provider: str
+    api: str
+    /// Milliseconds since 1970; 0 when the transcript does not say.
+    at: i64
+    duration: Option<f64>
+    first: Option<f64>
+    stop: str
+    error: Option<str>
+    usage: std.json.Value
+    total: u64
+    premium: f64
+    tier: Option<str>
+    /// Why a call beside the conversation was made; nothing for the conversation itself.
+    purpose: Option<str>
+}
+
+struct ToolUse {
+    entry: str
+    id: str
+    name: str
+    model: str
+    provider: str
+    at: i64
+    /// How many tools that answer called: its cost is shared among them.
+    in_turn: u64
+    args: u64
+}
+
+struct ToolEnd { id: str, chars: u64, is_error: bool }
+
+fn below_root(root: str, path: str) -> Vec<str> {
+    let rest = path[root.len() + 1..path.len()].clone()
+    rest.split("/").map({ p => p.clone() })
+}
+
+/// Who wrote the transcript, by its place below the sessions folder.
+pub fn agent_type(root: str, path: str) -> str {
+    if is_advisor_file(std.path.file_name(path) ?? path) { return "advisor" }
+    if below_root(root, path).len() <= 2 { "main" } else { "subagent" }
+}
+
+/// The project folder as the dashboard names it: `--srv--app--` reads `/srv/app/`.
+pub fn stats_folder(root: str, path: str) -> str {
+    let name = below_root(root, path)[0].clone()
+    (if name.starts_with("--") { "/${name[2..name.len()]}" } else { name }).replace("--", "/")
+}
+
+struct Reader {
+    tiers: Vec<(str, str)>
+    /// The last entry copied from the session this one was forked from: what comes before belongs to that one.
+    through: Option<str> = .None
+    calls: Vec<ModelCall> = []
+    tools: Vec<ToolUse> = []
+    ends: Vec<ToolEnd> = []
+    prompts: u64 = 0
+    /// Bytes read up to the end of the last whole line.
+    read: u64 = 0
+}
+
+/// The entry of each line; a last line without its end counts when it is whole. `read` is set to where reading stopped.
+fn each_line(bytes: [u8], visit: |std.json.Value|) -> u64 {
+    let read: u64 = 0
+    let from: u64 = 0
+    while from < bytes.len() {
+        let to = from
+        while to < bytes.len() && bytes[to] != 10 { to += 1 }
+        let parsed: Result<std.json.Value, std.json.Bad> = if bytes[from] == 123 { try std.json.Value.parse(std.text.from_utf8_lossy(bytes[from..to])) } else { .Ok(.Null) }
+        let is_whole = parsed is .Ok(v) && !(v is .Null)
+        if parsed is .Ok(v) { if !(v is .Null) { visit(v) } }
+        if to < bytes.len() { read = to + 1 } else if is_whole { read = to }
+        from = to + 1
+    }
+    read
+}
+
+/// Where the copied beginning of a fork ends: the header says so, or a mark that older clones carry.
+priv fn copied_end(bytes: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_lossy(bytes)
+    if !text.contains("inheritedThroughEntryId") && !text.contains("tan-fork-boundary") { return .None }
+    let named: Option<str> = .None
+    let is_there = false
+    let before: Option<str> = .None
+    let mark: Option<str> = .None
+    let _ = each_line(bytes, { e =>
+        let kind = omp.core.text_or(e, "type", "")
+        if kind == "session" {
+            if omp.core.text_at(e, "inheritedThroughEntryId") is .Some(id) { named = .Some(id) }
+        } else if kind == "custom" && omp.core.text_at(e, "customType") == .Some("tan-fork-boundary") {
+            mark = before.clone()
+        } else if omp.core.text_at(e, "id") is .Some(id) {
+            if named == .Some(id.clone()) { is_there = true }
+            before = .Some(id)
+        }
+    })
+    if named is .None { mark } else if is_there { named } else { .None }
+}
+
+/// Reads on from `tiers`, the service tiers chosen before. `is_start` tells that `bytes` begin with the file.
+fn read_calls(bytes: [u8], tiers: Vec<(str, str)>, is_start: bool) -> Reader {
+    let r = Reader { tiers: tiers.clone(), through: if is_start { copied_end(bytes) } else { .None } }
+    r.read = each_line(bytes, { e => r.visit(e) })
+    r
+}
+
+priv fn Reader.is_copied(mut r: Reader, e: std.json.Value) -> bool {
+    let last = r.through.clone() ?? return false
+    if omp.core.text_at(e, "type") == .Some("session") { return false }
+    if omp.core.text_at(e, "id") == .Some(last) { r.through = .None }
+    true
+}
+
+priv fn Reader.visit(mut r: Reader, e: std.json.Value) {
+    let copied = r.is_copied(e)
+    let kind = omp.core.text_or(e, "type", "")
+    if kind == "service_tier_change" {
+        r.tiers = tiers_by_family(omp.core.at(e, "serviceTier") ?? .Null)
+        return
+    }
+    let has_id = !omp.core.text_or(e, "id", "").is_empty()
+    if kind == "model_usage" {
+        if has_id && !copied { r.side_call(e) }
+        return
+    }
+    if kind != "message" { return }
+    let m = omp.core.at(e, "message") ?? return
+    match omp.core.text_or(m, "role", "") {
+        "toolResult" => r.tool_end(m),
+        "user" => if has_id && !copied && is_typed(m) { r.prompts += 1 },
+        "assistant" => if has_id && !copied { r.answer(e, m) },
+        _ => (),
+    }
+}
+
+/// Whether a person wrote the message, and it says something.
+priv fn is_typed(m: std.json.Value) -> bool {
+    if omp.core.flag_at(m, "synthetic") == .Some(true) || omp.core.text_at(m, "attribution") == .Some("agent") { return false }
+    let content = omp.core.at(m, "content") ?? .Null
+    if content is .Str(s) { return !s.trim().is_empty() }
+    items_in(content).any({ b => omp.core.text_at(b, "type") == .Some("text") && !omp.core.text_or(b, "text", "").trim().is_empty() })
+}
+
+/// The message's own time, or that of its line.
+priv fn time_of_call(e: std.json.Value, m: std.json.Value) -> i64 {
+    let own = number_at(m, "timestamp") ?? 0.0
+    if own > 0.0 { own.to_i64() } else { millis_of(omp.core.text_or(e, "timestamp", "")) }
+}
+
+priv fn total_of(usage: std.json.Value) -> u64 {
+    if number_at(usage, "totalTokens") is .Some(_) { return count_in(usage, "totalTokens") }
+    let helper = omp.core.at(usage, "orchestration") ?? .Null
+    count_in(usage, "input") + count_in(usage, "output") + count_in(usage, "cacheRead") + count_in(usage, "cacheWrite")
+        + count_in(helper, "input") + count_in(helper, "output") + count_in(helper, "cacheRead")
+}
+
+priv fn Reader.add_call(mut r: Reader, e: std.json.Value, m: std.json.Value, at: i64, stop: str, purpose: Option<str>) {
+    let (.Some(model), .Some(provider), .Some(api)) = (omp.core.text_at(m, "model"), omp.core.text_at(m, "provider"), omp.core.text_at(m, "api")) else { return }
+    let usage = omp.core.at(m, "usage") ?? return
+    if !(usage is .Object { .. }) { return }
+    let tier: Option<str> = if purpose is .None { tier_named(omp.core.at(m, "serviceTier")) } else { .None }
+    let recorded = number_at(usage, "premiumRequests") ?? 0.0
+    let chosen: Vec<(str, str)> = if purpose is .None { r.tiers.clone() } else { [] }
+    r.calls.push(ModelCall {
+        entry: omp.core.text_or(e, "id", ""), model, provider, api, at
+        duration: number_at(m, "duration"), first: number_at(m, "ttft")
+        stop: stop.clone(), error: omp.core.text_at(m, "errorMessage")
+        total: total_of(usage), premium: if recorded > 0.0 { recorded } else { premium_calls(provider, api, tier, chosen) }
+        usage, tier, purpose: purpose.clone()
+    })
+}
+
+priv fn Reader.side_call(mut r: Reader, e: std.json.Value) {
+    let purpose = omp.core.text_or(e, "purpose", "")
+    r.add_call(e, e, millis_of(omp.core.text_or(e, "timestamp", "")), omp.core.text_or(e, "stopReason", "stop"), .Some(if purpose.is_empty() { "unknown" } else { purpose }))
+}
+
+priv fn Reader.answer(mut r: Reader, e: std.json.Value, m: std.json.Value) {
+    let at = time_of_call(e, m)
+    // An answer without an end was cut off.
+    let stop = omp.core.text_or(m, "stopReason", if omp.core.text_or(m, "errorMessage", "").is_empty() { "aborted" } else { "error" })
+    r.add_call(e, m, at, stop, .None)
+    let (.Some(model), .Some(provider)) = (omp.core.text_at(m, "model"), omp.core.text_at(m, "provider")) else { return }
+    let blocks: Vec<std.json.Value> = []
+    for b in omp.core.items_at(m, "content") {
+        if omp.core.text_at(b, "type") == .Some("toolCall") && omp.core.text_at(b, "id") is .Some(_) && omp.core.text_at(b, "name") is .Some(_) { blocks.push(b.clone()) }
+    }
+    for b in blocks {
+        let .Some(name) = tool_name(omp.core.text_or(b, "name", "")) else { continue }
+        let args = omp.core.at(b, "arguments") ?? .Null
+        r.tools.push(ToolUse {
+            entry: omp.core.text_or(e, "id", ""), id: omp.core.text_or(b, "id", ""), name, model: model.clone(), provider: provider.clone()
+            at, in_turn: blocks.len(), args: if args is .Null { 2 } else { js_len(args.encode()) }
+        })
+    }
+}
+
+priv fn is_name_byte(b: u8) -> bool { (b >= 48 && b <= 58) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 45 }
+
+/// Some gateways hand back a whole call as the name; its first word is the tool.
+priv fn tool_name(raw: str) -> Option<str> {
+    let name = raw.trim()
+    let end: u64 = 0
+    while end < name.len() && is_name_byte(name.byte(end)) { end += 1 }
+    if end == 0 { .None } else { .Some(name[0..end].clone()) }
+}
+
+priv fn Reader.tool_end(mut r: Reader, m: std.json.Value) {
+    let id = omp.core.text_or(m, "toolCallId", "")
+    if id.is_empty() { return }
+    let chars: u64 = 0
+    for b in omp.core.items_at(m, "content") { if omp.core.text_at(b, "type") == .Some("text") { chars += js_len(omp.core.text_or(b, "text", "")) } }
+    let details = omp.core.at(m, "details") ?? .Null
+    // A call that was skipped did not fail.
+    let was_skipped = omp.core.flag_at(details, "__synthetic") == .Some(true) && omp.core.flag_at(details, "executed") == .Some(false)
+    r.ends.push(ToolEnd { id, chars, is_error: omp.core.flag_at(m, "isError") == .Some(true) && !was_skipped })
+}
