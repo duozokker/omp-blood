@@ -432,7 +432,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Menus and pickers
 
-- [ ] APP-324 (P1) A menu opens once: asking again brings the open one forward instead of stacking a second. packages/coding-agent/src/modes/controllers/selector-controller.ts:301, packages/coding-agent/src/modes/controllers/selector-controller.ts:392
+- [x] APP-324 (P1) A menu opens once: asking again brings the open one forward instead of stacking a second. packages/coding-agent/src/modes/controllers/selector-controller.ts:301, packages/coding-agent/src/modes/controllers/selector-controller.ts:392
 - [x] APP-325 (P1) The quick model picker (Alt+P, `/switch`) changes only this session: `Session-only model: <id>. Use <key> or /model for roles.` packages/coding-agent/src/modes/controllers/selector-controller.ts:1012, packages/coding-agent/src/modes/controllers/selector-controller.ts:1020
 - [x] APP-326 (P1) The model hub assigns models to roles and saves them per scope: `Default model: <id>`, `<Role> model: <id>`; clearing says `<Role> role cleared — auto-selection applies`. packages/coding-agent/src/modes/controllers/selector-controller.ts:1206, packages/coding-agent/src/modes/controllers/selector-controller.ts:1347
 - [ ] APP-327 (P1) Rewinding puts the chosen prompt back into the editor and keeps the left path as a branch in the session file; running work stops first. packages/coding-agent/src/modes/controllers/selector-controller.ts:1750
