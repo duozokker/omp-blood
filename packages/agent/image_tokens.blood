@@ -1,0 +1,131 @@
+/// Pixel billing from the reader's catalog rule. See catalog/compat/image-tokenization.ts.
+namespace omp.agent
+
+priv fn pixels(data: str) -> Option<(u64, u64)> {
+    let head = omp.core.clip(data, 87384)
+    head.push("=".repeat((4 - head.len() % 4) % 4))
+    let bytes = (try std.enc.base64_decode_vec(head, .Standard)).ok() ?? return .None
+    let h = omp.files.picture_header(bytes) ?? return .None
+    let .Some((w, height)) = h.size else { return .None }
+    if w == 0 || height == 0 { .None } else { .Some((w.to_u64(), height.to_u64())) }
+}
+
+priv fn openai_grid(width: u64, height: u64, level: std.json.Value) -> u64 {
+    let edge = omp.core.uint_at(level, "maxEdge") ?? 2048
+    let scale = edge.to_f64() / std.num.max(width, height).to_f64()
+    let w = if scale >= 1.0 { width } else { std.num.max(1, (width.to_f64() * scale + 0.5).to_u64()) }
+    let h = if scale >= 1.0 { height } else { std.num.max(1, (height.to_f64() * scale + 0.5).to_u64()) }
+    let count = ((w + 31) / 32) * ((h + 31) / 32)
+    let budget = omp.core.uint_at(level, "patchBudget") ?? return count
+    if count <= budget { return count }
+    let shrink = std.f64.sqrt(1024.0 * budget.to_f64() / (w * h).to_f64())
+    let x = w.to_f64() * shrink / 32.0
+    let y = h.to_f64() * shrink / 32.0
+    let adjusted = shrink * std.num.min(std.f64.floor(x) / x, std.f64.floor(y) / y)
+    w = (w.to_f64() * adjusted).to_u64()
+    h = (h.to_f64() * adjusted).to_u64()
+    if w == 0 || h == 0 { budget } else { std.num.min(budget, ((w + 31) / 32) * ((h + 31) / 32)) }
+}
+
+priv fn anthropic_grid(width: u64, height: u64, rule: std.json.Value) -> u64 {
+    let edge = (omp.core.uint_at(rule, "maxEdge") ?? 1568) / 28
+    let budget = omp.core.uint_at(rule, "maxTokens") ?? 1568
+    let long = std.num.max(width, height)
+    let aspect = long.to_f64() / std.num.min(width, height).to_f64()
+    let lo: u64 = 0
+    let hi = long + 1
+    let best: u64 = 0
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        let ratio = mid.to_f64() / aspect
+        let base = ratio.to_u64()
+        let short = if ratio - base.to_f64() == 0.5 && base % 2 == 0 { base } else { (ratio + 0.5).to_u64() }
+        let cols = (mid + 27) / 28
+        let patches = cols * ((std.num.max(1, short) + 27) / 28)
+        if cols <= edge && patches <= budget { lo = mid; best = patches } else { hi = mid }
+    }
+    best
+}
+
+priv fn deepseek_grid(width: u64, height: u64, rule: std.json.Value) -> u64 {
+    let patch = (omp.core.uint_at(rule, "patchSize") ?? 14).to_f64()
+    let cell = patch * (omp.core.uint_at(rule, "downsample") ?? 3).to_f64()
+    let pixels_min = (omp.core.uint_at(rule, "minPixels") ?? 295936).to_f64()
+    let budget = omp.core.uint_at(rule, "maxTokens") ?? 1024
+    let w = width.to_f64()
+    let h = height.to_f64()
+    if w * h < pixels_min {
+        let scale = std.f64.sqrt(pixels_min / (w * h))
+        w = std.f64.floor(w * scale)
+        h = std.f64.floor(h * scale)
+    }
+    let count = std.f64.ceil(h / cell).to_u64() * (std.f64.ceil(w / cell).to_u64() + 1) + 2
+    if count <= budget { return count }
+    let cols = std.f64.sqrt((budget - 2).to_f64() / (h / w) + 0.25) - 0.5
+    let rows = cols * (h / w)
+    if cols < 1.0 { return (budget - 2) / 2 * 2 + 2 }
+    if rows < 1.0 { return budget }
+    let scale = std.num.min(std.f64.floor(cols) * cell / w, std.f64.floor(rows) * cell / h)
+    w = std.f64.floor(w * scale / patch) * patch
+    h = std.f64.floor(h * scale / patch) * patch
+    std.f64.ceil(h / cell).to_u64() * (std.f64.ceil(w / cell).to_u64() + 1) + 2
+}
+
+priv fn pixel_price(rule: std.json.Value, w: u64, h: u64, detail: str) -> u64 {
+    match omp.core.text_or(rule, "regime", "") {
+        "fixed" => omp.core.uint_at(rule, "tokens") ?? 0,
+        "anthropic-patch" => anthropic_grid(w, h, rule),
+        "deepseek-patch" => deepseek_grid(w, h, rule),
+        _ => {
+            let level = match detail { "low" | "high" | "original" => detail.clone(), _ => omp.core.text_or(rule, "auto", "high") }
+            let patches = openai_grid(w, h, omp.core.at(rule, level) ?? .Null)
+            std.f64.ceil(patches.to_f64() * ((omp.core.at(rule, "multiplier") ?? .Null).as_f64() ?? 1.2)).to_u64()
+        }
+    }
+}
+
+/// Resolve each reader once per count. Readers without a rule use Responses for
+/// ordinary images but always pay the frame ceiling for archives.
+priv struct Billing { rule: Option<std.json.Value> = .None, fallback: bool = false }
+
+priv fn billed_image(mut prices: Billing, model: omp.core.Model, data: str, detail: str, frame: bool = false) -> u64 {
+    let size = pixels(data)
+    if frame && (size is .None || prices.fallback) { return 5024 }
+    if prices.rule is .None {
+        let rules = omp.catalog.Rules.open()
+        let spec = if model.raw is .Null { json_of([("api", .Str(model.api.clone())), ("provider", .Str(model.provider.clone())), ("id", .Str(model.id.clone()))]) } else { model.raw.clone() }
+        prices.rule = rules.axis(spec, "imageTokenization")
+        if prices.rule is .None {
+            prices.fallback = true
+            if frame { return 5024 }
+            prices.rule = rules.axis(json_of([("api", .Str("openai-responses"))]), "imageTokenization")
+        }
+    }
+    let (w, h) = size ?? (65535, 65535)
+    let original = frame && match model.api { "openai-completions" | "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => true, _ => false }
+    pixel_price(prices.rule ?? .Null, w, h, if original { "original" } else { detail.clone() })
+}
+
+priv fn clip_price(model: omp.core.Model, block: std.json.Value) -> f64 {
+    let inline = match model.api { "google-generative-ai" | "google-vertex" | "google-interactions" | "openai-completions" => true, _ => false }
+    let kind = omp.core.text_or(block, "type", "")
+    if kind != "audio" && kind != "video" { return 0.0 }
+    if !omp.core.items_at(model.raw, "input").contains(.Str(kind.clone())) { return 0.0 }
+    if kind == "audio" {
+        if !inline && model.api != "openai-responses" && model.api != "openai-codex-responses" && model.api != "azure-openai-responses" { return 0.0 }
+        let seconds = (omp.core.at(block, "durationSeconds") ?? .Null).as_f64() ?? (omp.core.text_or(block, "data", "").len().to_f64() * 0.75 / 16000.0)
+        return seconds * 32.0
+    }
+    if !inline { return 0.0 }
+    let meta = omp.core.at(block, "metadata") ?? .Null
+    let bytes = (omp.core.at(meta, "fileSize") ?? .Null).as_f64() ?? 0.0
+    let rules = omp.catalog.Rules.open()
+    let budget = 20971520.0
+    if rules.axis(model.raw, "inlineMediaByteBudget") is .Some(limit) {
+        let seed = omp.core.at(rules.provider(model.provider) ?? .Null, "seed") ?? .Null
+        let known = omp.core.items_at(seed, "models").any({ m => omp.core.text_or(m, "baseUrl", "") == model.base_url })
+        if model.base_url.is_empty() || known { budget = limit.as_f64() ?? budget }
+    }
+    if std.f64.ceil(bytes / 3.0) * 4.0 >= budget { return 0.0 }
+    ((omp.core.at(meta, "durationSeconds") ?? .Null).as_f64() ?? 0.0) * 295.0
+}
