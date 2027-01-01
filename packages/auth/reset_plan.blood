@@ -1,0 +1,401 @@
+/// Which saved resets are worth spending without the person naming one. A reset is scarce but runs out too, so there are two reasons:
+/// `restore` frees an account that is blocked for long, `salvage` uses a reset that would lapse. Nothing here asks or spends.
+namespace omp.auth
+
+@derive(Copy, std.Eq)
+pub enum Consent { Unset, Yes, No }
+
+/// The settings of one provider, `codexResets.*` or `claudeResets.*`. Codex has no `fable` window and Claude always salvages.
+pub struct ResetRules {
+    pub five_hour: Consent = .Unset
+    pub weekly: Consent = .Unset
+    pub fable: Consent = .Unset
+    pub min_blocked_min: f64 = 60.0
+    pub keeps: i64 = 0
+    pub salvage_hours: f64 = 12.0
+    pub salvages: bool = true
+}
+
+/// What this process tried lately. One try for each episode, a pause after every try, and a longer one after a try that spent nothing.
+pub struct ResetTries {
+    pub done: Vec<str> = []
+    pub later: Map<str, i64>
+    pub last: Map<str, i64>
+    /// Notices that were given already.
+    pub told: Vec<str> = []
+    /// Resets of other processes that a session counted as its own, by session and account.
+    pub adopted: Map<str, i64>
+    /// Providers that somebody here spends for right now.
+    pub busy: Vec<str> = []
+}
+pub fn ResetTries.new() -> ResetTries { ResetTries { later: Map.new(), last: Map.new(), adopted: Map.new() } }
+
+/// `model` and `until` (when the refusal says that it goes on) matter for a blocked session only.
+pub struct ResetCase { pub accounts: Vec<SavedAccount>, pub now: i64, pub rules: ResetRules, pub is_blocked: bool = false, pub model: str = "", pub until: i64 = 0, pub tries: ResetTries }
+
+/// One reset to spend. `window` is the one whose setting decides: `5h`, `weekly`, `fable`, or `""` when it may be either of the first.
+pub struct ResetSpend {
+    pub account: SavedAccount
+    pub is_restore: bool
+    pub window: str
+    pub key: str
+    pub episode: str
+    pub label: str
+    pub credit: str
+    pub count: i64
+    pub remaining_ms: i64 = 0
+    pub expires_in: Option<i64> = .None
+    /// Limits that block the account.
+    pub blocked: Vec<str> = []
+    /// The fullest limit that a salvage restores, and how much of it is used.
+    pub fullest: str = ""
+    pub used: f64 = 0.0
+}
+
+/// A blocked account whose next reset clears more than it needs, while a later one clears just that.
+pub struct ResetHold { pub spend: ResetSpend, pub beyond: Vec<str>, pub offered: std.json.Value, pub narrower: std.json.Value }
+
+/// `skipped` says `<account> <rule> <reason>` for what is left alone.
+pub struct ResetPlan { pub spends: Vec<ResetSpend> = [], pub held: Vec<ResetHold> = [], pub skipped: Vec<str> = [] }
+
+/// From here on a reset is used whatever is left of the limits.
+priv const LAST_CHANCE_MS: i64 = 300_000
+priv const WORTH: f64 = 0.25
+priv const FULL: f64 = 0.999
+priv const TRY_PAUSE_MS: i64 = 60_000
+priv const FRESH_MS: i64 = 600_000
+priv const FIVE_HOUR_ID: str = "anthropic:5h"
+priv const WEEK_ID: str = "anthropic:7d"
+priv const FABLE_ID: str = "anthropic:7d:fable"
+
+priv fn consent_rank(c: Consent) -> u64 { match c { .No => 0, .Unset => 1, .Yes => 2 } }
+
+/// What the settings say for a window. When it may be either of the two, the stricter one counts.
+pub fn ResetRules.consent(r: ResetRules, window: str) -> Consent {
+    match window { "5h" => r.five_hour, "weekly" => r.weekly, "fable" => r.fable, _ => if consent_rank(r.five_hour) < consent_rank(r.weekly) { r.five_hour } else { r.weekly } }
+}
+pub fn ResetRules.is_on(r: ResetRules, provider: str) -> bool { r.five_hour != .No || r.weekly != .No || provider == "anthropic" && r.fable != .No }
+
+priv fn minute_of(ms: i64) -> i64 { (ms + 30_000) / 60_000 }
+priv fn count_at(v: std.json.Value, key: str) -> i64 { (real_at(v, key) ?? 0.0).to_i64() }
+priv fn ends_at(c: std.json.Value) -> Option<i64> { iso_ms(omp.core.text_or(c, "expiresAt", "")) }
+priv fn or_never(at: Option<i64>) -> i64 { at ?? 9_000_000_000_000_000 }
+
+priv fn account_key(a: SavedAccount) -> str {
+    let org = std.text.ascii_lower_str(trimmed(a.login.text("orgId")))
+    "${a.login.provider}|${if org.is_empty() { "-" } else { org }}|${a.login.id}"
+}
+
+/// Why this account or episode is not tried now, or `""`. `any_later`: a pause of the account for another episode counts too.
+priv fn held_off(t: ResetTries, key: str, episode: str, now: i64, is_last_chance: bool, any_later: bool) -> str {
+    if t.done.contains(episode) { return "already-attempted" }
+    if !is_last_chance {
+        for (k, until) in t.later.entries() { if until > now && (k == episode || any_later && k.contains("|$key|")) { return "deferred" } }
+    }
+    if t.last.lookup(key) is .Some(at) && now - at < TRY_PAUSE_MS { return "cooldown" }
+    ""
+}
+
+pub fn plan_resets(c: ResetCase) -> ResetPlan {
+    let out = ResetPlan {}
+    for provider in ["openai-codex", "anthropic"] {
+        let own = c.accounts.filter({ a => a.login.provider == provider })
+        if own.is_empty() { continue }
+        if !c.rules.is_on(provider) { out.skipped.push("* account disabled"); continue }
+        let one = ResetCase { accounts: own, ..c.clone() }
+        if provider == "anthropic" { plan_claude(mut out, one) } else { plan_codex(mut out, one) }
+    }
+    out
+}
+
+/// Of the accounts to restore the best one goes first, then what would lapse, soonest first.
+priv fn ordered(mut out: ResetPlan, restore: Option<ResetSpend>, salvages: Vec<ResetSpend>) {
+    if restore is .Some(r) { out.spends.push(r.clone()) }
+    let rest = salvages.clone()
+    rest.sort_by({ a, b => (a.expires_in ?? 0).cmp(b.expires_in ?? 0) })
+    for s in rest { out.spends.push(s.clone()) }
+}
+
+priv struct CodexWindow { name: str, used: Option<f64>, resets_at: Option<i64>, limit: UsageLimit }
+
+priv fn codex_meters(r: UsageReport) -> Vec<CodexWindow> {
+    let out: Vec<CodexWindow> = []
+    for (id, usual) in [("openai-codex:primary", "5h"), ("openai-codex:secondary", "weekly")] {
+        let found = r.limits.filter({ l => l.id == id })
+        if found.is_empty() { continue }
+        let l = found[0].clone()
+        let name: str = usual.clone()
+        let length: i64 = 0
+        let ids = [std.text.ascii_lower_str(l.in_scope("windowId"))].to_vec()
+        if l.window is .Some(w) { length = w.duration_ms ?? 0; ids.push(std.text.ascii_lower_str(w.id)) }
+        if is_close(length, 7 * DAY_MS, 60_000) { name = "weekly" } else if is_close(length, 5 * HOUR_MS, 60_000) { name = "5h" } else if ids.contains("7d") { name = "weekly" } else if ids.contains("5h") { name = "5h" }
+        out.push(CodexWindow { name, used: l.amount.used_fraction, resets_at: resets_of(l), limit: l })
+    }
+    out
+}
+
+priv fn is_close(a: i64, b: i64, slack: i64) -> bool { a - b <= slack && b - a <= slack }
+
+priv fn fullest_codex(all: Vec<CodexWindow>) -> Option<CodexWindow> {
+    let out: Option<CodexWindow> = .None
+    let top: f64 = 0.0
+    for w in all {
+        let used = w.used ?? -1.0
+        if used < 0.0 { continue }
+        if out is .None || used > top || used == top && w.name == "weekly" { out = .Some(w.clone()); top = used }
+    }
+    out
+}
+
+/// The reset that lapses first, as `(id, when)`.
+priv fn next_to_lapse(resets: std.json.Value, now: i64) -> (str, Option<i64>) {
+    let (id, at): (str, Option<i64>) = ("", .None)
+    for c in omp.core.items_at(resets, "credits") {
+        if omp.core.text_or(c, "status", "available") != "available" { continue }
+        if ends_at(c) is .Some(ends) && ends > now && ends < or_never(at) { at = .Some(ends); id = credit_id(c) }
+    }
+    (id, at)
+}
+
+priv fn name_with_org(base: str, org: str) -> str { if org.is_empty() || org == base { base.clone() } else { "$base ($org)" } }
+
+priv fn plan_codex(mut out: ResetPlan, c: ResetCase) {
+    let (now, rules) = (c.now, c.rules.clone())
+    let restores = c.is_blocked && !c.model.contains("-spark")
+    if c.is_blocked && !restores { out.skipped.push("* restore spark-model") }
+    let free: Vec<ResetSpend> = []
+    let lapsing: Vec<ResetSpend> = []
+    for a in c.accounts {
+        let key = account_key(a)
+        let count = count_at(a.resets, "availableCount")
+        if !a.error.is_empty() || real_at(a.resets, "availableCount") is .None { out.skipped.push("$key account credits-unknown"); continue }
+        if count < 1 { out.skipped.push("$key account no-credits"); continue }
+        // The refusal itself is proof enough for the account in use when its limits are not known.
+        let known: Option<UsageReport> = if a.report is .Some(r) && now - r.fetched_at <= FRESH_MS { .Some(r.clone()) } else { .None }
+        if known is .None && !(c.is_blocked && a.is_active) { out.skipped.push("$key account stale-report"); continue }
+        let windows: Vec<CodexWindow> = match known { .Some(r) => codex_meters(r), .None => [] }
+        let is_reached = match known { .Some(r) => omp.core.flag_at(r.metadata, "limitReached") == .Some(true), .None => true }
+        let who = first_full([trimmed(a.login.text("email")), trimmed(a.login.text("accountId"))]) ?? key.clone()
+        let (credit, ends) = next_to_lapse(a.resets, now)
+        let base = ResetSpend { account: a.clone(), is_restore: true, window: "", key: key.clone(), episode: "", label: name_with_org(who, trimmed(a.login.text("orgId"))), credit, count, expires_in: match ends { .Some(at) => .Some(at - now), .None => .None } }
+        if restores {
+            match try codex_restore(c, base, windows, is_reached) { .Ok(s) => free.push(s.clone()), .Err(e) => out.skipped.push("$key restore ${e.message}") }
+        }
+        if rules.salvages { match try codex_salvage(c, base, windows) { .Ok(s) => lapsing.push(s.clone()), .Err(e) => out.skipped.push("$key salvage ${e.message}") } }
+    }
+    if !rules.salvages { out.skipped.push("* salvage disabled") }
+    free.sort_by({ a, b =>
+        let (ya, yb) = (rules.consent(a.window) == .Yes, rules.consent(b.window) == .Yes)
+        if ya != yb { return no_first(!ya) }
+        if a.account.is_active != b.account.is_active { return no_first(!a.account.is_active) }
+        let (ea, eb) = (or_never(a.expires_in), or_never(b.expires_in))
+        if ea != eb { return ea.cmp(eb) }
+        if a.count != b.count { b.count.cmp(a.count) } else { b.remaining_ms.cmp(a.remaining_ms) }
+    })
+    let best = free.get_cloned(0)
+    ordered(mut out, best, lapsing.filter({ s => match best { .Some(b) => b.key != s.key, .None => true } }))
+}
+
+/// The blocked account as one to restore, or a failure whose message is the reason why not.
+priv fn codex_restore(c: ResetCase, base: ResetSpend, windows: Vec<CodexWindow>, is_reached: bool) -> ResetSpend fails { AuthError } {
+    let now = c.now
+    let live = if base.account.is_active { c.until } else { 0 }
+    if !is_reached && live == 0 { fail AuthError.of("not-limit-reached") }
+    let (most_5h, most_week) = (6 * HOUR_MS, 7 * DAY_MS + HOUR_MS)
+    let until: i64 = 0
+    let blocked: Vec<str> = []
+    for w in windows {
+        if (w.used ?? 0.0) < FULL { continue }
+        let at = w.resets_at ?? fail AuthError.of("no-reset-time")
+        if at - now > (if w.name == "weekly" { most_week } else { most_5h }) { fail AuthError.of("reset-implausible") }
+        until = std.num.max(until, at)
+        if !blocked.contains(w.name) { blocked.push(w.name.clone()) }
+    }
+    if !blocked.is_empty() {
+        // A wait that outlasts these windows proves a weekly block that the report is too old to show.
+        if live != 0 && live - now <= most_week && (live - now > most_5h || live - until > LAST_CHANCE_MS) {
+            if !blocked.contains("weekly") { blocked.push("weekly") }
+            until = std.num.max(until, live)
+        }
+    } else {
+        if live == 0 { fail AuthError.of("no-exhausted-window") }
+        if live - now > most_week { fail AuthError.of("reset-implausible") }
+        until = live
+        if live - now > most_5h { blocked.push("weekly") }
+    }
+    let window = if blocked.contains("weekly") { "weekly" } else if blocked.is_empty() { "" } else { blocked[0].clone() }
+    if c.rules.consent(window) == .No { fail AuthError.of("window-disabled") }
+    if (until - now).to_f64() < c.rules.min_blocked_min * 60_000.0 { fail AuthError.of("reset-too-soon") }
+    if base.count - std.num.max(0, c.rules.keeps) < 1 { fail AuthError.of("reserve") }
+    let episode = "block|${base.key}|${minute_of(until)}"
+    let why = held_off(c.tries, base.key, episode, now, false, false)
+    if !why.is_empty() { fail AuthError.of(why) }
+    ResetSpend { window, episode, blocked, remaining_ms: until - now, ..base.clone() }
+}
+
+priv fn is_lapsing(rules: ResetRules, left: Option<i64>) -> bool { match left { .Some(ms) => ms <= LAST_CHANCE_MS || ms.to_f64() <= rules.salvage_hours * 3_600_000.0, .None => false } }
+
+priv fn codex_salvage(c: ResetCase, base: ResetSpend, windows: Vec<CodexWindow>) -> ResetSpend fails { AuthError } {
+    if !is_lapsing(c.rules, base.expires_in) { fail AuthError.of("no-expiring-credit") }
+    let left = base.expires_in ?? 0
+    let is_last = left <= LAST_CHANCE_MS
+    let (window, used): (str, Option<f64>) = match fullest_codex(windows) { .Some(w) => (w.name.clone(), w.used), .None => ("", .None) }
+    if c.rules.consent(window) == .No { fail AuthError.of("window-disabled") }
+    if !is_last && (used ?? 0.0) < WORTH { fail AuthError.of("window-mostly-free") }
+    let episode = "salvage|${base.key}|${minute_of(c.now + left)}"
+    let why = held_off(c.tries, base.key, episode, c.now, is_last, false)
+    if !why.is_empty() { fail AuthError.of(why) }
+    ResetSpend { is_restore: false, fullest: window.clone(), window, episode, used: used ?? 0.0, ..base.clone() }
+}
+
+priv fn is_fable_only(credit: std.json.Value) -> bool { let all = texts_at(credit, "clears"); all.contains(FABLE_ID) && !all.contains(WEEK_ID) }
+priv fn claude_window(credit: std.json.Value, ids: Vec<str>) -> str { if is_fable_only(credit) { "fable" } else if ids.any({ id => id != FIVE_HOUR_ID }) { "weekly" } else { "5h" } }
+
+/// The limits a reset clears beyond the ones that block. The 5-hour window does not count, and a weekly one brings its families along.
+priv fn clears_beyond(credit: std.json.Value, blocked: Vec<str>) -> Vec<str> {
+    texts_at(credit, "clears").filter({ id => !blocked.contains(id) && id != FIVE_HOUR_ID && !(blocked.contains(WEEK_ID) && id.starts_with("$WEEK_ID:")) })
+}
+
+/// The limits that a reset restores, and the fullest of them as the report or the offer tells it.
+priv fn fullest_covered(limits: Vec<UsageLimit>, credit: std.json.Value) -> Option<(UsageLimit, f64)> {
+    let clears = texts_at(credit, "clears")
+    let only = if is_fable_only(credit) { FABLE_ID } else if omp.core.text_or(credit, "program", "") == JUNIPER { FIVE_HOUR_ID } else { "" }
+    let told = omp.core.at(credit, "usedFractions") ?? .Null
+    let out: Option<(UsageLimit, f64)> = .None
+    let top: f64 = 0.0
+    for l in limits {
+        if !clears.contains(l.id) || !only.is_empty() && l.id != only { continue }
+        let used = at_least(at_least(l.used() ?? 0.0, 0.0), real_at(told, l.id) ?? 0.0)
+        // Of two equal ones the longer window counts.
+        let is_short = match out { .Some(o) => o.0.id == FIVE_HOUR_ID, .None => true }
+        if used > top || out is .None || used == top && is_short { out = .Some((l.clone(), used)); top = used }
+    }
+    out
+}
+
+priv fn is_full(l: UsageLimit) -> bool { l.status == .Some("exhausted") || (l.used() ?? 0.0) >= FULL }
+
+priv fn plan_claude(mut out: ResetPlan, c: ResetCase) {
+    let free: Vec<ResetSpend> = []
+    let lapsing: Vec<ResetSpend> = []
+    let wide: Vec<str> = []
+    for a in c.accounts {
+        let key = account_key(a)
+        let (base, credit, limits) = match try claude_facts(c, a, key) { .Ok(x) => (x.0.clone(), x.1.clone(), x.2.clone()), .Err(e) => { out.skipped.push("$key account ${e.message}"); continue } }
+        if c.is_blocked {
+            match try claude_restore(c, base, credit, limits) {
+                .Ok(s) => {
+                    let beyond = clears_beyond(credit, s.blocked)
+                    let later = omp.core.items_at(a.resets, "credits").filter({ x => credit_id(x) != credit_id(credit) && is_spendable(x, c.now) && s.blocked.all({ id => texts_at(x, "clears").contains(id) }) && clears_beyond(x, s.blocked).is_empty() })
+                    let why = held_off(c.tries, key, s.episode, c.now, false, true)
+                    if !beyond.is_empty() && !later.is_empty() {
+                        out.held.push(ResetHold { spend: s.clone(), beyond, offered: credit.clone(), narrower: later[0].clone() })
+                        out.skipped.push("$key restore broader-than-blocked")
+                    } else if !why.is_empty() { out.skipped.push("$key restore $why") } else {
+                        if !beyond.is_empty() { wide.push(key.clone()) }
+                        free.push(s.clone())
+                    }
+                },
+                .Err(e) => out.skipped.push("$key restore ${e.message}"),
+            }
+        }
+        match try claude_salvage(c, base, credit, limits) { .Ok(s) => lapsing.push(s.clone()), .Err(e) => if !e.message.is_empty() { out.skipped.push("$key salvage ${e.message}") } }
+    }
+    let rules = c.rules
+    free.sort_by({ a, b =>
+        let (ya, yb) = (rules.consent(a.window) == .Yes, rules.consent(b.window) == .Yes)
+        if ya != yb { return no_first(!ya) }
+        let (wa, wb) = (wide.contains(a.key), wide.contains(b.key))
+        if wa != wb { return no_first(wa) }
+        if a.account.is_active != b.account.is_active { return no_first(!a.account.is_active) }
+        let (ea, eb) = (or_never(a.expires_in), or_never(b.expires_in))
+        if ea != eb { ea.cmp(eb) } else { b.remaining_ms.cmp(a.remaining_ms) }
+    })
+    let best = free.get_cloned(0)
+    ordered(mut out, best, lapsing.filter({ s => match best { .Some(b) => b.key != s.key, .None => true } }))
+}
+
+/// The one reset that Claude offers next and the limits that count, or why the account has nothing to spend.
+priv fn claude_facts(c: ResetCase, a: SavedAccount, key: str) -> (ResetSpend, std.json.Value, Vec<UsageLimit>) fails { AuthError } {
+    let (r, now) = (a.resets.clone(), c.now)
+    if !a.error.is_empty() { fail AuthError.of("credits-unknown") }
+    if omp.core.flag_at(r, "eligible") != .Some(true) { fail AuthError.of("ineligible") }
+    if (iso_ms(omp.core.text_or(r, "cooldownUntil", "")) ?? 0) > now { fail AuthError.of("provider-cooldown") }
+    let count = count_at(r, "availableCount")
+    if count < 1 || real_at(r, "redeemableCount") is .Some(n) && n < 1.0 { fail AuthError.of("no-credits") }
+    let next = omp.core.text_or(r, "nextCreditId", "")
+    let offered = omp.core.items_at(r, "credits").filter({ x => !next.is_empty() && credit_id(x) == next })
+    if offered.is_empty() { fail AuthError.of("no-selected-credit") }
+    let credit = offered[0].clone()
+    if omp.core.flag_at(credit, "usable") != .Some(true) || omp.core.text_or(credit, "status", "available") != "available" || count_at(credit, "remainingCount") < 1 { fail AuthError.of("credit-unusable") }
+    let program = omp.core.text_or(credit, "program", "")
+    if program != CEDAR && program != JUNIPER { fail AuthError.of("unsupported-program") }
+    let ends = ends_at(credit)
+    if !omp.core.text_or(credit, "expiresAt", "").is_empty() && (ends ?? 0) <= now { fail AuthError.of("credit-expired") }
+    if or_never(ends) - now > LAST_CHANCE_MS && count - std.num.max(0, c.rules.keeps) < 1 { fail AuthError.of("reserve") }
+    let report = a.report.clone() ?? fail AuthError.of("no-report")
+    if now - report.fetched_at > FRESH_MS { fail AuthError.of("stale-report") }
+    let org = first_full([trimmed(a.login.text("orgName")), trimmed(a.login.text("orgId"))]) ?? ""
+    let who = first_full([trimmed(a.login.text("email")), trimmed(a.login.text("accountId")), trimmed(a.login.text("orgId"))]) ?? key.clone()
+    // A salvage has no model in mind, so every limit counts.
+    let limits = if c.is_blocked { claude_limits(report, c.model) } else { report.limits.clone() }
+    (ResetSpend { account: a.clone(), is_restore: true, window: "", key: key.clone(), episode: "", label: name_with_org(who, org), credit: next, count, expires_in: match ends { .Some(at) => .Some(at - now), .None => .None } }, credit, limits)
+}
+
+priv fn claude_restore(c: ResetCase, base: ResetSpend, credit: std.json.Value, limits: Vec<UsageLimit>) -> ResetSpend fails { AuthError } {
+    let now = c.now
+    if base.count - std.num.max(0, c.rules.keeps) < 1 { fail AuthError.of("reserve") }
+    let told = omp.core.at(credit, "usedFractions") ?? .Null
+    let blocked = limits.filter({ l => is_full(l) || (real_at(told, l.id) ?? 0.0) >= FULL }).map({ l => l.id.clone() })
+    for id in texts_at(credit, "blocking") { if !blocked.contains(id) { blocked.push(id.clone()) } }
+    if blocked.is_empty() { fail AuthError.of("no-blocked-window") }
+    if blocked.any({ id => !limits.any({ l => l.id == id }) }) { fail AuthError.of("unsupported-window") }
+    let clears = texts_at(credit, "clears")
+    if blocked.any({ id => !clears.contains(id) }) || omp.core.text_or(credit, "program", "") == JUNIPER && blocked != [FIVE_HOUR_ID].to_vec() { fail AuthError.of("incomplete-coverage") }
+    let window = claude_window(credit, blocked)
+    if c.rules.consent(window) == .No { fail AuthError.of("window-disabled") }
+    if window == "fable" && !blocked.contains(FABLE_ID) { fail AuthError.of("fable-not-blocked") }
+    let until: i64 = 0
+    let is_timed = true
+    for l in limits {
+        if !blocked.contains(l.id) { continue }
+        let .Some(at) = resets_of(l) else { is_timed = false; break }
+        let length = match l.window { .Some(w) => w.duration_ms ?? 0, .None => 0 }
+        let most = if length > 0 { length + HOUR_MS } else if l.id == FIVE_HOUR_ID { 6 * HOUR_MS } else { 8 * DAY_MS }
+        if at - now > most { fail AuthError.of("reset-implausible") }
+        until = std.num.max(until, at)
+    }
+    if !is_timed {
+        if !base.account.is_active || c.until == 0 { fail AuthError.of("no-reset-time") }
+        until = c.until
+        if until - now > (if blocked.all({ id => id == FIVE_HOUR_ID }) { 6 * HOUR_MS } else { 8 * DAY_MS }) { fail AuthError.of("reset-implausible") }
+    }
+    if (until - now).to_f64() < c.rules.min_blocked_min * 60_000.0 { fail AuthError.of("reset-too-soon") }
+    let episode = "block|${base.key}|${base.credit}|${count_at(credit, "remainingCount")}|${std.text.join(sorted_texts(blocked), ",")}|${minute_of(until)}"
+    ResetSpend { window, episode, blocked, remaining_ms: until - now, ..base.clone() }
+}
+
+/// An empty reason is for what nobody needs to hear of.
+priv fn claude_salvage(c: ResetCase, base: ResetSpend, credit: std.json.Value, limits: Vec<UsageLimit>) -> ResetSpend fails { AuthError } {
+    let left = or_never(base.expires_in)
+    let is_last = left <= LAST_CHANCE_MS
+    let program = omp.core.text_or(credit, "program", "")
+    if !is_last && c.rules.salvage_hours <= 0.0 { fail AuthError.of("") }
+    if !is_last && program != CEDAR { fail AuthError.of("unsupported-program") }
+    if !is_lapsing(c.rules, base.expires_in) { fail AuthError.of("no-expiring-credit") }
+    let blocking = texts_at(credit, "blocking")
+    if blocking.any({ id => !limits.any({ l => l.id == id }) }) { fail AuthError.of("unsupported-window") }
+    let clears = texts_at(credit, "clears")
+    let full = limits.filter({ l => is_full(l) }).map({ l => l.id.clone() })
+    for id in blocking { full.push(id.clone()) }
+    if full.any({ id => !clears.contains(id) || program == JUNIPER && id != FIVE_HOUR_ID }) { fail AuthError.of("incomplete-coverage") }
+    let (top, used) = fullest_covered(limits, credit) ?? fail AuthError.of("unsupported-window")
+    if !is_last && used < WORTH || is_fable_only(credit) && used <= 0.0 { fail AuthError.of("window-mostly-free") }
+    let window = claude_window(credit, [top.id.clone()])
+    if c.rules.consent(window) == .No { fail AuthError.of("window-disabled") }
+    if omp.core.flag_at(credit, "requiresLimit") == .Some(true) && blocking.is_empty() && !limits.any({ l => is_full(l) && clears.contains(l.id) }) { fail AuthError.of("no-blocked-window") }
+    let episode = "salvage|${base.key}|${base.credit}|${count_at(credit, "remainingCount")}|${minute_of(c.now + left)}"
+    let why = held_off(c.tries, base.key, episode, c.now, is_last, true)
+    if !why.is_empty() { fail AuthError.of(why) }
+    ResetSpend { is_restore: false, window, episode, fullest: top.id.clone(), used, ..base.clone() }
+}

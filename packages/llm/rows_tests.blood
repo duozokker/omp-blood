@@ -1,0 +1,134 @@
+/// Rules of upstream's transport that no comparison file covers.
+namespace omp.llm
+
+/// Gives `said`, then stays silent instead of closing.
+priv layer Stalling(said: str): http.Client needs { http.Client, http.ClientStubCtrl, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Type", "text/event-stream") ?? ()
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, headers, body: std.bytes.of_str(said) }))
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let c = http.Client.read_body(mut handle, max_bytes)?
+        if c.data.is_empty() {
+            std.sys.Clock.sleep(std.time.millis(500))
+            fail http.ClientError.Request { method: .Post, url: "", kind: .Timeout { phase: .Idle } }
+        }
+        http.ClientBodyChunk { data: c.data, done: false }
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+
+/// The answer, and how long it took on a clock that only waiting moves.
+priv fn stalled(req: omp.core.ModelRequest, said: str, config: LlmConfig = LlmConfig {}) -> (omp.core.Reply, u64)
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, Learned, Lines }
+{
+    let keys = FetchedKeys.none()
+    defer keys.release()
+    let begun = now_ms()
+    let reply = provide { Stalling(said) } { dispatch(config, keys, req) { _ => true } }
+    (reply, (now_ms() - begun).to_u64())
+}
+
+test "a stream that falls silent is named by its wire, after the limit that counts at the time" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()), Learned.Memory, Lines.None } {
+        let begun = sse_of([
+            r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":1}}}"#, r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}"#
+        ])
+        let (cut, after) = stalled(claude(), begun, LlmConfig { idle_ms: 1_500 })
+        assert cut.message.error == .Some("Anthropic stream stalled while waiting for the next event") && cut.message.text() == "hello" && after == 1_500
+        assert cut.failure is .Some(f) && f.kind == .Timeout
+        let few = claude()
+        few.options = [("maxHttpAttempts", std.json.Value.from_u64(1))]
+        let (mute, waited) = stalled(few, ": nothing\n\n", LlmConfig { first_event_ms: 20_000, idle_ms: 1_500 })
+        assert mute.message.error == .Some("Anthropic stream timed out while waiting for the first event") && waited == 20_000
+        let chat = bare_request("openai-completions", "{}")
+        assert stalled(chat, sse_of([r#"{"choices":[{"delta":{"content":"hello"}}]}"#])).0.message.error == .Some("OpenAI completions stream stalled while waiting for the next event")
+        assert stalled(chat, ": nothing\n\n").0.message.error == .Some("OpenAI completions stream timed out while waiting for the first event")
+        // The answer is whole: a server that never closes costs a moment, not the answer.
+        let (said, last) = stalled(chat, sse_of([r#"{"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}"#]))
+        assert said.failure is .None && said.message.text() == "hello" && last == 2_500
+    }
+}
+
+test "how an Anthropic answer ended" {
+    let stops: Vec<(str, omp.core.StopReason)> = [
+        ("end_turn", .Stop), ("pause_turn", .Stop), ("stop_sequence", .Stop), ("compaction", .Stop), ("from_the_future", .Stop)
+        ("max_tokens", .Length), ("model_context_window_exceeded", .Length), ("server_timeout", .Length), ("tool_use", .ToolUse)
+        ("refusal", .Error), ("sensitive", .Error), ("schema_enforcement_failed", .Error)
+    ]
+    for (word, want) in stops { assert ended("{\"stop_reason\":\"$word\"}").message.stop == want }
+}
+
+test "the environment sets how long a provider may be silent" {
+    let usual = LlmConfig {}
+    assert usual.first_event_ms == 900_000 && usual.idle_ms == 900_000
+    let env = std.sys.EnvMap.from([("PI_STREAM_FIRST_EVENT_TIMEOUT_MS", "0"), ("PI_STREAM_IDLE_TIMEOUT_MS", "7000"), ("PI_OPENROUTER_RESPONSES", "0")])?
+    let c = provide { std.sys.Env.Fixed(env) } { LlmConfig.read() }
+    assert c.first_event_ms == 0 && c.idle_ms == 7_000 && !c.openrouter_responses
+    let openai = std.sys.EnvMap.from([("PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS", "3000"), ("PI_OPENAI_STREAM_IDLE_TIMEOUT_MS", "5000")])?
+    let o = provide { std.sys.Env.Fixed(openai) } { LlmConfig.read() }
+    let plain = bare_request("openai-completions", "{}").model
+    let slow = bare_request("openai-completions", r#"{"streamIdleTimeoutMs":1800000}"#).model
+    let told = omp.llm.wire.openai_patience(o, plain)
+    assert told.first_ms == 3_000 && told.idle_ms == 5_000
+    // The first event gets at least the time any later one has.
+    let patient = omp.llm.wire.openai_patience(usual, slow)
+    assert patient.idle_ms == 1_800_000 && patient.first_ms == 1_800_000
+    assert omp.llm.wire.openai_patience(c, slow).idle_ms == 7_000 && omp.llm.wire.openai_patience(c, slow).first_ms == 0
+}
+
+test "OpenRouter is asked over Responses, unless the environment says chat completions" {
+    let req = bare_request("openrouter", "{}")
+    req.model.provider = "openrouter"
+    req.model.base_url = "https://openrouter.ai/api/v1"
+    let asked: Vec<str> = []
+    for over_responses in [true, false] {
+        provide { std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), Learned.Memory, Lines.None } {
+            let keys = FetchedKeys.none()
+            defer keys.release()
+            let _ = provide { Scripted([(400, "{}")]) } { dispatch(LlmConfig { openrouter_responses: over_responses }, keys, req) { _ => true } }
+            asked.push(http.ClientStubCtrl.requests()[0].url.clone())
+        }
+    }
+    assert asked == ["https://openrouter.ai/api/v1/responses", "https://openrouter.ai/api/v1/chat/completions"]
+}
+
+test "who stops listening gets an aborted answer" {
+    let keys_reply = provide { std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), Learned.Memory, Lines.None } {
+        let keys = FetchedKeys.none()
+        defer keys.release()
+        provide { Scripted([(200, whole())]) } { dispatch(LlmConfig {}, keys, claude()) { e => !(e is .TextDelta { .. }) } }
+    }
+    assert keys_reply.message.stop == .Aborted && keys_reply.message.error == .Some("Request was aborted")
+}
+
+priv fn tried_before(m: omp.core.Message) -> Vec<std.json.Value> {
+    let o = omp.core.Obj.new()
+    o.put("list", m.extra("providerRetries") ?? .Null)
+    omp.core.items_at(omp.core.Obj.done(move o), "list")
+}
+
+test "an answer lists the attempts that came before it" {
+    let fine = sse_of([r#"{"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}"#])
+    let cut = "data: {\"error\":{\"message\":\"upstream overloaded\",\"code\":502}}\n\n"
+    let a = play_wire(bare_request("openai-completions", "{}"), [(500, "{}"), (429, r#"{"error":{"message":"slow down"}}"#), (200, cut), (200, fine)]).reply.message
+    assert (a.error ?? "") == ""
+    assert a.text() == "hello"
+    let list = tried_before(a)
+    assert list.len() == 3
+    let shown = list.map({ r => "${omp.core.uint_at(r, "attempt") ?? 0}/${omp.core.uint_at(r, "maxAttempts") ?? 0} ${omp.core.uint_at(r, "status") ?? 0} ${omp.core.text_or(r, "reason", "-")}" })
+    assert shown[0] == "1/6 500 Internal Server Error" && shown[1] == "2/6 429 Too Many Requests"
+    assert shown[2].starts_with("1/2 ") && shown[2].contains("upstream overloaded")
+    assert omp.core.at(list[0], "delayMs") is .Some(_) && omp.core.at(list[0], "at") is .Some(_)
+    let b = play_wire(claude(), [(529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#), (200, sse_of([
+        r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":1}}}"#, r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}"#, r#"{"type":"content_block_stop","index":0}"#
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#, r#"{"type":"message_stop"}"#
+    ]))]).reply.message
+    let first = tried_before(b)[0].clone()
+    assert omp.core.uint_at(first, "maxAttempts") == .Some(11) && omp.core.uint_at(first, "status") == .Some(529) && omp.core.text_or(first, "reason", "").contains("Overloaded")
+}
