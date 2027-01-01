@@ -331,9 +331,9 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-257 (P2) Local HTML files opened in the browser get their charset detected. packages/coding-agent/src/tools/browser/local-html-charset.ts:1
 - [ ] WEB-258 (P3) `browser.chromeDialogs()`/`answerChromeDialog(id,button|"Escape")` for Chrome popups outside the page (macOS). packages/coding-agent/src/tools/browser/chrome-dialogs.ts:1
 - [ ] WEB-259 (P3) `harStart`/`harStop`, `traceStart/Stop`, `profileStart/Stop`, `metrics`. packages/coding-agent/src/tools/browser/tracing.ts:1
-- [ ] WEB-260 (P3) `vitals`, `reactEnable` (reloads), `reactTree/Inspect/Renders/Suspense`. packages/coding-agent/src/tools/browser/react/tree.ts:1
-- [ ] WEB-261 (P3) `a11y` audit of the page. packages/coding-agent/src/tools/browser/a11y/audit.ts:1
-- [ ] WEB-262 (P3) `webmcpList/Invoke/Events` (Chromium); page-provided data is untrusted and discovery never authorises invocation. packages/coding-agent/src/tools/browser/webmcp.ts:1
+- [x] WEB-260 (P3) `vitals`, `reactEnable` (reloads), `reactTree/Inspect/Renders/Suspense`. packages/coding-agent/src/tools/browser/react/tree.ts:1
+- [x] WEB-261 (P3) `a11y` audit of the page. packages/coding-agent/src/tools/browser/a11y/audit.ts:1
+- [x] WEB-262 (P3) `webmcpList/Invoke/Events` (Chromium); page-provided data is untrusted and discovery never authorises invocation. packages/coding-agent/src/tools/browser/webmcp.ts:1
 
 ### browser: relay, Tern, cmux, WebKit
 

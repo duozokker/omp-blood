@@ -785,6 +785,8 @@ const kit = {
 		// Text goes wherever the focus is: a field that cannot take it says so when it is focused.
 		if (hidden && action !== "fill" && action !== "type") return { ok: false, reason: "hidden", count, detail: hidden };
 		if (!fullyInView(el)) el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+		// A frame can itself be out of sight, which nothing inside it shows.
+		else if (window !== window.parent) el.scrollIntoView({ behavior: "instant", block: "nearest", inline: "nearest" });
 		if (ENABLED_ACTIONS.has(action) && !isEnabled(el)) return { ok: false, reason: "disabled", count };
 		const pointer = POINTER_ACTIONS.has(action);
 		let rect = el.getBoundingClientRect();
@@ -855,6 +857,14 @@ const kit = {
 			return { checked: el.getAttribute("aria-checked") === "true" };
 		}
 		throw new Error("tab.check() requires a checkbox, radio, or ARIA switch");
+	},
+	clearRadio: sel => {
+		const el = requireFirst(sel);
+		if (el.localName !== "input" || inputType(el) !== "radio") return false;
+		Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked").set.call(el, false);
+		el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+		el.dispatchEvent(new Event("change", { bubbles: true }));
+		return true;
 	},
 	select: (sel, values) => {
 		const el = requireFirst(sel);
