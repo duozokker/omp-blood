@@ -175,7 +175,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 - [x] WIRE-098 (P1) Zod/ArkType/JSON Schema tool parameters are turned into wire JSON Schema: empty schemas normalized, nullable-scalar `anyOf` collapsed, const unions folded to enums, declared objects closed, root exclusive-required unions flattened. packages/ai/src/utils/schema/wire.ts:600
 - [x] WIRE-099 (P1) OpenAI strict mode: every object gets `additionalProperties:false` and all keys required; optional ones become nullable (`anyOf` with `{type:"null"}`); validation keywords are stripped and `default` is appended to the description as ` (default: X)`; `const` becomes `enum`. packages/ai/src/utils/schema/normalize.ts:1649
-- [ ] WIRE-100 (P1) A schema that cannot be made strict is sent unchanged with `strict:false`; `strict:true` only when enforcement succeeded; an explicit `tool.strict:false` stays on the wire where the provider allows the key. packages/ai/src/utils/schema/normalize.ts:2073
+- [x] WIRE-100 (P1) A schema that cannot be made strict is sent unchanged with `strict:false`; `strict:true` only when enforcement succeeded; an explicit `tool.strict:false` stays on the wire where the provider allows the key. packages/ai/src/utils/schema/normalize.ts:2073
 - [x] WIRE-101 (P1) `PI_NO_STRICT` disables strict mode everywhere and keeps the `strict` key off the wire. packages/ai/src/utils/schema/adapt.ts:14
 - [x] WIRE-102 (P1) OpenAI Responses schemas: `oneOf`, unsupported regex lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`) and `unevaluatedItems` are rewritten or removed; unsupported `patternProperties` patterns fall back to `.*`; bare open objects are kept valid. packages/ai/src/utils/schema/normalize.ts:1188
 - [x] WIRE-103 (P1) Google schemas drop the unsupported keyword set, turn `type:["T","null"]` into `nullable`, multi-types into `anyOf`, `const` into `enum`, add `properties:{}` to bare objects, and append dropped constraints to the description as `{key: value}`. packages/ai/src/utils/schema/normalize.ts:858
@@ -503,7 +503,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-374 (P3) pi* tool arguments are mapped onto local tools (path with line ranges, grep skip and limits, shell timeouts) and results report truncation. packages/ai/src/providers/cursor-pi-args.ts:37
 
 ### GitLab Duo
-- [ ] WIRE-375 (P2) GitLab Duo exchanges the GitLab token for a direct-access token (cached 25 minutes) and routes the model through cloud.gitlab.com's Anthropic or OpenAI proxy. packages/ai/src/providers/gitlab-duo.ts:18
+- [x] WIRE-375 (P2) GitLab Duo exchanges the GitLab token for a direct-access token (cached 25 minutes) and routes the model through cloud.gitlab.com's Anthropic or OpenAI proxy. packages/ai/src/providers/gitlab-duo.ts:18
 - [x] WIRE-376 (P2) Errors: `Missing GitLab access token. Run /login gitlab-duo or set GITLAB_TOKEN.`, `Unsupported GitLab Duo model: <id>`, missing token or headers in the direct-access response. packages/ai/src/providers/gitlab-duo.ts:104
 - [ ] WIRE-377 (P3) Duo Agent Platform workflows run over a WebSocket: create the workflow, send the goal, answer tool actions with host MCP tools, and map checkpoints to stream events. packages/ai/src/providers/gitlab-duo-workflow.ts:42
 - [ ] WIRE-378 (P3) The root namespace is discovered per account and workspace (or pinned by option/env) and the Duo settings it needs are enabled. packages/ai/src/providers/gitlab-duo-workflow.ts:137
