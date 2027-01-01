@@ -1,0 +1,515 @@
+/// Tables of a SQLite file: `shop.db`, `shop.db:users`, `shop.db:users:42`, `shop.db:users?where=age>30&order=name:desc`, `shop.db?q=SELECT …`.
+/// Upstream: `tools/sqlite-reader.ts`.
+namespace omp.files
+
+const SQLITE_MAGIC: str = "SQLite format 3\0"
+const MAX_RAW_ROWS: u64 = 1000
+/// Words that would lead a `where=` out of its place in the query.
+const PAGING_WORDS: [str; 8] = ["limit", "offset", "union", "intersect", "except", "attach", "detach", "pragma"]
+/// Counting stops here, so that a huge table costs no more than this.
+const COUNT_CAP: u64 = 50000
+
+/// A path argument split at the end of a database's name.
+pub struct SqlitePath { pub path: str, pub below: str = "", pub query: str = "" }
+
+/// How many rows a table has.
+@derive(Copy, Eq, Show)
+pub enum RowCount { Exact(u64), Estimate(u64), AtLeast(u64) }
+
+pub fn RowCount.rows(c: RowCount) -> u64 { match c { .Exact(n) | .Estimate(n) | .AtLeast(n) => n } }
+
+/// Rows as text, ready to be shown.
+pub struct Rows { pub columns: Vec<str>, pub rows: Vec<Vec<str>> }
+
+@derive(Copy)
+priv struct PageWish { limit: u64, offset: u64 }
+
+priv enum TableWish {
+    List,
+    Schema { table: str },
+    Row { table: str, key: str },
+    Query { table: str, page: PageWish, order: Option<str>, filter: Option<str> },
+    Raw { sql: str, page: Option<PageWish> },
+}
+
+/// Every split after `.db`, `.db3`, `.sqlite` or `.sqlite3`; the longest path first.
+pub fn sqlite_paths(text: str) -> Vec<SqlitePath> {
+    let low = text.lower()
+    let out: Vec<SqlitePath> = []
+    if low.len() != text.len() { return out }
+    for i in 0..low.len() {
+        if low.byte(i) != '.' { continue }
+        for word in [".sqlite3", ".sqlite", ".db3", ".db"] {
+            if !low[i..low.len()].starts_with(word) { continue }
+            let end = i + word.len()
+            if end < low.len() && low.byte(end) != ':' && low.byte(end) != '?' { continue }
+            out.push(split_at_database(text, end))
+            break
+        }
+    }
+    out.reverse()
+    out
+}
+
+/// Every split at a `:` or `?`, for databases without such an ending (`state.vscdb?q=…`); the longest path first.
+priv fn boundary_paths(text: str) -> Vec<SqlitePath> {
+    let end = std.num.min(std.bytes.find_byte(text, 0, text.len(), '?') + 1, text.len())
+    let out: Vec<SqlitePath> = []
+    for i in 1..end {
+        let c = text.byte(i)
+        if c != ':' && c != '?' { continue }
+        if c == ':' && (i == 1 || text[i + 1..text.len()].starts_with("//")) { continue }
+        out.push(split_at_database(text, i))
+    }
+    out.reverse()
+    out
+}
+
+priv fn split_at_database(text: str, end: u64) -> SqlitePath {
+    let rest = text[end..text.len()].clone().replace("\\", "/")
+    let ask = std.bytes.find_byte(rest, 0, rest.len(), '?')
+    SqlitePath { path: text[0..end].clone(), below: without_colons(rest[0..ask]), query: if ask < rest.len() { rest[ask + 1..rest.len()].clone() } else { "" } }
+}
+
+priv fn without_colons(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) == ':' { at += 1 }
+    text[at..text.len()].clone()
+}
+
+pub fn is_sqlite(path: str) -> bool needs { std.sys.Fs } {
+    let head = head_of(path, SQLITE_MAGIC.len()) ?? return false
+    std.bytes.eq(head.view_of(), SQLITE_MAGIC)
+}
+
+/// The database a path argument names, if it names one: where it is, what is asked of it, and how it was found.
+pub fn find_sqlite(text: str, cwd: str) -> Option<(Place, SqlitePath)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front } {
+    for p in sqlite_paths(text) {
+        if (try find_place(p.path, cwd)) is .Ok(.Some(place)) && place.stat.kind == .File && is_sqlite(place.path) { return .Some((place.clone(), p.clone())) }
+    }
+    for p in boundary_paths(text) {
+        let full = existing(p.path, cwd)
+        let stat = (try info_at(full)).ok() ?? continue
+        if stat.kind == .File && is_sqlite(full) { return .Some((Place { path: full, stat }, p.clone())) }
+    }
+    .None
+}
+
+/// `users`, `users:42` or a query string, as what is wanted.
+priv fn table_wish(p: SqlitePath) -> TableWish fails { ToolFault } {
+    let below = p.below.trim()
+    let params = query_params(p.query)
+    let paged = param(params, "limit") is .Some(_) || param(params, "offset") is .Some(_)
+    if param(params, "q") is .Some(sql) {
+        if !below.is_empty() { fail fault("SQLite ?q= queries run against the whole database; drop ':$below' from the path") }
+        for (name, _) in params {
+            if !["q", "limit", "offset"].any({ w => w == name }) { fail fault("SQLite ?q= queries take only limit and offset; put '$name' into the SQL") }
+        }
+        if sql.trim().is_empty() { fail fault("SQLite query parameter 'q' cannot be empty") }
+        return .Raw { sql, page: if paged { .Some(page_wish(params)?) } else { .None } }
+    }
+    if below.is_empty() {
+        if !params.is_empty() { fail fault("SQLite query parameters require a table selector or q=SELECT...") }
+        return .List
+    }
+    let (table, key) = match (try below.split_once(":")) { .Ok(s) => (s.before.clone(), s.after.clone()), .Err(_) => (below.clone(), "") }
+    if table.is_empty() { fail fault("SQLite selectors must include a table name") }
+    if !key.is_empty() {
+        if !params.is_empty() { fail fault("SQLite row lookups cannot be combined with query parameters") }
+        return .Row { table, key }
+    }
+    let filter = checked_filter(param(params, "where") ?? "")?
+    let order = (param(params, "order") ?? "").trim().clone()
+    let asks = paged || !order.is_empty() || !filter.is_empty()
+    for (name, _) in params {
+        if !asks || !["limit", "offset", "order", "where"].any({ w => w == name }) { fail fault("Unsupported SQLite query parameter '$name'") }
+    }
+    if !asks { return .Schema { table } }
+    .Query { table, page: page_wish(params)?, order: if order.is_empty() { .None } else { .Some(order) }, filter: if filter.is_empty() { .None } else { .Some(filter) } }
+}
+
+/// `a=1&b=%20` as names and values; a `+` stays a `+`.
+pub fn query_params(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let at = std.bytes.find_byte(part, 0, part.len(), '=')
+        let value = if at < part.len() { part[at + 1..part.len()].clone() } else { "" }
+        let name = part[0..at].clone()
+        out.push((percent_decoded(name) ?? name, percent_decoded(value) ?? value))
+    }
+    out
+}
+
+priv fn param(params: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in params { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn page_wish(params: Vec<(str, str)>) -> PageWish fails { ToolFault } {
+    PageWish { limit: std.num.min(count_param(params, "limit", 1, 20)?, 500), offset: count_param(params, "offset", 0, 0)? }
+}
+
+/// The leading digits of a value count, as `parseInt` reads them.
+priv fn count_param(params: Vec<(str, str)>, name: str, least: u64, fallback: u64) -> u64 fails { ToolFault } {
+    let value = param(params, name) ?? return fallback
+    let text = value.trim()
+    if text.is_empty() { return fallback }
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    if digits(text[0..end]) is .Some(n) && n >= least { return n }
+    fail fault("SQLite $name must be ${if least > 0 { "a positive" } else { "a non-negative" }} integer; got '$value'")
+}
+
+/// A `where=` text must stay inside the paging that is put around it.
+priv fn checked_filter(filter: str) -> str fails { ToolFault } {
+    let text = filter.trim()
+    let word = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\'' || c == '"' {
+            i += 1
+            while i < text.len() {
+                if text.byte(i) == c {
+                    if i + 1 >= text.len() || text.byte(i + 1) != c { break }
+                    i += 1
+                }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        let rest = text[i..text.len()]
+        if c == ';' || rest.starts_with("--") || rest.starts_with("/*") || rest.starts_with("*/") {
+            fail fault("SQLite 'where' clause must not contain comments or statement terminators; use '?q=SELECT ...' for raw SQL")
+        }
+        let end = i
+        while end < text.len() && is_word_byte(text.byte(end)) { end += 1 }
+        if end > i && PAGING_WORDS.any({ w => w == text[i..end].lower() }) { word = true }
+        i = std.num.max(end, i + 1)
+    }
+    if word { fail fault("SQLite 'where' clause must not contain LIMIT/OFFSET/UNION/INTERSECT/EXCEPT/ATTACH/DETACH/PRAGMA; use '?q=SELECT ...' for raw SQL") }
+    text.clone()
+}
+
+priv fn is_word_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+/// `"name"`, as SQL writes a name that may hold anything.
+pub fn sql_name(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+pub fn sql_fault(e: bsqlite.Error) -> ToolFault { fault(bsqlite.error_text(e)) }
+
+/// Runs a query and keeps at most `most` rows behind the first `skip`. A query with a number of `?` other than `values` fails with `unbound`.
+priv fn fetch(mut db: bsqlite.Database, sql: str, values: Vec<bsqlite.OwnedVal>, unbound: str, skip: u64 = 0, most: u64 = 18446744073709551615) -> Rows needs { std.sys.Fs } fails { ToolFault } {
+    let st = match move (try db.prepare(sql)) { .Ok(s) => move s, .Err(e) => return fail sql_fault(e) }
+    let wanted = st.parameter_count().to_u64()
+    let got = try stepped(mut st, mut db, values, wanted, skip, most)
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .WrongOwner(s) => bsqlite.internal.release_statement(move s),
+        .Closed => (),
+        .Failed(_) => (),
+    }
+    if wanted != values.len() { fail fault(unbound) }
+    match move got { .Ok(r) => r, .Err(e) => fail sql_fault(e) }
+}
+
+priv fn stepped(mut st: bsqlite.Statement, mut db: bsqlite.Database, values: Vec<bsqlite.OwnedVal>, wanted: u64, skip: u64, most: u64) -> Rows needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = Rows { columns: [], rows: [] }
+    if wanted != values.len() { return out }
+    for i in 0..values.len() { st.bind(i.to_u32() + 1, values[i])? }
+    let width = st.column_count()
+    for c in 0..width { out.columns.push(std.text.from_utf8_lossy(st.column_name(c)?)) }
+    let passed: u64 = 0
+    while out.rows.len() < most && st.step(mut db)? is .Row {
+        passed += 1
+        if passed <= skip { continue }
+        let row: Vec<str> = []
+        for c in 0..width { row.push(cell_text(st.column(c)?)) }
+        out.rows.push(row)
+    }
+    out
+}
+
+priv fn cell_text(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "NULL",
+        .Int(n) => "$n",
+        .Real(x) => omp.util.js_number(x),
+        .Text(t) => std.text.from_utf8_lossy(t),
+        .Blob(b) => "<BLOB ${format_bytes(b.len())}>",
+    }
+}
+
+const NO_VALUES: str = "SQLite raw queries do not support bound parameters"
+
+priv fn table_sql(mut db: bsqlite.Database, table: str) -> str needs { std.sys.Fs } fails { ToolFault } {
+    let r = fetch(mut db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name = ?", [.Text(std.bytes.of_str(table))], NO_VALUES)?
+    if r.rows.is_empty() { fail fault("SQLite table '$table' not found") }
+    r.rows[0][0].clone()
+}
+
+/// The rows `ANALYZE` counted for each table, the largest number of each.
+priv fn estimates(mut db: bsqlite.Database) -> Map<str, u64> needs { std.sys.Fs } fails { ToolFault } {
+    let out: Map<str, u64> = Map.new()
+    if fetch(mut db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'", [], NO_VALUES)?.rows.is_empty() { return out }
+    for r in fetch(mut db, "SELECT tbl, stat FROM sqlite_stat1", [], NO_VALUES)?.rows {
+        let n = digits(r[1].split(" ")[0]) ?? continue
+        if n > ((try out.get(r[0])).ok() ?? 0) { out.insert(r[0].clone(), n) }
+    }
+    out
+}
+
+/// Counts up to `COUNT_CAP` rows. `filter` is `" WHERE …"` or "".
+priv fn count_rows(mut db: bsqlite.Database, table: str, filter: str = "") -> RowCount needs { std.sys.Fs } fails { ToolFault } {
+    if !filter.is_empty() {
+        // The cap limits the rows that match, not those looked at, so the whole table has to be small.
+        if ((try estimates(mut db)?.get(table)).ok() ?? 0) > COUNT_CAP { return .AtLeast(0) }
+        if !(count_rows(mut db, table)? is .Exact(_)) { return .AtLeast(0) }
+    }
+    let r = fetch(mut db, "SELECT COUNT(*) FROM (SELECT 1 FROM ${sql_name(table)}$filter LIMIT ${COUNT_CAP + 1})", [], NO_VALUES)?
+    let n = digits(r.rows[0][0]) ?? 0
+    if n > COUNT_CAP { .AtLeast(COUNT_CAP) } else { .Exact(n) }
+}
+
+priv fn table_list(mut db: bsqlite.Database) -> Vec<(str, RowCount)> needs { std.sys.Fs } fails { ToolFault } {
+    let known = estimates(mut db)?
+    let out: Vec<(str, RowCount)> = []
+    for r in fetch(mut db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name COLLATE NOCASE", [], NO_VALUES)?.rows {
+        let guess = (try known.get(r[0])).ok() ?? 0
+        out.push((r[0].clone(), if guess > COUNT_CAP { .Estimate(guess) } else { count_rows(mut db, r[0])? }))
+    }
+    out
+}
+
+priv fn order_clause(order: Option<str>, columns: Vec<str>) -> str fails { ToolFault } {
+    let text = order ?? return ""
+    let at = std.bytes.rfind_byte(text, ':')
+    let column = match at { .Some(i) => text[0..i].clone(), .None => text.clone() }
+    let way = match at { .Some(i) => text[i + 1..text.len()].trim().lower(), .None => "asc" }
+    if !columns.contains(column) { fail fault("SQLite order column '$column' not found in table schema") }
+    if way != "asc" && way != "desc" { fail fault("SQLite order direction must be 'asc' or 'desc'; got '$way'") }
+    " ORDER BY ${sql_name(column)} ${way.upper()}"
+}
+
+/// One page of a table and how many rows there are in all.
+priv fn page_rows(mut db: bsqlite.Database, table: str, page: PageWish, order: Option<str>, filter: Option<str>) -> (Rows, RowCount) needs { std.sys.Fs } fails { ToolFault } {
+    let _ = table_sql(mut db, table)?
+    let columns = fetch(mut db, "SELECT * FROM ${sql_name(table)} LIMIT 0", [], NO_VALUES)?.columns
+    let given = match filter { .Some(f) => " WHERE $f", .None => "" }
+    let sql = "SELECT * FROM ${sql_name(table)}$given${order_clause(order, columns)?} LIMIT ? OFFSET ?"
+    let r = fetch(mut db, sql, [.Int(page.limit.to_i64() + 1), .Int(page.offset.to_i64())], "SQLite where clause changed the expected pagination parameters; use q=SELECT ... for raw SQL")?
+    let more = r.rows.len() > page.limit
+    if more { r.rows.truncate(page.limit) }
+    let shown = page.offset + r.rows.len()
+    let count: RowCount = if !more && (!r.rows.is_empty() || page.offset == 0) { .Exact(shown) } else { count_rows(mut db, table, given)? }
+    if more && count is .AtLeast(n) && n <= shown { count = .AtLeast(shown + 1) }
+    (move r, count)
+}
+
+/// The column that names a row, or `.None` for the row id.
+priv struct KeyColumn { name: str, kind: str }
+
+priv fn key_column(mut db: bsqlite.Database, table: str) -> Option<KeyColumn> needs { std.sys.Fs } fails { ToolFault } {
+    let sql = table_sql(mut db, table)?
+    let keys: Vec<KeyColumn> = []
+    for r in fetch(mut db, "PRAGMA table_info(${sql_name(table)})", [], NO_VALUES)?.rows { if r[5] != "0" { keys.push(KeyColumn { name: r[1].clone(), kind: r[2].clone() }) } }
+    if keys.len() > 1 { fail fault("SQLite table '$table' has a composite primary key; use '?where=' instead") }
+    if keys.len() == 1 { return (try keys.pop()).ok() }
+    let words: Vec<str> = []
+    for w in sql.upper().replace("\n", " ").replace("\t", " ").replace(")", ") ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    for i in 1..words.len() {
+        if words[i - 1] == "WITHOUT" && words[i].starts_with("ROWID") { fail fault("SQLite table '$table' does not expose ROWID; use '?where=' instead") }
+    }
+    .None
+}
+
+/// `"id" = ?` and its value, for the row with this key.
+priv fn row_filter(mut db: bsqlite.Database, table: str, key: str) -> (str, bsqlite.OwnedVal) needs { std.sys.Fs } fails { ToolFault } {
+    if key_column(mut db, table)? is .Some(k) {
+        let kind = k.kind.upper()
+        if kind.contains("INT") { return ("${sql_name(k.name)} = ?", whole_key(key, "Primary key '$key'")?) }
+        if ["REAL", "FLOA", "DOUB"].any({ w => kind.contains(w) }) && (try std.num.parse_f64(key.trim())) is .Ok(x) { return ("${sql_name(k.name)} = ?", .Real(x)) }
+        return ("${sql_name(k.name)} = ?", .Text(std.bytes.of_str(key)))
+    }
+    let value = whole_key(key, "SQLite ROWID")?
+    let taken: Vec<str> = []
+    for r in fetch(mut db, "PRAGMA table_xinfo(${sql_name(table)})", [], NO_VALUES)?.rows { taken.push(r[1].lower()) }
+    for name in ["rowid", "_rowid_", "oid"] { if !taken.contains(name) { return ("${sql_name(name)} = ?", value) } }
+    fail fault("SQLite table '$table' shadows all ROWID aliases; row-key access is unavailable")
+}
+
+priv fn whole_key(key: str, what: str) -> bsqlite.OwnedVal fails { ToolFault } {
+    let text = key.trim()
+    let number: Option<i64> = try std.num.parse_i64(text)
+    if digits(if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }) is .Some(_) && number is .Some(n) { return .Int(n) }
+    fail fault("$what must be an integer; got '$key'")
+}
+
+/// Reads what `p` asks of the database at `place`.
+pub fn read_sqlite(place: Place, p: SqlitePath) -> Reading needs { std.sys.Fs } fails { ToolFault } {
+    let wish = table_wish(p)?
+    let db = match move (try bsqlite.Database.open(place.path)) { .Ok(d) => move d, .Err(e) => return fail sql_fault(e) }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(3000))
+    let r = Reading.about(place.path)
+    let text = match wish {
+        .List => {
+            let all = table_list(mut db)?
+            if all.len() > 500 {
+                all = all[0..500].to_vec()
+                r.meta.results = .Some(ResultLimit { reached: 500 })
+            }
+            tables_text(all)
+        },
+        .Schema { table } => {
+            let (sample, count) = page_rows(mut db, table, PageWish { limit: 5, offset: 0 }, .None, .None)?
+            let text = schema_text(table_sql(mut db, table)?, sample)
+            match rows_left(count, sample.rows.len()) {
+                .Some(left) => "$text\n[$left; append :$table?limit=20&offset=${sample.rows.len()} to the database path to continue]",
+                .None => text,
+            }
+        },
+        .Row { table, key } => {
+            let (filter, value) = row_filter(mut db, table, key)?
+            let found = fetch(mut db, "SELECT * FROM ${sql_name(table)} WHERE $filter LIMIT 1", [value], NO_VALUES)?
+            if found.rows.is_empty() { "No row found in table '$table' for key '$key'." } else { record_text(found.columns, found.rows[0]) }
+        },
+        .Query { table, page, order, filter } => {
+            let (rows, count) = page_rows(mut db, table, page, order, filter)?
+            let next = page.offset + rows.rows.len()
+            let text = rows_text(rows)
+            match rows_left(count, next) {
+                .Some(left) => {
+                    let more = "limit=${page.limit}&offset=$next"
+                    if filter is .Some(f) { more.push("&where=${component(f)}") }
+                    if order is .Some(o) { more.push("&order=${component(o)}") }
+                    "$text\n${omp.util.replace_tabs("[$left; append :$table?$more to the database path to continue]")}"
+                },
+                .None => text,
+            }
+        },
+        .Raw { sql, page } => {
+            let limit = match page { .Some(w) => w.limit, .None => MAX_RAW_ROWS }
+            let skip = match page { .Some(w) => w.offset, .None => 0 }
+            // One row more tells whether there are more.
+            let rows = fetch(mut db, sql, [], NO_VALUES, skip, limit + 1)?
+            let more = rows.rows.len() > limit
+            if more { rows.rows.truncate(limit) }
+            let text = rows_text(rows)
+            if !more { text } else if page is .None {
+                "$text\n[Output capped at $MAX_RAW_ROWS rows; add a LIMIT/OFFSET clause to the query to page through more]"
+            } else { "$text\n[More rows; append ?q=${component(sql)}&limit=$limit&offset=${skip + limit} to the database path to continue]" }
+        },
+    }
+    if wish is .List && head_cut(text) is .Some((head, cut)) {
+        r.details.put("truncation", truncation_json(cut, cut.total_bytes, .None))
+        r.meta.truncation = .Some(cut)
+        text = head
+    }
+    r.content = [omp.core.Block.text(text)]
+    r
+}
+
+priv fn component(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// The row a write names: `shop.db:users` a new one, `shop.db:users:42` that one. `.None` when the path names no database.
+pub fn write_target(target: str, cwd: str) -> Option<(str, str, str)> needs { std.sys.Fs, std.sys.Env } fails { ToolFault } {
+    let all = sqlite_paths(target)
+    all.retain { p => p.path != target }
+    if all.is_empty() { return .None }
+    // The shortest path speaks for a database that does not exist, so its mistakes are named first.
+    let _ = written_row(all[all.len() - 1])?
+    let other = false
+    for p in all {
+        let (table, key) = written_row(p)?
+        let full = existing(p.path, cwd)
+        let info = (try info_at(full)).ok() ?? continue
+        if info.kind == .Dir { continue }
+        if special_kind(info.mode) is .Some(kind) { fail fault("Cannot write '${p.path}': it is a $kind, not a regular file or directory.") }
+        if is_sqlite(full) { return .Some((full, table, key)) }
+        other = true
+    }
+    if other { return .None }
+    fail fault("SQLite database '$target' not found")
+}
+
+priv fn written_row(p: SqlitePath) -> (str, str) fails { ToolFault } {
+    if !p.query.trim().is_empty() { fail fault("SQLite write paths do not support query parameters") }
+    let below = p.below.trim()
+    let at = std.bytes.find_byte(below, 0, below.len(), ':')
+    if at == 0 { fail fault("SQLite write path must target a table") }
+    if at + 1 == below.len() { fail fault("SQLite row writes require a non-empty row key") }
+    (below[0..at].clone(), if at < below.len() { below[at + 1..below.len()].clone() } else { "" })
+}
+
+/// Adds a row, changes the one with this key, or deletes it when there is no content. Answers what was done.
+pub fn write_row(path: str, table: str, key: str, content: str) -> str needs { std.sys.Fs } fails { ToolFault } {
+    let db = match move (try bsqlite.Database.open_rw(path)) { .Ok(d) => move d, .Err(e) => return fail sql_fault(e) }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(3000))
+    run_sql(mut db, "PRAGMA foreign_keys = ON", [])?
+    if content.trim().is_empty() {
+        if key.is_empty() { fail fault("SQLite deletes require a row key in the path") }
+        let (filter, value) = row_filter(mut db, table, key)?
+        let gone = run_sql(mut db, "DELETE FROM ${sql_name(table)} WHERE $filter", [value])?
+        return if gone > 0 { "Deleted row '$key' from $table" } else { "No row deleted from $table for key '$key'" }
+    }
+    let row = match (try omp.util.parse_json5(content)) { .Ok(v) => v, .Err(e) => return fail fault("SQLite write content must be valid JSON5: ${e.message}") }
+    if !(row is .Object { .. }) { fail fault("SQLite write content must be a JSON object") }
+    let where_row: Option<(str, bsqlite.OwnedVal)> = if key.is_empty() { .None } else { .Some(row_filter(mut db, table, key)?) }
+    let (names, values) = row_values(mut db, table, row)?
+    match move where_row {
+        .None => {
+            let marks: Vec<str> = []
+            for _ in names { marks.push("?") }
+            let what = if names.is_empty() { "DEFAULT VALUES" } else { "(${std.text.join(names, ", ")}) VALUES (${std.text.join(marks, ", ")})" }
+            let _ = run_sql(mut db, "INSERT INTO ${sql_name(table)} $what", values)?
+            "Inserted row into $table"
+        },
+        .Some((filter, value)) => {
+            if names.is_empty() { fail fault("SQLite updates require at least one column value") }
+            let sets: Vec<str> = []
+            for n in names { sets.push("$n = ?") }
+            values.push(value)
+            let changed = run_sql(mut db, "UPDATE ${sql_name(table)} SET ${std.text.join(sets, ", ")} WHERE $filter", values)?
+            if changed > 0 { "Updated row '$key' in $table" } else { "No row updated in $table for key '$key'" }
+        },
+    }
+}
+
+priv fn run_sql(mut db: bsqlite.Database, sql: str, values: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { ToolFault } {
+    match (try db.exec_params(sql, values)) { .Ok(n) => n, .Err(e) => fail sql_fault(e) }
+}
+
+/// The quoted column names of a JSON object and their values.
+priv fn row_values(mut db: bsqlite.Database, table: str, row: std.json.Value) -> (Vec<str>, Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { ToolFault } {
+    let _ = table_sql(mut db, table)?
+    let known: Vec<str> = []
+    for r in fetch(mut db, "PRAGMA table_info(${sql_name(table)})", [], NO_VALUES)?.rows { known.push(r[1].clone()) }
+    let names: Vec<str> = []
+    let values: Vec<bsqlite.OwnedVal> = []
+    if row is .Object { keys, values: cells } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            if !known.contains(name) { fail fault("SQLite table '$table' has no column named '$name'") }
+            names.push(sql_name(name))
+            let v = cells.get(i)
+            values.push(match v {
+                .Null => bsqlite.OwnedVal.Null,
+                .Bool { value } => .Int(if value { 1 } else { 0 }),
+                .Str { value } => .Text(std.bytes.of_str(value)),
+                .Number { .. } => {
+                    let x = v.as_f64() ?? 0.0
+                    if x == x.floor() && x.abs() < 9007199254740992.0 { .Int(x.to_i64()) } else { .Real(x) }
+                },
+                _ => return fail fault("SQLite column '$name' only accepts JSON scalar values or null"),
+            })
+        }
+    }
+    (names, values)
+}

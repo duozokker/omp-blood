@@ -1,0 +1,173 @@
+/// Refusals of Gemini's per-user quota endpoint. Google's own texts point to a tier of API keys, which does not help somebody who
+/// signed in with a Google AI plan, so most get words of their own.
+namespace omp.llm.wire
+
+priv const INTERACTIONS_KEY_HINT: str = "use a Gemini API key (GEMINI_API_KEY)"
+priv const INTERACTIONS_VERIFY: str = r"\bmust be verified before it can continue using the Gemini API\b"
+/// A shorter wait than this is a default of the server and not the reset of an allowance.
+priv const INTERACTIONS_RESET_LEAST_MS: u64 = 300_000
+/// Google sets up a project on the first use and answers this for about a minute, on and off.
+priv const INTERACTIONS_SETTING_UP: str = r"\bpropagation of the new permission may take a few minutes\b"
+priv const INTERACTIONS_ALLOWANCE: str = r"\breached (?:your monthly|today's)\b[^\n]*?\b(?:allowance|limit)\b"
+priv const INTERACTIONS_SANITIZED: str = r"\brate limit exceeded(?: for model \S+)? \((?:limit: \d+ )?(?:tokens|requests|usage|allowance) per (?:month|day)\)"
+priv const INTERACTIONS_ZERO: str = r"\brate limit exceeded(?: for model \S+)? \(limit: 0+ (?:tokens|requests|usage|allowance) per (?:month|day)\)"
+
+/// What a refusal says, wherever Google puts it.
+priv struct InteractionsError {
+    message: str = ""
+    code: str = ""
+    reason: str = ""
+    /// The quota that ran out lasts a day or longer.
+    is_allowance: bool = false
+    /// The plan grants nothing at all.
+    is_zero: bool = false
+    wait_ms: Option<u64> = .None
+}
+
+/// A JSON object, a list of one, or an event of a stream that was refused.
+priv fn InteractionsError.read(body: str) -> InteractionsError {
+    let places: Vec<str> = [body.trim().clone()]
+    for line in body.split("\n") { if line.starts_with("data:") { places.push(line[5..line.len()].trim().clone()) } }
+    for place in places {
+        let v = std.json.Value.parse(place) ?? continue
+        let whole: Vec<std.json.Value> = omp.llm.list_of(v) ?? [v.clone()].to_vec()
+        if whole.is_empty() { continue }
+        let error = omp.core.at(whole[0], "error") ?? .Null
+        if error.is_object() { return InteractionsError.of(error) }
+    }
+    InteractionsError {}
+}
+
+priv fn InteractionsError.of(error: std.json.Value) -> InteractionsError {
+    let out = InteractionsError { message: omp.core.text_or(error, "message", "").trim().clone(), code: interactions_code(error) }
+    for d in omp.core.items_at(error, "details") {
+        let kind = omp.core.text_or(d, "@type", "")
+        if out.reason.is_empty() { out.reason = omp.core.text_or(d, "reason", "") }
+        if kind.ends_with("google.rpc.QuotaFailure") { out.take_quota(omp.core.items_at(d, "violations")) }
+        if kind.ends_with("google.rpc.RetryInfo") {
+            let wait = omp.core.text_or(d, "retryDelay", "")
+            if wait.ends_with("s") && (try std.num.parse_f64(wait[0..wait.len() - 1])) is .Ok(s) && s >= 0.0 { out.wait_ms = .Some((s * 1000.0 + 0.5).to_u64()) }
+        }
+    }
+    out
+}
+
+/// The violation of an allowance counts before one of a limit per minute.
+priv fn InteractionsError.take_quota(mut e: InteractionsError, violations: Vec<std.json.Value>) {
+    if violations.is_empty() { return }
+    let judged = violations[0].clone()
+    for v in violations {
+        if omp.llm.says(omp.core.text_or(v, "quotaId", ""), r"Month|Per30Days|Week|PerDay") {
+            judged = v.clone()
+            e.is_allowance = true
+            break
+        }
+    }
+    e.is_zero = match omp.core.at(judged, "quotaValue") { .Some(.Str(s)) => (try std.num.parse_f64(s.trim())) is .Ok(n) && n == 0.0, .Some(v) => v.as_f64() == .Some(0.0), .None => false }
+}
+
+priv fn interactions_code(error: std.json.Value) -> str {
+    match omp.core.at(error, "code") { .Some(.Str(s)) => s.clone(), .Some(.Null) | .None => "", .Some(v) => v.encode() }
+}
+
+@derive(Copy)
+priv enum InteractionsQuota { Unavailable, Allowance, Burst }
+
+priv fn InteractionsError.quota(e: InteractionsError, detail: str, wait_ms: Option<u64>) -> InteractionsQuota {
+    let says_allowance = omp.llm.says(detail, INTERACTIONS_ALLOWANCE)
+    let only_upgrade = omp.llm.says(detail, r"\bupgrade your tier\b") && !omp.llm.says(detail, r"\bretry in\b") && wait_ms is .None
+    if omp.llm.says(detail, INTERACTIONS_ZERO) || !says_allowance && (e.is_zero || only_upgrade) { return .Unavailable }
+    if says_allowance || omp.llm.says(detail, INTERACTIONS_SANITIZED) || e.is_allowance || (wait_ms ?? 0) >= INTERACTIONS_RESET_LEAST_MS { return .Allowance }
+    .Burst
+}
+
+/// The refusal in omp's words. `is_transient` says whether the same request may be sent again.
+pub fn interactions_refusal(r: Refusal, model_id: str) -> omp.llm.Trouble {
+    let t = r.trouble.clone()
+    let status = t.failure.status
+    if status == 0 { return t }
+    let e = InteractionsError.read(r.body)
+    let told = if r.body.trim().is_empty() { "Unknown error" } else { omp.llm.error_detail(r.body).0 }
+    let detail = first_of(e.message, told)
+    t.failure.code = e.code.clone()
+    if status == 429 {
+        let wait_ms: Option<u64> = match e.wait_ms { .Some(ms) => .Some(ms), .None => t.failure.retry_after_ms }
+        match e.quota(detail, wait_ms) {
+            .Unavailable => return interactions_final(t, .ModelNotFound, "Model $model_id is not supported for per-user quota requests: your Google AI Ultra plan does not cover this model or a feature the request uses. Switch to another Gemini model or $INTERACTIONS_KEY_HINT."),
+            .Allowance => {
+                t.failure.retry_after_ms = .None
+                let reset = ""
+                let hint = ""
+                if wait_ms is .Some(ms) && ms >= INTERACTIONS_RESET_LEAST_MS {
+                    t.failure.retry_after_ms = .Some(ms)
+                    reset = "; it resets in ${interactions_span(ms)}"
+                    hint = " retry-after-ms=$ms"
+                }
+                return interactions_final(t, .Billing, "You've reached your monthly Google AI Ultra allowance in third-party apps$reset. Every Gemini model on the plan shares it: $INTERACTIONS_KEY_HINT, or keep working in Antigravity (https://antigravity.google/) on your weekly Google AI Ultra limits.$hint")
+            },
+            .Burst => {
+                t.failure.kind = .RateLimit
+                t.failure.final = false
+                t.failure.retry_after_ms = wait_ms
+                t.is_transient = true
+            },
+        }
+    }
+    if status == 403 {
+        if omp.llm.says(detail, INTERACTIONS_SETTING_UP) { t.is_transient = true }
+        else if e.reason == "SERVICE_DISABLED" || omp.llm.says(detail, r"\bOAuth client is not authorized\b") {
+            return interactions_final(t, .BadRequest, "Google has turned off Gemini access for omp's sign-in right now; signing in again will not help. Try again later or $INTERACTIONS_KEY_HINT.")
+        } else if e.reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || omp.llm.says(detail, r"\binsufficient authentication scopes\b") {
+            return interactions_final(t, .Auth, "Your Google AI Ultra plan is off for this Google account (declined at sign-in or turned off at https://myaccount.google.com/connections). Run /login google-ai-ultra to turn it on.")
+        } else if omp.llm.says(detail, INTERACTIONS_VERIFY) {
+            return interactions_final(t, .Auth, "Google requires account verification before Gemini can be used: $detail")
+        } else {
+            return interactions_final(t, .Auth, "Using your Google AI Ultra plan in omp requires an active Google AI Ultra subscription. Upgrade to Google AI Ultra at https://ai.dev/ultra, or $INTERACTIONS_KEY_HINT.")
+        }
+    }
+    if status == 400 && omp.llm.says(detail, r"\blocation is not supported\b|\bnot available in your current location\b") {
+        return interactions_final(t, .BadRequest, "Gemini API access is not available in your region ($detail)")
+    }
+    let hint = match r.trouble.failure.retry_after_ms { .Some(ms) => " retry-after-ms=$ms", .None => "" }
+    t.message = "Gemini API error ($status${if e.code.is_empty() || e.code == "$status" { "" } else { " ${e.code}" }}): $detail$hint"
+    t
+}
+
+/// Asking again does not help. Another account might, where the kind says so.
+priv fn interactions_final(t: omp.llm.Trouble, kind: omp.core.FailureKind, message: str) -> omp.llm.Trouble {
+    let out = t.clone()
+    out.message = message.clone()
+    out.is_transient = false
+    out.failure.kind = kind
+    out.failure.final = kind == .BadRequest
+    out
+}
+
+/// `3d`, `5h20m` or `6m10s`, for five minutes and more.
+priv fn interactions_span(ms: u64) -> str {
+    let s = ms / 1000
+    let (big, big_name, small, small_name) = if s >= 86_400 { (s / 86_400, "d", s % 86_400 / 3_600, "h") } else if s >= 3_600 { (s / 3_600, "h", s % 3_600 / 60, "m") } else { (s / 60, "m", s % 60, "s") }
+    if small > 0 { "$big$big_name$small$small_name" } else { "$big$big_name" }
+}
+
+/// An `error` event of a running stream.
+priv fn interactions_stream_error(error: std.json.Value) -> omp.llm.Trouble {
+    let code = interactions_code(error)
+    let text = "Gemini stream error${if code.is_empty() { "" } else { " ($code)" }}: ${first_of(omp.core.text_or(error, "message", "").trim(), "unknown error")}"
+    let status = omp.core.uint_at(error, "code") ?? 0
+    if status < 400 { return omp.llm.text_trouble(text, "") }
+    let t = omp.llm.http_trouble(status, text, .None, .None)
+    t.message = text
+    t
+}
+
+/// An interaction that ended, but not well.
+priv fn interactions_ended(status: str, errors: Vec<std.json.Value>) -> omp.llm.Trouble {
+    let said = errors.map({ e => {
+        let code = interactions_code(e)
+        "${first_of(omp.core.text_or(e, "message", "").trim(), "unknown error")}${if code.is_empty() { "" } else { " ($code)" }}"
+    } })
+    let text = "Gemini interaction ended with status $status${if said.is_empty() { "" } else { ": ${std.text.join(said, "; ")}" }}"
+    // The model wrote a call nobody can read; the next attempt is usually fine.
+    if errors.any({ e => interactions_code(e) == "malformed_tool_call" }) { omp.llm.cut_off(text) } else { omp.llm.text_trouble(text, "") }
+}
