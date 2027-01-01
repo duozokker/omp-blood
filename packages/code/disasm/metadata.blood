@@ -1,0 +1,150 @@
+/// What an executable says about itself on disk. Only tables are read, and only so much of them.
+namespace omp.code.disasm
+
+priv const MAX_TABLE_BYTES: u64 = 4194304
+priv const MAX_ROWS: u64 = 8192
+priv const MAX_READ_BYTES: u64 = 8388608
+/// Larger offsets are not looked at; upstream's numbers end here.
+priv const MAX_OFFSET: u64 = 9007199254740991
+
+/// What was read, and for a universal binary its parts and the shown one.
+pub struct Metadata {
+    pub text: str
+    pub slices: Vec<Slice> = []
+    pub shown: u64 = 0
+}
+
+/// The part of a file that holds one executable, and how much may still be read.
+priv struct Area {
+    base: u64
+    size: u64
+    left: u64
+}
+
+priv fn broken(what: str, format: str = "binary") -> Fault { fault("Malformed $format: $what") }
+
+priv fn read_part(mut a: Area, fd: std.os.Fd, offset: u64, length: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if length > MAX_TABLE_BYTES || length > a.left { fail broken("metadata table exceeds inspection limit") }
+    if length > a.size || offset > a.size - length { fail broken("truncated or out-of-range metadata") }
+    if a.base + offset + length > MAX_OFFSET { fail fault("Binary metadata offset exceeds supported file-position precision") }
+    a.left -= length
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    while n < length {
+        let got = std.sys.Fs.read_at(fd, a.base + offset + n, length - n, mut out)?
+        if got == 0 { fail broken("truncated metadata") }
+        n += got
+    }
+    out
+}
+
+priv fn check_range(a: Area, offset: u64, length: u64) fails { Fault } {
+    if length > a.size || offset > a.size - length { fail broken("file layout outside binary bounds") }
+}
+
+priv fn check_rows(n: u64) fails { Fault } { if n > MAX_ROWS { fail broken("metadata count exceeds inspection limit") } }
+
+priv fn hex(x: u64) -> str { "0x${std.text.fmt_hex_u64(x, 1)}" }
+/// The sum may need one more bit than the parts.
+priv fn hex_sum(a: u64, b: u64) -> str {
+    let sum = a.wrapping_add(b)
+    if sum < a { "0x1${std.text.fmt_hex_u64(sum, 16)}" } else { hex(sum) }
+}
+priv fn flags_shown(r: bool, w: bool, x: bool, first: str = "r") -> str { "${if r { first } else { "-" }}${if w { "w" } else { "-" }}${if x { "x" } else { "-" }}" }
+priv fn end_shown(little: bool) -> str { if little { "little" } else { "big" } }
+
+/// A name that ends at the first zero byte.
+priv fn fixed_name(b: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(b[0..std.bytes.find_byte(b, 0, b.len, 0)])
+    let out = ""
+    for c in text.chars() { if c < 0x20 || (c >= 0x7f && c <= 0x9f) { out.push("?") } else { out.push_char(c) } }
+    out
+}
+
+/// What the executable or database at `path` says about itself. `arch` picks a part of a universal binary.
+pub fn read_metadata(path: str, arch: Option<str> = .None) -> Metadata needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    if info.kind != .File { fail fault("Binary metadata requires a regular file") }
+    if database_owner(path) is .Some(owner) {
+        if arch is .Some(_) { fail fault("slice selection requires a universal Mach-O binary") }
+        return Metadata { text: "${owner.label()} database (${extension(path)})\nfile size ${info.len} bytes; database not opened" }
+    }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let area = Area { base: 0, size: info.len, left: MAX_READ_BYTES }
+    let head = read_part(mut area, fd, 0, std.num.min(info.len, SNIFF_BYTES))?
+    if head.len() < 4 { fail broken("truncated header") }
+    let lines: Vec<str> = ["file size ${info.len} bytes"]
+    let magic = number(head.view_of(), 0, 4, false)
+    if magic != 0xcafebabe && magic != 0xcafebabf {
+        if arch is .Some(_) { fail fault("slice selection requires a universal Mach-O binary") }
+        show_image(mut area, fd, head.view_of(), mut lines)?
+        return Metadata { text: std.text.join(lines, "\n") }
+    }
+    let list = slice_table(mut area, fd, head.view_of(), magic == 0xcafebabf)?
+    let shown = choose_slice(list, arch)?
+    area.base = list[shown].offset
+    area.size = list[shown].size
+    let own = read_part(mut area, fd, 0, std.num.min(area.size, SNIFF_BYTES))?
+    lines.push("universal Mach-O; selected ${list[shown].arch}${if arch is .None { " (default)" } else { " (explicit)" }}")
+    for i in 0..list.len() { lines.push("  ${list[i].arch}: file ${hex(list[i].offset)} size ${hex(list[i].size)}${if i == shown { " (shown)" } else { "" }}") }
+    if !is_macho(number(own.view_of(), 0, 4, false)) { fail broken("universal slice is not Mach-O") }
+    if number(own.view_of(), 4, 4, little_macho(number(own.view_of(), 0, 4, false))) != list[shown].cpu { fail broken("slice CPU does not match universal inventory", "Mach-O") }
+    show_macho(mut area, fd, own.view_of(), mut lines)?
+    Metadata { text: std.text.join(lines, "\n"), slices: list, shown }
+}
+
+priv fn slice_table(mut a: Area, fd: std.os.Fd, head: [u8], wide: bool) -> Vec<Slice> needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if head.len < 8 { fail broken("truncated universal slice table") }
+    let end = 8 + number(head, 4, 4, false) * if wide { 32 } else { 20 }
+    if end > MAX_TABLE_BYTES || end > a.size { fail broken("invalid or truncated universal slice table") }
+    let list = slices(read_part(mut a, fd, 0, end)?.view_of()) ?? fail broken("invalid universal slice table")
+    for s in list {
+        if s.offset > MAX_OFFSET || s.size > MAX_OFFSET { fail broken("universal slice exceeds supported offset precision") }
+        if s.offset < end || s.size < 28 || s.offset + s.size > a.size { fail broken("out-of-range universal slice") }
+    }
+    for i in 0..list.len() {
+        for k in 0..i { if list[i].offset < list[k].offset + list[k].size && list[k].offset < list[i].offset + list[i].size { fail broken("overlapping universal slices") } }
+    }
+    list
+}
+
+priv fn show_image(mut a: Area, fd: std.os.Fd, head: [u8], mut lines: Vec<str>) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let magic = number(head, 0, 4, false)
+    if is_macho(magic) { return show_macho(mut a, fd, head, mut lines)? }
+    if magic == 0x7f454c46 { return show_elf(mut a, fd, head, mut lines)? }
+    if head[0] == 'M' && head[1] == 'Z' { return show_pe(mut a, fd, head, mut lines)? }
+    fail fault("Unrecognized executable format")
+}
+
+priv fn show_pe(mut a: Area, fd: std.os.Fd, head: [u8], mut lines: Vec<str>) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if head.len < 64 { fail broken("truncated DOS header", "PE") }
+    let at = number(head, 60, 4, true)
+    if at < 64 { fail broken("invalid PE header offset", "PE") }
+    let coff_bytes = read_part(mut a, fd, at, 24)?
+    let coff = coff_bytes.view_of()
+    if number(coff, 0, 4, true) != 0x4550 { fail broken("invalid signature", "PE") }
+    let count = number(coff, 6, 2, true)
+    let extra = number(coff, 20, 2, true)
+    check_rows(count)?
+    let more_bytes = read_part(mut a, fd, at + 24, extra)?
+    let more = more_bytes.view_of()
+    if more.len < 2 { fail broken("missing optional header", "PE") }
+    let wide = number(more, 0, 2, true) == 0x20b
+    if (!wide && number(more, 0, 2, true) != 0x10b) || more.len < if wide { 112 } else { 96 } { fail broken("invalid optional header", "PE") }
+    let base = if wide { number(more, 24, 8, true) } else { number(more, 28, 4, true) }
+    let entry = number(more, 16, 4, true)
+    let flags = number(coff, 22, 2, true)
+    let cpu = match number(coff, 4, 2, true) { 332 => "i386", 34404 => "x86_64", 448 => "arm", 452 => "armv7", 43620 => "arm64", x => hex(x) }
+    lines.push("${if wide { "PE32+ 64" } else { "PE32 32" }}-bit little-endian; architecture $cpu")
+    lines.push("file type ${if flags & 0x2000 != 0 { "DLL" } else { if flags & 2 != 0 { "EXECUTABLE" } else { "IMAGE" } }}; characteristics ${hex(flags)}; subsystem ${number(more, 68, 2, true)}")
+    lines.push("image base ${hex(base)}; entry RVA ${hex(entry)} address ${hex_sum(base, entry)}; image size ${hex(number(more, 56, 4, true))}")
+    let table = read_part(mut a, fd, at + 24 + extra, count * 40)?
+    for i in 0..count {
+        let b = table.view_of()[i * 40..i * 40 + 40]
+        let (size, start, length, offset, f) = (number(b, 8, 4, true), number(b, 12, 4, true), number(b, 16, 4, true), number(b, 20, 4, true), number(b, 36, 4, true))
+        if length > 0 { check_range(a, offset, length)? }
+        let rights = flags_shown(f & 0x40000000 != 0, f & 0x80000000 != 0, f & 0x20000000 != 0)
+        lines.push("section ${fixed_name(b[0..8])}: RVA ${hex(start)} vm ${hex_sum(base, start)}+${hex(size)} file ${hex(offset)}+${hex(length)} $rights flags ${hex(f)}")
+    }
+}
