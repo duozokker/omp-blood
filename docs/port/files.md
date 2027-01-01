@@ -904,8 +904,8 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-584 (P2) Other binary content gives "[Binary content: <type>, <size>] <url>"; audio and video bodies are not downloaded unless the model can take them. packages/coding-agent/src/tools/fetch.ts:262, packages/coding-agent/src/tools/fetch.ts:241
 - [x] FILE-585 (P2) `<archive address>:<member>` reads one file or folder inside a remote archive; missing: '<url> has no member "X".' packages/coding-agent/src/tools/fetch.ts:694
 - [x] FILE-586 (P2) `?q=<jq filter>` on a JSON address is applied locally and not sent, only if the text looks like a jq filter; a note names the filter. packages/coding-agent/src/tools/fetch.ts:625, packages/coding-agent/src/tools/fetch.ts:665
-- [ ] FILE-587 (P2) A body cut at the download limit carries "Response body exceeded <size> and was cut mid-stream; content is incomplete". packages/coding-agent/src/tools/fetch.ts:591
-- [ ] FILE-588 (P2) A page behind a bot check is Method "blocked", an HTTP error "failed", both with empty text; 204 is "no-content". packages/coding-agent/src/tools/fetch.ts:465, packages/coding-agent/src/tools/fetch.ts:457
+- [x] FILE-587 (P2) A body cut at the download limit carries "Response body exceeded <size> and was cut mid-stream; content is incomplete". packages/coding-agent/src/tools/fetch.ts:591
+- [x] FILE-588 (P2) A page behind a bot check is Method "blocked", an HTTP error "failed", both with empty text; 204 is "no-content". packages/coding-agent/src/tools/fetch.ts:465, packages/coding-agent/src/tools/fetch.ts:457
 - [x] FILE-589 (P2) `grep` on a web address searches the fetched text; with `fetch.enabled` false: "URL reads are disabled by settings."; a failed fetch: "Cannot search <name>: …", with secrets in the address left out. packages/coding-agent/src/tools/fetch.ts:723, packages/coding-agent/src/tools/fetch.ts:731
 
 ### Shared file-system layer
