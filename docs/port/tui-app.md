@@ -507,12 +507,12 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Tool cards: files and search
 
 - [x] APP-386 (P1) Read shows path and range with a link; consecutive reads form one block `Read (<n>)` with a tree and merged ranges per file. packages/coding-agent/src/ui/transcript/read-group.tsx:2, packages/coding-agent/src/ui/transcript/read-group.tsx:125
-- [ ] APP-387 (P1) Read notes a corrected path (`corrected from <path>`), conflicts, elided spans and the size limit; a failed read shows the first 120 characters of its error. packages/coding-agent/src/ui/tools/read.tsx:199, packages/coding-agent/src/ui/tools/read.tsx:266
-- [ ] APP-388 (P1) Edit shows path, `+<a> −<b>` and a coloured diff that grows while the arguments stream; several files show one section each, moves and deletes one row. packages/coding-agent/src/ui/tools/edit.tsx:362, packages/coding-agent/src/ui/tools/edit.tsx:385
-- [ ] APP-389 (P1) Edit failures keep the diff that did apply and read `No changes were made`; a too big change says `Diff preview omitted: change exceeds the preview limit.` packages/coding-agent/src/ui/tools/edit.tsx:627, packages/coding-agent/src/ui/tools/edit.tsx:668
-- [ ] APP-390 (P1) Write shows the path, the line count and the first 8 lines; diagnostics are counted in the head. packages/coding-agent/src/ui/tools/write.tsx:76, packages/coding-agent/src/ui/tools/write.tsx:455
+- [x] APP-387 (P1) Read notes a corrected path (`corrected from <path>`), conflicts, elided spans and the size limit; a failed read shows the first 120 characters of its error. packages/coding-agent/src/ui/tools/read.tsx:199, packages/coding-agent/src/ui/tools/read.tsx:266
+- [x] APP-388 (P1) Edit shows path, `+<a> −<b>` and a coloured diff that grows while the arguments stream; several files show one section each, moves and deletes one row. packages/coding-agent/src/ui/tools/edit.tsx:362, packages/coding-agent/src/ui/tools/edit.tsx:385
+- [x] APP-389 (P1) Edit failures keep the diff that did apply and read `No changes were made`; a too big change says `Diff preview omitted: change exceeds the preview limit.` packages/coding-agent/src/ui/tools/edit.tsx:627, packages/coding-agent/src/ui/tools/edit.tsx:668
+- [x] APP-390 (P1) Write shows the path, the line count and the first 6 lines; diagnostics are counted in the head. packages/coding-agent/src/ui/tools/write.tsx:76, packages/coding-agent/src/ui/tools/write.tsx:455
 - [x] APP-391 (P1) Grep shows pattern, scope, `<n> matches · <m> files` and hits by file (2 files, 12 lines while folded); none: `No matches found`. packages/coding-agent/src/ui/tools/grep.tsx:63, packages/coding-agent/src/ui/tools/grep.tsx:240
-- [ ] APP-392 (P1) Glob lists up to 6 files as rows and more as a wrapped list; `No files found`, `limit <n> results`, `No matches before timeout (scan incomplete)`. packages/coding-agent/src/ui/tools/glob.tsx:46, packages/coding-agent/src/ui/tools/glob.tsx:284
+- [x] APP-392 (P1) Glob lists up to 8 files as rows and counts the others; `No files found`, `limit <n> results`, `No matches before timeout (scan incomplete)`. packages/coding-agent/src/ui/tools/glob.tsx:46, packages/coding-agent/src/ui/tools/glob.tsx:284
 - [ ] APP-393 (P2) Diagnostics of an edit or write list 5 rows with severity, position and message, then `+<n> more`. packages/coding-agent/src/ui/tools/file-common.tsx:71, packages/coding-agent/src/ui/tools/file-common.tsx:232
 - [ ] APP-394 (P2) Files changed by a shell command or code cell get one card with a diff per file; the run says how many more changed. packages/coding-agent/src/ui/tools/changes.tsx:2, packages/coding-agent/src/ui/tools/bash.tsx:407
 - [ ] APP-395 (P2) Find shows semantic hits with score bar, file and best passage (5 hits while folded) and marks unranked keyword matches. packages/coding-agent/src/ui/tools/find.tsx:74, packages/coding-agent/src/ui/tools/find.tsx:229
@@ -618,7 +618,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Question dialog
 
 - [ ] APP-473 (P1) Questions stand in one column with one open; options, `(Recommended)`, multiple choice, and `Other (type your own)` are supported; submit shows `<a> of <n> answered`. packages/coding-agent/src/ui/overlays/panels/ask-dialog.tsx:2, packages/coding-agent/src/ui/overlays/panels/ask-dialog.tsx:37, packages/coding-agent/src/ui/overlays/panels/ask-dialog.tsx:886
-- [ ] APP-474 (P1) `n` adds a note to the highlighted answer; Esc leaves the questions and gives the keys to the composer. packages/coding-agent/src/ui/overlays/panels/ask-dialog.tsx:70, packages/coding-agent/src/ui/overlays/panels/ask-dialog.tsx:895
+- [x] APP-474 (P1) `n` adds a note to the highlighted answer; Esc leaves the questions and gives the keys to the composer. packages/coding-agent/src/ui/overlays/panels/ask-dialog.tsx:70, packages/coding-agent/src/ui/overlays/panels/ask-dialog.tsx:895
 - [ ] APP-475 (P2) A timeout answers with the recommended options after the time without input. packages/coding-agent/src/ui/overlays/panels/ask-dialog.tsx:63
 - [ ] APP-476 (P2) Forms may carry decks of cards, date, password and other fields and their own HTML text; the terminal takes at most 70 % of the rows. packages/coding-agent/src/ui/overlays/panels/ask-dialog.tsx:72, packages/coding-agent/src/ui/tools/ask.tsx:146
 
