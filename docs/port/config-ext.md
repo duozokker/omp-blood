@@ -581,7 +581,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-489 (P2) `debug.enabled` (boolean; default true): Enable the debug tool for DAP-based debugging. packages/coding-agent/src/tools/settings.ts:911
 - [ ] EXT-490 (P2) `media.enabled` (boolean; default true): Enable media in eval: images, speech and transcription, audio, video, 3D meshes, and hosted jobs. Available actions depend on local models and provider logins. packages/coding-agent/src/tools/settings.ts:954
 - [x] EXT-491 (P2) `computer.enabled` (boolean; default false): Enable the scriptable host-desktop eval prelude (screenshots, input, accessibility). packages/coding-agent/src/tools/settings.ts:967
-- [ ] EXT-492 (P2) `ratchet.enabled` (boolean; default false): Enable the ratchet eval/hillclimb prelude; /ratchet turns it on for the current session. packages/coding-agent/src/tools/settings.ts:979
+- [x] EXT-492 (P2) `ratchet.enabled` (boolean; default false): Enable the ratchet eval/hillclimb prelude; /ratchet turns it on for the current session. packages/coding-agent/src/tools/settings.ts:979
 - [x] EXT-493 (P2) `archive.enabled` (boolean; default true): Enable the read-only archive eval prelude: prompt history, recent projects, past sessions and recaps. packages/coding-agent/src/tools/settings.ts:991
 - [x] EXT-494 (P2) `computer.display` (string; default "active"): Active window's display (active), all displays (all), or a native display id. packages/coding-agent/src/tools/settings.ts:1017
 - [x] EXT-495 (P2) `computer.maxWidth` (number; default 3840): Maximum screenshot width in pixels. packages/coding-agent/src/tools/settings.ts:1029
@@ -872,7 +872,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 ### Settings keys: stream
 
 - [ ] EXT-719 (P3) `stream.serverUrl` (string; default "https://live.omp.sh"): Live stream server used by `omp stream` (https://host[:port]); viewers watch at <base>/<your Stencil username>. packages/coding-agent/src/stream/settings.ts:11
-- [ ] EXT-720 (P3) `stream.redactPatterns` (array; default []): Additional regular expressions redacted from every streamed row, on top of env/secrets.yml values and built-in credential shapes. packages/coding-agent/src/stream/settings.ts:24
+- [x] EXT-720 (P3) `stream.redactPatterns` (array; default []): Additional regular expressions redacted from every streamed row, on top of env/secrets.yml values and built-in credential shapes. packages/coding-agent/src/stream/settings.ts:24
 
 ### Settings keys: commit
 
