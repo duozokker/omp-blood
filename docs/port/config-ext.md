@@ -1223,13 +1223,13 @@ Under `packages/coding-agent/src/` unless said otherwise.
 ### Themes
 
 - [x] EXT-992 (P1) `theme.dark` (titanium) and `theme.light` (light) are picked by the terminal background (OSC 11, else COLORFGBG, else dark). packages/coding-agent/src/ui/theme/service.ts:198
-- [ ] EXT-993 (P2) Custom themes are `<agentDir>/themes/<name>.json` with `name`, `colors`, optional `vars`, `export`, `terminal`, `symbols`; built-in names win. packages/tui/src/theme/loader.ts:2
-- [ ] EXT-994 (P2) All color tokens are required except `thinkingMax`, `btwMode`, `assistantMessageText`, `mdExtensionLink`, `subagent1-6`; missing ones give a grouped error. packages/tui/src/theme/schema.ts:107
-- [ ] EXT-995 (P2) Color values: `#RRGGBB`, 256 index, `vars` reference (nested; missing or circular throws), `""` terminal default. packages/tui/src/theme/loader.ts:1
-- [ ] EXT-996 (P2) A theme that fails to load falls back to `dark` with a warning naming theme and error; `Theme not found: <name>`. packages/coding-agent/src/ui/theme/service.ts:253
-- [ ] EXT-997 (P2) The active custom theme file is watched and reloaded on change, keeping the last good one. packages/tui/src/theme/runtime.ts:251
-- [ ] EXT-998 (P2) `symbolPreset` overrides theme `symbols.preset` (unicode|nerd|ascii); `symbols.overrides` and `spinnerFrames` apply, unknown keys ignored. packages/tui/src/theme/symbols.ts:63
-- [ ] EXT-999 (P3) `colorBlindMode` shifts only `toolDiffAdded` toward blue. packages/tui/src/theme/theme.ts:35
+- [x] EXT-993 (P2) Custom themes are `<agentDir>/themes/<name>.json` with `name`, `colors`, optional `vars`, `export`, `terminal`, `symbols`; built-in names win. packages/tui/src/theme/loader.ts:2. packages/tui/theme_tests.blood loads mine.json beside a broken dark.json and keeps the built-in dark.
+- [x] EXT-994 (P2) All color tokens are required except `thinkingMax`, `thinkingPersistent`, `btwMode`, `assistantMessageText`, `mdExtensionLink`, `subagent1-6`; missing ones give a grouped error. packages/tui/src/theme/schema.ts:107. packages/tui/theme_tests.blood checks all eleven omissions in schema.ts:110–122 and the grouped missing-accent error.
+- [x] EXT-995 (P2) Color values: `#RRGGBB`, 256 index, `vars` reference (nested; missing or circular throws), `""` terminal default. packages/tui/src/theme/loader.ts:1. packages/tui/theme_tests.blood checks chained references, index 42, terminal default and missing and cyclic variables.
+- [x] EXT-996 (P2) A theme that fails to load falls back to `dark` with a warning naming theme and error; `Theme not found: <name>`. packages/coding-agent/src/ui/theme/service.ts:253. packages/tui/theme_choice_tests.blood asserts dark and the full missing-theme warning used by app/screen.blood.
+- [x] EXT-997 (P2) The active custom theme file is watched and reloaded on change, keeping the last good one. packages/tui/src/theme/runtime.ts:251. packages/tui/theme_choice_tests.blood rewrites a file, breaks it, restores it and changes a symlink target.
+- [x] EXT-998 (P2) `symbolPreset` overrides theme `symbols.preset` (unicode|nerd|ascii); `symbols.overrides` and `spinnerFrames` apply, unknown keys ignored. packages/tui/src/theme/symbols.ts:63. packages/tui/theme_tests.blood and theme_choice_tests.blood cover preset precedence, unknown glyphs and custom frames.
+- [x] EXT-999 (P3) `colorBlindMode` shifts only `toolDiffAdded` toward blue. packages/tui/src/theme/theme.ts:35. packages/tui/theme_tests.blood compares every foreground and background token and preserves indexed additions.
 
 ### MCP config
 
