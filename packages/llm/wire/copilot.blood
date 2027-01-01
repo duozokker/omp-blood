@@ -1,0 +1,117 @@
+/// GitHub Copilot: which address an account has, who started a request, and what GitHub charges for it. The wires of OpenAI and Anthropic
+/// do the rest. What the program calls itself comes with the model's row. Upstream changes that name when an organization refuses it;
+/// the port does not, a refusal stays a refusal.
+namespace omp.llm.wire
+
+pub const COPILOT: str = "github-copilot"
+
+/// A stored sign-in: the token, and what else GitHub told about the account.
+priv struct CopilotKey { token: str, url: str = "", pays_by_token: bool = false }
+
+priv fn copilot_key(key: str, base: str) -> CopilotKey {
+    let stored = std.json.Value.parse(key.trim()) ?? .Null
+    let .Some(token) = omp.core.text_at(stored, "token") else { return CopilotKey { token: key.clone(), url: base.clone() } }
+    CopilotKey { token, url: copilot_url(base, stored), pays_by_token: omp.core.flag_at(stored, "tokenBasedBilling") ?? false }
+}
+
+/// The plan's own address, unless the person set one that is not GitHub's.
+priv fn copilot_url(base: str, stored: std.json.Value) -> str {
+    if !base.is_empty() && !base.contains("githubcopilot.com") { return base.clone() }
+    let own = omp.core.text_or(stored, "apiEndpoint", "").trim().clone()
+    while own.ends_with("/") { own = own[0..own.len() - 1].clone() }
+    if own.starts_with("https://") && !url_host(own).is_empty() { return own }
+    let typed = omp.core.text_or(stored, "enterpriseUrl", "").trim()
+    let host = if typed.is_empty() { "" } else { url_host(typed) }
+    if host.is_empty() || omp.llm.is_one(host, ["api.github.com", "github.com", "www.github.com"]) { return base.clone() }
+    if host.starts_with("copilot-api.") { "https://$host" } else { "https://copilot-api.$host" }
+}
+
+/// `user` or `agent`: GitHub charges a request only when a person started it.
+priv fn copilot_starter(req: omp.core.ModelRequest) -> str {
+    let told = [omp.llm.option_text(req, "initiatorOverride"), omp.llm.caller_headers(req).get("X-Initiator") ?? ""]
+    for t in told {
+        let word = std.text.ascii_lower_str(t.trim())
+        if word == "user" || word == "agent" { return word }
+    }
+    if req.messages.is_empty() { return "user" }
+    let last = req.messages[req.messages.len() - 1]
+    let by = match last.extra("attribution") { .Some(.Str(s)) => std.text.ascii_lower_str(s.trim()), _ => "" }
+    if by == "user" || by == "agent" { by } else if last.role == .User { "user" } else { "agent" }
+}
+
+priv fn shows_images(req: omp.core.ModelRequest) -> bool {
+    req.messages.any({ m => (m.role == .User || m.role == .ToolResult) && m.content.any({ b => b is .Image { .. } }) })
+}
+
+/// The request for the account's address, and how many premium requests it costs; nothing for an account that pays by token.
+pub fn copilot_request(req: omp.core.ModelRequest, client: str) -> (omp.core.ModelRequest, Option<f64>) {
+    let out = req.clone()
+    let key = copilot_key(omp.llm.key_of(req), req.model.base_url)
+    out.model.base_url = key.url.clone()
+    if req.credential is .Some(c) { out.credential = .Some(omp.core.Credential { token: std.Redacted.new(key.token.clone()), is_oauth: false, ..c.clone() }) }
+    let starter = copilot_starter(req)
+    let h = omp.llm.Headers { rows: req.headers.clone() }
+    // A name the person chose in `COPILOT_INTEGRATION_ID`.
+    if !client.is_empty() { h.set_missing("Copilot-Integration-Id", client) }
+    h.set("X-Initiator", starter)
+    h.set("X-Interaction-Type", "conversation-$starter")
+    if shows_images(req) { h.set("Copilot-Vision-Request", "true") }
+    out.headers = h.rows
+    let times = match omp.core.at(req.model.raw, "premiumMultiplier") { .Some(v) => v.as_f64() ?? 1.0, .None => 1.0 }
+    (out, if key.pays_by_token { .None } else if starter == "agent" { .Some(0.0) } else { .Some(if times == 0.0 { 1.0 } else { times }) })
+}
+
+/// Whether answers of this model tell what they cost in credits.
+pub fn tells_credits(m: omp.core.Model) -> bool {
+    m.provider == COPILOT && (omp.llm.is_one(m.api, ["anthropic-messages", "openai-responses"]) || m.api == "openai-completions" && m.id.starts_with("gemini-"))
+}
+
+/// Keeps the bill of an answer's last event. `false` without one: that is unknown, not free.
+pub fn note_credits(mut m: omp.core.Message, event: std.json.Value) -> bool {
+    let bill = omp.core.at(event, "copilot_usage") ?? return false
+    let nano = amount_at(bill, "total_nano_aiu") ?? return false
+    let kinds: Vec<(str, f64)> = []
+    for row in omp.core.items_at(bill, "token_details") {
+        let name = match omp.core.text_or(row, "token_type", "") { "input" => "input", "cache_read" => "cacheRead", "cache_write" => "cacheWrite", "output" => "output", _ => "" }
+        if amount_at(row, "token_count") is .Some(count) && amount_at(row, "cost_per_batch") is .Some(price) && amount_at(row, "batch_size") is .Some(size) && size > 0.0 && !name.is_empty() {
+            let before = 0.0
+            for (known, n) in kinds { if known == name { before = n } }
+            kinds = kinds.filter({ k => k.0 != name })
+            kinds.push((name.clone(), before + count * price / size))
+        }
+    }
+    let aiu = omp.core.Obj.new()
+    aiu.float("nano", nano)
+    if !kinds.is_empty() {
+        let by = omp.core.Obj.new()
+        for (name, n) in kinds { by.float(name, n) }
+        aiu.put("nanoByType", omp.core.Obj.done(move by))
+    }
+    m.usage_carry = m.usage_carry.filter({ f => f.0 != "aiu" })
+    m.usage_carry.push(("aiu", omp.core.Obj.done(move aiu)))
+    true
+}
+
+priv fn amount_at(v: std.json.Value, key: str) -> Option<f64> {
+    let n = (omp.core.at(v, key) ?? return .None).as_f64() ?? return .None
+    if n >= 0.0 && n < 1.0e300 { .Some(n) } else { .None }
+}
+
+/// The answer with its price, and GitHub's refusals in words that help.
+pub fn copilot_reply(reply: omp.core.Reply, m: omp.core.Model, premium: Option<f64>) -> omp.core.Reply {
+    let out = reply.clone()
+    if premium is .Some(n) {
+        out.message.usage_carry = out.message.usage_carry.filter({ f => f.0 != "premiumRequests" })
+        out.message.usage_carry.push(("premiumRequests", omp.core.number(n)))
+    }
+    let is_bad = out.message.stop == .Error || out.message.stop == .Aborted
+    let is_nothing = is_bad && out.message.usage.total == 0 && out.message.content.is_empty()
+    if tells_credits(m) && !is_nothing && !out.message.usage_carry.any({ f => f.0 == "aiu" }) { out.message.usage_carry.push(("aiuMissing", .Bool(true))) }
+    if reply.failure is .Some(f) && out.message.stop == .Error {
+        if f.status == 401 { out.message.error = .Some("GitHub Copilot authentication failed (HTTP 401). Your token may have been revoked. Please re-login with /login github-copilot") }
+        if f.status == 403 {
+            out.message.error = .Some("GitHub Copilot access denied (HTTP 403). Your token is valid but the account may not have access to this model or feature. Check your Copilot plan or model policy settings. Business organizations can also set a policy for which clients may call the API: ask an administrator of yours whether its Copilot policy allows this client.")
+        }
+    }
+    out
+}

@@ -1,0 +1,159 @@
+/// The events of a stream as they came, for a log of an answer nobody could use (`debug/raw-sse-buffer.ts`, `utils/stream.ts`).
+///
+/// A request with the option `keepFrames` gets them back in `Reply.frames`. Streams that are no server-sent events, and those over a
+/// websocket, leave nothing. Upstream also shortens the tool schemas in an event over 64,000 characters before it cuts its middle out;
+/// here it is only cut.
+namespace omp.llm
+
+priv const MOST_FRAMES: u64 = 1_000
+priv const MOST_FRAME_CHARS: u64 = 512_000
+priv const MOST_IN_FRAME: u64 = 64_000
+/// Room for the lines that say what is missing.
+priv const MARKER_ROOM: u64 = 200
+
+/// Collects the body of every event stream.
+priv layer Taping(tape: std.sync.Shared<std.sync.Mutex<Vec<Vec<u8>>>>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let r = http.Client.open(req)?
+        // What an earlier body ends with and a later one begins with is not one event.
+        std.sync.Shared.with_mutex(tape) { mut t => t.push([]) }
+        r
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let c = http.Client.read_body(mut handle, max_bytes)?
+        std.sync.Shared.with_mutex(tape) { mut t => if !t.is_empty() { t[t.len() - 1].push_bytes(c.data.view_of()) } }
+        c
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+
+/// Sends the request and gives its events back with the answer.
+fn answer_taped(config: LlmConfig, keys: FetchedKeys, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, Learned, Lines }
+{
+    let tape = std.sync.Shared.new_mutex<Vec<Vec<u8>>>([])
+    defer std.sync.Shared.release_mutex(move tape)
+    let reply = provide { Taping(tape) } { if config.rejected_dir.is_empty() { dispatch(config, keys, req, on) } else { answer_noting(config, keys, req, on) } }
+    let frames: Vec<Vec<str>> = []
+    let is_named = is_one(reply.message.api, ["openai-completions", "openai-responses", "azure-openai-responses", "openrouter"])
+    for body in std.sync.Shared.with_mutex(tape, { mut t => t.clone() }) { frames.append_cloned(frames_of(std.text.from_utf8_lossy(body.view_of()), is_named)) }
+    reply.frames = frames_text(frames)
+    reply
+}
+
+/// The lines of each event. A comment is one of its own, and stays in the event it stands in. With `is_named` an event without a name
+/// is called after its payload.
+priv fn frames_of(text: str, is_named: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let lines: Vec<str> = []
+    let (data, name, has_field) = ("", "", false)
+    let all: Vec<str> = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    // A stream may end without the blank line; the last one here closes its event.
+    all.push("")
+    for line in all {
+        if line.is_empty() {
+            if has_field {
+                if is_named && name.is_empty() && payload_name(data) is .Some(n) {
+                    let named: Vec<str> = ["event: $n"]
+                    named.append_cloned(lines)
+                    lines = named
+                }
+                out.push(lines.clone())
+                // Nobody reads on behind it.
+                if data == "[DONE]" { return out }
+            }
+            lines = []
+            data = ""
+            name = ""
+            has_field = false
+            continue
+        }
+        lines.push(line.clone())
+        if line.starts_with(":") {
+            out.push([line.clone()])
+            continue
+        }
+        let (key, rest) = match (try line.find(":")) { .Ok(at) => (line[0..at].clone(), line[at + 1..line.len()].clone()), .Err(_) => (line.clone(), "") }
+        let value = if rest.starts_with(" ") { rest[1..rest.len()].clone() } else { rest }
+        match key {
+            "data" => data = if data.is_empty() { value } else { "$data\n$value" },
+            "event" => name = value,
+            "id" | "retry" => (),
+            _ => continue,
+        }
+        has_field = true
+    }
+    out
+}
+
+priv fn payload_name(data: str) -> Option<str> {
+    if data.is_empty() || data == "[DONE]" { return .None }
+    let v = (try std.json.Value.parse(data)).ok() ?? return .None
+    for key in ["type", "object"] { if omp.core.text_at(v, key) is .Some(n) { return .Some(n) } }
+    .None
+}
+
+priv fn size_of(lines: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for l in lines { n += omp.util.utf16_len(l) + 1 }
+    n
+}
+
+/// The newest events that fit, a blank line between two.
+priv fn frames_text(frames: Vec<Vec<str>>) -> str {
+    let kept: Vec<(str, u64)> = []
+    let total: u64 = 0
+    for f in frames {
+        let lines = cut_frame(f)
+        let n = size_of(lines) + 1
+        total += n
+        kept.push(("${std.text.join(lines, "\n")}\n", n))
+    }
+    let first: u64 = 0
+    let gone: u64 = 0
+    while kept.len() - first > MOST_FRAMES || total > MOST_FRAME_CHARS {
+        gone += kept[first].1
+        total -= kept[first].1
+        first += 1
+    }
+    let texts: Vec<str> = []
+    for i in first..kept.len() { texts.push(kept[i].0.clone()) }
+    let body = std.text.join(texts, "\n")
+    if first == 0 { body } else { ": omp-debug-dropped records=$first chars=$gone\n\n$body" }
+}
+
+/// An event over the limit keeps its beginning and its end.
+priv fn cut_frame(lines: Vec<str>) -> Vec<str> {
+    let size = size_of(lines)
+    if size <= MOST_IN_FRAME { return lines.clone() }
+    let half = (MOST_IN_FRAME - MARKER_ROOM) / 2
+    let (head, tail): (Vec<str>, Vec<str>) = ([], [])
+    let (i, before) = (0u64, half)
+    while i < lines.len() && omp.util.utf16_len(lines[i]) + 1 <= before {
+        before -= omp.util.utf16_len(lines[i]) + 1
+        head.push(lines[i].clone())
+        i += 1
+    }
+    let (end, after) = (lines.len(), half)
+    while end > i && omp.util.utf16_len(lines[end - 1]) + 1 <= after {
+        after -= omp.util.utf16_len(lines[end - 1]) + 1
+        end -= 1
+    }
+    for k in end..lines.len() { tail.push(lines[k].clone()) }
+    let missing = size - size_of(head) - size_of(tail)
+    if i < end {
+        let front = omp.util.utf16_prefix(lines[i], before.saturating_sub(2))
+        let last = lines[end - 1].clone()
+        let from = omp.util.utf16_len(last).saturating_sub(after.saturating_sub(2))
+        if end - 1 == i { from = std.num.max(from, omp.util.utf16_len(front)) }
+        let back = last[omp.util.utf16_prefix(last, from).len()..last.len()].clone()
+        missing = missing.saturating_sub(omp.util.utf16_len(front) + omp.util.utf16_len(back))
+        if !front.is_empty() { head.push("$front…") }
+        head.push(": omp-debug-elided chars=$missing")
+        if !back.is_empty() { head.push("…$back") }
+    }
+    head.append_cloned(tail)
+    head.push(": omp-debug-truncated originalChars=$size")
+    head
+}
