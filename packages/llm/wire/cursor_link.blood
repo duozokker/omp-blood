@@ -1,0 +1,156 @@
+/// How Cursor's messages travel without HTTP/2: the answer comes as the body of one request, and every message to the server is a small
+/// request of its own with a number.
+namespace omp.llm.wire
+
+/// How often the server hears that somebody is still there.
+pub const CURSOR_BEAT_MS: u64 = 5_000
+/// Silence after which a step that waits for tools has said everything.
+pub const CURSOR_QUIET_MS: u64 = 1_000
+priv const CURSOR_APPENDS_AT_ONCE: u64 = 16
+priv const CURSOR_APPEND_MS: u64 = 60_000
+/// Every so many bytes give an append one more second.
+priv const CURSOR_APPEND_STEP: u64 = 131_072
+/// One read waits no longer, so that beats go out in time.
+priv const CURSOR_LOOK_MS: u64 = 200
+/// How long the first message may take before the stream is opened all the same.
+priv const CURSOR_FIRST_MS: u64 = 15_000
+
+/// One connection for one turn.
+pub struct CursorCall {
+    pub base: str
+    pub request_id: str
+    pub headers: Vec<(str, str)>
+    /// The first message, not framed.
+    pub first: Vec<u8>
+    pub patience: omp.llm.Patience
+    /// Whose run this is, for a connection that stays open while tools run.
+    pub key: str = ""
+    /// What goes to the session's open run instead of a first message. A way that keeps none fails with `CURSOR_NO_RUN`.
+    pub answers: Option<Vec<Vec<u8>>> = .None
+}
+
+/// The code of a trouble that says the session's open run is gone.
+pub const CURSOR_NO_RUN: str = "NO_RUN"
+
+pub fn cursor_no_run() -> omp.llm.Trouble {
+    let t = omp.llm.Trouble.of(.Network, "Cursor's open run is gone")
+    t.failure.code = CURSOR_NO_RUN.clone()
+    t
+}
+
+pub enum CursorNews { Bytes { data: Vec<u8> }, Quiet }
+
+/// What goes back, not framed, and whether the connection ends. `is_progress` keeps the patience from running out.
+/// `parks` says that the run waits for tools: a way that can may keep the connection, and `rest` is what arrived behind them.
+pub struct CursorSay { pub send: Vec<Vec<u8>> = [], pub ends: bool = false, pub is_progress: bool = false, pub parks: bool = false, pub rest: Vec<u8> = [] }
+
+pub fn cursor_base(url: str) -> str {
+    let base = url.trim().clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base.is_empty() { CURSOR_URL.clone() } else { base }
+}
+
+pub fn cursor_beat() -> Vec<u8> { cursor_wrap(7, []) }
+
+/// Silence longer than the limits allow.
+pub fn cursor_silence(patience: omp.llm.Patience, heard: std.time.Timer, has_progress: bool) -> Option<omp.llm.Trouble> needs { std.sys.Clock } {
+    let limit = if has_progress { patience.idle_ms } else { patience.first_ms }
+    if limit > 0 && heard.elapsed_ms() >= limit { .Some(stream_silence(has_progress)) } else { .None }
+}
+
+/// Runs one connection to its end. `hear` is told of everything that arrives.
+///
+/// Upstream sends the first message and opens the stream at the same time. Here the message goes first, and a server that holds it until there
+/// is a stream gets it once more, under the same number.
+pub fn cursor_over_http1(call: CursorCall, hear: CursorNews -> CursorSay) needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble } {
+    if call.answers is .Some(_) { fail cursor_no_run() }
+    let was_late = false
+    match (try cursor_post(call, 0, [call.first.clone()], CURSOR_FIRST_MS)) {
+        .Ok(_) => {},
+        .Err(t) => if t.failure.kind == .Timeout { was_late = true } else { fail t },
+    }
+    let headers = call.headers.clone()
+    headers.push(("x-cursor-streaming", "true"))
+    let r = devin_post("${call.base}/agent.v1.AgentService/RunSSE", connect_frame(cursor_texts([(1, call.request_id.clone())]).view_of(), 0u8), headers)?
+    r.timeout = http.ClientTimeout { connect_ms: 30_000, headers_ms: call.patience.first_ms, total_ms: 0, idle_ms: CURSOR_LOOK_MS }
+    let opened = match (try http.Client.open(r)) { .Ok(o) => o, .Err(e) => fail stream_silence_or(e, false) }
+    let is_ok = opened.is_ok()
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    let done: Result<(), omp.llm.Trouble> = if is_ok { try cursor_listen(call, was_late, mut body, hear) } else { .Err(cursor_http_trouble("Cursor RunSSE", status.to_u64())) }
+    http.Client.close_body(move body) ?? ()
+    done?
+}
+
+/// Posts messages, the first one under `number`.
+priv fn cursor_post(call: CursorCall, number: u64, messages: Vec<Vec<u8>>, least_ms: u64) needs { http.Client } fails { omp.llm.Trouble } {
+    let requests: Vec<http.ClientRequest> = []
+    for i in 0..messages.len() { requests.push(cursor_append(call, number + i, messages[i], least_ms)?) }
+    for answer in http.Client.execute_all(requests, CURSOR_APPENDS_AT_ONCE) { if cursor_append_fault(answer) is .Some(t) { fail t } }
+}
+
+priv fn cursor_append(call: CursorCall, number: u64, data: Vec<u8>, least_ms: u64) -> http.ClientRequest fails { omp.llm.Trouble } {
+    let w = proto.Writer.new()
+    w.message(2, cursor_texts([(1, call.request_id.clone())]).view_of())
+    w.uint64(3, number)
+    w.bytes(4, data.view_of())
+    let headers = call.headers.filter({ h => h.0 != "content-type" })
+    headers.push(("content-type", "application/proto"))
+    headers.push(("x-cursor-streaming", "true"))
+    let r = devin_post("${call.base}/aiserver.v1.BidiService/BidiAppend", w.finish(), headers)?
+    r.timeout = http.ClientTimeout { connect_ms: 30_000, headers_ms: 0, total_ms: least_ms + (data.len() + CURSOR_APPEND_STEP - 1) / CURSOR_APPEND_STEP * 1_000, idle_ms: 0 }
+    r
+}
+
+priv fn cursor_append_fault(answer: Result<http.ClientResponse, http.ClientError>) -> Option<omp.llm.Trouble> {
+    match answer {
+        .Err(e) => .Some(omp.llm.transport_trouble(e)),
+        .Ok(r) => {
+            if r.is_ok() { return .None }
+            if (try std.json.Value.parse(std.text.from_utf8_lossy(r.body.view_of()))) is .Ok(v) && v.is_object() { return .Some(cursor_refusal(v)) }
+            .Some(cursor_http_trouble("Cursor BidiAppend", r.status.to_u64()))
+        },
+    }
+}
+
+priv fn cursor_http_trouble(what: str, status: u64) -> omp.llm.Trouble {
+    let t = omp.llm.http_trouble(status, "", .None, .None)
+    t.message = "$what failed with HTTP $status"
+    t
+}
+
+priv fn cursor_listen(call: CursorCall, was_late: bool, mut body: http.BodyHandle, hear: CursorNews -> CursorSay) needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble } {
+    if was_late { cursor_post(call, 0, [call.first.clone()], CURSOR_APPEND_MS)? }
+    let number: u64 = 1
+    let heard = std.time.Timer.start()
+    let bytes_at = std.time.Timer.start()
+    let beat = std.time.Timer.start()
+    let has_progress = false
+    loop {
+        let is_last = false
+        let say = match (try http.Client.read_body(mut body, 65_536)) {
+            .Ok(c) => {
+                is_last = c.done
+                if c.data.is_empty() { CursorSay {} } else {
+                    bytes_at = std.time.Timer.start()
+                    hear(.Bytes { data: c.data.clone() })
+                }
+            },
+            .Err(e) if e is .Request { kind: .Timeout { phase: .Idle }, .. } => if bytes_at.elapsed_ms() >= CURSOR_QUIET_MS { hear(.Quiet) } else { CursorSay {} },
+            .Err(e) => fail stream_silence_or(e, has_progress),
+        }
+        if say.ends || is_last { return }
+        if beat.elapsed_ms() >= CURSOR_BEAT_MS {
+            beat = std.time.Timer.start()
+            say.send.push(cursor_beat())
+        }
+        if !say.send.is_empty() {
+            cursor_post(call, number, say.send, CURSOR_APPEND_MS)?
+            number += say.send.len()
+        }
+        if say.is_progress {
+            has_progress = true
+            heard = std.time.Timer.start()
+        }
+        if cursor_silence(call.patience, heard, has_progress) is .Some(t) { fail t }
+    }
+}

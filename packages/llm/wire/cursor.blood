@@ -1,0 +1,236 @@
+/// Cursor's agent API (`cursor-agent`). One run is a conversation in both directions: the server asks for the history piece by piece, asks
+/// for tools, and streams its answer meanwhile.
+namespace omp.llm.wire
+
+priv const CURSOR_RETRIES: u64 = 5
+priv const CURSOR_FIRST_DELAY_MS: u64 = 500
+/// How often a run may go on from the same state.
+priv const CURSOR_STALLS: u64 = 2
+/// For how long an address without HTTP/2 is not asked for it again.
+priv const CURSOR_HTTP1_MS: u64 = 600_000
+
+pub fn cursor_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, omp.llm.Learned }
+{
+    let t = CursorTurn.new(req, "")
+    begin(mut t.draft, on)
+    let end = try cursor_drive(config, req, mut t, { call, hear => (try cursor_over_http1(call, hear)).err() }, on)
+    match end { .Ok(_) => whole_reply(t.draft.clone(), req.model, on), .Err(trouble) => broken_reply(t.draft.clone(), trouble, req.model, on) }
+}
+
+/// Takes HTTP/2, and HTTP/1.1 where that does not get through. The option `transport` names one of them for good.
+pub fn cursor_on_a_road(transport: str, call: CursorCall, fast: (CursorCall, CursorNews -> CursorSay) -> Option<omp.llm.Trouble>, hear: CursorNews -> CursorSay) -> Option<omp.llm.Trouble>
+    needs { http.Client, std.sys.Clock, omp.llm.Learned }
+{
+    let place = "cursor http1 ${call.base}"
+    let since = omp.llm.Learned.kept(place).as_u64() ?? 0
+    let now = omp.llm.now_ms().to_u64()
+    if transport == "http1" || (transport != "http2" && since > 0 && now < since + CURSOR_HTTP1_MS) { return (try cursor_over_http1(call, hear)).err() }
+    let met = fast(call, hear)
+    let .Some(t) = met else { return .None }
+    if t.failure.code != CURSOR_NO_HTTP2 || transport == "http2" { return .Some(t) }
+    let slow = (try cursor_over_http1(call, hear)).err()
+    // The way may be broken altogether, and that says nothing about HTTP/2.
+    if slow is .None || t.message.contains("h2 is not supported") { omp.llm.Learned.keep(place, std.json.Value.from_u64(now)) }
+    slow
+}
+
+/// What a session keeps of its conversation: the id it has now, and the state the server told last with the blobs that only the server knows.
+priv fn cursor_start(req: omp.core.ModelRequest, mut blobs: CursorBlobs) -> CursorStart needs { omp.llm.Learned, std.sys.Random } {
+    if req.session_id.is_empty() { return CursorStart { conversation: fresh_uuid() } }
+    let kept = omp.llm.Learned.kept("cursor conversation ${req.session_id}")
+    for b in omp.core.items_at(kept, "blobs") { blobs.keep((std.enc.hex_decode_vec(omp.core.text_or(b, "id", "")) ?? []).view_of(), cursor_loose_bytes(omp.core.text_or(b, "data", "")).view_of()) }
+    CursorStart { conversation: first_of(omp.core.text_or(kept, "id", ""), req.session_id), checkpoint: omp.core.text_at(kept, "state").map({ move s => cursor_loose_bytes(s) }) }
+}
+
+priv fn cursor_remember(req: omp.core.ModelRequest, conversation: str, state: Option<Vec<u8>>, given: CursorBlobs) needs { omp.llm.Learned } {
+    if req.session_id.is_empty() { return }
+    let o = omp.core.Obj.new()
+    o.text("id", conversation)
+    if state is .Some(s) { o.text("state", cursor_base64(s.view_of())) }
+    let blobs: Vec<std.json.Value> = []
+    for (id, data) in given.all() {
+        let b = omp.core.Obj.new()
+        b.text("id", id)
+        b.text("data", cursor_base64(data.view_of()))
+        blobs.push(omp.core.Obj.done(move b))
+    }
+    o.put("blobs", omp.core.list(move blobs))
+    omp.llm.Learned.keep("cursor conversation ${req.session_id}", omp.core.Obj.done(move o))
+}
+
+priv fn cursor_base64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }
+
+/// What one connection made of the turn.
+priv struct CursorPass { frames: ConnectFrames = ConnectFrames {}, trouble: Option<omp.llm.Trouble> = .None, is_handed_off: bool = false }
+
+priv fn CursorPass.hear(mut p: CursorPass, mut t: CursorTurn, news: CursorNews, on: omp.core.StreamEvent -> bool) -> CursorSay needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let say = CursorSay {}
+    let .Bytes { data } = news else {
+        if !t.held.is_empty() { p.hand_off(t, mut say) }
+        return say
+    }
+    p.frames.push(data)
+    loop {
+        let next = match (try p.frames.next()) {
+            .Ok(next) => next,
+            .Err(_) => {
+                p.trouble = .Some(bad_answer("Cursor sent a Connect frame that cannot be read"))
+                say.ends = true
+                return say
+            },
+        }
+        let .Some(one) = next else { return say }
+        if one.is_last {
+            p.trouble = cursor_ending(std.text.from_utf8_lossy(one.payload.view_of()))
+            say.ends = true
+            return say
+        }
+        let before = t.moves_so_far()
+        for m in t.hear(one.payload.view_of(), on) { say.send.push(m.clone()) }
+        if t.moves_so_far() != before { say.is_progress = true }
+        if t.waits() {
+            p.hand_off(t, mut say)
+            return say
+        }
+        if t.draft.is_stopped {
+            p.trouble = .Some(omp.llm.aborted())
+            say.ends = true
+            return say
+        }
+    }
+}
+
+/// What came and was not read.
+priv fn unread(f: ConnectFrames) -> Vec<u8> { f.buffer.view_of()[f.at..f.buffer.len()].to_vec() }
+
+priv fn CursorPass.hand_off(mut p: CursorPass, t: CursorTurn, mut say: CursorSay) {
+    p.is_handed_off = true
+    say.ends = true
+    say.parks = t.put_down() is .Some(_)
+    say.rest = unread(p.frames)
+}
+
+/// Changes with everything an open run was built on, so that a compaction, a branch or another prompt does not go on with it.
+priv fn cursor_print(req: omp.core.ModelRequest, messages: [omp.core.Message]) -> str {
+    let all = "${req.model.key()} ${omp.llm.asked_effort(req)} ${messages.len()}"
+    for s in req.system { all.push("\n$s") }
+    for s in req.tools { all.push("\n${s.name}") }
+    for m in messages {
+        // Marks that a program sets on a message later are no part of what was said.
+        all.push("\n${m.role} ${m.call_id}")
+        let v = m.to_json()
+        all.push((omp.core.at(v, "content") ?? .Null).encode())
+    }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(all)))
+}
+
+/// The results for the session's open run, if this request brings all of them and nothing else.
+priv fn cursor_taken_up(req: omp.core.ModelRequest) -> Option<(std.json.Value, Vec<Vec<u8>>)> needs { omp.llm.Learned, std.sys.Clock } {
+    if req.session_id.is_empty() { return .None }
+    let place = "cursor run ${req.session_id}"
+    let kept = omp.llm.Learned.kept(place)
+    if !kept.is_object() { return .None }
+    omp.llm.Learned.keep(place, .Null)
+    let at = req.messages.len()
+    while at > 0 && req.messages[at - 1].role == .ToolResult { at -= 1 }
+    let held = omp.core.items_at(kept, "held")
+    if at == 0 || req.messages[at - 1].role != .Assistant || req.messages.len() - at != held.len() { return .None }
+    if omp.core.text_or(kept, "print", "") != cursor_print(req, req.messages.view_of()[0..at - 1]) { return .None }
+    let t = CursorTurn.new(req, "")
+    t.take_up(kept)
+    let answers = t.results(req.messages.view_of()[at..req.messages.len()].to_vec()) ?? return .None
+    .Some((kept, answers))
+}
+
+priv fn cursor_leave_open(req: omp.core.ModelRequest, t: CursorTurn) needs { omp.llm.Learned } {
+    if req.session_id.is_empty() { return }
+    let .Some(kept) = t.put_down() else { return }
+    let o = omp.core.Obj.new()
+    omp.core.each_field(kept) { k, v => o.put(k, v.clone()) }
+    o.text("print", cursor_print(req, req.messages.view_of()))
+    omp.llm.Learned.keep("cursor run ${req.session_id}", omp.core.Obj.done(move o))
+}
+
+/// One connection. A closure handed on inside a loop does not build, so this is a function of its own.
+priv fn cursor_pass(call: CursorCall, mut p: CursorPass, mut t: CursorTurn, link: (CursorCall, CursorNews -> CursorSay) -> Option<omp.llm.Trouble>, on: omp.core.StreamEvent -> bool) -> Option<omp.llm.Trouble>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs }
+{
+    link(call, { news => p.hear(mut t, news, on) })
+}
+
+/// Runs the turn to its end or to its tools, over as many connections as that takes. `link` carries one run and tells `hear` of everything that arrives.
+pub fn cursor_drive(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, mut t: CursorTurn, link: (CursorCall, CursorNews -> CursorSay) -> Option<omp.llm.Trouble>, on: omp.core.StreamEvent -> bool)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, omp.llm.Learned } fails { omp.llm.Trouble }
+{
+    if secret_of(req).is_empty() {
+        let missing = omp.llm.Trouble.of(.Auth, "Cursor API key (access token) is required")
+        fail missing
+    }
+    let start = cursor_start(req, mut t.blobs)
+    let original: Option<str> = .None
+    let tries: u64 = 0
+    let stalls: u64 = 0
+    let has_new_name = false
+    let open = cursor_taken_up(req)
+    loop {
+        let id = fresh_uuid()
+        let ask = cursor_run(req, start, mut t.blobs)?
+        let call = CursorCall { base: cursor_base(req.model.base_url), request_id: id.clone(), headers: cursor_headers(req, id, original), first: ask.body, patience: patience_of(config, req.model), key: req.session_id.clone(), answers: match open { .Some((_, answers)) => .Some(answers.clone()), .None => .None } }
+        if original is .None { original = .Some(id) }
+        t.again()
+        let goes_on = open is .Some(_)
+        // What the server still says about its own edits goes on with the run; the calls themselves are answered.
+        if open is .Some((kept, _)) {
+            t.take_up(kept)
+            t.held = []
+        }
+        open = .None
+        let p = CursorPass {}
+        let broken = cursor_pass(call, mut p, mut t, link, on)
+        // The newest state replaces the one before; a turn that told none leaves the old one.
+        cursor_remember(req, start.conversation, match t.state { .Some(s) => .Some(s.clone()), .None => start.checkpoint.clone() }, t.given)
+        // The calls are complete in the answer, so their results can go on in a new run whatever became of this one.
+        if p.is_handed_off || (!t.held.is_empty() && !t.draft.is_stopped) {
+            if p.is_handed_off { cursor_leave_open(req, t) }
+            return t.finish(on)
+        }
+        let trouble = match (p.trouble, broken) {
+            (.Some(e), _) => e,
+            (_, .Some(e)) => e,
+            _ => {
+                if t.is_whole() { return t.finish(on) }
+                omp.llm.cut_off("Cursor stream ended before turnEnded")
+            },
+        }
+        if t.is_ended && t.has_final_state() { return t.finish(on) }
+        if t.draft.is_stopped || trouble.failure.kind == .Aborted { fail trouble }
+        // The open run is gone; the same results go into a new one.
+        if goes_on && !t.is_begun { continue }
+        if ask.may_ask_as_listed && !t.is_begun && cursor_knows_no_model(trouble) {
+            start.as_listed = true
+            continue
+        }
+        let fresh = t.fresh_state()
+        let state: Option<Vec<u8>> = match fresh { .Some(s) => .Some(s.clone()), .None => if start.resumes { start.checkpoint.clone() } else { .None } }
+        let is_same = state is .Some(_) && start.resumes && state == start.checkpoint
+        stalls = if is_same { stalls + 1 } else { 0 }
+        if (fresh is .Some(_) || !t.is_begun) && tries < CURSOR_RETRIES && stalls <= CURSOR_STALLS && trouble.is_transient {
+            let most = if config.max_retry_delay_ms > 0 { config.max_retry_delay_ms } else { std.u64.MAX }
+            tries += 1
+            if !omp.llm.pause(trouble, tries, CURSOR_RETRIES + 1, std.num.min(CURSOR_FIRST_DELAY_MS << (tries - 1), most), on) { fail omp.llm.aborted() }
+            start.resumes = state is .Some(_)
+            if state is .Some(_) { start.checkpoint = state }
+            continue
+        }
+        // The server refuses this conversation, not the account. Only one that it knew before can be spoiled.
+        if !has_new_name && !t.has_tokens && req.messages.len() > 1 && t.draft.message.content.is_empty() && cursor_rejects_conversation(trouble) {
+            has_new_name = true
+            start = CursorStart { conversation: fresh_uuid(), as_listed: start.as_listed }
+            cursor_remember(req, start.conversation, .None, CursorBlobs {})
+            tries = 0
+            continue
+        }
+        fail trouble
+    }
+}
