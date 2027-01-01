@@ -1,0 +1,291 @@
+/// Polyphonic recall (`mnemopi.polyphonicRecall`): the usual ranking is one voice of five. Embeddings, the graph, facts heard often and
+/// nearness in time each rank memories too, and what several voices rank high comes first.
+namespace omp.memory
+
+/// `1 / (RANK_K + rank)` is what a voice adds to a memory.
+priv const RANK_K: u64 = 60
+priv const VOICES: [str; 5] = ["hybrid", "vector", "graph", "fact", "temporal"]
+/// More words in common than this, and the later memory is left out.
+priv const SAME_WORDS: f64 = 0.8
+priv const NEAR_DIRECT: u64 = 32
+priv const NEAR_SEEDS: u64 = 16
+priv const NEAR_FRONTIER: u64 = 32
+priv const NEAR_EDGES: u64 = 512
+priv const NEAR_MOST: u64 = 64
+/// Relations that hold for many objects at once: a second one is no contradiction.
+priv const MANY_VALUED: str = " related_to mentions references uses has depends_on knows "
+priv const QUERY_NOISE: str = " a an the is are was were be been have has had do does did will would could should may might can shall must i you he she it we they me him her us them my your his its our their mine yours hers ours theirs what which who whom where when why how this that these those of in to for on with at by from as into through during before after above below between under and but or nor not so than too very just about also really actually basically simply if then else while because though although "
+
+priv const FACT_TABLES: str = r#"CREATE TABLE IF NOT EXISTS consolidated_facts (
+	id TEXT PRIMARY KEY,
+	subject TEXT NOT NULL,
+	predicate TEXT NOT NULL,
+	object TEXT NOT NULL,
+	confidence REAL DEFAULT 0.5,
+	mention_count INTEGER DEFAULT 1,
+	first_seen TEXT,
+	last_seen TEXT,
+	sources_json TEXT,
+	veracity TEXT DEFAULT 'unknown',
+	superseded_by TEXT,
+	created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+	updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_cf_subject ON consolidated_facts(subject);
+
+CREATE INDEX IF NOT EXISTS idx_cf_predicate ON consolidated_facts(predicate);
+
+CREATE INDEX IF NOT EXISTS idx_cf_object ON consolidated_facts(object);
+
+CREATE TABLE IF NOT EXISTS conflicts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	fact_a_id TEXT NOT NULL,
+	fact_b_id TEXT NOT NULL,
+	conflict_type TEXT,
+	resolution TEXT,
+	resolved_at TEXT,
+	created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+"#
+
+/// What a voice says: memories with a score of its own, in no order.
+priv struct Vote { id: str, score: f64 }
+
+/// The best `top` for all voices together. `plain` is the ranking of the usual recall, facts included.
+priv fn by_voices(mut db: bsqlite.Database, s: Search, plain: Vec<Recalled>, top: u64) -> Vec<Recalled> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let off = s.ask.how.silent
+    let heard: Vec<Vec<Vote>> = []
+    if !off.contains("hybrid") {
+        let list: Vec<Vote> = []
+        for r in plain { if !r.id.is_empty() && !list.any({ x => x.id == r.id }) { list.push(Vote { id: r.id.clone(), score: 1.0 / (list.len() + 1).to_f64() }) } }
+        heard.push(list)
+    }
+    if !off.contains("vector") { heard.push(vector_voice(mut db, s)?) }
+    if !off.contains("graph") { heard.push(graph_voice(mut db, s.ask.query)?) }
+    if !off.contains("fact") { heard.push(fact_voice(mut db, s.ask.query)?) }
+    if !off.contains("temporal") { heard.push(temporal_voice(mut db, s)?) }
+    let sums: Vec<Vote> = []
+    for list in heard {
+        let sorted = list.clone()
+        sorted.sort_by { a, b => by_voice(a, b) }
+        let ranked: Vec<str> = []
+        for x in sorted {
+            if ranked.contains(x.id) { continue }
+            ranked.push(x.id.clone())
+            let share = 1.0 / (RANK_K + ranked.len()).to_f64()
+            let known = false
+            for i in 0..sums.len() { if sums[i].id == x.id {
+                sums[i].score += share
+                known = true
+            } }
+            if !known { sums.push(Vote { id: x.id.clone(), score: share }) }
+        }
+    }
+    sums.sort_by { a, b => by_voice(a, b) }
+    let out: Vec<Recalled> = []
+    let seen: Vec<Vec<str>> = []
+    for x in sums {
+        if out.len() >= top { break }
+        let (r, whole) = match found_in(plain, x.id) { .Some(r) => (r.clone(), r.content.clone()), .None => voiced_row(mut db, s, x.id)? ?? continue }
+        let words = voice_words(whole)
+        if seen.any({ w => overlap(words, w) > SAME_WORDS }) { continue }
+        seen.push(words)
+        r.score = round4(x.score / (VOICES.len().to_f64() / (RANK_K + 1).to_f64()))
+        out.push(r)
+    }
+    out
+}
+
+priv fn by_voice(a: Vote, b: Vote) -> std.Ordering { if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.id.cmp(b.id) } }
+
+priv fn found_in(all: Vec<Recalled>, id: str) -> Option<Recalled> {
+    for r in all { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+/// A memory only the other voices know, cut like the others, and its whole text.
+priv fn voiced_row(mut db: bsqlite.Database, s: Search, id: str) -> Option<(Recalled, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    for (table, store) in [("working_memory", "working"), ("episodic_memory", "episodic")] {
+        let args: Vec<bsqlite.OwnedVal> = [text(id)]
+        for v in visible_args(s) { args.push(v.clone()) }
+        let found = rows(mut db, "SELECT content, source, timestamp, importance FROM $table WHERE id = ? AND ${visible("")}", args)?
+        if found.is_empty() { continue }
+        let whole = omp.session.text_col(found[0], 0)
+        let shown = preview(whole, PREVIEW, s.groups)
+        return .Some((Recalled {
+            id: id.clone(), content: shown.text, cut: shown.cut, source: omp.session.text_col(found[0], 1), time: omp.session.text_col(found[0], 2)
+            importance: match found[0].vals[3] { .Null => 0.5, _ => omp.session.real_col(found[0], 3) }, store: store.clone()
+        }, whole))
+    }
+    .None
+}
+
+/// Lowercased runs of letters, digits, `_` and `-`, in order.
+priv fn voice_tokens(text: str) -> Vec<str> { every(r"[\p{L}\p{N}_-]+", std.text.lower(text)).map({ g => g[0].clone() }) }
+
+priv fn voice_words(text: str) -> Vec<str> {
+    let out = voice_tokens(text).filter({ t => omp.util.utf16_len(t) >= 2 })
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The twenty memories whose embedding is closest.
+priv fn vector_voice(mut db: bsqlite.Database, s: Search) -> Vec<Vote> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Vote> = []
+    if !s.ask.vector.any({ x => x != 0.0 }) { return out }
+    for table in ["working_memory", "episodic_memory"] {
+        let args: Vec<bsqlite.OwnedVal> = [text(s.ask.model)]
+        for v in visible_args(s) { args.push(v.clone()) }
+        for r in rows(mut db, "SELECT e.memory_id, e.embedding_json FROM memory_embeddings e JOIN $table m ON m.id = e.memory_id WHERE e.model = ? AND ${visible("m.")}", args)? {
+            let v = vector_of(omp.session.text_col(r, 1))
+            if v.len() != s.ask.vector.len() || !v.any({ x => x != 0.0 }) { continue }
+            let like = likeness(s.ask.vector, v)
+            if like >= s.ask.floor { out.push(Vote { id: omp.session.text_col(r, 0), score: (like + 1.0) / 2.0 }) }
+        }
+    }
+    out.sort_by { a, b => by_voice(a, b) }
+    out.truncate(20)
+    out
+}
+
+/// Memories that name what the question names, and up to two steps along the edges from the strongest of them.
+priv fn graph_voice(mut db: bsqlite.Database, query: str) -> Vec<Vote> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seeds: Vec<Vote> = []
+    for name in proper_nouns(query) {
+        for r in rows(mut db, "SELECT id FROM gists WHERE participants_json LIKE ? ORDER BY timestamp DESC", [text("%\"$name\"%")])? {
+            let id = omp.session.text_col(r, 0)
+            seed(mut seeds, if id.starts_with("gist_") { id[5..id.len()].clone() } else { id }, 0.6)
+        }
+        for r in rows(mut db, "SELECT source_msg_id, confidence FROM facts WHERE subject = ? ORDER BY confidence DESC, timestamp DESC", [text(name)])? {
+            let id = omp.session.text_col(r, 0)
+            if !id.is_empty() { seed(mut seeds, id, 0.5 * (match r.vals[1] { .Null => 0.5, _ => omp.session.real_col(r, 1) })) }
+        }
+    }
+    let seen = seeds.map({ x => x.id.clone() })
+    let out = seeds.clone()
+    out.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    out.truncate(NEAR_DIRECT)
+    let frontier = out.map({ x => x.id.clone() })
+    frontier.truncate(NEAR_SEEDS)
+    for depth in 1..3 {
+        if frontier.is_empty() || out.len() >= NEAR_MOST { break }
+        let args: Vec<bsqlite.OwnedVal> = frontier.map({ f => text(f) })
+        for f in frontier { args.push(text(f)) }
+        let next: Vec<str> = []
+        for r in rows(mut db, "SELECT source, target FROM graph_edges WHERE (source IN (${marks(frontier.len())}) OR target IN (${marks(frontier.len())})) AND edge_type = 'ctx' AND weight >= 0.3 ORDER BY weight DESC, id LIMIT $NEAR_EDGES", args)? {
+            let (from, to) = (omp.session.text_col(r, 0), omp.session.text_col(r, 1))
+            let other = if frontier.contains(from) { to } else { from }
+            if other.starts_with("gist_") || seen.contains(other) { continue }
+            seen.push(other.clone())
+            if next.len() < NEAR_FRONTIER { next.push(other.clone()) }
+            out.push(Vote { id: other, score: 0.4 / depth.to_f64() })
+            if out.len() >= NEAR_MOST { break }
+        }
+        frontier = next
+    }
+    out
+}
+
+priv fn seed(mut all: Vec<Vote>, id: str, score: f64) {
+    for i in 0..all.len() { if all[i].id == id {
+        if score > all[i].score { all[i].score = score }
+        return
+    } }
+    all.push(Vote { id: id.clone(), score })
+}
+
+/// Words and pairs of words that may be the subject of a fact.
+priv fn subjects_in(query: str) -> Vec<str> {
+    let all = voice_tokens(query)
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let plain = in_words(QUERY_NOISE, all[i])
+        if !plain && omp.util.utf16_len(all[i]) >= 3 { push_new(mut out, all[i]) }
+        if i + 1 < all.len() && (!plain || !in_words(QUERY_NOISE, all[i + 1])) { push_new(mut out, "${all[i]} ${all[i + 1]}") }
+    }
+    out
+}
+
+/// The sources of facts about what the question names; a fact heard often counts more.
+priv fn fact_voice(mut db: bsqlite.Database, query: str) -> Vec<Vote> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Vote> = []
+    let about = subjects_in(query)
+    if about.is_empty() || !omp.session.has_column(mut db, "consolidated_facts", "id")? { return out }
+    for r in rows(mut db, "SELECT sources_json, confidence FROM consolidated_facts WHERE lower(subject) IN (${marks(about.len())}) AND confidence >= 0.5 AND superseded_by IS NULL ORDER BY confidence DESC, mention_count DESC", about.map({ a => text(a) }))? {
+        for id in list_in(omp.session.text_col(r, 0)) { if !id.trim().is_empty() { seed(mut out, id.trim(), omp.session.real_col(r, 1)) } }
+    }
+    out
+}
+
+/// The strings of a JSON list.
+priv fn list_in(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (std.json.Value.parse(json) ?? .Null) is .List { items } { for i in 0..items.len() { if items[i] is .Str(s) { out.push(s.clone()) } } }
+    out
+}
+
+/// What was stored in the last seven days, when the question speaks of time.
+priv fn temporal_voice(mut db: bsqlite.Database, s: Search) -> Vec<Vote> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Vote> = []
+    let low = std.text.lower(s.ask.query)
+    if !["yesterday", "today", "recent", "last", "latest", "this week", "this month", "ago", "before"].any({ w => low.contains(w) }) { return out }
+    let args: Vec<bsqlite.OwnedVal> = [text(omp.session.iso(std.time.Timestamp { ns: (s.now_ms - 7 * DAY_MS) * 1000000 }))]
+    for v in visible_args(s) { args.push(v.clone()) }
+    for r in rows(mut db, "SELECT id, timestamp, importance FROM working_memory WHERE timestamp > ? AND ${visible("")} ORDER BY timestamp DESC LIMIT 20", args)? {
+        if time_of(omp.session.text_col(r, 1)) is .None { continue }
+        out.push(Vote { id: omp.session.text_col(r, 0), score: closeness(omp.session.text_col(r, 1), s.now_ms, 168.0) * omp.session.real_col(r, 2) })
+    }
+    out
+}
+
+
+/// Counts every fact that was taken out of a memory and not counted yet. Said again, a fact is more certain; another object for the
+/// same subject is noted as a contradiction. Creates the tables when they are missing.
+priv fn count_facts(mut db: bsqlite.Database, now: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec(FACT_TABLES)?
+    let counted: Vec<str> = []
+    for r in rows(mut db, "SELECT subject, predicate, object, sources_json FROM consolidated_facts", [])? {
+        for id in list_in(omp.session.text_col(r, 3)) { counted.push(heard_key(omp.session.text_col(r, 0), omp.session.text_col(r, 1), omp.session.text_col(r, 2), id)) }
+    }
+    counted.sort()
+    let fresh: Vec<(str, str, str, str)> = []
+    for r in rows(mut db, "SELECT trim(subject), trim(predicate), trim(object), source_memory_id FROM memoria_kg WHERE source_memory_id IS NOT NULL AND source_memory_id != '' AND trim(subject) != '' AND trim(predicate) != '' AND trim(object) != '' GROUP BY 1, 2, 3, 4 ORDER BY MIN(id)", [])? {
+        let (subject, predicate, object, id) = (omp.session.text_col(r, 0), omp.session.text_col(r, 1), omp.session.text_col(r, 2), omp.session.text_col(r, 3))
+        if (try counted.binary_search(heard_key(subject, predicate, object, id))) is .Err(_) { fresh.push((subject, predicate, object, id)) }
+    }
+    if fresh.is_empty() { return }
+    omp.session.in_write(mut db, { mut d => for (subject, predicate, object, id) in fresh { count_fact(mut d, subject, predicate, object, id, now)? } })?
+}
+
+priv fn heard_key(subject: str, predicate: str, object: str, id: str) -> str { "$subject\n$predicate\n$object\n$id" }
+
+priv fn count_fact(mut db: bsqlite.Database, subject: str, predicate: str, object: str, id: str, now: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let truth = "unknown"
+    for table in ["episodic_memory", "working_memory"] { for r in rows(mut db, "SELECT veracity FROM $table WHERE id = ?", [text(id)])? { truth = omp.session.text_col(r, 0) } }
+    if !in_words(" stated inferred tool imported unknown ", truth) { truth = "unknown" }
+    let weight = truth_weight(truth)
+    let known = rows(mut db, "SELECT id, confidence, mention_count, sources_json FROM consolidated_facts WHERE subject = ? AND predicate = ? AND object = ?", [text(subject), text(predicate), text(object)])?
+    if !known.is_empty() {
+        let was = omp.session.real_col(known[0], 1)
+        let sources = list_in(omp.session.text_col(known[0], 3))
+        push_new(mut sources, id)
+        let next = was + (1.0 - was) * weight * 0.3
+        run(mut db, "UPDATE consolidated_facts SET confidence = ?, mention_count = ?, last_seen = ?, sources_json = ?, veracity = ?, updated_at = ? WHERE id = ?",
+            [.Real(if next > 1.0 { 1.0 } else { next }), .Int(omp.session.int_col(known[0], 2) + 1), text(now), text(str_list(sources)), text(truth), text(now), text(omp.session.text_col(known[0], 0))])?
+        return
+    }
+    let against = if in_words(MANY_VALUED, std.text.lower(predicate)) { [] } else { rows(mut db, "SELECT id FROM consolidated_facts WHERE subject = ? AND predicate = ? AND object != ?", [text(subject), text(predicate), text(object)])? }
+    let fact = fact_id_of(subject, predicate, object)
+    run(mut db, "INSERT INTO consolidated_facts (id, subject, predicate, object, confidence, mention_count, first_seen, last_seen, sources_json, veracity) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+        [text(fact), text(subject), text(predicate), text(object), .Real(weight * 0.5), text(now), text(now), text(str_list([id])), text(truth)])?
+    for r in against { run(mut db, "INSERT INTO conflicts (fact_a_id, fact_b_id, conflict_type) VALUES (?, ?, 'contradiction')", [text(fact), text(omp.session.text_col(r, 0))])? }
+}
+
+/// Upstream first brings the words into Unicode's composed form; text that is not already composed gets another id here.
+priv fn fact_id_of(subject: str, predicate: str, object: str) -> str {
+    let all = ""
+    for part in [subject.clone(), predicate.clone(), object.clone()] { all.push("${part.len()}:$part") }
+    "cf_${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(all)))[0..24]}"
+}
