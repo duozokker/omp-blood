@@ -114,7 +114,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-048 (P1) Discarded attempts that billed tokens are reported through `onDiscardedAttempt(message, "empty-completion"|"provider-error")`. packages/ai/src/utils/empty-completion-retry.ts:234
 - [ ] WIRE-049 (P1) Provider-retryable = not a usage limit/policy refusal/retries-exhausted/blocked/payload error; `x-should-retry: true|false` decides; other 4xx except 408/429 are final (except the Aliyun multimodal 400); else transient transport, stream-parse, socket-drop, envelope and errno patterns retry. packages/ai/src/error/retryable.ts:55
 - [ ] WIRE-050 (P1) Retry delay hints: the largest of `retry-after-ms`, `retry-after` (seconds or HTTP date), `x-ratelimit-reset-ms`, `x-ratelimit-reset` (epoch or delta) is used, and appended to the message as ` retry-after-ms=N`. packages/ai/src/utils/retry-after.ts:45
-- [ ] WIRE-051 (P1) A server delay above `maxRetryDelayMs` (default 60000, 0 = no cap) fails at once with the delay in the error so the caller handles it. packages/ai/src/types.ts:794
+- [x] WIRE-051 (P1) A server delay above `maxRetryDelayMs` (default 60000, 0 = no cap) fails at once with the delay in the error so the caller handles it. packages/ai/src/types.ts:794
 - [ ] WIRE-052 (P2) `maxHttpAttempts` caps HTTP attempts for chat completions, Responses SSE and Anthropic. packages/ai/src/types.ts:746
 - [ ] WIRE-053 (P2) A `x-ratelimit-limit-*: 0` header is reported as `(<header>: 0 — this plan grants no allowance for the model; switch models or upgrade the plan)`. packages/ai/src/error/rate-limit.ts:155
 
