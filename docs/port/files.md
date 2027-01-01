@@ -721,7 +721,7 @@ Copy verbatim. Sizes in bytes.
 
 ### Syntax trees
 
-- [ ] FILE-449 (P1) Syntax-aware features know 57 languages by file extension, name or alias; without a grammar the plain behaviour is used. crates/ast/src/language/mod.rs:331, crates/ast/src/language/mod.rs:723
+- [x] FILE-449 (P1) Syntax-aware features know 57 languages by file extension, name or alias; without a grammar the plain behaviour is used. crates/ast/src/language/mod.rs:331, crates/ast/src/language/mod.rs:723
 - [ ] FILE-450 (P2) Common grammars are built in; the others are downloaded once as WebAssembly from a fixed release and checked; if one is missing the tool names the language. crates/ast/src/language/mod.rs:508, crates/ast/src/language/wasm_grammars.rs:1, packages/coding-agent/src/tools/ast-grep.ts:254
 - [ ] FILE-451 (P2) The structural summary folds bodies of 4 lines or more and comments of 6 or more, then unfolds level by level towards a target number of visible lines with a hard ceiling of twice that. crates/ast/src/summary.rs:22, crates/ast/src/summary.rs:107
 - [ ] FILE-452 (P2) A block starts at its opening line; a Rust attribute or doc comment and a first decorator include the item below; a closing line resolves to nothing. crates/ast/src/block.rs:1
@@ -1008,7 +1008,7 @@ Copy verbatim. Sizes in bytes.
 ### approval: the question
 
 - [ ] FILE-660 (P1) The question reads `Allow tool: <name>`, for MCP tools `Origin: MCP server tool`, then `Reason: …` and the tool's details, else `Arguments:` with the values as indented text. packages/coding-agent/src/tools/approval.ts:761, packages/coding-agent/src/tools/approval.ts:749
-- [ ] FILE-661 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
+- [x] FILE-661 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
 - [ ] FILE-662 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143
 - [ ] FILE-663 (P2) Grant labels: `Approve Directory: <path>`, `Always Approve Directory: <path>`, `Approve File`, `Always Approve File`, or `Approve`/`Always Approve` when the target is no file. packages/coding-agent/src/tools/approval.ts:894
 - [ ] FILE-664 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
