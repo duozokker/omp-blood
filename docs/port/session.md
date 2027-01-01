@@ -276,7 +276,7 @@ Copy verbatim (sizes in bytes):
 
 ### Session slash commands
 
-- [ ] SESS-173 (P1) `/session` (or `/session info`) shows session id, title, cwd, mode rows and, in the TUI, usage stats. packages/coding-agent/src/slash-commands/builtin-session.ts:492
+- [x] SESS-173 (P1) `/session` (or `/session info`) shows session id, title, cwd, mode rows and, in the TUI, usage stats. packages/coding-agent/src/slash-commands/builtin-session.ts:492
 - [x] SESS-174 (P1) `/new` starts a new session; `/delete` and `/session delete` delete the current one and start fresh (`Session deleted: <file>. New session: <id> (<file>).`), refused while streaming. packages/coding-agent/src/slash-commands/builtin-session.ts:511, packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:628
 - [x] SESS-175 (P1) `/resume` opens the picker; `/resume <id prefix|path>` switches directly, else `Session "<arg>" not found`. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:706
 - [x] SESS-176 (P1) `/branch` (alias `/rewind`) picks an earlier user message; `/tree` navigates the entry tree; `/fork [pane|window|tab]` forks, optionally into a new multiplexer pane or window. packages/coding-agent/src/slash-commands/builtin-session.ts:797
