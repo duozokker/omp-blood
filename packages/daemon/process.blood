@@ -1,0 +1,224 @@
+/// The processes of units: what connects the daemon to them, and whom a stop may reach.
+namespace omp.daemon
+
+/// How the daemon holds a process it started: one terminal or one child with pipes. They are lists because only a list's
+/// element can be changed in place.
+pub linear struct Link {
+    terminals: Vec<pty.Pty>,
+    children: Vec<std.sys.IoChild>,
+    /// It writes its log itself and may outlive the daemon.
+    detached: bool,
+}
+
+pub fn Link.of_terminal(move term: pty.Pty) -> Link {
+    let terminals: Vec<pty.Pty> = Vec.new_linear()
+    terminals.push_linear(move term)
+    Link { terminals: move terminals, children: Vec.new_linear<std.sys.IoChild>(), detached: false }
+}
+
+pub fn Link.of_child(move child: std.sys.IoChild, detached: bool) -> Link {
+    let children: Vec<std.sys.IoChild> = Vec.new_linear()
+    children.push_linear(move child)
+    Link { terminals: Vec.new_linear<pty.Pty>(), children: move children, detached }
+}
+
+pub fn Link.is_terminal(l: Link) -> bool { l.terminals.len_linear() > 0 }
+
+/// How a process ended; without a code when that could not be learned.
+pub struct Ended { code: Option<i64> }
+
+priv fn env_lines(p: Program) -> Vec<str> { p.env.filter({ e => e.0 != "OMP_BASH_SESSION" }).map({ e => "${e.0}=${e.1}" }) }
+
+/// Starts a unit's program. `log` is where a detached one writes.
+priv fn start_program(p: Program, detached: bool, log: str) -> Link needs { std.sys.Process, std.sys.Fs, pty.PtySys } fails { std.sys.IoError } {
+    if p.pty {
+        let env: Vec<(str, str)> = p.env.filter({ e => e.0 != "OMP_BASH_SESSION" })
+        if !env.any({ e => e.0 == "TERM" }) { env.push(("TERM", "xterm-256color")) }
+        let size = pty.WinSize.new(TERMINAL_ROWS.to_u16(), TERMINAL_COLS.to_u16())
+        return Link.of_terminal(pty.Pty.spawn(p.application, p.args, pty.SpawnOptions { cwd: p.cwd.clone(), env: .Clear(env), size })?)
+    }
+    let cmd = std.sys.command(p.application)
+    cmd.args = p.args.clone()
+    cmd.cwd = p.cwd.clone()
+    cmd.env = .Some(env_lines(p))
+    if detached {
+        touch(log)?
+        return Link.of_child(std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true })?, true)
+    }
+    Link.of_child(std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?, false)
+}
+
+/// 0 once it is over.
+pub fn Link.pid(l: Link) -> u64 {
+    if l.is_terminal() { pty.ProcessId.raw(pty.Pty.process_id(l.terminals[0])).to_u64() } else { l.children[0].pid().to_u64() }
+}
+
+/// Takes in what it printed since. False when nothing more will come.
+pub fn Link.read(mut l: Link, mut into: std.bytes.Bytes) -> bool needs { std.sys.Process, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    if l.detached { return false }
+    if l.is_terminal() {
+        if pty.Pty.is_eof(l.terminals[0]) { return false }
+        let _ = pty.Pty.read_within(mut l.terminals[0], mut into, std.time.millis(0)) ?? 0
+        return !pty.Pty.is_eof(l.terminals[0])
+    }
+    match (try l.children[0].read_stdout_within(mut into, 0)) {
+        .Ok(0) => false,
+        .Ok(_) => true,
+        .Err(e) => e.kind is .TimedOut || e.kind is .WouldBlock,
+    }
+}
+
+/// Hands over as much input as it takes right now. Answers how much that was; nothing when it takes none any more.
+pub fn Link.write(mut l: Link, data: [u8]) -> Option<u64> needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    if l.detached { return .None }
+    let sent = if l.is_terminal() { try pty.Pty.write_some(mut l.terminals[0], data) } else { try l.children[0].write_some(data) }
+    match sent { .Ok(n) => .Some(n), .Err(e) => if e.kind is .WouldBlock { .Some(0) } else { .None } }
+}
+
+pub fn Link.ended(mut l: Link) -> Option<Ended> needs { std.sys.Process, std.sys.Clock, pty.PtySys } {
+    if l.is_terminal() {
+        return match pty.Pty.try_wait(mut l.terminals[0]) {
+            .Some(.Exited(code)) => .Some(Ended { code: .Some(code.to_i64()) }),
+            .Some(.Signaled(number)) => .Some(Ended { code: .Some(128 + number.to_i64()) }),
+            .Some(.Unknown) => .Some(Ended { code: .None }),
+            .None => .None,
+        }
+    }
+    match (try l.children[0].try_wait()) {
+        .Ok(.Some(.Code { code })) => .Some(Ended { code: .Some(code.to_i64()) }),
+        .Ok(.Some(.Signal { number })) => .Some(Ended { code: .Some(128 + number.to_i64()) }),
+        .Ok(.Some(.Unknown)) | .Err(_) => .Some(Ended { code: .None }),
+        .Ok(.None) => .None,
+    }
+}
+
+/// Lets go of a process. Whatever still runs of it is killed.
+pub fn Link.close(move l: Link) needs { std.sys.Process, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let Link { terminals, children, .. } = move l
+    terminals.drain_with(|move term| { let _ = pty.Pty.kill_and_close(move term) })
+    children.drain_with(|move child| std.sys.IoChild.abort(move child))
+}
+
+/// Lets go of a process without touching it: one that is over, whose children may run on, or a detached one.
+pub fn Link.leave(move l: Link) needs { std.sys.Process, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let Link { terminals, children, .. } = move l
+    terminals.drain_with(|move term| { let _ = pty.Pty.kill_and_close(move term) })
+    children.drain_with(|move child| leave_child(move child))
+}
+
+/// Closes the pipes to a child and lets it run on.
+priv fn leave_child(move child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock } {
+    if move (std.sys.IoChild.detach(move child)) is .Err(e) {
+        let std.sys.IoDetachError { child: back, .. } = move e
+        std.sys.IoChild.abort(move back)
+    }
+}
+
+// Whom a stop reaches.
+
+/// `me`, everyone above it, and 0 and 1: nobody of them may become a unit.
+priv fn untouchable(all: [omp.shell.Proc], me: u64) -> Vec<u64> {
+    let out: Vec<u64> = [0, 1, me]
+    let at = me
+    loop {
+        let up: u64 = 0
+        for p in all { if p.pid == at { up = p.parent } }
+        if out.contains(up) { return out }
+        out.push(up)
+        at = up
+    }
+}
+
+/// Whom a signal for the unit process `pid` reaches: itself and all it started, with `group` also everyone in the group or
+/// session that it leads. Nobody unless `pid` is a child of this process that it has not reaped: for that, 0, 1, a stranger
+/// and a process of an earlier daemon all count as nobody.
+pub fn members_of(all: [omp.shell.Proc], me: u64, pid: u64, group: bool) -> Vec<omp.shell.Proc> {
+    let none: Vec<omp.shell.Proc> = []
+    if pid <= 1 || !all.any({ p => p.pid == pid && p.parent == me }) { return none }
+    let found = omp.shell.family(all, me, pid)
+    (if group { found } else { omp.shell.below(found, pid) }).filter({ p => p.pid > 1 && !p.ended })
+}
+
+/// The same for the process `pid` that an earlier daemon started or a user handed over; the caller has proven that it still is
+/// that process.
+/// Its group and its session count only if it leads them, so their number is its own. Nobody when `pid` is this process or
+/// above it, or when this process is in its group.
+pub fn kin_of(all: [omp.shell.Proc], me: u64, pid: u64, group: bool) -> Vec<omp.shell.Proc> {
+    let none: Vec<omp.shell.Proc> = []
+    let spared = untouchable(all, me)
+    if me <= 1 || spared.contains(pid) || all.any({ p => p.pid == me && (p.group == pid || p.session == pid) }) { return none }
+    let leads_group = group && all.any({ p => p.pid == pid && p.group == pid })
+    let leads_session = group && all.any({ p => p.pid == pid && p.session == pid })
+    let ids: Vec<u64> = []
+    let found: Vec<omp.shell.Proc> = []
+    loop {
+        let before = found.len()
+        for p in all {
+            if ids.contains(p.pid) || spared.contains(p.pid) { continue }
+            if p.pid == pid || (!found.is_empty() && (ids.contains(p.parent) || (leads_group && p.group == pid) || (leads_session && p.session == pid))) {
+                ids.push(p.pid)
+                found.push(p.clone())
+            }
+        }
+        if found.len() == before { return found.filter({ p => !p.ended }) }
+    }
+}
+
+/// The members of such a process that began at `began`. Its start is read after the list was made.
+priv fn kin_now(pid: u64, began: Option<u64>, group: bool) -> Vec<omp.shell.Proc> needs { std.sys.Fs, std.sys.Process } {
+    let at = began ?? return []
+    if pid <= 1 { return [] }
+    let all = omp.shell.all_processes()
+    if began_ms(pid) != .Some(at) { return [] }
+    kin_of(all, std.sys.Process.pid().to_u64(), pid, group)
+}
+
+/// Who of `members` gets the first signal of a stop. Upstream's shell worker passes it on itself, once to each of its processes.
+priv fn first_told(p: Option<Program>, pid: u64, members: Vec<omp.shell.Proc>) -> Vec<omp.shell.Proc> {
+    let passes_on = match p { .Some(x) => x.args.contains("__omp_worker_shell_process"), .None => false }
+    if passes_on { members.filter({ m => m.pid == pid }) } else { members }
+}
+
+/// The members of the process `pid`, which [[Table.own_pid]] answered just before.
+priv fn members_now(pid: u64, group: bool) -> Vec<omp.shell.Proc> needs { std.sys.Fs, std.sys.Process } {
+    if pid <= 1 { return [] }
+    members_of(omp.shell.all_processes(), std.sys.Process.pid().to_u64(), pid, group)
+}
+
+/// Those of `before` that run still; a number that was given to somebody else does not count.
+priv fn still_there(before: Vec<omp.shell.Proc>) -> Vec<omp.shell.Proc> needs { std.sys.Fs, std.sys.Process } {
+    let now = omp.shell.all_processes()
+    before.filter({ b => now.any({ p => p.pid == b.pid && p.start == b.start && !p.ended }) })
+}
+
+/// Sends `signal` to processes that were found just before. Each start is read once more: who ended meanwhile, or whose
+/// number went to somebody else, is left out. Without `/proc` there is no start to compare.
+priv fn signal_all(members: Vec<omp.shell.Proc>, signal: i32) needs { std.sys.Fs, std.sys.Process } {
+    for p in members {
+        if p.pid <= 1 { continue }
+        let same = p.start.is_empty() || match began_ticks(p.pid) { .Some(at) => "$at" == p.start, .None => false }
+        if same { let _ = try std.sys.Process.kill(p.pid, signal) }
+    }
+}
+
+pub fn signal_number(name: str) -> Option<i32> {
+    match name { "SIGINT" => .Some(2), "SIGTERM" => .Some(15), "SIGHUP" => .Some(1), "SIGQUIT" => .Some(3), "SIGKILL" => .Some(9), _ => .None }
+}
+
+/// The addresses that tell whether a service listens: the one it named, else both of this machine.
+priv fn addresses_of(r: Ready) -> Vec<str> needs { std.sys.Dns } { if r.host.is_empty() { ["127.0.0.1", "::1"] } else { std.sys.Dns.resolve(r.host) ?? [] } }
+
+/// Who of `hosts` accepts connections on `port`.
+priv fn listener_at(hosts: Vec<str>, port: u64) -> Option<str> needs { std.sys.Net } {
+    for host in hosts {
+        let .Ok(ip) = (try std.sys.IpAddr.parse(host)) else { continue }
+        match move (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port.to_u16()), .Some(std.os.Timespec { sec: 0, nsec: 250_000_000 }))) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Some(host.clone())
+            },
+            .Err(_) => {},
+        }
+    }
+    .None
+}
