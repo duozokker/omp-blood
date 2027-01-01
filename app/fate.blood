@@ -5,10 +5,11 @@ namespace omp
 /// How long closing may take after a signal, in milliseconds.
 priv const LAST_MS: u64 = 10_000
 
-/// How often a waiting run looks for a signal, in nanoseconds.
+/// How often a waiting run looks for a signal.
+priv const LOOK_SIGNAL_MS: i64 = 20
 priv const LOOK_NS: u64 = 20_000_000
 /// The same before the session opens: the start waits this long for the listener.
-priv const EARLY_LOOK_NS: u64 = 4_000_000
+priv const EARLY_LOOK_MS: i64 = 4
 
 struct LastWords {
     /// `sigint`, `sigterm`, `sighup`, or empty while no signal came.
@@ -41,29 +42,48 @@ priv fn parting(signal: str, resume: str) -> str {
     "\n[Stopped by ${std.text.ascii_upper_str(signal)}]\n[Recovery]\n  Main: $resume\n"
 }
 
+/// Opens the watcher, before anything starts a thread: later threads leave the signals to it. Elsewhere than on Linux signals keep
+/// their usual effect, because only there another thread can read what came.
+priv fn open_watch() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    if std.os.linux() { (try std.sys.Signals.open([.Int, .Term, .Hup])).ok() } else { .None }
+}
+
+/// Where the signals of a watcher can be read, or -1. The watcher itself belongs to one thread.
+priv fn watch_fd(watch: Option<std.sys.SignalWatcher>) -> i32 needs { std.sys.Signals } {
+    let .Some(w) = watch else { return -1 }
+    match std.sys.Signals.poll_fd(w) { .Some(fd) => fd.raw_fd(), .None => -1 }
+}
+
+/// A signal that came, by its number in the kernel's record of 128 bytes. Never waits.
+priv fn next_signal(fd: i32) -> str {
+    let record: Vec<u8> = Vec.filled(128, 0)
+    let n = provide { std.os.Libc } { std.sys.read_raw(fd, mut record) ?? 0 }
+    if n < 4 { return "" }
+    match std.bytes.load_u32_le(record, 0) { 2 => "sigint", 15 => "sigterm", 1 => "sighup", _ => "" }
+}
+
 /// Listens until the run is over. A run that cannot close is ended after [[omp.LAST_MS]]. `early`: nothing is open yet, not even the
 /// prompt is read, so the program ends at once.
-priv fn heed(watch: std.sys.SignalWatcher, f: Fate, early: bool) needs { std.sys.Clock, std.sys.Process } {
+priv fn heed(fd: i32, f: Fate, early: bool) needs { std.sys.Clock, std.sys.Process } {
     let timer = std.time.Timer.start()
-    provide { std.sys.Signals.Live } {
-        while !f.edit({ mut w => w.over }) {
-            let came = std.sys.Signals.wait(watch, .Some(if early { EARLY_LOOK_NS } else { LOOK_NS })) ?? .None
-            if f.signal().is_empty() {
-                match came { .Some(.Int) => f.meet("sigint"), .Some(.Term) => f.meet("sigterm"), .Some(.Hup) => f.meet("sighup"), _ => {} }
-                timer = std.time.Timer.start()
-                if early && !f.signal().is_empty() { std.sys.Process.exit(exit_code_of(f.signal()) ?? 1) }
-            } else if timer.elapsed_ms() > LAST_MS { std.sys.Process.exit(exit_code_of(f.signal()) ?? 1) }
-        }
+    while !f.edit({ mut w => w.over }) {
+        let came = next_signal(fd)
+        if came.is_empty() { std.sys.Clock.sleep(std.time.millis(if early { EARLY_LOOK_MS } else { LOOK_SIGNAL_MS })) }
+        if f.signal().is_empty() {
+            f.meet(came)
+            timer = std.time.Timer.start()
+            if early && !f.signal().is_empty() { std.sys.Process.exit(exit_code_of(f.signal()) ?? 1) }
+        } else if timer.elapsed_ms() > LAST_MS { std.sys.Process.exit(exit_code_of(f.signal()) ?? 1) }
     }
 }
 
-/// Does `work` while somebody listens for signals.
+/// Does `work` while somebody listens for signals at `fd`.
 // Inlined, so that `work` stays in this task and may use services that no other task can have.
 @inline
-priv fn listening<R: ?Discard>(watch: Option<std.sys.SignalWatcher>, f: Fate, early: bool, work: || -> R) -> R needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn listening<R: ?Discard>(fd: i32, f: Fate, early: bool, work: || -> R) -> R needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     f.edit({ mut l => l.over = false })
     scope {
-        let ears = fork { if watch is .Some(w) { heed(w, f, early) } }
+        let ears = fork { if fd >= 0 { heed(fd, f, early) } }
         let done = work()
         f.edit({ mut l => l.over = true })
         ears.join_ok()
@@ -87,19 +107,17 @@ layer omp.core.Front.Mortal(fate: Fate): omp.core.Front needs { omp.core.Front }
 }
 
 /// Waits until standard input has something to read. `false`: a signal came first.
-priv fn await_input(f: Fate) -> bool {
-    provide { std.sys.Poll.Live } {
-        let p = std.sys.Poll.open() ?? return true
-        defer { std.sys.Poll.close(mut p) ?? () }
-        // A file is always ready, and the kernel refuses to watch one.
-        if (try std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Err(_) { return f.signal().is_empty() }
-        let found: Vec<std.sys.PollEvent> = []
-        while f.signal().is_empty() {
-            let n = std.sys.Poll.wait(mut p, mut found, .Some(LOOK_NS)) ?? return true
-            if n > 0 { return true }
-        }
-        false
+priv fn await_input(f: Fate) -> bool needs { std.sys.Poll } {
+    let p = std.sys.Poll.open() ?? return true
+    defer { std.sys.Poll.close(mut p) ?? () }
+    // A file is always ready, and the kernel refuses to watch one.
+    if (try std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Err(_) { return f.signal().is_empty() }
+    let found: Vec<std.sys.PollEvent> = []
+    while f.signal().is_empty() {
+        let n = std.sys.Poll.wait(mut p, mut found, .Some(LOOK_NS)) ?? return true
+        if n > 0 { return true }
     }
+    false
 }
 
 /// Marks the session as closed and lets go of its files. Answers why they could not be written.
