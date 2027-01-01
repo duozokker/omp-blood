@@ -68,14 +68,14 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 - [x] CLI-017 (P1) `--` ends option parsing: every later token is a literal message. packages/coding-agent/src/cli/args.ts:188
 - [x] CLI-018 (P1) `@path` positionals are file arguments (surrounding matching quotes stripped); other non-`-` tokens and a lone `-` are messages, in order. packages/coding-agent/src/cli/args.ts:275
 - [x] CLI-019 (P1) Value flags consume the next token even when it starts with `-` (`--system-prompt --foo`), except `--goal --preset --output-schema --output-schema-mode`, which need a non-flag value (`--goal requires an objective.`, `--preset requires a preset name.`, `--output-schema requires a JSON Schema or a file path.`, `--output-schema-mode requires a value (strict or permissive).`), and `--plan`. packages/coding-agent/src/cli/args.ts:152
-- [ ] CLI-020 (P1) `--model <pattern>` selects the start model (fuzzy bare name; exact `provider/id`; `:thinking` suffix and speed suffix honored) and becomes the in-memory `default` role for this run. packages/coding-agent/src/main.ts:1624
+- [x] CLI-020 (P1) `--model <pattern>` selects the start model (fuzzy bare name; exact `provider/id`; `:thinking` suffix and speed suffix honored) and becomes the in-memory `default` role for this run. packages/coding-agent/src/main.ts:1624
 - [x] CLI-021 (P1) `-p`/`--print` runs non-interactively: process the prompt, print the answer, exit. packages/coding-agent/src/cli/flag-tables.ts:96
-- [ ] CLI-022 (P1) `-c`/`--continue` resumes the newest session of the directory; with nothing to resume it starts fresh. `-c <full-uuid>` is treated as `--resume <uuid>`. packages/coding-agent/src/main.ts:1323
+- [x] CLI-022 (P1) `-c`/`--continue` resumes the newest session of the directory; with nothing to resume it starts fresh. `-c <full-uuid>` is treated as `--resume <uuid>`. packages/coding-agent/src/main.ts:1323
 - [ ] CLI-023 (P1) `-r`/`--resume`/`--session [id|path]`: a value with `/`, `\` or ending `.jsonl` is a path, else an id prefix (this project, then all); without a value the session picker opens; an empty string or `-…` successor counts as no value. packages/coding-agent/src/cli/flag-tables.ts:235
 - [x] CLI-024 (P1) `--mode` accepts `text json rpc rpc-ui acp`; another value fails with `Error: Invalid --mode value: "x". Expected one of: text, json, rpc, rpc-ui, acp.` (exit 2). packages/coding-agent/src/cli/flag-tables.ts:175
 - [x] CLI-025 (P1) `--thinking <level>` accepts the CLI thinking levels; invalid values report `Invalid --thinking value: "x". Expected one of: …`. packages/coding-agent/src/cli/flag-tables.ts:217
-- [ ] CLI-026 (P1) `--approval-mode` takes `always-ask|always-ask-cached|write|yolo`; `--auto-approve`/`--yolo` without it means `yolo`; both are runtime overrides, not persisted. packages/coding-agent/src/main.ts:1931
-- [ ] CLI-027 (P1) `--api-key <key>` is bound to the launch model's provider for this run; without `--model`, `--provider/--model` or `--models` it fails `--api-key requires a model to be specified via --model, --provider/--model, or --models`. packages/coding-agent/src/main.ts:2300
+- [x] CLI-026 (P1) `--approval-mode` takes `always-ask|always-ask-cached|write|yolo`; `--auto-approve`/`--yolo` without it means `yolo`; both are runtime overrides, not persisted. packages/coding-agent/src/main.ts:1931
+- [x] CLI-027 (P1) `--api-key <key>` is bound to the launch model's provider for this run; without `--model`, `--provider/--model` or `--models` it fails `--api-key requires a model to be specified via --model, --provider/--model, or --models`. packages/coding-agent/src/main.ts:2300
 - [x] CLI-028 (P1) `--cwd <dir>` changes directory before settings load; failure prints `Error: Cannot change working directory to <dir>: <reason>.` (macOS Full Disk Access hint on EACCES/EPERM) and exits 1. packages/coding-agent/src/cli/startup-cwd.ts:60
 - [ ] CLI-029 (P2) `--provider <name>` (legacy) scopes `--model` to that provider; `--smol`, `--slow`, `--plan` (else env `PI_SMOL_MODEL`, `PI_SLOW_MODEL`, `PI_PLAN_MODEL`) override those model roles for the run. packages/coding-agent/src/main.ts:2019
 - [x] CLI-030 (P2) `--preset <name>` starts on a saved model preset; unknown gives `Model preset not found: <name>`, broken `Model preset "<name>" is malformed: <reason>` (exit 1). packages/coding-agent/src/main.ts:1995
@@ -122,7 +122,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 - [x] CLI-068 (P1) Piped stdin is read to EOF as prompt text (whitespace-only ignored); after 1 s without EOF stderr shows `Reading prompt from piped stdin (waiting for EOF; ctrl+c to abort)…`. RPC and ACP never read stdin as a prompt. packages/coding-agent/src/main.ts:366
 - [x] CLI-069 (P1) The first message is stdin text, then `@file` blocks plus the first positional (concatenated; stdin separated by a newline); remaining positionals are sent as later prompts in order. packages/coding-agent/src/cli/initial-message.ts:23
 - [x] CLI-070 (P1) `@file` text is added as `<file name="<abs>">\n…\n</file>\n`; a missing file prints `Error: File not found: <abs>` and exits 1; empty files are skipped silently. packages/coding-agent/src/cli/file-processor.ts:57
-- [ ] CLI-071 (P1) `@image` files are attached as images, resized to at most 2000x2000 unless `images.autoResize` is off, referenced as `<file name="…">dimension note</file>`. packages/coding-agent/src/cli/file-processor.ts:138
+- [x] CLI-071 (P1) `@image` files are attached as images, resized to at most 2000x2000 unless `images.autoResize` is off, referenced as `<file name="…">dimension note</file>`. packages/coding-agent/src/cli/file-processor.ts:138
 - [x] CLI-072 (P1) With no usable model a headless run prints the fallback message or `No models available.`, then `Set an API key environment variable:` / `ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, etc.` / `Or create <models.yml path>` and exits 1. packages/coding-agent/src/main.ts:2654
 - [x] CLI-073 (P2) `@file` limits: text over 5 MB and images over 25 MB become `<file …>(skipped: too large, <size>)</file>` with a yellow warning. packages/coding-agent/src/cli/file-processor.ts:26
 - [ ] CLI-074 (P2) `@file` documents (pdf, office and other convertible extensions) are converted to text, failures give `[Cannot read <ext> file: <error>]`; audio is attached, video becomes a contact-sheet image plus details, failures `(skipped: <reason>)`. packages/coding-agent/src/cli/file-processor.ts:65
@@ -148,7 +148,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 - [x] CLI-088 (P1) `Working...` goes to stderr once before the first model turn. packages/coding-agent/src/modes/print-mode.ts:618
 - [x] CLI-089 (P1) A final assistant message with stopReason `error`/`aborted` prints its error message (or `Request <reason>`) to stderr after dispose and exits 1; silent aborts and signal-driven aborts do not count. packages/coding-agent/src/modes/print-mode.ts:866
 - [x] CLI-090 (P1) Positional messages run one after another as separate prompts in one session. packages/coding-agent/src/modes/print-mode.ts:660
-- [ ] CLI-091 (P1) The session is persisted (unless `--no-session`) and fully disposed (browser tabs, processes) before exit; stdout is drained so large output is never truncated. packages/coding-agent/src/modes/print-mode.ts:833
+- [x] CLI-091 (P1) The session is persisted (unless `--no-session`) and fully disposed (browser tabs, processes) before exit; stdout is drained so large output is never truncated. packages/coding-agent/src/modes/print-mode.ts:833
 - [ ] CLI-092 (P2) `--print-thoughts` also prints non-empty thinking blocks and forces reasoning summaries even when `omitThinking` is set. packages/coding-agent/src/modes/print-mode.ts:810
 - [x] CLI-093 (P2) `/compact`, `/handoff`, `/retry` and `/mcp reauth` given as positional arguments run locally (diagnostics on stderr, failure exits 1); other slash text goes to the model; stdin/`@file` text is never dispatched as a command. packages/coding-agent/src/modes/print-mode.ts:390
 - [ ] CLI-094 (P2) `/skill:<name>` in the positional prompt runs that skill (when `skills.enableSkillCommands`). packages/coding-agent/src/modes/print-mode.ts:635
@@ -167,7 +167,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 ### JSON mode
 
 - [x] CLI-106 (P1) `--mode json` first writes the session header line `{"type":"session",version,id,title?,timestamp,cwd,…}`, then one JSON line per session event; no plain text on stdout. packages/coding-agent/src/modes/print-mode.ts:275
-- [ ] CLI-107 (P1) Events use the agent/session event shapes (agent_start, turn_start/end, message_start/update/end, tool_execution_start/update/end, notice, auto_retry_*, compaction_*, …). packages/coding-agent/src/session/agent-session-events.ts:25
+- [x] CLI-107 (P1) Events use the agent/session event shapes (agent_start, turn_start/end, message_start/update/end, tool_execution_start/update/end, notice, auto_retry_*, compaction_*, …). packages/coding-agent/src/session/agent-session-events.ts:25
 - [x] CLI-108 (P1) `message_update` lines carry only `{type, assistantMessageEvent}` without `message` and `partial`; `done`/`error` carry only `type` and `reason`. packages/coding-agent/src/modes/print-mode.ts:88
 - [x] CLI-109 (P1) `providerPayload` is removed from every printed message. packages/coding-agent/src/modes/print-mode.ts:82
 - [x] CLI-110 (P1) Every stopped model loop is an `agent_end` with `isTerminal`, `yielded` and optional `awaitingAsyncWork`; `agent_pause` never appears on the wire. packages/coding-agent/src/session/loop-end-wire.ts:28
@@ -176,13 +176,13 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 ### Structured output (--output-schema)
 
-- [ ] CLI-113 (P2) `--output-schema` takes inline JSON (starts with `{`) or a file path holding JTD or JSON Schema; errors `--output-schema: cannot read <p>: …`, `invalid JSON: …`, `invalid output schema: …`, `the schema does not constrain the result.` packages/coding-agent/src/cli/output-schema.ts:19
+- [x] CLI-113 (P2) `--output-schema` takes inline JSON (starts with `{`) or a file path holding JTD or JSON Schema; errors `--output-schema: cannot read <p>: …`, `invalid JSON: …`, `invalid output schema: …`, `the schema does not constrain the result.` packages/coding-agent/src/cli/output-schema.ts:19
 - [x] CLI-114 (P2) It requires a headless run: `--output-schema requires a headless run (--print or --mode text|json).`; `--output-schema-mode` alone fails `--output-schema-mode requires --output-schema.` packages/coding-agent/src/cli/output-schema.ts:26
-- [ ] CLI-115 (P2) The `yield` tool is added (also under `--no-tools`); in text mode stdout is only `JSON.stringify(data)` of the accepted yield. packages/coding-agent/src/modes/print-mode.ts:757
-- [ ] CLI-116 (P2) A run ending without yield gets the subagent yield reminders; still none prints `Error: the run ended without a yield result.` and exits 4. packages/coding-agent/src/modes/print-mode.ts:712
-- [ ] CLI-117 (P2) Too many consecutive rejected yields stop the run: `the model submitted invalid yield results <n> times; stopped to avoid an infinite submit loop. Last yield error: …`, exit 4. packages/coding-agent/src/modes/print-mode.ts:370
-- [ ] CLI-118 (P2) A background result arriving after a yield discards it; with printWake off and work still active: `Error: the run still has background work … pass --wait-async to wait for it.`, exit 4. packages/coding-agent/src/modes/print-mode.ts:779
-- [ ] CLI-119 (P2) `--output-schema-mode strict` (default) fails a violating result; `permissive` prints it with `Warning: the result does not match --output-schema: …`. packages/coding-agent/src/modes/print-mode.ts:790
+- [x] CLI-115 (P2) The `yield` tool is added (also under `--no-tools`); in text mode stdout is only `JSON.stringify(data)` of the accepted yield. packages/coding-agent/src/modes/print-mode.ts:757
+- [x] CLI-116 (P2) A run ending without yield gets the subagent yield reminders; still none prints `Error: the run ended without a yield result.` and exits 4. packages/coding-agent/src/modes/print-mode.ts:712
+- [x] CLI-117 (P2) Too many consecutive rejected yields stop the run: `the model submitted invalid yield results <n> times; stopped to avoid an infinite submit loop. Last yield error: …`, exit 4. packages/coding-agent/src/modes/print-mode.ts:370
+- [x] CLI-118 (P2) A background result arriving after a yield discards it; with printWake off and work still active: `Error: the run still has background work … pass --wait-async to wait for it.`, exit 4. packages/coding-agent/src/modes/print-mode.ts:779
+- [x] CLI-119 (P2) `--output-schema-mode strict` (default) fails a violating result; `permissive` prints it with `Warning: the result does not match --output-schema: …`. packages/coding-agent/src/modes/print-mode.ts:790
 - [ ] CLI-120 (P3) `--output-schema` with the bare `--resume` picker or `--from-*` fails `--output-schema cannot open the session picker; <fix>.`; runs ending before any result exit 4. packages/coding-agent/src/main.ts:294
 
 ### RPC: transport and lifecycle
@@ -226,7 +226,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 ### RPC: state, model, settings
 
 - [ ] CLI-153 (P1) `get_state` returns model, thinkingLevel, configuredThinkingLevel, thinkingLevels, isStreaming, isCompacting, steering/followUp/interrupt modes, sessionFile/Id/Name, fast/slow mode fields, tokensPerSecond, planModeEnabled, todoPhases, queuedMessages, goal, loop, isSettled, hasPendingAsyncWork, advisors, modelPresets, compactionBoundaries, usageLimit, extendedContextEnabled, computerActive, dictationAvailable. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2834
-- [ ] CLI-154 (P1) `set_model {provider,modelId,thinkingLevel?,role?}` returns the Model or `Model not found: <p>/<id>` (waits for discovery when needed); nothing persisted. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3123
+- [x] CLI-154 (P1) `set_model {provider,modelId,thinkingLevel?,role?}` returns the Model or `Model not found: <p>/<id>` (waits for discovery when needed); nothing persisted. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3123
 - [ ] CLI-155 (P2) `cycle_model`, `get_available_models` (after background discovery) and `get_model_picker {query?,limit?}` → `{rows,recent,total}` with roles, thinking steps, overContext, current; `` `limit` must be a positive integer. `` packages/coding-agent/src/modes/rpc/rpc-model-picker.ts:1
 - [ ] CLI-156 (P2) `set_thinking_level` (inherit/off/minimal…max/persistent/auto), `cycle_thinking_level`, `get_available_thinking_levels` → `{levels}` with `off` first. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3160
 - [ ] CLI-157 (P2) `set_fast_mode {enabled}` → `{enabled,active}`, unsupported enable fails `Fast mode is unavailable for the current model.`; disabling always succeeds. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2903
@@ -306,7 +306,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 ### ACP: modes, config and commands
 
-- [ ] CLI-216 (P1) configOptions: `mode` (Default, Plan when `plan.enabled` and not `--no-tools`), `model` (`provider/id`), `thinking` (off if possible, auto, levels); changes push `config_option_update` and `current_mode_update`. packages/coding-agent/src/modes/acp/acp-agent.ts:2812
+- [x] CLI-216 (P1) configOptions: `mode` (Default, Plan when `plan.enabled` and not `--no-tools`), `model` (`provider/id`), `thinking` (off if possible, auto, levels); changes push `config_option_update` and `current_mode_update`. packages/coding-agent/src/modes/acp/acp-agent.ts:2812
 - [x] CLI-217 (P2) `set_config_option` errors: `Unknown ACP config option: x`, `Unsupported boolean ACP config option: x`, `Unsupported ACP mode: x`, `Unknown ACP model: x`, `Unknown ACP thinking level: x`. packages/coding-agent/src/modes/acp/acp-agent.ts:1306
 - [ ] CLI-218 (P2) `available_commands_update` is sent after session setup and on change; builtin, `/skill:<name>`, extension and file commands run from prompts; loop and goal commands are not offered. packages/coding-agent/src/modes/acp/acp-agent.ts:153
 - [ ] CLI-219 (P2) Plan mode: `propose` asks the client `Approve and execute` / `Refine plan` (elicitation), showing the plan; plan file defaults to `local://PLAN.md`; mode and pre-plan model are journaled and restored. packages/coding-agent/src/modes/acp/acp-agent.ts:3068
@@ -328,9 +328,9 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 ### Subcommands: models, login, config, setup
 
-- [ ] CLI-232 (P1) `omp models [ls|find|refresh|<provider>] [pattern]` lists and searches models: `--json`, `--kind <kind|all>` (default `chat`), `-e/--extension` (repeatable), `--no-extensions`, `--config`. packages/coding-agent/src/commands/models.ts:1
-- [ ] CLI-233 (P1) `omp login [provider]` is the terminal counterpart of `/login`; without a provider it offers a picker; an unknown id fails with `Unknown OAuth provider '<id>'. Run `omp login` to pick one.` and exit 1. packages/coding-agent/src/cli/login-cli.ts:47
-- [ ] CLI-234 (P1) `omp config [list|get|set|reset|path|init-xdg] [key] [value…]` (default `list`; remaining words are joined with a space as the value) with `--json`, `--scope global|project`, repeatable `--config`. packages/coding-agent/src/commands/config.ts:1
+- [x] CLI-232 (P1) `omp models [ls|find|refresh|<provider>] [pattern]` lists and searches models: `--json`, `--kind <kind|all>` (default `chat`), `-e/--extension` (repeatable), `--no-extensions`, `--config`. packages/coding-agent/src/commands/models.ts:1
+- [x] CLI-233 (P1) `omp login [provider]` is the terminal counterpart of `/login`; without a provider it offers a picker; an unknown id fails with `Unknown OAuth provider '<id>'. Run `omp login` to pick one.` and exit 1. packages/coding-agent/src/cli/login-cli.ts:47
+- [x] CLI-234 (P1) `omp config [list|get|set|reset|path|init-xdg] [key] [value…]` (default `list`; remaining words are joined with a space as the value) with `--json`, `--scope global|project`, repeatable `--config`. packages/coding-agent/src/commands/config.ts:1
 - [ ] CLI-235 (P1) `omp setup` with no component runs the onboarding wizard and requires a TTY (`omp setup requires an interactive TTY.`, exit 1); `omp setup python|speech` installs an optional dependency, `-c/--check` and `--json` only with a component (`setup --check/--json requires a COMPONENT (python|speech)`). packages/coding-agent/src/commands/setup.ts:1
 
 ### Subcommands: plugins, skills, agents
@@ -431,7 +431,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 ### Directories and profiles (utils)
 
-- [ ] CLI-311 (P1) The config root is `~/.omp` (name overridable with `PI_CONFIG_DIR`), the agent directory `~/.omp/agent` (override `PI_CODING_AGENT_DIR`), project config `<cwd>/.omp`; main config files are `config.yml` then `config.yaml`. packages/utils/src/dirs.ts:29
+- [x] CLI-311 (P1) The config root is `~/.omp` (name overridable with `PI_CONFIG_DIR`), the agent directory `~/.omp/agent` (override `PI_CODING_AGENT_DIR`), project config `<cwd>/.omp`; main config files are `config.yml` then `config.yaml`. packages/utils/src/dirs.ts:29
 - [ ] CLI-312 (P1) Fixed places under the config root: `logs`, `reports`, `debug`, `update`, `plugins` (with `node_modules`, `package.json`, `omp-plugins.lock.json`), `remote`, `remote-host`, `ssh-control`, `wt` (worktrees), `python-env`, `puppeteer`, `browser-relay`, `browser-profiles`, `cache/github-cache.db`, `cache/commit-inference.db`, `cache/judgment-cache.db`, `autoqa.db`. packages/utils/src/dirs.ts:807
 - [ ] CLI-313 (P2) Profiles: `--profile`/`OMP_PROFILE` (legacy `PI_PROFILE`, used only when `OMP_PROFILE` is unset) select `~/.omp/profiles/<name>` with its own `agent` dir; empty or `default` means none; names match `^[a-z0-9][a-z0-9._-]{0,63}$`, not `.`/`..`, no trailing dot, no Windows device names, else `Invalid OMP profile "<x>". Profile names must match …`. packages/utils/src/dirs.ts:80
 - [ ] CLI-314 (P2) Selecting a profile exports `OMP_PROFILE`, `PI_PROFILE` and `PI_CODING_AGENT_DIR` to children; returning to the default restores the earlier `PI_CODING_AGENT_DIR`. packages/utils/src/dirs.ts:738
@@ -511,14 +511,14 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 - [ ] CLI-365 (P1) One per-user daemon (`__omp_worker_daemon`) is started on demand by clients and hosts shared services as units of scope `global|project|session`; its directory (`OMP_DAEMON_DIR` override) holds `daemon.db`, `token`, `daemon.lock`, `handover.json`, `launch.claim`, `start-failure.json`, `units/<id>` logs and `modules/<kind>` state. packages/coding-agent/src/daemon/paths.ts:1
 - [ ] CLI-366 (P2) The control protocol is request/response `{id,op}` → `{id,ok,result|error}` with a token hello; ops `ping list describe watch open release stop detach restart mode logs wait send cancel call attach register unregister subscribe upgrade shutdown`; frames up to 16 MiB; `OMP_DAEMON_TCP=host:port` adds TCP (bad values: `… must be host:port, got …`, `… has an invalid port: …`). packages/coding-agent/src/daemon/protocol.ts:69
-- [ ] CLI-367 (P2) The daemon exits after 3 s with no connection and no unit holding it; restored units wait 15 s for clients before idle timers resume. packages/coding-agent/src/daemon/protocol.ts:35
+- [x] CLI-367 (P2) The daemon exits after 3 s with no connection and no unit holding it; restored units wait 15 s for clients before idle timers resume. packages/coding-agent/src/daemon/protocol.ts:35
 - [ ] CLI-368 (P2) Only one daemon holds the lock; a newer client build asks it to `upgrade`, re-executing in place and keeping its children; refusals are `no-exe`, `not-newer`, `busy`. packages/coding-agent/src/daemon/server.ts:600
 - [ ] CLI-369 (P2) Client limits: dial 250 ms, start 10 s, hello 10 s, request 30 s, module open 120 s, module call 5 min, reconnect backoff 50 ms to 2 s. packages/coding-agent/src/daemon/client.ts:62
 - [ ] CLI-370 (P2) A unit has state `starting|running|ready|restarting|stopping|exited|failed`, restart `no|on-failure|always`, hold `leases|persist|detached`, idle timeout with `stop|flush-stop`, and readiness by log regex and/or TCP port with a timeout. packages/coding-agent/src/daemon/daemon-types.ts:1
 - [ ] CLI-371 (P2) Daemon modules: agents, blob, disasm, infer, judgment, lsp, mcp, mutex, perf, predict, provider-slots, session-leases, speech, transcripts, each a versioned kind serving clients over tunnels or calls. packages/coding-agent/src/daemon/modules/index.ts:1
 - [ ] CLI-372 (P2) Supervised background processes started by the agent run as daemon units, visible to `omp ps` and `/ps` across sessions, with logs, stop signals, send-input and PTY support. packages/coding-agent/src/launch/services.ts:1
-- [ ] CLI-373 (P3) A daemon that fails to start is remembered and retried with growing delays from 5 s. packages/coding-agent/src/daemon/start-failure.ts:1
-- [ ] CLI-374 (P3) Captured process output is rendered through a terminal line model (carriage returns, cursor moves, escapes) before it is shown or matched. packages/coding-agent/src/launch/terminal-output.ts:1
+- [x] CLI-373 (P3) A daemon that fails to start is remembered and retried with growing delays from 5 s. packages/coding-agent/src/daemon/start-failure.ts:1
+- [x] CLI-374 (P3) Captured process output is rendered through a terminal line model (carriage returns, cursor moves, escapes) before it is shown or matched. packages/coding-agent/src/launch/terminal-output.ts:1
 
 ### SDK: createAgentSession
 
@@ -537,8 +537,8 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 ### Exit codes and signals
 
-- [ ] CLI-387 (P1) Exit 0 is success; 1 is a runtime failure (provider error, failed command, unexpected error `Error: <message>`). packages/coding-agent/src/cli.ts:600
-- [ ] CLI-388 (P1) Exit 2 is a usage error: unknown or invalid flag, bad command usage, or interactive mode without a TTY (`Error: interactive mode requires a terminal, but stdin is not a TTY.` plus `Pass a prompt (`omp -p "…"`), pipe one on stdin, or use `--mode rpc`.`). packages/coding-agent/src/main.ts:355
+- [x] CLI-387 (P1) Exit 0 is success; 1 is a runtime failure (provider error, failed command, unexpected error `Error: <message>`). packages/coding-agent/src/cli.ts:600
+- [x] CLI-388 (P1) Exit 2 is a usage error: unknown or invalid flag, bad command usage, or interactive mode without a TTY (`Error: interactive mode requires a terminal, but stdin is not a TTY.` plus `Pass a prompt (`omp -p "…"`), pipe one on stdin, or use `--mode rpc`.`). packages/coding-agent/src/main.ts:355
 - [ ] CLI-389 (P1) SIGINT runs cleanup and exits 130, SIGTERM exits 143 printing `[Stopped by SIGTERM]`, SIGHUP exits 129 printing `[Stopped by SIGHUP]`; long-running services (broker, gateway, daemon) exit 0 on SIGINT/SIGTERM. packages/utils/src/postmortem.ts:820
 - [ ] CLI-390 (P2) Print mode exits 3 when the cost cap stops the run; an `--output-schema` run that ends without a result exits 4. packages/coding-agent/src/modes/print-mode.ts:88
 - [ ] CLI-391 (P2) After a fatal error, SIGTERM or SIGHUP the program prints a ready-to-run resume command for the interrupted session. packages/utils/src/postmortem.ts:145
@@ -549,8 +549,8 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 ### Environment variables
 
 - [ ] CLI-395 (P1) Model roles `smol`, `slow`, `plan` can be overridden per run with `PI_SMOL_MODEL`, `PI_SLOW_MODEL`, `PI_PLAN_MODEL` (CLI flags win). docs/environment-variables.md:525
-- [ ] CLI-396 (P1) Provider keys and tokens are read from the documented variables (`ANTHROPIC_API_KEY`, `ANTHROPIC_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` and the other provider names in section 1), after stored credentials per the auth order. docs/environment-variables.md:33
-- [ ] CLI-397 (P1) Commands run for a session get `PI_SESSION_ID`, `PI_SESSION_FILE` (empty when not persisted) and, for bash calls, `PI_TOOL_CALL_ID`. docs/environment-variables.md:680
+- [x] CLI-396 (P1) Provider keys and tokens are read from the documented variables (`ANTHROPIC_API_KEY`, `ANTHROPIC_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` and the other provider names in section 1), after stored credentials per the auth order. docs/environment-variables.md:33
+- [x] CLI-397 (P1) Commands run for a session get `PI_SESSION_ID`, `PI_SESSION_FILE` (empty when not persisted) and, for bash calls, `PI_TOOL_CALL_ID`. docs/environment-variables.md:680
 - [ ] CLI-398 (P2) `PI_CODING_AGENT_SESSION_DIR` sets the initial session directory; `PI_CONFIG_FILES` is a `:`-separated list of settings overlays loaded before `--config`. docs/environment-variables.md:639
 - [ ] CLI-399 (P2) `PI_NO_TITLE` disables automatic titles; `OMP_SKIP_SETUP` (not `0|false|no`) skips setup scenes; `PI_RPC_EMIT_TITLE` enables title events in RPC. docs/environment-variables.md:525
 - [ ] CLI-400 (P2) `PI_PY`/`PI_JS` override the eval languages; `PI_PYTHON_SKIP_CHECK`, `PI_PYTHON_IPC_TRACE`, `VIRTUAL_ENV`, `CONDA_PREFIX` steer the Python kernel. docs/environment-variables.md:508

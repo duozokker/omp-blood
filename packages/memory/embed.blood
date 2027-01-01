@@ -1,0 +1,270 @@
+/// Embeddings from a server with OpenAI's `/embeddings` address: of a question before recall, and of stored memories beside the
+/// conversation. Without one, or when it fails, recall goes by words alone.
+///
+/// Models that run on this machine (`BAAI/bge-base-en-v1.5`, the default, and `intfloat/multilingual-e5-large`) need ONNX, which Blood
+/// does not have: with them nothing is embedded, and `/memory diagnose` says so.
+namespace omp.memory
+
+/// Who embeds, and how.
+priv struct Embedder { url: str, key: str, model: str, typed: bool, floor: f64, longest: u64, batch: u64 }
+
+priv enum Embedded { Vector(Vec<f64>), Refused }
+
+/// An answer that may be about one text only: its status, its words, and whether a text was too long.
+priv struct Rejection { status: u64, detail: str, oversize: bool }
+
+priv enum Batch { Rows(Vec<Embedded>), Rejected(Rejection), Failed }
+
+priv const PROBE: str = "mnemopi embedding probe"
+priv const TOO_LONG: str = r"(?i)\binput\b.*\btoo (?:large|long)\b|exceeds the available context|context length|less than \d+ tokens"
+priv const SHORTEST: u64 = 256
+priv const REBUILD: u64 = 128
+
+priv fn env_of(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn first_word(all: Vec<str>) -> str {
+    for s in all { if !s.is_empty() { return s.clone() } }
+    ""
+}
+
+priv fn is_openrouter(url: str) -> bool { finds(r"(?i)^[a-z]+://(?:[^/?#]*@)?(?:[a-z0-9-]+\.)*openrouter\.ai(?:[:/?#]|\z)", url) }
+
+/// The model `mnemopi.embeddingModel` names, else the one of `mnemopi.embeddingVariant`.
+priv fn embedding_model() -> str needs { omp.core.Settings } {
+    let named = omp.core.setting_text("mnemopi.embeddingModel", "").trim().clone()
+    if !named.is_empty() { return named }
+    if omp.core.setting_text("mnemopi.embeddingVariant", "en") == "multilingual" { "intfloat/multilingual-e5-large" } else { "BAAI/bge-base-en-v1.5" }
+}
+
+/// None when embeddings are off, the model would have to run on this machine, or OpenRouter has no key.
+priv fn embedder() -> Option<Embedder> needs { omp.core.Settings, std.sys.Env } {
+    if omp.core.setting_flag("mnemopi.noEmbeddings", false) || omp.core.setting_flag("models.offline", false) { return .None }
+    let model = embedding_model()
+    let set = first_word([omp.core.setting_text("mnemopi.embeddingApiUrl", ""), env_of("MNEMOPI_EMBEDDING_API_URL"), env_of("OPENROUTER_BASE_URL")])
+    let own_server = !set.is_empty() && !is_openrouter(set)
+    if !own_server && !model.starts_with("openai/") && !model.contains("text-embedding") && !is_on(env_of("MNEMOPI_EMBEDDINGS_VIA_API")) { return .None }
+    let named = omp.core.setting_text("mnemopi.embeddingApiKey", "")
+    // A key setting may name an environment variable.
+    let key = first_word([env_of(named), named, env_of("MNEMOPI_EMBEDDING_API_KEY"), env_of("OPENROUTER_API_KEY"), env_of("OPENAI_API_KEY")])
+    if !own_server && key.is_empty() { return .None }
+    let floor = match omp.core.Settings.value("mnemopi.denseMinCosine") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    .Some(Embedder {
+        url: swap(if set.is_empty() { "https://openrouter.ai/api/v1" } else { set }, "/+$$", ""), key, model
+        typed: omp.core.setting_flag("mnemopi.embeddingInputType", false)
+        floor: if floor > 1.0 { 1.0 } else if floor > 0.0 { floor } else { usual_floor(model) }
+        longest: std.num.parse_u64(env_of("MNEMOPI_EMBEDDING_MAX_INPUT_CHARS")) ?? 8192, batch: at_least_one(std.num.parse_u64(env_of("MNEMOPI_EMBEDDING_BATCH_SIZE")) ?? 64)
+    })
+}
+
+priv fn is_on(value: str) -> bool { ["1", "true", "yes", "on"].any({ x => x == std.text.lower(value.trim()) }) }
+
+priv fn at_least_one(n: u64) -> u64 { if n == 0 { 64 } else { n } }
+
+/// Qwen3 and Harrier give relevant memories lower likenesses than others do.
+priv fn usual_floor(model: str) -> f64 { if finds("(?i)qwen3|harrier", model) { 0.5 } else { 0.65 } }
+
+/// The question with its embedding, when somebody can make one within ten seconds.
+priv fn ask_with_vector(query: str, top: u64) -> Ask needs { omp.core.Settings, Desk, http.Client, std.sys.Env, std.sys.Clock } {
+    let plain = Ask { query: query.clone(), top }
+    let .Some(e) = embedder() else { return plain }
+    if query.trim().is_empty() { return plain }
+    let text = clipped("${omp.core.setting_text("mnemopi.embeddingQueryPrefix", "")}$query", e.longest)
+    match embed_batch(e, [text], "query", 10000) {
+        .Rows(r) => if r[0] is .Vector(v) { return Ask { query: query.clone(), top, vector: v.clone(), model: e.model.clone(), floor: e.floor } },
+        .Rejected(r) => tell_failure(e, r.status, r.detail),
+        .Failed => (),
+    }
+    plain
+}
+
+/// One row for each text, or nothing when the server does not embed at all.
+priv fn embed_all(e: Embedder, texts: Vec<str>) -> Option<Vec<Embedded>> needs { Desk, http.Client, std.sys.Clock } {
+    let out: Vec<Embedded> = []
+    let from: u64 = 0
+    while from < texts.len() {
+        let to = if from + e.batch < texts.len() { from + e.batch } else { texts.len() }
+        let part: Vec<str> = []
+        for i in from..to { part.push(if e.longest == 0 { texts[i].clone() } else { clipped(texts[i], e.longest) }) }
+        out.append_cloned(embed_fitted(e, part, false)?)
+        from = to
+    }
+    .Some(out)
+}
+
+/// Finds the texts a server does not take by halving, so that the others are embedded. A text that is too long is cut until it fits.
+/// A refusal for another reason is first checked with a harmless text: if that is refused too, the server or the model is wrong.
+priv fn embed_fitted(e: Embedder, texts: Vec<str>, answers: bool) -> Option<Vec<Embedded>> needs { Desk, http.Client, std.sys.Clock } {
+    let bad = match embed_batch(e, texts, "passage", 0) {
+        .Rows(r) => return .Some(r),
+        .Failed => return .None,
+        .Rejected(r) => r,
+    }
+    if !bad.oversize && !answers {
+        match embed_batch(e, [PROBE], "passage", 0) {
+            .Rows(_) => (),
+            .Failed => return .None,
+            .Rejected(_) => { tell_failure(e, bad.status, bad.detail); return .None },
+        }
+    }
+    let known = answers || !bad.oversize
+    if texts.len() > 1 {
+        let out = embed_fitted(e, texts.slice(0, texts.len() / 2), known)?
+        out.append_cloned(embed_fitted(e, texts.slice(texts.len() / 2, texts.len()), known)?)
+        return .Some(out)
+    }
+    let half = omp.util.utf16_len(texts[0]) / 2
+    if bad.oversize && half >= SHORTEST { return embed_fitted(e, [clipped(texts[0], half)], known) }
+    .Some([.Refused])
+}
+
+/// One request, sent up to three times when the server is busy. With `wait_ms` it is sent once and has that long.
+priv fn embed_batch(e: Embedder, texts: Vec<str>, role: str, wait_ms: u64) -> Batch needs { Desk, http.Client, std.sys.Clock } {
+    let chars: u64 = 0
+    for t in texts { chars += omp.util.utf16_len(t) }
+    let wait = if wait_ms > 0 { wait_ms } else { 30000 + chars / 4 }
+    let b = omp.core.Obj.new()
+    b.text("model", e.model)
+    b.list("input", texts.map({ t => std.json.Value.Str(t.clone()) }))
+    if e.typed { b.text("input_type", role) }
+    let body = b.done().encode()
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let r = http.ClientRequest.new(.Post, "${without_login(e.url)}/embeddings").with_timeout(http.ClientTimeout { headers_ms: wait, total_ms: wait, idle_ms: wait }).with_text_body(body)
+        r = r.with_header("Content-Type", "application/json") ?? return .Failed
+        if e.key.is_empty() {
+            if login_in(e.url) is .Some(l) { r = r.with_header("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str(l).view_of(), .Standard)}") ?? return .Failed }
+        } else {
+            r = r.with_header("Authorization", "Bearer ${e.key}") ?? {
+                tell_failure(e, 0, "the API key has characters HTTP does not allow")
+                return .Failed
+            }
+        }
+        let (status, text) = match move (try http.Client.execute(r)) {
+            .Ok(a) => (a.status.to_u64(), a.text() ?? ""),
+            .Err(x) => (0u64, x.describe()),
+        }
+        if status / 100 == 2 {
+            let rows = omp.core.items_at(std.json.Value.parse(text) ?? .Null, "data").map({ d => vector_in(omp.core.at(d, "embedding") ?? .Null) })
+            // A list that is too short or too long would put vectors beside the wrong memories.
+            if rows.len() == texts.len() && !rows.any({ v => v.is_empty() }) { return .Rows(rows.map({ v => Embedded.Vector(v.clone()) })) }
+            tell_failure(e, 0, "the response did not carry one embedding per input")
+            return .Failed
+        }
+        let oversize = finds(TOO_LONG, text)
+        if oversize || status == 400 || status == 422 { return .Rejected(Rejection { status, detail: text, oversize }) }
+        if wait_ms == 0 && tries < 3 && (status == 0 || status == 408 || status == 429 || status >= 500) {
+            std.sys.Clock.sleep(std.time.millis(1000 * tries.to_i64()))
+            continue
+        }
+        tell_failure(e, status, text)
+        return .Failed
+    }
+}
+
+/// Numbers as a 32-bit float holds them, like upstream's files.
+priv fn vector_in(v: std.json.Value) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if v is .List { items } { for i in 0..items.len() { out.push((items[i].as_f64() ?? return []).to_f32().to_f64()) } }
+    out
+}
+
+priv fn vector_json(v: Vec<f64>) -> str { "[${std.text.join(v.map({ x => omp.util.js_number(x) }), ",")}]" }
+
+/// Once for each server, model and status; [[settle]] passes it on.
+priv fn tell_failure(e: Embedder, status: u64, message: str) needs { Desk } {
+    let key = "${e.url}\n${e.model}\n${if status == 0 { message.clone() } else { "$status" }}"
+    let from = if status == 0 { "" } else { "HTTP $status from " }
+    let said = in_notice(redact(message))
+    let text = "Memory embeddings failed ($from${in_notice(address_for_notice(e.url))}, model ${in_notice(e.model)}); recall falls back to keyword search: ${if said.is_empty() { "no response body" } else { said }}"
+    change({ mut h => if !h.told.contains(key) {
+        h.told.push(key.clone())
+        h.warnings.push(text.clone())
+    } })
+}
+
+priv fn address_for_notice(url: str) -> str { without_login(swap(url, r"[?#].*\z", "")) }
+
+/// Blood's HTTP client refuses an address with a name and password; they travel as a header.
+priv fn without_login(url: str) -> str { swap(url, r"(?<=://)[^/?#]*@", "") }
+
+/// The `name:password` of an address.
+priv fn login_in(url: str) -> Option<str> {
+    let bare = without_login(url)
+    if bare.len() == url.len() { return .None }
+    let from = (url.find("://") ?? return .None) + 3
+    .Some(url[from..from + url.len() - bare.len() - 1].clone())
+}
+
+priv struct Unembedded { id: str, text: str }
+
+/// Embeds what a bank holds without an embedding of this model. After a change of the model the old ones stay until every memory has
+/// a new one.
+priv fn embed_bank(bank: Bank, e: Embedder) needs { Desk, http.Client, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !exists(bank) { return }
+    let (stale, items) = with_bank(bank, { mut db =>
+        let stale = !rows(mut db, "SELECT 1 FROM memory_embeddings WHERE model IS NULL OR model != ? LIMIT 1", [text(e.model)])?.is_empty()
+        (stale, unembedded(mut db, e.model, stale)?)
+    })?
+    if stale {
+        // The new server has to answer before every memory is sent there.
+        let first = embed_fitted(e, [PROBE], true) ?? return
+        if first[0] is .Refused { return }
+    }
+    let done: Vec<(Unembedded, Embedded)> = []
+    let from: u64 = 0
+    while from < items.len() {
+        let to = if from + REBUILD < items.len() { from + REBUILD } else { items.len() }
+        let part = items.slice(from, to)
+        let found = embed_all(e, part.map({ i => i.text.clone() })) ?? return
+        for i in 0..part.len() { done.push((part[i].clone(), found[i].clone())) }
+        if !stale {
+            save_vectors(bank, e.model, done, false)?
+            done = []
+        }
+        from = to
+    }
+    if stale { save_vectors(bank, e.model, done, true)? }
+}
+
+priv fn unembedded(mut db: bsqlite.Database, model: str, all: bool) -> Vec<Unembedded> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let refused: Vec<(str, str)> = []
+    let has: Vec<str> = []
+    if !all {
+        for r in rows(mut db, "SELECT memory_id, content_digest FROM embedding_refusals WHERE model = ?", [text(model)])? { refused.push((omp.session.text_col(r, 0), omp.session.text_col(r, 1))) }
+        for r in rows(mut db, "SELECT memory_id FROM memory_embeddings WHERE model = ? AND memory_id IS NOT NULL", [text(model)])? { has.push(omp.session.text_col(r, 0)) }
+        has.sort_by { a, b => a.cmp(b) }
+    }
+    let out: Vec<Unembedded> = []
+    for (table, column) in [("working_memory", "COALESCE(embed_text, content)"), ("episodic_memory", "content")] {
+        for r in rows(mut db, "SELECT id, $column FROM $table WHERE superseded_by IS NULL AND typeof(id) = 'text' AND typeof($column) = 'text'", [])? {
+            let u = Unembedded { id: omp.session.text_col(r, 0), text: omp.session.text_col(r, 1) }
+            if u.text.trim().is_empty() || (try has.binary_search(u.id)) is .Ok(_) || refused.any({ x => x.0 == u.id && x.1 == digest_of(u.text) }) { continue }
+            out.push(u)
+        }
+    }
+    out
+}
+
+priv fn digest_of(text: str) -> str { base36(omp.session.bun_hash(text)) }
+
+/// Writes the vectors of memories whose text is still the one that was embedded.
+priv fn save_vectors(bank: Bank, model: str, done: Vec<(Unembedded, Embedded)>, replace: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_bank(bank, { mut db => omp.session.in_write(mut db, { mut d =>
+        if replace {
+            run(mut d, "DELETE FROM memory_embeddings WHERE model IS NULL OR model != ?", [text(model)])?
+            run(mut d, "DELETE FROM embedding_refusals WHERE model != ?", [text(model)])?
+            run(mut d, "UPDATE episodic_memory SET binary_vector = NULL", [])?
+        }
+        for (u, row) in done {
+            match row {
+                .Refused => run(mut d, "INSERT OR REPLACE INTO embedding_refusals(memory_id, model, content_digest) VALUES (?, ?, ?)", [text(u.id), text(model), text(digest_of(u.text))])?,
+                .Vector(v) => {
+                    let live = !rows(mut d, "SELECT 1 FROM working_memory WHERE id = ? AND superseded_by IS NULL AND COALESCE(embed_text, content) = ?", [text(u.id), text(u.text)])?.is_empty()
+                        || !rows(mut d, "SELECT 1 FROM episodic_memory WHERE id = ? AND superseded_by IS NULL AND content = ?", [text(u.id), text(u.text)])?.is_empty()
+                    if live { run(mut d, "INSERT OR REPLACE INTO memory_embeddings(memory_id, embedding_json, model) VALUES (?, ?, ?)", [text(u.id), text(vector_json(v)), text(model)])? }
+                },
+            }
+        }
+    })? })?
+}

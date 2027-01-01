@@ -1,0 +1,341 @@
+/// The `ast_edit` tool: replaces code that has the shape of a pattern. It only proposes; `resolve` applies and `reject` discards.
+namespace omp.files
+
+const STAGED_NOTICE: str = "Staged as a proposal — files NOT modified yet. To apply: `resolve <one-sentence reason>`. To discard: `reject <one-sentence reason>`."
+
+/// Patterns with their replacements, in the order of the patterns, and where they count.
+pub struct CodeRewrite { rules: Vec<(str, str)>, scope: GrepScope }
+
+/// A rewrite that was shown and waits for an answer.
+pub struct StagedEdit {
+    label: str
+    rewrite: CodeRewrite
+    /// What the proposal showed: replacements per file, and in all.
+    counts: Vec<(str, u64)>
+    total: u64
+}
+
+priv struct CodeChange { start: u64, end: u64, line: u64, column: u64, before: str, after: str }
+
+priv struct Rewritten { path: str, name: str, changes: Vec<CodeChange>, text: str }
+
+priv struct RewriteResult { files: Vec<Rewritten> = [], searched: u64 = 0, limited: bool = false, issues: Vec<str> = [], missing: Vec<str> = [] }
+
+priv fn RewriteResult.total(r: RewriteResult) -> u64 {
+    let n: u64 = 0
+    for f in r.files { n += f.changes.len() }
+    n
+}
+
+/// Replacements per file; a file that several paths cover counts once.
+priv fn RewriteResult.counts(r: RewriteResult) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for f in r.files {
+        let known = false
+        for i in 0..out.len() { if out[i].0 == f.name { out[i].1 += f.changes.len(); known = true } }
+        if !known { out.push((f.name.clone(), f.changes.len())) }
+    }
+    out
+}
+
+/// Runs `ast_edit`.
+pub fn ast_edit_files(args: std.json.Value, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front, omp.core.Settings, FileState, Addresses } {
+    match (try ast_edit_result(args, ctx)) { .Ok(r) => r, .Err(e) => omp.core.ToolResult.error(e.message) }
+}
+
+priv fn rewrite_rules(args: std.json.Value) -> Vec<(str, str)> fails { ToolFault } {
+    let out: Vec<(str, str)> = []
+    let ops = omp.core.items_at(args, "ops")
+    if ops.is_empty() { fail fault("`ops` must include at least one op entry") }
+    for i in 0..ops.len() {
+        let pat = omp.core.text_at(ops[i], "pat") ?? return fail fault("ops[$i].pat must be a string (was missing)")
+        let new = omp.core.text_at(ops[i], "out") ?? return fail fault("ops[$i].out must be a string (was missing)")
+        if pat.is_empty() { fail fault("`ops[$i].pat` must be a non-empty pattern") }
+        out.push((pat, new))
+    }
+    for i in 0..out.len() { for k in 0..i { if out[i].0 == out[k].0 { fail fault("Duplicate rewrite pattern: ${out[i].0}") } } }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// All replacements in one file, in the order of the rules. `None` when two of them overlap.
+priv fn changes_in(s: omp.syntax.Syntax, text: str, rules: Vec<(omp.syntax.CodePattern, str)>) -> Option<Vec<CodeChange>> {
+    let out: Vec<CodeChange> = []
+    let seen: Set<str> = Set.new()
+    for (pattern, template) in rules {
+        for m in pattern.find(s, text) {
+            let n = s.nodes[m.node.to_u64()]
+            let after = m.filled(template, s, text)
+            let key = "${n.start} ${n.end} $after"
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            let (start, end) = (n.start.to_u64(), n.end.to_u64())
+            let line_start = if std.bytes.rfind_byte(text[0..start], '\n') is .Some(i) { i + 1 } else { 0 }
+            out.push(CodeChange { start, end, line: n.start_point.row.to_u64() + 1, column: std.text.char_count(text[line_start..start]) + 1, before: text[start..end].clone(), after })
+        }
+    }
+    let order = in_place(out)
+    for i in 1..order.len() { if order[i].start < order[i - 1].end { return .None } }
+    .Some(out)
+}
+
+priv fn in_place(changes: Vec<CodeChange>) -> Vec<CodeChange> {
+    let out = changes.clone()
+    out.sort_by { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+    out
+}
+
+priv fn with_changes(text: str, changes: Vec<CodeChange>) -> str {
+    let out = ""
+    let from: u64 = 0
+    for c in in_place(changes) {
+        out.push(text[from..c.start])
+        out.push(c.after)
+        from = c.end
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+priv fn files_at_most() -> u64 needs { std.sys.Env } {
+    let n = (try std.num.parse_u64(std.sys.Env.var("PI_MAX_AST_FILES") ?? "")).ok() ?? 0
+    if n == 0 { 1000 } else { n }
+}
+
+priv fn rewrite_target(t: Target, r: CodeRewrite, ctx: omp.core.ToolContext) -> RewriteResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front } fails { ToolFault } {
+    let all = code_files(t, .None, r.scope.excluded, ctx.cwd)?
+    if all.files.is_empty() && all.missing.is_empty() { fail fault("ast_edit found no supported source files for the given path/glob") }
+    let out = RewriteResult { searched: all.files.len(), missing: all.missing.clone() }
+    let patterns: Vec<str> = []
+    for (p, _) in r.rules { patterns.push(p.clone()) }
+    let most = files_at_most()
+    let languages = code_rules(patterns, all.languages, mut out.issues)
+    // A pattern that is no code in any language is a mistake; one that is none in some only skips their files.
+    let useless: Vec<bool> = []
+    for i in 0..patterns.len() {
+        let bad = !languages.is_empty() && languages.all({ l => l.patterns[i] is .Err(_) })
+        useless.push(bad)
+        if !bad { continue }
+        for l in languages {
+            if l.patterns[i] is .Err(why) { out.issues.push(if languages.len() > 1 { "${patterns[i]} (${l.language}): $why" } else { "${patterns[i]}: $why" }) }
+        }
+    }
+    out.issues.sort()
+    for f in all.files {
+        for l in languages {
+            if l.language != f.language { continue }
+            let rules: Vec<(omp.syntax.CodePattern, str)> = []
+            for i in 0..patterns.len() {
+                if useless[i] { continue }
+                match l.patterns[i] { .Ok(p) => rules.push((p.clone(), r.rules[i].1.clone())), .Err(why) => out.issues.push("${patterns[i]}: ${f.shown}: $why") }
+            }
+            if rules.is_empty() { continue }
+            let text = match code_text(f) { .Ok(x) => x, .Err(why) => { out.issues.push("${f.shown}: $why"); continue } }
+            let s = l.grammar.parse(text) ?? continue
+            if s.has_errors() {
+                out.issues.push(parse_issue(f.shown))
+                continue
+            }
+            let changes = changes_in(s, text, rules) ?? return fail fault("${f.shown}: overlapping replacements detected; refine pattern to avoid ambiguous edits")
+            if changes.is_empty() { continue }
+            if out.files.len() >= most {
+                out.limited = true
+                return out
+            }
+            out.files.push(Rewritten { path: f.path.clone(), name: located_name(f.path, r.scope.located, ctx.cwd), text: with_changes(text, changes), changes })
+        }
+    }
+    out
+}
+
+/// Finds all replacements, and writes them when told to. Nothing is written when any target fails.
+priv fn rewrite_all(r: CodeRewrite, write: bool, ctx: omp.core.ToolContext) -> RewriteResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front, FileState } fails { ToolFault } {
+    if write && r.scope.several { for t in r.scope.targets { let _ = rewrite_target(t, r, ctx)? } }
+    let out = RewriteResult {}
+    for t in r.scope.targets {
+        let one = rewrite_target(t, r, ctx)?
+        if write {
+            for f in one.files {
+                let was = snapshot_for(f.path, ctx.session_id)
+                if (try std.sys.Fs.write(f.path, std.bytes.of_str(f.text))) is .Err(e) { fail fault("Failed to write ${f.path}: ${os_words(e.kind, "open", f.path)}") }
+                remember_write(was, .Some(f.text.clone()), "ast_edit", ctx.session_id)
+            }
+        }
+        out.searched += one.searched
+        out.limited = out.limited || one.limited
+        for m in one.missing { if !out.missing.contains(m) { out.missing.push(m.clone()) } }
+        out.issues.append_move(one.issues.clone())
+        out.files.append_move(one.files.clone())
+    }
+    out
+}
+
+priv fn plural(n: u64, word: str) -> str { "$n $word${if n == 1 { "" } else { "s" }}" }
+
+/// The details both the proposal and its result have; a proposal also says where it looked.
+priv fn rewrite_details(r: RewriteResult, applied: bool, scope: GrepScope, ctx: omp.core.ToolContext) -> omp.core.Obj {
+    let counts = r.counts()
+    let (issues, total) = capped_issues(r.issues)
+    let o = omp.core.Obj.new()
+    o.uint("totalReplacements", r.total())
+    o.uint("filesTouched", counts.len())
+    o.uint("filesSearched", r.searched)
+    o.flag("applied", applied)
+    o.flag("limitReached", r.limited)
+    put_issues(mut o, issues, total)
+    o.text("scopePath", scope.shown)
+    if !applied {
+        o.text("searchPath", scope.base)
+        o.text("cwd", ctx.cwd)
+    }
+    let names: Vec<str> = []
+    let each: Vec<std.json.Value> = []
+    for (name, n) in counts {
+        names.push(name.clone())
+        each.push(path_count(name, n))
+    }
+    o.list("files", omp.core.texts(names))
+    o.list("fileReplacements", move each)
+    o
+}
+
+/// Records what a file holds now; the model knows it as if it had read it.
+priv fn whole_tag(path: str, ctx: omp.core.ToolContext) -> Option<str> needs { std.sys.Fs, FileState } {
+    let text = (try std.text.from_utf8((try std.sys.Fs.read(path)).ok() ?? return .None)).ok() ?? return .None
+    let tag = ""
+    FileState.with(ctx.session_id) { mut s => tag = s.snapshots.record(path, normalize_text(text), .None) }
+    .Some(tag)
+}
+
+priv fn short_line(text: str) -> str { omp.util.utf16_prefix(text[0..std.bytes.find_byte(text, 0, text.len(), '\n')], 120).clone() }
+
+priv fn changes_part(name: str, r: RewriteResult, tag: Option<str>) -> FilePart {
+    let p = FilePart { path: "", shown: name.clone(), count: 0, more: false, tag: tag.clone() }
+    let width: u64 = 0
+    for f in r.files { if f.name == name { for c in f.changes { width = std.num.max(width, "${c.line}".len()) } } }
+    for f in r.files {
+        if f.name != name { continue }
+        for c in f.changes {
+            let (before, after) = (short_line(c.before), short_line(c.after))
+            let place = if p.tag is .Some(_) { "${c.line}:" } else { "${c.line}:${c.column} " }
+            p.model.push("-$place$before")
+            p.model.push("+$place$after")
+            p.display.push(frame_row("-", c.line, width, before))
+            p.display.push(frame_row("+", c.line, width, after))
+            p.count += 1
+        }
+    }
+    p.note = " (${plural(p.count, "replacement")})"
+    p
+}
+
+priv fn ast_edit_result(args: std.json.Value, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front, omp.core.Settings, FileState, Addresses } fails { ToolFault } {
+    let rules = rewrite_rules(args)?
+    let paths: Vec<str> = []
+    for p in omp.core.items_at(args, "paths") { paths.push(p.as_str() ?? return fail fault("paths must be a list of strings")) }
+    if paths.is_empty() { fail fault("`paths` must include at least one path") }
+    let rewrite = CodeRewrite { rules, scope: grep_scope(list_entries(paths, ctx.cwd), .Rewrite, ctx)? }
+    let found = rewrite_all(rewrite, false, ctx)?
+    let (issues, issue_count) = capped_issues(found.issues)
+    let details = rewrite_details(found, false, rewrite.scope, ctx)
+    let total = found.total()
+    if total == 0 {
+        let lines: Vec<str> = ["No replacements made"]
+        if !issues.is_empty() { lines.push(issues_text(issues, issue_count)) }
+        if !found.missing.is_empty() { lines.push(missing_note(found.missing)) }
+        return finish_result([omp.core.Block.text(std.text.join(lines, "\n"))], move details, OutputMeta {}, local_root(ctx))
+    }
+    let hash = page_options(ctx).hash_lines
+    let counts = found.counts()
+    let parts: Vec<FilePart> = []
+    for (name, _) in counts {
+        let tag: Option<str> = .None
+        if hash { for f in found.files { if f.name == name && tag is .None { tag = whole_tag(f.path, ctx) } } }
+        parts.push(changes_part(name, found, tag))
+    }
+    let (model, display, _) = if rewrite.scope.grouped { grouped_parts(parts) } else { parts[0].alone() }
+    let lines: Vec<str> = [STAGED_NOTICE.clone(), ""]
+    lines.append_move(model)
+    if found.limited {
+        lines.push("")
+        lines.push("Limit reached; narrow paths.")
+    }
+    if !issues.is_empty() {
+        lines.push("")
+        lines.push(issues_text(issues, issue_count))
+    }
+    if !found.missing.is_empty() {
+        lines.push("")
+        lines.push(missing_note(found.missing))
+    }
+    details.text("displayContent", std.text.join(display, "\n"))
+    let staged = StagedEdit { label: "AST Edit: ${plural(total, "replacement")} in ${plural(counts.len(), "file")}", rewrite, counts, total }
+    FileState.with(ctx.session_id) { mut s => s.staged.push(staged.clone()) }
+    finish_result([omp.core.Block.text(std.text.join(lines, "\n"))], move details, OutputMeta {}, local_root(ctx))
+}
+
+/// Applies or discards the proposal made last: `resolve` and `reject`.
+pub fn settle(apply: bool, args: std.json.Value, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front, omp.core.Settings, FileState } {
+    let reason = (omp.core.text_at(args, "reason") ?? return omp.core.ToolResult.error("reason must be a string (was missing)")).trim()
+    let waiting: Option<StagedEdit> = .None
+    // Taken off first, so that two answers at once cannot both apply it.
+    FileState.with(ctx.session_id) { mut s =>
+        if !s.staged.is_empty() {
+            waiting = .Some(s.staged[s.staged.len() - 1].clone())
+            s.staged.truncate(s.staged.len() - 1)
+        }
+    }
+    let details = omp.core.Obj.new()
+    details.text("action", if apply { "apply" } else { "discard" })
+    details.text("reason", reason)
+    let staged = waiting ?? {
+        if apply { return omp.core.ToolResult.error("No pending action to apply — `resolve` is only valid while a staged preview is pending.") }
+        return omp.core.ToolResult { content: [omp.core.Block.text("Nothing to reject; no pending action remains.")], details: .Some(omp.core.Obj.done(move details)) }
+    }
+    details.text("sourceToolName", "ast_edit")
+    details.text("label", staged.label)
+    if !apply { return omp.core.ToolResult { content: [omp.core.Block.text("Discarded: ${staged.label}. Reason: $reason")], details: .Some(omp.core.Obj.done(move details)) } }
+    match (try applied(staged, ctx)) {
+        .Ok(r) => {
+            if r.details is .Some(d) { details.put("sourceResultDetails", d.clone()) }
+            omp.core.ToolResult { content: r.content.clone(), details: .Some(omp.core.Obj.done(move details)), is_error: r.is_error }
+        }
+        .Err(e) => {
+            // It stays, to be discarded or tried again.
+            FileState.with(ctx.session_id) { mut s => s.staged.push(staged.clone()) }
+            omp.core.ToolResult.error("Apply failed: ${e.message}")
+        }
+    }
+}
+
+/// Writes the replacements as the files are now, and says so when that is not what was shown.
+priv fn applied(staged: StagedEdit, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front, omp.core.Settings, FileState } fails { ToolFault } {
+    if ctx.planning { for f in rewrite_all(staged.rewrite, false, ctx)?.files { refuse_planned(f.path, ctx)? } }
+    let done = rewrite_all(staged.rewrite, true, ctx)?
+    let counts = done.counts()
+    let total = done.total()
+    let same = total == staged.total && counts.len() == staged.counts.len() && counts.all({ c => staged.counts.any({ x => x.0 == c.0 && x.1 == c.1 }) })
+    let (shown, files) = (plural(staged.total, "replacement"), plural(staged.counts.len(), "file"))
+    let lines: Vec<str> = [if same { "Applied $shown in $files." } else if total == 0 {
+        "Preview is stale / no longer matches; no replacements were applied. Preview expected $shown in $files."
+    } else if total < staged.total {
+        "Preview is stale / no longer matches; only $total of ${staged.total} replacements were applied in ${counts.len()} of ${staged.counts.len()} files."
+    } else { "Preview is stale / no longer matches; applied $total replacements but preview expected ${staged.total}." }]
+    if page_options(ctx).hash_lines {
+        for (name, _) in counts {
+            for f in done.files {
+                if f.name != name { continue }
+                if whole_tag(f.path, ctx) is .Some(t) { lines.push("[$name#$t]") }
+                break
+            }
+        }
+    }
+    let details = rewrite_details(done, true, staged.rewrite.scope, ctx)
+    omp.core.ToolResult { content: [omp.core.Block.text(std.text.join(lines, "\n"))], details: .Some(omp.core.Obj.done(move details)), is_error: !same }
+}

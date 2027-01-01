@@ -7,6 +7,7 @@ priv enum Wish {
     Spent,
     Admit { input: omp.modes.Input },
     Run { messages: Vec<omp.core.Message> },
+    Planning { on: bool },
     Model { key: str },
     Thinking { level: str },
     Title { title: str },
@@ -28,7 +29,8 @@ priv struct Order { ticket: u64, session: str, wish: Wish }
 /// A session on its way: the folder, and the file when it is a stored one.
 priv struct Opening { id: str, cwd: str, file: str, servers: Vec<omp.mcp.Server>, forms: bool }
 
-priv enum Standing { Opening, Open, Failed { why: str } }
+/// `Left`: nobody waits for it any more, although it has not ended.
+priv enum Standing { Opening, Open, Failed { why: str }, Left }
 
 priv struct Room { id: str, cwd: str, standing: Standing = .Opening }
 
@@ -45,6 +47,9 @@ struct Lobby { at: std.sync.Shared<std.sync.Mutex<LobbyState>> }
 
 /// How often somebody who waits looks again, in milliseconds.
 priv const REST_MS: i64 = 5
+
+/// How long a session may take to close, in milliseconds.
+priv const CLOSE_MS: u64 = 10_000
 
 fn Lobby.new() -> Lobby { Lobby { at: std.sync.Shared.new_mutex<LobbyState>(LobbyState {}) } }
 fn Lobby.release(move l: Lobby) {
@@ -78,9 +83,12 @@ fn Lobby.leave(l: Lobby, id: str) {
 
 priv fn gone(_id: str) -> omp.modes.HostError { omp.modes.HostError { message: "", code: "session_not_found" } }
 
-/// Asks a session and waits for what it says.
+/// Whether a session can still be asked.
+fn Lobby.is_there(l: Lobby, id: str) -> bool { if l.room(id) is .Some(r) { !(r.standing is .Left) } else { false } }
+
+/// Asks a session and waits for what it says, as long as it is there.
 fn Lobby.ask(l: Lobby, id: str, wish: Wish) -> Said needs { std.sys.Clock } {
-    if l.room(id) is .None { return .Refused { why: gone(id) } }
+    if !l.is_there(id) { return .Refused { why: gone(id) } }
     let ticket = l.edit({ mut s =>
         s.tickets += 1
         s.orders.push(Order { ticket: s.tickets, session: id.clone(), wish: wish.clone() })
@@ -95,14 +103,47 @@ fn Lobby.ask(l: Lobby, id: str, wish: Wish) -> Said needs { std.sys.Clock } {
             .None
         })
         if found is .Some(said) { return said.clone() }
+        if l.room(id) is .Some(r) { if r.standing is .Left { return .Refused { why: gone(id) } } }
         std.sys.Clock.sleep(std.time.millis(REST_MS))
     }
 }
 
-/// The oldest order of a session: turns in one task, everything else in another, so that the editor is answered while the agent works.
+/// Has a session end. One that has not after `most_ms` is given up, and whoever still waits for it hears that it is gone.
+fn Lobby.close(l: Lobby, id: str, most_ms: u64) needs { std.sys.Clock } {
+    if !l.is_there(id) { return }
+    l.edit({ mut s =>
+        s.tickets += 1
+        s.orders.push(Order { ticket: s.tickets, session: id.clone(), wish: .Close })
+    })
+    let timer = std.time.Timer.start()
+    while l.is_there(id) {
+        if timer.elapsed_ms() > most_ms { l.stand(id, .Left) }
+        std.sys.Clock.sleep(std.time.millis(REST_MS))
+    }
+}
+
+test "a session that does not end is given up, and nobody waits for it after that" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let lobby = Lobby.new()
+        defer { Lobby.release(move lobby) }
+        lobby.edit({ mut s => s.rooms.push(Room { id: "a", cwd: "/w", standing: .Open }) })
+        scope {
+            // Somebody asks before, as a run does.
+            let asked = fork { lobby.ask("a", .View) is .Refused { .. } }
+            lobby.close("a", 50)
+            assert asked.join_ok()
+        }
+        assert lobby.ask("a", .Spent) is .Refused { .. }
+        lobby.leave("a")
+        assert lobby.room("a") is .None
+    }
+}
+
+/// The oldest order of a session: prompts in one task, everything else in another, so that the editor is answered while the agent works or
+/// a slash command such as `/compact` takes its time.
 fn Lobby.take(l: Lobby, id: str, turns: bool) -> Option<Order> {
     l.edit({ mut s =>
-        for i in 0..s.orders.len() { if s.orders[i].session == id && (s.orders[i].wish is .Run { .. }) == turns { return (try s.orders.remove(i)).ok() } }
+        for i in 0..s.orders.len() { if s.orders[i].session == id && (s.orders[i].wish is .Run { .. } || s.orders[i].wish is .Admit { .. }) == turns { return (try s.orders.remove(i)).ok() } }
         .None
     })
 }
@@ -122,6 +163,7 @@ fn Lobby.open(l: Lobby, o: Opening) needs { std.sys.Clock } fails { omp.modes.Ho
                     fail omp.modes.HostError { message: why.clone(), code: "internal" }
                 },
                 .Opening => {},
+                .Left => fail omp.modes.HostError { message: "The session was closed while it was opened", code: "internal" },
             },
             .None => fail omp.modes.HostError { message: "The session ended while it was opened", code: "internal" },
         }
@@ -158,7 +200,7 @@ priv fn pass_on(line: omp.modes.RpcLink) needs { Editor } {
     }
 }
 
-priv fn view_of(c: Chat) -> omp.modes.AcpView needs {
+priv fn view_of(c: Chat) -> omp.modes.AcpView needs { omp.memory.Desk,
     omp.mcp.Mcp, omp.config.Secrets, std.sys.Fs, std.sys.Clock, std.sys.Env, omp.core.Tools, omp.core.Session, omp.core.Settings, omp.session.Desk, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys,
 } fails { omp.modes.HostError } {
     let r = ready_or_refused(c)?
@@ -178,6 +220,8 @@ priv fn view_of(c: Chat) -> omp.modes.AcpView needs {
     let can_rest = names.contains("off")
     names.retain({ n => n != "off" })
     omp.modes.AcpView {
+        // A session without tools has no `propose` to end it with.
+        can_plan: omp.core.setting_flag("plan.enabled", true) && !c.stage.launch.args.no_tools, planning: omp.tasks.planning() is .Some(_)
         models, model: m.key(), can_rest, levels: names, thinking: if m.reasoning { r.stage.level.name() } else { "off" }
         title: if title.is_empty() { .None } else { .Some(title) }, commands
     }
@@ -192,7 +236,7 @@ priv fn history_now() -> Vec<omp.core.Message> needs { omp.core.Session } {
     out
 }
 
-priv fn spent_now(c: Chat) -> omp.modes.AcpSpent needs {
+priv fn spent_now(c: Chat) -> omp.modes.AcpSpent needs { omp.memory.Desk,
     omp.mcp.Mcp, omp.config.Secrets, std.sys.Fs, std.sys.Clock, std.sys.Env, omp.core.Tools, omp.core.Session, omp.core.Settings, omp.session.Desk,
 } fails { omp.modes.HostError } {
     let usage = omp.core.Usage {}
@@ -212,7 +256,7 @@ priv fn spent_now(c: Chat) -> omp.modes.AcpSpent needs {
 }
 
 /// Everything but a turn.
-priv fn carry_out(c: Chat, line: omp.modes.RpcLink, wish: Wish) -> Said needs {
+priv fn carry_out(c: Chat, line: omp.modes.RpcLink, wish: Wish) -> Said needs { omp.memory.Desk,
     Editor, omp.ui.Screens, omp.mcp.Mcp, omp.config.Secrets, omp.session.Desk, omp.shell.Shells, omp.tasks.Crew, omp.auth.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, http.Client,
     std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Threads, std.sys.Env, std.tasks.Tasks, std.sys.Stdio, std.os.Libc, pty.PtySys,
     omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, omp.agent.Memo, omp.agent.Purse, omp.agent.Routes, omp.agent.Sources,
@@ -223,8 +267,14 @@ priv fn carry_out(c: Chat, line: omp.modes.RpcLink, wish: Wish) -> Said needs {
         .Spent => .Spent { spent: spent_now(c)? },
         .Admit { input } => {
             let what = c.admitted(line, input)?
+            // The client hears of a new title or mode before the words about it.
+            Editor.changed()
             pass_on(line)
             .Admitted { what }
+        },
+        .Planning { on } => {
+            if omp.tasks.plan_command(if on { "on" } else { "off" }) is .Refused { why } { fail omp.modes.HostError { message: why, code: "internal" } }
+            .Done
         },
         .Model { key } => {
             for m in omp.catalog.usable() {
@@ -252,19 +302,31 @@ priv fn carry_out(c: Chat, line: omp.modes.RpcLink, wish: Wish) -> Said needs {
     }
 }
 
+priv fn fulfil(c: Chat, line: omp.modes.RpcLink, o: Order) needs { omp.memory.Desk,
+    Editor, omp.ui.Screens, omp.mcp.Mcp, omp.config.Secrets, omp.session.Desk, omp.shell.Shells, omp.tasks.Crew, omp.auth.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, http.Client,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Threads, std.sys.Env, std.tasks.Tasks, std.sys.Stdio, std.os.Libc, pty.PtySys,
+    omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, omp.agent.Memo, omp.agent.Purse, omp.agent.Routes, omp.agent.Sources,
+} {
+    Editor.answer(o.ticket, match (try carry_out(c, line, o.wish)) { .Ok(said) => said.clone(), .Err(e) => .Refused { why: e.clone() } })
+}
+
 /// Holds one session of an editor until it is closed.
-priv fn serve_editor(s: Stage, line: omp.modes.RpcLink, own: Vec<str>, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, fate: Fate) -> u8 needs {
+priv fn serve_editor(s: Stage, line: omp.modes.RpcLink, own: Vec<str>, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, fate: Fate) -> u8 needs { omp.core.Side, omp.memory.Desk,
     Editor, omp.mcp.Mcp, omp.mcp.Logins, omp.config.Secrets, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
     pty.PtySys, omp.shell.Shells, omp.tasks.Crew, http.Client, omp.config.Config, omp.auth.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys,
     omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, omp.agent.Memo, omp.agent.Purse, omp.agent.Routes, omp.agent.Sources,
 } {
     note_start(s)
+    // Editors open every session in the default mode.
+    let _ = omp.tasks.plan_command("off")
     // An editor may ask for a session again that nothing was said in.
     std.sync.Shared.with_mutex(log) { mut l => l.force() }
     let place = omp.session.here(omp.core.agent_dir(), s.launch.args.session_dir is .Some(_))
     let theme = omp.tui.dark_theme()
     let c = Chat { stage: s.clone(), own: own.clone(), room: omp.ui.screens.Room.new(place, theme, omp.tui.keymap_of()), theme, held: std.sync.Shared.new_mutex<Held>(Held {}) }
     defer { (move c).release() }
+    let board = omp.ui.panels.Board.new(own_pairs(own))
+    defer board.release()
     c.room.edit({ mut r =>
         r.model = .Some(s.model.clone())
         r.level = s.level
@@ -272,38 +334,38 @@ priv fn serve_editor(s: Stage, line: omp.modes.RpcLink, own: Vec<str>, log: std.
     provide { omp.session.Desk.Live(log, place) } {
         if (try c.ready()) is .Err(e) { return stopped(Stop { message: "Error: ${e.message}" }) }
         c.look_up_logins()
-        provide { omp.ui.screens.Chores.App(c), omp.ui.screens.Panels.None } { provide { omp.ui.Screens.Live(c.room) } { at_editor(c, line, log, fate) } }
+        provide { omp.ui.screens.Chores.App(c, log), omp.ui.panels.Outside.App(c) } { provide { omp.ui.screens.Panels.Live(board, c.room) } { provide { omp.ui.Screens.Live(c.room) } { at_editor(c, line, log, fate) } } }
     }
     0
 }
 
-priv fn at_editor(c: Chat, line: omp.modes.RpcLink, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, fate: Fate) needs {
+priv fn at_editor(c: Chat, line: omp.modes.RpcLink, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, fate: Fate) needs { omp.memory.Desk,
     Editor, omp.ui.Screens, omp.mcp.Mcp, omp.config.Secrets, omp.session.Desk, omp.shell.Shells, omp.tasks.Crew, omp.auth.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, http.Client,
     std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Threads, std.sys.Env, std.tasks.Tasks, std.sys.Stdio, std.os.Libc, pty.PtySys,
     omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, omp.agent.Memo, omp.agent.Purse, omp.agent.Routes, omp.agent.Sources,
 } {
     Editor.ready()
     scope {
-        let watcher = fork { c.watch({ => c.room.seat().busy }, { ctx => for m in omp.tasks.take_results(ctx) { Editor.push(m) } }) }
+        let watcher = fork { c.watch({ => c.room.seat().busy }, { ctx => for m in omp.tasks.take_results(ctx) { Editor.push(m) } }, { _ => () }, { _ => () }) }
         let turns = fork {
             while !c.edit({ mut h => h.is_over }) {
                 match Editor.take(true) {
                     .Some(o) => {
-                        if o.wish is .Run { messages } { c.turn(messages) }
-                        Editor.changed()
-                        Editor.answer(o.ticket, .Done)
+                        if o.wish is .Run { messages } {
+                            c.turn(messages)
+                            Editor.changed()
+                            Editor.answer(o.ticket, .Done)
+                        } else { fulfil(c, line, o) }
                     },
                     .None => std.sys.Clock.sleep(std.time.millis(REST_MS)),
                 }
             }
         }
-        let leaving: Option<u64> = .None
-        while leaving is .None {
+        let leaving = false
+        while !leaving {
             match Editor.take(false) {
                 .Some(o) => {
-                    if o.wish is .Close { leaving = .Some(o.ticket) } else {
-                        Editor.answer(o.ticket, match (try carry_out(c, line, o.wish)) { .Ok(said) => said.clone(), .Err(e) => .Refused { why: e.clone() } })
-                    }
+                    if o.wish is .Close { leaving = true } else { fulfil(c, line, o) }
                 },
                 .None => std.sys.Clock.sleep(std.time.millis(REST_MS)),
             }
@@ -312,6 +374,5 @@ priv fn at_editor(c: Chat, line: omp.modes.RpcLink, log: std.sync.Shared<std.syn
         turns.join_ok()
         watcher.join_ok()
         let _ = end_session(log, fate)
-        if leaving is .Some(ticket) { Editor.answer(ticket, .Done) }
     }
 }

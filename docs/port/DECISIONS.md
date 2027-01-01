@@ -58,3 +58,15 @@ Settled by the orchestrator so that no worker has to guess. Reopen one only with
 For everything that is not an unreaped child, the start time kept in omp's own store is compared with the running process directly before every signal.
 No record, no start time or a different one means no signal and a clear message. Ids 0, 1, the own process and its ancestors are refused, and a group is
 signalled only when its id is that proven process itself. Everywhere else the rule stays: signal only a process this code started and has not reaped.
+
+## Ctrl+Z
+
+Ctrl+Z stops omp as upstream does: the terminal is handed back, then `SIGSTOP` goes to omp's own process group, and after `fg` the screen is drawn again.
+This is the one place that signals group 0. It is a function of its own without parameters, so that no id from elsewhere can reach it, its signal is always
+`SIGSTOP`, and it runs only from the key, while omp's group is the foreground group of its terminal (`tcgetpgrp` equals `getpgrp`). Otherwise it sends nothing
+and the chat goes on. It is tested only inside `box`, in a pty with a shell that has job control: stop, `fg`, redraw, and a launcher in the same group.
+
+## Restricted folders and `ast_edit`
+
+As in upstream, `tools.restrictedFolders` does not see the paths of `ast_edit`: only the working directory of the call counts.
+A rewrite of files in a restricted folder from a working directory outside it is therefore not asked about. This gap is known and kept on purpose.

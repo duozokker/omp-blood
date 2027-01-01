@@ -1,0 +1,353 @@
+/// Puts right what a model wrote into its visible text although it belongs elsewhere: leaked reasoning becomes a thinking block while
+/// it streams, and a tool call spelled as text becomes a call. Such a call runs only when the request allows it (`textToolCalls`);
+/// otherwise the model is told that nothing ran, because a call it meant cannot be told from one it quotes.
+///
+/// The makers' own endpoints never leak reasoning, so their answers are left alone. Mirrors upstream's `utils/leaked-thinking-stream.ts`.
+namespace omp.llm
+
+priv const TEXT_CALL_REFUSED: str = "Nothing ran: this tool call was written as text, not made through the tool-calling interface. If you were quoting or producing text, carry on without calling anything. Only if you meant to use the tool yourself, call it again."
+priv const TEXT_CALL_WITHOUT_INTENT: str = "Nothing ran: this tool call was written as text and lacks the intent argument its tool asks for. If you were quoting or producing text, carry on without calling anything. Only if you meant to use the tool yourself, call it again with every argument it asks for."
+
+/// A block of the answer as it is shown, and the block of the wire's answer it came from.
+priv struct Shown { block: omp.core.Block, source: u64, is_native: bool }
+
+pub struct Healing {
+    priv reader: omp.llm.heal.Reader
+    /// Calls found in text run.
+    priv runs: bool
+    /// The field for a call's reason and the tools that were sent with it.
+    priv intent: (str, Vec<str>)
+    priv tools: Vec<str>
+    priv id: str
+    priv shown: Vec<Shown> = []
+    /// The text or reasoning that grows right now.
+    priv text: Option<u64> = .None
+    priv thought: Option<u64> = .None
+    /// The text block of the wire whose held back end is not out yet.
+    priv source: Option<u64> = .None
+    /// How much text of each block was read.
+    priv read: Vec<(u64, u64)> = []
+    /// Reasoning the wire has not ended.
+    priv open: Vec<u64> = []
+    /// Calls the wire has not ended, by their place in its answer.
+    priv unfinished: Vec<u64> = []
+    priv refused: Vec<(str, std.json.Value)> = []
+    priv last_source: u64 = 0
+    priv made_call: bool = false
+    priv goes_on: bool = true
+}
+
+/// The grammar in which this model's calls are found in text; empty for none.
+priv fn call_grammar(m: omp.core.Model) -> str {
+    let name = quirk_text(m, "streamMarkupHealingPattern")
+    if is_one(name, ["kimi", "dsml", "qwen"]) && is_one(m.api, ["openai-completions", "openai-responses", "openrouter", "ollama-chat"]) { name } else { "" }
+}
+
+priv fn type_of(v: std.json.Value) -> str { match v { .Null => "null", .Str(_) => "string", .Bool(_) => "boolean", .List { .. } | .Object { .. } => "object", _ => "number" } }
+
+priv fn add_types(schema: std.json.Value, mut out: Vec<str>, depth: u64) {
+    if depth > 8 || !schema.is_object() { return }
+    match omp.core.at(schema, "type") {
+        .Some(.Str(s)) => out.push(s.clone()),
+        .Some(_) => for t in strings_of(omp.core.at(schema, "type")) { out.push(t.clone()) },
+        .None => {
+            for v in omp.core.items_at(schema, "enum") { out.push(type_of(v)) }
+            if omp.core.at(schema, "const") is .Some(v) { out.push(type_of(v)) }
+        },
+    }
+    for key in ["anyOf", "oneOf", "allOf"] { for s in omp.core.items_at(schema, key) { add_types(s, mut out, depth + 1) } }
+}
+
+/// The parameters of a tool that are text and nothing else.
+priv fn text_parameters(t: omp.core.ToolSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    omp.core.each_field(omp.core.at(t.parameters, "properties") ?? .Null) { name, schema =>
+        let types: Vec<str> = []
+        add_types(schema, mut types, 0)
+        if types.any({ x => x == "string" }) && types.all({ x => x == "string" || x == "null" }) { out.push(name.clone()) }
+    }
+    out
+}
+
+/// What watches over this request's answer, or nothing when it comes from the maker itself. `seed` makes the ids of calls unique.
+pub fn Healing.of(req: omp.core.ModelRequest, seed: str) -> Option<Healing> {
+    let grammar = call_grammar(req.model)
+    if grammar.is_empty() && reaches_official(req.model) { return .None }
+    let asked = option(req, "textCallIntent") ?? .Null
+    .Some(Healing {
+        reader: omp.llm.heal.Reader.new(grammar, if grammar == "qwen" { req.tools.map({ t => (t.name.clone(), text_parameters(t)) }) } else { [] })
+        runs: option_on(req, "textToolCalls")
+        intent: (omp.core.text_or(asked, "field", ""), strings_of(omp.core.at(asked, "tools")))
+        tools: req.tools.map({ t => t.name.clone() }), id: seed.clone()
+    })
+}
+
+priv fn Healing.tell(mut h: Healing, on: omp.core.StreamEvent -> bool, e: omp.core.StreamEvent) { if h.goes_on && !on(e) { h.goes_on = false } }
+
+priv fn Healing.put(mut h: Healing, block: omp.core.Block, source: u64, is_native: bool) -> u64 {
+    h.shown.push(Shown { block: block.clone(), source, is_native })
+    h.shown.len() - 1
+}
+
+/// Where a block of the wire is shown.
+priv fn Healing.shown_at(h: Healing, source: u64) -> Option<u64> {
+    for i in 0..h.shown.len() { if h.shown[i].is_native && h.shown[i].source == source { return .Some(i) } }
+    .None
+}
+
+priv fn Healing.end_text(mut h: Healing, on: omp.core.StreamEvent -> bool) {
+    if h.text is .Some(index) {
+        h.text = .None
+        h.tell(on, .TextEnd { index })
+    }
+}
+
+priv fn Healing.end_thought(mut h: Healing, on: omp.core.StreamEvent -> bool) {
+    if h.thought is .Some(index) {
+        h.thought = .None
+        // The wire's own reasoning ends when the wire says so.
+        if !h.open.contains(index) { h.tell(on, .ThinkingEnd { index }) }
+    }
+}
+
+priv fn Healing.show_text(mut h: Healing, on: omp.core.StreamEvent -> bool, source: u64, delta: str) {
+    if delta.is_empty() { return }
+    h.end_thought(on)
+    let index = match h.text { .Some(i) => i, .None => {
+        let i = h.put(omp.core.Block.text(""), source, false)
+        h.text = .Some(i)
+        h.tell(on, .TextStart { index: i })
+        i
+    } }
+    h.grow(index, delta)
+    h.tell(on, .TextDelta { index, delta: delta.clone() })
+}
+
+priv fn Healing.grow(mut h: Healing, index: u64, delta: str) {
+    match h.shown[index].block.clone() {
+        .Text { text, carry } => { let all = text; all.push(delta); h.shown[index].block = .Text { text: all, carry } },
+        .Thinking { text, signature, carry } => { let all = text; all.push(delta); h.shown[index].block = .Thinking { text: all, signature, carry } },
+        _ => {},
+    }
+}
+
+priv fn Healing.show_thought(mut h: Healing, on: omp.core.StreamEvent -> bool, source: u64, delta: str, is_native: bool) -> u64 {
+    h.end_text(on)
+    let index = match h.thought { .Some(i) => i, .None => {
+        let i = h.put(.Thinking { text: "", signature: .None, carry: [] }, source, is_native)
+        h.thought = .Some(i)
+        h.tell(on, .ThinkingStart { index: i })
+        i
+    } }
+    h.grow(index, delta)
+    h.tell(on, .ThinkingDelta { index, delta: delta.clone() })
+    index
+}
+
+priv fn Healing.show_call(mut h: Healing, on: omp.core.StreamEvent -> bool, source: u64, name: str, arguments: std.json.Value) {
+    h.end_text(on)
+    h.end_thought(on)
+    let call = omp.core.ToolCall { id: "call_${h.id}${std.text.to_hex([(h.shown.len() / 256 % 256).to_u8(), (h.shown.len() % 256).to_u8()])}", name: name.clone(), arguments: arguments.clone() }
+    let index = h.put(.Call { call: call.clone() }, source, false)
+    h.made_call = true
+    h.tell(on, .CallStart { index, id: call.id.clone(), name: name.clone() })
+    h.tell(on, .CallDelta { index, delta: arguments.encode() })
+    h.tell(on, .CallEnd { index, call })
+}
+
+/// The tool was sent with a field for the reason of the call, and the call has none.
+priv fn Healing.lacks_intent(h: Healing, name: str, arguments: std.json.Value) -> bool {
+    let (field, asked) = h.intent
+    if field.is_empty() { return false }
+    let is_asked = if h.tools.contains(name) { asked.contains(name) } else { !asked.is_empty() }
+    is_asked && omp.core.text_or(arguments, field, "").replace(".", "").trim().is_empty()
+}
+
+priv fn Healing.follow(mut h: Healing, on: omp.core.StreamEvent -> bool, source: u64, pieces: Vec<omp.llm.heal.Piece>) {
+    for p in pieces {
+        match p {
+            .Text { text } => h.show_text(on, source, text),
+            .Thought { text } => { let _ = h.show_thought(on, source, text, false) },
+            .ImpliedEnd => h.turn_to_thought(on, source),
+            .Call { name, arguments } => {
+                let is_bare = h.lacks_intent(name, arguments)
+                if h.runs && !is_bare { h.show_call(on, source, name, arguments) } else {
+                    h.refused.push((name.clone(), omp.llm.heal.not_run(arguments.encode(), if is_bare { TEXT_CALL_WITHOUT_INTENT } else { TEXT_CALL_REFUSED })))
+                }
+            },
+        }
+    }
+}
+
+/// The end of reasoning whose beginning stood in the prompt: when the text so far is all there is, it was the reasoning. The block
+/// is announced once more at the same place. Anywhere else the tag is a stray and is dropped.
+priv fn Healing.turn_to_thought(mut h: Healing, on: omp.core.StreamEvent -> bool, source: u64) {
+    if h.text != .Some(0) || h.shown.len() != 1 { return }
+    let .Text { text, .. } = h.shown[0].block.clone() else { return }
+    if text.trim().is_empty() { return }
+    h.end_text(on)
+    h.shown[0] = Shown { block: .Thinking { text: text.clone(), signature: .None, carry: [] }, source, is_native: false }
+    h.tell(on, .ThinkingStart { index: 0 })
+    h.tell(on, .ThinkingDelta { index: 0, delta: text })
+    h.tell(on, .ThinkingEnd { index: 0 })
+}
+
+priv fn Healing.leave_text(mut h: Healing, on: omp.core.StreamEvent -> bool) {
+    if h.source is .Some(source) {
+        let rest = h.reader.flush()
+        h.follow(on, source, rest)
+    }
+    h.source = .None
+    h.end_text(on)
+    h.end_thought(on)
+}
+
+priv fn Healing.read_text(mut h: Healing, on: omp.core.StreamEvent -> bool, source: u64, delta: str) {
+    if h.source is .Some(old) && old != source { h.leave_text(on) }
+    h.source = .Some(source)
+    h.last_source = source
+    let length = h.length_read(source) + delta.len()
+    h.read = h.read.filter({ r => r.0 != source })
+    h.read.push((source, length))
+    let pieces = h.reader.feed(delta)
+    h.follow(on, source, pieces)
+}
+
+priv fn Healing.length_read(h: Healing, source: u64) -> u64 {
+    for (s, n) in h.read { if s == source { return n } }
+    0
+}
+
+/// Takes an event of the wire and passes on what becomes of it. `false` when the caller wants no more.
+pub fn Healing.take(mut h: Healing, e: omp.core.StreamEvent, on: omp.core.StreamEvent -> bool) -> bool {
+    match e {
+        // Blocks are opened when there is something to show.
+        .TextStart { .. } | .ThinkingStart { .. } => {},
+        .TextDelta { index, delta } => h.read_text(on, index, delta),
+        .TextEnd { index } => if h.source == .Some(index) { h.leave_text(on) },
+        .ThinkingDelta { index, delta } => match h.shown_at(index) {
+            .Some(at) => {
+                h.grow(at, delta)
+                h.tell(on, .ThinkingDelta { index: at, delta: delta.clone() })
+            },
+            .None => {
+                if h.thought is .Some(at) && h.open.contains(at) { h.end_thought(on) }
+                let was_open = h.thought
+                let at = h.show_thought(on, index, delta, true)
+                if was_open == .Some(at) { h.shown[at].source = index; h.shown[at].is_native = true }
+                h.open.push(at)
+            },
+        },
+        .ThinkingEnd { index } => match h.shown_at(index) {
+            .Some(at) => if h.open.contains(at) {
+                h.open = h.open.filter({ x => x != at })
+                if h.thought == .Some(at) { h.thought = .None }
+                h.tell(on, .ThinkingEnd { index: at })
+            },
+            // Reasoning without a word is there for its signature.
+            .None => {
+                h.leave_text(on)
+                let at = h.put(.Thinking { text: "", signature: .None, carry: [] }, index, true)
+                h.tell(on, .ThinkingStart { index: at })
+                h.tell(on, .ThinkingEnd { index: at })
+            },
+        },
+        .CallStart { index, id, name } => {
+            h.leave_text(on)
+            let at = h.put(.Call { call: omp.core.ToolCall { id: id.clone(), name: name.clone(), arguments: omp.core.Obj.done(omp.core.Obj.new()) } }, index, true)
+            h.unfinished.push(index)
+            h.tell(on, .CallStart { index: at, id: id.clone(), name: name.clone() })
+        },
+        .CallDelta { index, delta } => if h.shown_at(index) is .Some(at) { h.tell(on, .CallDelta { index: at, delta: delta.clone() }) },
+        .CallEnd { index, call } => if h.shown_at(index) is .Some(at) {
+            h.shown[at].block = .Call { call: call.clone() }
+            h.unfinished = h.unfinished.filter({ x => x != index })
+            h.tell(on, .CallEnd { index: at, call: call.clone() })
+        },
+        .ImageEnd { index } => {
+            h.leave_text(on)
+            let at = h.put(.Image { data: "", mime: "", carry: [] }, index, true)
+            h.tell(on, .ImageEnd { index: at })
+        },
+        .Start | .Retry { .. } => h.tell(on, e.clone()),
+    }
+    h.goes_on
+}
+
+/// A server tool's call and its result, which only make sense together.
+priv fn paired_server_tools(content: Vec<omp.core.Block>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let waiting: Vec<(str, u64)> = []
+    for i in 0..content.len() {
+        let .Other { value } = content[i] else { continue }
+        if omp.core.text_or(value, "type", "") != "anthropicServerTool" { continue }
+        let block = omp.core.at(value, "block") ?? .Null
+        if omp.core.text_or(block, "type", "") == "server_tool_use" {
+            waiting.push((omp.core.text_or(block, "id", ""), i))
+            continue
+        }
+        let id = omp.core.text_or(block, "tool_use_id", "")
+        for (key, at) in waiting { if key == id && !out.contains(at) { out.push(at); out.push(i) } }
+    }
+    out
+}
+
+priv fn moved_up(source: u64, gone: Vec<u64>) -> u64 { source - gone.filter({ x => x < source }).len() }
+
+/// A failed answer comes without the calls that never ended, so the blocks behind them moved up.
+priv fn Healing.forget_unfinished(mut h: Healing) {
+    let gone = h.unfinished.clone()
+    h.shown = h.shown.filter({ s => !s.is_native || !gone.contains(s.source) }).map({ s => Shown { source: moved_up(s.source, gone), ..s.clone() } })
+    h.last_source = moved_up(h.last_source, gone)
+}
+
+/// The whole answer, with what its last text held back. Every block stands where its source stood.
+pub fn Healing.finish(mut h: Healing, reply: omp.core.Reply, on: omp.core.StreamEvent -> bool) -> omp.core.Reply {
+    let given = reply.message.content
+    // The wire threw away what it had begun.
+    if given.is_empty() && reply.failure is .Some(_) { return reply.clone() }
+    if reply.failure is .Some(_) {
+        h.leave_text(on)
+        h.forget_unfinished()
+    } else { for i in 0..given.len() {
+        if given[i] is .Text { text, .. } {
+            let old = h.length_read(i)
+            if text.len() > old && text.is_char_boundary(old) { h.read_text(on, i, text[old..text.len()]) }
+        }
+    } }
+    h.leave_text(on)
+    let has_call = h.shown.any({ s => s.block is .Call(_) })
+    if h.runs || !has_call {
+        for (name, arguments) in h.refused.clone() {
+            let source = h.last_source
+            h.show_call(on, source, name, arguments)
+        }
+    }
+    let paired = paired_server_tools(given)
+    let out: Vec<omp.core.Block> = []
+    // What a wire reports for no block of its answer, such as a cut call, is gone with it.
+    for i in 0..given.len() {
+        for s in h.shown {
+            if s.source != i { continue }
+            match s.block {
+                .Text { text, .. } => if given[i] is .Text { carry, .. } { out.push(.Text { text: text.clone(), carry: carry.clone() }) },
+                .Thinking { text, .. } => if s.is_native { if given[i] is .Thinking { text: whole, signature, carry } {
+                    if whole.is_empty() && (signature ?? "").is_empty() { continue }
+                    out.push(.Thinking { text: if whole.starts_with(text) { whole.clone() } else { text.clone() }, signature: signature.clone(), carry: carry.clone() })
+                } } else { out.push(s.block.clone()) },
+                _ => out.push(if s.is_native { given[i].clone() } else { s.block.clone() }),
+            }
+        }
+        let is_shown = h.shown_at(i) is .Some(_)
+        match given[i] {
+            .Thinking { signature: .Some(s), .. } => if !is_shown && !s.is_empty() { out.push(given[i].clone()) },
+            .Other { value } => if omp.core.text_or(value, "type", "") != "anthropicServerTool" || paired.contains(i) { out.push(given[i].clone()) },
+            .Call(_) | .Image { .. } => if !is_shown { out.push(given[i].clone()) },
+            _ => {},
+        }
+    }
+    let healed = reply.clone()
+    healed.message.content = out
+    if h.made_call && healed.message.stop == .Stop { healed.message.stop = .ToolUse }
+    healed
+}
