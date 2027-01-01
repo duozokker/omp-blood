@@ -1,0 +1,148 @@
+/// The work list of the `local` backend in `agent.db`, in upstream's tables: which sessions are summed up, which project is due, and
+/// who is at it. Several omp processes share it, so a job is taken with a lease and only its holder may finish it.
+namespace omp.memory
+
+priv const EXTRACT: str = "memory_stage1"
+priv const MERGE: str = "memory_consolidate_global"
+priv const TRIES: i64 = 3
+
+/// A session file that may hold something to remember. Times are seconds since 1970.
+priv struct Thread { id: str, updated: i64, path: str, cwd: str }
+
+/// What was taken out of one session.
+priv struct Extract { thread: str, updated: i64, raw: str, summary: str, slug: str }
+
+/// A job this process holds.
+priv struct Claim { key: str, token: str, thread: Thread }
+
+priv const JOB_TABLES: str = "CREATE TABLE IF NOT EXISTS threads (
+	id TEXT PRIMARY KEY,
+	updated_at INTEGER NOT NULL,
+	rollout_path TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	source_kind TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stage1_outputs (
+	thread_id TEXT PRIMARY KEY,
+	source_updated_at INTEGER NOT NULL,
+	raw_memory TEXT NOT NULL,
+	rollout_summary TEXT NOT NULL,
+	rollout_slug TEXT,
+	generated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+	kind TEXT NOT NULL,
+	job_key TEXT NOT NULL,
+	status TEXT NOT NULL,
+	worker_id TEXT,
+	ownership_token TEXT,
+	started_at INTEGER,
+	finished_at INTEGER,
+	lease_until INTEGER,
+	retry_at INTEGER,
+	retry_remaining INTEGER NOT NULL,
+	last_error TEXT,
+	input_watermark INTEGER,
+	last_success_watermark INTEGER,
+	PRIMARY KEY (kind, job_key)
+);"
+
+priv fn int(n: i64) -> bsqlite.OwnedVal { .Int(n) }
+
+priv fn limit_of(key: str, fallback: u64) -> i64 needs { omp.core.Settings } { omp.core.setting_uint("memories.$key", fallback).to_i64() }
+
+priv fn seconds_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+/// Runs `job` on the work list. Whoever writes more than one row wraps it in `omp.session.in_write`.
+priv fn in_jobs<T>(job: |mut bsqlite.Database| -> T from { job } fails E) -> T needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error, E } {
+    omp.session.with_agent_db(omp.core.agent_dir(), { mut db =>
+        if omp.session.has_table(mut db, "jobs")? && omp.session.has_table(mut db, "threads")? && omp.session.has_table(mut db, "stage1_outputs")? { return }
+        omp.session.in_write(mut db, { mut d => let _ = d.exec(JOB_TABLES)? })?
+    })?
+    omp.session.with_agent_db(omp.core.agent_dir(), job)?
+}
+
+priv fn note_threads(mut db: bsqlite.Database, threads: Vec<Thread>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for t in threads { run(mut db, "INSERT OR REPLACE INTO threads (id, updated_at, rollout_path, cwd, source_kind) VALUES (?, ?, ?, ?, 'cli')", [text(t.id), int(t.updated), text(t.path), text(t.cwd)])? }
+}
+
+/// The newest sessions of every project.
+priv fn newest_threads(mut db: bsqlite.Database, limit: i64) -> Vec<Thread> needs { std.sys.Fs } fails { bsqlite.Error } {
+    rows(mut db, "SELECT id, updated_at, rollout_path, cwd FROM threads WHERE source_kind IN ('cli', 'app') ORDER BY updated_at DESC LIMIT ?", [int(limit)])?.map({ r =>
+        Thread { id: omp.session.text_col(r, 0), updated: omp.session.int_col(r, 1), path: omp.session.text_col(r, 2), cwd: omp.session.text_col(r, 3) }
+    })
+}
+
+/// The job of a key, made if it is missing. Columns: status, lease, retry time, tries left, input mark, mark of the last success.
+priv fn job_row(mut db: bsqlite.Database, kind: str, key: str) -> bsqlite.OutRow needs { std.sys.Fs } fails { bsqlite.Error } {
+    run(mut db, "INSERT OR IGNORE INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark) VALUES (?, ?, 'pending', $TRIES, 0, 0)", [text(kind), text(key)])?
+    rows(mut db, "SELECT status, COALESCE(lease_until, 0), COALESCE(retry_at, 0), retry_remaining, COALESCE(input_watermark, 0), COALESCE(last_success_watermark, 0) FROM jobs WHERE kind = ? AND job_key = ?", [text(kind), text(key)])?[0].clone()
+}
+
+/// Takes a job whose input reaches `mark`, unless somebody is at it, it is done up to there, or it failed too often or too recently.
+/// Newer input gives it all its tries back.
+priv fn take_job(mut db: bsqlite.Database, kind: str, key: str, mark: i64, lease: i64, now: i64) -> Option<str> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let j = job_row(mut db, kind, key)?
+    let (until, retry, left, input, done) = (omp.session.int_col(j, 1), omp.session.int_col(j, 2), omp.session.int_col(j, 3), omp.session.int_col(j, 4), omp.session.int_col(j, 5))
+    if omp.session.text_col(j, 0) == "running" && until > now { return .None }
+    if done >= mark || (input >= mark && (left <= 0 || retry > now)) { return .None }
+    let token = (try std.Uuid.v4()).ok()?.text()
+    run(mut db, "UPDATE jobs SET status = 'running', worker_id = 'memory-omp', ownership_token = ?, started_at = ?, finished_at = NULL, lease_until = ?, retry_at = NULL, last_error = NULL, input_watermark = ?, retry_remaining = ? WHERE kind = ? AND job_key = ?", [
+        text(token), int(now), int(now + lease), int(if mark > input { mark } else { input }), int(if input < mark { TRIES } else { left }), text(kind), text(key)
+    ])?
+    .Some(token)
+}
+
+/// Whether this process still holds the job. It may have taken longer than its lease.
+priv fn still_holds(mut db: bsqlite.Database, kind: str, key: str, token: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !rows(mut db, "SELECT 1 FROM jobs WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?", [text(kind), text(key), text(token)])?.is_empty()
+}
+
+priv fn job_done(mut db: bsqlite.Database, kind: str, key: str, mark: i64, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run(mut db, "UPDATE jobs SET status = 'done', finished_at = ?, lease_until = NULL, retry_at = NULL, last_error = NULL, last_success_watermark = MAX(COALESCE(last_success_watermark, 0), ?) WHERE kind = ? AND job_key = ?", [int(now), int(mark), text(kind), text(key)])?
+}
+
+priv fn job_failed(mut db: bsqlite.Database, kind: str, key: str, token: str, wait: i64, reason: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run(mut db, "UPDATE jobs SET status = 'error', finished_at = ?, lease_until = NULL, retry_at = ?, retry_remaining = MAX(retry_remaining - 1, 0), last_error = ? WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?", [
+        int(now), int(now + wait), text(reason), text(kind), text(key), text(token)
+    ])?
+}
+
+/// Tells the project's job that there is something to put together, even when the time of the input has not moved.
+priv fn mark_due(mut db: bsqlite.Database, cwd: str, mark: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = "global:$cwd"
+    let j = job_row(mut db, MERGE, key)?
+    let (input, done) = (omp.session.int_col(j, 4), omp.session.int_col(j, 5))
+    let next = if input < mark { mark } else if input <= done { done + 1 } else { return }
+    run(mut db, "UPDATE jobs SET input_watermark = ?, retry_remaining = $TRIES, retry_at = NULL WHERE kind = ? AND job_key = ?", [int(next), text(MERGE), text(key)])?
+}
+
+/// Stores what a session gave, or that it gave nothing, and makes its project due.
+priv fn keep_extract(mut db: bsqlite.Database, c: Claim, found: Option<Extract>, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !still_holds(mut db, EXTRACT, c.key, c.token)? { return }
+    job_done(mut db, EXTRACT, c.key, c.thread.updated, now)?
+    match found {
+        .Some(e) => run(mut db, "INSERT OR REPLACE INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, ?, ?, ?, ?)", [
+            text(e.thread), int(e.updated), text(e.raw), text(e.summary), if e.slug.is_empty() { .Null } else { text(e.slug) }, int(now)
+        ])?,
+        .None => run(mut db, "DELETE FROM stage1_outputs WHERE thread_id = ?", [text(c.key)])?,
+    }
+    mark_due(mut db, c.thread.cwd, c.thread.updated)?
+}
+
+/// What the sessions of one project gave, newest first.
+priv fn extracts_of(mut db: bsqlite.Database, cwd: str, limit: i64) -> Vec<Extract> needs { std.sys.Fs } fails { bsqlite.Error } {
+    rows(mut db, "SELECT o.thread_id, o.source_updated_at, o.raw_memory, o.rollout_summary, COALESCE(o.rollout_slug, '') FROM stage1_outputs o JOIN threads t ON t.id = o.thread_id WHERE (TRIM(o.raw_memory) != '' OR TRIM(o.rollout_summary) != '') AND t.cwd = ? ORDER BY o.source_updated_at DESC LIMIT ?", [text(cwd), int(limit)])?.map({ r =>
+        Extract { thread: omp.session.text_col(r, 0), updated: omp.session.int_col(r, 1), raw: omp.session.text_col(r, 2), summary: omp.session.text_col(r, 3), slug: omp.session.text_col(r, 4) }
+    })
+}
+
+/// Forgets one project. The file holds those of all projects.
+priv fn forget_project(mut db: bsqlite.Database, cwd: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run(mut db, "DELETE FROM stage1_outputs WHERE thread_id IN (SELECT id FROM threads WHERE cwd = ?)", [text(cwd)])?
+    run(mut db, "DELETE FROM jobs WHERE kind = ? AND job_key IN (SELECT id FROM threads WHERE cwd = ?)", [text(EXTRACT), text(cwd)])?
+    run(mut db, "DELETE FROM jobs WHERE kind = ? AND job_key = ?", [text(MERGE), text("global:$cwd")])?
+    run(mut db, "DELETE FROM threads WHERE cwd = ?", [text(cwd)])?
+}
