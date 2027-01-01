@@ -1,0 +1,261 @@
+/// `transcripts.db`: what people and models said in every session, for a search by words. Without thinking, tool calls,
+/// tool output and subagents. It can be made again at any time from the session files.
+///
+/// `sync_said(agent)` reads what is new, the newest sessions first; the first time takes as long as reading all of them, so
+/// call it from a task of its own. The questions answer from what is indexed so far.
+namespace omp.session
+
+priv const SAID_TABLES: str = "
+CREATE TABLE IF NOT EXISTS files (
+	id INTEGER PRIMARY KEY,
+	path TEXT NOT NULL UNIQUE,
+	session_id TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	indexed INTEGER NOT NULL,
+	messages INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+	id INTEGER PRIMARY KEY,
+	file INTEGER NOT NULL,
+	role TEXT NOT NULL,
+	at INTEGER NOT NULL,
+	text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_file ON messages(file);
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT PRIMARY KEY,
+	value INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, content='messages', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+	INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+	INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+"
+
+/// Bytes of a session file read at once.
+priv const SAID_STEP: u64 = 16_777_216
+
+pub fn said_file(agent: str) -> str { std.path.join(agent, "transcripts.db") }
+
+priv fn with_said<T>(agent: str, job: |mut bsqlite.Database| -> T from { job } fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    let db = open_db(said_file(agent), "messages_ad", SAID_TABLES)?
+    defer bsqlite.Database.close(move db)
+    job(mut db)?
+}
+
+@derive(Eq, Show)
+pub enum SaidSync {
+    /// Everything on disk is indexed: files with new messages, and those messages.
+    Synced { files: u64, messages: u64 },
+    /// Another process is at it.
+    Busy,
+}
+
+priv struct Passage { role: str, at: i64, text: str }
+priv struct Batch { header: Option<(str, str)> = .None, rows: Vec<Passage> = [], records: u64 = 0 }
+
+/// A message of a person or a model, with text in it.
+priv fn passage_of(entry: std.json.Value) -> Option<Passage> {
+    let m = omp.core.at(entry, "message") ?? return .None
+    let role = omp.core.text_or(m, "role", "")
+    if role != "user" && role != "assistant" { return .None }
+    let text = match omp.core.at(m, "content") ?? return .None {
+        .Str(t) => t.trim().clone(),
+        _ => std.text.join(omp.core.items_at(m, "content").filter({ p => omp.core.text_or(p, "type", "") == "text" }).map({ p => omp.core.text_or(p, "text", "") }), "\n").trim().clone(),
+    }
+    if text.is_empty() { .None } else { .Some(Passage { role, at: millis_of(omp.core.text_or(entry, "timestamp", "")), text }) }
+}
+
+/// The type at the head of a record, which spares parsing the long ones nobody wants.
+priv fn head_type(line: str) -> str {
+    let head = line[0..line.floor_char_boundary(64)]
+    let parts = head.split("\"")
+    if parts.len() > 3 && parts[0].trim() == "{" && parts[1] == "type" && parts[2].trim() == ":" { parts[3].clone() } else { "" }
+}
+
+priv fn batch_of(text: str) -> Batch {
+    let b = Batch {}
+    for line in text.split("\n") {
+        match head_type(line) {
+            "message" => {
+                b.records += 1
+                let head = line[0..line.floor_char_boundary(1024)]
+                if head.contains("\"role\":\"toolResult\"") { continue }
+                if passage_of(std.json.Value.parse(line) ?? .Null) is .Some(p) { b.rows.push(p) }
+            },
+            "session" => if b.header is .None {
+                let v = std.json.Value.parse(line) ?? .Null
+                if omp.core.text_at(v, "id") is .Some(id) && omp.core.text_at(v, "cwd") is .Some(cwd) { b.header = .Some((id, cwd)) }
+            },
+            _ => {},
+        }
+    }
+    b
+}
+
+priv fn put_passages(mut db: bsqlite.Database, file: i64, rows: Vec<Passage>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for r in rows {
+        let args: Vec<bsqlite.OwnedVal> = [.Int(file), text_val(r.role), .Int(r.at), text_val(r.text)]
+        let _ = db.exec_params("INSERT INTO messages (file, role, at, text) VALUES (?, ?, ?, ?)", args.view_of())?
+    }
+}
+
+priv fn number_of(mut db: bsqlite.Database, sql: str, args: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = db.query_params(sql, args.view_of())?
+    if found.rows.is_empty() { 0 } else { int_col(found.rows[0], 0) }
+}
+
+/// Bytes `at..at+len` of a file, or nothing when it cannot be read.
+priv fn bytes_at(path: str, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, .Read)).ok() ?? return .None
+    let into = std.bytes.Bytes.new()
+    let done = try std.sys.Fs.read_at(fd, at, len, mut into)
+    std.sys.Fs.close_quiet(move fd)
+    if done.is_ok() { .Some(into.view_of().to_vec()) } else { .None }
+}
+
+/// Reads one file from `offset` to its last whole line, a step per transaction. `known` is its row, 0 for a new or a
+/// shrunken one. Answers the messages added; a file without a header is left out.
+priv fn index_file(mut db: bsqlite.Database, path: str, size: u64, known: i64, offset: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (id, at, step, added) = (known, offset, SAID_STEP, 0u64)
+    while at < size {
+        let .Some(bytes) = bytes_at(path, at, if size - at < step { size - at } else { step }) else { break }
+        let end = bytes.len()
+        while end > 0 && bytes[end - 1] != '\n' { end -= 1 }
+        if end == 0 {
+            // A last line without its end waits; a line longer than the step widens it.
+            if at + bytes.len() >= size || bytes.is_empty() { break }
+            step *= 2
+            continue
+        }
+        step = SAID_STEP
+        let b = batch_of(std.text.from_utf8_lossy(bytes[0..end]))
+        let next = (at + end).to_i64()
+        if id == 0 {
+            let .Some((session, cwd)) = b.header.clone() else { return 0 }
+            id = in_write(mut db, { mut d =>
+                let args: Vec<bsqlite.OwnedVal> = [text_val(path), text_val(session), text_val(cwd), .Int(next), .Int(b.records.to_i64())]
+                let _ = d.exec_params("INSERT INTO files (path, session_id, cwd, indexed, messages) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(path) DO UPDATE SET session_id = ?2, cwd = ?3, indexed = ?4, messages = ?5", args.view_of())?
+                let row = number_of(mut d, "SELECT id FROM files WHERE path = ?", [text_val(path)])?
+                let old: Vec<bsqlite.OwnedVal> = [.Int(row)]
+                let _ = d.exec_params("DELETE FROM messages WHERE file = ?", old.view_of())?
+                put_passages(mut d, row, b.rows)?
+                row
+            })?
+        } else {
+            in_write(mut db, { mut d =>
+                put_passages(mut d, id, b.rows)?
+                let args: Vec<bsqlite.OwnedVal> = [.Int(next), .Int(b.records.to_i64()), .Int(id)]
+                let _ = d.exec_params("UPDATE files SET indexed = ?, messages = messages + ? WHERE id = ?", args.view_of())?
+            })?
+        }
+        added += b.rows.len()
+        at += end
+    }
+    added
+}
+
+/// Brings the index up to what is on disk.
+pub fn sync_said(agent: str) -> SaidSync needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_said(agent, { mut db =>
+        let .Ok(lock) = (try take_lock("${said_file(agent)}.sync", 1)) else { return .Busy }
+        defer std.sys.Fs.close_quiet(move lock)
+        let known: Map<str, (i64, u64)> = Map.new()
+        for r in db.query("SELECT path, id, indexed FROM files")?.rows { known.insert(text_col(r, 0), (int_col(r, 1), int_col(r, 2).to_u64())) }
+        let found: Vec<(i64, u64, str)> = []
+        for path in all_files(sessions_root(agent)) { if (try std.sys.Fs.stat(path)) is .Ok(st) { found.push((st.modified.ns, st.len, path.clone())) } }
+        found.sort_by({ a, b => b.0.cmp(a.0) })
+        let (files, messages) = (0u64, 0u64)
+        for (_, size, path) in found {
+            let (id, offset) = known.lookup(path) ?? (0, 0)
+            let _ = known.remove(path)
+            if id != 0 && offset == size { continue }
+            let added = if size < offset { index_file(mut db, path, size, 0, 0)? } else { index_file(mut db, path, size, id, offset)? }
+            if added > 0 { files += 1; messages += added }
+        }
+        // No files at all means that the folder cannot be read, not that everything was deleted.
+        if !found.is_empty() && !known.is_empty() {
+            in_write(mut db, { mut d =>
+                for (_, row) in known {
+                    let args: Vec<bsqlite.OwnedVal> = [.Int(row.0)]
+                    let _ = d.exec_params("DELETE FROM messages WHERE file = ?", args.view_of())?
+                    let _ = d.exec_params("DELETE FROM files WHERE id = ?", args.view_of())?
+                }
+            })?
+        }
+        let now: Vec<bsqlite.OwnedVal> = [.Int(now_ms())]
+        let _ = db.exec_params("INSERT INTO meta (key, value) VALUES ('synced_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", now.view_of())?
+        .Synced { files, messages }
+    })?
+}
+
+/// When the last sync ended, in Unix milliseconds; 0 for never.
+pub fn said_synced_at(agent: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_said(agent, { mut db => number_of(mut db, "SELECT value FROM meta WHERE key = 'synced_at'", [])? })?
+}
+
+/// A message that holds the words.
+pub struct Said {
+    pub session: str
+    /// `user` or `assistant`.
+    pub role: str
+    /// Unix milliseconds.
+    pub at: i64
+    /// One line around the hit.
+    pub excerpt: str
+}
+
+priv const SAID_HITS: str = "FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid JOIN files f ON f.id = m.file WHERE messages_fts MATCH ?"
+
+priv fn said_where(w: Within, mut args: Vec<bsqlite.OwnedVal>) -> str {
+    let out = ""
+    if w.cwd is .Some(c) { out.push(" AND f.cwd = ?"); args.push(text_val(c)) }
+    if w.session is .Some(s) { out.push(" AND f.session_id = ?"); args.push(text_val(s)) }
+    if w.since is .Some(t) { out.push(" AND m.at >= ?"); args.push(.Int(t)) }
+    if w.until is .Some(t) { out.push(" AND m.at < ?"); args.push(.Int(t)) }
+    out
+}
+
+/// The sessions in which somebody said the words of `query`.
+pub fn sessions_saying(agent: str, query: str, w: Within) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(words) = words_of(query) else { return [] }
+    let args: Vec<bsqlite.OwnedVal> = [text_val(words.matcher())]
+    let more = said_where(w, mut args)
+    with_said(agent, { mut db => db.query_params("SELECT DISTINCT f.session_id $SAID_HITS$more", args.view_of())?.rows.map({ r => text_col(r, 0) }) })?
+}
+
+/// The newest `each` messages with these words of every session of `sessions`, newest first.
+pub fn said_in(agent: str, query: str, sessions: Vec<str>, each: u64, w: Within) -> Vec<Said> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(words) = words_of(query) else { return [] }
+    if sessions.is_empty() { return [] }
+    let args: Vec<bsqlite.OwnedVal> = [text_val(words.matcher())]
+    let more = said_where(w, mut args)
+    for s in sessions { args.push(text_val(s)) }
+    with_said(agent, { mut db =>
+        let count: Map<str, u64> = Map.new()
+        let out: Vec<Said> = []
+        for hit in db.query_params("SELECT m.id, f.session_id $SAID_HITS$more AND f.session_id IN (${marks(sessions.len())}) ORDER BY m.at DESC, m.id DESC", args.view_of())?.rows {
+            let session = text_col(hit, 1)
+            let n = count.lookup(session) ?? 0
+            if n >= each { continue }
+            count.insert(session.clone(), n + 1)
+            let one: Vec<bsqlite.OwnedVal> = [.Int(int_col(hit, 0))]
+            let r = db.query_params("SELECT role, at, text FROM messages WHERE id = ?", one.view_of())?.rows
+            if !r.is_empty() { out.push(Said { session, role: text_col(r[0], 0), at: int_col(r[0], 1), excerpt: words.excerpt(text_col(r[0], 2)) }) }
+        }
+        out
+    })?
+}
+
+/// Messages of every role in each file that is indexed to its end. `scan` counts only the first 4 KiB.
+pub fn count_messages(agent: str, mut list: Vec<Info>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !(std.sys.Fs.exists(said_file(agent)) ?? false) { return }
+    with_said(agent, { mut db =>
+        let known: Map<str, (u64, u64)> = Map.new()
+        for r in db.query("SELECT path, indexed, messages FROM files")?.rows { known.insert(text_col(r, 0), (int_col(r, 1).to_u64(), int_col(r, 2).to_u64())) }
+        for i in 0..list.len() { if known.lookup(list[i].path) is .Some((indexed, messages)) { if indexed == list[i].size { list[i].messages = messages } } }
+    })?
+}

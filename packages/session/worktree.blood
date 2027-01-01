@@ -1,0 +1,234 @@
+/// A session in a worktree of its own: `/wt`, `worktree.onStart` and `worktree.onExit`.
+///
+///     let w = omp.session.create_worktree(cwd, branch, true)?      // then move session and settings to `w.path`
+///     let cleaned = omp.session.clean_source(w)                    // after the move
+///     w.summary(cleaned is .Ok(true))                              // what the person reads
+///     omp.session.worktree_hook_warnings(w, home)                  // the hook; then look for skills and commands again
+///
+/// Keep `w` until the program ends and give all of them to `plan_exit`, before the session closes, and its answer to
+/// `remove_planned` afterwards.
+namespace omp.session
+
+pub struct Worktree {
+    pub path: str
+    pub branch: str
+    /// The folder the session left.
+    pub source: str
+    pub commit: str
+    pub kept_changes: bool
+    pub cloned_with: str = ""
+    /// For the log: why it was not cloned.
+    pub clone_error: str = ""
+}
+
+priv fn no(why: str) -> omp.git.Trouble { omp.git.Trouble { kind: .Refused, err: why.clone() } }
+
+/// `wt/20261231-230537`; `local` is the time on the person's clock.
+pub fn worktree_branch_name(local: std.time.Timestamp) -> str {
+    let t = iso(local)
+    "wt/${t[0..19].replace("-", "").replace(":", "").replace("T", "-")}"
+}
+
+/// Whether a fresh session may be offered a worktree: in a main checkout that has a commit.
+pub fn may_create_worktree(cwd: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let r = omp.git.find(cwd) ?? return false
+    !r.is_linked() && r.head().commit is .Some(_)
+}
+
+priv fn is_branch_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") || name.ends_with("/") || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= ' ' || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' { return false }
+    }
+    true
+}
+
+/// `base`, or the first of `base-2`, `base-3` … that neither git nor the disk knows.
+priv fn unused_path(base: str, known: Vec<omp.git.Worktree>) -> str needs { std.sys.Fs } fails { omp.git.Trouble } {
+    for i in 1..101 {
+        let path = if i == 1 { base.clone() } else { "$base-$i" }
+        if !known.any({ w => w.path == path }) && (try std.sys.Fs.lstat(path)).is_err() { return path }
+    }
+    fail no("could not find an unused worktree path under $base (tried 100 suffixes)")
+}
+
+/// A new worktree on the new branch `branch`, with the uncommitted changes of `cwd` if `keep_changes` says so. Show a
+/// failure as `Worktree creation failed: …`.
+pub fn create_worktree(cwd: str, branch: str, keep_changes: bool) -> Worktree
+    needs { omp.core.Settings, std.sys.Env, std.sys.Fs, std.sys.Process } fails { omp.git.Trouble }
+{
+    let r = omp.git.find(cwd) ?? fail no("Not inside a git repository: $cwd")
+    if !is_branch_name(branch) { fail no("Invalid branch name: $branch") }
+    if r.has_ref("refs/heads/$branch")? { fail no("Branch '$branch' already exists; pick another name.") }
+    let commit = r.head().commit ?? fail no("Cannot create a worktree: $cwd has no commits.")
+    let (slug, gap) = ("", false)
+    for i in 0..branch.len() {
+        let b = branch.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if plain { slug.push(branch[i..i + 1]) } else if !gap { slug.push("-") }
+        gap = !plain
+    }
+    let folder = worktrees_folder()
+    let path = unused_path(std.path.join(folder, "$slug-${hash_path(r.primary_root())}"), r.worktrees()?)?
+    std.sys.Fs.make_dir_all(folder) catch { e => fail disk(e) }
+    r.create_branch(branch, commit)?
+    let n = NewWorktree { keep_changes, clone: omp.core.setting_flag("worktree.clone", true), backend: omp.core.setting_text("isolation.backend", "auto") }
+    let done = add_worktree(r, path, branch, n)?
+    Worktree { path: std.sys.Fs.resolve(path) ?? path, branch: branch.clone(), source: cwd.clone(), commit, kept_changes: keep_changes, cloned_with: done.cloned_with.clone(), clone_error: done.clone_error.clone() }
+}
+
+/// The line after the move.
+pub fn Worktree.summary(w: Worktree, source_cleaned: bool) -> str {
+    let changes = if !w.kept_changes { "started from clean HEAD" } else if source_cleaned { "uncommitted changes moved, source checkout cleaned" } else { "uncommitted changes carried over" }
+    "Moved to worktree ${w.path} on branch ${w.branch} (${if w.cloned_with.is_empty() { "checked out" } else { "cloned via ${w.cloned_with}" }}, $changes)."
+}
+
+/// With `worktree.cleanSource`, throws away in the source what was carried over. False when the setting is off. Show a
+/// failure as `Worktree created, but cleaning source checkout failed: …`.
+pub fn clean_source(w: Worktree) -> Result<bool, str> needs { omp.core.Settings, std.sys.Fs, std.sys.Process } {
+    if !w.kept_changes || !omp.core.setting_flag("worktree.cleanSource", false) { return .Ok(false) }
+    match (try { let r = omp.git.require(w.source)?; r.reset(.Hard)?; r.clean(omp.git.Clean {})? }) { .Ok(_) => .Ok(true), .Err(e) => .Err(e.message()) }
+}
+
+/// A warning as one short line.
+priv fn warning_line(text: str, home: str) -> str {
+    let flat = omp.util.sanitize_text(text).replace("\t", "   ").replace("\r", " ").replace("\n", " ").trim()
+    omp.util.truncate_to_width(omp.util.shorten_home_in(flat, home), 100)
+}
+
+/// Runs the `post-checkout` hook. A failing one keeps the worktree and is told in a warning.
+pub fn worktree_hook_warnings(w: Worktree, home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    match (try run_checkout_hook(w.path, w.commit)) {
+        .Err(e) => if e.code == 127 { [] } else { [warning_line("Worktree created, but post-checkout hook could not run: ${e.message()}", home)] },
+        .Ok(ran) => {
+            if ran.code == 0 { return [] }
+            let last = ""
+            for line in "${ran.text()}\n${ran.err}".split("\n") {
+                let parts = line.trim_end().split("\r")
+                let shown = omp.util.sanitize_text(parts[parts.len() - 1]).trim()
+                if !shown.is_empty() { last = shown.clone() }
+            }
+            [warning_line("Worktree created, but post-checkout hook exited with ${ran.code}${if last.is_empty() { "" } else { ": $last" }}", home)]
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WorktreeState {
+    /// Uncommitted or untracked changes.
+    pub dirty: bool = false
+    /// The branch has new commits; it stays when the worktree goes.
+    pub moved: bool = false
+    /// HEAD is not the tip of the branch: its commits may be on no branch.
+    pub off_branch: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExitAction { Keep, Remove, Prompt }
+
+/// What `worktree.onExit` (`keep`, `ask`, `remove`, `force`) means for a worktree in this state.
+pub fn exit_action(policy: str, s: WorktreeState) -> ExitAction {
+    match policy {
+        "force" => .Remove,
+        "remove" => if s.dirty || s.moved || s.off_branch { .Prompt } else { .Remove },
+        "ask" => .Prompt,
+        _ => .Keep,
+    }
+}
+
+priv struct Snapshot { state: WorktreeState, print: str, present: bool }
+
+/// The state and a fingerprint that is another one after any change of a file, a ref or HEAD.
+priv fn snapshot(w: Worktree) -> Snapshot needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    // Without the source repository the branch counts as moved, so that it is never deleted.
+    let s = WorktreeState { moved: true }
+    let tip = ""
+    if omp.git.find(w.source) is .Some(r) {
+        tip = r.resolve("refs/heads/${w.branch}") ?? ""
+        s.moved = !tip.is_empty() && tip != w.commit
+    }
+    if (try std.sys.Fs.lstat(std.path.join(w.path, ".git"))).is_err() { return Snapshot { state: s, print: "missing $tip", present: false } }
+    let own = omp.git.require(w.path)?
+    let status = own.status(.All, [], true)?
+    let head = own.head().commit ?? ""
+    s.dirty = !status.is_empty()
+    s.off_branch = !head.is_empty() && head != tip
+    let print = "$head\n$tip\n$status"
+    // An edited file that is edited again keeps its status.
+    for p in omp.git.nul_parts(status) {
+        let name = if p.len() > 3 && p.byte(2) == ' ' { p[3..p.len()].clone() } else { p.clone() }
+        if (try std.sys.Fs.stat(std.path.join(w.path, name))) is .Ok(st) { print.push("\n$name ${st.len} ${st.modified.ns}") }
+    }
+    Snapshot { state: s, print, present: true }
+}
+
+pub fn Worktree.state(w: Worktree) -> WorktreeState needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } { snapshot(w)?.state }
+
+priv fn risk(w: Worktree, s: WorktreeState) -> str {
+    let out: Vec<str> = []
+    if s.dirty { out.push("has uncommitted changes") }
+    if s.moved { out.push("has new commits (branch is kept)") }
+    if s.off_branch { out.push("HEAD is not on ${w.branch}; commits only reachable from HEAD are lost") }
+    std.text.join(out, "; ")
+}
+
+/// A worktree that goes when the program ends.
+pub struct Leaving {
+    pub worktree: Worktree
+    /// How it looked when that was decided; with `force` nobody asks.
+    approved: Option<str> = .None
+}
+
+/// Applies `worktree.onExit` to the worktrees this run made. `confirm(title, message)` asks the person; `warn` tells of one
+/// that could not be read, which stays.
+pub fn plan_exit(own: Vec<Worktree>, home: str, confirm: |str, str| -> bool, warn: |str| -> ()) -> Vec<Leaving>
+    needs { omp.core.Settings, std.sys.Fs, std.sys.Process }
+{
+    let policy = omp.core.setting_text("worktree.onExit", "keep")
+    let out: Vec<Leaving> = []
+    if policy == "keep" { return out }
+    // The newest first: it may have been made from an older one.
+    let i = own.len()
+    while i > 0 {
+        i -= 1
+        let w = own[i].clone()
+        let s = match (try snapshot(w)) { .Ok(s) => s, .Err(e) => { warn(e.message()); continue } }
+        let goes = match exit_action(policy, s.state) {
+            .Keep => false,
+            .Remove => true,
+            .Prompt => {
+                let why = risk(w, s.state)
+                confirm("Remove worktree?", "${omp.util.shorten_home(w.path, home)} (${w.branch})${if why.is_empty() { "" } else { ": $why" }}")
+            },
+        }
+        if goes { out.push(Leaving { worktree: w, approved: if policy == "force" { .None } else { .Some(s.print.clone()) } }) }
+    }
+    out
+}
+
+/// Removes a worktree, and its branch unless that has commits of its own.
+pub fn Worktree.remove(w: Worktree, moved: bool) needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let r = omp.git.require(w.source)?
+    if !r.worktree_remove(w.path, true)? { fail no("Failed to remove worktree ${w.path}; branch '${w.branch}' kept.") }
+    if !moved { if !r.delete_branch(w.branch, true)? { fail no("Removed worktree ${w.path} but failed to delete branch '${w.branch}'.") } }
+}
+
+/// Removes what `plan_exit` chose, except what changed since. Answers what the person should read; `cwd` is where the
+/// session was.
+pub fn remove_planned(plan: Vec<Leaving>, cwd: str, home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    for l in plan {
+        let w = l.worktree.clone()
+        let short = omp.util.shorten_home(w.path, home)
+        match (try {
+            let s = snapshot(w)?
+            if s.present && l.approved is .Some(before) && before != s.print { out.push("Kept worktree $short: it changed while the session was closing."); continue }
+            w.remove(s.state.moved)?
+            if below(w.path, cwd) is .Some(_) {
+                out.push("Removed worktree $short. Resuming opens in the directory you launch omp from${if s.state.moved { "; its commits are on branch ${w.branch}" } else { "" }}.")
+            }
+        }) { .Ok(_) => {}, .Err(e) => out.push(e.message()) }
+    }
+    out
+}

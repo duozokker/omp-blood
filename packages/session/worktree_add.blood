@@ -1,0 +1,235 @@
+/// A linked worktree with files in it: a plain checkout, or a copy-on-write clone of the checkout it comes from, so that
+/// build results come along.
+namespace omp.session
+
+pub struct NewWorktree {
+    /// On no branch. Otherwise `rev` names a branch that exists.
+    pub detach: bool = false
+    /// Takes staged, changed and untracked files along. Only for the commit the source stands on.
+    pub keep_changes: bool = false
+    /// `worktree.clone`.
+    pub clone: bool = true
+    /// `isolation.backend`; with a name other than `auto` a file system that cannot clone is reported.
+    pub backend: str = "auto"
+}
+
+pub struct AddedWorktree {
+    /// How the files were cloned (`reflink`, `apfs`), empty for a plain checkout.
+    pub cloned_with: str = ""
+    /// Why a wanted clone became a plain checkout.
+    pub clone_error: str = ""
+}
+
+priv fn add_refused(why: str) -> omp.git.Trouble { omp.git.Trouble { kind: .Refused, err: "git worktree add: $why" } }
+
+fn disk(e: std.sys.IoError) -> omp.git.Trouble { omp.git.Trouble { kind: .Refused, err: "${std.text.show(e)}" } }
+
+/// Runs a program of the system; fails with what it wrote.
+fn tool(dir: str, program: str, args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { omp.git.Trouble } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.cwd = dir.clone()
+    c.timeout_ns = omp.git.NETWORK_SECONDS * 1_000_000_000
+    match (try std.sys.run_bytes(c, 0)) {
+        .Ok(done) => {
+            if done.status is .Code { code: 0 } { return done.stdout.clone() }
+            fail omp.git.Trouble { kind: .Refused, err: std.text.from_utf8_lossy(done.stderr.view_of()).trim() }
+        },
+        .Err(e) => fail disk(e),
+    }
+}
+
+/// Adds a worktree at `path`, which is missing or empty. No hook runs; see `run_checkout_hook`.
+pub fn add_worktree(r: omp.git.Repo, path: str, rev: str, n: NewWorktree) -> AddedWorktree needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let id = r.resolve("$rev^{commit}") ?? fail add_refused("'$rev' is not a commit")
+    if !(std.sys.Fs.list(path) ?? []).is_empty() { fail add_refused("destination already exists and is not empty") }
+    if n.keep_changes {
+        if !r.has_tree() { fail add_refused("keeping uncommitted changes needs a source work tree") }
+        if r.head().commit != .Some(id) { fail add_refused("keeping uncommitted changes requires the target to be the source HEAD") }
+    }
+    if !n.detach {
+        let name = "refs/heads/$rev"
+        if r.worktrees()?.any({ w => w.branch == .Some(name) }) { fail add_refused("'$name' is already checked out") }
+    }
+    let made = AddedWorktree {}
+    if n.clone && r.has_tree() {
+        match clone_way(r, path) {
+            .Ok(way) => match (try cloned(r, path, rev, n, [way.1.clone()])) {
+                .Ok(_) => return AddedWorktree { cloned_with: way.0.clone() },
+                .Err(e) => {
+                    made.clone_error = e.message()
+                    undo_add(r, path)
+                },
+            },
+            .Err(why) => if n.backend != "auto" && !why.is_empty() { made.clone_error = "git worktree add: $why" },
+        }
+    }
+    r.worktree_add(path, rev, omp.git.NewTree { detach: n.detach, bare: true })?
+    let linked = omp.git.require(path)?
+    linked.reset(.Hard)?
+    if n.keep_changes { carry_changes(r, linked)? }
+    made
+}
+
+/// The name and the flag of `cp` that share storage between two places, tried with one small file. The error is empty
+/// where the system has no such copy.
+priv fn clone_way(r: omp.git.Repo, path: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Process } {
+    let way = match std.os.target() { .Linux => ("reflink", "--reflink=always"), .Macos => ("apfs", "-c"), _ => return .Err("") }
+    let parent = std.path.parent(path) ?? "/"
+    std.sys.Fs.make_dir_all(parent) ?? ()
+    let probe = "$path.omp-probe"
+    let done = try tool(parent, "cp", [way.1.clone(), "--", std.path.join(r.common, "HEAD"), probe.clone()])
+    std.sys.Fs.remove_tree(probe) ?? ()
+    match done { .Ok(_) => .Ok(way), .Err(e) => .Err(e.message()) }
+}
+
+/// Undoes half a worktree.
+priv fn undo_add(r: omp.git.Repo, path: str) needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.remove_tree(path) ?? ()
+    r.worktree_prune() ?? ()
+}
+
+/// The worktree as a copy of the source's files, made by `cp` with these flags, then brought to its commit. Without
+/// `.git`, other worktrees, folders that only work where they were made, and `.env` files git does not track.
+priv fn cloned(r: omp.git.Repo, path: str, rev: str, n: NewWorktree, flags: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    for key in ["core.sparseCheckout", "core.splitIndex"] {
+        if r.config(key) is .Some(v) { if !["false", "no", "off", "0"].any({ x => x == v }) { fail add_refused("$key is enabled") } }
+    }
+    let index = std.path.join(r.dir, "index")
+    if !omp.git.is_file(index) { fail add_refused("source index is missing") }
+    r.worktree_add(path, rev, omp.git.NewTree { detach: n.detach, bare: true })?
+    let linked = omp.git.require(path)?
+    let source = std.sys.Fs.resolve(r.root) ?? r.root
+    let holes: Vec<str> = [".git"]
+    for w in r.worktrees()? {
+        if below(source, std.sys.Fs.resolve(w.path) ?? w.path) is .Some(inner) { if !inner.is_empty() { holes.push(inner.clone()) } }
+    }
+    copy_around(source, linked.root, "", holes, flags)?
+    std.sys.Fs.write(std.path.join(linked.dir, "index"), std.sys.Fs.read(index) catch { e => fail disk(e) }) catch { e => fail disk(e) }
+    let dropped = drop_bound_files(linked)?
+    if n.keep_changes {
+        // Changes to tracked files below a dropped folder still belong to the person.
+        if !dropped.is_empty() { for f in linked.files()? { if dropped.any({ d => d.is_empty() || f.starts_with("$d/") }) { copy_live(r.root, linked.root, f)? } } }
+        fresh_stats(linked)
+        return
+    }
+    fresh_stats(linked)
+    linked.reset(.Hard)?
+    linked.clean(omp.git.Clean {})?
+}
+
+/// Lets the index know the new files, which saves git from reading them each time. Changed files make it answer 1.
+priv fn fresh_stats(linked: omp.git.Repo) needs { std.sys.Process } { let _ = try omp.git.git(linked.root, ["update-index", "-q", "--refresh"]) }
+
+/// Copies what is in `from/at` except `holes`, which are paths below `from`.
+priv fn copy_around(from: str, to: str, at: str, holes: Vec<str>, flags: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let whole: Vec<str> = []
+    for e in std.sys.Fs.list(std.path.join(from, at)) catch { e => fail disk(e) } {
+        let name = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+        if holes.contains(name) { continue }
+        if holes.any({ h => h.starts_with("$name/") }) {
+            std.sys.Fs.make_dir_all(std.path.join(to, name)) catch { e => fail disk(e) }
+            copy_around(from, to, name, holes, flags)?
+        } else { whole.push(std.path.join(from, name)) }
+    }
+    let i: u64 = 0
+    while i < whole.len() {
+        let args = flags.clone()
+        args.push("-pPR"); args.push("--")
+        // A command line has a limit.
+        let end = if i + 500 < whole.len() { i + 500 } else { whole.len() }
+        for k in i..end { args.push(whole[k].clone()) }
+        args.push("${std.path.join(to, at)}/")
+        let _ = tool(from, "cp", args)?
+        i = end
+    }
+}
+
+priv fn is_dotenv(name: str) -> bool { name == ".env" || name.starts_with(".env.") }
+
+/// Takes Python environments, CMake build folders and untracked `.env` files out of a fresh clone. Answers the folders,
+/// empty for the root itself.
+priv fn drop_bound_files(linked: omp.git.Repo) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let found = tool(linked.root, "find", [".", "-name", ".git", "-prune", "-o", "!", "-type", "d", "(", "-name", "pyvenv.cfg", "-o", "-name", "CMakeCache.txt", "-o", "-name", ".env", "-o", "-name", ".env.*", ")", "-print0"])?
+    let names = [p[2..p.len()].clone() for p in omp.git.nul_parts(std.text.from_utf8_lossy(found.view_of()))]
+    if names.is_empty() { return [] }
+    let tracked = linked.files()?
+    let folders: Vec<str> = []
+    for name in names {
+        let full = std.path.join(linked.root, name)
+        if is_dotenv(std.path.file_name(name) ?? "") {
+            if !tracked.contains(name) { std.sys.Fs.remove_tree(full) catch { e => fail disk(e) } }
+            continue
+        }
+        let at = match (try name.rfind("/")) { .Ok(i) => name[0..i].clone(), .Err(_) => "" }
+        folders.push(at.clone())
+        if !at.is_empty() { std.sys.Fs.remove_tree(std.path.join(linked.root, at)) catch { e => fail disk(e) }; continue }
+        for e in std.sys.Fs.list(linked.root) catch { e => fail disk(e) } {
+            if e.name != ".git" { std.sys.Fs.remove_tree(std.path.join(linked.root, e.name)) catch { e => fail disk(e) } }
+        }
+    }
+    folders
+}
+
+/// Makes `rel` below `to` what it is below `from`: a file, a link, or gone. Folders are left alone.
+priv fn copy_live(from: str, to: str, rel: str) needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let (a, b) = (std.path.join(from, rel), std.path.join(to, rel))
+    match (try std.sys.Fs.lstat(a)) {
+        .Err(_) => std.sys.Fs.remove_tree(b) catch { e => fail disk(e) },
+        .Ok(st) => {
+            if st.kind is .Dir { return }
+            std.sys.Fs.remove_tree(b) catch { e => fail disk(e) }
+            std.sys.Fs.make_dir_all(std.path.parent(b) ?? "/") catch { e => fail disk(e) }
+            let _ = tool(from, "cp", ["-pP", "--", a, b])?
+        },
+    }
+}
+
+/// Brings uncommitted work of `r` into a worktree that stands on the same commit: the files, and what of them is staged.
+priv fn carry_changes(r: omp.git.Repo, linked: omp.git.Repo) needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let parts = omp.git.nul_parts(r.status(.All, [], true)?)
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i].clone()
+        i += 1
+        if p.len() < 4 { continue }
+        copy_live(r.root, linked.root, p[3..p.len()])?
+        // A rename names its old path behind it.
+        if (p.starts_with("R") || p.starts_with("C") || p.byte(1) == 'R' || p.byte(1) == 'C') && i < parts.len() {
+            copy_live(r.root, linked.root, parts[i])?
+            i += 1
+        }
+    }
+    for e in std.sys.Fs.list(r.dir) ?? [] {
+        if e.name != "index" && !e.name.starts_with("sharedindex.") { continue }
+        std.sys.Fs.write(std.path.join(linked.dir, e.name), std.sys.Fs.read(std.path.join(r.dir, e.name)) catch { e => fail disk(e) }) catch { e => fail disk(e) }
+    }
+    fresh_stats(linked)
+}
+
+/// Runs the `post-checkout` hook in a new worktree with the arguments of `git worktree add`. Without a hook the code is 0.
+pub fn run_checkout_hook(root: str, commit: str) -> omp.git.Ran needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let none = "0".repeat(commit.len())
+    // A hook may install packages.
+    let how = omp.git.How { seconds: 86400 }
+    if !old_git(root)? { return omp.git.git(root, ["hook", "run", "--ignore-missing", "post-checkout", "--", none, commit.clone(), "1"], how)? }
+    let r = omp.git.require(root)?
+    let folder = r.line_of(["config", "--path", "--get", "core.hooksPath"]) ?? std.path.join(r.common, "hooks")
+    let script = "[ -x \"$$0\" ] || exit 0; GIT_EXEC_PATH=$$(git --exec-path); export GIT_EXEC_PATH GIT_PREFIX=; PATH=\"$$GIT_EXEC_PATH:$$PATH\" exec \"$$0\" \"$$@\""
+    let c = std.sys.command("sh")
+    c.args = ["-c", script, std.path.join(if folder.starts_with("/") { folder.clone() } else { std.path.join(root, folder) }, "post-checkout"), none, commit.clone(), "1"]
+    c.cwd = root.clone()
+    c.timeout_ns = how.seconds * 1_000_000_000
+    let done = std.sys.run_bytes(c, 0) catch { e => fail disk(e) }
+    omp.git.Ran { code: match done.status { .Code { code } => code.to_i32(), _ => -1 }, out: done.stdout.clone(), err: std.text.from_utf8_lossy(done.stderr.view_of()) }
+}
+
+/// Git before 2.36 has no `git hook run`.
+priv fn old_git(root: str) -> bool needs { std.sys.Process } fails { omp.git.Trouble } {
+    let words = omp.git.git(root, ["--version"])?.text().trim().split(" ")
+    if words.len() < 3 { return false }
+    let parts = words[2].split(".")
+    if parts.len() < 2 { return false }
+    let (major, minor) = (std.num.parse_u64(parts[0]) ?? 2, std.num.parse_u64(parts[1]) ?? 36)
+    major < 2 || (major == 2 && minor < 36)
+}
