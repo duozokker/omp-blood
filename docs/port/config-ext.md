@@ -984,7 +984,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Secrets: paste detection, named secrets, CLI
 
-- [ ] EXT-801 (P2) A paste matching a credential pattern or URL password (≥8) asks a card `Secret detected` with field placeholder `ephemeral` (Enter blank = session only, name = save as `@s:<name>`), `Not a secret`, Esc pastes plain. packages/coding-agent/src/ui/overlays/panels/secret-paste-prompt.tsx:53
+- [x] EXT-801 (P2) A paste matching a credential pattern or URL password (≥8) asks a card `Secret detected` with field placeholder `ephemeral` (Enter blank = session only, name = save as `@s:<name>`), `Not a secret`, Esc pastes plain. packages/coding-agent/src/ui/overlays/panels/secret-paste-prompt.tsx:53
 - [ ] EXT-802 (P2) A single token of 20–512 printable ASCII chars with ≥3 character classes (or ≥32 with digits+letters), entropy ≥3.6 and <2.5 chars per cl100k token counts as secret; UUIDs, hex digests of 32/40/64, emails, paths, URLs, readable names and placeholders do not. packages/coding-agent/src/secrets/detect.ts:125
 - [x] EXT-803 (P2) A secret name that looks like a credential or embeds ≥8 chars of the value is refused. packages/coding-agent/src/secrets/detect.ts:183
 - [x] EXT-804 (P2) Secret ids: lowercased, other chars to `-`, trimmed, max 64, must match `^[a-z0-9][a-z0-9._-]{0,63}$`; session-only ids are `e-` + 6 base36. packages/coding-agent/src/secrets/id.ts:3
@@ -992,7 +992,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-806 (P2) `@s:<name>` completes from ids only; referencing it activates just that row for the session; unknown: `Unknown secret @s:<id> — add it with /secrets add <id> or omp secrets add <id>`. packages/coding-agent/src/session/agent-session.ts:4636
 - [x] EXT-807 (P2) A resumed branch re-authorises the secrets referenced by its user messages and user skill prompts; other stored secrets stay unavailable. packages/coding-agent/src/secrets/session-secrets.ts:44
 - [x] EXT-808 (P2) `/secrets [list|add|rm <name>|#<n>]` manages saved and session secrets with hidden input. packages/coding-agent/src/slash-commands/builtin-session.ts:416
-- [ ] EXT-809 (P2) `omp secrets [list]`, `add|set <name> [--stdin]`, `rm|delete <name>`, `rename <old> <new>`; values never accepted as arguments; hidden prompt `Secret value (input hidden): `; shows `storage: agent.db (OS keychain unavailable)` when unsealed. packages/coding-agent/src/commands/secrets.ts:8
+- [x] EXT-809 (P2) `omp secrets [list]`, `add|set <name> [--stdin]`, `rm|delete <name>`, `rename <old> <new>`; values never accepted as arguments; hidden prompt `Secret value (input hidden): `; shows `storage: agent.db (OS keychain unavailable)` when unsealed. packages/coding-agent/src/commands/secrets.ts:8
 - [x] EXT-810 (P2) Rename errors: `A secret with the new ID already exists.`, `Secret to rename was not found.`, `Invalid secret ID.`; empty value: `A secret value cannot be empty.` packages/coding-agent/src/secrets/store.ts:21
 - [x] EXT-811 (P2) Turning protection off mid-session keeps handed-out placeholders resolving but obfuscates nothing new; registering then fails `Secret protection is disabled`. packages/coding-agent/src/secrets/session-secrets.ts:110
 
