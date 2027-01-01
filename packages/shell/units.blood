@@ -1,0 +1,190 @@
+/// Services as units of the omp daemon: they are seen by every session of the project, and with `launch.persist` they outlive
+/// omp. [[Shells.daemon]] carries the requests, in the daemon's own words; where it answers nothing, a service is a thread of
+/// this process, see `services.blood`.
+namespace omp.shell
+
+priv fn has_daemon() -> bool needs { Shells } { Shells.daemon("", .Null, "") is .Some(_) }
+
+/// Asks the daemon. Only for when there is one.
+priv fn ask_daemon(op: str, owner: str, fill: |mut omp.core.Obj| -> () from { fill }) -> Result<std.json.Value, str> needs { Shells } {
+    let o = omp.core.Obj.new()
+    fill(mut o)
+    Shells.daemon(op, omp.core.Obj.done(move o), owner) ?? .Err("there is no daemon")
+}
+
+/// The unit of a service, as requests name it. Whoever carries the request adds the project.
+priv fn unit_named(name: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("kind", "proc")
+    o.text("key", name)
+    omp.core.Obj.done(move o)
+}
+
+priv fn state_named(name: str) -> ServiceState {
+    match name { "starting" | "restarting" => .Starting, "running" => .Running, "ready" => .Ready, "stopping" => .Stopping, "failed" => .Failed, _ => .Exited }
+}
+
+/// A unit as the daemon describes it.
+priv fn service_in(unit: std.json.Value) -> Option<Service> {
+    let name = omp.core.text_at(unit, "key")?
+    let pids = omp.core.items_at(unit, "pids")
+    let state = state_named(omp.core.text_or(unit, "state", ""))
+    let hold = omp.core.text_or(omp.core.at(unit, "policy") ?? .Null, "hold", "leases")
+    .Some(Service {
+        name, owner: omp.core.text_or(unit, "owner", ""), command: omp.core.text_or(unit, "command", ""), cwd: omp.core.text_or(unit, "cwd", ""), on_terminal: true
+        state, pid: if state.is_over() || pids.is_empty() { 0 } else { pids[0].as_u64() ?? 0 }, started_ms: omp.core.uint_at(unit, "startedAt") ?? 0
+        ready_ms: omp.core.uint_at(unit, "readyAt"), ended_ms: omp.core.uint_at(unit, "exitedAt") ?? 0
+        code: if omp.core.at(unit, "exitCode") is .Some(n) { n.as_i64() } else { .None }
+        output: std.bytes.Bytes.new(), reader: LineReader.new(), told: true
+        mode: if hold == "leases" { "session" } else { hold }, adopted: omp.core.flag_at(unit, "adopted") ?? false, word: omp.core.text_or(unit, "state", "")
+    })
+}
+
+priv fn unit_of(answer: std.json.Value) -> Result<Service, str> {
+    match service_in(omp.core.at(answer, "unit") ?? .Null) { .Some(s) => .Ok(s), .None => .Err("Malformed daemon answer") }
+}
+
+/// The services of the project, and why they are not known.
+priv fn units_here(owner: str) -> (Vec<Service>, str) needs { Shells } {
+    match ask_daemon("list", owner, { mut o => o.text("kind", "proc") }) {
+        .Ok(v) => {
+            let out: Vec<Service> = []
+            for u in omp.core.items_at(v, "units") { if service_in(u) is .Some(s) { out.push(s) } }
+            (out, "")
+        },
+        .Err(why) => ([], why),
+    }
+}
+
+/// How one service stands.
+priv fn describe_unit(name: str, owner: str) -> Result<Service, str> needs { Shells } {
+    match ask_daemon("describe", owner, { mut o => o.put("unit", unit_named(name)) }) { .Ok(v) => unit_of(v), .Err(why) => .Err(why) }
+}
+
+/// Starts a service as a unit, in place of the one that had its name. Does not wait until it is ready.
+priv fn start_unit(order: ServiceOrder) -> Result<(), str> needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let base = at_desk { mut d => d.env.clone() }
+    let fixed = command_env(base)
+    overlay_env(mut fixed, order.env)
+    let env = base.clone()
+    overlay_env(mut env, fixed)
+    let shell = match (try open_shell(shell_key(order.owner, order.guard), fixed, base)) { .Ok(s) => s, .Err(e) => return .Err("Service launch failed: ${e.kind}") }
+    // The session's shell goes with the session; the daemon may start the service again after that.
+    let seed = std.text.from_utf8_lossy((std.sys.Fs.read("${shell.folder}/state") ?? []).view_of())
+    let kept = ask_daemon("seed", "") { mut o =>
+        o.text("name", order.name)
+        o.text("text", seed)
+    }
+    let source = match kept { .Ok(v) => omp.core.text_or(v, "path", ""), .Err(why) => return .Err(why) }
+    let vars = omp.core.Obj.new()
+    for (name, value) in env_pairs(env) { vars.text(name, value) }
+    let program = omp.core.Obj.new()
+    program.text("application", shell_path(base))
+    program.list("args", omp.core.texts(["--norc", "--noprofile", "-c", SERVICE_PROGRAM.clone(), "bash", source, order.command.clone()]))
+    program.put("env", omp.core.Obj.done(move vars))
+    program.text("cwd", order.cwd)
+    program.flag("pty", order.on_terminal)
+    if order.ready is .Some(r) {
+        let ready = omp.core.Obj.new()
+        if !r.log.is_empty() { ready.text("log", r.log) }
+        if r.port > 0 { ready.uint("port", r.port) }
+        if !r.host.is_empty() { ready.text("host", r.host) }
+        ready.uint("timeoutMs", r.timeout_ms)
+        program.put("ready", omp.core.Obj.done(move ready))
+    }
+    if !order.notify.is_empty() { program.text("notify", order.notify) }
+    let proc = omp.core.Obj.done(move program)
+    let policy = omp.core.Obj.new()
+    policy.text("hold", if order.persists { "persist" } else { "leases" })
+    if !order.persists {
+        policy.uint("idleMs", 0)
+        policy.text("onIdle", "stop")
+    }
+    policy.text("restart", "no")
+    policy.text("survive", "exec")
+    let held = omp.core.Obj.done(move policy)
+    let opened = ask_daemon("open", order.owner) { mut o =>
+        o.text("kind", "proc")
+        o.text("key", order.name)
+        o.text("label", order.name)
+        o.put("proc", proc.clone())
+        o.put("policy", held.clone())
+        // Without an owner nobody is told how it ends.
+        if order.tells || !order.notify.is_empty() { o.text("owner", order.owner) }
+        o.flag("replace", true)
+        o.flag("awaitReady", false)
+        o.flag("lease", !order.persists)
+    }
+    match opened { .Ok(_) => .Ok(()), .Err(why) => .Err(why) }
+}
+
+priv fn stop_unit(name: str, owner: str) -> Result<Service, str> needs { Shells } {
+    let done = ask_daemon("stop", owner) { mut o =>
+        o.put("unit", unit_named(name))
+        o.uint("timeoutMs", SERVICE_GRACE_MS)
+    }
+    match done { .Ok(v) => unit_of(v), .Err(why) => .Err(why) }
+}
+
+priv fn feed_unit(name: str, owner: str, text: str) -> Result<Service, str> needs { Shells } {
+    let done = ask_daemon("send", owner) { mut o =>
+        o.put("unit", unit_named(name))
+        o.text("data", text)
+    }
+    match done { .Ok(v) => unit_of(v), .Err(why) => .Err(why) }
+}
+
+/// Changes what a service outlives.
+priv fn set_unit_mode(name: str, owner: str, mode: str) -> Result<Service, str> needs { Shells } {
+    // A start anew would open the pages that the shared browser had before.
+    if mode == "detached" && (name == "omp.browser.headless" || name == "omp.browser.headed") { return .Err("$name is omp's project-shared browser and cannot be detached") }
+    // One that lives as long as somebody holds it would end at once, so it is held first.
+    let lease = ""
+    if mode == "session" {
+        let held = ask_daemon("open", owner) { mut o =>
+            o.text("kind", "proc")
+            o.text("key", name)
+            o.text("owner", owner)
+            o.flag("awaitReady", false)
+        }
+        match held { .Ok(v) => lease = omp.core.text_or(v, "lease", ""), .Err(why) => return .Err(why) }
+    }
+    let done = ask_daemon("mode", owner) { mut o =>
+        o.put("unit", unit_named(name))
+        o.text("mode", mode)
+    }
+    if done is .Err(_) && !lease.is_empty() { let _ = ask_daemon("release", owner, { mut o => o.text("lease", lease) }) }
+    match done { .Ok(v) => unit_of(v), .Err(why) => .Err(why) }
+}
+
+/// The last lines a service printed, in plain text.
+priv fn unit_log(name: str, owner: str) -> str needs { Shells } {
+    let got = ask_daemon("logs", owner) { mut o =>
+        o.put("unit", unit_named(name))
+        o.uint("lines", LOG_LINES)
+        o.flag("head", false)
+        o.flag("follow", false)
+        o.uint("timeoutMs", 1_000)
+    }
+    match got { .Ok(v) => { let text = omp.core.text_or(v, "text", ""); text.strip_suffix("\n") ?? text }, .Err(why) => why }
+}
+
+/// What the daemon told about the services of `owner` since the last call: lines they asked for, and which ended.
+priv fn unit_news(owner: str) -> (Vec<Notice>, Vec<Service>) needs { Shells } {
+    let (notices, ended) = (Vec<Notice>.new(), Vec<Service>.new())
+    let told = match ask_daemon("events", owner, { _ => }) { .Ok(v) => v, .Err(_) => return ([], []) }
+    for e in omp.core.items_at(told, "events") {
+        let unit = omp.core.at(e, "unit") ?? .Null
+        if omp.core.text_or(e, "ev", "") == "completed" {
+            if service_in(unit) is .Some(s) { ended.push(s) }
+            continue
+        }
+        let lines: Vec<str> = []
+        for l in omp.core.items_at(e, "lines") { if l.as_str() is .Some(t) { lines.push(t.clone()) } }
+        notices.push(Notice {
+            id: omp.core.text_or(unit, "key", ""), is_service: true, pattern: omp.core.text_or(e, "pattern", "")
+            report: Report { lines, omitted: omp.core.uint_at(e, "omitted") ?? 0, stopped: omp.core.flag_at(e, "stopped") ?? false }, running: true
+        })
+    }
+    (notices, ended)
+}

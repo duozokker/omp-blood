@@ -1,0 +1,206 @@
+/// Named services of a session as units of the daemon.
+namespace omp
+
+/// What the session holds on to.
+linear struct DaemonLink {
+    client: Option<omp.daemon.Client>
+    /// Names this process to the daemon across connections.
+    subscription: str
+    /// Who wants to hear of their services.
+    owners: Vec<str>
+    /// What came for them and was not fetched yet.
+    events: Vec<std.json.Value>
+    /// Units that live as long as somebody holds them: the id, and the request that holds it again on another connection.
+    held: Vec<(str, std.json.Value)>
+}
+
+priv fn DaemonLink.hang_up(mut d: DaemonLink) needs { std.sys.Net } {
+    if move std.mem.take(mut d.client) is .Some(c) { omp.daemon.Client.close(move c) }
+}
+
+priv fn DaemonLink.keep(mut d: DaemonLink, move c: omp.daemon.Client) needs { std.sys.Net } {
+    if move std.mem.replace(mut d.client, .Some(move c)) is .Some(old) { omp.daemon.Client.close(move old) }
+}
+
+/// Connects, and starts the daemon when none answers. What was held on an earlier connection is held again.
+priv fn DaemonLink.connect(mut d: DaemonLink) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Random
+} fails { omp.daemon.DaemonError } {
+    if d.client is .Some(_) { return }
+    let c = omp.daemon.Client.reach(omp.daemon.Place.here(), daemon_caller())?
+    d.keep(move c)
+    if !d.owners.is_empty() { d.subscribe([])? }
+    for (id, again) in std.mem.take(mut d.held) {
+        let got = match (try d.send("open", again)) { .Ok(v) => v, .Err(_) => continue }
+        // The name may belong to another one by now, which is not ours to keep.
+        if omp.core.text_or(omp.core.at(got, "unit") ?? .Null, "id", "") == id { d.held.push((id.clone(), again.clone())) } else {
+            let lease = omp.core.Obj.new()
+            lease.text("lease", omp.core.text_or(got, "lease", ""))
+            let _ = try d.send("release", omp.core.Obj.done(move lease))
+        }
+    }
+}
+
+priv fn DaemonLink.send(mut d: DaemonLink, op: str, request: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { omp.daemon.DaemonError } {
+    match move std.mem.take(mut d.client) {
+        .Some(c) => {
+            let got = try c.ask(op, { mut o => omp.core.each_field(request, { k, v => o.put(k, v.clone()) }) })
+            d.keep(move c)
+            got?
+        },
+        .None => fail omp.daemon.DaemonError { message: "Daemon connection closed" },
+    }
+}
+
+/// Says whose services this connection hears of; `done` are events that arrived.
+priv fn DaemonLink.subscribe(mut d: DaemonLink, done: Vec<str>) needs { std.sys.Net, std.sys.Clock } fails { omp.daemon.DaemonError } {
+    let o = omp.core.Obj.new()
+    o.text("subscriptionId", d.subscription)
+    o.list("owners", omp.core.texts(d.owners))
+    if !done.is_empty() { o.list("acks", omp.core.texts(done)) }
+    let _ = d.send("subscribe", omp.core.Obj.done(move o))?
+}
+
+/// What was told to `owner`. Never connects; what a broken connection still had is kept.
+priv fn DaemonLink.news(mut d: DaemonLink, owner: str) -> std.json.Value needs { std.sys.Net, std.sys.Clock } {
+    match move std.mem.take(mut d.client) {
+        .Some(c) => match c.take_events() {
+            .Some(list) => {
+                d.events.append_cloned(list)
+                d.keep(move c)
+            },
+            .None => omp.daemon.Client.close(move c),
+        },
+        .None => {},
+    }
+    let (mine, others, done) = (Vec<std.json.Value>.new(), Vec<std.json.Value>.new(), Vec<str>.new())
+    for e in std.mem.take(mut d.events) {
+        if omp.core.text_or(e, "owner", "") != owner {
+            others.push(e.clone())
+            continue
+        }
+        if omp.core.text_at(e, "completionId") is .Some(id) { done.push(id) }
+        mine.push(e.clone())
+    }
+    d.events = others
+    if !done.is_empty() && (try d.subscribe(done)) is .Err(_) { d.hang_up() }
+    let o = omp.core.Obj.new()
+    o.list("events", mine)
+    omp.core.Obj.done(move o)
+}
+
+/// Keeps the script a service begins with beside the daemon's own files, where a start anew finds it.
+priv fn keep_seed(scope: omp.daemon.Scope, name: str, text: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let of = match scope { .Project { dir } => dir.clone(), _ => scope.key() }
+    let n = omp.util.bun_hash(std.bytes.of_str(of).view_of())
+    let mark = std.enc.hex_str([(n >> (56 - i * 8) & 0xFF).to_u8() for i in 0..8u64].view_of())
+    let top = std.path.join(omp.daemon.daemon_dir(), "services")
+    let dir = std.path.join(top, "$mark/$name")
+    omp.collab.private_dir(omp.daemon.daemon_dir())?
+    omp.collab.private_dir(top)?
+    omp.collab.private_dir(std.path.parent(dir) ?? top)?
+    omp.collab.private_dir(dir)?
+    let file = std.path.join(dir, "shell.sh")
+    let f = std.sys.AtomicFile.create(file, 0o600)?
+    f.write_all(std.bytes.of_str(text).view_of()) catch { e => {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    } }
+    std.sys.AtomicFile.commit(move f)?
+    let o = omp.core.Obj.new()
+    o.text("path", file)
+    omp.core.Obj.done(move o)
+}
+
+/// Requests that are about one unit name it under `unit`, others are about the project as a whole.
+priv fn in_project(op: str, request: std.json.Value, scope: std.json.Value) -> std.json.Value {
+    if op == "release" { return request.clone() }
+    let o = omp.core.Obj.new()
+    omp.core.each_field(request, { k, v => if k != "unit" { o.put(k, v.clone()) } })
+    match omp.core.at(request, "unit") {
+        .Some(unit) => {
+            let u = omp.core.Obj.new()
+            omp.core.each_field(unit, { k, v => u.put(k, v.clone()) })
+            u.put("scope", scope.clone())
+            o.put("unit", omp.core.Obj.done(move u))
+        },
+        .None => o.put("scope", scope.clone()),
+    }
+    omp.core.Obj.done(move o)
+}
+
+priv fn DaemonLink.carry(mut d: DaemonLink, op: str, request: std.json.Value, owner: str, scope: omp.daemon.Scope) -> std.json.Value needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Random
+} fails { omp.daemon.DaemonError } {
+    d.connect()?
+    if !owner.is_empty() && !d.owners.contains(owner) {
+        d.owners.push(owner.clone())
+        d.subscribe([])?
+    }
+    let asked = in_project(op, request, scope.to_json())
+    let got = d.send(op, asked)?
+    if op == "open" && !omp.core.text_or(got, "lease", "").is_empty() {
+        let again = omp.core.Obj.new()
+        for k in ["kind", "key", "scope", "owner"] { if omp.core.at(asked, k) is .Some(v) { again.put(k, v.clone()) } }
+        again.flag("awaitReady", false)
+        let id = omp.core.text_or(omp.core.at(got, "unit") ?? .Null, "id", "")
+        d.held.retain({ h => h.0 != id })
+        d.held.push((id, omp.core.Obj.done(move again)))
+    }
+    // What is over or no longer lives by being held needs no one to hold it again.
+    // One that is just being taken back into the session still says the old way in the answer to `open`.
+    if omp.core.at(got, "unit") is .Some(u) && op != "open" {
+        let over = ["exited", "failed"].to_vec().contains(omp.core.text_or(u, "state", ""))
+        if over || omp.core.text_or(omp.core.at(u, "policy") ?? .Null, "hold", "leases") != "leases" {
+            let id = omp.core.text_or(u, "id", "")
+            d.held.retain({ h => h.0 != id })
+        }
+    }
+    got
+}
+
+fn open_daemon_link() -> std.sync.Shared<std.sync.Mutex<DaemonLink>> needs { std.sys.Random } {
+    std.sync.Shared.new_mutex(DaemonLink { client: .None, subscription: omp.daemon.new_id(), owners: [], events: [], held: [] })
+}
+
+/// See [[omp.shell.Shells.daemon]].
+fn ask_for_shells(link: std.sync.Shared<std.sync.Mutex<DaemonLink>>, own: Vec<str>, cwd: str, op: str, request: std.json.Value, owner: str) -> Option<Result<std.json.Value, str>> needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random
+} {
+    if op.is_empty() { return .Some(.Ok(.Null)) }
+    let scope = omp.daemon.Scope.Project { dir: omp.daemon.project_dir(cwd) }
+    // Tasks share the shells, and a service for sockets cannot be shared, so this is always the machine's own.
+    provide { std.sys.Env.Fixed(env_of(own)), std.sys.Unix.Live, std.sys.Dns.Live } {
+        if op == "seed" {
+            return .Some(match (try keep_seed(scope, omp.core.text_or(request, "name", ""), omp.core.text_or(request, "text", ""))) { .Ok(v) => .Ok(v), .Err(e) => .Err("$e") })
+        }
+        std.sync.Shared.with_mutex(link) { mut d =>
+            if op == "events" { return .Some(.Ok(d.news(owner))) }
+            let first = try d.carry(op, request, owner, scope)
+            let broken = match first { .Err(e) => e.message.starts_with("Daemon connection closed"), .Ok(_) => false }
+            if broken { d.hang_up() }
+            // To look again does no harm; anything else may have been done already.
+            let last = if broken && (op == "list" || op == "describe" || op == "logs") { try d.carry(op, request, owner, scope) } else { first }
+            .Some(match last { .Ok(v) => .Ok(v), .Err(e) => .Err(e.message.clone()) })
+        }
+    }
+}
+
+/// Services that only this session holds end with the connection.
+fn let_go_daemon(move link: std.sync.Shared<std.sync.Mutex<DaemonLink>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move link, |move d| {
+        let DaemonLink { client, .. } = move d
+        if move client is .Some(c) { omp.daemon.Client.close(move c) }
+    })
+}
+
+/// `own` is omp's environment, `cwd` the project. The shells stay those around it.
+layer omp.shell.Shells.Supervised(own: Vec<str>, cwd: str): omp.shell.Shells needs {
+    omp.shell.Shells, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random
+} {
+    let link: std.sync.Shared<std.sync.Mutex<DaemonLink>> = open_daemon_link()
+    defer let_go_daemon(move link)
+
+    fn desk() -> std.sync.Shared<std.sync.Mutex<omp.shell.Desk>> { omp.shell.Shells.desk() }
+    fn daemon(op: str, request: std.json.Value, owner: str) -> Option<Result<std.json.Value, str>> { ask_for_shells(link, own, cwd, op, request, owner) }
+}

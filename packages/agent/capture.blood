@@ -1,0 +1,148 @@
+/// Auto-learn after a turn (`autolearn.autoContinue`): a private run over the conversation that may only call `learn` and `manage_skill`.
+/// Nothing of it enters the conversation.
+///
+///     if may_capture(outcome, goal_before) { Memo.owe_capture(capture_of(options)) }    // when a turn has ended
+///     while Memo.take_capture() is .Some(c) { run_capture(c) }                          // in a task of its own
+///
+/// `Memo.drop_captures()` ends the one that runs and forgets the one that waits. So does a change of the session.
+namespace omp.agent
+
+const CAPTURE_TOOLS: [str; 2] = ["manage_skill", "learn"]
+
+/// The request of the turn that ended, with the tools that count here.
+pub struct Capture { request: omp.core.ModelRequest, specs: Vec<omp.core.ToolSpec>, options: Options, session: str }
+
+/// Whether the turn was long enough and nothing speaks against it. Whoever calls it looks after plan and goal mode.
+pub fn may_capture(o: Outcome, options: Options) -> bool needs { omp.core.Settings } {
+    if options.context.depth > 0 || options.single || o.end == .Aborted { return false }
+    if !omp.core.setting_flag("autolearn.enabled", false) || !omp.core.setting_flag("autolearn.autoContinue", false) { return false }
+    let last: omp.core.StopReason = .Stop
+    let ran: u64 = 0
+    for m in o.messages {
+        if m.role == .Assistant { last = m.stop }
+        if m.role == .ToolResult { ran += 1 }
+    }
+    last != .Aborted && ran >= omp.core.setting_uint("autolearn.minToolCalls", 5)
+}
+
+/// Keeps the conversation as it stands now: the next turn may begin before the run does. `.None` without a tool to learn with.
+pub fn capture_of(o: Options) -> Option<Capture> needs { omp.util.tokens.TokenCount, omp.core.Tools, omp.core.Session, omp.core.Settings, Memo, std.sys.Clock } {
+    let plain = as_last_run(o)
+    plain.must_call = false
+    let l = opened(plain)
+    let all = omp.core.Tools.specs(o.context)
+    let found = false
+    for name in CAPTURE_TOOLS {
+        let spec = spec_for(name, all) ?? continue
+        found = true
+        if spec_for(name, l.specs) is .None { l.specs.push(spec.clone()) }
+    }
+    if !found { return .None }
+    let specs = l.specs.clone()
+    let request = side_request(l, .None, "")
+    // The two notes a side question ends with.
+    request.messages.truncate(request.messages.len() - 2)
+    if request.model.api == "openai-responses" { for m in mut request.messages { forget_reasoning(mut m, request.model) } }
+    request.messages.push(omp.core.Message {
+        role: .User, content: [omp.core.Block.text(worded("system/autolearn-nudge-autocontinue", []))], timestamp: now_ms(), carry: [("attribution", .Str("agent"))]
+    })
+    .Some(Capture { request, specs, options: plain, session: omp.core.Session.id() })
+}
+
+/// The run has a connection of its own, and the provider would not know the thoughts of the other one.
+priv fn forget_reasoning(mut m: omp.core.Message, model: omp.core.Model) {
+    if m.role != .Assistant || m.provider != model.provider || m.api != model.api || m.model != model.id { return }
+    let blocks: Vec<omp.core.Block> = []
+    for b in m.content { blocks.push(if b is .Thinking { text, carry, .. } { omp.core.Block.Thinking { text: text.clone(), signature: .None, carry: carry.clone() } } else { b.clone() }) }
+    m.content = blocks
+}
+
+/// Runs until the model is done, or a limit ends it. Skills it wrote and the limit are told as notices.
+pub fn run_capture(c: Capture) needs { omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let dropped = Memo.captures_dropped()
+    let req = c.request.clone()
+    let most = omp.core.setting_uint("autolearn.maxTurns", 10)
+    let repeats = Repeats {}
+    let turns: u64 = 0
+    loop {
+        let m = ask_capture(req, c.session, dropped)
+        if is_capture_over(c.session, dropped) || m.stop == .Aborted { return }
+        if m.stop == .Error {
+            std.Log.log(.Warn, "", "auto-learn capture failed", [.Str("err", m.error ?? "")])
+            return
+        }
+        let calls = m.calls()
+        if calls.is_empty() || (m.stop != .ToolUse && m.stop != .Stop) { return }
+        req.messages.push(m.clone())
+        let (results, changed) = capture_calls(calls, c, dropped)
+        req.messages.append_cloned(results)
+        if !changed.is_empty() { tell_of_capture("${std.text.join(changed, ", ")}.") }
+        if is_capture_over(c.session, dropped) { return }
+        turns += 1
+        if turns >= most {
+            std.Log.log(.Warn, "", "Auto-learn capture reached its model-turn limit; stopping capture", [.Int("turns", turns.to_i64())])
+            tell_of_capture("Auto-learn capture stopped after $turns model requests (autolearn.maxTurns).")
+            return
+        }
+        if !omp.core.setting_flag("model.toolCallLoopGuard.enabled", true) { continue }
+        let exempt = setting_words("model.toolCallLoopGuard.exemptTools") ?? ["wait", "vibe_wait"]
+        let threshold = std.num.max(1, omp.core.setting_uint("model.toolCallLoopGuard.threshold", 5))
+        if repeated(mut repeats, m, results, c.specs, threshold, exempt) is .Some(r) {
+            std.Log.log(.Warn, "", "Auto-learn capture tool-call loop detected; stopping capture", [.Str("toolName", r.call.name.clone()), .Int("count", r.count.to_i64())])
+            tell_of_capture("Auto-learn capture stopped: it repeated ${r.call.name} ${r.count} times.")
+            return
+        }
+    }
+}
+
+priv fn tell_of_capture(text: str) needs { omp.core.Front } { omp.core.Front.emit(.Notice { level: .Info, text: text.clone(), source: "auto-learn" }) }
+
+priv fn is_capture_over(session: str, dropped: u64) -> bool needs { omp.core.Front, omp.core.Session, Memo } {
+    omp.core.Front.stopped() || Memo.captures_dropped() != dropped || omp.core.Session.id() != session
+}
+
+/// One request. Its words go nowhere.
+priv fn ask_capture(req: omp.core.ModelRequest, session: str, dropped: u64) -> omp.core.Message needs { omp.core.Llm, omp.core.Front, omp.core.Session, Memo, std.tasks.Tasks } {
+    let blank = omp.core.Message { role: .Assistant, api: req.model.api.clone(), provider: req.model.provider.clone(), model: req.model.id.clone() }
+    let reply = omp.core.beside({ => omp.core.Llm.stream(req) { _ => !is_capture_over(session, dropped) } }, { =>
+        if is_capture_over(session, dropped) { return .Some(cut_short(blank)) }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+        .None
+    })
+    reply.message.clone()
+}
+
+/// The results of a round in the order of its calls, and what became of skills.
+priv fn capture_calls(calls: Vec<omp.core.ToolCall>, c: Capture, dropped: u64) -> (Vec<omp.core.Message>, Vec<str>)
+    needs { omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, std.sys.Clock, std.tasks.Tasks }
+{
+    let out: Vec<omp.core.Message> = []
+    let changed: Vec<str> = []
+    for call in calls {
+        if is_capture_over(c.session, dropped) { break }
+        let result = capture_call(call, c)
+        if skill_change(call.name, result) is .Some(words) { changed.push(words.clone()) }
+        out.push(result.to_message(call, now_ms()))
+    }
+    (out, changed)
+}
+
+priv fn capture_call(call: omp.core.ToolCall, c: Capture) -> omp.core.ToolResult needs { omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, std.sys.Clock, std.tasks.Tasks } {
+    let r = ready(call, c.specs, c.options.intent)
+    if r.fault is .Some(why) { return error_result(why) }
+    if !CAPTURE_TOOLS.any({ n => n == r.call.name }) { return error_result(worded("system/autolearn-capture-refused", [])) }
+    let ctx = c.options.context
+    match refusal(r.call, omp.core.Tools.risk(r.call, ctx), ctx, "", { keys => omp.core.Tools.allow_for_good(keys, r.call.name) }) {
+        .Some(why) => error_result(why),
+        .None => perform(r, c.options),
+    }
+}
+
+/// What a call did to a skill, as `Created "name"`.
+priv fn skill_change(tool: str, r: omp.core.ToolResult) -> Option<str> {
+    if r.is_error || !CAPTURE_TOOLS.any({ n => n == tool }) { return .None }
+    let d = r.details ?? return .None
+    let name = omp.core.text_at(d, "name") ?? (omp.core.text_at(d, "skill") ?? return .None)
+    let verb = match omp.core.text_or(d, "action", "") { "create" => "Created", "update" => "Updated", "delete" => "Deleted", _ => return .None }
+    .Some("$verb \"$name\"")
+}
