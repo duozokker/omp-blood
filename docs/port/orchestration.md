@@ -77,7 +77,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-028 (P2) `task.autoParallel` (`off`|`suggest`|`on`) asks the judge role which parts of a new top-level prompt can run concurrently; `suggest` reports, `on` tells the agent to delegate. packages/coding-agent/src/task/settings.ts:297
 - [ ] TASK-029 (P3) `task.steps` sends at most 4 prompts per agent (more steps are grouped), one after each delivered stage; earlier stages' reports reach the parent as progress messages, the last result is returned; progress persists in `task-steps` entries. packages/coding-agent/src/task/steps.ts:25
 - [ ] TASK-030 (P3) `task.perCallModel` (`off`|`eval`|`on`) plus `task.perCallModelAllow`: a per-call `provider/model-id[@upstream][:level]` must be a chat model approved by a non-project chat role, the agent's own frontmatter or the parent model; errors name the reason and forbid substitution; retry fallback, context promotion and prewalk are off for it. packages/coding-agent/src/task/model-approval.ts:359
-- [ ] TASK-031 (P3) `/`-command files for workflows are discovered and expanded with arguments (task commands). packages/coding-agent/src/task/commands.ts:119
+- [x] TASK-031 (P3) `/`-command files for workflows are discovered and expanded with arguments (task commands). packages/coding-agent/src/task/commands.ts:119
 
 ### Agent definitions
 - [x] TASK-032 (P1) Bundled agents `scout`, `reviewer`, `security-reviewer`, `task` (model `@task`, thinking auto, spawns `*`) and `sonic` (model `@smol`, thinking medium) with upstream descriptions and prompts. packages/coding-agent/src/task/agents.ts:45
