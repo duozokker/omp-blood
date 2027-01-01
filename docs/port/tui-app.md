@@ -710,10 +710,10 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Terminal title and status reports
 
-- [ ] APP-542 (P1) The terminal title reads `π > <label>` when idle, `π <spinner> <label>` while working and `π ! <label>` while waiting on the user; the label is the session name, else the folder; `tui.titleState` off gives `π: <label>`. packages/coding-agent/src/utils/title-generator.ts:970
-- [ ] APP-543 (P1) Titles made by the model or a user lose their control characters before they reach the terminal. packages/coding-agent/src/utils/title-generator.ts:659
-- [ ] APP-544 (P1) A completion notification says `Complete` (`completion.notify`, default on), a question `Waiting for input` (`ask.notify`, default on); the error one `Stopped with error` is off by default (`error.notify`). packages/coding-agent/src/modes/controllers/event-controller.ts:3984, packages/coding-agent/src/tools/ask.ts:522, packages/coding-agent/src/modes/settings.ts:1956
-- [ ] APP-545 (P2) Title spinner styles are `centered` (default), `braille`, `pulse`, `dots`, `line`, each one column wide; under WSL, in VS Code and with `tui.spinnerInterval` 0 the working sign is a still `:`. packages/coding-agent/src/utils/title-generator.ts:877, packages/coding-agent/src/utils/title-generator.ts:885
+- [x] APP-542 (P1) The terminal title reads `π > <label>` when idle, `π <spinner> <label>` while working and `π ! <label>` while waiting on the user; the label is the session name, else the folder; `tui.titleState` off gives `π: <label>`. packages/coding-agent/src/utils/title-generator.ts:970
+- [x] APP-543 (P1) Titles made by the model or a user lose their control characters before they reach the terminal. packages/coding-agent/src/utils/title-generator.ts:659
+- [x] APP-544 (P1) A completion notification says `Complete` (`completion.notify`, default on), a question `Waiting for input` (`ask.notify`, default on); the error one `Stopped with error` is off by default (`error.notify`). packages/coding-agent/src/modes/controllers/event-controller.ts:3984, packages/coding-agent/src/tools/ask.ts:522, packages/coding-agent/src/modes/settings.ts:1956
+- [x] APP-545 (P2) Title spinner styles are `centered` (default), `braille`, `pulse`, `dots`, `line`, each one column wide; under WSL, in VS Code and with `tui.spinnerInterval` 0 the working sign is a still `:`. packages/coding-agent/src/utils/title-generator.ts:877, packages/coding-agent/src/utils/title-generator.ts:885
 - [ ] APP-546 (P2) `tui.titlePrefix` goes before the title with a space; a title set by an extension is shown as it is until the session is renamed or the extension sets an empty one. packages/coding-agent/src/utils/title-generator.ts:844, packages/coding-agent/src/utils/title-generator.ts:1017
 - [ ] APP-547 (P2) After teardown started, no late timer writes a title or restarts the spinner. packages/coding-agent/src/utils/title-generator.ts:922
 - [ ] APP-548 (P2) In a Tern terminal the title is the session name (else `omp`), with ` · #<n>` for the branch's pull request. packages/coding-agent/src/utils/title-generator.ts:1007
@@ -754,8 +754,8 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-574 (P1) Resuming draws the transcript in portions of 32 messages or 8 ms, so typing works meanwhile; a replay overtaken by a newer one is dropped. packages/coding-agent/src/modes/utils/ui-helpers.ts:131, packages/coding-agent/src/modes/utils/ui-helpers.ts:350
 - [ ] APP-575 (P1) A rebuilt transcript looks as it did live: same grouping of reads, last `todo` card, turn totals, one card per job with its latest state. packages/coding-agent/src/modes/utils/ui-helpers.ts:566, packages/coding-agent/src/modes/utils/ui-helpers.ts:995
 - [ ] APP-576 (P1) Calls without a stored result show as ended with the turn's error; during a running turn they stay open and get their result. packages/coding-agent/src/modes/utils/ui-helpers.ts:871, packages/coding-agent/src/modes/utils/ui-helpers.ts:1074
-- [ ] APP-577 (P1) With `display.smoothStreaming` text appears at 30 steps a second, at least 3 characters each, catching up within about 8 steps, and never splits a character. packages/coding-agent/src/modes/controllers/streaming-reveal.ts:9
-- [ ] APP-578 (P1) Text before a tool call is shown in full before the tool's card appears. packages/coding-agent/src/modes/controllers/streaming-reveal.ts:212
+- [x] APP-577 (P1) With `display.smoothStreaming` text appears at 30 steps a second, at least 3 characters each, catching up within about 8 steps, and never splits a character. packages/coding-agent/src/modes/controllers/streaming-reveal.ts:9
+- [x] APP-578 (P1) Text before a tool call is shown in full before the tool's card appears. packages/coding-agent/src/modes/controllers/streaming-reveal.ts:212
 - [ ] APP-579 (P2) Streamed tool arguments are revealed at the same pace, decoded from incomplete JSON; the final arguments replace them at once. packages/coding-agent/src/modes/controllers/tool-args-reveal.ts:351, packages/coding-agent/src/modes/controllers/tool-args-reveal.ts:415
 - [ ] APP-580 (P2) Status lines with the same key replace each other while nothing else came after them. packages/coding-agent/src/modes/utils/ui-helpers.ts:366, packages/coding-agent/src/modes/utils/ui-helpers.ts:375
 - [ ] APP-581 (P2) A wait run keeps the newest 200 output lines per job. packages/coding-agent/src/modes/utils/displaceable.ts:36
@@ -794,8 +794,8 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Words with a meaning in a prompt
 
-- [ ] APP-605 (P1) `ultrathink`, `orchestrate`, `workflowz`, `chillax` and `jevify` as whole words outside code and tags add a hidden notice and glow in the composer and in the sent prompt; each has its own switch. packages/coding-agent/src/modes/magic-keywords.ts:87, packages/coding-agent/src/modes/view-model/prompt/markdown-prose.ts:3
-- [ ] APP-606 (P2) `orchestrate` needs the `task` tool, `workflowz` also `eval`, `jevify` `eval`; without them the word does nothing. packages/coding-agent/src/modes/magic-keywords.ts:111, packages/coding-agent/src/modes/magic-keywords.ts:121
+- [x] APP-605 (P1) `ultrathink`, `orchestrate`, `workflowz`, `chillax` and `jevify` as whole words outside code and tags add a hidden notice and glow in the composer and in the sent prompt; each has its own switch. packages/coding-agent/src/modes/magic-keywords.ts:87, packages/coding-agent/src/modes/view-model/prompt/markdown-prose.ts:3
+- [x] APP-606 (P2) `orchestrate` needs the `task` tool, `workflowz` also `eval`, `jevify` `eval`; without them the word does nothing. packages/coding-agent/src/modes/magic-keywords.ts:111, packages/coding-agent/src/modes/magic-keywords.ts:121
 - [ ] APP-607 (P2) `ultrathink` asks for the highest automatic thinking, `chillax` for the lowest effort. packages/coding-agent/src/modes/magic-keywords.ts:88, packages/coding-agent/src/modes/magic-keywords.ts:98
 - [ ] APP-608 (P2) `+500k`, `+2m` or `+1000` as a word sets a token budget for the turn; a trailing `!` makes it a hard limit. packages/coding-agent/src/modes/turn-budget.ts:1, packages/coding-agent/src/modes/turn-budget.ts:13
 
