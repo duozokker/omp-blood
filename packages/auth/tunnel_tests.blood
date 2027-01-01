@@ -1,0 +1,169 @@
+namespace omp.auth
+
+/// A client's end of a tunnel.
+priv fn tunnel_dial(port: u16, token: str, protocol: str, mut got: std.bytes.Bytes) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd = match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) { .Ok(f) => move f, .Err(_) => return .None }
+    std.sys.Net.send(fd, std.bytes.of_str("GET /v1/tunnel HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: $protocol\r\nAuthorization: Bearer $token\r\nX-Omp-App: probe\r\n\r\n").view_of()) ?? ()
+    while !std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") && (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
+    .Some(move fd)
+}
+
+priv fn tunnel_say(fd: std.os.Fd, opcode: u8, payload: [u8]) needs { std.sys.Net } { std.sys.Net.send(fd, http.ws_encode_frame(true, opcode, payload, .Some([1, 2, 3, 4])).view_of()) ?? () }
+
+/// The next message in words: its kind, its number and its text. Data is added to `packed` and told as `18 <number>`.
+priv fn tunnel_piece(fd: std.os.Fd, mut got: std.bytes.Bytes, mut packed: Vec<u8>) -> str needs { std.sys.Net } {
+    loop {
+        match http.ws_decode_frame(got.view_of(), 1_000_000) {
+            .Incomplete => if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { return "gone" },
+            .Frame { frame, consumed } => {
+                let p = frame.payload
+                let code = frame.opcode
+                got.consume(consumed)
+                if code == http.WS_OPCODE_PING { continue }
+                if code == http.WS_OPCODE_CLOSE { return "close ${p[0].to_u64() * 256 + p[1].to_u64()} ${std.text.from_utf8_lossy(p[2..p.len()])}" }
+                let at: u64 = 2
+                let seq = take_uint(p, mut at) ?? 0
+                if p[0] == 0x12 { packed.push_bytes(p[at..p.len()]); return "18 $seq" }
+                return "${p[0]} $seq ${std.text.from_utf8_lossy(p[at..p.len()])}"
+            },
+            _ => return "broken",
+        }
+    }
+}
+
+/// The next message that is no data.
+priv fn tunnel_hear(fd: std.os.Fd, mut got: std.bytes.Bytes, mut packed: Vec<u8>) -> str needs { std.sys.Net } {
+    loop {
+        let heard = tunnel_piece(fd, mut got, mut packed)
+        if !heard.starts_with("18 ") { return heard }
+    }
+}
+
+priv fn body_sum(body: [u8]) -> str {
+    let n = std.hash.xxh64(body, 0)
+    let bytes: Vec<u8> = []
+    for i in 0..8 { bytes.push((n >> (56 - 8 * i) & 0xff).to_u8()) }
+    std.enc.hex_str(bytes.view_of())
+}
+
+/// Sends `body` as what follows the first `keep` bytes of `anchor`, in frames of at most 40 payload bytes.
+priv fn tunnel_ask(fd: std.os.Fd, seq: u64, path: str, body: str, anchor: Option<TunnelAnchor>, keep: u64) needs { std.sys.Net } {
+    let (packed, base): (Vec<u8>, u64) = match anchor {
+        .None => (std.compress.zstd.compress(std.bytes.of_str(body)), 0),
+        .Some(a) => {
+            let d = a.body[keep..a.body.len()].to_vec()
+            d.push_bytes(a.answer.view_of())
+            (std.compress.zstd.compress_with_dict(std.bytes.of_str(body)[keep..body.len()], std.compress.zstd.Dict.raw_content(d.view_of())), a.seq)
+        },
+    }
+    let head = "{\"path\":\"$path\",\"h\":{\"content-type\":\"application/json\",\"authorization\":\"Bearer stolen\"},\"base\":$base,\"keep\":$keep,\"len\":${body.len()},\"sum\":\"${body_sum(std.bytes.of_str(body))}\",\"plen\":${packed.len()}}"
+    let first: Vec<u8> = [1, 0]
+    push_uint(mut first, seq)
+    push_uint(mut first, head.len())
+    first.push_bytes(std.bytes.of_str(head))
+    let at = std.num.min(40, packed.len())
+    first.push_bytes(packed[0..at])
+    tunnel_say(fd, http.WS_OPCODE_BINARY, first.view_of())
+    while at < packed.len() {
+        let end = std.num.min(at + 40, packed.len())
+        tunnel_say(fd, http.WS_OPCODE_BINARY, framed(2, seq, packed[at..end]).view_of())
+        at = end
+    }
+}
+
+priv fn chat_body(said: str, is_stream: bool) -> str { "{\"model\":\"mine\",\"stream\":$is_stream,\"messages\":[{\"role\":\"user\",\"content\":\"$said\"}]}" }
+
+test "a tunnel carries turns as changes, answers as posted ones are, and closes as upstream does" {
+    let stopped = std.sync.Shared.new_mutex<u16>(0)
+    defer std.sync.Shared.release_mutex(move stopped)
+    let port = std.sync.Shared.new_mutex<u16>(0)
+    defer std.sync.Shared.release_mutex(move port)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()), GatewayModels.Fixed([], [omp.core.Model { id: "mine", ..gw_model("{}", "openai-completions", "local") }]) } {
+        provide { Ticking(stopped) } {
+            let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let desk = GatewayDesk.new()
+            defer desk.release()
+            provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+                scope {
+                    let site = GatewaySite { bind: "127.0.0.1:0", token: "own-door", clients: .Some([ci_client(.None, .None)]) }
+                    let server = fork { provide { std.sys.Env.Empty } {
+                        try serve_gateway(site, desk, { url => let p = std.text.parse_u64(url.split(":")[2]) ?? 0; std.sync.Shared.with_mutex(port) { mut x => x = p.to_u16() } })
+                    } }
+                    let until = std.sys.Clock.now() + 20_000_000_000
+                    while bound_port(port) == 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+                    let at = bound_port(port)
+                    for (token, protocol, want) in [("nobody", TUNNEL_NAME, "HTTP/1.1 401 "), ("own-door", "chat", "HTTP/1.1 426 ")] {
+                        let got = std.bytes.Bytes.new()
+                        let .Some(fd) = move tunnel_dial(at, token, protocol, mut got) else { assert false; return }
+                        defer std.sys.Net.close_quiet(move fd)
+                        assert std.text.from_utf8_lossy(got.view_of()).starts_with(want)
+                    }
+
+                    let got = std.bytes.Bytes.new()
+                    let .Some(fd) = move tunnel_dial(at, CI_TOKEN, "x, $TUNNEL_NAME", mut got) else { assert false; return }
+                    defer std.sys.Net.close_quiet(move fd)
+                    let opened = std.text.ascii_lower_str(std.text.from_utf8_lossy(got.view_of()))
+                    assert opened.starts_with("http/1.1 101 ") && opened.contains("sec-websocket-protocol: omp-tunnel.v1\r\n") && opened.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo=\r\n")
+                    got.consume((std.text.from_utf8_lossy(got.view_of()).find("\r\n\r\n") ?? 0) + 4)
+                    let none: Vec<u8> = []
+                    assert tunnel_hear(fd, mut got, mut none).starts_with("16 0 {\"v\":1,\"max_body\":16777216,")
+
+                    let first = chat_body("end", false)
+                    tunnel_ask(fd, 1, "/v1/chat/completions", first, .None, 0)
+                    let packed: Vec<u8> = []
+                    let head = tunnel_hear(fd, mut got, mut packed)
+                    assert head.starts_with("17 1 {\"status\":200,\"h\":{\"content-type\":\"application/json") && head.contains("x-request-id")
+                    let end = tunnel_hear(fd, mut got, mut packed)
+                    let answer = std.compress.zstd.decompress(packed.view_of(), 1_000_000) ?? []
+                    assert end == "19 1 {\"complete\":true,\"bytes\":${answer.len()}}" && std.text.from_utf8_lossy(answer.view_of()).contains("chat.completion")
+
+                    // The second one reuses the start of the first and refers to its answer; it streams.
+                    let anchor = TunnelAnchor { seq: 1, body: std.bytes.of_str(first), answer: answer.clone() }
+                    tunnel_ask(fd, 2, "/v1/chat/completions", chat_body("end", true), .Some(anchor.clone()), 15)
+                    let streamed: Vec<u8> = []
+                    assert tunnel_hear(fd, mut got, mut streamed).contains("text/event-stream")
+                    assert tunnel_hear(fd, mut got, mut streamed).starts_with("19 2 {\"complete\":true,")
+                    assert std.text.from_utf8_lossy(std.compress.zstd.decompress(streamed.view_of(), 1_000_000) ?? []).contains("data: [DONE]")
+
+                    // An anchor that is not held, a path that is not served, then one that goes through and is given up.
+                    tunnel_ask(fd, 3, "/v1/chat/completions", first, .Some(anchor.clone()), 15)
+                    assert tunnel_hear(fd, mut got, mut none) == "20 3 {\"code\":\"base_unknown\",\"started\":false}"
+                    tunnel_ask(fd, 4, "/v1/models", first, .None, 0)
+                    assert tunnel_hear(fd, mut got, mut none) == "20 4 {\"code\":\"unsupported_path\",\"started\":false}"
+                    tunnel_ask(fd, 5, "/v1/chat/completions", chat_body("on and on", true), .None, 0)
+                    assert tunnel_hear(fd, mut got, mut none).starts_with("17 5 ")
+                    tunnel_ask(fd, 6, "/v1/chat/completions", first, .None, 0)
+                    assert tunnel_hear(fd, mut got, mut none) == "20 6 {\"code\":\"busy\",\"started\":false}"
+                    // The opening and the first words: the model is at work.
+                    for _ in 0..3 { assert tunnel_piece(fd, mut got, mut none) == "18 5" }
+                    tunnel_say(fd, http.WS_OPCODE_BINARY, [3, 0, 5])
+                    assert tunnel_hear(fd, mut got, mut none).starts_with("19 5 {\"complete\":false,")
+                    while bound_port(stopped) == 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+                    assert bound_port(stopped) == 1
+
+                    // A client taken off the list is refused at its next request.
+                    admit_clients(desk, "own-door", []) ?? ()
+                    tunnel_ask(fd, 7, "/v1/chat/completions", first, .None, 0)
+                    assert tunnel_hear(fd, mut got, mut none) == "close 4001 unauthorized"
+
+                    for (message, is_text, want) in [("hi", true, "close 4010 text message"), ("\u{9}", false, "close 4010 bad frame"), ("\u{2}\u{0}\u{1}", false, "close 4010 stray chunk"), ("\u{21}\u{0}\u{0}", false, "close 4010 unexpected frame"), ("", false, "")] {
+                        let heard = std.bytes.Bytes.new()
+                        let .Some(own) = move tunnel_dial(at, "own-door", TUNNEL_NAME, mut heard) else { assert false; return }
+                        defer std.sys.Net.close_quiet(move own)
+                        heard.consume((std.text.from_utf8_lossy(heard.view_of()).find("\r\n\r\n") ?? 0) + 4)
+                        assert tunnel_hear(own, mut heard, mut none).starts_with("16 0 ")
+                        if message.is_empty() {
+                            desk.stop()
+                            assert tunnel_hear(own, mut heard, mut none) == "32 0 {\"reason\":\"drain\"}" && tunnel_hear(own, mut heard, mut none) == "close 4000 drain"
+                        } else {
+                            tunnel_say(own, if is_text { http.WS_OPCODE_TEXT } else { http.WS_OPCODE_BINARY }, std.bytes.of_str(message))
+                            assert tunnel_hear(own, mut heard, mut none) == want
+                        }
+                    }
+                    assert server.join_ok() is .Ok(_)
+                }
+            }
+        }
+    }
+}
