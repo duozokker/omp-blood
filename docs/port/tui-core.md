@@ -162,7 +162,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-101 (P1) Inline mode draws on the main screen: finished history rows are written once into the terminal's own scrollback (by monotonically increasing batch id), and only the live viewport below is repainted. packages/tui/src/driver/output/writer.ts:809
 - [x] TUI-102 (P1) Only changed rows are rewritten, reached with relative cursor moves and line feeds past the bottom; rows left over below a shorter frame are erased. packages/tui/src/driver/output/writer.ts:993
-- [ ] TUI-103 (P1) When history pushes content up or many rows move (≥3 changed, ≥2 of them moved), the writer scrolls with insert/delete-line instead of rewriting. packages/tui/src/driver/output/writer.ts:908
+- [x] TUI-103 (P1) When history pushes content up or many rows move (≥3 changed, ≥2 of them moved), the writer scrolls with insert/delete-line instead of rewriting. packages/tui/src/driver/output/writer.ts:908
 - [x] TUI-104 (P1) Each update is wrapped in synchronized output (`CSI ?2026h/l`) when supported; otherwise the cursor is hidden while drawing; autowrap is off around row drawing; nothing is written when nothing changed. packages/tui/src/driver/output/writer.ts:1613
 - [x] TUI-105 (P1) The viewport is clipped to the screen height from the top; the hardware cursor follows the frame's cursor row/column, clamped to the width, and is hidden when the frame has none. packages/tui/src/driver/output/writer.ts:784
 - [x] TUI-106 (P1) On start the frame begins at the current cursor row (after a newline if the column is not 0), so the shell's output above is kept. packages/tui/src/driver/output/writer.ts:414
@@ -175,7 +175,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-111 (P1) Resize events are coalesced for 100 ms; during the drag the live viewport is shown on the alternate screen (skipped for in-place terminals and tmux with rebuild+sync), so scrollback is not filled with fragments. packages/tui/src/driver/output/writer.ts:534
 - [x] TUI-112 (P1) After settling with mode `rebuild`, a width change (or a height shrink in a multiplexer) clears scrollback and replays the transcript at the new width; `append` replays without clearing on width change; `preserve` only repaints the viewport. packages/tui/src/driver/output/writer.ts:1486
-- [ ] TUI-113 (P1) Fullscreen overlays paint on the alternate screen with absolute positioning, only changed rows, using a scroll region when a block moved; leaving restores the inline view unchanged. packages/tui/src/driver/output/writer.ts:1337
+- [x] TUI-113 (P1) Fullscreen overlays paint on the alternate screen with absolute positioning, only changed rows, using a scroll region when a block moved; leaving restores the inline view unchanged. packages/tui/src/driver/output/writer.ts:1337
 - [ ] TUI-114 (P2) Otherwise the viewport is re-anchored from a cursor position report accounting for reflowed line heights; without a reply it assumes the bottom and rewrites unknown rows. packages/tui/src/driver/output/writer.ts:1537
 - [ ] TUI-115 (P2) Rows pushed into scrollback by a height shrink are not written a second time. packages/tui/src/driver/output/writer.ts:599
 - [ ] TUI-116 (P3) Warp's one-row echo resize after switching screens is ignored (repaint only). packages/tui/src/driver/output/writer.ts:543
@@ -183,7 +183,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 ### Output writer: row normalising
 
 - [x] TUI-117 (P1) Every row is normalised: tabs expanded, CR/LF removed, cut to the width without ellipsis, SGR reset appended when styles are open and an open OSC 8 link closed; trailing blank cells are erased with `CSI K` unless a background, underline, reverse, strike, overline or link makes them visible. packages/tui/src/driver/output/ansi.ts:44
-- [ ] TUI-118 (P2) On terminals without synchronized output moved rows are shifted with delete/insert line along the longest common subsequence, so no intermediate screen shows a row twice. packages/tui/src/driver/output/shift.ts:20
+- [x] TUI-118 (P2) On terminals without synchronized output moved rows are shifted with delete/insert line along the longest common subsequence, so no intermediate screen shows a row twice. packages/tui/src/driver/output/shift.ts:20
 - [ ] TUI-119 (P3) Kitty text sizing (OSC 66) rows cover cells of the rows below; those cells are skipped, not erased. packages/tui/src/driver/output/ansi.ts:216
 
 ### Terminal images
