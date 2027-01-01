@@ -68,7 +68,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-021 (P2) Below the session directory a server whose marker is in a nested folder is activated on first use of a matching file, preferring that folder's local binaries. packages/coding-agent/src/lsp/config.ts:591
 - [x] CODE-022 (P2) For a file outside the session directory servers come from its nearest marker folder, from PATH only (no project-local binaries). packages/coding-agent/src/lsp/config.ts:633
 - [x] CODE-023 (P2) `$PID` in omnisharp args is the omp process id. packages/coding-agent/src/lsp/config.ts:190
-- [ ] CODE-024 (P2) A rustup proxy rust-analyzer is resolved to the active toolchain's binary before spawning. packages/coding-agent/src/lsp/client.ts:1796
+- [x] CODE-024 (P2) A rustup proxy rust-analyzer is resolved to the active toolchain's binary before spawning. packages/coding-agent/src/lsp/client.ts:1796
 - [x] CODE-025 (P2) A project virtual environment overlays the server's environment (`virtualEnvOverlay`). packages/coding-agent/src/lsp/client.ts:1818
 - [ ] CODE-026 (P3) Windows also tries `.exe`, `.cmd`, `.bat` for project-local binaries. packages/coding-agent/src/lsp/config.ts:291
 
@@ -193,8 +193,8 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-119 (P1) Launch arguments are launchDefaults + overrides + program, cwd, args; defaults stop on entry. `dlv` uses `mode: debug` for directories and `.go`, else `exec`. packages/coding-agent/src/dap/session.ts:307, packages/coding-agent/src/dap/config.ts:448
 - [x] CODE-120 (P1) debugpy runs `python -m debugpy.adapter`; a "No module named debugpy" failure reads "adapter 'debugpy' is not available: install with 'pip install debugpy'". packages/coding-agent/src/dap/session.ts:172
 - [x] CODE-121 (P2) `dap.json`/`.dap.*` files from the config dirs merge per adapter (`{adapters:{}}` or flat; launch/attach defaults merged key by key); invalid entries are ignored with a warning. packages/coding-agent/src/dap/config.ts:65
-- [ ] CODE-122 (P2) Relative adapter commands (`./`, `../`) resolve against cwd; bare ones may come from project-local bin folders of the program's root. packages/coding-agent/src/dap/config.ts:110
-- [ ] CODE-123 (P2) js-debug is found through `JS_DEBUG_DAP_SERVER`, mason's package or `~/.local/opt/js-debug`, run as `node dapDebugServer.js <port> 127.0.0.1` (TCP). packages/coding-agent/src/dap/config.ts:126
+- [x] CODE-122 (P2) Relative adapter commands (`./`, `../`) resolve against cwd; bare ones may come from project-local bin folders of the program's root. packages/coding-agent/src/dap/config.ts:110
+- [x] CODE-123 (P2) js-debug is found through `JS_DEBUG_DAP_SERVER`, mason's package or `~/.local/opt/js-debug`, run as `node dapDebugServer.js <port> 127.0.0.1` (TCP). packages/coding-agent/src/dap/config.ts:126
 - [ ] CODE-124 (P2) Attach without `adapter`: by the pid's executable (node/deno/electron, python, dotnet, ruby, php), by port (V8 inspector probe `/json/version` 1 s → js-debug, else debugpy), else gdb, lldb-dap, first available. packages/coding-agent/src/dap/config.ts:405
 - [x] CODE-125 (P2) `attach` sends attachDefaults + cwd, pid/processId, port, host; `skipAttachRequest` only completes configuration. packages/coding-agent/src/dap/session.ts:335
 
@@ -212,7 +212,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-135 (P2) `startDebugging` opens a child session on the same TCP server with root breakpoints; non-TCP adapters fail "DAP adapter <n> cannot accept child session connections". packages/coding-agent/src/dap/session.ts:1145
 - [x] CODE-136 (P2) Breakpoint changes are serialised per session and mirrored to child sessions. packages/coding-agent/src/dap/session.ts:460
 - [ ] CODE-137 (P2) Sessions idle 10 minutes or with a dead adapter are removed (checked every 30 s; liveness every 5 s); all are ended at exit. packages/coding-agent/src/dap/session.ts:111
-- [ ] CODE-138 (P2) Request and write timeouts default to 30 s; a closed transport fails waiting requests with the adapter's stderr. packages/coding-agent/src/dap/client.ts:39
+- [x] CODE-138 (P2) Request and write timeouts default to 30 s; a closed transport fails waiting requests with the adapter's stderr. packages/coding-agent/src/dap/client.ts:39
 
 ### debug: actions and output
 
