@@ -429,7 +429,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-326 (P3) `--no-judge` restricts judge calls to the active session model's provider. packages/coding-agent/src/commands/launch-help.ts:103
 
 ### Skill registry (`omp skill`)
-- [ ] TASK-327 (P2) `omp skill` (alias `skills`) actions install, update, uninstall, search, info, list, publish, version, tag, tag rm, yank, deprecate, owner, token; no action prints usage; flags `-g -y --json --sort --scope --tag --dry-run --allow-secrets --registry --undo --package --expires`. packages/coding-agent/src/commands/skill.ts:24
+- [x] TASK-327 (P2) `omp skill` (alias `skills`) actions install, update, uninstall, search, info, list, publish, version, tag, tag rm, yank, deprecate, owner, token; no action prints usage; flags `-g -y --json --sort --scope --tag --dry-run --allow-secrets --registry --undo --package --expires`. packages/coding-agent/src/commands/skill.ts:24
 - [x] TASK-328 (P2) Registry is `skills.registryUrl` (default `https://skills.omp.sh`), http(s) only (`skill registry URL must use http or https: …`); unreachable and non-JSON responses name the URL. packages/coding-agent/src/skillshare/client.ts:89
 - [x] TASK-329 (P2) Specs are `@scope/name[@version|range|tag]` (scope `[a-z0-9][a-z0-9_]{2,31}`, kebab name ≤64); a bare spec records `^<latest>`, and a package without latest asks for a version. packages/coding-agent/src/skillshare/installer.ts:693
 - [x] TASK-330 (P2) Project installs write `skills.json` and `skills.lock.json` (version 1) atomically; outside a project root it says to pass `--global`; `install` with no specs restores from them. packages/coding-agent/src/skillshare/manifest.ts:78

@@ -690,11 +690,11 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Other full-screen views
 
 - [ ] APP-527 (P2) `omp ps` lists processes of this project or all scopes, refreshed every 2 s, with info, logs, stop, kill (asks by mouse) and restart. packages/coding-agent/src/ui/apps/ps-top/model.ts:13, packages/coding-agent/src/ui/apps/ps-top/model.ts:240
-- [ ] APP-528 (P2) `/debug logs` shows the last 50 log entries with filter, this-process switch, multiple selection, copy and older entries up to 50000. packages/coding-agent/src/ui/apps/log-viewer/entries.ts:12, packages/coding-agent/src/ui/apps/log-viewer/model.ts:18
+- [x] APP-528 (P2) `/debug logs` shows the last 50 log entries with filter, this-process switch, multiple selection, copy and older entries up to 50000. packages/coding-agent/src/ui/apps/log-viewer/entries.ts:12, packages/coding-agent/src/ui/apps/log-viewer/model.ts:18
 - [ ] APP-529 (P2) The command inspector shows a bash run raw or in plain words, with switchable layers and replay at 0.5 to 4 times speed. packages/coding-agent/src/ui/apps/shell-visualizer/model.ts:13
 - [ ] APP-530 (P2) The autoresearch view shows runs, baseline, best value, confidence and mode as one line, an expanded card or a full screen. packages/coding-agent/src/ui/apps/autoresearch/dashboard.tsx:2
 - [ ] APP-531 (P2) Commands outside a session use a standalone list (10 rows, then searchable) or a one-line text prompt. packages/coding-agent/src/ui/apps/standalone-picker.tsx:2, packages/coding-agent/src/ui/apps/standalone-picker.tsx:46
-- [ ] APP-532 (P3) `/debug raw-sse` follows the raw provider stream and copies it; long JSON lines are pretty-printed. packages/coding-agent/src/ui/apps/raw-sse/raw-sse.tsx:2, packages/coding-agent/src/ui/apps/raw-sse/model.ts:22
+- [x] APP-532 (P3) `/debug raw-sse` follows the raw provider stream and copies it; long JSON lines are pretty-printed. packages/coding-agent/src/ui/apps/raw-sse/raw-sse.tsx:2, packages/coding-agent/src/ui/apps/raw-sse/model.ts:22
 - [ ] APP-533 (P3) `/debug protocols` shows a sample of each terminal feature: styling, links, text sizes, images, notification. packages/coding-agent/src/ui/apps/protocol-probe/protocol-probe.tsx:2
 
 ### First start and updates
