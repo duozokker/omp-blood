@@ -19,6 +19,7 @@ pub enum Ground {
     Own { headless: bool, insecure: bool },
     Spawned { path: str, args: Vec<str> },
     Connected(str),
+    Relay(str),
 }
 
 pub fn Ground.key(k: Ground) -> str {
@@ -26,16 +27,18 @@ pub fn Ground.key(k: Ground) -> str {
         .Own { headless, insecure } => "own:$headless:$insecure",
         .Spawned { path, args } => "spawned:$path:${std.text.join(args, "\u{1f}")}",
         .Connected(url) => "connected:$url",
+        .Relay(url) => "relay:$url",
     }
 }
 
-pub fn Ground.tag(k: Ground) -> str { match k { .Own { .. } => "headless", .Spawned { .. } => "spawned", .Connected(_) => "connected" } }
+pub fn Ground.tag(k: Ground) -> str { match k { .Own { .. } => "headless", .Spawned { .. } => "spawned", .Connected(_) => "connected", .Relay(_) => "relay" } }
 
 pub fn Ground.words(k: Ground) -> str {
     match k {
         .Own { headless, .. } => "managed Chromium (${if headless { "headless" } else { "in a window" }})",
         .Spawned { path, .. } => "spawned:$path",
         .Connected(url) => "connected:$url",
+        .Relay(url) => "relay:$url",
     }
 }
 
@@ -99,12 +102,18 @@ pub fn Kept.new() -> Kept { Kept { park: std.sync.Shared.new_mutex(Park { seats:
 pub fn Kept.release(move k: Kept) needs { Lines, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net } {
     let Kept { park, wire } = move k
     std.sync.Shared.release_mutex_with(move park) { move p =>
-        let Park { tabs, engines, hosts, folder, opened, .. } = move p
+        let Park { tabs, engines, hosts, folder, opened, seats, .. } = move p
         hosts.drain_with({ move h => Hosted.end(move h) })
         if !folder.is_empty() { std.sys.Fs.remove_tree(folder) ?? () }
         // A shared browser goes on without us, so our pages are closed one by one.
         let closed: Vec<str> = []
-        tabs.drain_with({ move t => if !t.tab.records.is_empty() && (try t.tab.post("Target.closeTarget", obj([("targetId", txt(t.tab.target))]), "")) is .Ok(_) { closed.push(t.tab.target.clone()) }; Parked.leave(move t) })
+        tabs.drain_with({ move t =>
+            let close_relay = seats.any({ seat => seat.name == t.name && seat.kind is .Relay(_) && !seat.persist })
+            if !t.tab.is_borrowed && (close_relay || !t.tab.records.is_empty()) {
+                if (try t.tab.post("Target.closeTarget", obj([("targetId", txt(t.tab.target))]), "")) is .Ok(_) && !t.tab.records.is_empty() { closed.push(t.tab.target.clone()) }
+            }
+            Parked.leave(move t)
+        })
         for (records, _) in opened { if !opened.any({ x => x.0 == records && !closed.contains(x.1) }) { std.sys.Fs.remove(record_path(records)) ?? () } }
         engines.drain_with({ move e => Engine.end(move e) })
     }
@@ -137,7 +146,27 @@ pub struct Here {
     pub cell_ms: Option<u64> = .None
 }
 
-priv const NO_RELAY: str = "not ported yet: the browser relay (app: \"relay\")"
+/// The Linux native host publishes one PID-port file per running browser.
+priv fn local_relay() -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let dir = std.path.join(omp.core.base_root(), "browser-relay")
+    let newest: i64 = -1
+    let address = ""
+    for entry in std.sys.Fs.list("$dir/endpoints") ?? [] {
+        let parts = entry.name.split("-")
+        if parts.len() != 2 { continue }
+        let pid = std.num.parse_u64(parts[0]) ?? continue
+        let port = std.num.parse_u64(parts[1]) ?? continue
+        if pid == 0 || port == 0 || port > 65535 || !(std.sys.Fs.exists("/proc/$pid") ?? false) { continue }
+        let stamp = std.sys.Fs.stat("$dir/endpoints/${entry.name}") ?? continue
+        if stamp.modified.ns > newest { newest = stamp.modified.ns; address = "http://127.0.0.1:$port" }
+    }
+    if !address.is_empty() { return address }
+    let launcher = "$dir/native-host"
+    let home = omp.core.user_home()
+    let shown = if launcher.starts_with("$home/") { "~${launcher[home.len()..launcher.len()]}" } else { launcher }
+    let why = if is_program(launcher) { "" } else { ", and no runnable native host launcher at $shown" }
+    fail fault("No omp browser relay found: omp has no relay endpoint to use$why. Chrome may be closed, the omp extension not loaded, or its native host unregistered or failing to start. Open Chrome if it is closed. If it is open with the omp extension, run `omp browser-relay install --no-chrome` to register its native host without restarting Chrome, then reload the extension. Without the extension, `omp browser-relay install` sets the relay up and tries to load it into Chrome, which can restart Chrome. Or configure browser.relayUrl.")
+}
 
 /// What a call answers: text and pictures for the model, `details` for the program and the cell.
 pub struct Done { pub text: str = "", pub shots: Vec<Shot> = [], pub details: std.json.Value }
@@ -161,37 +190,68 @@ pub fn with_string_app(p: std.json.Value) -> std.json.Value {
 priv fn without_slashes(url: str) -> str { let end = url.len(); while end > 0 && url.byte(end - 1) == '/' { end -= 1 }; url[0..end].clone() }
 
 /// `PI_BROWSER_RELAY` for the relay: `only` leaves no other browser, anything else turns it on or off whatever the setting says.
-priv fn wants_relay(is_set: bool) -> bool needs { std.sys.Env } {
+pub fn wants_relay(is_set: bool) -> bool needs { std.sys.Env } {
     let said = std.sys.Env.var("PI_BROWSER_RELAY") ?? ""
     if said.is_empty() { is_set } else { ["1", "true", "TRUE", "yes", "YES", "on", "ON", "y", "Y"].to_vec().contains(said) }
 }
 
+priv fn app_url(app: str) -> bool {
+    let .Ok(pair) = try app.split_once("://") else { return false }
+    let scheme = pair.before
+    if scheme.is_empty() || !std.text.is_ascii_alpha(scheme.byte(0)) { return false }
+    for i in 1..scheme.len() {
+        let c = scheme.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return false }
+    }
+    true
+}
+
+priv fn relay_kind(only: bool) -> Ground needs { omp.core.Settings, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let configured = omp.core.setting_text("browser.relayUrl", "")
+    let url = if only { std.sys.Env.var("PI_PANEL_RELAY_URL") ?? configured } else { configured }
+    if url.trim().is_empty() { return .Relay(local_relay()?) }
+    .Relay(without_slashes(url.trim()))
+}
+
+priv fn no_webkit(cwd: str) -> Fault needs { std.sys.Fs, std.sys.Env, omp.core.Settings } {
+    let installed = std.path.join(omp.core.user_home(), ".o2/lib/abkit/ABHost")
+    let location = (std.sys.Env.var("PI_BROWSER_WEBKIT_PATH") ?? "").trim().clone()
+    if location.is_empty() { location = omp.core.setting_text("browser.webkitPath", "").trim().clone() }
+    let path = if location.is_empty() { installed.clone() } else { omp.core.resolve_path(cwd, location) }
+    let flag = std.sys.Env.var("PI_BROWSER_WEBKIT") ?? ""
+    if (flag.is_empty() || ["1", "true", "TRUE", "yes", "YES", "on", "ON", "y", "Y"].to_vec().contains(flag)) && (is_program(path) || is_program(std.path.join(path, "ABHost"))) {
+        return fault("not ported yet: omp's WebKit engine (app: \"webkit\")")
+    }
+    fault("app: \"webkit\" requires omp's WebKit engine, and none is installed: its host executable must be $installed, or be named by PI_BROWSER_WEBKIT_PATH or the browser.webkitPath setting, with PI_BROWSER_WEBKIT not set to 0.")
+}
+
 /// Which browser an open drives: the one `app` names, else the relay, else the address in `browser.cdpUrl`, else one of our own.
-pub fn pick_kind(p: std.json.Value, cwd: str) -> Ground needs { omp.core.Settings, std.sys.Env } fails { Fault } {
+pub fn pick_kind(p: std.json.Value, cwd: str, child: bool = false) -> Ground needs { omp.core.Settings, std.sys.Env, std.sys.Fs } fails { Fault } {
     let app = omp.core.text_or(p, "app", "")
     let insecure = omp.core.flag_at(p, "insecure") ?? false
     let own = Ground.Own { headless: !(omp.core.flag_at(p, "headed") ?? !omp.core.setting_flag("browser.headless", true)), insecure }
-    let is_url = ["http://", "https://", "ws://", "wss://"].to_vec().any({ s => app.lower().starts_with(s) })
+    let is_url = app_url(app)
     let is_word = has_name("relay tern webkit chromium own auto", app)
     let args = omp.core.items_at(p, "argv").map({ a => a.as_str() ?? "" })
     if !args.is_empty() && (app.is_empty() || is_url || is_word) { fail fault("argv needs `app` to be a browser executable path; no other app takes CLI args.") }
     if (std.sys.Env.var("PI_BROWSER_RELAY") ?? "").trim().lower() == "only" {
         if omp.core.at(p, "app") is .Some(_) && app != "relay" { fail fault("This session drives the user's Chrome through the omp extension and has no other browser; app: ${quoted(app)} is unavailable. Omit app or pass app: \"relay\".") }
-        fail fault(NO_RELAY)
+        return relay_kind(true)?
     }
     if is_url { return .Connected(without_slashes(app)) }
     if !app.is_empty() && !is_word {
         if insecure && !args.contains("--ignore-certificate-errors") { args.push("--ignore-certificate-errors") }
-        return .Spawned { path: std.path.join(cwd, app), args }
+        let path = omp.core.resolve_path(cwd, app)
+        return .Spawned { path, args: app_args(path, args, cwd) }
     }
     match app {
-        "relay" => if wants_relay(true) { fail fault(NO_RELAY) },
+        "relay" => if wants_relay(true) { return relay_kind(false)? },
         "tern" => fail fault("app: \"tern\" requires running inside a Tern pane (TERN_PANE_SOCKET and TERN_PANE are not set) with PI_BROWSER_TERN not set to 0."),
-        "webkit" => fail fault("not ported yet: omp's WebKit engine (app: \"webkit\")"),
+        "webkit" => fail no_webkit(cwd),
         "chromium" | "own" => return own,
         _ => {},
     }
-    if app.is_empty() && wants_relay(omp.core.setting_flag("browser.relay", false)) { fail fault("$NO_RELAY; app: \"auto\" opens another browser") }
+    if app.is_empty() && !child && wants_relay(omp.core.setting_flag("browser.relay", false)) { return relay_kind(false)? }
     let configured = without_slashes(omp.core.setting_text("browser.cdpUrl", "").trim())
     if configured.is_empty() { own } else { .Connected(configured) }
 }
@@ -235,6 +295,7 @@ pub fn invoke(parameters: std.json.Value, here: Here, ask: (str, std.json.Value)
         "close" => close_tabs(name, p, here)?,
         "tabs" => { look_up_titles(); Done { details: details(action, name, [("value", tab_list())]) } },
         "targets" => list_targets(name, p, here, ms)?,
+        "allowDownloads" => allow_downloads(name, p, here, ms)?,
         "call" => call_tab(name, steps_of(deep_or_null(p, "chain")), here, ms)?,
         "run" => run_tab(name, p, here, ms, ask)?,
         "act" => fail fault(if omp.core.text_or(p, "intent", "").is_empty() { "tab.act() needs an intent" } else { "tab.act() needs a judge, and this program has none connected" }),
@@ -319,11 +380,12 @@ priv fn end_engines(name: str, spare: Option<str>) needs { Tabs, std.sys.Process
     if move take_host(name) is .Some(h) { h.finish() }
     let idle = Vec.new_linear<Engine>()
     Tabs.with { mut p =>
+        let closing = if p.seat(name) is .Some(n) { p.seats[n].key.clone() } else { "" }
         p.seats = p.seats.filter({ s => s.name != name })
         let i: u64 = 0
         while i < p.engines.len() {
             let key = p.engines[i].key.clone()
-            if spare != .Some(key.clone()) && !p.seats.any({ s => s.key == key }) { if move (try p.engines.remove(i)) is .Ok(e) { idle.push_linear(move e) } } else { i += 1 }
+            if key == closing && spare != .Some(key.clone()) && !p.seats.any({ s => s.key == key }) { if move (try p.engines.remove(i)) is .Ok(e) { idle.push_linear(move e) } } else { i += 1 }
         }
     }
     idle.drain_with({ move e => Engine.end(move e) })
@@ -333,7 +395,7 @@ priv fn end_engines(name: str, spare: Option<str>) needs { Tabs, std.sys.Process
 // Closing
 
 /// Closes one tab. `false`: there is none of that name.
-priv fn close_tab(name: str) -> bool needs { Tabs, Lines, std.sys.Clock, std.sys.Process, std.sys.Fs, omp.core.Front } fails { Fault } {
+priv fn close_tab(name: str, kill: bool = true) -> bool needs { Tabs, Lines, std.sys.Clock, std.sys.Process, std.sys.Fs, omp.core.Front } fails { Fault } {
     let is_there = false
     let key = ""
     Tabs.with { mut p => if p.seat(name) is .Some(i) { is_there = true; key = p.seats[i].key.clone() } }
@@ -347,19 +409,20 @@ priv fn close_tab(name: str) -> bool needs { Tabs, Lines, std.sys.Clock, std.sys
         if !t.tab.is_borrowed { let _ = try t.tab.ask_in("", "Target.closeTarget", obj([("targetId", txt(target))])) }
     } else if t.tab.close_page(target, GONE_MS) { note_page(records, target, false) } else { change_link(key, { mut l => l.is_doubted = true }) }
     Parked.leave(move t)
-    end_engines(name, .None)
+    end_engines(name, if !kill && key.starts_with("spawned:") { .Some(key) } else { .None })
     true
 }
 
 priv fn close_tabs(name: str, p: std.json.Value, here: Here) -> Done needs { Tabs, Lines, std.sys.Clock, std.sys.Process, std.sys.Fs, omp.core.Front } fails { Fault } {
+    let kill = omp.core.flag_at(p, "kill") ?? false
     if omp.core.flag_at(p, "all") ?? false {
         let names: Vec<str> = []
         Tabs.with { mut k => for s in k.seats { if s.owner == here.owner { names.push(s.name.clone()) } } }
         let n: u64 = 0
-        for x in names { if (try close_tab(x)) == .Ok(true) { n += 1 } }
+        for x in names { if (try close_tab(x, kill)) == .Ok(true) { n += 1 } }
         return Done { text: "Released $n managed tab${if n == 1 { "" } else { "s" }}", details: details("close", name, []) }
     }
-    Done { text: if close_tab(name)? { "Released managed tab ${quoted(name)}" } else { "No tab named ${quoted(name)}" }, details: details("close", name, []) }
+    Done { text: if close_tab(name, kill)? { "Released managed tab ${quoted(name)}" } else { "No tab named ${quoted(name)}" }, details: details("close", name, []) }
 }
 
 // Opening
@@ -378,7 +441,10 @@ priv fn open_tab(name: str, p: std.json.Value, here: Here, ms: u64) -> Done
 {
     let held: Option<Seat> = .None
     Tabs.with { mut k => if k.seat(name) is .Some(i) { held = .Some(k.seats[i].clone()) } }
-    let kind = pick_kind(p, here.cwd)?
+    let kind = pick_kind(p, here.cwd, !here.owner.is_empty() && here.owner != "main")?
+    if kind is .Relay(_) && omp.core.at(p, "downloads") is .Some(_) {
+        fail fault("The omp browser relay cannot point a tab's downloads at a folder: open the tab without `downloads`, and pass `{ dir, filename }` to tab.waitForDownload() to have each file named and moved; tab.downloads() reports where each file is.")
+    }
     // An open that does not say `headed` keeps the window, or none, that the tab has.
     if held is .Some(s) && s.kind is .Own { insecure: has, .. } && kind is .Own { insecure, .. } && omp.core.at(p, "headed") is .None && (has || !insecure) { kind = s.kind.clone() }
     let (key, began) = (kind.key(), now_ms())
@@ -393,7 +459,7 @@ priv fn open_tab(name: str, p: std.json.Value, here: Here, ms: u64) -> Done
     let is_new = held is .None
     if is_new {
         let is_shared = Tabs.home() is .Some(_)
-        let browser = match kind { .Own { headless, .. } => if headless { "omp's headless Chromium${if is_shared { " (shared)" } else { "" }}" } else { "omp's Chromium (in a window${if is_shared { ", shared" } else { "" }})" }, .Spawned { path, .. } => "spawned $path", .Connected(url) => "connected $url" }
+        let browser = match kind { .Own { headless, .. } => if headless { "omp's headless Chromium${if is_shared { " (shared)" } else { "" }}" } else { "omp's Chromium (in a window${if is_shared { ", shared" } else { "" }})" }, .Spawned { path, .. } => "spawned $path", .Connected(url) => "connected $url", .Relay(url) => "relay $url" }
         Tabs.with { mut k => k.killed = k.killed.filter({ x => x.0 != name }); if k.seat(name) is .None { k.seats.push(Seat { name: name.clone(), owner: here.owner.clone(), key: key.clone(), kind: kind.clone(), browser: browser.clone(), target: "", busy: "opening" }) } }
     }
     let t = if is_new {
@@ -453,17 +519,18 @@ pub fn Tab.arrive(mut t: Tab, p: std.json.Value, size: Option<Size>, left: u64) 
 
 /// The address of the browser for `kind`, started if it does not run yet, and [[Link.records]].
 priv fn endpoint_of(kind: Ground, key: str, size: Size, cwd: str, ms: u64) -> (str, str)
-    needs { Tabs, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
+    needs { Tabs, Lines, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
 {
-    if kind is .Connected(url) { return (if url.lower().starts_with("ws") { url.clone() } else { debugger_of(url, ms)? }, "") }
+    if kind is .Relay(url) { return (debugger_of(url, ms)?, "") }
+    if kind is .Connected(url) { return (debugger_of(url, ms)?, "") }
     if kind is .Own { headless, .. } && Tabs.home() is .Some(_) { let l = shared_link(key, headless, size, cwd, ms)?; return (l.endpoint.clone(), l.records.clone()) }
     let found = ""
     Tabs.with { mut k => if k.engine(key) is .Some(i) { found = k.engines[i].endpoint.clone() } }
     if !found.is_empty() { return (found, "") }
     let e = match kind {
         .Own { headless, insecure } => launch(key, size, headless, insecure)?,
-        .Spawned { path, args } => launch_program(key, path, args)?,
-        .Connected(_) => fail fault("nothing to start"),
+        .Spawned { path, args } => launch_program(key, path, args, cwd, Lines.free_port()?)?,
+        .Connected(_) | .Relay(_) => fail fault("nothing to start"),
     }
     let (endpoint, pid) = (e.endpoint.clone(), e.pid)
     let fresh: Option<Engine> = .Some(move e)
@@ -480,11 +547,14 @@ priv fn ask_endpoint(url: str, path: str, ms: u64) -> std.json.Value needs { htt
     let wrong = fault("Could not connect to the browser at $url: its $path did not answer. Start it with --remote-debugging-port and pass app: \"http://127.0.0.1:<port>\".")
     let c = without_proxy(http.ClientRequest.new(.Get, "$url$path")).with_timeout(http.ClientTimeout { headers_ms: ms, total_ms: ms, idle_ms: ms }).with_max_response_bytes(4_194_304)
     let r = http.Client.execute(c) catch { _e => fail wrong }
-    if r.status != 200 { fail wrong }
+    if r.status < 200 || r.status >= 300 { fail wrong }
     std.json.Value.parse(std.text.from_utf8_lossy(r.bytes())) ?? fail wrong
 }
 
 priv fn debugger_of(url: str, ms: u64) -> str needs { http.Client } fails { Fault } {
+    if url.lower().starts_with("ws://") || url.lower().starts_with("wss://") {
+        fail fault("browser app CDP URL must be the HTTP CDP discovery endpoint (for example http://127.0.0.1:9222), not a ws:// browser websocket URL.")
+    }
     omp.core.text_at(ask_endpoint(url, "/json/version", ms)?, "webSocketDebuggerUrl") ?? fail fault("The browser at $url names no webSocketDebuggerUrl")
 }
 
@@ -500,7 +570,7 @@ priv fn new_tab(name: str, kind: Ground, key: str, size: Size, p: std.json.Value
     match (try t.set_up(kind, p, here, allowed)) {
         .Ok(_) => { note_page(records, t.target, true); move t },
         .Err(f) => {
-            if !records.is_empty() && !t.target.is_empty() { let _ = t.close_page(t.target.clone(), GONE_MS) }
+            if !t.is_borrowed && !t.target.is_empty() { let _ = t.close_page(t.target.clone(), GONE_MS) }
             Tab.leave(move t)
             fail f
         },
@@ -513,7 +583,7 @@ pub fn Tab.set_up(mut t: Tab, kind: Ground, p: std.json.Value, here: Here, allow
 {
     let wanted = omp.core.text_or(p, "target", "")
     // Without `target` a browser gets a page of ours. An app shows its own window.
-    t.is_borrowed = match kind { .Own { .. } => false, .Connected(_) => !wanted.is_empty(), .Spawned { path, .. } => !wanted.is_empty() || !is_chromium(path) }
+    t.is_borrowed = match kind { .Own { .. } => false, .Connected(_) | .Relay(_) => !wanted.is_empty(), .Spawned { path, .. } => !wanted.is_empty() || !is_chromium(path) }
     t.target = if t.is_borrowed { t.adopt(wanted)? } else { omp.core.text_or(t.ask("Target.createTarget", obj([("url", txt("about:blank"))]))?, "targetId", "") }
     t.attach(kind, omp.core.text_or(p, "dialogs", ""))?
     if omp.core.flag_at(p, "insecure") ?? false { let _ = t.ask("Security.setIgnoreCertificateErrors", obj([("ignore", .Bool(true))]))? }
@@ -535,6 +605,7 @@ fn Tab.attach(mut t: Tab, kind: Ground, dialogs: str) needs { Lines, std.sys.Clo
     t.listen(t.session.clone())?
     let tree = omp.core.at(t.ask("Page.getFrameTree", no_fields())?, "frameTree") ?? .Null
     t.know_frames(tree)
+    if kind is .Relay(_) { t.loads.relay = t.target.clone(); let _ = try t.relay_arm(false, .None) }
     t.watch_vitals()?
     if kind is .Own { headless, .. } && headless { let size = t.size; t.resize(size)? }
 }
@@ -579,12 +650,16 @@ pub fn Tab.adopt(mut t: Tab, wanted: str) -> str needs { Lines, std.sys.Clock, o
         if !pages.is_empty() || now_ms() >= until { break }
         t.pause(100)?
     }
+    choose_page(pages, wanted)?
+}
+
+priv fn choose_page(pages: Vec<(str, str, str)>, wanted: str) -> str fails { Fault } {
     if pages.is_empty() { fail fault("No page targets available on the attached browser") }
     if wanted.is_empty() {
         for (id, title, url) in pages { if !is_side_page(url) && !is_side_page(title) { return id.clone() } }
         return pages[0].0.clone()
     }
-    for (id, title, url) in pages { if id == wanted || url == wanted || title == wanted { return id.clone() } }
+    for (id, title, url) in pages { if id == wanted || url == wanted { return id.clone() } }
     let low = wanted.lower()
     for (id, title, url) in pages { if url.lower().contains(low) || title.lower().contains(low) { return id.clone() } }
     let list = pages.map({ x => "- ${x.0}  ${if x.1.is_empty() { "(untitled)" } else { x.1.clone() }}  ${x.2}" })
@@ -609,6 +684,7 @@ priv fn call_tab(name: str, chain: Vec<Step>, here: Here, ms: u64) -> Done
         t.tab.fit_again()?
         t.tab.call(call, place, Budget.of(ms), mut shots)?
     }
+    if chain[0].method == "waitForDownload" && !t.tab.loads.relay.is_empty() { let _ = try t.tab.relay_arm(false, .None) }
     let (notes, url) = (t.tab.modals.held.clone(), t.tab.url())
     notes.append_cloned(t.tab.notes)
     if !(got is .Err(Fault { kind: .Timeout, .. })) { let seen = t.tab.new_modals(); notes.append_cloned(seen); t.tab.modals.held.append_cloned(seen) }
@@ -642,18 +718,30 @@ priv fn screenshot_folder() -> str needs { omp.core.Settings, std.sys.Env } {
 }
 
 /// The pages `target` can name.
-priv fn list_targets(name: str, p: std.json.Value, here: Here, ms: u64) -> Done needs { http.Client, omp.core.Settings, std.sys.Env } fails { Fault } {
-    let kind = pick_kind(p, here.cwd)?
-    let .Connected(url) = kind else { fail fault("No pages to adopt here (the browser would be ${kind.words()}): targets exist only inside a Tern pane (its browser blocks), with the omp relay (app: \"relay\" or the browser.relay setting), or at a CDP endpoint (app: \"http://127.0.0.1:9222\" or the browser.cdpUrl setting).") }
+priv fn list_targets(name: str, p: std.json.Value, here: Here, ms: u64) -> Done needs { http.Client, omp.core.Settings, std.sys.Env, std.sys.Fs } fails { Fault } {
+    let kind = pick_kind(p, here.cwd, !here.owner.is_empty() && here.owner != "main")?
+    let url = match kind { .Connected(v) => v.clone(), .Relay(v) => v.clone(), _ => fail fault("No pages to adopt here (the browser would be ${kind.words()}): targets exist only inside a Tern pane (its browser blocks), with the omp relay (app: \"relay\" or the browser.relay setting), or at a CDP endpoint (app: \"http://127.0.0.1:9222\" or the browser.cdpUrl setting).") }
     let pages: Vec<std.json.Value> = []
     let lines: Vec<str> = []
-    for e in items_in(ask_endpoint(url, "/json", ms)?) {
-        if omp.core.text_or(e, "type", "") != "page" { continue }
-        let (title, at) = (omp.core.text_or(e, "title", ""), omp.core.text_or(e, "url", ""))
-        pages.push(obj([("title", txt(title)), ("url", txt(at))]))
-        lines.push("- ${quoted(title)} $at")
+    let why = "The browser at $url did not list its pages (GET /json failed)."
+    let raw = ask_endpoint(url, "/json", ms) ?? fail fault(why)
+    if !raw.is_array() { fail fault(why) }
+    for e in items_in(raw) {
+        if omp.core.text_or(e, "type", "") != "page" || omp.core.text_at(e, "discarded") == .Some("true") { continue }
+        let at = omp.core.text_at(e, "url") ?? continue
+        let title = omp.core.text_or(e, "title", "")
+        if is_side_page(title) || is_side_page(at) { continue }
+        let page = omp.core.Obj.new()
+        page.text("target", at)
+        page.text("title", title)
+        page.text("url", at)
+        let active = omp.core.text_at(e, "active")
+        if active is .Some(v) { page.flag("shown", v == "true") }
+        pages.push(page.done())
+        lines.push("- ${quoted(title)} $at${if active == .Some("true") { " (active)" } else { "" }}")
     }
-    let text = if lines.is_empty() { "Pages at $url: none to adopt." } else { "Pages at $url (adopt one with target set to its URL or a title substring):\n${std.text.join(lines, "\n")}" }
+    let source = if kind is .Relay(_) { "Chrome pages via the relay" } else { "Pages at $url" }
+    let text = if lines.is_empty() { "$source: none to adopt." } else { "$source (adopt one with target set to its URL or a title substring):\n${std.text.join(lines, "\n")}" }
     Done { text, details: details("targets", name, [("browser", txt(kind.tag())), ("value", omp.core.list(move pages))]) }
 }
 
@@ -661,4 +749,36 @@ priv fn list_targets(name: str, p: std.json.Value, here: Here, ms: u64) -> Done 
 priv fn is_side_page(text: str) -> bool {
     let low = text.lower().replace(" ", "").replace("-", "").replace("_", "")
     ["requesthandler", "devtools", "backgroundpage", "backgroundhost", "serviceworker"].to_vec().any({ w => low.contains(w) })
+}
+
+priv fn download_permission(origin: str, settings: Vec<std.json.Value>) -> str {
+    let unknown = false
+    for setting in settings {
+        if omp.core.text_at(setting, "setting") == .Some("block") {
+            return "Chrome still blocks $origin from starting several downloads: a policy holds the setting."
+        }
+        if omp.core.at(setting, "setting") is .Some(.Null) { unknown = true }
+    }
+    if unknown {
+        return "Chrome exposes no content settings to the omp extension in this browser, so omp could not change the setting for $origin; run `omp browser-relay install` and reload the extension in chrome://extensions."
+    }
+    "$origin may now download several files without Chrome's \"download multiple files\" prompt."
+}
+
+priv fn allow_downloads(name: str, p: std.json.Value, here: Here, ms: u64) -> Done
+    needs { Lines, http.Client, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Fs, omp.core.Front } fails { Fault }
+{
+    let input = omp.core.text_or(p, "origin", "")
+    let origin = match (try std.url.parse(input)) { .Ok(u) => u.origin(), .Err(_) => "null" }
+    if origin == "null" { fail fault("browser.allowDownloads() expects a site, such as \"https://bank.example\", got ${quoted(input)}") }
+    let kind = pick_kind(p, here.cwd, !here.owner.is_empty() && here.owner != "main")?
+    let .Relay(url) = kind else {
+        fail fault("browser.allowDownloads() sets the user's Chrome's automatic-downloads setting through the omp relay (app: \"relay\"); ${kind.words()} asks nobody before a download, so it has no such setting.")
+    }
+    let t = Tab.of(Lines.open(debugger_of(url, ms)?, ms)?, "", Size {})
+    defer Tab.leave(move t)
+    t.begin_call(ms)
+    let reply = t.ask_in("", "OMP.allowDownloads", obj([("origin", txt(origin))]))?
+    let settings = omp.core.items_at(reply, "settings")
+    Done { text: download_permission(origin, settings), details: details("allowDownloads", name, [("browser", txt("relay")), ("value", omp.core.list(move settings))]) }
 }
