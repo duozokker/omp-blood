@@ -1,0 +1,117 @@
+/// ASAR, the archive of Electron programs: a JSON tree, then the bytes of all files.
+namespace omp.files
+
+priv fn asar_fault(why: str) -> ToolFault { fault("Invalid ASAR archive: $why") }
+
+pub fn read_asar(move s: Source) -> Archive needs { std.sys.Fs } fails { ToolFault } {
+    if s.size < 16 { return fail asar_fault("truncated header") }
+    let head = s.read(0, 16)?
+    if u32_at(head, 0) != 4 { return fail asar_fault("invalid size pickle") }
+    let size = u32_at(head, 4)
+    if size < 8 { return fail asar_fault("header is too small") }
+    index_size(size, "ASAR header")?
+    if 8 + size > s.size { return fail asar_fault("header extends beyond archive boundary") }
+    let len = u32_at(head, 12)
+    if u32_at(head, 8) + 4 != size || u32_at(head, 8) != 4 + (len + 3) / 4 * 4 { return fail asar_fault("inconsistent pickle lengths") }
+    let text = (try std.text.from_utf8(s.read(16, len)?)).ok() ?? return fail asar_fault("header is not valid UTF-8")
+    let tree = (try std.json.Value.parse(text)).ok() ?? return fail asar_fault("header is not valid JSON")
+    let files = omp.core.at(tree, "files") ?? return fail asar_fault("root must contain a files object")
+    if !(files is .Object { .. }) { return fail asar_fault("root must contain a files object") }
+    let a = Archive { kind: "asar", sources: [move s] }
+    add_asar(mut a, files, "", 8 + size)?
+    a.add_folders()?
+    a
+}
+
+priv fn add_asar(mut a: Archive, files: std.json.Value, prefix: str, base: u64) fails { ToolFault } {
+    let .Object { keys, values } = files else { return }
+    for i in 0..keys.len() {
+        let name = keys.get(i).clone()
+        if name.is_empty() || name == "." || name == ".." || ["/", "\\", "\0"].any({ c => name.contains(c) }) { return fail asar_fault("invalid entry name '${short_path(name)}'") }
+        let node = values.get(i)
+        if !(node is .Object { .. }) { return fail asar_fault("entry '${short_path(name)}' must be an object") }
+        let path = "$prefix$name"
+        path_size(path.len(), "member path")?
+        let shown = short_path(path)
+        if omp.core.at(node, "link") is .Some(l) {
+            let to = (l.as_str() ?? return fail asar_fault("entry '$shown' has an invalid link target")).replace("\\", "/")
+            let target: Option<str> = if to.starts_with("/") { .None } else { inner_path(to) }
+            a.add(Member { path, data: .Link { target: target ?? return fail asar_fault("entry '$shown' links outside the archive"), follow: true } })?
+            continue
+        }
+        if omp.core.at(node, "files") is .Some(below) {
+            if !(below is .Object { .. }) { return fail asar_fault("directory '$shown' must contain a files object") }
+            a.add(Member { path: path.clone(), folder: true })?
+            add_asar(mut a, below, "$path/", base)?
+            continue
+        }
+        let size = omp.core.uint_at(node, "size") ?? return fail asar_fault("file '$shown' has an invalid size")
+        let sum = match omp.core.at(node, "integrity") { .Some(v) => omp.core.text_or(v, "hash", "").lower(), .None => "" }
+        if omp.core.flag_at(node, "unpacked") == .Some(true) {
+            a.add(Member { path: path.clone(), size, data: .Beside { path: "${a.sources[0].path}.unpacked/$path" }, sha256: sum })?
+            continue
+        }
+        let from = digits(omp.core.text_or(node, "offset", "")) ?? return fail asar_fault("file '$shown' has an invalid offset")
+        if base + from + size > a.sources[0].size { return fail asar_fault("file '$shown' extends beyond archive boundary") }
+        a.add(Member { path, size, data: .Plain { source: 0, at: base + from }, sha256: sum })?
+    }
+}
+
+/// A file that the archive keeps in the folder beside it.
+pub fn beside_member(path: str, size: u64, shown: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolFault } {
+    let info = (try info_at(path)).ok() ?? return fail fault("Unpacked ASAR file '$shown' was not found")
+    if info.kind == .Dir { fail fault("Unpacked ASAR file '$shown' is a directory") }
+    if info.len != size { fail fault("Unpacked ASAR file '$shown' size differs from its archive header (${info.len} != $size bytes)") }
+    match (try std.sys.Fs.read(path)) { .Ok(b) => b, .Err(e) => fail fault("Failed to read unpacked ASAR file '$shown': ${std.sys.IoKind.message(e.kind)}") }
+}
+
+/// The bytes of an ASAR archive with these files.
+pub fn pack_asar(files: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { ToolFault } {
+    let starts: Vec<u64> = []
+    let total: u64 = 0
+    for (_, data) in files {
+        starts.push(total)
+        total += data.len()
+    }
+    let all: Vec<u64> = []
+    for i in 0..files.len() { all.push(i) }
+    let json = asar_tree(files, starts, all, 0)?.encode()
+    let len = (json.len() + 3) / 4 * 4
+    let out = std.bytes.Bytes.new()
+    for n in [4u64, 8 + len, 4 + len, json.len()] { out.push_u32_le(n.to_u32()) }
+    out.push_bytes(json)
+    for _ in json.len()..len { out.push_byte(0) }
+    for (_, data) in files { out.push_bytes(data) }
+    out.view_of().to_vec()
+}
+
+/// The node of the folder whose path is the first `depth` bytes of these files.
+priv fn asar_tree(files: Vec<(str, Vec<u8>)>, starts: Vec<u64>, here: Vec<u64>, depth: u64) -> std.json.Value fails { ToolFault } {
+    let rows = omp.core.Obj.new()
+    let done: Map<str, bool> = Map.new()
+    for i in here {
+        let path = files[i].0.clone()
+        let end = std.bytes.find_byte(path, depth, path.len(), '/')
+        let name = path[depth..end].clone()
+        let is_folder = end < path.len()
+        if (try done.get(name)) is .Ok(was) {
+            if !was || !is_folder { fail fault("Duplicate or conflicting ASAR member path '$path'") }
+            continue
+        }
+        done.insert(name.clone(), is_folder)
+        if is_folder {
+            let below: Vec<u64> = []
+            let stem = path[0..end + 1].clone()
+            for j in here { if files[j].0.starts_with(stem) { below.push(j) } }
+            rows.put(name, asar_tree(files, starts, below, end + 1)?)
+            continue
+        }
+        let o = omp.core.Obj.new()
+        o.uint("size", files[i].1.len())
+        o.text("offset", "${starts[i]}")
+        rows.put(name, omp.core.Obj.done(move o))
+    }
+    let root = omp.core.Obj.new()
+    root.put("files", omp.core.Obj.done(move rows))
+    omp.core.Obj.done(move root)
+}

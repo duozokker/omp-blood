@@ -56,6 +56,9 @@ pub shareable service Config {
     fn start_host(host: str);
     /// Reads all files again. `careful` keeps the last good value of whatever is broken, for changes while running.
     fn reload(careful: bool) fails { SettingsError };
+    /// Reads the files again if one changed since the last look, and answers whether it did. An interactive program asks every half
+    /// second.
+    fn poll() -> bool;
     /// Goes to another folder: its project's settings count from now on.
     fn move_to(cwd: str) fails { SettingsError };
     /// Goes up with every change.
@@ -107,6 +110,16 @@ pub layer Settings.Live(options: Options): omp.core.Settings, Config needs { std
     }
     fn start_host(host: str) { state.with { mut l => pin_defaults(mut l, host) } }
     fn reload(careful: bool) fails { SettingsError } { state.with { mut l => read_again(mut l, options, careful)? } }
+    fn poll() -> bool {
+        state.with { mut l =>
+            let marks = file_marks(l, options)
+            if marks == l.seen { return false }
+            l.seen = marks
+            // `careful` keeps what is broken as it was and never fails.
+            let _ = try read_again(mut l, options, true)
+            true
+        }
+    }
     fn move_to(cwd: str) fails { SettingsError } { state.with { mut l => go_to(mut l, options, cwd)? } }
     fn revision() -> u64 { state.with { mut l => l.revision } }
     fn flush() fails { SettingsError } { state.with { mut l => save(mut l)? } }
@@ -122,13 +135,14 @@ priv fn new_state(o: Options) -> std.sync.Mutex<Layers> needs { std.sys.Fs, std.
 priv fn load(o: Options) -> Layers needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SettingsError } {
     let l = new_layers(Place { cwd: o.cwd.clone(), home: o.home.clone() }, std.path.join(o.agent_dir, "config.yml"), o.env.clone())
     let found = read_global(mut l, o, !o.read_only)?
-    if found is .Some(values) { l.global = values } else if !o.read_only { l.global = take_over_json(mut l, o) }
+    if found is .Some(values) { l.global = values } else if !o.read_only { l.global = take_over_old(mut l, o) }
     l.overlay_files = read_overlays(o)?
     join_overlays(mut l)
     read_project(mut l, o, l.place.cwd, !o.read_only)?
     join_project(mut l, names_light_theme(o, l.project_files))
     remerge(mut l)
     check_all(mut l)?
+    l.seen = file_marks(l, o)
     l
 }
 
@@ -167,7 +181,9 @@ priv fn mapping(text: str) -> std.json.Value fails { SettingsError } {
 
 priv fn quarantine(path: str, bad: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SettingsError } {
     let id = "${std.Uuid.v4() ?? std.Uuid.nil()}"
-    let aside = "$path.broken-${std.sys.Clock.wall().ns / 1000000}-$id"
+    // The process id. Only Linux tells it this way; elsewhere the rest has to do.
+    let me = std.sys.Fs.read_link("/proc/self") catch { _ => "0" }
+    let aside = "$path.broken-${std.sys.Clock.wall().ns / 1000000}-$me-$id"
     std.sys.Fs.rename(path, aside) catch { e => fail refuse("Settings config is invalid and could not be moved aside: $path; refusing to overwrite it: ${io_text(e)}") }
     aside
 }
@@ -201,33 +217,69 @@ priv fn read_project(mut l: Layers, o: Options, cwd: str, move_aside: bool) need
     l.project_roles = value_at(migrate(raw, false), "modelRoles")
 }
 
-/// `config.yml` made from the `settings.json` of old versions, which stays as `settings.json.bak`.
-priv fn take_over_json(mut l: Layers, o: Options) -> std.json.Value needs { std.sys.Fs } {
+/// `config.yml` made from what old versions kept: `settings.json`, which stays as `settings.json.bak`, and a table in `agent.db`,
+/// which is emptied, or it would come back when `config.yml` is deleted.
+priv fn take_over_old(mut l: Layers, o: Options) -> std.json.Value needs { std.sys.Fs } {
     let path = std.path.join(o.agent_dir, "settings.json")
+    let file = old_json(mut l, o, path)
+    let db = std.path.join(o.agent_dir, "agent.db")
+    let table = old_table(db)
+    let values = file.clone() ?? empty()
+    if table is .Some(t) { values = merge(l.schema, values, migrate(t, is_light_theme_of(o, t)), .Replace) }
+    if values.len() == 0 { return values }
+    if (try write_file(l.global_path, yaml_text(values))) is .Err(e) {
+        l.warnings.push("Settings: failed to write migrated config.yml (${e.message})")
+        return empty()
+    }
+    if file is .Some(_) { if (try std.sys.Fs.rename(path, "$path.bak")) is .Err(e) { l.warnings.push("Settings: failed to archive settings.json after migration (${io_text(e)})") } }
+    if table is .Some(_) { if (try table_rows(db, "DELETE FROM settings")) is .Err(e) { l.warnings.push("Settings: failed to clear migrated agent.db settings (${bsqlite.error_text(e)})") } }
+    values
+}
+
+priv fn old_json(mut l: Layers, o: Options, path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
     let text = match (try read_file(path)) {
         .Ok(.Some(text)) => text,
-        .Ok(.None) => return empty(),
+        .Ok(.None) => return .None,
         .Err(e) => {
             l.warnings.push("Settings: failed to read legacy settings.json (${e.message})")
-            return empty()
+            return .None
         },
     }
     let raw = std.json.Value.parse(plain_json(text)) ?? .Null
     if !raw.is_object() {
         l.warnings.push("Settings: ignoring non-object legacy settings.json ($path)")
-        return empty()
+        return .None
     }
     keep_changelog_version(o, raw)
-    let values = migrate(raw, is_light_theme_of(o, raw))
-    if values.len() == 0 { return values }
-    match (try write_file(l.global_path, yaml_text(values))) {
-        .Ok(_) => if (try std.sys.Fs.rename(path, "$path.bak")) is .Err(e) { l.warnings.push("Settings: failed to archive settings.json after migration (${io_text(e)})") },
-        .Err(e) => {
-            l.warnings.push("Settings: failed to write migrated config.yml (${e.message})")
-            return empty()
-        },
+    .Some(migrate(raw, is_light_theme_of(o, raw)))
+}
+
+/// The settings in `agent.db`. Most databases have no such table.
+priv fn old_table(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Err(_) { return .None }
+    let Ok(found) = (try table_rows(path, "SELECT key, value FROM settings")) else { return .None }
+    let o = omp.core.Obj.new()
+    for row in found.rows { if (try std.json.Value.parse(row.vals[1].as_str() ?? "")) is .Ok(v) { o.put(row.vals[0].as_str() ?? "", v) } }
+    if found.is_empty() { .None } else { .Some(omp.core.Obj.done(move o)) }
+}
+
+priv fn table_rows(path: str, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    defer { (move db).close() }
+    db.set_busy_timeout(std.time.seconds(5))
+    db.returning(sql)?
+}
+
+/// What tells whether a settings file changed: its time, size and identity, also behind a link.
+priv fn file_marks(l: Layers, o: Options) -> str needs { std.sys.Fs } {
+    let folder = std.path.join(l.place.cwd, o.project_folder)
+    let files: Vec<str> = [l.global_path.clone(), std.path.join(o.agent_dir, "config.yml"), std.path.join(folder, "settings.json"), std.path.join(folder, "config.yml")]
+    for f in o.overlays { files.push(f.clone()) }
+    let out = ""
+    for f in files {
+        match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f))) { .Ok(s) => out.push("${s.modified.ns} ${s.len} ${s.inode};"), .Err(_) => out.push("-;") }
     }
-    values
+    out
 }
 
 /// The version whose changes the user saw last has a file of its own now. An existing one is newer.

@@ -14,10 +14,19 @@ priv fn Shell.lone_program(sh: Shell, i: Item) -> bool needs { Machine } {
             for r in i.first.nodes[0].redirects { if !quick(r.target) || r.kind is .Doc | .Text { return false } }
             let .Word(first) = args[0] else { return false }
             let name = first.plain() ?? { return false }
-            !sh.functions.contains(name) && !is_builtin(name) && !omp.shell.tools.has(name) && (name.contains("/") || !sh.programs(name, true).is_empty())
+            !sh.functions.contains(name) && !is_builtin(name) && !omp.shell.tools.has(name) && name != "bash" && name != "sh" && (name.contains("/") || !sh.programs(name, true).is_empty())
         },
         _ => false,
     }
+}
+
+/// Whether opening what it reads or writes has to wait for another program.
+priv fn Shell.waits_for_pipe(mut sh: Shell, c: Control, list: Vec<Redirect>) -> bool needs { Machine } {
+    for r in list {
+        if r.kind is .DupIn | .DupOut { continue }
+        for path in sh.fields(c, r.target) ?? [] { if is_fifo(at(sh.cwd, path)) { return true } }
+    }
+    false
 }
 
 /// Whether expanding the word takes no other command.
@@ -37,13 +46,18 @@ priv fn quick(w: Word) -> bool {
 pub fn Shell.background(mut sh: Shell, c: Control, i: Item) needs { Machine } fails { Flow } {
     let k = sh.fork(c)
     k.excused = 0
+    // `( … ) &` is one shell, not two.
+    let work = Work.Item(i.clone())
+    if i.rest.is_empty() && i.first.nodes.len() == 1 && !i.first.negated && i.first.timed == 0 && i.first.nodes[0].redirects.is_empty() {
+        if i.first.nodes[0].command is .Subshell(s) { work = .Script(s.clone()) }
+    }
     if !sh.on(MONITOR) { if (try open_raw("/dev/null", std.os.O_RDONLY, 0)) is .Ok(none) { k.connect(0, .Some(none)) } }
     let unit = k.own_id
     let hand = c.of(unit)
     let number = 1u64
     for j in sh.jobs { if j.number >= number { number = j.number + 1 } }
-    let job = Job { number, pid: unit, program: false, unit, text: i.text.clone() }
-    if sh.lone_program(i) {
+    let job = Job { number, pid: unit, program: false, unit, text: item_text(i) }
+    if sh.lone_program(i) && !k.waits_for_pipe(hand, i.first.nodes[0].redirects) {
         k.detach = true
         k.traps = []
         let ran = try k.and_or(hand, i)
@@ -51,12 +65,16 @@ pub fn Shell.background(mut sh: Shell, c: Control, i: Item) needs { Machine } fa
         if k.launched is .Some(pid) {
             job.pid = pid.to_u64()
             job.program = true
+        } else if k.handed is .Some(own) {
+            job.pid = own
+            job.unit = own
+            c.close(unit, 0, false)
         } else {
             let status = if ran is .Err(.Stop(n)) { (128 + n).to_u8() } else { k.status }
             c.close(unit, status, true)
         }
         hand.drop()
-    } else { c.keep(start_stage(Stage { sh: move k, c: move hand, work: .Item(i.clone()), keep: true })) }
+    } else { c.keep(start_stage(Stage { sh: move k, c: move hand, work: move work, keep: true })) }
     sh.last_job = .Some(job.pid)
     sh.jobs.push(move job)
     sh.status = 0
@@ -102,13 +120,22 @@ priv fn state_text(j: Job) -> str {
 }
 
 pub fn Shell.jobs_builtin(mut sh: Shell, c: Control, args: Vec<str>) -> u8 needs { Machine } fails { Flow } {
+    if args.len() > 1 && args[0] == "-x" {
+        // `jobs -x command %1` runs it with the ids of the jobs.
+        let words: Vec<str> = []
+        for a in args.slice(1, args.len()) { words.push(if a.starts_with("%") && sh.job_at(a) is .Some(i) { "${sh.jobs[i].pid}" } else { a.clone() }) }
+        sh.dispatch(c, words[0], Call { argv: words.clone() })?
+        return sh.status
+    }
+    if args.len() > 1 && args[args.len() - 1] != "-x" && args.slice(1, args.len()).contains("-x") { return sh.failed("jobs: no other options allowed with `-x'") }
     let (given, from) = match (try options(args, "lnprs")) { .Ok(x) => x, .Err(e) => return sh.usage("jobs", e.text, "jobs [-lnprs] [jobspec ...] or jobs -x command [args]") }
     sh.look_at_jobs(c)
     let long = false
     let ids = false
     let running = false
     let stopped = false
-    for g in given { match g.letter { 'l' => long = true, 'p' => ids = true, 'r' => running = true, 's' => stopped = true, _ => {} } }
+    let fresh = false
+    for g in given { match g.letter { 'l' => long = true, 'p' => ids = true, 'r' => running = true, 's' => stopped = true, _ => fresh = true } }
     let status = 0u8
     let wanted: Vec<u64> = []
     for a in args.slice(from, args.len()) {
@@ -121,9 +148,13 @@ pub fn Shell.jobs_builtin(mut sh: Shell, c: Control, args: Vec<str>) -> u8 needs
         }
     }
     let out = ""
+    let borrowed = sh.jobs.is_empty() && !sh.jobs_above.is_empty()
+    if borrowed { sh.jobs = std.mem.take(mut sh.jobs_above) }
+    if borrowed { sh.look_at_jobs(c) }
     let n = sh.jobs.len()
     for i in 0..n {
         let j = sh.jobs[i]
+        if fresh && j.told && j.status is .None { continue }
         if from < args.len() && !wanted.contains(i) || stopped || running && j.status is .Some(_) { continue }
         if ids {
             out.push("${j.pid}\n")
@@ -131,13 +162,14 @@ pub fn Shell.jobs_builtin(mut sh: Shell, c: Control, args: Vec<str>) -> u8 needs
         }
         let mark = if i + 1 == n { "+" } else if i + 2 == n { "-" } else { " " }
         let state = ""
-        state.push_pad_end(state_text(j), 23, SPACE)
+        state.push_pad_end(state_text(j), 26, SPACE)
         out.push("[${j.number}]$mark ${if long { "${j.pid} " } else { "" }} $state ${j.text}${if j.status is .None { " &" } else { "" }}\n")
         sh.jobs[i].told = true
     }
     let wrote = sh.say(c, "jobs", out)?
     // A finished job is told once.
     sh.jobs.retain { j => !(j.told && j.status is .Some(_)) }
+    if borrowed { sh.jobs = [] }
     if wrote != 0 { wrote } else { status }
 }
 
@@ -171,7 +203,10 @@ pub fn Shell.wait_builtin(mut sh: Shell, c: Control, args: Vec<str>) -> u8 needs
     let any = false
     let into: Option<str> = .None
     for g in given { match g.letter { 'n' => any = true, 'p' => into = .Some(g.value.clone()), _ => {} } }
-    if into is .Some(name) { sh.unset(name) ?? () }
+    if into is .Some(name) {
+        if !is_name(split_name(name).0) { return sh.failed("wait: `$name': not a valid identifier") }
+        if (try sh.unset(name)) is .Err(_) { return sh.failed("wait: $name: cannot unset: readonly variable") }
+    }
     let ids = args.slice(from, args.len())
     if any {
         let nap = 1i64
@@ -179,6 +214,7 @@ pub fn Shell.wait_builtin(mut sh: Shell, c: Control, args: Vec<str>) -> u8 needs
             sh.look_at_jobs(c)
             let open = false
             for i in 0..sh.jobs.len() {
+                if sh.jobs[i].told && !(sh.jobs[i].status is .None) { continue }
                 let wanted = ids.is_empty()
                 for id in ids { if sh.job_at(id) is .Some(k) && k == i { wanted = true } }
                 if !wanted { continue }
@@ -207,6 +243,17 @@ pub fn Shell.wait_builtin(mut sh: Shell, c: Control, args: Vec<str>) -> u8 needs
     for id in ids {
         let .Some(i) = sh.job_at(id) else {
             status = 127
+            if natural(id) is .Some(unit) && unit > SELF && sh.last_job is .Some(last) && last == unit {
+                // The last `<(…)` can be waited for as well.
+                let nap = 1i64
+                while c.status_of(unit) is .None {
+                    if sh.interrupted(c)? is .Some(s) { return s }
+                    std.time.sleep(std.time.millis(nap))
+                    if nap < 10 { nap += 1 }
+                }
+                status = c.status_of(unit) ?? 127
+                continue
+            }
             if id.starts_with("%") { sh.complain("wait: $id: no such job") }
             else if natural(id) is .None {
                 sh.complain("wait: `$id': not a pid or valid job spec")
@@ -223,6 +270,25 @@ pub fn Shell.wait_builtin(mut sh: Shell, c: Control, args: Vec<str>) -> u8 needs
         // Its status can be asked for again, but it is no job any more.
         for k in 0..sh.jobs.len() { if sh.jobs[k].unit == unit { sh.jobs[k].told = true } }
     }
+    status
+}
+
+/// `fg` and `bg`. Jobs here never stop, so `bg` finds them running and `fg` waits.
+pub fn Shell.foreground(mut sh: Shell, c: Control, name: str, args: Vec<str>) -> u8 needs { Machine } fails { Flow } {
+    if !sh.on(MONITOR) || sh.depth > 0 { return sh.failed("$name: no job control") }
+    let (_, from) = match (try options(args, "")) { .Ok(x) => x, .Err(e) => return sh.usage(name, e.text, if name == "fg" { "fg [job_spec]" } else { "bg [job_spec ...]" }) }
+    sh.look_at_jobs(c)
+    let spec = if from < args.len() { args[from].clone() } else { "%+" }
+    let .Some(i) = sh.job_at(spec) else { return sh.failed("$name: ${if from < args.len() { spec } else { "current" }}: no such job") }
+    if name == "bg" {
+        sh.complain("bg: job ${sh.jobs[i].number} already in background")
+        return 0
+    }
+    let wrote = sh.say(c, "fg", "${sh.jobs[i].text}\n")?
+    if wrote != 0 { return wrote }
+    let unit = sh.jobs[i].unit
+    let .Some(status) = sh.wait_job(c, unit)? else { return sh.status }
+    sh.jobs.retain { j => j.unit != unit }
     status
 }
 

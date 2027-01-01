@@ -1,0 +1,215 @@
+/// The tools of connected servers as the agent sees them.
+namespace omp.mcp
+
+/// One tool under the name the model uses.
+priv struct Offer { name: str, slot: Slot, tool: RemoteTool }
+
+/// Every known tool, by name. Of two that end up with one name, the one whose server and tool sort first stays.
+priv fn offers(slots: Vec<Slot>) -> Vec<Offer> {
+    let by_name: std.BTreeMap<str, Offer> = std.BTreeMap.new()
+    for s in slots {
+        for t in s.tools {
+            let name = tool_name(s.server.name, t.name)
+            let is_first = match by_name.get_cloned(name) { .Some(o) => "${s.server.name}\0${t.name}" < "${o.slot.server.name}\0${o.tool.name}", .None => true }
+            if is_first { by_name.insert(name.clone(), Offer { name: name.clone(), slot: s.clone(), tool: t.clone() }) }
+        }
+    }
+    let out: Vec<Offer> = []
+    for (_, o) in by_name.entries_cloned() { out.push(o.clone()) }
+    out
+}
+
+/// The tools of all servers that answered so far; the first call waits for the startup window.
+/// `servers` limits an agent to the servers its definition names.
+pub fn specs(_ctx: omp.core.ToolContext, servers: Option<Vec<str>> = .None) -> Vec<omp.core.ToolSpec> needs { Mcp } {
+    Mcp.settle(.Window, { => true })
+    let out: Vec<omp.core.ToolSpec> = []
+    for o in offers(Mcp.slots()) {
+        let server = o.slot.server.name.clone()
+        if !is_allowed(servers, server) { continue }
+        out.push(omp.core.ToolSpec {
+            name: o.name.clone(), description: o.tool.description.clone() ?? "MCP tool from $server", parameters: tool_schema(o.tool.schema)
+            label: "$server/${o.tool.name}", discoverable: true
+        })
+    }
+    out
+}
+
+priv fn is_allowed(servers: Option<Vec<str>>, name: str) -> bool { match servers { .Some(list) => list.contains(name), .None => true } }
+
+/// The tool a model means by `name`, also in the spelling `mcp__server__tool`.
+priv fn find(name: str) -> Option<Offer> needs { Mcp } {
+    let known = offers(Mcp.slots())
+    let names: Vec<str> = []
+    for o in known { if o.name == name { return .Some(o.clone()) } else { names.push(o.name.clone()) } }
+    let .Some(meant) = resolve_alias(name, names) else { return .None }
+    for o in known { if o.name == meant { return .Some(o.clone()) } }
+    .None
+}
+
+/// Whether a call belongs to this package.
+pub fn is_mine(name: str) -> bool { name.starts_with(PREFIX) }
+
+/// Rules in `tools.approval` for the name from before digits were kept still forbid or ask; they never allow.
+pub fn risk(call: omp.core.ToolCall, _ctx: omp.core.ToolContext) -> omp.core.Risk needs { Mcp, omp.core.Settings } {
+    let r = omp.core.Risk.of(.Write)
+    let .Some(o) = find(call.name) else { return r }
+    let .Some(old) = legacy_tool_name(o.slot.server.name, o.tool.name) else { return r }
+    let rules = omp.core.Settings.value("tools.approval") ?? .Null
+    if omp.agent.has_key(rules, o.name) { return r }
+    r.policy = match omp.core.text_or(rules, old, "") { "deny" => .Some(.Deny), "prompt" => .Some(.Prompt), _ => .None }
+    r
+}
+
+/// Runs one call. A server that lost its connection is opened again and asked once more, unless it may have done the work already.
+pub fn call(c: omp.core.ToolCall, ctx: omp.core.ToolContext, servers: Option<Vec<str>> = .None) -> omp.core.ToolResult
+    needs { Mcp, omp.core.Front, std.sys.Fs, std.sys.Clock, std.sys.Env }
+{
+    let .Some(o) = find(c.name) else { return not_found(c.name) }
+    let server = o.slot.server.name.clone()
+    if !is_allowed(servers, server) { return omp.core.ToolResult.error("MCP server \"$server\" is not available to this agent") }
+    let route = Route {
+        server: server.clone(), tool: o.tool.name.clone(), provider: o.slot.server.source.provider.clone()
+        provider_name: o.slot.server.source.provider_name.clone(), artifacts: ctx.artifacts.clone()
+    }
+    let o_ = omp.core.Obj.new()
+    o_.text("name", o.tool.name)
+    o_.put("arguments", outbound(c.arguments, o.tool.schema))
+    let r = Request { method: "tools/call", params: omp.core.Obj.done(move o_), progress: true, elicit: ctx.interactive }
+    let first = try send_shown(route, c, r, ctx.cwd)
+    let again = match first {
+        .Ok(answer) => match refused_scope(answer) { .Some(challenge) => (try Mcp.widen(server, challenge, { => !omp.core.Front.stopped() })).ok() ?? false, .None => false },
+        .Err(f) => match f.missing_scope() {
+            .Some(_) => (try Mcp.widen(server, f.challenge, { => !omp.core.Front.stopped() })).ok() ?? false,
+            .None => f.may_retry() && (try Mcp.open(server, false, { => !omp.core.Front.stopped() })) is .Ok(_),
+        },
+    }
+    match (if again { try send_shown(route, c, r, ctx.cwd) } else { first }) {
+        .Ok(answer) => if answer is .Null { failed_result(route, Fault { failure: .Unknown, message: "MCP tool call returned no result" }) } else { tool_result(route, answer) },
+        .Err(f) => if f.failure is .Aborted { omp.core.ToolResult.error(f.message) } else { failed_result(route, f) },
+    }
+}
+
+/// A server that is still being opened may have the tool.
+priv fn not_found(name: str) -> omp.core.ToolResult needs { Mcp } {
+    for s in Mcp.slots() {
+        let start = "$PREFIX${name_part(s.server.name, "server")}_"
+        if !(s.state is .Waiting | .Connecting) || !name.starts_with(start) { continue }
+        let tool = name[start.len()..name.len()].clone()
+        return omp.core.ToolResult.error("MCP server \"${s.server.name}\" is still connecting; tool \"$tool\" is not yet available. Retry after the MCP connection completes.")
+    }
+    omp.core.ToolResult.error("Tool $name not found")
+}
+
+/// The demand for more rights that some servers put into a failed result.
+priv fn refused_scope(answer: std.json.Value) -> Option<str> {
+    if omp.core.flag_at(answer, "isError") != .Some(true) { return .None }
+    let out: Vec<str> = []
+    for v in omp.core.items_at(omp.core.at(answer, "_meta") ?? .Null, "mcp/www_authenticate") { if v is .Str(s) && !s.trim().is_empty() { out.push(s.clone()) } }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, ", ")) }
+}
+
+/// What the server gets: without the harness's own `i`, and without optional fields the model filled with nothing.
+pub fn outbound(args: std.json.Value, schema: std.json.Value) -> std.json.Value {
+    if !(args is .Object { .. }) { return empty() }
+    let (_, own) = omp.agent.split_intent(args, schema)
+    let .Some(properties) = omp.core.at(schema, "properties") else { return own }
+    let required = omp.agent.strings_at(schema, "required")
+    let out = omp.core.Obj.new()
+    omp.core.each_field(own) { key, value =>
+        let is_left_out = match omp.core.at(properties, key) { .Some(p) => !required.contains(key) && is_placeholder(value, p, schema), .None => false }
+        if !is_left_out { out.put(key, value.clone()) }
+    }
+    omp.core.Obj.done(move out)
+}
+
+/// `""` counts as a value only when the schema names it one.
+priv fn is_placeholder(value: std.json.Value, property: std.json.Value, root: std.json.Value) -> bool {
+    if value is .Object { .. } { return omp.agent.keys_of(value).is_empty() }
+    if value.as_str() != .Some("") { return false }
+    let is_named = !omp.core.items_at(property, "enum").is_empty() || omp.core.text_at(property, "const") == .Some("") || !omp.core.text_or(property, "pattern", "").is_empty()
+    !(is_named && omp.agent.fits(property, value, root))
+}
+
+priv const PROGRESS_MS: u64 = 50
+
+/// Sends the call and shows its progress: the newest state, at most every 50 ms, no text twice in a row.
+priv fn send_shown(route: Route, c: omp.core.ToolCall, r: Request, cwd: str) -> std.json.Value needs { Mcp, omp.core.Front, std.sys.Clock, std.sys.Env } fails { Fault } {
+    let shown = ""
+    let next_at: u64 = 0
+    let waiting: Option<std.json.Value> = .None
+    let home = omp.core.user_home()
+    send(route.server, r, cwd, { p =>
+        if p is .Some(v) { waiting = .Some(v.clone()) }
+        if waiting is .Some(_) && now_ms() >= next_at {
+            let v = std.mem.take(mut waiting) ?? .Null
+            let text = progress_text(v, home)
+            if text is .Some(t) && t != shown {
+                shown = t.clone()
+                next_at = now_ms() + PROGRESS_MS
+                let d = route.details()
+                d.put("progress", progress_fields(v))
+                omp.core.Front.emit(.ToolUpdate { call: c.clone(), partial: omp.core.ToolResult { content: [omp.core.Block.text(t)], details: .Some(omp.core.Obj.done(move d)) } })
+            }
+        }
+        !omp.core.Front.stopped()
+    })?
+}
+
+priv fn progress_fields(v: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    for key in ["progress", "total"] { if omp.core.at(v, key) is .Some(n) && n.as_f64() is .Some(_) { o.put(key, n.clone()) } }
+    if omp.core.text_at(v, "message") is .Some(m) { o.text("message", m) }
+    omp.core.Obj.done(move o)
+}
+
+/// `Indexing (3/10)`, `3/10` or `5`; nothing for progress without a number.
+pub fn progress_text(v: std.json.Value, home: str) -> Option<str> {
+    let .Some(n) = omp.core.at(v, "progress") else { return .None }
+    if n.as_f64() is .None { return .None }
+    let total: Option<str> = match omp.core.at(v, "total") { .Some(t) if t.as_f64() is .Some(_) => .Some(t.encode()), _ => .None }
+    let count = match total { .Some(t) => "${n.encode()}/$t", .None => n.encode() }
+    let message = omp.core.text_or(v, "message", "")
+    if !home.is_empty() { message = message.replace(home, "~") }
+    message = omp.core.clip(one_line(message), if total is .Some(_) { 197 - std.num.min(count.len(), 100) } else { 200 })
+    if message.is_empty() { return .Some(count) }
+    .Some(if total is .Some(_) { "$message ($count)" } else { message })
+}
+
+/// Every run of blanks and line breaks as one blank, without control characters.
+pub fn one_line(text: str) -> str {
+    let out = ""
+    for part in text.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+        let kept = ""
+        for c in part.chars() { if c >= ' ' && c != '\x7f' { kept.push_char(std.text.Char(c)) } }
+        if kept.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(kept)
+    }
+    out
+}
+
+priv fn sent(schema: str, args: str) -> str fails { std.json.Bad } { outbound(std.json.Value.parse(args)?, std.json.Value.parse(schema)?).encode() }
+
+test "optional placeholders are left out, wanted empty strings stay" {
+    let search = r#"{"type":"object","properties":{"symbol":{"type":"string"},"language":{"type":"string"},"file":{"type":"string"},"line":{"type":"number"},"filters":{"type":"object"},"exact":{"type":"boolean"}},"required":["symbol","language"]}"#
+    assert sent(search, r#"{"symbol":"Foo","language":"","line":0,"exact":false,"file":"","filters":{}}"#)? == r#"{"symbol":"Foo","language":"","line":0,"exact":false}"#
+    assert sent(search, r#"{"symbol":"Foo","language":"ts","i":"token"}"#)? == r#"{"symbol":"Foo","language":"ts"}"#
+    assert sent(r#"{"type":"object","properties":{"i":{"type":"string"}},"required":["i"]}"#, r#"{"i":"token"}"#)? == r#"{"i":"token"}"#
+    for (property, stays) in [
+        (r#"{"type":"string","enum":["","a"]}"#, true), (r#"{"type":"string","const":""}"#, true), (r#"{"type":"string","pattern":"^[a-z]+$|$"}"#, true)
+        (r#"{"type":"string","minLength":1}"#, false), (r#"{"type":"string","pattern":"^[a-z]+$"}"#, false), (r#"{"type":"string","enum":["a"]}"#, false)
+        (r#"{"type":"string"}"#, false), (r#"{"type":"number"}"#, false), (r#"{"type":"string","pattern":"["}"#, false)
+    ] {
+        let schema = "{\"type\":\"object\",\"properties\":{\"file\":$property},\"required\":[\"symbol\"]}"
+        assert sent(schema, r#"{"symbol":"Foo","file":""}"#)? == (if stays { r#"{"symbol":"Foo","file":""}"# } else { r#"{"symbol":"Foo"}"# })
+    }
+}
+
+test "progress reads as message and count" {
+    for (raw, text) in [
+        (r#"{"progress":3,"total":10,"message":"Indexing\nfiles in /home/u/x"}"#, "Indexing files in ~/x (3/10)"), (r#"{"progress":3,"total":10}"#, "3/10")
+        (r#"{"progress":5}"#, "5"), (r#"{"progress":5,"message":"still at it"}"#, "still at it")
+    ] { assert progress_text(std.json.Value.parse(raw)?, "/home/u") == .Some(text.clone()) }
+    assert progress_text(std.json.Value.parse(r#"{"progress":"x"}"#)?, "") is .None
+}
