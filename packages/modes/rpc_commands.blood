@@ -72,10 +72,15 @@ priv fn command(l: RpcLink, c: Command, kind: str) -> std.json.Value
             one("aborted", .Bool(live))
         },
         "resume" => {
-            if !is_current(l, c.seq) || is_running(l) { return .Null }
+            if !is_current(l, c.seq) { return .Null }
+            let (running, queued): (bool, bool) = std.sync.Shared.with_mutex(l.desk) { mut d => (d.running, !(d.steering.is_empty() && d.follow_up.is_empty())) }
+            if running { abort(l, !queued) }
+            // What waits goes on by itself.
+            if running && queued { return .Null }
             // The host answers what to go on with, or refuses.
-            let _ = Host.call(kind, args)?
-            std.sync.Shared.with_mutex(l.desk) { mut d => if !d.running { begin(mut d, []) } }
+            let messages: Vec<omp.core.Message> = []
+            for v in omp.core.items_at(Host.call(kind, args)?, "messages") { if omp.core.Message.from_json(v) is .Some(m) { messages.push(m) } }
+            std.sync.Shared.with_mutex(l.desk) { mut d => if !d.running { begin(mut d, messages) } }
             let _ = l.bell.try_send(true)
             .Null
         },
@@ -122,6 +127,13 @@ priv fn command(l: RpcLink, c: Command, kind: str) -> std.json.Value
         _ => {
             if !KNOWN.any({ k => k == kind }) { fail refused("Unknown command: $kind") }
             check(args, kind)?
+            if kind == "bash" {
+                // With its number the host can ask whether it was given up.
+                let o = omp.core.Obj.new()
+                omp.core.each_field(args) { k, v => o.put(k, v.clone()) }
+                o.uint("seq", c.seq)
+                return Host.call(kind, omp.core.Obj.done(move o))?
+            }
             if changes_session(kind) || kind == "navigate_tree" { change(l, c, kind)? } else { Host.call(kind, args)? }
         },
     }
@@ -152,6 +164,7 @@ priv fn check(args: std.json.Value, kind: str) fails { HostError } {
         "cancel_subagent" | "steer_subagent" if omp.core.text_or(args, "subagentId", "").is_empty() => "`subagentId` must be a non-empty string.",
         "steer_subagent" if omp.core.text_or(args, "message", "").trim().is_empty() => "`message` is required for steer_subagent.",
         "get_model_picker" if given(args, "limit") && (omp.core.uint_at(args, "limit") ?? 0) < 1 => "`limit` must be a positive integer.",
+        "bash" if !has_text(args, "command") => "Missing field `command`",
         "bash" if given(args, "excludeFromContext") && omp.core.flag_at(args, "excludeFromContext") is .None => "excludeFromContext must be a boolean",
         "get_session_lease" if !is_texts(args, "sessionIds") => "sessionIds must be an array of strings",
         "set_session_name" if omp.core.text_or(args, "name", "").trim().is_empty() => "Session name cannot be empty",
@@ -184,24 +197,58 @@ priv fn change(l: RpcLink, c: Command, kind: str) -> std.json.Value needs { Host
         if !went || kind == "navigate_tree" { return }
         // What was typed before belongs to the old conversation. A branch leaves the running turn alone.
         if c.seq > d.valid { d.valid = c.seq }
-        if kind != "branch" && kind != "fork" { abort_open(mut d, false) }
+        if kind == "branch" || kind == "fork" { return }
+        if kind != "clear_context" { forget_all(mut d) }
+        abort_open(mut d, false)
     }
     if went && kind != "navigate_tree" && kind != "clear_context" { l.commands_changed() }
     done?
 }
 
+/// What waits belongs to a session that is gone. The client knows that another one has no queue.
+priv fn forget_all(mut d: Desk) {
+    d.steering = []
+    d.follow_up = []
+    d.asides = []
+}
+
+/// For a host that puts another session in place while it admits a prompt.
+pub fn RpcLink.forget_queue(l: RpcLink) { std.sync.Shared.with_mutex(l.desk) { mut d => forget_all(mut d) } }
+
 /// Stops the running turn for good; the host calls it once a session change is certain, and before it compacts.
 pub fn RpcLink.end_turn(l: RpcLink) needs { std.sys.Clock } { abort(l, true) }
+
+/// The same for a compaction: the prompts of the turn stay open. `take_up` has to follow.
+pub fn RpcLink.cut_turn(l: RpcLink) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex(l.desk) { mut d => d.cut = .Some(d.turn) }
+    abort(l, true)
+}
+
+/// What takes up the turn that was cut off, once the answer to the command is out. Nothing: it is over.
+pub fn RpcLink.take_up(l: RpcLink, words: Vec<omp.core.Message>) { std.sync.Shared.with_mutex(l.desk) { mut d => d.resumes = .Some(words.clone()) } }
+
+/// The same when another conversation opens: what was queued belonged to the old one.
+pub fn RpcLink.leave_turn(l: RpcLink) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        d.withdrawn = true
+        d.steering = []
+        d.follow_up = []
+        d.sent_steering = []
+        d.sent_follow_up = []
+        d.shown = Chips {}
+    }
+    abort(l, true)
+}
 
 /// The host's state with what the protocol knows itself.
 priv fn state(l: RpcLink, host: std.json.Value) -> std.json.Value needs { Host, omp.core.Session, omp.core.Settings } {
     let o = omp.core.Obj.new()
     omp.core.each_field(host) { k, v => o.put(k, v.clone()) }
     let waits = Host.waits()
-    let (running, busy, steering, follow_up): (bool, bool, Vec<str>, Vec<str>) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+    let (running, busy, waiting, listed): (bool, bool, u64, Chips) = std.sync.Shared.with_mutex(l.desk) { mut d =>
         // A client that was told the session is busy is also told when it is not.
         if is_busy(d) || waits { d.active = true }
-        (d.running, is_busy(d), chips(d.steering), chips(d.follow_up))
+        (d.running, is_busy(d), d.steering.len() + d.follow_up.len(), chips(d))
     }
     o.flag("isStreaming", running)
     o.flag("isCompacting", Host.compacts())
@@ -210,13 +257,13 @@ priv fn state(l: RpcLink, host: std.json.Value) -> std.json.Value needs { Host, 
     o.text("interruptMode", omp.core.setting_text("interruptMode", "immediate"))
     if !omp.core.Session.file().is_empty() { o.text("sessionFile", omp.core.Session.file()) }
     o.text("sessionId", omp.core.Session.id())
-    o.uint("queuedMessageCount", steering.len() + follow_up.len())
+    o.uint("queuedMessageCount", waiting)
     o.flag("hasPendingAsyncWork", waits)
     o.flag("isSettled", !busy && !waits)
     let queued = omp.core.Obj.new()
-    queued.list("steering", omp.core.texts(steering))
-    queued.list("followUp", omp.core.texts(follow_up))
-    queued.uint("liveSteered", 0)
+    queued.list("steering", omp.core.texts(listed.steering))
+    queued.list("followUp", omp.core.texts(listed.follow_up))
+    queued.uint("liveSteered", listed.taken)
     o.put("queuedMessages", omp.core.Obj.done(move queued))
     o.uint("messageCount", omp.core.Session.messages().len())
     omp.core.Obj.done(move o)
@@ -271,19 +318,33 @@ priv fn promote(l: RpcLink, text: str) -> bool {
     moved
 }
 
+priv fn Queued.keep_seen(q: Queued) needs { omp.core.Session } {
+    if q.by_user { return }
+    for m in q.messages { if m.extra("display") != .Some(.Bool(false)) { let _ = omp.core.append_message(m) } }
+}
+
+/// Whether the client stopped the turn that ends now and took back what waited, once.
+pub fn RpcLink.was_broken_off(l: RpcLink) -> bool { std.sync.Shared.with_mutex(l.desk) { mut d => std.mem.replace(mut d.broken_off, false) } }
+
 /// Takes the queued messages back before it stops the turn, so that nothing runs them.
 priv fn restore_queue(l: RpcLink) -> std.json.Value needs { omp.core.Session, std.sys.Clock } {
     let (steering, follow_up, frames, most): (Vec<Queued>, Vec<Queued>, Vec<std.json.Value>, u64) = std.sync.Shared.with_mutex(l.desk) { mut d =>
-        let steering = std.mem.take(mut d.steering)
-        let follow_up = std.mem.take(mut d.follow_up)
+        // What the agent took and has not put into the conversation comes back too.
+        d.withdrawn = !d.sent_steering.is_empty() || !d.sent_follow_up.is_empty()
+        let steering = std.mem.take(mut d.sent_steering)
+        steering.append_move(std.mem.take(mut d.steering))
+        let follow_up = std.mem.take(mut d.sent_follow_up)
+        follow_up.append_move(std.mem.take(mut d.follow_up))
+        d.broken_off = d.running
         abort_open(mut d, true)
         (steering, follow_up, queue_frames(mut d), largest_frame(d))
     }
     send_all(l, frames)
     abort(l, true)
     // What the agent or an extension queued is no draft of the user's: it stays in the conversation.
-    for q in steering { if !q.by_user { for m in q.messages { let _ = omp.core.append_message(m) } } }
-    for q in follow_up { if !q.by_user { for m in q.messages { let _ = omp.core.append_message(m) } } }
+    // What nobody could see is gone.
+    for q in steering { q.keep_seen() }
+    for q in follow_up { q.keep_seen() }
     fitted(steering, follow_up, most)
 }
 
