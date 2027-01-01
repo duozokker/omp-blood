@@ -33,25 +33,15 @@ priv fn emit_end(method: str, f: Finish) needs { omp.core.Front } {
     if f.result is .Some(v) { o.put("result", v.clone()) }
     o.flag("aborted", f.aborted)
     o.flag("willRetry", f.will_retry)
-    if f.skipped { o.flag("skipped", true) }
+    if f.skipped || method == "shake" { o.flag("skipped", f.skipped) }
     if !f.error.is_empty() { o.text("errorMessage", f.error) }
     omp.core.Front.emit(.Other { kind: "auto_compaction_end", data: omp.core.Obj.done(move o) })
 }
 
 /// System prompt and tool schemas: what no compaction can shrink.
-priv fn fixed_tokens(o: Options, specs: Vec<omp.core.ToolSpec>) -> u64 {
-    let sum: u64 = 0
-    for s in o.system { sum += omp.core.token_estimate(s) }
-    sum + tool_tokens(specs)
-}
+priv fn fixed_tokens(o: Options, specs: Vec<omp.core.ToolSpec>) -> u64 needs { omp.util.tokens.TokenCount } { head_tokens(o.system, specs, o.model) }
 
-priv fn tool_tokens(specs: Vec<omp.core.ToolSpec>) -> u64 {
-    let sum: u64 = 0
-    for t in specs { sum += omp.core.token_estimate(t.name) + omp.core.token_estimate(t.description) + omp.core.token_estimate(t.parameters.encode()) }
-    sum
-}
-
-priv fn used(l: Loop) -> u64 { context_tokens(l.rows, l.fixed) }
+priv fn used(l: Loop) -> u64 needs { omp.util.tokens.TokenCount } { context_tokens(l.rows, l.fixed, l.o.model) }
 
 /// 1234 as `1.2K`, 45678 as `46K`.
 priv fn short_number(n: u64) -> str {
@@ -66,19 +56,28 @@ priv fn short_number(n: u64) -> str {
 @derive(Copy, Eq, Show)
 priv enum Upkeep { Fine, Shrunk, Blocked }
 
-/// Compacts when the context, with `pending` tokens about to join it, is over the limit.
-priv fn maintain(mut l: Loop, pending: u64) -> Upkeep
-    needs { omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+/// How a compaction that failed is remembered: for this model and this limit.
+priv fn failure_note(l: Loop, lim: Limits) -> str { "compaction failed ${l.o.model.key()} ${trigger_of(lim, l.o.model.context_window)}" }
+
+/// Compacts when the context, with `pending` tokens about to join it, is over the limit. Between two requests of a run a
+/// compaction that failed is not tried again; only `shake`, which costs nothing, is.
+priv fn maintain(mut l: Loop, pending: u64, midway: bool) -> Upkeep
+    needs { std.Log, omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let lim = limits()
     let window = l.o.model.context_window
     if !lim.on || window == 0 || omp.core.Front.stopped() { return .Fine }
     let ceiling = trigger_of(lim, window)
     let size = used(l) + pending
-    let failed = "compaction failed ${l.o.model.key()} $ceiling"
+    if !midway && pending == 0 { log_size(l, lim, ceiling, size) }
+    let failed = failure_note(l, lim)
     if size <= ceiling {
         Memo.forget(failed)
         return .Fine
+    }
+    if midway && Memo.said(failed) {
+        if !lim.order.contains("shake") { return .Blocked }
+        lim.order = ["shake"]
     }
     if promote(mut l) { return .Fine }
     if l.fixed > band_of(lim, window) {
@@ -119,14 +118,14 @@ priv fn after_compaction(mut l: Loop) -> Vec<omp.core.Message> needs { omp.core.
 priv fn usable(method: str, cause: Cause, model: omp.core.Model) -> bool {
     match method {
         "handoff" => cause != .Overflow && omp.core.text_or(model.raw, "sideTurnCache", "always") == "always",
-        "smolscan" | "soft" => true,
+        "shake" | "smolscan" | "soft" => true,
         _ => false,
     }
 }
 
 /// Walks the methods. `true` when the conversation is small enough to go on.
 priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
-    needs { omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let window = l.o.model.context_window
     let retry = cause != .Threshold
@@ -140,7 +139,22 @@ priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
             emit_end(method, Finish { skipped: true, error: "Auto-smolscan failed ($why); trying the next method." })
             continue
         }
-        let .Some(c) = cut(omp.core.model_branch(omp.core.Session.branch()), lim, window) else {
+        if method == "shake" {
+            let (s, why) = auto_shake(mut l, lim, cause, pending)
+            if why is .Some(text) {
+                emit_end(method, Finish { skipped: s.count() == 0, error: text.clone() })
+                continue
+            }
+            if retry { drop_last_answer(mut l) }
+            emit_end(method, Finish { will_retry: retry, skipped: s.count() == 0 })
+            return true
+        }
+        let place = cut(omp.core.model_branch(omp.core.Session.branch()), lim, l.o.model)
+        let model = l.o.model.clone()
+        if place is .None && rescue(mut l, false, { _ => cut(omp.core.model_branch(omp.core.Session.branch()), lim, model) is .Some(_) }) {
+            place = cut(omp.core.model_branch(omp.core.Session.branch()), lim, l.o.model)
+        }
+        let .Some(c) = place else {
             emit_end(method, Finish { skipped: true })
             warn(stuck_text("shrink it (e.g. clear large tool output)"))
             return false
@@ -171,8 +185,9 @@ priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
                     continue
                 }
                 let result = commit(mut l, c, summary, method, before - pending, after)
-                if retry && !l.rows.is_empty() && l.rows[l.rows.len() - 1].role == .Assistant { l.rows.truncate(l.rows.len() - 1) }
-                let fits = if retry { used(l) <= budget_of(lim, window) } else { used(l) + pending <= band_of(lim, window) }
+                if retry { drop_last_answer(mut l) }
+                let most = if retry { budget_of(lim, window) } else { band_of(lim, window).saturating_sub(pending) }
+                let fits = used(l) <= most || rescue(mut l, retry, { x => used(x) <= most })
                 emit_end(method, Finish { result: .Some(result), will_retry: retry })
                 if !fits { warn(stuck_text("clear large tool output")) }
                 return fits
@@ -183,9 +198,9 @@ priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
 }
 
 /// The size of the next request after this compaction.
-priv fn projected(l: Loop, c: Cut, s: Summary) -> u64 {
-    let sum = l.fixed + omp.core.token_estimate(COMPACTED) + omp.core.token_estimate(s.text)
-    for m in c.recent { sum += message_tokens(m) }
+priv fn projected(l: Loop, c: Cut, s: Summary) -> u64 needs { omp.util.tokens.TokenCount } {
+    let sum = l.fixed + text_tokens(l.o.model, COMPACTED) + text_tokens(l.o.model, s.text)
+    for m in c.recent { sum += message_tokens(m, l.o.model) }
     sum
 }
 
@@ -221,7 +236,7 @@ priv fn writers(l: Loop, lim: Limits, focus: str) -> Vec<Writer> needs { omp.cor
     for m in models {
         let effort: Option<omp.core.Effort> = if l.o.no_reasoning || !m.reasoning { .None } else { .Some(l.o.effort ?? .High) }
         out.push(Writer {
-            model: m.clone(), effort, session_id: l.o.context.session_id.clone(), cache: l.o.cache.clone(), reserve: reserve_of(lim, m.context_window), most: lim.summary_tokens
+            model: m.clone(), effort, session_id: l.o.sender(), cache: l.o.cache.clone(), reserve: reserve_of(lim, m.context_window), most: lim.summary_tokens
             focus: focus.clone(), method: "soft"
         })
     }
@@ -230,7 +245,7 @@ priv fn writers(l: Loop, lim: Limits, focus: str) -> Vec<Writer> needs { omp.cor
 
 /// A summary by the first model that manages one.
 priv fn summarize_with(l: Loop, lim: Limits, c: Cut, focus: str) -> Written
-    needs { omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let list = writers(l, lim, focus)
     let out: Written = .Failed { why: "Compaction failed: no available model", failure: omp.core.Failure { kind: .ModelNotFound, final: true } }
