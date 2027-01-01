@@ -1,0 +1,302 @@
+/// `omp usage`: limits of every account, their history, and who used what.
+namespace omp.auth
+
+/// The command line after `omp usage`. `action` is empty, `invalidate`, `accounts`, `clients` or `reset`.
+pub struct UsageCommand {
+    pub action: str = ""
+    pub provider: str = ""
+    pub target: str = ""
+    pub is_json: bool = false
+    pub is_redacted: bool = false
+    pub is_history: bool = false
+    /// How far back `--history` and `clients` look. 0 is a week.
+    pub days: u64 = 0
+}
+
+priv fn hint(text: str) -> u8 needs { std.sys.Stdio, std.sys.Env } { std.sys.Stdio.eprintln(tinted(text, .Yellow, has_colors())); 1 }
+
+priv fn say_json(move o: omp.core.Obj) needs { std.sys.Stdio } {
+    let text = omp.core.Obj.encode(move o)
+    say("${std.json.format_pretty(text) ?? text}\n")
+}
+
+/// Carries out `omp usage` and answers the exit code.
+pub fn run_usage(c: UsageCommand, rules: UsageRules) -> u8
+    needs { Book, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let wanted = std.text.ascii_lower_str(c.provider)
+    match c.action {
+        "invalidate" => return forget_usage(wanted),
+        "accounts" => return list_identities(c, wanted),
+        "clients" => return show_clients(c),
+        "reset" => { complain("not ported yet: omp usage reset"); return 1 },
+        _ => {},
+    }
+    if c.is_history { return show_history(c, wanted) }
+    let all = usage_reports("", rules)
+    let stored = usage_accounts("", rules)
+    let reports = all.filter({ r => wanted.is_empty() || std.text.ascii_lower_str(r.provider) == wanted })
+    let accounts = stored.filter({ a => if wanted.is_empty() { usage_providers().contains(a.login.provider) } else { std.text.ascii_lower_str(a.login.provider) == wanted } })
+    let lost = lost_logins(Book.logins("", true), stored.map({ a => a.login.clone() })).filter({ l => wanted.is_empty() || std.text.ascii_lower_str(l.provider) == wanted })
+    let now = now_ms().to_i64()
+    let refused = refused_by_policy(stored.filter({ a => wanted.is_empty() || std.text.ascii_lower_str(a.login.provider) == wanted }).map({ a => a.login.clone() }), now)
+    let p = UsagePage { now, has_colors: has_colors() }
+    if c.is_redacted {
+        let logins = accounts.map({ a => a.login.clone() })
+        for l in lost { logins.push(l.clone()) }
+        for r in refused { logins.push(r.0.clone()) }
+        p.masks = .Some(masks_for(names_to_hide(reports, logins)))
+    }
+    if c.is_json { say_json(usage_json(p, reports, accounts, lost, refused)); return 0 }
+    if reports.is_empty() && accounts.is_empty() && refused.is_empty() {
+        if !c.provider.is_empty() { return hint(no_logins_for(c.provider, stored)) }
+        return hint(if stored.is_empty() { "No credentials found. Run `omp` and use /login to add accounts." } else { "No usage data. Stored credentials are for providers without a usage endpoint." })
+    }
+    let text = usage_text(reports, accounts, lost, p)
+    if !refused.is_empty() {
+        text = "$text\n\n${ink(p, "OAuth eligibility", .Bold)}"
+        for (l, until) in refused { text = "$text\n  ${provider_name(l.provider)} · ${login_text(p, l)} — ${ink(p, "rejected by org policy", .Red)} ${ink(p, "(retry in ${time_of(until - now)})", .Dim)}" }
+    }
+    say("$text\n")
+    0
+}
+
+/// Logins whose organization does not let omp in, with the time of the next try.
+priv fn refused_by_policy(logins: Vec<Login>, now: i64) -> Vec<(Login, i64)> needs { Book } {
+    let out: Vec<(Login, i64)> = []
+    for l in logins {
+        if l.kind != .OAuth { continue }
+        for b in Book.blocks(block_key(l.provider, .OAuth)) { if b.login == l.id && b.scope == "oauth-org-policy" && b.until_ms > now { out.push((l.clone(), b.until_ms)) } }
+    }
+    out
+}
+
+priv fn no_logins_for(provider: str, stored: Vec<UsageAccount>) -> str {
+    let have = sorted_texts(stored.map({ a => a.login.provider.clone() }))
+    "No credentials stored for provider \"$provider\". ${if have.is_empty() { "Run `omp` and use /login to add accounts." } else { "Providers with stored credentials: ${std.text.join(have, ", ")}." }}"
+}
+
+priv fn usage_json(p: UsagePage, reports: Vec<UsageReport>, accounts: Vec<UsageAccount>, lost: Vec<Login>, refused: Vec<(Login, i64)>) -> omp.core.Obj {
+    let o = omp.core.Obj.new()
+    o.int("generatedAt", p.now)
+    let list: Vec<std.json.Value> = []
+    for r in reports { list.push(hidden(p, r).to_json()) }
+    o.list("reports", move list)
+    let absent: Vec<std.json.Value> = []
+    for a in without_report(reports, accounts) {
+        let x = account_json(p, a.login, true)
+        if a.refused > 0 { x.uint("usageAuthRejected", a.refused) }
+        absent.push(omp.core.Obj.done(move x))
+    }
+    o.list("accountsWithoutUsage", move absent)
+    let gone: Vec<std.json.Value> = []
+    for l in lost {
+        let x = omp.core.Obj.new()
+        x.int("id", l.id)
+        x.text("provider", l.provider)
+        x.text("type", kind_text(l.kind))
+        for key in ["email", "accountId", "orgId", "orgName"] { put_masked(p, mut x, key, trimmed(l.text(key))) }
+        x.text("cause", l.disabled ?? "disabled")
+        if l.updated_at > 0 { x.int("disabledAtMs", l.updated_at * 1000) }
+        gone.push(omp.core.Obj.done(move x))
+    }
+    o.list("disabledCredentials", move gone)
+    let capacity = omp.core.Obj.new()
+    for provider in sorted_texts(reports.map({ r => r.provider.clone() })) {
+        let stats: Vec<std.json.Value> = []
+        for s in window_stats(reports.filter({ r => r.provider == provider })) {
+            let x = omp.core.Obj.new()
+            x.text("window", s.window)
+            if s.duration_ms is .Some(ms) { x.int("durationMs", ms) }
+            if !s.meter.is_empty() { x.text("meter", s.meter) }
+            x.uint("accounts", s.accounts)
+            x.put("usedAccounts", json_number(s.used))
+            x.put("remainingAccounts", json_number(s.left()))
+            stats.push(omp.core.Obj.done(move x))
+        }
+        if !stats.is_empty() { capacity.list(provider, move stats) }
+    }
+    o.put("capacity", omp.core.Obj.done(move capacity))
+    if !refused.is_empty() {
+        let out: Vec<std.json.Value> = []
+        for (l, until) in refused {
+            let x = account_json(p, l, false)
+            x.text("status", "rejected by org policy")
+            x.flag("eligible", false)
+            x.int("blockedUntilMs", until)
+            out.push(omp.core.Obj.done(move x))
+        }
+        o.list("orgPolicyRejectedAccounts", move out)
+    }
+    o
+}
+
+priv fn put_masked(p: UsagePage, mut o: omp.core.Obj, key: str, value: str) { if !value.is_empty() { o.text(key, masked(p, value)) } }
+
+priv fn account_json(p: UsagePage, l: Login, has_dates: bool) -> omp.core.Obj {
+    let o = omp.core.Obj.new()
+    o.text("provider", l.provider)
+    o.text("type", kind_text(l.kind))
+    if l.kind == .Key { return o }
+    for key in ["email", "accountId", "projectId", "enterpriseUrl", "orgId", "orgName"] { put_masked(p, mut o, key, trimmed(l.text(key))) }
+    if has_dates {
+        for key in ["authorizedAt", "refreshExpires", "expires"] { if ms_at(l.data, key) is .Some(ms) { o.int(key, ms) } }
+        if l.text("scope") is .Some(s) { o.text("scope", s) }
+    }
+    o
+}
+
+/// The report with its names masked.
+priv fn hidden(p: UsagePage, r: UsageReport) -> UsageReport {
+    if p.masks is .None { return r.clone() }
+    let out = r.clone()
+    out.metadata = with_masks(p, r.metadata, ["email", "accountId", "projectId", "orgId", "orgName"])
+    for i in 0..out.limits.len() { out.limits[i].scope = with_masks(p, r.limits[i].scope, ["accountId", "projectId", "orgId"]) }
+    out
+}
+
+priv fn with_masks(p: UsagePage, v: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let out = v.clone()
+    for key in keys { if omp.core.text_at(v, key) is .Some(s) { out = with_field(out, key, masked(p, s)) } }
+    out
+}
+
+/// The same object with the text in its old place.
+priv fn with_field(v: std.json.Value, key: str, text: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(v) { k, x => o.put(k, if k == key { .Str(text.clone()) } else { x.clone() }) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn forget_usage(provider: str) -> u8 needs { Book, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    if !provider.is_empty() && !usage_providers().contains(provider) {
+        let stored = Book.logins("", false)
+        if !stored.any({ l => std.text.ascii_lower_str(l.provider) == provider }) { return hint(no_logins_for(provider, stored.map({ l => UsageAccount { login: l.clone() } }))) }
+    }
+    invalidate_usage(provider)
+    say(if provider.is_empty() { "Invalidated cached usage reports for all providers.\n" } else { "Invalidated cached usage reports for provider \"$provider\".\n" })
+    0
+}
+
+/// Identity keys as account pools name them. They are for copying, so nothing is hidden here.
+priv fn list_identities(c: UsageCommand, wanted: str) -> u8 needs { Book, std.sys.Stdio, std.sys.Env } {
+    if c.is_redacted { complain("`omp usage accounts` prints identity keys verbatim for configuration; --redact does not apply."); return 1 }
+    let logins = Book.logins(wanted, false).filter({ l => l.kind == .OAuth })
+    if c.is_json {
+        let rows: Vec<std.json.Value> = []
+        for l in logins {
+            let x = omp.core.Obj.new()
+            x.text("provider", l.provider)
+            x.put("identityKey", match identity_key(l) { .Some(k) => .Str(k), .None => .Null })
+            if !trimmed(l.text("orgName")).is_empty() { x.text("orgName", l.text("orgName") ?? "") }
+            rows.push(omp.core.Obj.done(move x))
+        }
+        let o = omp.core.Obj.new()
+        o.list("accounts", move rows)
+        say_json(move o)
+        return 0
+    }
+    if logins.is_empty() { return hint("No OAuth accounts found${if c.provider.is_empty() { "" } else { " for provider \"${c.provider}\"" }}. Run `omp` and use /login to add accounts.") }
+    let width: u64 = 0
+    for l in logins { width = std.num.max(width, omp.util.display_width(identity_key(l) ?? "")) }
+    let p = UsagePage { now: 0, has_colors: has_colors() }
+    let last = ""
+    for l in logins {
+        if l.provider != last { last = l.provider.clone(); say("${ink(p, last, .Bold)}\n") }
+        let org = one_line(trimmed(l.text("orgName")))
+        say(match identity_key(l) {
+            .None => "${ink(p, "  (no identity key: no pool can name this account)", .Dim)}\n",
+            .Some(k) => if org.is_empty() { "  $k\n" } else { "  ${padded(k, width)}  ${ink(p, org, .Dim)}\n" },
+        })
+    }
+    0
+}
+
+priv fn since_for(c: UsageCommand, now: i64) -> i64 { now - (if c.days == 0 { 7 } else { std.num.min(c.days, 36_500).to_i64() }) * DAY_MS }
+
+priv fn show_history(c: UsageCommand, wanted: str) -> u8 needs { Book, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let p = UsagePage { now: now_ms().to_i64(), has_colors: has_colors() }
+    let since = since_for(c, p.now)
+    let entries = Book.history(wanted, since)
+    if c.is_redacted {
+        let names: Vec<str> = []
+        for e in entries { names.push((e.email ?? "").clone()); names.push((e.account_id ?? "").clone()); names.push(e.account.clone()) }
+        p.masks = .Some(masks_for(names))
+    }
+    if c.is_json {
+        let o = omp.core.Obj.new()
+        o.int("generatedAt", p.now)
+        o.int("sinceMs", since)
+        let rows: Vec<std.json.Value> = []
+        for e in entries { rows.push(entry_json(p, e)) }
+        o.list("entries", move rows)
+        say_json(move o)
+        return 0
+    }
+    if entries.is_empty() {
+        return hint("No usage history recorded${if c.provider.is_empty() { "" } else { " for provider \"${c.provider}\"" }} yet. Snapshots accumulate whenever usage is fetched (TUI footer, /usage, omp usage).")
+    }
+    say("${usage_history_text(entries, since, p)}\n")
+    0
+}
+
+priv fn entry_json(p: UsagePage, e: UsageEntry) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.int("recordedAt", e.at)
+    o.text("provider", e.provider)
+    o.text("accountKey", masked(p, e.account))
+    put_masked(p, mut o, "email", e.email ?? "")
+    put_masked(p, mut o, "accountId", e.account_id ?? "")
+    o.text("limitId", e.limit)
+    o.text("label", e.label)
+    o.text_opt("windowLabel", e.window)
+    if e.used is .Some(x) { o.put("usedFraction", json_number(x)) }
+    o.text_opt("status", e.status)
+    if e.resets_at is .Some(at) { o.int("resetsAt", at) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn show_clients(c: UsageCommand) -> u8 needs { Book, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let p = UsagePage { now: now_ms().to_i64(), has_colors: has_colors() }
+    let since = since_for(c, p.now)
+    let clients = Book.clients(since)
+    if c.is_json {
+        let o = omp.core.Obj.new()
+        o.int("generatedAt", p.now)
+        o.int("sinceMs", since)
+        let rows: Vec<std.json.Value> = []
+        for x in clients { rows.push(client_json(x)) }
+        o.list("clients", move rows)
+        say_json(move o)
+        return 0
+    }
+    if clients.is_empty() {
+        return hint("No per-client usage recorded yet. Broker-connected clients and the auth-gateway report token burn automatically; set OMP_AUTH_BROKER_URL (or run this on the broker host).")
+    }
+    say("${client_usage_text(clients, since, p)}\n")
+    0
+}
+
+/// One client as the broker and `--json` send it.
+priv fn client_json(c: ClientUsage) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("installId", c.id)
+    o.text_opt("hostname", c.host)
+    o.int("firstSeen", c.first_seen)
+    o.int("lastSeen", c.last_seen)
+    let rows: Vec<std.json.Value> = []
+    for b in c.burns {
+        let x = omp.core.Obj.new()
+        if !b.app.is_empty() { x.text("app", b.app) }
+        x.text("provider", b.provider)
+        x.int("requests", b.requests)
+        x.int("inputTokens", b.input)
+        x.int("outputTokens", b.output)
+        x.int("cacheReadTokens", b.cache_read)
+        x.int("cacheWriteTokens", b.cache_write)
+        x.put("costUsd", json_number(b.cost))
+        rows.push(omp.core.Obj.done(move x))
+    }
+    o.list("providers", move rows)
+    omp.core.Obj.done(move o)
+}

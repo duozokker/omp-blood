@@ -1,0 +1,265 @@
+/// Live terminals inside the cards of bash calls, for clients that draw them.
+///
+/// ACP has no message for a terminal the agent owns. Zed and others share an extension in `_meta`: `terminal_info` on the `tool_call`
+/// makes the terminal, `terminal_output` adds to it and `terminal_exit` ends it.
+namespace omp.modes
+
+/// Output that is kept when a command prints faster than updates go out. It is cut only at twice this size.
+priv const MOST_PENDING: u64 = 32_768
+/// What comes within this time goes out together.
+priv const FLUSH_MS: i64 = 50
+/// An unfinished escape sequence that grows beyond this keeps only its beginning, enough to drop the rest.
+priv const LONGEST_ESCAPE: u64 = 4096
+
+priv struct Terminal {
+    /// Not the id of the call: providers use those again, and a client would add to the earlier terminal.
+    id: str
+    call: str
+    closed: bool = false
+    pending: str = ""
+    unfinished: str = ""
+    /// When the pending output goes out.
+    due: Option<i64> = .None
+    streamed: bool = false
+    ends_line: bool = true
+}
+
+/// The key of `_meta` the client wants output under, or none when it draws no terminals.
+priv fn terminal_key(client: std.json.Value) -> Option<str> {
+    let meta = omp.core.at(client, "_meta") ?? .Null
+    // A client with the delta key takes `terminal_output` as the whole output.
+    for key in ["terminal_output_delta", "terminal_output"] { if omp.core.flag_at(meta, key) == .Some(true) { return .Some(key.clone()) } }
+    .None
+}
+
+priv fn terminal_at(list: Vec<Terminal>, call: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i].call == call { return .Some(i) } }
+    .None
+}
+
+// What a command may draw.
+
+/// Colors, erasing and moving the cursor. Everything else reaches past the card: clipboard, title, modes, replies.
+priv fn draws(final: u8) -> bool { final == 'm' || final == 'J' || final == 'K' || (final >= 'A' && final <= 'H') }
+
+priv fn skip_range(t: str, from: u64, low: u8, high: u8) -> u64 {
+    let i = from
+    while i < t.len() && t.byte(i) >= low && t.byte(i) <= high { i += 1 }
+    i
+}
+
+/// The end of the escape sequence at `at` and whether it is kept; none when the text ends inside it.
+priv fn escape_at(t: str, at: u64) -> Option<(u64, bool)> {
+    if at + 1 >= t.len() { return .None }
+    let kind = t.byte(at + 1)
+    if kind == '[' {
+        let end = skip_range(t, skip_range(t, at + 2, '0', '?'), ' ', '/')
+        if end >= t.len() { return .None }
+        let final = t.byte(end)
+        if final >= '@' && final <= '~' { return .Some((end + 1, draws(final))) }
+    }
+    if kind == ']' || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+        let end = at + 2
+        while end < t.len() && t.byte(end) != 7 && t.byte(end) != 27 { end += 1 }
+        if end >= t.len() || (t.byte(end) == 27 && end + 1 == t.len()) { return .None }
+        if t.byte(end) == 7 { return .Some((end + 1, false)) }
+        if t.byte(end + 1) == '\\' { return .Some((end + 2, false)) }
+    }
+    let end = skip_range(t, at + 1, ' ', '/')
+    if end >= t.len() { return .None }
+    if t.byte(end) >= '0' && t.byte(end) <= '~' { .Some((end + 1, false)) } else { .Some((at + 1, true)) }
+}
+
+/// The text a card may draw, and the beginning of an escape sequence the next piece goes on with.
+priv fn drawable(t: str) -> (str, str) {
+    let (out, from, i): (str, u64, u64) = ("", 0, 0)
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 27 {
+            let .Some((end, kept)) = escape_at(t, i) else { return ("$out${t[from..i]}", t[i..t.len()].clone()) }
+            if !kept {
+                out.push(t[from..i])
+                from = end
+            }
+            i = end
+            continue
+        }
+        // The control characters beyond ASCII take two bytes.
+        let wide = b == 0xc2 && i + 1 < t.len() && t.byte(i + 1) < 0xa0
+        let size: u64 = if wide { 2 } else { 1 }
+        if wide || b == 127 || (b < 32 && b != '\t' && b != '\n' && b != '\r') {
+            out.push(t[from..i])
+            from = i + size
+        }
+        i += size
+    }
+    ("$out${t[from..t.len()]}", "")
+}
+
+priv fn Terminal.add(mut t: Terminal, chunk: str, now: i64) {
+    let (text, unfinished) = drawable("${t.unfinished}$chunk")
+    t.unfinished = if unfinished.len() > LONGEST_ESCAPE { unfinished[0..2].clone() } else { unfinished }
+    if text.is_empty() { return }
+    t.pending.push(text)
+    if t.pending.len() > 2 * MOST_PENDING {
+        // Goes on at the start of a line, so the cut is neither in a line nor in an escape sequence.
+        let tail = t.pending[std.text.floor_char_boundary(t.pending, t.pending.len() - MOST_PENDING)..t.pending.len()].clone()
+        let start = match (try tail.find("\n")) { .Ok(n) => n + 1, .Err(_) => 0 }
+        t.pending = "\x1b[0m[… output skipped]\n${tail[start..tail.len()]}"
+    }
+    if t.due is .None { t.due = .Some(now + FLUSH_MS) }
+}
+
+// Updates.
+
+priv fn terminal_text(id: str, data: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("terminal_id", id)
+    o.text("data", data)
+    omp.core.Obj.done(move o)
+}
+
+priv fn terminal_exit(id: str, code: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("terminal_id", id)
+    o.put("exit_code", code.clone())
+    o.null("signal")
+    omp.core.Obj.done(move o)
+}
+
+priv fn meta_update(call: str, key: str, value: std.json.Value) -> std.json.Value {
+    let meta = omp.core.Obj.new()
+    meta.put(key, value.clone())
+    let o = acp_update("tool_call_update")
+    o.text("toolCallId", call)
+    o.put("_meta", omp.core.Obj.done(move meta))
+    omp.core.Obj.done(move o)
+}
+
+priv fn Terminal.flush(mut t: Terminal, key: str) -> Vec<std.json.Value> {
+    t.due = .None
+    if t.pending.is_empty() { return [] }
+    let data = std.mem.take(mut t.pending)
+    t.streamed = true
+    t.ends_line = data.ends_with("\n")
+    [meta_update(t.call, key, terminal_text(t.id, data))]
+}
+
+/// Ends every open terminal: updates stop with the prompt, so nothing later could.
+priv fn close_terminals(mut s: AcpSession, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..s.terminals.len() {
+        if s.terminals[i].closed { continue }
+        out.append_move(s.terminals[i].flush(key))
+        out.push(meta_update(s.terminals[i].call, "terminal_exit", terminal_exit(s.terminals[i].id, .Null)))
+    }
+    s.terminals = []
+    out
+}
+
+/// A copy of `v` with other fields; `.None` takes one away.
+priv fn with_fields(v: std.json.Value, fields: Vec<(str, Option<std.json.Value>)>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(v) { k, x => if !fields.any({ f => f.0 == k && f.1 is .None }) { o.put(k, x.clone()) } }
+    for (k, x) in fields { if x is .Some(y) { o.put(k, y.clone()) } }
+    omp.core.Obj.done(move o)
+}
+
+priv fn terminal_content(id: str, others: Vec<std.json.Value>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", "terminal")
+    o.text("terminalId", id)
+    let out: Vec<std.json.Value> = [omp.core.Obj.done(move o)]
+    // The terminal shows the text. Pictures and diffs still need their own blocks.
+    for c in others { if omp.core.text_or(omp.core.at(c, "content") ?? .Null, "type", "") != "text" { out.push(c.clone()) } }
+    omp.core.list(move out)
+}
+
+/// The `tool_call` of a bash call with a terminal in it. A named call starts a service, whose output lives in `proc://`.
+priv fn start_terminal(mut s: AcpSession, call: omp.core.ToolCall, card: std.json.Value, id: str) -> Vec<std.json.Value> {
+    if call.name != "bash" || !omp.core.text_or(call.arguments, "name", "").trim().is_empty() { return [card.clone()] }
+    let out: Vec<std.json.Value> = []
+    if terminal_at(s.terminals, call.id) is .Some(i) {
+        if !s.terminals[i].closed { out.push(meta_update(call.id, "terminal_exit", terminal_exit(s.terminals[i].id, .Null))) }
+        let _ = s.terminals.remove(i) ?? Terminal { id: "", call: "" }
+    }
+    s.terminals.push(Terminal { id: id.clone(), call: call.id.clone() })
+    let cwd = omp.core.text_or(call.arguments, "cwd", "")
+    let info = omp.core.Obj.new()
+    info.text("terminal_id", id)
+    info.text("cwd", if cwd.is_empty() || cwd.contains("://") { s.teller.site.cwd.clone() } else { std.path.normalize(if cwd.starts_with("/") { cwd } else { std.path.join(s.teller.site.cwd, cwd) }) })
+    let meta = with_fields(omp.core.at(card, "_meta") ?? nothing(), [("terminal_info", .Some(omp.core.Obj.done(move info)))])
+    out.push(with_fields(card, [("content", .Some(terminal_content(id, []))), ("_meta", .Some(meta))]))
+    out
+}
+
+/// Whether the update ends the call, the words the terminal ends with, and the exit code.
+priv fn last_words(t: Terminal, result: omp.core.ToolResult) -> str {
+    let details = result.details ?? .Null
+    if !t.streamed {
+        // Refused before it ran, printed nothing, or its output is redacted.
+        let parts: Vec<str> = []
+        for b in result.content { if b is .Text { text, .. } { if !text.is_empty() { parts.push(text.clone()) } } }
+        return std.text.join(parts, "\n")
+    }
+    if omp.core.flag_at(details, "timedOut") != .Some(true) { return "" }
+    let seconds = omp.core.at(details, "timeoutSeconds") ?? .Null
+    match seconds.as_f64() {
+        .Some(n) => "[timed out after ${omp.util.js_number(if n < 1.0 { 1.0 } else { std.f64.round(n) })}s]\n",
+        .None => "[timed out]\n",
+    }
+}
+
+/// The update of a call with a terminal, and the output that goes before it. `ended`: the call is over, `failed` or not.
+priv fn update_terminal(mut s: AcpSession, call: str, update: std.json.Value, result: omp.core.ToolResult, ended: Option<bool>, key: str) -> Vec<std.json.Value> {
+    let .Some(i) = terminal_at(s.terminals, call) else { return [update.clone()] }
+    let id = s.terminals[i].id.clone()
+    let shown = with_fields(update, [("content", .Some(terminal_content(id, omp.core.items_at(update, "content"))))])
+    if s.terminals[i].closed { return [shown] }
+    let out = s.terminals[i].flush(key)
+    let details = result.details ?? .Null
+    let job = omp.core.at(details, "async") ?? .Null
+    let state = omp.core.text_or(job, "state", "")
+    if ended is .None && (job.is_null() || state == "running") {
+        // Progress repeats the output so far, which the terminal has: tens of megabytes for a chatty command.
+        out.push(with_fields(shown, [("rawOutput", .None)]))
+        return out
+    }
+    let text = if state == "running" { "[running in the background as ${omp.core.text_or(job, "jobId", "")}]\n" } else { last_words(s.terminals[i], result) }
+    if s.terminals[i].streamed && !text.is_empty() && !s.terminals[i].ends_line { text = "\n$text" }
+    let meta: Vec<(str, Option<std.json.Value>)> = []
+    if !text.is_empty() {
+        meta.push((key.clone(), .Some(terminal_text(id, text))))
+        s.terminals[i].ends_line = text.ends_with("\n")
+    }
+    if state != "running" {
+        let failed = ended ?? (state != "completed")
+        let code = omp.core.at(details, "exitCode") ?? (if failed { .Null } else { std.json.Value.from_u64(0) })
+        meta.push(("terminal_exit", .Some(terminal_exit(id, code))))
+        s.terminals[i].closed = true
+    }
+    out.push(with_fields(shown, [("_meta", .Some(with_fields(omp.core.at(update, "_meta") ?? nothing(), meta)))]))
+    out
+}
+
+/// Takes a piece of a bash call's output as the command wrote it, for the terminal in its card. The shell calls this while it runs;
+/// clients without terminals, unknown calls and ended ones ignore it.
+pub fn AcpLink.tool_output(l: AcpLink, session: str, call: str, chunk: str) needs { std.sys.Clock } {
+    let now = wall_ms()
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let .Some(i) = session_at(d, session) else { return }
+        if terminal_at(d.sessions[i].terminals, call) is .Some(k) { if !d.sessions[i].terminals[k].closed { d.sessions[i].terminals[k].add(chunk, now) } }
+    }
+}
+
+/// Sends the output whose time has come.
+priv fn flush_terminals(l: AcpLink, mut d: AcpDesk, now: i64) {
+    let .Some(key) = terminal_key(d.client) else { return }
+    for i in 0..d.sessions.len() {
+        for k in 0..d.sessions[i].terminals.len() {
+            if (d.sessions[i].terminals[k].due ?? now + 1) > now { continue }
+            let updates = d.sessions[i].terminals[k].flush(key)
+            show(l, mut d.sessions[i], updates)
+        }
+    }
+}
