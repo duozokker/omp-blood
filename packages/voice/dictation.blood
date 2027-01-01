@@ -1,0 +1,180 @@
+/// Dictation: when a transcript sends the prompt by itself, and how running speech is cut into utterances.
+namespace omp.voice
+
+/// `stt.submitTrigger`.
+@derive(Copy, Eq)
+pub enum SubmitTrigger { Never, Release, ReleaseComplete, SaySubmit }
+
+pub fn SubmitTrigger.named(name: str) -> SubmitTrigger {
+    match name { "release" => .Release, "release-complete" => .ReleaseComplete, "say-submit" => .SaySubmit, _ => .Never }
+}
+
+/// Whether the prompt is sent, and how many UTF-16 units go from the end of the utterance first.
+@derive(Copy, Eq, Show)
+pub struct Verdict { pub submit: bool, pub trim: u64 }
+
+priv const ENDS: str = ".?!…。？！"
+
+priv fn is_end(c: std.text.Char) -> bool { for e in ENDS.chars() { if e == c { return true } }; false }
+
+priv fn js_trimmed(text: str) -> str {
+    let from: u64 = 0
+    let to: u64 = 0
+    let begun = false
+    for (at, c) in text.char_indices() {
+        if omp.util.is_js_space(c) { continue }
+        if !begun { from = at; begun = true }
+        to = at + width(c)
+    }
+    text[from..to].clone()
+}
+
+pub fn SubmitTrigger.verdict(t: SubmitTrigger, utterance: str) -> Verdict {
+    let no = Verdict { submit: false, trim: 0 }
+    let said = js_trimmed(utterance)
+    if said.is_empty() { return no }
+    // The last word and where the blanks before it begin.
+    let word = ""
+    let words: u64 = 0
+    let gap: u64 = 0
+    let blank = true
+    let last: std.text.Char = ' '
+    for (at, c) in utterance.char_indices() {
+        if omp.util.is_js_space(c) {
+            if !blank && js_trimmed(utterance[at..utterance.len()]).len() > 0 { gap = at }
+            blank = true
+            continue
+        }
+        if blank { words += 1; word = ""; blank = false }
+        word.push_char(c)
+        last = c
+    }
+    match t {
+        .Never => no,
+        .Release => Verdict { submit: words >= 2, trim: 0 },
+        .ReleaseComplete => Verdict { submit: is_end(last), trim: 0 },
+        .SaySubmit => if word.lower().contains("submit") { Verdict { submit: true, trim: omp.util.utf16_len(utterance[gap..utterance.len()]) } } else { no },
+    }
+}
+
+/// Lengths in milliseconds; the audio is 16 kHz mono.
+@derive(Copy)
+pub struct Endpointing {
+    /// Kept before speech begins, so that the first sound is never clipped.
+    pub pre_roll: u64 = 240,
+    /// Kept behind its end.
+    pub tail: u64 = 120,
+    /// How far before the detector's report the preview starts.
+    pub lookback: u64 = 500,
+    /// A preview of the running utterance comes this often.
+    pub partial_every: u64 = 450,
+    /// The pieces in which a recording without any detected speech is taken.
+    pub fallback_window: u64 = 20_000,
+    /// Quieter pieces are silence; decoding silence invents words.
+    pub fallback_loudness: f64 = 0.003,
+}
+
+/// What the voice detector heard once it took the same samples: finished utterances (first sample, length), and whether one runs.
+pub struct Heard { pub finished: Vec<(u64, u64)>, pub speaking: bool }
+
+/// `Partial` is a preview, never kept; `Segment` is a finished utterance, written down once.
+pub enum Spoken { Partial { samples: Vec<f32> }, Segment { samples: Vec<f32> } }
+
+/// Cuts a running recording into utterances.
+pub struct Endpointer {
+    priv how: Endpointing,
+    priv audio: Vec<f32>,
+    /// The index of `audio`'s first sample in the whole recording.
+    priv base: u64,
+    priv committed: u64,
+    priv onset: Option<u64>,
+    priv since_partial: u64,
+    priv slow: u64,
+    priv heard_speech: bool,
+}
+
+pub fn Endpointer.new(how: Endpointing) -> Endpointer { Endpointer { how, audio: [], base: 0, committed: 0, onset: .None, since_partial: 0, slow: 0, heard_speech: false } }
+
+priv fn samples_in(ms: u64) -> u64 { ms * 16 }
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+priv fn higher(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn lower(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// The loudness of samples as their root mean square, 0 to 1.
+pub fn loudness(samples: [f32]) -> f64 {
+    if samples.len() == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for s in samples { sum += s.to_f64() * s.to_f64() }
+    let level = std.f64.sqrt(sum / samples.len().to_f64())
+    if level > 1.0 { 1.0 } else if level > 0.0 { level } else { 0.0 }
+}
+
+priv fn Endpointer.end(e: Endpointer) -> u64 { e.base + e.audio.len() }
+priv fn Endpointer.part(e: Endpointer, from: u64, to: u64) -> Vec<f32> { e.audio[from - e.base..to - e.base].to_vec() }
+
+/// Forgets audio before `upto`, and always what was already handed out.
+priv fn Endpointer.release(mut e: Endpointer, upto: u64) {
+    let count = less(higher(e.committed, upto), e.base)
+    if count == 0 { return }
+    e.audio = e.audio[lower(count, e.audio.len())..e.audio.len()].to_vec()
+    e.base += count
+}
+
+priv fn Endpointer.commit(mut e: Endpointer, finished: [(u64, u64)], mut out: Vec<Spoken>) {
+    for (start, length) in finished {
+        let from = higher(higher(e.committed, e.base), less(start, samples_in(e.how.pre_roll)))
+        let to = lower(e.end(), start + length + samples_in(e.how.tail))
+        if to <= from { continue }
+        out.push(.Segment { samples: e.part(from, to) })
+        e.committed = to
+        e.onset = .None
+        e.slow = 0
+        e.heard_speech = true
+    }
+    e.release(e.committed)
+}
+
+/// Previews stop after two that took longer to decode than they are apart, until the utterance ends.
+pub fn Endpointer.previews(e: Endpointer) -> bool { e.slow < 2 }
+pub fn Endpointer.preview_took(mut e: Endpointer, ms: u64) { e.slow = if ms >= e.how.partial_every { e.slow + 1 } else { 0 } }
+
+/// Takes the next samples with what the detector made of them.
+pub fn Endpointer.push(mut e: Endpointer, samples: [f32], heard: Heard) -> Vec<Spoken> {
+    let out: Vec<Spoken> = []
+    e.audio.append_move(samples.to_vec())
+    e.commit(heard.finished, mut out)
+    let end = e.end()
+    let lookback = samples_in(e.how.lookback)
+    if !heard.speaking {
+        e.onset = .None
+        if e.heard_speech { e.release(less(end, lookback + samples_in(e.how.pre_roll))) }
+        return out
+    }
+    let onset = match e.onset { .Some(at) => at, .None => { e.since_partial = 0; higher(e.committed, less(end, lookback)) } }
+    e.onset = .Some(onset)
+    e.since_partial += samples.len()
+    if e.previews() && e.since_partial >= samples_in(e.how.partial_every) {
+        out.push(.Partial { samples: e.part(onset, end) })
+        e.since_partial = 0
+    }
+    out
+}
+
+/// The end of the recording: the running utterance, or everything that is not silent if no speech was ever detected (singing).
+pub fn Endpointer.flush(mut e: Endpointer, finished: [(u64, u64)]) -> Vec<Spoken> {
+    let out: Vec<Spoken> = []
+    e.commit(finished, mut out)
+    e.onset = .None
+    if e.heard_speech { return out }
+    let from = e.base
+    let end = e.end()
+    while from < end {
+        let to = lower(end, from + samples_in(e.how.fallback_window))
+        let samples = e.part(from, to)
+        if loudness(samples) >= e.how.fallback_loudness { out.push(.Segment { samples: move samples }) }
+        from = to
+    }
+    e.committed = end
+    e.release(end)
+    out
+}
