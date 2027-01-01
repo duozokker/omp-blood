@@ -1,0 +1,240 @@
+/// Security scans at work: `omp.extras.security` plans them and keeps their results, this has an agent do the review.
+namespace omp
+
+/// The person's own map with another word for the reviewer.
+priv fn for_reviewer(own: Option<std.json.Value>, word: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(own ?? .Null) { k, v => if k != omp.extras.security.REVIEWER { o.put(k, v.clone()) } }
+    o.text(omp.extras.security.REVIEWER, word)
+    o.done()
+}
+
+/// What holds for a scan and everybody who helps with it: the model of the plan and no other.
+priv fn scan_rule(key: str, model: str, own: Option<std.json.Value>) -> Option<std.json.Value> {
+    match key {
+        "retry.modelFallback" | "retry.usageAwareFallback" => .Some(.Bool(false)),
+        "retry.fallbackChains" => .Some(omp.core.Obj.done(omp.core.Obj.new())),
+        "task.agentModelOverrides" => .Some(for_reviewer(own, model)),
+        "task.agentPrewalk" => .Some(for_reviewer(own, "false")),
+        _ => .None,
+    }
+}
+
+/// Without a model, for agents that no scan started, everything stays as it is.
+layer ScanRules(model: str): omp.core.Settings needs { omp.core.Settings } {
+    fn value(key: str) -> Option<std.json.Value> {
+        let was = omp.core.Settings.value(key)
+        if model.is_empty() { was } else if scan_rule(key, model, was) is .Some(v) { .Some(v.clone()) } else { was }
+    }
+    fn own(key: str) -> Option<std.json.Value> {
+        let was = omp.core.Settings.own(key)
+        if model.is_empty() { was } else if scan_rule(key, model, was) is .Some(v) { .Some(v.clone()) } else { was }
+    }
+    fn operator_value(key: str) -> Option<std.json.Value> {
+        let was = omp.core.Settings.operator_value(key)
+        if model.is_empty() { was } else if scan_rule(key, model, was) is .Some(v) { .Some(v.clone()) } else { was }
+    }
+    fn put(key: str, value: std.json.Value, save: bool) -> bool { omp.core.Settings.put(key, value, save) }
+}
+
+test "a scan keeps its model for its helpers and for failures" {
+    let before = told_as([("scout", .Str("fake/s")), ("security-reviewer", .Str("fake/other"))])
+    provide { omp.core.Settings.Of([("task.agentModelOverrides", before), ("retry.modelFallback", .Bool(true)), ("x", .Str("y"))]) } {
+        provide { ScanRules("fake/m") } {
+            assert omp.util.js_json(omp.core.Settings.value("task.agentModelOverrides") ?? .Null) == r#"{"scout":"fake/s","security-reviewer":"fake/m"}"#
+            assert !omp.core.setting_flag("retry.modelFallback", true) && omp.core.setting_text("x", "") == "y"
+            assert omp.util.js_json(omp.core.Settings.value("task.agentPrewalk") ?? .Null) == r#"{"security-reviewer":"false"}"#
+        }
+        provide { ScanRules("") } { assert omp.core.setting_flag("retry.modelFallback", false) }
+    }
+}
+
+/// The scan that an agent belongs to, with its plan. `.None` for all others.
+priv fn plan_around(agent: str) -> Option<std.json.Value> needs { omp.tasks.Crew, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let (who, told) = omp.tasks.scan_around(agent)?
+    let m = omp.tasks.find_member(who)?
+    let s = (try omp.extras.security.Store.open(m.parent_ctx.cwd)).ok()?
+    (try s.plan(omp.core.text_or(told, "planId", ""))).ok()?
+}
+
+/// `provider/id` of the plan.
+priv fn plan_model(plan: std.json.Value) -> str {
+    let m = omp.core.at(plan, "model") ?? .Null
+    "${omp.core.text_or(m, "provider", "")}/${omp.core.text_or(m, "modelId", "")}"
+}
+
+/// Has a session sign its requests with the one login of the plan. Without that login every request fails: a scan never goes on with
+/// the account of somebody else.
+priv fn bind_login(plan: std.json.Value, session: str) needs { omp.auth.Book, std.sys.Clock } {
+    let a = omp.core.at(plan, "account") ?? .Null
+    let id = omp.extras.security.id_at(a, "credentialId")
+    if id == 0 { return }
+    let provider = omp.core.text_or(a, "provider", "")
+    let who: Vec<str> = []
+    for l in omp.auth.session_accounts(provider, session) { if l.login.id == id && omp.extras.security.is_same_account(l.login, a) { if omp.auth.identity_key(l.login) is .Some(k) { who.push(k.clone()) } } }
+    let _ = omp.auth.restrict_session(provider, session, who)
+    let _ = omp.auth.pin_account(provider, session, id)
+}
+
+/// A scan under way in this task.
+priv struct Scanning { review: omp.extras.security.Review, store: omp.extras.security.Store, begun: i64 }
+
+priv fn tell_phase(agent: str, phase: str) needs { omp.tasks.Crew, std.sys.Clock } { omp.tasks.tell_scan(agent, { told => omp.extras.security.at_phase(told, phase) }) }
+
+priv fn never_began(why: str) -> Result<(omp.tasks.ChildRun, Option<Scanning>), omp.tasks.ChildEnd> { .Err(omp.tasks.ChildEnd { kind: .Failed, error: why.clone() }) }
+
+/// Prepares a scan and gives its agent the request. Any other run stays as it is. `.Err`: it ended before it began.
+priv fn enter_scan(r: omp.tasks.ChildRun) -> Result<(omp.tasks.ChildRun, Option<Scanning>), omp.tasks.ChildEnd> needs { omp.tasks.Crew, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let told = r.scan ?? return .Ok((r.clone(), .None))
+    let m = omp.tasks.find_member(r.id) ?? return never_began("Unknown agent ${r.id}")
+    let s = match (try omp.extras.security.Store.open(m.parent_ctx.cwd)) { .Ok(s) => s.clone(), .Err(e) => return never_began(e.message) }
+    let .Ok(.Some(plan)) = try s.plan(omp.core.text_or(told, "planId", "")) else { return never_began("Unknown security scan plan: ${omp.core.text_or(told, "planId", "")}") }
+    let review = omp.extras.security.Review { plan, scan: omp.core.text_or(told, "scanId", ""), operation: omp.core.text_or(told, "operationId", ""), started: omp.session.now_iso(), root: r.cwd.clone() }
+    let now = Scanning { review, store: s, begun: omp.agent.now_ms() }
+    let ready: Result<str, omp.extras.Trouble> = try {
+        now.review.begin(now.store)?
+        tell_phase(r.id, "preparing")
+        now.review.brief(now.store)?
+    }
+    match ready {
+        .Err(e) => .Err(leave_scan(.Some(now), r.id, omp.tasks.ChildEnd { kind: .Failed, error: e.message.clone() }, omp.extras.security.Spent {})),
+        .Ok(words) => {
+            let out = r.clone()
+            out.prompt = omp.core.Message { role: .Developer, content: [omp.core.Block.text(words)], timestamp: omp.agent.now_ms() }
+            tell_phase(r.id, "reviewing")
+            .Ok((out, .Some(now)))
+        },
+    }
+}
+
+/// Notes what became of a scan and answers with it. The end of any other run stays as it is.
+priv fn leave_scan(scan: Option<Scanning>, agent: str, end: omp.tasks.ChildEnd, spent: omp.extras.security.Spent) -> omp.tasks.ChildEnd needs { omp.tasks.Crew, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = scan ?? return end.clone()
+    // A model that broke off leaves a scan without results; only one that could not begin has failed.
+    let why = if end.kind == .Aborted { "The operation was aborted." } else if end.kind == .Failed && end.model.is_empty() { if end.error.is_empty() { "Subagent failed" } else { end.error.clone() } } else { "" }
+    let ms = std.num.max(omp.agent.now_ms() - now.begun, 0).to_u64()
+    omp.tasks.tell_scan(agent, { told => now.review.end(now.store, told, why, end.kind == .Aborted, spent, ms) })
+    now.review.clean()
+    let told: std.json.Value = match omp.tasks.scan_around(agent) { .Some((_, told)) => told.clone(), .None => .Null }
+    omp.tasks.ChildEnd { answer: omp.extras.security.end_words(told), ..end.clone() }
+}
+
+priv fn note_scan_file(agent: str, file: str) needs { omp.tasks.Crew } {
+    in_crew { mut t => for i in 0..t.members.len() { if t.members[i].id == agent { t.members[i].file = file.clone() } } }
+    omp.tasks.tell_scan(agent, { told => omp.extras.security.with_session(told, file) })
+}
+
+priv fn spent_in(log: omp.session.Log) -> omp.extras.security.Spent {
+    let t = log.totals().used
+    omp.extras.security.Spent { input: t.input, output: t.output, reasoning: t.reasoning, cache_read: t.cache_read, cache_write: t.cache_write, total: t.total, cost: t.cost, premium: t.premium_requests }
+}
+
+/// Plans and starts scans for whoever asks: the person with `/security`, the model with `security_scan`.
+priv fn plan_scan(w: omp.extras.security.PlanWish, ctx: omp.core.ToolContext) -> std.json.Value needs {
+    omp.auth.Book, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock,
+} fails { omp.extras.Trouble } {
+    let m = ctx.model ?? fail omp.extras.Trouble { message: "Security scan preflight requires an active model" }
+    let model = told_as([("provider", .Str(m.provider.clone())), ("modelId", .Str(m.id.clone()))])
+    omp.extras.security.prepare(ctx.cwd, w, omp.extras.security.Footing { model, account: omp.extras.security.account_of(m.provider, m.api, ctx.session_id, w.login)? })?
+}
+
+/// Starts the scan of a plan and answers what is told of it.
+priv fn start_scan(id: str, ctx: omp.core.ToolContext) -> std.json.Value needs { omp.tasks.Crew, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { omp.extras.Trouble } {
+    let s = omp.extras.security.Store.open(ctx.cwd)?
+    let (plan, told) = omp.extras.security.admit(s, id)?
+    let agent = omp.prompt.AgentFile { name: "security", description: "", role: "", path: "", origin: "bundled", tools: .Some(omp.extras.security.SCAN_TOOLS.to_vec()), spawns: .Some([omp.extras.security.REVIEWER.clone()]) }
+    omp.tasks.start_scan(told, agent, plan_model(plan), omp.extras.security.sessions_folder(s)?, omp.extras.security.work_folder(s, plan, omp.core.text_or(told, "scanId", "")), ctx)
+    told
+}
+
+priv fn scans_here(ctx: omp.core.ToolContext) -> Vec<std.json.Value> needs { omp.tasks.Crew, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { omp.extras.Trouble } {
+    omp.extras.security.operations(omp.extras.security.Store.open(ctx.cwd)?, omp.tasks.scans_of(omp.shell.owner_of(ctx)))?
+}
+
+priv fn scan_called(id: str, ctx: omp.core.ToolContext) -> Option<std.json.Value> needs { omp.tasks.Crew, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { omp.extras.Trouble } {
+    scans_here(ctx)?.find({ o => omp.core.text_or(o, "operationId", "") == id })
+}
+
+/// `/security plan`, `scan`, `status` and `cancel`; `.None` for the other words.
+priv fn scan_command(args: str, ctx: omp.core.ToolContext) -> Option<str> needs {
+    omp.tasks.Crew, omp.auth.Book, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock,
+} fails { omp.extras.Trouble } {
+    let (verb, rest) = omp.extras.security.verb_in(args)
+    .Some(match verb {
+        "plan" => {
+            let plan = plan_scan(omp.extras.security.plan_words(rest)?, ctx)?
+            "Security plan ${omp.core.text_or(plan, "id", "")} is ready. Fingerprint: ${omp.core.text_or(plan, "fingerprint", "")}."
+        },
+        "scan" => {
+            let id = if rest.starts_with("secplan_") { rest } else { omp.core.text_or(plan_scan(omp.extras.security.plan_words(rest)?, ctx)?, "id", "") }
+            let told = start_scan(id, ctx)?
+            "Security scan ${omp.core.text_or(told, "scanId", "")} started as ${omp.core.text_or(told, "operationId", "")}."
+        },
+        "status" => if rest.is_empty() { std.json.encode_pretty(omp.core.list(scans_here(ctx)?)) } else {
+            std.json.encode_pretty(scan_called(rest, ctx)? ?? fail omp.extras.Trouble { message: "Unknown security operation: $rest" })
+        },
+        "cancel" => {
+            if rest.is_empty() { fail omp.extras.Trouble { message: "cancel requires an operation id" } }
+            if omp.tasks.cancel_scan(rest, omp.shell.owner_of(ctx)) { "Cancellation requested for $rest." } else { "No cancellable security operation $rest." }
+        },
+        _ => return .None,
+    })
+}
+
+/// The actions of `security_scan` that start, show or end scans; `.None` for the others.
+priv fn scan_call(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> Option<omp.core.ToolResult> needs {
+    omp.tasks.Crew, omp.auth.Book, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client, std.tasks.Tasks,
+} {
+    if call.name == omp.extras.security.PUBLISH { return .Some(match (try publish_scan(call, ctx)) { .Ok(r) => r.clone(), .Err(e) => omp.core.ToolResult.error(e.message) }) }
+    if call.name != omp.extras.security.TOOL || !omp.extras.security.is_on() { return .None }
+    match (try scan_action(call.arguments, ctx)) { .Ok(r) => r.clone(), .Err(e) => .Some(omp.core.ToolResult.error(e.message)) }
+}
+
+priv fn scan_action(args: std.json.Value, ctx: omp.core.ToolContext) -> Option<omp.core.ToolResult> needs {
+    omp.tasks.Crew, omp.auth.Book, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client, std.tasks.Tasks,
+} fails { omp.extras.Trouble } {
+    let action = omp.core.text_or(args, "action", "")
+    let (text, more): (str, Vec<(str, std.json.Value)>) = match action {
+        "preflight" => {
+            let plan = plan_scan(omp.extras.security.wish_of(args)?, ctx)?
+            let (id, print) = (omp.core.text_or(plan, "id", ""), omp.core.text_or(plan, "fingerprint", ""))
+            ("Security plan $id is ready. Fingerprint: $print. Start it with action=start and plan_id=$id.", [("plan", told_as([("id", .Str(id)), ("fingerprint", .Str(print))]))])
+        },
+        "start" => {
+            let told = start_scan(omp.extras.security.needed(args, "plan_id")?, ctx)?
+            ("Security scan ${omp.core.text_or(told, "scanId", "")} started as ${omp.core.text_or(told, "operationId", "")}.", [("operation", told)])
+        },
+        "status" => {
+            let id = omp.extras.security.needed(args, "operation_id")?
+            let o = scan_called(id, ctx)? ?? fail omp.extras.Trouble { message: "Unknown security operation: $id" }
+            ("Security scan ${omp.core.text_or(o, "scanId", "")}: ${omp.core.text_or(o, "phase", "")}; ${omp.core.uint_at(o, "findingCount") ?? 0} finding(s).", [("operation", o)])
+        },
+        "cancel" => {
+            let id = omp.extras.security.needed(args, "operation_id")?
+            let done = omp.tasks.cancel_scan(id, omp.shell.owner_of(ctx))
+            let rows: Vec<(str, std.json.Value)> = [("cancelled", .Bool(done))]
+            if scan_called(id, ctx)? is .Some(o) { rows.push(("operation", o.clone())) }
+            (if done { "Cancellation requested for $id." } else { "No running operation $id." }, rows)
+        },
+        _ => return omp.extras.security.cloud_call(args, ctx.cwd, ctx.session_id, omp.extras.security.CLOUD_AT)?,
+    }
+    let r = omp.core.ToolResult.text(text)
+    let all: Vec<(str, std.json.Value)> = [("action", .Str(action))]
+    all.append_cloned(more)
+    r.details = .Some(told_as(all))
+    .Some(r)
+}
+
+/// What a scan hands in.
+priv fn publish_scan(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { omp.tasks.Crew, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { omp.extras.Trouble } {
+    let gone = omp.extras.Trouble { message: "Tool ${call.name} not found" }
+    let m = omp.tasks.find_member(ctx.agent) ?? fail gone
+    let told = m.scan ?? fail gone
+    let s = omp.extras.security.Store.open(m.parent_ctx.cwd)?
+    let scan = omp.core.text_or(told, "scanId", "")
+    let plan = s.plan(omp.core.text_or(told, "planId", ""))? ?? fail gone
+    let r = omp.extras.security.publish(s, omp.extras.security.Review { plan, scan: scan.clone(), operation: omp.core.text_or(told, "operationId", ""), started: omp.extras.security.started_at(s, scan)?, root: m.cwd.clone() }, call.arguments)?
+    let found = omp.core.uint_at(r.details ?? .Null, "findingCount") ?? 0
+    omp.tasks.tell_scan(m.id, { told => omp.extras.security.with_findings(omp.extras.security.at_phase(told, "publishing"), found) })
+    r
+}
