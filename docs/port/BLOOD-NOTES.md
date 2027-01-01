@@ -74,6 +74,9 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   Write one layer that takes the choice as a parameter and looks it up in each function; see `app/ways.blood`. The same holds for a layer that can be off: pass an `Option`.
 - A layer cannot be provided inside a closure, and a failure cannot leave a `Shared.with` callback with `?`: call a function that provides, take the result out with `try`, and match outside.
 - A value filled inside the closure of a service call (`Servers.with { … }`) and then moved out, in a function that also passes a closure on, can stop the program build although the type check passes. Fetch the value in a function of its own.
+- More ways to "UseUninit" and "view_escapes" that only the program build refuses: a closure handed on inside a loop; a pair that is written again
+  in a loop that calls a closure; a closure written as an argument inside a large function. Put the call in a small function of its own, turn the loop
+  into a function that calls itself, and take what it keeps with `move`. Build with `--all-errors`, or each build shows only the first refusal.
 - `std.os.host_cpu()` counts as FFI: nothing that a worker's layer reaches (an `http.WorkerHandler`, for one) may call it, however deep. Ask for it outside and pass the text in, as `MediaCall.arch` does.
 - `Task.cancel` cancels the whole `scope` the task was forked in, not the task alone: `scope_token().is_cancelled()` is true from then on, and
   reads and writes on sockets fail. Cancel as the last thing in a scope, and put what still has to work (requests, goodbyes) behind it.
