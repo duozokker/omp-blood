@@ -63,6 +63,10 @@ For everything that is not an unreaped child, the start time kept in omp's own s
 No record, no start time or a different one means no signal and a clear message. Ids 0, 1, the own process and its ancestors are refused, and a group is
 signalled only when its id is that proven process itself. Everywhere else the rule stays: signal only a process this code started and has not reaped.
 
+`o2ctl services` only asks the daemon, so the same holds there: `add` hands a process over, and `stop` ends it after that comparison. `add` also refuses 0, 1, omp itself and
+those above it. At the end of a session its services end, and so does what its own shell had started; a process that was only handed over is let go and runs on
+(`onIdle: detach`, a word that only this daemon knows).
+
 ## Units of the daemon, for other packages
 
 One daemon per user hosts what several sessions share. `packages/daemon` knows nothing of its guests; there are two ways in.

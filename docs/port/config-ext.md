@@ -1178,7 +1178,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-957 (P2) `onSession` receives start, switch, branch, tree, shutdown, auto_compaction_*, auto_retry_*, ttsr_triggered, todo_reminder; its errors are warnings. packages/coding-agent/src/extensibility/custom-tools/wrapper.ts:1 Proof: packages/ext/around_tests.blood, lifecycle and retry events through the host.
 - [x] EXT-958 (P2) `pushPendingAction` stages a preview finalized by resolve/reject, else `Pending action store unavailable for custom tools in this runtime.`. packages/coding-agent/src/extensibility/custom-tools/loader.ts:200 The custom proposal test in packages/ext/pending_tests.blood checks session ownership, retry and one-time consumption.
 - [ ] EXT-959 (P2) Tools load per working directory: `/move` or resuming elsewhere loads the destination's tools and suspends the old ones. docs/custom-tools.md:29
-- [ ] EXT-960 (P2) With `tools.commands` on and bash active, discoverable custom tools are offered as bash commands (`<name> --help`) instead of top-level tools. docs/custom-tools.md:171
+- [x] EXT-960 (P2) With `tools.commands` on and bash active, discoverable custom tools are offered as bash commands (`<name> --help`) instead of top-level tools. docs/custom-tools.md:171 — duel ext-commands on the program.
 
 ### Slash commands and custom commands
 
