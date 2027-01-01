@@ -55,7 +55,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Dispatch, keys and options
 
-- [ ] WIRE-001 (P1) `streamSimple`/`completeSimple` accept `apiKey` as a string or a resolver; with neither a stored nor an environment key (and the provider not `allowsMissingApiKey`, Vertex or Bedrock) they fail with a MissingApiKey error naming the provider. packages/ai/src/stream.ts:623
+- [x] WIRE-001 (P1) `streamSimple`/`completeSimple` accept `apiKey` as a string or a resolver; with neither a stored nor an environment key (and the provider not `allowsMissingApiKey`, Vertex or Bedrock) they fail with a MissingApiKey error naming the provider. packages/ai/src/stream.ts:623
 - [ ] WIRE-002 (P1) Dispatch order: `transport: "pi-native"` first, then a provider stream hook, then an extension-registered custom API, then Vertex/Bedrock, then keyless providers, then `gitlab-duo`, `gitlab-duo-agent`, Kimi Code endpoint, `synthetic`, else the `model.api` switch. packages/ai/src/stream.ts:1157
 - [x] WIRE-003 (P1) An unknown `model.api` fails with `Unhandled API: <api>` (`Unhandled API in mapOptionsForApi: <api>` from the option mapper). packages/ai/src/stream.ts:750
 - [x] WIRE-004 (P1) A provider disabled by its auth rules is never called, even with an explicit key. packages/ai/src/stream.ts:596
@@ -88,14 +88,14 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-028 (P1) Before anything replay-unsafe was emitted (only `start` buffered), a 401, a 403 (not a concurrency cap), a usage limit or a model-entitlement denial asks the key resolver for another credential and re-sends; after the first content event the error is surfaced. packages/ai/src/stream.ts:970
 - [x] WIRE-029 (P1) Signed-content rejections, "client access disabled" messages and the OpenCode free-tier gate never rotate credentials. packages/ai/src/stream.ts:784
 - [ ] WIRE-030 (P1) A resolver that throws fails with `Failed to resolve API key for provider <p>: <cause>`; a sealed-credential error passes through unchanged. packages/ai/src/stream.ts:1078
-- [ ] WIRE-031 (P1) When every credential fails, the most informative of the failures is reported and its buffered events are flushed first. packages/ai/src/stream.ts:1115
+- [x] WIRE-031 (P1) When every credential fails, the most informative of the failures is reported and its buffered events are flushed first. packages/ai/src/stream.ts:1115
 - [ ] WIRE-032 (P2) Each attempt's `credentialId` is stamped on the partial and final message; a credential known not to offer the requested service tier has the tier withheld and `disabledFeatures` records it. packages/ai/src/stream.ts:981
 - [ ] WIRE-033 (P2) An aborted signal stops rotation and emits the captured failure. packages/ai/src/stream.ts:1098
 
 ### Event stream, timeouts and aborts
 
 - [ ] WIRE-034 (P1) Events are delivered in push order; `done`/`error` resolves `result()`; pushes after the terminal event are dropped; ending without a result fails with `Stream ended without a final result`. packages/ai/src/utils/event-stream.ts:19
-- [ ] WIRE-035 (P1) Each thinking block gets `duration` (ms from `thinking_start` to `thinking_end`) on the partial and final message. packages/ai/src/utils/event-stream.ts:240
+- [x] WIRE-035 (P1) Each thinking block gets `duration` (ms from `thinking_start` to `thinking_end`) on the partial and final message. packages/ai/src/utils/event-stream.ts:240
 - [x] WIRE-036 (P1) Every error message is classified (`errorId`) as it enters the stream. packages/ai/src/utils/event-stream.ts:243
 - [x] WIRE-037 (P1) First-event timeout default 900000 ms: `streamFirstEventTimeoutMs`, else `PI_STREAM_FIRST_EVENT_TIMEOUT_MS`; 0 disables; error `Provider stream timed out while waiting for the first event`. packages/ai/src/providers/register-builtins.ts:44
 - [x] WIRE-038 (P1) Idle timeout default 900000 ms: `streamIdleTimeoutMs`, else `compat.streamIdleTimeoutMs`, else `PI_STREAM_IDLE_TIMEOUT_MS`/`PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`; 0 disables; error `Provider stream stalled while waiting for the next event`; `start` events do not count as progress. packages/ai/src/providers/register-builtins.ts:43
@@ -290,7 +290,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-190 (P1) `tool_use` blocks are moved after text in an assistant turn; two adjacent assistant turns or a trailing assistant get a `Continue.` user message between/after. packages/ai/src/providers/anthropic.ts:5197
 - [x] WIRE-191 (P1) Unsigned thinking is sent with `signature:""` on hosts that replay it, otherwise as demoted text; hosts requiring a thinking block get `(no reasoning was returned for this turn)`. packages/ai/src/providers/anthropic.ts:5080
 - [x] WIRE-192 (P1) Developer messages become `system` role messages where the model supports mid-conversation system and the position allows, else user messages. packages/ai/src/providers/anthropic.ts:5126
-- [ ] WIRE-193 (P1) All strings are made well-formed UTF-16 before sending. packages/ai/src/providers/anthropic.ts:4772
+- [x] WIRE-193 (P1) All strings are made well-formed UTF-16 before sending. packages/ai/src/providers/anthropic.ts:4772
 - [x] WIRE-194 (P1) Tool input schemas keep only the accepted keyword set per type, root combinators are folded, string formats are limited to the allow-list. packages/ai/src/providers/anthropic.ts:5433
 - [x] WIRE-195 (P1) `strict:true` is used only for `python, edit, find, yield`, at most 20 tools, 24 optional and 16 union parameters. packages/ai/src/providers/anthropic.ts:5256
 - [x] WIRE-196 (P1) `eager_input_streaming` is set on supporting hosts except for `yield`; hosts without it get the fine-grained-tool-streaming beta. packages/ai/src/providers/anthropic.ts:5268
