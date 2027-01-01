@@ -51,3 +51,10 @@ Settled by the orchestrator so that no worker has to guess. Reopen one only with
 | `omp.modes` | `packages/modes` | print, json, rpc, rpc-ui, acp, collab | CLI |
 | `omp.cli` | `packages/cli` | arguments, help, subcommands, completions, update | CLI |
 | `omp` | `app` | wiring only, orchestrator | |
+
+## Signals of the daemon (`omp ps`)
+
+`omp ps stop` and the daemon end what upstream ends: processes they started, units and leftovers of an earlier daemon, and processes a user handed over.
+For everything that is not an unreaped child, the start time kept in omp's own store is compared with the running process directly before every signal.
+No record, no start time or a different one means no signal and a clear message. Ids 0, 1, the own process and its ancestors are refused, and a group is
+signalled only when its id is that proven process itself. Everywhere else the rule stays: signal only a process this code started and has not reaped.
