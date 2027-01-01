@@ -609,7 +609,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Tool approval dialog
 
-- [ ] APP-468 (P1) A tool call that needs approval shows the tool, the full command or details (8 rows, scrollable, expandable) and why; choices are Approve, session and remembered scopes, and Deny. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:2, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:147, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:186
+- [x] APP-468 (P1) A tool call that needs approval shows the tool, the full command or details (8 rows, scrollable, expandable) and why; choices are Approve, session and remembered scopes, and Deny. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:2, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:147, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:186
 - [x] APP-469 (P1) The parts of a compound command are marked allowed `✓` or needing approval `?`. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:110, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:140
 - [x] APP-470 (P1) Typing starts a message: Enter then denies and sends it to the agent; arrow keys first lift that so Enter picks the highlighted choice. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:171, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:485
 - [ ] APP-471 (P2) With `tools.approvalKeys: strict` Enter does nothing; only the approve key, click and cancel answer. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:78, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:328
@@ -762,7 +762,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Viewing a subagent
 
-- [ ] APP-582 (P1) Opening an agent shows its transcript, status and live output in the main view; input goes to it. Esc clears a draft, on an empty composer it returns to the main session, as does Left twice; Esc never stops the agent. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:78, packages/coding-agent/src/modes/controllers/session-focus-controller.ts:144, packages/coding-agent/src/modes/controllers/input-controller.ts:1344
+- [x] APP-582 (P1) Opening an agent shows its transcript, status and live output in the main view; input goes to it. Esc clears a draft, on an empty composer it returns to the main session, as does Left twice; Esc never stops the agent. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:78, packages/coding-agent/src/modes/controllers/session-focus-controller.ts:144, packages/coding-agent/src/modes/controllers/input-controller.ts:1344
 - [ ] APP-583 (P2) A viewed agent that ends hands the view to its parent agent if that is live, else to the main session, with a message naming the state. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:195, packages/coding-agent/src/modes/controllers/session-focus-controller.ts:214
 - [ ] APP-584 (P2) Of several requests to open an agent only the newest wins, also when an earlier one had to wake its agent first. packages/coding-agent/src/modes/controllers/session-focus-controller.ts:88
 - [ ] APP-585 (P2) Refusals: `Viewing agents is unavailable in a collab session.`, `Agent <id> runs outside this session: open its transcript in the Agent Hub.` packages/coding-agent/src/modes/controllers/session-focus-controller.ts:80
