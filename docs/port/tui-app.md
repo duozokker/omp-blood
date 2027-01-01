@@ -492,7 +492,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-375 (P2) Numeric tables with at least 3 rows get a chart below them, depending on `tui.autoGraph`. packages/coding-agent/src/ui/transcript/figures/table-chart.tsx:19, packages/coding-agent/src/modes/interactive-mode.ts:3870
 - [ ] APP-376 (P2) Image and page embeds in a reply are loaded and drawn; failures read `couldn't load: <reason>`. packages/coding-agent/src/ui/transcript/figures/embed.tsx:101
 - [ ] APP-377 (P2) Raw program output from pseudo terminals is replayed and kept to safe colours and attributes, at most 4096 rows. packages/coding-agent/src/ui/transcript/pty-replay.ts:13, packages/coding-agent/src/ui/transcript/pty-replay.ts:50
-- [ ] APP-378 (P2) A shaped tool result carries one line below it (`spotlight: saved <n> toks`, held out or kept whole with the reason) that opens the comparison sheet. packages/coding-agent/src/ui/transcript/figures/spotlight.tsx:2, packages/coding-agent/src/ui/transcript/figures/spotlight.tsx:97
+- [ ] APP-378 (P2) A shaped tool result carries one line below it (`spotlight: saved <n> toks`, held out or kept whole with the reason) that opens the comparison sheet. packages/coding-agent/src/ui/transcript/figures/spotlight.tsx:2, packages/coding-agent/src/ui/transcript/figures/spotlight.tsx:97 Open: native UI only; the port has no native front end.
 - [ ] APP-379 (P3) The QR encoder supports byte mode in all four correction levels with a quiet zone of 4 modules. packages/coding-agent/src/ui/transcript/figures/qr.ts:1
 
 ### Tool cards: common behaviour
@@ -655,7 +655,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [x] APP-499 (P2) The move dialog completes folders (8 at most) with Tab and confirms with Enter. packages/coding-agent/src/ui/overlays/panels/move-overlay.tsx:19
 - [x] APP-500 (P2) The `/cleanse` view shows checkers, repair lanes with their files and tokens and ends with Clean, Diagnostics remain, No runnable checker, Cancelled or Error. packages/coding-agent/src/ui/overlays/panels/cleanse-panel.tsx:2, packages/coding-agent/src/ui/overlays/panels/cleanse-panel.tsx:81
 - [ ] APP-501 (P2) The `/omfg` view streams the drafted rule and ends saved, not saved, cancelled or with `Could not create rule.` packages/coding-agent/src/ui/overlays/panels/omfg-panel.tsx:2
-- [ ] APP-502 (P2) The result comparison sheet shows original and shaped text line by line with the reason, score and budget of each cut. packages/coding-agent/src/ui/overlays/panels/spotlight-sheet.tsx:2
+- [ ] APP-502 (P2) The result comparison sheet shows original and shaped text line by line with the reason, score and budget of each cut. packages/coding-agent/src/ui/overlays/panels/spotlight-sheet.tsx:2 Open: native UI only; the port has no native front end.
 - [ ] APP-503 (P3) An early weekly reset or a new saved reset is celebrated with a card and fireworks. packages/coding-agent/src/ui/overlays/panels/codex-reset-fireworks.tsx:2
 - [x] APP-504 (P3) The performance report shows busy time per thread, heaviest functions and stalls of 50 ms and more. packages/coding-agent/src/ui/overlays/panels/perf-report.tsx:2, packages/coding-agent/src/ui/overlays/panels/perf-report.tsx:252
 
