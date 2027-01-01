@@ -612,7 +612,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [x] APP-468 (P1) A tool call that needs approval shows the tool, the full command or details (8 rows, scrollable, expandable) and why; choices are Approve, session and remembered scopes, and Deny. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:2, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:147, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:186
 - [x] APP-469 (P1) The parts of a compound command are marked allowed `✓` or needing approval `?`. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:110, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:140
 - [x] APP-470 (P1) Typing starts a message: Enter then denies and sends it to the agent; arrow keys first lift that so Enter picks the highlighted choice. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:171, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:485
-- [ ] APP-471 (P2) With `tools.approvalKeys: strict` Enter does nothing; only the approve key, click and cancel answer. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:78, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:328
+- [x] APP-471 (P2) With `tools.approvalKeys: strict` Enter does nothing; only the approve key, click and cancel answer. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:78, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:328
 - [ ] APP-472 (P2) A timeout denies after its time without input; every key restarts it. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:83, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:253
 
 ### Question dialog
