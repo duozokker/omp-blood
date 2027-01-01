@@ -122,7 +122,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 
 ### Token counting and output budget
 
-- [ ] AGENT-073 (P1) Local token counts use the model's catalog tokenizer family (`claude-v3/v47/v5/v5-sonnet`, `qwen2/3`, `deepseek-v3`, `kimi-k2`, `glm5`, `minimax`, `llama4`, `gemma3/4`, `gemini4`, `cl100k`, `o200k`), else `o200k_base`; unknown encoding falls back to bytes (strict) or bytes/4 (approximate). packages/agent/src/tokenizer.ts:40
+- [x] AGENT-073 (P1) Local token counts use the model's catalog tokenizer family (`claude-v3/v47/v5/v5-sonnet`, `qwen2/3`, `deepseek-v3`, `kimi-k2`, `glm5`, `minimax`, `llama4`, `gemma3/4`, `gemini4`, `cl100k`, `o200k`), else `o200k_base`; unknown encoding falls back to bytes (strict) or bytes/4 (approximate). packages/agent/src/tokenizer.ts:40
 - [ ] AGENT-074 (P2) Images are priced by the model's image rule from header dimensions (unknown size = most expensive); snapcompact frames by frame price; audio 32 tokens/s, video 263 tokens/s on top. packages/agent/src/image-tokens.ts:50
 - [ ] AGENT-075 (P2) Replayed reasoning is counted only when the reader replays it (signed thinking, Responses history, demoted thinking text); compaction floor excludes encrypted reasoning bytes. packages/agent/src/tokenizer.ts:204
 - [ ] AGENT-076 (P2) `max_tokens` is lowered to fit `contextWindow - prompt - headway(64)` (floor 1024) for providers that reject prompt+output overflow; prompt = last provider usage + local tail × 1.1 + 16 tokens per message. packages/agent/src/output-budget.ts:100
