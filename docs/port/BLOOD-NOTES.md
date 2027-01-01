@@ -65,10 +65,10 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - The code of a `fork` grows with the SQUARE of the fields its block can reach: each field is stored with the type of the whole packet beside it. At
   9,000 fields four functions had 1.2 to 2.6 GB of text each and the program no longer built ("translation unit is too large"). What keeps it small:
   - A block that reaches the session's layers is handed over as a closure parameter, `fn beside(job: || -> ()) { scope { let t = fork { job() } … } }`.
+    Then the packet is one pointer. See `beside_screen` in `app/screen.blood` and `beside_reader` in `packages/modes/rpc.blood`.
   - That only moves the cost: the closure itself is as large as the packet was. What helps is fewer fields. The tools, the model requests, the side questions, the addresses and the routes
     of a session stand behind desks (`packages/core/desk.blood`, `app/desks.blood`): one task has the real services, everybody else sees a channel. A new service that needs several of the
     session's own services, and that many others need, gets a desk too. A new function in one of these services needs its case in `*_desk.blood`, or callers over the desk get the default answer.
-    Then the packet is one pointer. See `beside_screen` in `app/screen.blood` and `beside_reader` in `packages/modes/rpc.blood`.
   - A layer that many others need (`omp.ext.App`, `omp.core.Front`) needs next to nothing itself. What it does now and then goes through a channel to
     one task that has the services; see `run_extension_jobs`.
   - A layer does not ask a second large service for one function when a service it has already can pass it on (`Panels.compact`, `Panels.limits`).
