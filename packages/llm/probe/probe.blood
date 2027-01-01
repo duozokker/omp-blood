@@ -1,0 +1,250 @@
+/// Finds out how a model that nobody knows is told to think, before it gets its first real request.
+///
+/// `ready(rules, req)` answers the request to send. For a model whose thinking is known that is `req` itself. Otherwise it asks the
+/// host a small question once for every depth, and once without any thinking field, all at the same time; what is accepted is used
+/// from then on and kept in the `Book` for a month. A request that wants no thinking finds out in the same way what stops it.
+/// Call it with the signed request, over the same `omp.core.Llm` that sends it.
+namespace omp.llm.probe
+
+const QUESTION: str = "What is 17 times 23? Answer with only the number.\n"
+priv const ANSWER_TOKENS: u64 = 1024
+/// Thinking begins before the answer, so a short answer is enough to see it.
+priv const OFF_TOKENS: u64 = 128
+
+@derive(Eq, Show)
+priv enum Outcome {
+    Taken { observed: bool },
+    Refused,
+    /// The host failed on the request itself (500, 501). That counts as a refusal only beside a plain request it took.
+    Crashed,
+    /// A limit, a missing login, no connection, no time: says nothing about thinking.
+    Unclear,
+}
+
+/// The ways of each API, in groups; a later group is asked only when the one before was refused.
+priv fn ways_of(m: omp.core.Model, over_responses: bool) -> Vec<Vec<str>> {
+    let chat: Vec<str> = ["openai", "openrouter", "zai", "qwen", "qwen-chat-template", "chat-template"]
+    match m.api {
+        "openai-completions" | "openrouter" => {
+            if m.api == "openrouter" && over_responses { return [["responses"]] }
+            let own = if m.api == "openai-completions" && !is_unknown(m) { omp.llm.quirk_text(m, "thinkingFormat") } else { "" }
+            let first = if chat.contains(own) { own } else { "openai" }
+            [[first.clone()], chat.filter({ w => w != first })]
+        },
+        "openai-responses" | "azure-openai-responses" => [["responses"]],
+        "anthropic-messages" => [["anthropic-adaptive"], ["anthropic-budget"]],
+        "google-generative-ai" | "google-vertex" => [["google-level"], ["google-budget"]],
+        _ => [],
+    }
+}
+
+priv fn guess(way: str, now: i64) -> Finding { Finding { checked_at: now, way: way.clone(), efforts: if is_toggle(way) { ["high"] } else { DEPTH_NAMES.to_vec() } } }
+
+/// The question as `candidate` is asked it.
+priv fn question(req: omp.core.ModelRequest, candidate: omp.core.Model, effort: str, is_off: bool, now: i64) -> omp.core.ModelRequest {
+    let yes: std.json.Value = .Bool(true)
+    let no: std.json.Value = .Bool(false)
+    omp.core.ModelRequest {
+        model: candidate.clone(), messages: [omp.core.Message.user(QUESTION, now)], effort: omp.core.Effort.parse(effort), no_reasoning: is_off
+        max_tokens: .Some(if is_off { OFF_TOKENS } else { ANSWER_TOKENS }), cache: "none", credential: req.credential.clone(), headers: req.headers.clone()
+        options: [("sentOnce", yes.clone()), ("acceptEmptyResponse", yes), ("statefulResponses", no.clone()), ("storeResponses", no.clone()), ("preferWebsockets", no)]
+    }
+}
+
+priv fn outcome_of(r: omp.core.Reply) -> Outcome {
+    if r.failure is .Some(f) {
+        return match f.status { 400 | 422 => .Refused, 500 | 501 => .Crashed, _ => .Unclear }
+    }
+    let m = r.message
+    if m.stop == .Error || m.stop == .Aborted { return .Unclear }
+    let shows = m.content.any({ b => match b { .Thinking { text, signature, .. } => !text.is_empty() || !(signature ?? "").is_empty(), _ => false } })
+    .Taken { observed: (m.usage.reasoning ?? 0) > 0 || shows }
+}
+
+/// Sends all questions at the same time.
+priv fn ask_all(questions: Vec<omp.core.ModelRequest>) -> Vec<Outcome> needs { omp.core.Llm, std.tasks.Tasks } {
+    let out: Vec<Outcome> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Outcome, std.tasks.NoError>>()
+        for i in 0..questions.len() { tasks.push_linear(fork { outcome_of(omp.core.Llm.stream(questions[i]) { _ => true }) }) }
+        for t in move tasks { out.push(std.tasks.Task.join_ok(move t)) }
+    }
+    out
+}
+
+/// What the questions about thinking say. `kept` is nothing when they prove nothing; `used` serves this request in any case.
+priv struct Answers { kept: Option<Finding> = .None, used: Finding }
+
+priv struct Job { way: str, effort: str }
+
+priv fn rows_of(attempts: Vec<Tried>, way: str) -> Vec<Tried> { attempts.filter({ t => t.way == way }) }
+
+priv fn is_whole(attempts: Vec<Tried>, way: str, depths: u64) -> bool { rows_of(attempts, way).len() == if is_toggle(way) { 1 } else { depths } }
+
+/// Decides one group of ways, in the order of preference.
+priv fn judge(ways: Vec<str>, depths: u64, attempts: Vec<Tried>, now: i64) -> Option<Answers> {
+    let all_before = true
+    for way in ways {
+        let taken = rows_of(attempts, way).filter({ t => t.accepted })
+        if !taken.is_empty() {
+            let f = Finding {
+                checked_at: now, way: way.clone(), observed: taken.any({ t => t.observed }), attempts: attempts.clone(), partial: !all_before || !is_whole(attempts, way, depths)
+                efforts: if is_toggle(way) { ["high"] } else { DEPTH_NAMES.to_vec().filter({ e => taken.any({ t => t.effort == e }) }) }
+            }
+            return .Some(Answers { kept: .Some(f.clone()), used: f })
+        }
+        if !is_whole(attempts, way, depths) { all_before = false }
+    }
+    // Nothing was taken, but something did not answer: this request goes the first way that was not refused.
+    for way in ways {
+        if is_whole(attempts, way, depths) { continue }
+        let used = guess(way, now)
+        used.attempts = attempts.clone()
+        let refused = rows_of(attempts, way)
+        if !is_toggle(way) { used.efforts = used.efforts.filter({ e => !refused.any({ t => t.effort == e }) }) }
+        return .Some(Answers { used })
+    }
+    .None
+}
+
+priv fn find_thinking(rules: omp.catalog.Rules, req: omp.core.ModelRequest, over_responses: bool) -> Answers needs { omp.core.Llm, std.tasks.Tasks, std.sys.Clock } {
+    let m = req.model
+    let now = omp.llm.now_ms()
+    let groups = ways_of(m, over_responses)
+    let depths = if is_unknown(m) { DEPTH_NAMES.to_vec() } else { omp.catalog.depths(m).map({ e => e.name() }) }
+    // The wanted depth goes first, as it is the one that matters.
+    if req.effort is .Some(e) { if depths.contains(e.name()) {
+        let others = depths.filter({ d => d != e.name() })
+        depths = [e.name()]
+        for d in others { depths.push(d.clone()) }
+    } }
+    let high = if depths.contains("high") || depths.is_empty() { "high" } else { depths[0].clone() }
+    let attempts: Vec<Tried> = []
+    let plain: Option<Tried> = .None
+    for g in 0..groups.len() {
+        let jobs: Vec<Job> = []
+        for way in groups[g] { if is_toggle(way) { jobs.push(Job { way: way.clone(), effort: "" }) } else { for e in depths { jobs.push(Job { way: way.clone(), effort: e.clone() }) } } }
+        if g == 0 { jobs.push(Job { way: "none", effort: "" }) }
+        let outcomes = ask_all(jobs.map({ j =>
+            if j.way == "none" {
+                let bare = m.clone()
+                let raw = omp.catalog.Fields.of(m.raw)
+                raw.remove("thinking")
+                raw.put("reasoning", .Bool(false))
+                bare.raw = omp.catalog.Fields.done(move raw)
+                bare.reasoning = false
+                question(req, bare, "", false, now)
+            } else { question(req, apply(rules, m, Capability { enable: .Some(guess(j.way, now)) }, now), if j.effort.is_empty() { high.clone() } else { j.effort.clone() }, false, now) }
+        }))
+        if g == 0 {
+            plain = tried_of(jobs[jobs.len() - 1], outcomes[jobs.len() - 1])
+            if plain is .Some(p) { attempts.push(p.clone()) }
+        }
+        for i in 0..jobs.len() { if jobs[i].way != "none" { if tried_of(jobs[i], outcomes[i]) is .Some(t) { attempts.push(t.clone()) } } }
+        if plain is .Some(p) {
+            if p.accepted {
+                for i in 0..jobs.len() {
+                    if outcomes[i] is .Crashed && jobs[i].way != "none" && !rows_of(attempts, jobs[i].way).any({ t => t.accepted }) { attempts.push(Tried { way: jobs[i].way.clone(), effort: jobs[i].effort.clone(), accepted: false }) }
+                }
+            }
+        }
+        if judge(groups[g], depths.len(), attempts, now) is .Some(a) { return a.clone() }
+    }
+    let nothing = Finding { checked_at: now, way: "none", attempts: attempts.clone() }
+    if plain is .Some(p) {
+        if p.accepted {
+            nothing.observed = p.observed
+            return Answers { kept: .Some(nothing.clone()), used: nothing }
+        }
+        // Not even a plain request was taken: thinking is not what is wrong here.
+        let used = guess(groups[0][0], now)
+        used.attempts = attempts
+        return Answers { used }
+    }
+    Answers { used: nothing }
+}
+
+priv fn tried_of(j: Job, o: Outcome) -> Option<Tried> {
+    match o {
+        .Taken { observed } => .Some(Tried { way: j.way.clone(), effort: j.effort.clone(), accepted: true, observed }),
+        .Refused => .Some(Tried { way: j.way.clone(), effort: j.effort.clone(), accepted: false }),
+        _ => .None,
+    }
+}
+
+/// Which way of switching thinking off works: the first, in order of preference, that is taken and shows no thinking.
+priv fn find_off(rules: omp.catalog.Rules, req: omp.core.ModelRequest) -> Option<Finding> needs { omp.core.Llm, std.tasks.Tasks, std.sys.Clock } {
+    let now = omp.llm.now_ms()
+    let modes: Vec<str> = []
+    let own = omp.llm.quirk_text(req.model, "reasoningDisableMode")
+    if !own.is_empty() { modes.push(own.clone()) }
+    for mode in ["none-effort", "chat-template-thinking-false", "qwen-enable-thinking-false", "openrouter-enabled-false"] { if mode != own { modes.push(mode.clone()) } }
+    let outcomes = ask_all(modes.map({ mode => question(req, apply(rules, req.model, Capability { disable: .Some(Finding { checked_at: now, way: mode.clone() }) }, now), "", true, now) }))
+    let out = Finding { checked_at: now, way: "none" }
+    for i in 0..modes.len() {
+        match tried_of(Job { way: modes[i].clone(), effort: "" }, outcomes[i]) {
+            .Some(t) => {
+                if out.way == "none" && t.accepted && !t.observed { out.way = t.way.clone() }
+                out.attempts.push(t.clone())
+            },
+            // Something later cannot be sure to be the best when this one did not answer.
+            .None => if out.way == "none" { out.partial = true },
+        }
+    }
+    if out.attempts.is_empty() { .None } else { .Some(out) }
+}
+
+/// The request to send in place of `req`. `over_responses` is `LlmConfig.openrouter_responses`.
+pub fn ready(rules: omp.catalog.Rules, req: omp.core.ModelRequest, over_responses: bool) -> omp.core.ModelRequest needs { omp.core.Llm, Book, std.tasks.Tasks, std.sys.Clock } {
+    let m = req.model
+    let is_forced_off = omp.llm.option_on(req, "forceReasoningOff")
+    let wants_off = req.no_reasoning || is_forced_off
+    if !wants_off && req.effort is .None { return with_model(req, omp.catalog.without_unverified(m)) }
+    if wants_off { return ready_off(rules, req, !req.no_reasoning) }
+    if !is_unknown(m) && !is_strange_host(m) || ways_of(m, over_responses).is_empty() { return req.clone() }
+    let key = ModelKey.of(m)
+    let known = match key { .Some(k) => Book.read(k, omp.llm.now_ms()), .None => Capability {} }
+    if known.enable is .None {
+        let a = find_thinking(rules, req, over_responses)
+        if a.kept is .Some(f) {
+            // A whole finding that another run kept meanwhile counts for more than an unfinished one.
+            if key is .Some(k) { known = Book.add(k, Capability { enable: .Some(f.clone()) }, omp.llm.now_ms()) } else { known.enable = .Some(f.clone()) }
+        } else { known.enable = .Some(a.used.clone()) }
+    }
+    let out = with_model(req, apply(rules, m, known, omp.llm.now_ms()))
+    if req.effort is .Some(e) { out.effort = omp.catalog.clamp(out.model, e) }
+    out
+}
+
+/// Only the chat API has several ways to say "do not think". `is_quiet` asks nothing and uses what is known.
+priv fn ready_off(rules: omp.catalog.Rules, req: omp.core.ModelRequest, is_quiet: bool) -> omp.core.ModelRequest needs { omp.core.Llm, Book, std.tasks.Tasks, std.sys.Clock } {
+    let m = omp.catalog.without_unverified(req.model)
+    if !is_strange_host(m) || !m.reasoning || m.api != "openai-completions" { return with_model(req, m) }
+    let key = ModelKey.of(m)
+    let known = match key { .Some(k) => Book.read(k, omp.llm.now_ms()), .None => Capability {} }
+    if known.disable is .None && !is_quiet {
+        let base = req.clone()
+        base.model = apply(rules, m, Capability { enable: known.enable.clone() }, omp.llm.now_ms())
+        if find_off(rules, base) is .Some(f) {
+            let found = Capability { disable: .Some(f.clone()) }
+            known = match key { .Some(k) => Book.add(k, found, omp.llm.now_ms()), .None => known.with(found) }
+        }
+    }
+    with_model(req, apply(rules, m, known, omp.llm.now_ms()))
+}
+
+priv fn with_model(req: omp.core.ModelRequest, m: omp.core.Model) -> omp.core.ModelRequest {
+    let out = req.clone()
+    out.model = m.clone()
+    out
+}
+
+priv fn whole(f: Option<Finding>) -> Option<Finding> { match f { .Some(x) if !x.partial => .Some(x.clone()), _ => .None } }
+
+/// The model as far as earlier runs found it out, for lists and the choice of a depth. Unfinished findings stay out, so that
+/// the next request still asks.
+pub fn known(rules: omp.catalog.Rules, m: omp.core.Model) -> omp.core.Model needs { Book, std.sys.Clock } {
+    if !is_unknown(m) && !is_strange_host(m) { return m.clone() }
+    let c = Book.read(ModelKey.of(m) ?? return m.clone(), omp.llm.now_ms())
+    apply(rules, m, Capability { enable: whole(c.enable), disable: whole(c.disable) }, omp.llm.now_ms())
+}
