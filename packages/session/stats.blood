@@ -1,0 +1,323 @@
+/// The answers of `omp stats`: what was spent on which model, project, tool and provider, and when. Each function reads the
+/// index that `sync_stats` keeps and returns the JSON the dashboard page expects.
+///
+///     let prices = open_prices()
+///     sync_stats(agent, .None, mut prices, { _, _, _ => () })?
+///     with_stats(agent, { mut db => stats_dashboard(mut db, stats_window("7d", now_ms(), 0))? })?
+namespace omp.session
+
+priv const HOUR: i64 = 3600000
+priv const DAY: i64 = 86400000
+
+/// Which calls to look at and how wide the columns of a chart are.
+@derive(Copy)
+pub struct Window {
+    /// Nothing means since the beginning.
+    pub since: Option<i64>
+    pub bucket: i64
+    /// Milliseconds the local time is ahead of UTC: days and hours of the day are the user's.
+    pub offset: i64
+}
+
+/// `1h`, `24h`, `2d`, `3d`, `7d`, `30d`, `90d` or `all`; anything else means a day.
+pub fn stats_window(range: str, now: i64, offset: i64) -> Window {
+    let (span, bucket) = match range.trim().lower() {
+        "1h" => (HOUR, 300000i64),
+        "2d" => (2 * DAY, HOUR),
+        "3d" => (3 * DAY, HOUR),
+        "7d" => (7 * DAY, DAY),
+        "30d" => (30 * DAY, DAY),
+        "90d" => (90 * DAY, DAY),
+        "all" => (0i64, DAY),
+        _ => (DAY, HOUR),
+    }
+    Window { since: if span == 0 { .None } else { .Some(now - span) }, bucket, offset }
+}
+
+priv fn Window.where_sql(w: Window, column: str) -> str { match w.since { .Some(at) => "WHERE $column >= $at", .None => "" } }
+
+/// The start of the chart column a time falls into. Days begin at local midnight.
+priv fn Window.bucket_sql(w: Window, column: str) -> str {
+    if w.bucket == DAY { "(($column + ${w.offset}) / $DAY) * $DAY - ${w.offset}" } else { "($column / ${w.bucket}) * ${w.bucket}" }
+}
+
+/// A call whose zero price is unknown, not free.
+const IS_UNPRICED: str = "CASE WHEN m.total_tokens > 0 AND m.cost_total = 0 AND (m.provider = 'xai-oauth' OR m.cost_unpriced = 1) THEN 1 ELSE 0 END"
+
+priv const ALL_TOKENS: str = "SUM(m.input_tokens + m.output_tokens + m.cache_read_tokens + m.cache_write_tokens)"
+
+priv const SPEED: str = "TOTAL(CASE WHEN m.duration > 0 THEN m.output_tokens * 1000.0 / m.duration END) / NULLIF(COUNT(CASE WHEN m.duration > 0 THEN 1 END), 0)"
+
+/// The columns `summed` reads, from `messages m`.
+priv fn sums_sql() -> str {
+    "COUNT(*), SUM(CASE WHEN m.stop_reason = 'error' THEN 1 ELSE 0 END), SUM(m.input_tokens), SUM(m.output_tokens),
+SUM(m.cache_read_tokens), SUM(m.cache_write_tokens), TOTAL(m.premium_requests), SUM(m.aiu_nano), TOTAL(m.cost_total), SUM($IS_UNPRICED),
+TOTAL(CASE WHEN m.cost_no_cache_input > 0 THEN m.cost_input + m.cost_cache_read + m.cost_cache_write ELSE 0 END), TOTAL(m.cost_no_cache_input),
+TOTAL(m.duration) / NULLIF(COUNT(m.duration), 0), TOTAL(m.ttft) / NULLIF(COUNT(m.ttft), 0), $SPEED, MIN(m.timestamp), MAX(m.timestamp)"
+}
+
+priv fn num(r: bsqlite.OutRow, i: u64) -> std.json.Value {
+    match r.vals[i] { .Int(n) => std.json.Value.from_i64(n), .Real(x) => js_number(x), _ => .Null }
+}
+
+/// The number, 0 for none.
+priv fn num0(r: bsqlite.OutRow, i: u64) -> std.json.Value { if r.vals[i] is .Null { std.json.Value.from_i64(0) } else { num(r, i) } }
+
+priv fn named(r: bsqlite.OutRow, i: u64) -> std.json.Value { .Str(text_col(r, i)) }
+
+priv fn ratio(part: f64, all: f64) -> std.json.Value { js_number(if all > 0.0 { part / all } else { 0.0 }) }
+
+/// The totals in a row of `sums_sql`, which begin at column `i`, behind the fields in `first`.
+priv fn summed(r: bsqlite.OutRow, i: u64, first: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let calls = int_col(r, i)
+    let failed = int_col(r, i + 1)
+    let (input, cache_read) = (real_col(r, i + 2), real_col(r, i + 4))
+    let plain = real_col(r, i + 11)
+    let fields = first.clone()
+    let rest: Vec<(str, std.json.Value)> = [
+        ("totalRequests", std.json.Value.from_i64(calls)), ("successfulRequests", std.json.Value.from_i64(calls - failed)), ("failedRequests", std.json.Value.from_i64(failed))
+        ("errorRate", ratio(failed.to_f64(), calls.to_f64())), ("totalInputTokens", num0(r, i + 2)), ("totalOutputTokens", num0(r, i + 3))
+        ("totalCacheReadTokens", num0(r, i + 4)), ("totalCacheWriteTokens", num0(r, i + 5)), ("cacheRate", ratio(cache_read, input + cache_read))
+        ("cacheSavings", ratio(plain - real_col(r, i + 10), plain)), ("totalCost", num0(r, i + 8)), ("unpricedRequests", num0(r, i + 9))
+        ("totalPremiumRequests", num0(r, i + 6)), ("totalAiuNano", num(r, i + 7)), ("avgDuration", num(r, i + 12)), ("avgTtft", num(r, i + 13))
+        ("avgTokensPerSecond", num(r, i + 14)), ("firstTimestamp", num0(r, i + 15)), ("lastTimestamp", num0(r, i + 16))
+    ]
+    fields.append_move(rest)
+    object(fields)
+}
+
+priv fn rows_json(mut db: bsqlite.Database, sql: str, shape: bsqlite.OutRow -> std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    omp.core.list(db.query(sql)?.rows.map({ r => shape(r) }))
+}
+
+/// Everything together.
+fn all_calls(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    summed(db.query("SELECT ${sums_sql()} FROM messages m ${w.where_sql("m.timestamp")}")?.rows[0], 0, [])
+}
+
+/// Each model, the busiest first.
+fn by_model(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    rows_json(mut db, "SELECT m.model, m.provider, ${sums_sql()} FROM messages m ${w.where_sql("m.timestamp")} GROUP BY m.model, m.provider ORDER BY 3 DESC, 1, 2", { r =>
+        summed(r, 2, [("model", named(r, 0)), ("provider", named(r, 1))])
+    })?
+}
+
+/// The 2000 busiest project folders.
+fn by_folder(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    rows_json(mut db, "SELECT m.folder, ${sums_sql()} FROM messages m ${w.where_sql("m.timestamp")} GROUP BY m.folder ORDER BY 2 DESC, 1 LIMIT 2000", { r =>
+        summed(r, 1, [("folder", named(r, 0))])
+    })?
+}
+
+/// What a call beside the conversation was for, in the dashboard's words; nothing for a turn of the conversation.
+fn side_channel(purpose: str) -> Option<str> {
+    let base = match (try purpose.find(":")) { .Ok(at) => if at > 0 { purpose[0..at].clone() } else { purpose.clone() }, .Err(_) => purpose.clone() }
+    match base {
+        "discarded-turn" => .None,
+        "title" | "title-fork" | "title-drift" => .Some("title"),
+        "job-widget" | "job-caption" | "task-completion-probe" => .Some("progress"),
+        "judge" | "judge_batch" => .Some("judge"),
+        "auto-thinking" => .Some("thinking"),
+        "auto-graph" => .Some("visualization"),
+        "auto-prewalk" | "auto-parallel" | "unexpected-stop" | "yield-to-ask" => .Some("workflow"),
+        "memory" | "memory-relevance" => .Some("memory"),
+        "ttsr" => .Some("rules"),
+        "composer-prediction" => .Some("composer"),
+        "cache-warm" => .Some("cache"),
+        _ => .Some(base),
+    }
+}
+
+/// Whether a wire format answers questions by weighing options instead of writing text.
+priv fn is_judge(api: str) -> bool {
+    ["typesafe", "openrouter-decisions", "workers-ai-systemone", "openai-decisions", "google-decisions", "liquid-systemone", "nace-systemone", "ollama-systemone", "subq-systemone", "stencil-systemone"].any({ a => a == api })
+}
+
+struct Share { key: str, head: Vec<(str, std.json.Value)>, counts: Vec<i64>, cost: f64 }
+
+priv fn add_share(mut all: Vec<Share>, key: str, head: Vec<(str, std.json.Value)>, r: bsqlite.OutRow) {
+    let at = all.len()
+    for i in 0..all.len() { if all[i].key == key { at = i } }
+    if at == all.len() { all.push(Share { key: key.clone(), head: head.clone(), counts: [0, 0, 0, 0, 0], cost: 0.0 }) }
+    for i in 0..5u64 { all[at].counts[i] += int_col(r, 3 + i) }
+    all[at].cost += real_col(r, 8)
+}
+
+priv fn shares_json(all: Vec<Share>) -> std.json.Value {
+    let names = ["totalRequests", "totalInputTokens", "totalOutputTokens", "totalCacheReadTokens", "totalCacheWriteTokens"]
+    omp.core.list(all.map({ s =>
+        let fields = s.head.clone()
+        for i in 0..5u64 { fields.push((names[i].clone(), std.json.Value.from_i64(s.counts[i]))) }
+        fields.push(("totalCost", js_number(s.cost)))
+        object(fields)
+    }))
+}
+
+/// Who spent it: the conversation by kind of agent, and the calls beside it by what they were for.
+fn by_spender(mut db: bsqlite.Database, w: Window) -> (std.json.Value, std.json.Value) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let agents: Vec<Share> = []
+    let sides: Vec<Share> = []
+    for r in db.query("SELECT m.agent_type, m.purpose, m.api, COUNT(*), SUM(m.input_tokens), SUM(m.output_tokens), SUM(m.cache_read_tokens), SUM(m.cache_write_tokens), TOTAL(m.cost_total)
+FROM messages m ${w.where_sql("m.timestamp")} GROUP BY m.agent_type, m.purpose, m.api ORDER BY 1, 2, 3")?.rows {
+        let side: Option<str> = match some_text(r, 1) { .Some(p) => side_channel(p), .None => .None }
+        match side {
+            .None => add_share(mut agents, text_col(r, 0), [("agentType", named(r, 0))], r),
+            .Some(category) => {
+                let judges = is_judge(text_col(r, 2))
+                add_share(mut sides, "$judges $category", [("category", std.json.Value.Str(category.clone())), ("decision", std.json.Value.Bool(judges))], r)
+            },
+        }
+    }
+    sides.sort_by({ a, b => b.counts[0].cmp(a.counts[0]) })
+    (shares_json(agents), shares_json(sides))
+}
+
+fn time_series(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    rows_json(mut db, "SELECT ${w.bucket_sql("m.timestamp")}, COUNT(*), SUM(CASE WHEN m.stop_reason = 'error' THEN 1 ELSE 0 END), SUM(m.total_tokens), TOTAL(m.cost_total)
+FROM messages m ${w.where_sql("m.timestamp")} GROUP BY 1 ORDER BY 1", { r =>
+        object([("timestamp", num(r, 0)), ("requests", num(r, 1)), ("errors", num(r, 2)), ("tokens", num(r, 3)), ("cost", num(r, 4))])
+    })?
+}
+
+fn model_series(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    rows_json(mut db, "SELECT ${w.bucket_sql("m.timestamp")}, m.model, m.provider, COUNT(*) FROM messages m ${w.where_sql("m.timestamp")} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3", { r =>
+        object([("timestamp", num(r, 0)), ("model", named(r, 1)), ("provider", named(r, 2)), ("requests", num(r, 3))])
+    })?
+}
+
+fn speed_series(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    rows_json(mut db, "SELECT ${w.bucket_sql("m.timestamp")}, m.model, m.provider, COUNT(*), TOTAL(m.ttft) / NULLIF(COUNT(m.ttft), 0), $SPEED
+FROM messages m ${w.where_sql("m.timestamp")} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3", { r =>
+        object([("timestamp", num(r, 0)), ("model", named(r, 1)), ("provider", named(r, 2)), ("requests", num(r, 3)), ("avgTtft", num(r, 4)), ("avgTokensPerSecond", num(r, 5))])
+    })?
+}
+
+/// The cost per day and model, split by what was paid for.
+fn cost_series(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let days = Window { bucket: DAY, ..w }
+    rows_json(mut db, "SELECT ${days.bucket_sql("m.timestamp")}, m.model, m.provider, TOTAL(m.cost_total), SUM($IS_UNPRICED), TOTAL(m.cost_input), TOTAL(m.cost_output),
+TOTAL(m.cost_cache_read), TOTAL(m.cost_cache_write), COUNT(*) FROM messages m ${w.where_sql("m.timestamp")} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3", { r =>
+        object([("timestamp", num(r, 0)), ("model", named(r, 1)), ("provider", named(r, 2)), ("cost", num(r, 3)), ("unpricedRequests", num(r, 4)), ("costInput", num(r, 5))
+            ("costOutput", num(r, 6)), ("costCacheRead", num(r, 7)), ("costCacheWrite", num(r, 8)), ("requests", num(r, 9))])
+    })?
+}
+
+/// What `omp stats --json` prints and the page loads first.
+pub fn stats_dashboard(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (agents, sides) = by_spender(mut db, w)?
+    object([("overall", all_calls(mut db, w)?), ("byModel", by_model(mut db, w)?), ("byFolder", by_folder(mut db, w)?), ("byAgentType", agents), ("bySideChannel", sides)
+        ("timeSeries", time_series(mut db, w)?), ("modelSeries", model_series(mut db, w)?), ("modelPerformanceSeries", speed_series(mut db, w)?), ("costSeries", cost_series(mut db, w)?)])
+}
+
+/// The columns `tool_row` reads, from `tool_calls t` and the answers `m` that made the calls. An answer's tokens and cost
+/// are shared equally among the tools it called.
+priv fn tool_use_sums() -> str {
+    "COUNT(*), SUM(CASE WHEN t.is_error = 1 THEN 1 ELSE 0 END), SUM(t.args_chars), SUM(COALESCE(t.result_chars, 0)),
+TOTAL(COALESCE(m.total_tokens, 0) * 1.0 / t.calls_in_turn), TOTAL(COALESCE(m.output_tokens, 0) * 1.0 / t.calls_in_turn), TOTAL(COALESCE(m.cost_total, 0) / t.calls_in_turn),
+TOTAL($IS_UNPRICED * 1.0 / t.calls_in_turn), MAX(t.timestamp)
+FROM tool_calls t LEFT JOIN messages m ON m.session_file = t.session_file AND m.entry_id = t.entry_id"
+}
+
+priv fn tool_row(r: bsqlite.OutRow, i: u64, last: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("tool", named(r, 0)), ("calls", num(r, i)), ("errors", num(r, i + 1)), ("argsChars", num0(r, i + 2)), ("resultChars", num0(r, i + 3)), ("totalTokensShare", num(r, i + 4))
+        ("outputTokensShare", num(r, i + 5)), ("costShare", num(r, i + 6)), ("unpricedRequestsShare", num(r, i + 7)), ("lastUsed", num(r, i + 8))
+    ]
+    fields.append_move(last.clone())
+    object(fields)
+}
+
+fn tool_stats(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let only = w.where_sql("t.timestamp")
+    object([
+        ("byTool", rows_json(mut db, "SELECT t.tool_name, ${tool_use_sums()} $only GROUP BY 1 ORDER BY 2 DESC, 1", { r => tool_row(r, 1, []) })?)
+        ("byToolModel", rows_json(mut db, "SELECT t.tool_name, t.model, t.provider, ${tool_use_sums()} $only GROUP BY 1, 2, 3 ORDER BY 4 DESC, 1, 2, 3", { r =>
+            tool_row(r, 3, [("model", named(r, 1)), ("provider", named(r, 2))])
+        })?)
+        ("series", rows_json(mut db, "SELECT ${w.bucket_sql("t.timestamp")}, t.tool_name, COUNT(*), SUM(CASE WHEN t.is_error = 1 THEN 1 ELSE 0 END) FROM tool_calls t $only GROUP BY 1, 2 ORDER BY 1, 2", { r =>
+            object([("timestamp", num(r, 0)), ("tool", named(r, 1)), ("calls", num(r, 2)), ("errors", num(r, 3))])
+        })?)
+    ])
+}
+
+fn provider_stats(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let only = w.where_sql("m.timestamp")
+    object([
+        ("providers", rows_json(mut db, "SELECT m.provider, COUNT(*), SUM(CASE WHEN m.stop_reason = 'error' THEN 1 ELSE 0 END), COUNT(DISTINCT m.model), SUM(m.input_tokens), SUM(m.output_tokens),
+SUM(m.cache_read_tokens), SUM(m.cache_write_tokens), $ALL_TOKENS, TOTAL(m.cost_total), SUM($IS_UNPRICED), TOTAL(m.premium_requests), SUM(m.aiu_nano), $SPEED
+FROM messages m $only GROUP BY 1 ORDER BY 9 DESC, 1", { r =>
+            object([("provider", named(r, 0)), ("totalRequests", num(r, 1)), ("failedRequests", num(r, 2)), ("models", num(r, 3)), ("totalInputTokens", num(r, 4)), ("totalOutputTokens", num(r, 5))
+                ("totalCacheReadTokens", num(r, 6)), ("totalCacheWriteTokens", num(r, 7)), ("totalTokens", num(r, 8)), ("totalCost", num(r, 9)), ("unpricedRequests", num(r, 10))
+                ("totalPremiumRequests", num(r, 11)), ("totalAiuNano", num(r, 12)), ("avgTokensPerSecond", num(r, 13))])
+        })?)
+        ("hourly", rows_json(mut db, "SELECT m.provider, ((m.timestamp + ${w.offset}) / $HOUR) % 24, $ALL_TOKENS, SUM(m.output_tokens), COUNT(*) FROM messages m $only GROUP BY 1, 2 ORDER BY 1, 2", { r =>
+            object([("provider", named(r, 0)), ("hour", num(r, 1)), ("totalTokens", num(r, 2)), ("outputTokens", num(r, 3)), ("requests", num(r, 4))])
+        })?)
+        ("series", rows_json(mut db, "SELECT ${w.bucket_sql("m.timestamp")}, m.provider, $ALL_TOKENS, TOTAL(m.cost_total), SUM($IS_UNPRICED), COUNT(*) FROM messages m $only GROUP BY 1, 2 ORDER BY 1, 2", { r =>
+            object([("timestamp", num(r, 0)), ("provider", named(r, 1)), ("totalTokens", num(r, 2)), ("cost", num(r, 3)), ("unpricedRequests", num(r, 4)), ("requests", num(r, 5))])
+        })?)
+    ])
+}
+
+/// Cost, calls and tokens per local day, oldest first, as `/usage` draws them.
+pub fn daily_activity(mut db: bsqlite.Database, w: Window) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let days = Window { bucket: DAY, ..w }
+    rows_json(mut db, "SELECT ${days.bucket_sql("m.timestamp")}, TOTAL(m.cost_total), COUNT(*), SUM(m.total_tokens) FROM messages m ${w.where_sql("m.timestamp")} GROUP BY 1 ORDER BY 1", { r =>
+        let day = iso(std.time.Timestamp { ns: (int_col(r, 0) + w.offset) * 1000000 })
+        object([("day", std.json.Value.Str(day[0..10].clone())), ("cost", num(r, 1)), ("requests", num(r, 2)), ("totalTokens", num(r, 3))])
+    })?
+}
+
+priv const CALL_COLUMNS: str = "id, session_file, entry_id, folder, model, provider, api, timestamp, duration, ttft, stop_reason, error_message, input_tokens, output_tokens,
+cache_read_tokens, cache_write_tokens, total_tokens, premium_requests, aiu_nano, cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total, agent_type, purpose, service_tier, cost_unpriced"
+
+priv fn text_json(r: bsqlite.OutRow, i: u64) -> std.json.Value { match some_text(r, i) { .Some(s) => .Str(s), .None => .Null } }
+
+priv fn call_json(r: bsqlite.OutRow) -> Vec<(str, std.json.Value)> {
+    let usage: Vec<(str, std.json.Value)> = [("input", num(r, 12)), ("output", num(r, 13)), ("cacheRead", num(r, 14)), ("cacheWrite", num(r, 15)), ("totalTokens", num(r, 16)), ("premiumRequests", num(r, 17))]
+    if !(r.vals[18] is .Null) { usage.push(("aiu", object([("nano", num(r, 18))]))) }
+    usage.push(("cost", object([("input", num(r, 19)), ("output", num(r, 20)), ("cacheRead", num(r, 21)), ("cacheWrite", num(r, 22)), ("total", num(r, 23))])))
+    [("id", num(r, 0)), ("sessionFile", named(r, 1)), ("entryId", named(r, 2)), ("folder", named(r, 3)), ("model", named(r, 4)), ("provider", named(r, 5)), ("api", named(r, 6)), ("timestamp", num(r, 7))
+        ("duration", num(r, 8)), ("ttft", num(r, 9)), ("stopReason", named(r, 10)), ("errorMessage", text_json(r, 11)), ("usage", object(usage)), ("agentType", named(r, 24)), ("purpose", text_json(r, 25))
+        ("serviceTier", text_json(r, 26)), ("costUnpriced", .Bool(int_col(r, 27) == 1))]
+}
+
+/// The newest calls.
+fn recent_calls(mut db: bsqlite.Database, limit: u64) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    rows_json(mut db, "SELECT $CALL_COLUMNS FROM messages ORDER BY timestamp DESC, id LIMIT $limit", { r => object(call_json(r)) })?
+}
+
+/// The newest failed calls of a window.
+fn recent_errors(mut db: bsqlite.Database, w: Window, limit: u64) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let since = match w.since { .Some(at) => "AND timestamp >= $at", .None => "" }
+    rows_json(mut db, "SELECT $CALL_COLUMNS FROM messages WHERE stop_reason = 'error' $since ORDER BY timestamp DESC, id LIMIT $limit", { r => object(call_json(r)) })?
+}
+
+/// One call with its entry in the transcript and what it answered; nothing when either is gone.
+fn call_details(mut db: bsqlite.Database, id: i64) -> Option<std.json.Value> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(r) = db.query("SELECT $CALL_COLUMNS FROM messages WHERE id = $id")?.rows.get_cloned(0) else { return .None }
+    let .Some(entry) = entry_in(text_col(r, 1), text_col(r, 2)) else { return .None }
+    let fields = call_json(r)
+    let output = match omp.core.text_or(entry, "type", "") {
+        "model_usage" => side_answer(entry),
+        "message" => omp.core.at(entry, "message") ?? return .None,
+        _ => return .None,
+    }
+    fields.push(("messages", omp.core.list([entry.clone()])))
+    fields.push(("output", output))
+    .Some(object(fields))
+}
+
+priv fn side_answer(entry: std.json.Value) -> std.json.Value {
+    if omp.core.at(omp.core.at(entry, "completion") ?? .Null, "reply") is .Some(.Str(s)) { return .Str(s.clone()) }
+    let answers = omp.core.at(omp.core.at(entry, "judgment") ?? .Null, "answers") ?? .Null
+    if answers is .Object { .. } { answers } else { .Null }
+}
+
+/// The entry with this id in a transcript.
+fn entry_in(path: str, id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let bytes = read_transcript(path) ?? return .None
+    let found: Option<std.json.Value> = .None
+    let _ = each_line(bytes.view_of(), { e => if found is .None && omp.core.text_at(e, "id") == .Some(id.clone()) { found = .Some(e.clone()) } })
+    found
+}

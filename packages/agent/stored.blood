@@ -1,0 +1,122 @@
+/// What a session file keeps of a run besides its messages.
+namespace omp.agent
+
+const SUMMARY_UNITS: u64 = 200
+
+/// `2026-12-31T23:05:37.006Z`, as the entries of a session file have it.
+priv fn stamp_now() -> str needs { std.sys.Clock } {
+    let ms = now_ms()
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: (ms - ms % 1000) * 1000000 })
+    let digits = "${ms % 1000 + 1000}"
+    "${whole[0..whole.len() - 1]}.${digits[1..4]}Z"
+}
+
+/// A call that is about to run, so that a session that broke off can tell what was under way.
+priv fn store_start(call: omp.core.ToolCall) needs { omp.core.Session, std.sys.Clock } {
+    let o = omp.core.Obj.new()
+    o.text("toolCallId", call.id)
+    o.text("toolName", call.name)
+    o.text("startedAt", stamp_now())
+    let args: Vec<(str, std.json.Value)> = []
+    for key in ["command", "path"] {
+        let text = omp.core.text_or(call.arguments, key, "")
+        if text.is_empty() { continue }
+        args.push((key.clone(), .Str(if omp.util.utf16_len(text) > SUMMARY_UNITS { "${omp.util.utf16_prefix(text, SUMMARY_UNITS)}…" } else { text })))
+    }
+    if !args.is_empty() { o.put("args", json_of(args)) }
+    if omp.core.field(call.carry, "intent") is .Some(v) { o.put("intent", v.clone()) }
+    let _ = omp.core.Session.append("custom", [("customType", .Str("tool_execution_start")), ("data", omp.core.Obj.done(move o))])
+}
+
+/// The answer as the file has it: with what filled the context when it was asked for.
+priv fn with_snapshot(l: Loop, m: omp.core.Message) -> omp.core.Message {
+    if m.stop == .Error || m.stop == .Aborted { return m.clone() }
+    let u = m.usage
+    let prompt = u.input + u.cache_read + u.cache_write
+    let tools = tool_tokens(l.specs)
+    let out = m.clone()
+    out.put_extra("contextSnapshot", json_of([
+        ("promptTokens", number(if prompt > 0 { prompt } else { answer_tokens(m) })), ("nonMessageTokens", number(l.fixed)), ("toolSchemaTokens", number(tools))
+        ("compactionEpoch", number(l.epoch)),
+    ]))
+    out
+}
+
+/// The model as the head of a request is kept for it; the last part is the pinned upstream of a router.
+priv fn head_key(m: omp.core.Model) -> str { "${m.provider}\0${m.id}\0" }
+
+/// System prompt and tools as this model is shown them, in front of the first request that sends them. Nothing when the branch
+/// has the same already.
+priv fn store_head(mut l: Loop) needs { omp.core.Session } {
+    let key = head_key(l.o.model)
+    if l.headed == key { return }
+    l.headed = key.clone()
+    let system: Vec<std.json.Value> = []
+    for s in l.o.system { system.push(.Str(s.clone())) }
+    let tools: Vec<std.json.Value> = []
+    for s in l.specs { tools.push(head_tool(s, l.o.intent)) }
+    let wire = json_of([
+        ("modelKey", .Str(key.clone())), ("tools", omp.core.list(move tools)), ("standby", omp.core.list([])), ("intentTracing", .Bool(l.o.intent)), ("pruned", .Bool(false)),
+    ])
+    let prompt = omp.core.list(move system)
+    if stored_head(key) is .Some(old) {
+        if (omp.core.at(old, "systemPrompt") ?? .Null) == prompt && (omp.core.at(old, "wire") ?? .Null) == wire { return }
+    }
+    let data = json_of([("version", .Str(omp.core.VERSION.clone())), ("modelKey", .Str(key)), ("systemPrompt", prompt), ("wire", wire)])
+    let _ = omp.core.Session.append("custom", [("customType", .Str("committed-head")), ("data", data)])
+}
+
+priv fn head_tool(s: omp.core.ToolSpec, intent: bool) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("name", s.name)
+    o.text("description", s.description)
+    o.put("parameters", if intent { with_intent(s.parameters) } else { s.parameters.clone() })
+    o.flag("strict", s.strict)
+    if s.grammar is .Some((syntax, definition)) { o.put("customFormat", json_of([("syntax", .Str(syntax.clone())), ("definition", .Str(definition.clone()))])) }
+    if s.wire_name is .Some(name) { o.text("customWireName", name) }
+    omp.core.Obj.done(move o)
+}
+
+/// The newest head on the branch for a model.
+priv fn stored_head(key: str) -> Option<std.json.Value> needs { omp.core.Session } {
+    let rows = omp.core.Session.branch()
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if rows[i].kind == "reset_boundary" { return .None }
+        if rows[i].kind != "custom" || omp.core.text_or(rows[i].body, "customType", "") != "committed-head" { continue }
+        let data = omp.core.at(rows[i].body, "data") ?? .Null
+        if omp.core.text_or(data, "modelKey", "") == key { return .Some(data.clone()) }
+    }
+    .None
+}
+
+/// What the advisors of a resumed session have cost already, from the transcripts beside its file. The next run then tells the
+/// screen with `advisor_cost_changed`, as upstream does at every start.
+pub fn restore_advisor_cost() -> f64 needs { std.sys.Fs, omp.core.Session, Memo } {
+    Memo.owe_cost_news(true)
+    let file = omp.core.Session.file()
+    let sum = 0.0
+    if !file.ends_with(".jsonl") { return sum }
+    let folder = file[0..file.len() - 6].clone()
+    let names = std.sys.Fs.list(folder) ?? []
+    for e in names {
+        let n = e.name.clone()
+        if n != "__advisor.jsonl" && !(n.starts_with("__advisor.") && n.ends_with(".jsonl")) { continue }
+        let text = std.sys.Fs.read_text(std.path.join(folder, n)) ?? continue
+        let first = true
+        for line in text.split("\n") {
+            let .Ok(v) = (try std.json.Value.parse(line)) else { continue }
+            let kind = omp.core.text_or(v, "type", "")
+            if first {
+                if kind != "session" { break }
+                first = false
+                continue
+            }
+            let m = omp.core.at(v, "message") ?? .Null
+            if kind != "message" || omp.core.text_or(m, "role", "") != "assistant" { continue }
+            sum += (omp.core.at(omp.core.at(omp.core.at(m, "usage") ?? .Null, "cost") ?? .Null, "total") ?? .Null).as_f64() ?? 0.0
+        }
+    }
+    sum
+}
