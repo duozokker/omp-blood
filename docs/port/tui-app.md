@@ -260,7 +260,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [x] APP-185 (P2) A draft starting with `->` or `=>` queues its items as follow-ups; a queued message brought back returns in that form. packages/coding-agent/src/modes/controllers/input-controller.ts:2924, packages/coding-agent/src/modes/controllers/input-controller.ts:2724
 - [ ] APP-186 (P2) A file command marked `side: true` answers as a side question, also during a turn; builtins, extension, custom and skill commands of the same name win. packages/coding-agent/src/modes/controllers/input-controller.ts:1981, packages/coding-agent/src/modes/controllers/input-controller.ts:2252
 - [ ] APP-187 (P2) A draft addressed to one or more agents goes to them, not to the main session; unknown ones fail with `Agent is no longer available` and only the failed part returns. packages/coding-agent/src/modes/controllers/input-controller.ts:1748
-- [x] APP-188 (P2) Text typed while a subagent is viewed goes to that agent; other commands answer `That command runs in the main session — press ←← to return first` and keep the draft. packages/coding-agent/src/modes/controllers/input-controller.ts:1815, packages/coding-agent/src/modes/controllers/input-controller.ts:2330
+- [ ] APP-188 (P2) Text typed while a subagent is viewed goes to that agent; other commands answer `That command runs in the main session — press ←← to return first` and keep the draft. packages/coding-agent/src/modes/controllers/input-controller.ts:1815, packages/coding-agent/src/modes/controllers/input-controller.ts:2330
 - [x] APP-189 (P2) Guests of a collab session: shell, Python and host commands are refused (`Local execution is host-only during a collab session`), read-only links say `This collab link is read-only — prompting is disabled` and keep the text. packages/coding-agent/src/modes/controllers/input-controller.ts:1954
 - [ ] APP-190 (P2) The first typed characters open the provider connection ahead of the send. packages/coding-agent/src/modes/controllers/input-controller.ts:1457
 
@@ -796,7 +796,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 - [x] APP-605 (P1) `ultrathink`, `orchestrate`, `workflowz`, `chillax` and `jevify` as whole words outside code and tags add a hidden notice and glow in the composer and in the sent prompt; each has its own switch. packages/coding-agent/src/modes/magic-keywords.ts:87, packages/coding-agent/src/modes/view-model/prompt/markdown-prose.ts:3
 - [x] APP-606 (P2) `orchestrate` needs the `task` tool, `workflowz` also `eval`, `jevify` `eval`; without them the word does nothing. packages/coding-agent/src/modes/magic-keywords.ts:111, packages/coding-agent/src/modes/magic-keywords.ts:121
-- [ ] APP-607 (P2) `ultrathink` asks for the highest automatic thinking, `chillax` for the lowest effort. packages/coding-agent/src/modes/magic-keywords.ts:88, packages/coding-agent/src/modes/magic-keywords.ts:98
+- [x] APP-607 (P2) `ultrathink` asks for the highest automatic thinking, `chillax` for the lowest effort. packages/coding-agent/src/modes/magic-keywords.ts:88, packages/coding-agent/src/modes/magic-keywords.ts:98
 - [ ] APP-608 (P2) `+500k`, `+2m` or `+1000` as a word sets a token budget for the turn; a trailing `!` makes it a hard limit. packages/coding-agent/src/modes/turn-budget.ts:1, packages/coding-agent/src/modes/turn-budget.ts:13
 
 ### Suggestions while typing
