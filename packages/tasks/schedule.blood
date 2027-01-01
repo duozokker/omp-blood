@@ -1,0 +1,179 @@
+/// `/schedule`: prompts that go out later, as if the person had typed them then. They are kept in the session file as whole lists, and
+/// the newest list counts, whatever branch it is on.
+namespace omp.tasks
+
+pub struct LaterPrompt { pub id: u64, pub text: str, pub due: i64, pub made: i64 = 0 }
+
+/// What a `/schedule` line asks for.
+pub enum ScheduleWish {
+    List,
+    Cancel { target: str },
+    Add { at: str, text: str },
+}
+
+pub const SCHEDULE_USAGE: str = "Usage: /schedule <2h30m|14:05|reset> <prompt>, /schedule [list] or /schedule cancel <id>|all"
+priv const LATER: str = "scheduled_prompts"
+/// The first request after a limit's end should not race the provider's clock.
+priv const RESET_GRACE_MS: i64 = 30_000
+priv const DAY_MS: i64 = 86_400_000
+
+/// The prompts that wait, the next one first, and the number the one to come gets.
+pub struct Later { pub prompts: Vec<LaterPrompt> = [], pub next: u64 = 1 }
+
+/// Reads them from `all`, every entry of the session's file.
+pub fn Later.of(all: Vec<omp.core.Entry>) -> Later {
+    for i in 0..all.len() {
+        let e = all[all.len() - 1 - i].clone()
+        if e.kind != "custom" || omp.core.text_or(e.body, "customType", "") != LATER { continue }
+        let data = omp.core.at(e.body, "data") ?? .Null
+        let out: Vec<LaterPrompt> = []
+        let next: u64 = 1
+        for v in omp.core.items_at(data, "prompts") {
+            let (id, due, text) = match (omp.core.uint_at(v, "id"), omp.core.uint_at(v, "dueAt"), omp.core.text_at(v, "text")) { (.Some(a), .Some(b), .Some(t)) => (a, b.to_i64(), t.clone()), _ => continue }
+            out.push(LaterPrompt { id, text, due, made: (omp.core.uint_at(v, "createdAt") ?? 0).to_i64() })
+            next = std.num.max(next, id + 1)
+        }
+        out.sort_by({ a, b => if a.due < b.due || (a.due == b.due && a.id < b.id) { .Less } else if a.due == b.due && a.id == b.id { .Equal } else { .Greater } })
+        return Later { prompts: out, next: std.num.max(next, omp.core.uint_at(data, "nextId") ?? 1) }
+    }
+    Later {}
+}
+
+priv fn keep_later(all: Vec<LaterPrompt>, next: u64) needs { omp.core.Session } {
+    let rows: Vec<std.json.Value> = []
+    for p in all { rows.push(json_of([("id", std.json.Value.from_u64(p.id)), ("text", .Str(p.text.clone())), ("dueAt", std.json.Value.from_i64(p.due)), ("createdAt", std.json.Value.from_i64(p.made))])) }
+    let _ = omp.core.Session.append("custom", [("customType", .Str(LATER)), ("data", json_of([("nextId", std.json.Value.from_u64(next)), ("prompts", omp.core.list(move rows))]))])
+}
+
+/// Keeps a prompt for later and says so.
+pub fn Later.add(l: Later, text: str, due: i64, now: i64, zone: |i64| -> i64) -> str needs { omp.core.Session } {
+    let all = l.prompts.clone()
+    all.push(LaterPrompt { id: l.next, text: text.clone(), due, made: now })
+    keep_later(all, l.next + 1)
+    "Scheduled prompt #${l.next} for ${later_told(due, now, zone)}."
+}
+
+/// Takes the next prompt that is due out of the list.
+pub fn Later.take_due(l: Later, now: i64) -> Option<LaterPrompt> needs { omp.core.Session } {
+    if l.prompts.is_empty() || l.prompts[0].due > now { return .None }
+    let first = l.prompts[0].clone()
+    keep_later([p.clone() for p in l.prompts if p.id != first.id], l.next)
+    .Some(first)
+}
+
+/// `/schedule cancel <id>|all`.
+pub fn Later.cancel(l: Later, target: str) -> str needs { omp.core.Session } {
+    let all = l.prompts.clone()
+    if target == "all" {
+        if all.is_empty() { return "No scheduled prompts to cancel." }
+        keep_later([], l.next)
+        return "Cancelled ${all.len()} scheduled prompt${if all.len() == 1 { "" } else { "s" }}."
+    }
+    let id = (std.num.parse_u64(if target.starts_with("#") { target[1..target.len()] } else { target[0..target.len()] })) ?? return "Usage: /schedule cancel <id>|all"
+    if !all.any({ p => p.id == id }) { return "No scheduled prompt #$id; /schedule lists them." }
+    keep_later([p.clone() for p in all if p.id != id], l.next)
+    "Cancelled scheduled prompt #$id."
+}
+
+pub fn parse_schedule(args: str) -> ScheduleWish {
+    let text = args.trim()
+    let head = first_word(text)
+    let rest = text[head.len()..text.len()].trim().clone()
+    match std.text.lower(head) {
+        "" | "list" => .List,
+        "cancel" => .Cancel { target: rest },
+        _ => .Add { at: head, text: rest },
+    }
+}
+
+/// When a prompt is to go out: after a duration (`2h30m`), at a time of day (`14:05`, `9pm`) or when the provider's limit ends
+/// (`reset`). `zone` tells how far local time is ahead of UTC at a moment, `reset` when the limit ends; both in milliseconds.
+pub fn later_time(at: str, now: i64, zone: |i64| -> i64, reset: || -> Option<i64>) -> Result<i64, str> {
+    let word = std.text.lower(at.trim())
+    if word == "reset" || word == "limit" {
+        let end = reset() ?? 0
+        return if end > now { .Ok(end + RESET_GRACE_MS) } else { .Err("omp does not know when the current provider's rate limit resets. Use a duration (2h30m) or a clock time (14:05).") }
+    }
+    if later_span(word) is .Some(ms) { return if ms > 0 { .Ok(now + ms) } else { .Err("A duration must be longer than zero.") } }
+    if clock_time(word) is .Some((hour, minute)) {
+        if hour > 23 || minute > 59 { return .Err("\"$at\" is not a valid clock time.") }
+        let local = now + zone(now)
+        let day = local - (local % DAY_MS) + hour * 3_600_000 + minute * 60_000
+        // The offset of that moment, not of now: a night may bring summer time.
+        let first = day - zone(day - zone(now))
+        return .Ok(if first > now { first } else { day + DAY_MS - zone(day + DAY_MS - zone(now)) })
+    }
+    .Err("Unknown time \"$at\". Use a duration (2h30m), a clock time (14:05) or reset.")
+}
+
+/// `1d2h3m4s`, each part once and in this order.
+priv fn later_span(word: str) -> Option<i64> {
+    let sum: i64 = 0
+    let i: u64 = 0
+    let units: [(u8, i64); 4] = [('d', DAY_MS), ('h', 3_600_000), ('m', 60_000), ('s', 1000)]
+    for (unit, ms) in units {
+        let end = std.text.skip_bytes(word, i, { b: u8 => is_digit(b) })
+        if end == i || end == word.len() || word.byte(end) != unit { continue }
+        sum += std.num.min((std.num.parse_u64(word[i..end])) ?? SAFE, 1_000_000_000).to_i64() * ms
+        i = end + 1
+    }
+    if i == word.len() && i > 0 { .Some(sum) } else { .None }
+}
+
+/// Hour and minute of `14:05`, `9pm` or `7:30 am`; an hour that no such clock has is 24. A number alone is no time.
+priv fn clock_time(word: str) -> Option<(i64, i64)> {
+    let end = std.text.skip_bytes(word, 0, { b: u8 => is_digit(b) })
+    if end == 0 || end > 2 { return .None }
+    let hour = ((std.num.parse_u64(word[0..end])) ?? 99).to_i64()
+    let minute: i64 = 0
+    let rest = word[end..word.len()].clone()
+    let bare = true
+    if rest.starts_with(":") {
+        if std.text.skip_bytes(rest, 1, { b: u8 => is_digit(b) }) != 3 { return .None }
+        minute = ((std.num.parse_u64(rest[1..3])) ?? 99).to_i64()
+        rest = rest[3..rest.len()].clone()
+        bare = false
+    }
+    match rest.trim() {
+        "" => if bare { .None } else { .Some((hour, minute)) },
+        "am" | "pm" => .Some((if hour < 1 || hour > 12 { 24 } else { hour % 12 + (if rest.trim() == "pm" { 12 } else { 0 }) }, minute)),
+        _ => .None,
+    }
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `02:05 PM (in 3h)`, with the weekday when that is most of a day away.
+priv fn later_told(due: i64, now: i64, zone: |i64| -> i64) -> str {
+    let at = (due + 500) / 1000 * 1000
+    let local = at + zone(at)
+    let hour = local % DAY_MS / 3_600_000
+    let days = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    let day = if at - now > 20 * 3_600_000 { "${days[(local / DAY_MS % 7).to_u64()]} " } else { "" }
+    let left = std.num.max(due - now, 0).to_u64()
+    let wait = if left >= 60_000 { omp.util.format_duration((left + 59_999) / 60_000 * 60_000) } else { "${(left + 999) / 1000}s" }
+    "$day${two(if hour % 12 == 0 { 12 } else { hour % 12 })}:${two(local % 3_600_000 / 60_000)} ${if hour < 12 { "AM" } else { "PM" }} (in $wait)"
+}
+
+/// What the status line says of the prompts that wait.
+pub fn Later.status(l: Later, now: i64, zone: |i64| -> i64) -> str {
+    let all = l.prompts.clone()
+    if all.is_empty() { return "" }
+    let when = if all[0].due > now { later_told(all[0].due, now, zone) } else { "sending" }
+    if all.len() == 1 { "scheduled $when" } else { "${all.len()} scheduled · next $when" }
+}
+
+/// `/schedule list`.
+pub fn Later.list(l: Later, now: i64, zone: |i64| -> i64) -> str {
+    if l.prompts.is_empty() { return "No scheduled prompts. Schedule one with /schedule <2h30m|14:05|reset> <prompt>." }
+    let out = ""
+    for p in l.prompts { out.push("#${p.id}  ${if p.due > now { later_told(p.due, now, zone) } else { "sending" }}  ${omp.util.truncate(one_row(p.text).trim(), 80)}\n") }
+    "$out\nCancel one with /schedule cancel <id>, or all with /schedule cancel all."
+}
+
+/// Line ends become a space, a tab three.
+priv fn one_row(text: str) -> str {
+    let out = text.replace("\r", "\n")
+    while out.contains("\n\n") { out = out.replace("\n\n", "\n") }
+    out.replace("\n", " ").replace("\t", "   ")
+}
