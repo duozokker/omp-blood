@@ -84,6 +84,11 @@ Where the two differ, the pinned source is the spec, and the recording's differe
 Upstream draws a remembered composer (`cache/composer.db`) to bridge the 3.3 to 3.5 s until it has loaded. The port's real composer stands after 0.13 s
 (both measured in a pty inside `box`), so that cache is not built, and APP-556 and APP-557 stay open.
 
+## `styles()` of a tab with a word instead of a list
+
+`styles` takes a list of properties. Upstream fails with `t.map is not a function` when it gets a single word, as in
+`tab.styles("#a", "display")`. Here that counts as no list, and the usual properties come back.
+
 ## A trusted extension that does not load
 
 When a module given with `--trusted-extension` is missing or fails to load, upstream ends with exit code 1 and the runtime's own dump of the error:
