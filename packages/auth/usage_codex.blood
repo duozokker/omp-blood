@@ -1,0 +1,308 @@
+/// Limits of a ChatGPT account used through Codex.
+namespace omp.auth
+
+/// One question about an account's limits. `before` is the last good report.
+priv struct Probe { login: Login, base_url: str = "", before: Option<UsageReport> = .None }
+
+/// `status` is the refusal of the endpoint, or 0. `retry_after` is its header as it came.
+priv struct Found { report: Option<UsageReport> = .None, status: u64 = 0, retry_after: Option<str> = .None }
+
+priv const PROBE_MS: u64 = 10_000
+priv const CODEX_URL: str = "https://chatgpt.com/backend-api"
+priv const CODEX: str = "openai-codex"
+
+priv fn omp_agent() -> (str, str) { ("User-Agent", "omp/${omp.core.VERSION}") }
+
+priv fn refused(a: Answer) -> Found { Found { status: a.status, retry_after: a.headers.get("retry-after") } }
+
+/// Only ChatGPT's own hosts serve the account; a proxy of the model endpoint does not.
+priv fn codex_base(url: str) -> str {
+    let rest = url.trim().split("://")
+    if rest.len() < 2 { return CODEX_URL }
+    let host = std.text.ascii_lower_str(rest[1].split("/")[0])
+    if host == "chatgpt.com" || host == "chat.openai.com" { "${std.text.ascii_lower_str(rest[0])}://$host/backend-api" } else { CODEX_URL }
+}
+
+priv fn codex_headers(token: str, account: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [bearer(token), omp_agent()]
+    if !account.is_empty() { out.push(("ChatGPT-Account-Id", account.clone())) }
+    out
+}
+
+priv struct Verdict { allowed: Option<bool> = .None, reached: Option<bool> = .None }
+
+priv fn verdict_of(rate: std.json.Value) -> Verdict { Verdict { allowed: omp.core.flag_at(rate, "allowed"), reached: omp.core.flag_at(rate, "limit_reached") } }
+
+priv fn Verdict.to_json(v: Verdict) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    if v.allowed is .Some(a) { o.flag("allowed", a) }
+    if v.reached is .Some(r) { o.flag("limitReached", r) }
+    omp.core.Obj.done(move o)
+}
+
+/// A percentage for a stretch of time. `name` stands in when the stretch is unknown.
+priv fn codex_window(w: std.json.Value, name: str, now: i64) -> UsageWindow {
+    let resets_at = stamp_ms(real_at(w, "reset_at"))
+    if resets_at is .None && real_at(w, "reset_after_seconds") is .Some(s) { resets_at = .Some(now + (s * 1000.0).to_i64()) }
+    let .Some(seconds) = real_at(w, "limit_window_seconds") else {
+        return UsageWindow { id: name.clone(), label: if name == "primary" { "Primary window" } else { "Secondary window" }, resets_at }
+    }
+    let is_days = seconds >= 86_400.0
+    let n = std.num.max(std.f64.round(seconds / (if is_days { 86_400.0 } else { 3600.0 })).to_i64(), 1)
+    let (short, long) = if is_days { ("d", "day") } else { ("h", "hour") }
+    UsageWindow { id: "$n$short", label: if n == 1 { "1 $long" } else { "$n ${long}s" }, duration_ms: .Some((seconds * 1000.0).to_i64()), resets_at }
+}
+
+priv fn has_window(w: std.json.Value) -> bool {
+    ["used_percent", "limit_window_seconds", "reset_after_seconds", "reset_at"].to_vec().any({ k => real_at(w, k) is .Some(_) })
+}
+
+/// Full but still served reads as a warning.
+priv fn codex_status(part: Option<f64>, is_served: bool) -> str {
+    let s = usage_status(part)
+    if s == "exhausted" && is_served { "warning" } else { s }
+}
+
+/// The main meter (`slug` empty) or an extra one such as Spark.
+priv struct Meter { slug: str = "", name: str = "", model: str = "", account: str = "", is_served: bool = false }
+
+priv fn codex_limits(rate: std.json.Value, m: Meter, now: i64, mut out: Vec<UsageLimit>) {
+    for name in ["primary", "secondary"] {
+        let w = dig(rate, "${name}_window")
+        if !has_window(w) { continue }
+        let window = codex_window(w, name, now)
+        let amount = match real_at(w, "used_percent") { .Some(p) => percent_amount(p), .None => UsageAmount { unit: "percent" } }
+        let status = codex_status(amount.used_fraction, m.is_served)
+        let is_main = m.slug.is_empty()
+        out.push(UsageLimit {
+            id: if is_main { "$CODEX:$name" } else { "$CODEX:${m.slug}:$name" },
+            label: if is_main { window.label.clone() } else { "${window.label} (${m.name})" },
+            scope: usage_scope(CODEX, [("accountId", m.account.clone()), ("tier", m.slug.clone()), ("modelId", m.model.clone()), ("windowId", window.id.clone())], true),
+            window: .Some(window), amount, status: .Some(status),
+        })
+    }
+}
+
+priv fn extra_slug(limit: str, feature: str) -> str {
+    let both = std.text.ascii_lower_str("$limit $feature")
+    if both.contains("spark") || both.contains("bengalfox") { return "spark" }
+    let source = std.text.ascii_lower_str(if !feature.is_empty() { feature } else if !limit.is_empty() { limit } else { "extra" })
+    if source.starts_with("codex-") || source.starts_with("codex_") { source = source[6..source.len()].clone() }
+    let slug = omp.util.slugify(source)
+    if slug.is_empty() { "extra" } else { slug }
+}
+
+priv fn title_of(slug: str) -> str {
+    let words: Vec<str> = []
+    for w in slug.split("-") { words.push(if w.is_empty() { "" } else { "${w[0..1].upper()}${w[1..w.len()]}" }) }
+    std.text.join(words, " ")
+}
+
+/// A limit in credits that an administrator set for this person.
+priv struct SpendCap { amount: UsageAmount, reached: Option<bool>, resets_at: Option<i64> }
+
+priv fn spend_cap(payload: std.json.Value, now: i64) -> Option<SpendCap> {
+    let cap = dig(payload, "spend_control.individual_limit")
+    let used = real_at(cap, "used")
+    let limit = real_at(cap, "limit")
+    let left = real_at(cap, "remaining")
+    let part: Option<f64> = .None
+    match (used, limit) { (.Some(u), .Some(l)) if l > 0.0 => part = .Some(u / l), _ => {} }
+    if part is .None && real_at(cap, "used_percent") is .Some(p) { part = .Some(p / 100.0) }
+    if part is .None && left is .Some(l) && l <= 0.0 { part = .Some(1.0) }
+    if used is .None && limit is .None && left is .None && part is .None { return .None }
+    if part is .Some(p) { part = .Some(at_most(at_least(p, 0.0), 1.0)) }
+    let window = codex_window(cap, "spend-cap", now)
+    .Some(SpendCap { amount: counted(used, limit, left, part, "credits"), reached: omp.core.flag_at(dig(payload, "spend_control"), "reached"), resets_at: window.resets_at })
+}
+
+priv fn is_decimal(s: str) -> bool {
+    let body = if s.starts_with("-") { s[1..s.len()].clone() } else { s.clone() }
+    let parts = body.split(".")
+    parts.len() <= 2 && parts.all({ p => !p.is_empty() && std.bytes.of_str(p).all({ c => c >= 48 && c <= 57 }) })
+}
+
+/// The balance, and whether credits pay for requests beyond the plan.
+priv fn codex_credits(payload: std.json.Value, rate: std.json.Value, cap: Option<SpendCap>) -> (std.json.Value, bool) {
+    let block = dig(payload, "credits")
+    if !(block is .Object { .. }) { return (.Null, false) }
+    let has_plan = rate is .Object { .. }
+    let v = verdict_of(rate)
+    let has_credits = omp.core.flag_at(block, "has_credits")
+    let unlimited = omp.core.flag_at(block, "unlimited")
+    let over = omp.core.flag_at(block, "overage_limit_reached")
+    let capped = omp.core.flag_at(dig(payload, "spend_control"), "reached")
+    if capped is .None && cap is .Some(c) && (c.amount.used_fraction ?? 0.0) >= 1.0 { capped = .Some(true) }
+    let included = v.allowed
+    if included is .None && v.reached == .Some(true) { included = .Some(false) }
+    let pays = v.reached == .Some(true) && (unlimited == .Some(true) || has_credits == .Some(true)) && over != .Some(true) && capped != .Some(true)
+    let funding = if pays { "credits" }
+        else if !has_plan { if capped == .Some(true) { "blocked" } else if cap is .Some(_) && capped == .Some(false) { "credits" } else { "unknown" } }
+        else if v.allowed == .Some(true) && v.reached != .Some(true) { "included" }
+        else if v.allowed == .Some(false) || v.reached == .Some(true) { "blocked" } else { "unknown" }
+    let o = omp.core.Obj.new()
+    let balance = scalar(dig(block, "balance"))
+    if is_decimal(balance) { o.text("balance", balance) } else { o.null("balance") }
+    o.text("unit", "credits")
+    let flags: Vec<(str, Option<bool>)> = [("hasCredits", has_credits), ("unlimited", unlimited), ("overageLimitReached", over), ("spendCapReached", capped), ("includedUsageAllowed", included)]
+    for (k, f) in flags { if f is .Some(b) { o.flag(k, b) } }
+    o.text("funding", funding)
+    (omp.core.Obj.done(move o), pays)
+}
+
+/// Reads the answer of `wham/usage`. `account` and `email` come from the login.
+priv fn codex_report(payload: std.json.Value, account: str, email: str, now: i64) -> UsageReport {
+    let rate = dig(payload, "rate_limit")
+    let cap = spend_cap(payload, now)
+    let (credits, pays) = codex_credits(payload, rate, cap)
+    let v = verdict_of(rate)
+    if !(rate is .Object { .. }) && cap is .Some(c) && c.reached is .Some(r) { v = Verdict { allowed: .Some(!r), reached: .Some(r) } }
+    let is_served = pays && v.reached == .Some(true) || v.allowed == .Some(true) && v.reached == .Some(false)
+    if pays { v = Verdict { allowed: .Some(true), reached: .Some(false) } }
+    let limits: Vec<UsageLimit> = []
+    codex_limits(rate, Meter { is_served }, now, mut limits)
+    let meters = omp.core.Obj.new()
+    meters.put("chat", v.to_json())
+    for extra in omp.core.items_at(payload, "additional_rate_limits") {
+        let limit = omp.core.text_or(extra, "limit_name", "")
+        let feature = omp.core.text_or(extra, "metered_feature", "")
+        let own = dig(extra, "rate_limit")
+        if !(own is .Object { .. }) { continue }
+        let slug = extra_slug(limit, feature)
+        let said = verdict_of(own)
+        meters.put(slug, said.to_json())
+        let name = if slug == "spark" { "Spark" } else if !limit.is_empty() { limit.clone() } else { title_of(slug) }
+        let model = if limit.is_empty() { feature } else { limit }
+        codex_limits(own, Meter { slug, name, model, account: account.clone(), is_served: said.allowed == .Some(true) && said.reached == .Some(false) }, now, mut limits)
+    }
+    if cap is .Some(c) {
+        let status = match c.reached { .Some(true) => "exhausted", .Some(false) => codex_status(c.amount.used_fraction, true), .None => usage_status(c.amount.used_fraction) }
+        limits.push(UsageLimit {
+            id: "$CODEX:spend-cap", label: "Spend cap", scope: usage_scope(CODEX, [("accountId", account.clone()), ("tier", "credits"), ("windowId", "spend-cap")], true),
+            window: .Some(UsageWindow { id: "spend-cap", label: "Spend cap", resets_at: c.resets_at }), amount: c.amount.clone(), status: .Some(status),
+        })
+    }
+    let meta = omp.core.Obj.new()
+    meta.text_opt("planType", omp.core.text_at(payload, "plan_type"))
+    omp.core.each_field(v.to_json()) { k, x => meta.put(k, x.clone()) }
+    if !email.is_empty() { meta.text("email", email) }
+    if !account.is_empty() { meta.text("accountId", account) }
+    meta.put("meterStates", omp.core.Obj.done(move meters))
+    UsageReport { provider: CODEX, fetched_at: now, limits, credits, metadata: omp.core.Obj.done(move meta) }
+}
+
+/// Whether the account is in the program for security work. Any other answer counts as no.
+priv fn has_daybreak(base: str, headers: Vec<(str, str)>) -> bool needs { http.Client } {
+    let .Ok(a) = try call(.Get, "$base/accounts/verified_access", headers, .None, PROBE_MS) else { return false }
+    is_good(a) && omp.core.items_at(a.body, "programs").any({ p =>
+        omp.core.text_at(p, "program") == .Some("cyber") && (omp.core.text_at(p, "state") != .Some("inactive") || !omp.core.items_at(p, "grants").is_empty())
+    })
+}
+
+priv fn codex_usage(p: Probe) -> Found needs { http.Client, std.sys.Clock } {
+    let token = p.login.access()
+    let now = now_ms().to_i64()
+    if p.login.kind == .Key || token.is_empty() || p.login.expires() > 0 && p.login.expires() <= now { return Found {} }
+    let claims = jwt_claims(token)
+    let account = trimmed(p.login.text("accountId"))
+    if account.is_empty() { account = claim_in(claims, "https://api.openai.com/auth", "chatgpt_account_id") }
+    let email = trimmed(p.login.text("email"))
+    if email.is_empty() { email = claim_in(claims, "https://api.openai.com/profile", "email") }
+    let base = codex_base(p.base_url)
+    let headers = codex_headers(token, account)
+    let daybreak = has_daybreak(base, headers)
+    let .Ok(a) = try call(.Get, "$base/wham/usage", headers, .None, PROBE_MS) else { return Found {} }
+    if !is_good(a) { return refused(a) }
+    if a.body is .Null { return Found {} }
+    let r = codex_report(a.body, account, std.text.ascii_lower_str(email), now)
+    if real_at(a.body, "rate_limit_reset_credits.available_count") is .Some(n) { r.reset_credits = codex_saved_resets(base, headers, std.num.max(n.to_i64(), 0)) }
+    if daybreak { r.metadata = with_fields(r.metadata, [("daybreak", .Bool(true))]) }
+    Found { report: .Some(r) }
+}
+
+/// How many saved resets there are and, if any, when they end.
+priv fn codex_saved_resets(base: str, headers: Vec<(str, str)>, count: i64) -> std.json.Value needs { http.Client } {
+    let o = omp.core.Obj.new()
+    let details: Vec<std.json.Value> = []
+    let n = count
+    if n > 0 && codex_resets(base, headers) is .Some(list) {
+        n = list.count
+        for c in list.credits { if c.is_available() { details.push(metadata_of([("grantedAt", c.granted_at.clone()), ("expiresAt", c.expires_at.clone()), ("status", c.status.clone())])) } }
+    }
+    o.int("availableCount", n)
+    if !details.is_empty() { o.list("credits", move details) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn header_number(headers: http.ClientHeaders, name: str) -> Option<f64> { real(.Str(headers.get(name) ?? "")) }
+
+/// Limits that came with the headers of a model answer. `is_ok` says that the request went through.
+priv fn codex_header_report(headers: http.ClientHeaders, is_ok: bool, now: i64) -> Option<UsageReport> {
+    let rate = omp.core.Obj.new()
+    for name in ["primary", "secondary"] {
+        let .Some(used) = header_number(headers, "x-codex-$name-used-percent") else { continue }
+        let w = omp.core.Obj.new()
+        w.put("used_percent", json_number(used))
+        if header_number(headers, "x-codex-$name-window-minutes") is .Some(m) { w.put("limit_window_seconds", json_number(m * 60.0)) }
+        if header_number(headers, "x-codex-$name-reset-at") is .Some(at) { w.put("reset_at", json_number(at)) }
+        rate.put("${name}_window", omp.core.Obj.done(move w))
+    }
+    let limits: Vec<UsageLimit> = []
+    codex_limits(omp.core.Obj.done(move rate), Meter { is_served: is_ok }, now, mut limits)
+    if limits.is_empty() { return .None }
+    .Some(UsageReport { provider: CODEX, fetched_at: now, limits, metadata: metadata_of([("source", "ratelimit-headers")]) })
+}
+
+// Saved resets
+
+priv struct CodexReset { id: str, status: str, granted_at: str, expires_at: str, title: str }
+priv struct CodexResets { credits: Vec<CodexReset>, count: i64 }
+
+priv fn CodexReset.is_available(c: CodexReset) -> bool { c.status.is_empty() || c.status == "available" }
+
+priv fn codex_resets(base: str, headers: Vec<(str, str)>) -> Option<CodexResets> needs { http.Client } {
+    let .Ok(a) = try call(.Get, "$base/wham/rate-limit-reset-credits", headers, .None, PROBE_MS) else { return .None }
+    if !is_good(a) || !(a.body is .Object { .. }) { return .None }
+    let credits: Vec<CodexReset> = []
+    for c in omp.core.items_at(a.body, "credits") {
+        let id = omp.core.text_or(c, "id", "")
+        if id.is_empty() { continue }
+        credits.push(CodexReset { id, status: omp.core.text_or(c, "status", ""), granted_at: omp.core.text_or(c, "granted_at", ""), expires_at: omp.core.text_or(c, "expires_at", ""), title: omp.core.text_or(c, "title", "") })
+    }
+    let count = match real_at(a.body, "available_count") { .Some(n) => std.num.max(n.to_i64(), 0), .None => credits.filter({ c => c.is_available() }).len().to_i64() }
+    .Some(CodexResets { credits, count })
+}
+
+/// The saved reset that ends first, then one without an end, then whatever there is: the server says what is wrong with it.
+priv fn soonest_reset(credits: Vec<CodexReset>) -> Option<CodexReset> {
+    let best: Option<(i64, CodexReset)> = .None
+    let undated: Option<CodexReset> = .None
+    for c in credits {
+        if !c.is_available() { continue }
+        match end_of(c.expires_at) {
+            .Some(at) => if best is .None || best is .Some(b) && at < b.0 { best = .Some((at, c.clone())) },
+            .None => if undated is .None { undated = .Some(c.clone()) },
+        }
+    }
+    match best { .Some(b) => .Some(b.1.clone()), .None => if undated is .Some(_) { undated } else if credits.is_empty() { .None } else { .Some(credits[0].clone()) } }
+}
+
+/// The end as a time; also takes a date alone.
+priv fn end_of(text: str) -> Option<i64> { if text.len() == 10 { iso_ms("${text}T00:00:00Z") } else { iso_ms(text) } }
+
+/// What came of spending a saved reset. `code` is `reset` when it worked.
+pub struct ResetResult { pub code: str, pub status: u64 = 0, pub cleared: Option<Vec<str>> = .None, pub reason: str = "" }
+pub fn ResetResult.is_done(r: ResetResult) -> bool { r.code == "reset" }
+
+/// Spends the saved reset `id`. The same `request_id` never spends a second one. This cannot be undone.
+priv fn spend_codex_reset(base: str, headers: Vec<(str, str)>, id: str, request_id: str, account: str) -> ResetResult needs { http.Client } {
+    let o = omp.core.Obj.new()
+    o.text("credit_id", id)
+    o.text("redeem_request_id", request_id)
+    if !account.is_empty() { o.text("account_id", account) }
+    let .Ok(a) = try call(.Post, "$base/wham/rate-limit-reset-credits/consume", headers, .Json { value: omp.core.Obj.done(move o) }, 25_000) else {
+        return ResetResult { code: "network_error" }
+    }
+    let said = omp.core.text_or(a.body, "code", "")
+    ResetResult { code: if !said.is_empty() { said } else if is_good(a) { "reset" } else { "http_${a.status}" }, status: a.status }
+}
