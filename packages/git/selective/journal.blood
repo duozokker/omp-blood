@@ -1,0 +1,285 @@
+/// Which agent changed which file: `changes.jsonl` beside the artifacts of a session, which the agents of one tree share.
+///
+/// A file is kept whole once, as it was before its first write on record (`blobs/`). Each later record holds the lines that changed
+/// against what the record before it left, so [[omp.git.selective.replay]] can play the chain again. What other programs change is
+/// on no record: it shows as the difference between two writes.
+namespace omp.git.selective
+
+priv const JOURNAL: str = "changes.jsonl"
+priv const BLOBS: str = "blobs"
+/// A longer text is not kept, and the history of its file stops there.
+priv const KEPT_TEXT: u64 = 8_388_608
+/// Changed lines longer than this as JSON go to a blob.
+priv const INLINE: u64 = 4096
+/// A write that changes more lines counts as one replaced block.
+priv const MAX_EDITS: u64 = 1024
+/// How much text of the latest contents stays in memory.
+priv const TIPS: u64 = 33_554_432
+priv const BLOB_LIMIT: u64 = 268_435_456
+
+/// One write of a file. A text of `.None` is a file that is not there.
+pub struct FileWrite { pub path: str, pub before: Option<str>, pub after: Option<str> }
+
+/// Who wrote, and with which tool.
+pub struct Writer { pub agent: str, pub parent: Option<str> = .None, pub tool: str = "" }
+
+/// A line of the journal.
+pub struct Change {
+    pub at: i64
+    pub agent: str
+    pub parent: Option<str>
+    pub path: str
+    pub sum: Option<str>
+    priv raw: std.json.Value
+}
+
+/// A write with the whole content around it.
+pub struct Recorded {
+    pub agent: str
+    pub before: Option<str>
+    pub after: Option<str>
+    /// The replay started at this write: it left what HEAD holds.
+    pub settled: bool = false
+}
+
+/// `removed` lines from `start` on gave way to `lines`.
+@derive(Eq)
+priv struct Edit { start: u64, removed: u64, lines: Vec<str> }
+
+/// What the latest record of each file left, the longest unwritten first.
+priv struct Tips { order: Vec<str> = [], texts: Map<str, Option<str>>, size: u64 = 0 }
+
+priv fn no_tips() -> std.sync.Mutex<Tips> { std.sync.Mutex.new(Tips { texts: Map.new() }) }
+priv fn length_of(text: Option<str>) -> u64 { match text { .Some(t) => t.len(), .None => 0 } }
+
+/// Takes a file's tip out. The outer `.None` says that there is none.
+priv fn Tips.take(mut t: Tips, key: str) -> Option<Option<str>> {
+    let text: Option<str> = t.texts.remove(key) ?? return .None
+    t.size -= length_of(text)
+    t.order = t.order.filter({ k => k != key })
+    .Some(text)
+}
+
+priv fn Tips.put(mut t: Tips, key: str, text: Option<str>) {
+    let _ = t.take(key)
+    t.texts.insert(key.clone(), text.clone())
+    t.order.push(key.clone())
+    t.size += length_of(text)
+    while t.size > TIPS && !t.order.is_empty() {
+        let oldest = t.order[0].clone()
+        let _ = t.take(oldest)
+    }
+}
+
+/// Writes the journal. Provide `Changes.Live` once, around the whole program.
+pub shareable service Changes {
+    /// Puts a write on record in the journal of the folder `dir`. What cannot be kept is left out: a full disk must not fail an edit.
+    fn record(dir: str, who: Writer, write: FileWrite);
+}
+
+pub layer Changes.None: Changes { fn record(_dir: str, _who: Writer, _write: FileWrite) {} }
+
+pub layer Changes.Live: Changes needs { std.sys.Fs, std.sys.Clock } {
+    let tips: std.sync.Mutex<Tips> = no_tips()
+    fn record(dir: str, who: Writer, write: FileWrite) {
+        if dir.is_empty() || write.before == write.after { return }
+        let key = "$dir\0${write.path}"
+        let tip: Option<Option<str>> = .None
+        tips.with { mut t => tip = t.take(key) }
+        // The tip comes back once its record stands: the next one then starts from a base and not from lines nobody can replay.
+        if (try append_change(dir, who, write, tip)) is .Ok(true) { tips.with { mut t => t.put(key, write.after) } }
+    }
+}
+
+priv fn base36(n: u64) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    let rest = n
+    while true {
+        let d = rest % 36
+        out = "${digits[d..d + 1]}$out"
+        rest = rest / 36
+        if rest == 0 { break }
+    }
+    out
+}
+
+priv fn hash_of(text: str) -> str { base36(omp.util.bun_hash(std.bytes.of_str(text).view_of())) }
+priv fn sum_of(text: Option<str>) -> str { match text { .Some(t) => hash_of(t), .None => "-" } }
+
+/// Binary and very long texts are not kept; a draft takes such files whole anyway.
+priv fn is_kept(text: Option<str>) -> bool { match text { .Some(t) => t.len() <= KEPT_TEXT && !t.contains("\0"), .None => true } }
+
+/// Appends the record and answers whether the contents are kept with it.
+priv fn append_change(dir: str, who: Writer, w: FileWrite, tip: Option<Option<str>>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, BLOBS))?
+    let o = omp.core.Obj.new()
+    o.text("type", "change")
+    o.int("at", std.sys.Clock.wall().ns / 1_000_000)
+    o.text("agent", who.agent)
+    o.text_opt("parent", who.parent)
+    o.text("tool", who.tool)
+    o.text("path", w.path)
+    let kept = is_kept(w.before) && is_kept(w.after)
+    if kept {
+        let before = to_lines(w.before)
+        match tip {
+            .None => match w.before { .Some(t) => o.text("base", keep_blob(dir, t)?), .None => o.null("base") },
+            .Some(last) => if last != w.before { o.put("gap", stored(dir, line_edits(to_lines(last), before))?) },
+        }
+        o.put("edit", stored(dir, line_edits(before, to_lines(w.after)))?)
+        o.text("sum", sum_of(w.after))
+    }
+    let fd = std.sys.Fs.open(std.path.join(dir, JOURNAL), .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("${omp.core.Obj.encode(move o)}\n").view_of())?
+    kept
+}
+
+/// Keeps a text under a name made from it and answers the name.
+priv fn keep_blob(dir: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = "${base36(text.len())}-${hash_of(text)}"
+    let path = std.path.join(std.path.join(dir, BLOBS), key)
+    if std.sys.Fs.exists(path) ?? false { return key }
+    let packed = std.compress.gzip.compress(std.bytes.of_str(text).view_of())
+    std.sys.Fs.write(path, packed)?
+    key
+}
+
+priv fn blob(dir: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    if key.contains("/") { return .None }
+    let packed = (try std.sys.Fs.read(std.path.join(std.path.join(dir, BLOBS), key))).ok() ?? return .None
+    let bytes = (try std.compress.gzip.decompress(packed.view_of(), BLOB_LIMIT)).ok() ?? return .None
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn line_edits(from: Vec<str>, to: Vec<str>) -> Vec<Edit> {
+    let shorter = std.num.min(from.len(), to.len())
+    let head: u64 = 0
+    while head < shorter && from[head] == to[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < shorter - head && from[from.len() - 1 - tail] == to[to.len() - 1 - tail] { tail += 1 }
+    let a = from[head..from.len() - tail].to_vec()
+    let b = to[head..to.len() - tail].to_vec()
+    let regions = changed_regions(a, b)
+    let changed: u64 = 0
+    for r in regions { changed += r.i2 - r.i1 + r.j2 - r.j1 }
+    if changed > MAX_EDITS { regions = [Region { i1: 0, i2: a.len(), j1: 0, j2: b.len() }] }
+    [Edit { start: head + r.i1, removed: r.i2 - r.i1, lines: b[r.j1..r.j2].to_vec() } for r in regions]
+}
+
+priv fn stored(dir: str, edits: Vec<Edit>) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<std.json.Value> = []
+    for e in edits {
+        let one: Vec<std.json.Value> = [std.json.Value.from_u64(e.start), std.json.Value.from_u64(e.removed), omp.core.list(omp.core.texts(e.lines))]
+        all.push(omp.core.list(move one))
+    }
+    let v = omp.core.list(move all)
+    let text = v.encode()
+    if text.len() > INLINE { .Str(keep_blob(dir, text)?) } else { v }
+}
+
+priv fn edits_of(dir: str, v: std.json.Value) -> Option<Vec<Edit>> needs { std.sys.Fs } {
+    if v is .Str(key) {
+        let text = blob(dir, key) ?? return .None
+        let inner = (try std.json.Value.parse(text)).ok() ?? return .None
+        return if inner is .Str(_) { .None } else { edits_of(dir, inner) }
+    }
+    let .List(items) = v else { return .None }
+    let out: Vec<Edit> = []
+    for i in 0..items.len() {
+        let .List(f) = items[i].clone() else { return .None }
+        if f.len() != 3 { return .None }
+        let .List(texts) = f[2] else { return .None }
+        let lines: Vec<str> = []
+        for k in 0..texts.len() { lines.push(texts[k].as_str() ?? return .None) }
+        out.push(Edit { start: f[0].as_u64() ?? return .None, removed: f[1].as_u64() ?? return .None, lines })
+    }
+    .Some(out)
+}
+
+priv fn edited(lines: Vec<str>, edits: Vec<Edit>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for e in edits {
+        if e.start < at || e.start + e.removed > lines.len() { return .None }
+        out.append_cloned(lines[at..e.start].to_vec())
+        out.append_cloned(e.lines)
+        at = e.start + e.removed
+    }
+    out.append_cloned(lines[at..lines.len()].to_vec())
+    .Some(out)
+}
+
+/// All records, the oldest first. Torn lines are left out.
+pub fn read_changes(dir: str) -> Vec<Change> needs { std.sys.Fs } {
+    if dir.is_empty() { return [] }
+    let bytes = (try std.sys.Fs.read(std.path.join(dir, JOURNAL))).ok() ?? return []
+    let out: Vec<Change> = []
+    for line in std.text.from_utf8_lossy(bytes.view_of()).lines() {
+        let v = (try std.json.Value.parse(line)).ok() ?? continue
+        if omp.core.text_or(v, "type", "") != "change" { continue }
+        out.push(Change {
+            at: omp.core.uint_at(v, "at").map({ move n => n.to_i64() }) ?? 0, agent: omp.core.text_or(v, "agent", "Main"), parent: omp.core.text_at(v, "parent")
+            path: omp.core.text_or(v, "path", ""), sum: omp.core.text_at(v, "sum"), raw: v
+        })
+    }
+    out
+}
+
+/// The last write that left `text`.
+priv fn last_leaving(changes: Vec<Change>, text: Option<str>) -> Option<u64> {
+    let sum = sum_of(text)
+    for n in 0..changes.len() {
+        let i = changes.len() - 1 - n
+        if changes[i].sum is .Some(s) && s == sum { return .Some(i) }
+    }
+    .None
+}
+
+/// What the file held before a write; the outer `.None` says that nobody can tell.
+priv fn content_before(dir: str, c: Change, tip: Option<Vec<str>>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if omp.core.at(c.raw, "base") is .Some(base) {
+        if base is .Str(key) { return .Some(to_lines(.Some(blob(dir, key) ?? return .None))) }
+        return .Some([])
+    }
+    let lines = tip ?? return .None
+    let gap = omp.core.at(c.raw, "gap") ?? return .Some(lines)
+    edited(lines, edits_of(dir, gap) ?? return .None)
+}
+
+/// Plays the records of one file, the oldest first, and answers the content around each write; none when nothing can be played.
+///
+/// `settled` is what HEAD holds (the inner `.None`: no such file). The writes up to the last one that left it are committed, so the
+/// replay starts there. HEAD's text may stand in the worktree with `\r\n`. A record that does not fit drops what came before it.
+pub fn replay(dir: str, changes: Vec<Change>, settled: Option<Option<str>>) -> Vec<Recorded> needs { std.sys.Fs } {
+    let writes: Vec<Recorded> = []
+    let tip: Option<Vec<str>> = .None
+    let first: u64 = 0
+    if settled is .Some(head) {
+        let text: Option<str> = head.clone()
+        let last = last_leaving(changes, text)
+        if last is .None && text is .Some(t) && t.contains("\n") && !t.contains("\r\n") {
+            text = .Some(t.replace("\n", "\r\n"))
+            last = last_leaving(changes, text)
+        }
+        if last is .Some(i) {
+            tip = .Some(to_lines(text))
+            writes.push(Recorded { agent: changes[i].agent.clone(), before: text.clone(), after: text.clone(), settled: true })
+            first = i + 1
+        }
+    }
+    for i in first..changes.len() {
+        let c = changes[i].clone()
+        let before = content_before(dir, c, tip)
+        tip = .None
+        if before is .Some(lines) && omp.core.at(c.raw, "edit") is .Some(edit) && edits_of(dir, edit) is .Some(edits) { tip = edited(lines, edits) }
+        if before is .Some(lines) && tip is .Some(now) && c.sum == .Some(sum_of(from_lines(now))) {
+            writes.push(Recorded { agent: c.agent.clone(), before: from_lines(lines), after: from_lines(now) })
+        } else {
+            writes = []
+            tip = .None
+        }
+    }
+    writes
+}
