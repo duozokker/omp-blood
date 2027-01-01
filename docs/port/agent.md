@@ -296,7 +296,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-214 (P2) Standalone lowercase prose words in a typed prompt add a hidden user-attributed `<id>-notice` before it: `ultrathink`, `chillax`, `orchestrate` (needs `task` tool), `workflowz` (needs `task`+`eval`), `jevify` (needs `eval`). packages/coding-agent/src/modes/magic-keywords.ts:87
 - [x] AGENT-215 (P2) A keyword does not match inside paths, identifiers, `::x`, `x(`, `x.ext`, or code/non-prose spans; synthetic turns never trigger. packages/coding-agent/src/session/magic-keywords.ts:5
 - [x] AGENT-216 (P2) Each keyword has a `magicKeywords.<id>` toggle under `magicKeywords.enabled` (true). packages/coding-agent/src/modes/settings.ts:1918
-- [ ] AGENT-217 (P2) `ultrathink` raises auto thinking to the maximum; `chillax` drops to the lowest effort for the turn (even mid-turn on models with per-message effort). packages/coding-agent/src/session/agent-session.ts:12885
+- [x] AGENT-217 (P2) `ultrathink` raises auto thinking to the maximum; `chillax` drops to the lowest effort for the turn (even mid-turn on models with per-message effort). packages/coding-agent/src/session/agent-session.ts:12885
 
 ### Cost gate
 
@@ -309,7 +309,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-221 (P2) A run that stops with pending/in-progress todos gets a developer `<system-reminder>You stopped with N incomplete todo item(s): … (Reminder i/max)` and continues (`todo.reminders` true, `remindersMax` 3). packages/coding-agent/src/session/todo-tracker.ts:198
 - [ ] AGENT-222 (P2) No reminder if the answer asks the user a question, background jobs will wake the run, a forced tool choice served the turn, or the previous reminder is still unanswered. packages/coding-agent/src/session/todo-tracker.ts:244
 - [x] AGENT-223 (P2) Mid-run nudge after 12 mutating tool calls without a todo update (max 2 per cycle; `todo.midRunNudges` off/capped/backoff). packages/coding-agent/src/session/todo-tracker.ts:24
-- [ ] AGENT-224 (P3) `todo.eager`/`task.eager` `preferred`/`always`: on the first prompt not ending in `?`/`!` add an eager reminder (`always` forces the todo tool); re-added after compaction. packages/coding-agent/src/session/todo-tracker.ts:136
+- [x] AGENT-224 (P3) `todo.eager`/`task.eager` `preferred`/`always`: on the first prompt not ending in `?`/`!` add an eager reminder (`always` forces the todo tool); re-added after compaction. packages/coding-agent/src/session/todo-tracker.ts:136
 
 ### Model selection and thinking
 
