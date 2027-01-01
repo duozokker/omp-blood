@@ -409,20 +409,20 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### CLI: login and auth
 
-- [ ] AUTH-296 (P1) `omp login [provider]` picks from a numbered list (`Select a provider:`, `Enter number (1-N):`, `Invalid selection: x`); unknown id errors `Unknown OAuth provider '<id>'. Run \`omp login\` to pick one.` packages/coding-agent/src/cli/login-cli.ts:1
-- [ ] AUTH-297 (P1) Login prints `Open this URL in your browser:`, the URL, an optional `Local shortcut (this machine only):` and instructions, and opens the browser packages/coding-agent/src/cli/oauth-terminal.ts:1
-- [ ] AUTH-298 (P1) Paste-code providers also accept `Paste the address from your browser (or the code it shows):` while the callback server waits packages/coding-agent/src/cli/oauth-terminal.ts:1
+- [x] AUTH-296 (P1) `omp login [provider]` picks from a numbered list (`Select a provider:`, `Enter number (1-N):`, `Invalid selection: x`); unknown id errors `Unknown OAuth provider '<id>'. Run \`omp login\` to pick one.` packages/coding-agent/src/cli/login-cli.ts:1
+- [x] AUTH-297 (P1) Login prints `Open this URL in your browser:`, the URL, an optional `Local shortcut (this machine only):` and instructions, and opens the browser packages/coding-agent/src/cli/oauth-terminal.ts:1
+- [x] AUTH-298 (P1) Paste-code providers also accept `Paste the address from your browser (or the code it shows):` while the callback server waits packages/coding-agent/src/cli/oauth-terminal.ts:1
 - [ ] AUTH-299 (P1) Escape, Ctrl+C, SIGINT or closed stdin cancels with `Login cancelled` (`Login cancelled: stdin closed`); failures print `Login failed: …` and exit 1 packages/coding-agent/src/cli/oauth-terminal.ts:1
-- [ ] AUTH-300 (P1) Success prints `Logged in to <name> as <email> (<org>)`, follow-up warnings (`<name> is off: the sign-in did not grant it. Run … to turn it on.`), `Manage omp's access: <url>`, `Credentials saved to <store>` and refreshes that provider's models; nothing stored prints `No credentials were stored for <name>.` packages/coding-agent/src/cli/login-cli.ts:1
+- [x] AUTH-300 (P1) Success prints `Logged in to <name> as <email> (<org>)`, follow-up warnings (`<name> is off: the sign-in did not grant it. Run … to turn it on.`), `Manage omp's access: <url>`, `Credentials saved to <store>` and refreshes that provider's models; nothing stored prints `No credentials were stored for <name>.` packages/coding-agent/src/cli/login-cli.ts:1
 - [ ] AUTH-301 (P1) TUI /login [provider] opens the provider selector or logs in; a non-provider argument is fed to the pending flow as pasted redirect URL (`OAuth callback received; completing login…`, else `No OAuth login is waiting for a manual callback.`) packages/coding-agent/src/slash-commands/builtin-session.ts:829
 - [ ] AUTH-302 (P1) TUI /logout [provider] opens the account selector for removal; unknown provider warns `Unknown OAuth provider: <id>` packages/coding-agent/src/slash-commands/builtin-session.ts:858
 - [ ] AUTH-303 (P1) /usage (and `/usage show`) shows provider usage and limits; ACP gets the same as text packages/coding-agent/src/slash-commands/builtin-session.ts:588
-- [ ] AUTH-304 (P2) `omp auth export` prints {version:1, credentials} with all active secrets to stdout and warns on stderr about OAuth refresh tokens packages/coding-agent/src/commands/auth.ts:250
-- [ ] AUTH-305 (P2) `omp auth import <file\|->` merges: OAuth replaces the same account, an API key replaces the provider's key, others kept; errors name the entry (`… is not valid JSON.`, wrong version, missing key, missing refresh token from a broker snapshot, unknown type) packages/coding-agent/src/commands/auth.ts:104
-- [ ] AUTH-306 (P2) `omp auth key [<key>\|-]` prints the agent.db master key or installs one and re-encrypts under it packages/coding-agent/src/commands/auth.ts:1
+- [x] AUTH-304 (P2) `omp auth export` prints {version:1, credentials} with all active secrets to stdout and warns on stderr about OAuth refresh tokens packages/coding-agent/src/commands/auth.ts:250
+- [x] AUTH-305 (P2) `omp auth import <file\|->` merges: OAuth replaces the same account, an API key replaces the provider's key, others kept; errors name the entry (`… is not valid JSON.`, wrong version, missing key, missing refresh token from a broker snapshot, unknown type) packages/coding-agent/src/commands/auth.ts:104
+- [x] AUTH-306 (P2) `omp auth key [<key>\|-]` prints the agent.db master key or installs one and re-encrypts under it packages/coding-agent/src/commands/auth.ts:1
 - [ ] AUTH-307 (P2) With a broker configured export/import refuse: `error: omp uses the auth broker at <url>; credentials live there, not in this machine's agent.db.` exit 1 packages/coding-agent/src/commands/auth.ts:240
 - [ ] AUTH-308 (P2) Bad arguments give usage errors: `Missing credential file. Usage: omp auth import <file\|->`, `Unexpected argument "x". Usage: …` packages/coding-agent/src/commands/auth.ts:232
-- [ ] AUTH-309 (P2) `omp token` prints the resolved access token or key for a provider packages/coding-agent/src/commands/token.ts:1
+- [x] AUTH-309 (P2) `omp token` prints the resolved access token or key for a provider packages/coding-agent/src/commands/token.ts:1
 - [ ] AUTH-310 (P2) /session pin [account] pins a stored OAuth account for this session's provider, /session unpin returns to automatic selection packages/coding-agent/src/slash-commands/builtin-session.ts:485
 - [ ] AUTH-311 (P2) /usage reset [provider/credential-id\|provider/active][:credit-id] spends a saved reset; claude, codex, omp and pass are provider aliases; unknown provider errors `Use anthropic, openai-codex or stencil.` packages/coding-agent/src/slash-commands/helpers/reset-usage.ts:41
 - [ ] AUTH-312 (P2) Reset refusals end `so nothing was spent.`: no matching account, unavailable, unknown credit id, Claude offering a different credit first (suggests the exact command), credit not usable packages/coding-agent/src/slash-commands/helpers/reset-usage.ts:150
@@ -462,8 +462,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### CLI: token
 
-- [ ] AUTH-337 (P2) `omp token <provider>` prints the resolved access token or key; --raw skips unpacking nested JSON credentials; --force-refresh refreshes first packages/coding-agent/src/commands/token.ts:66
-- [ ] AUTH-338 (P3) `omp token <p> --list` prints accounts as `N. email (org)` (else `credential #id`); --account N picks one, else `Invalid --account N. Provider \"p\" has K OAuth account(s) (1-K).`; none: `No OAuth accounts found for provider \"p\".` packages/coding-agent/src/commands/token.ts:92
+- [x] AUTH-337 (P2) `omp token <provider>` prints the resolved access token or key; --raw skips unpacking nested JSON credentials; --force-refresh refreshes first packages/coding-agent/src/commands/token.ts:66
+- [x] AUTH-338 (P3) `omp token <p> --list` prints accounts as `N. email (org)` (else `credential #id`); --account N picks one, else `Invalid --account N. Provider \"p\" has K OAuth account(s) (1-K).`; none: `No OAuth accounts found for provider \"p\".` packages/coding-agent/src/commands/token.ts:92
 - [ ] AUTH-339 (P3) `omp token` handles managed MCP OAuth ids and refuses ones of another profile (`Managed MCP credential … belongs to profile …`) packages/coding-agent/src/commands/token.ts:92
 
 ### Judgment (decision models)
