@@ -63,6 +63,10 @@ For everything that is not an unreaped child, the start time kept in omp's own s
 No record, no start time or a different one means no signal and a clear message. Ids 0, 1, the own process and its ancestors are refused, and a group is
 signalled only when its id is that proven process itself. Everywhere else the rule stays: signal only a process this code started and has not reaped.
 
+`o2ctl services add` takes any process of the user, as upstream does, except 0, omp itself and those above it. `list`, `status`, `logs` and `detach` work for all of
+them. `stop`, `proc://<name>/kill` and the end of the session signal only what this session's shell started, jobs and what they started included, after comparing
+the start time. For the others `stop` answers "not ported yet: stopping a process omp did not start", and they go on when the session ends.
+
 ## Ctrl+Z
 
 Ctrl+Z stops omp as upstream does: the terminal is handed back, then `SIGSTOP` goes to omp's own process group, and after `fg` the screen is drawn again.

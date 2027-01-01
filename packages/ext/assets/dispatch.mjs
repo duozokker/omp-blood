@@ -95,6 +95,7 @@ function joined(contexts) {
 
 async function toolCall(event, scope) {
 	const contexts = [];
+	const before = JSON.stringify(event.input);
 	let result;
 	let input;
 	let blocked;
@@ -114,8 +115,11 @@ async function toolCall(event, scope) {
 	if (blocked) return blocked;
 	if (scope.signal?.aborted) return { block: true, reason: "Tool execution was cancelled while an extension handler was pending" };
 	const additionalContext = joined(contexts);
+	// A handler may also write into the input it was shown.
+	const edited = input === undefined && JSON.stringify(event.input) !== before;
+	if (edited) input = event.input;
 	if (input === undefined && additionalContext === undefined) return result;
-	return { ...result, ...(input !== undefined && { input }), ...(additionalContext !== undefined && { additionalContext }) };
+	return { ...result, ...(input !== undefined && { input }), ...(edited && { edited }), ...(additionalContext !== undefined && { additionalContext }) };
 }
 
 async function finalToolCall(event, scope) {
