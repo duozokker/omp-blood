@@ -539,7 +539,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 - [x] CLI-387 (P1) Exit 0 is success; 1 is a runtime failure (provider error, failed command, unexpected error `Error: <message>`). packages/coding-agent/src/cli.ts:600
 - [x] CLI-388 (P1) Exit 2 is a usage error: unknown or invalid flag, bad command usage, or interactive mode without a TTY (`Error: interactive mode requires a terminal, but stdin is not a TTY.` plus `Pass a prompt (`omp -p "…"`), pipe one on stdin, or use `--mode rpc`.`). packages/coding-agent/src/main.ts:355
-- [ ] CLI-389 (P1) SIGINT runs cleanup and exits 130, SIGTERM exits 143 printing `[Stopped by SIGTERM]`, SIGHUP exits 129 printing `[Stopped by SIGHUP]`; long-running services (broker, gateway, daemon) exit 0 on SIGINT/SIGTERM. packages/utils/src/postmortem.ts:820
+- [ ] CLI-389 (P1) SIGINT runs cleanup and exits 130, SIGTERM exits 143 printing `[Stopped by SIGTERM]`, SIGHUP exits 129 printing `[Stopped by SIGHUP]`; long-running services (broker, daemon) exit 0 on SIGINT/SIGTERM; the auth-gateway ends in order with 130/143 (measured with 19.9.1). packages/utils/src/postmortem.ts:820
 - [ ] CLI-390 (P2) Print mode exits 3 when the cost cap stops the run; an `--output-schema` run that ends without a result exits 4. packages/coding-agent/src/modes/print-mode.ts:88
 - [ ] CLI-391 (P2) After a fatal error, SIGTERM or SIGHUP the program prints a ready-to-run resume command for the interrupted session. packages/utils/src/postmortem.ts:145
 - [ ] CLI-392 (P2) Uncaught errors and unhandled rejections run cleanup within a deadline, report `Fatal Error`/`Uncaught Exception` and exit 1; broken IPC pipes and already-closed sockets are ignored. packages/utils/src/postmortem.ts:750
