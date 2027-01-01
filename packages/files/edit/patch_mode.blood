@@ -1,0 +1,236 @@
+/// `patch` mode: each entry of `edits` creates, deletes or updates the one file of the call. `apply_patch` stages its sections the same way.
+namespace omp.files.edit
+
+/// What a section asks for.
+pub struct FileChange {
+    pub path: str
+    pub op: FileOp
+    pub rename: Option<str> = .None
+    pub diff: Option<str> = .None
+}
+
+/// How a section is applied: with Codex's rules (`apply_patch`) or with the tolerant ones of `patch`.
+@derive(Copy, Eq)
+pub enum Dialect { Json, Codex }
+
+priv fn change_of(path: str, e: Entry) -> FileChange fails { EditError } {
+    let op: FileOp = match e.op.clone() ?? "update" {
+        "create" => .Create,
+        "delete" => .Delete,
+        "update" => .Update,
+        other => fail apply_error("Invalid patch operation: $other"),
+    }
+    FileChange { path: path.clone(), op, rename: e.rename.clone(), diff: e.diff.clone() }
+}
+
+/// The diff of a change, which only a delete does without. `number` is given when the call has several entries.
+priv fn FileChange.body(c: FileChange, number: Option<u64>) -> str fails { EditError } {
+    if c.op == .Delete { return "" }
+    if c.diff is .Some(d) { return d.clone() }
+    let name = match number { .Some(n) => "entry $n for ${c.path}", .None => c.path.clone() }
+    if c.op == .Create { fail apply_error("Create operation requires diff (file content): $name has no diff. Set diff to the full file content. No file was changed.") }
+    if c.rename is .Some(to) {
+        fail apply_error("Update operation requires diff (hunks): $name carries rename=${std.json.Value.Str(to.clone()).encode()} but no diff. rename moves the file only together with diff hunks in the same entry; omit rename entirely for a plain in-place update. Put `diff` first in the entry, before `op`. No file was changed.")
+    }
+    fail apply_error("Update operation requires diff (hunks): $name has no diff. Add @@ hunks to the entry's diff, or use op=delete to remove the file. Put `diff` first in the entry, before `op`. No file was changed.")
+}
+
+/// Where a change moves its file.
+priv fn FileChange.destination(c: FileChange, from: Target, rules: Rules, drafts: Drafts) -> Option<Target> needs { std.sys.Fs } fails { EditError } {
+    let .Some(rename) = c.rename else { return .None }
+    let to = rules.resolve(rename)?
+    if real_path(to.path) == real_path(from.path) { fail apply_error("rename path is the same as source path") }
+    if drafts.exists(to) { fail apply_error("Cannot rename ${c.path} to $rename: destination already exists.") }
+    if c.op == .Update { .Some(to) } else { .None }
+}
+
+/// Text with `swaps`, which are in order and apart, in place.
+priv fn swapped(lines: Vec<str>, swaps: Vec<LineSwap>) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for s in swaps {
+        for i in at..s.at { out.push(lines[i].clone()) }
+        out.append_cloned(s.lines)
+        at = s.at + s.count
+    }
+    for i in at..lines.len() { out.push(lines[i].clone()) }
+    out
+}
+
+/// A text that ends with a line end keeps one, another gets none.
+priv fn ended_like(text: str, before: str) -> str {
+    if before.ends_with("\n") { return if text.ends_with("\n") { text.clone() } else { "$text\n" } }
+    let n = text.len()
+    while n > 0 && text.byte(n - 1) == '\n' { n -= 1 }
+    text[0..n].clone()
+}
+
+/// The one hunk that has no line around its change is looked up as text.
+priv fn replace_text_of(content: str, path: str, h: Hunk, rules: Rules) -> str fails { EditError } {
+    let wanted = std.text.join(h.old, "\n")
+    let found = find_match(content, wanted, rules.fuzzy, rules.threshold, [])
+    if found.hit is .None && rules.fuzzy && rules.threshold > SEQUENCE_THRESHOLD {
+        let relaxed = find_match(content, wanted, true, SEQUENCE_THRESHOLD, [])
+        if relaxed.hit.is_some() { found = move relaxed }
+    }
+    if found.occurrences > 1 {
+        let more = if found.occurrences > MAX_PLACES { " (showing first $MAX_PLACES of ${found.occurrences})" } else { "" }
+        fail apply_error("Found ${found.occurrences} occurrences in $path$more:\n\n${std.text.join(found.previews, "\n\n")}\n\nAdd more context lines to disambiguate.")
+    }
+    if (found.likely ?? 0) > 1 {
+        fail apply_error("Found ${found.likely ?? 0} high-confidence matches in $path. The text must be unique. Please provide more context to make it unique.")
+    }
+    let .Some(hit) = found.hit else {
+        if found.closest is .Some(c) { fail apply_error("Could not find a close enough match in $path. Closest match (${percent(c.confidence)}% similar) at line ${c.line}.") }
+        fail apply_error("Failed to find expected lines in $path:\n$wanted")
+    }
+    let new = adjust_indentation(wanted, hit.text, std.text.join(h.new, "\n"))
+    "${content[0..hit.start]}$new${after(content, hit.start + hit.text.len())}"
+}
+
+/// The text after an update, and what to tell the model.
+priv fn updated(content: str, path: str, diff: str, dialect: Dialect, rules: Rules) -> (str, Vec<str>) fails { EditError } {
+    let codex = dialect == .Codex
+    let hunks = parse_hunks(diff, if codex { .Some(path.clone()) } else { .None })?
+    if hunks.is_empty() { fail apply_error("Diff contains no hunks") }
+    let h = hunks[0]
+    if !codex && hunks.len() == 1 && h.context.is_none() && !h.has_context && !h.old.is_empty() && h.old_start.is_none() && !h.at_end {
+        return (ended_like(replace_text_of(content, path, h, rules)?, content), [])
+    }
+    let lines: Vec<str> = if codex && content.is_empty() { [] } else { content.split("\n") }
+    let ended = content.ends_with("\n")
+    if ended { lines.truncate(lines.len() - 1) }
+    let none: Vec<str> = []
+    let (swaps, warnings) = if codex { (place_codex_hunks(lines, path, hunks)?, none) } else { place_hunks(lines, path, hunks, rules.fuzzy)? }
+    let out = swapped(lines, swaps)
+    if codex && out.is_empty() { return ("", warnings) }
+    if ended { out.push("") }
+    (ended_like(std.text.join(out, "\n"), content), warnings)
+}
+
+/// The file of a call while its entries are applied in turn.
+priv struct Work {
+    target: Target
+    source: Option<Source> = .None
+    /// The text now; `.None` when there is no file.
+    text: Option<str> = .None
+    /// There is a file, but not one of text.
+    opaque: bool = false
+    op: FileOp = .Update
+    move_to: Option<Target> = .None
+    /// The text replaces the file, line ends and all.
+    fresh: bool = false
+    warnings: Vec<str> = []
+}
+
+/// Applies one entry. `number` is given when the call has several.
+priv fn Work.apply(mut w: Work, c: FileChange, number: Option<u64>, dialect: Dialect, rules: Rules, drafts: Drafts)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front } fails { EditError } {
+    let diff = c.body(number)?
+    if c.destination(w.target, rules, drafts)? is .Some(to) { w.move_to = .Some(to.clone()) }
+    if c.op == .Create {
+        w.text = .Some(create_content(diff))
+        w.fresh = true
+        w.opaque = false
+    } else {
+        if w.text is .None && !w.opaque { fail no_file(if number.is_some() { c.path.clone() } else { w.target.display.clone() }) }
+        if c.op == .Delete {
+            w.text = .None
+            w.opaque = false
+        } else if !(dialect == .Codex && c.rename.is_some() && is_blank(diff)) {
+            let (text, warnings) = updated(w.text.clone() ?? "", c.path, diff, dialect, rules)?
+            w.text = .Some(text.clone())
+            w.warnings.append_cloned(warnings)
+        }
+    }
+    w.op = c.op
+}
+
+priv fn Work.staged(w: Work) -> Staged needs { std.sys.Random } fails { EditError } {
+    let before = match w.source { .Some(s) => s.text.clone(), .None => "" }
+    let after = w.text.clone() ?? ""
+    let diff = LineDiff.of(before, after)
+    let shown = diff.unified(3, false)
+    let content = match w.source {
+        .Some(s) if !w.fresh => if w.op == .Delete { "" } else if w.move_to.is_some() && s.text == after { s.raw.clone() } else { s.content(after)? },
+        _ => if w.op == .Delete { "" } else { new_content(w.target, after)? },
+    }
+    Staged {
+        target: w.target.clone(), op: w.op, source: w.source.clone(), move_to: w.move_to.clone(), after, content, diff: shown.diff
+        numbered: .Some(diff.numbered(2, false).diff), first: shown.first, warnings: w.warnings.clone()
+    }
+}
+
+/// Stages the changes of one file in order. `overwrite` allows creating a file that is there.
+pub fn stage_changes(changes: Vec<FileChange>, dialect: Dialect, overwrite: bool, rules: Rules, drafts: Drafts) -> Staged
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, omp.core.Front } fails { EditError } {
+    let first = changes[0]
+    let w = Work { target: drafts.resolve(rules, first.path, first.op != .Create)? }
+    if changes.len() == 1 { let _ = first.body(.None)? }
+    match (try drafts.read(rules, w.target)) {
+        .Ok(source) => {
+            if source is .Some(s) { w.text = .Some(s.text.clone()) }
+            w.source = source.clone()
+        },
+        // Replacing or deleting needs a file, not text.
+        .Err(e) => if e.kind == "invalid_utf8" && first.op != .Update { w.opaque = true } else { fail e },
+    }
+    let exists = w.text.is_some() || w.opaque
+    for i in 0..changes.len() {
+        let c = changes[i]
+        if c.op == .Create && exists && !overwrite { fail apply_error("Cannot create ${c.path}: file already exists. Use *** Update File to modify it in place.") }
+        exists = c.op != .Delete
+        w.apply(c, if changes.len() == 1 { .None } else { .Some(i + 1) }, dialect, rules, drafts)?
+    }
+    // The diff of a file that one entry writes anew shows all of it.
+    if changes.len() == 1 && first.op == .Create { w.source = .None }
+    w.staged()?
+}
+
+pub fn stage_patch(args: Args, rules: Rules) -> Vec<Staged>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, omp.core.Front } fails { EditError } {
+    if args.path.is_empty() { fail parse_error("Patch path is required") }
+    if args.edits.is_empty() { fail apply_error("No files were modified.") }
+    let changes: Vec<FileChange> = []
+    for e in args.edits { changes.push(change_of(args.path, e)?) }
+    [stage_changes(changes, .Json, true, rules, Drafts {})?]
+}
+
+/// What a preview shows of a staged file.
+pub fn Staged.shown(f: Staged) -> Shown {
+    let rename: Option<str> = match f.move_to { .Some(to) => .Some(to.display.clone()), .None => .None }
+    Shown { path: f.target.display.clone(), diff: .Some(f.numbered.clone() ?? f.diff.clone()), first: f.first, op: .Some(f.op), rename }
+}
+
+/// Shows the first entry, while the call still arrives only once that entry is complete.
+pub fn preview_patch(args: Args, rules: Rules, streaming: bool) -> Vec<Shown>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, omp.core.Front } {
+    if args.path.is_empty() { return [] }
+    let .Some(entry) = args.edits.find({ e => !streaming || e.closed }) else { return [] }
+    let change = match (try change_of(args.path, entry)) { .Ok(c) => c, .Err(e) => return [Shown { path: args.path.clone(), error: .Some(e.message.clone()) }] }
+    match (try stage_changes([change], .Json, true, rules, Drafts {})) {
+        .Ok(f) => [f.shown()],
+        .Err(e) => [Shown { path: args.path.clone(), error: .Some(e.message.clone()), rename: entry.rename.clone() }],
+    }
+}
+
+/// The added rows of a diff, `.None` when it has none.
+pub fn added_rows(diff: str) -> Option<str> {
+    let rows = to_lf(diff).split("\n")
+    rows.retain({ r => r.starts_with("+") && !r.starts_with("+++ ") })
+    if rows.is_empty() { .None } else { .Some(std.text.join(rows.map({ r => after(r, 1) }), "\n")) }
+}
+
+pub fn outline_patch(args: Args) -> Outline {
+    if args.path.is_empty() { return Outline {} }
+    let o = Outline { paths: [args.path.clone()] }
+    let texts: Vec<str> = []
+    for e in args.edits {
+        // The text of a new file may come without `+` signs.
+        if e.diff is .Some(d) { texts.push(added_rows(d) ?? (if e.op == .Some("create") { to_lf(d) } else { "" })) }
+        if e.op == .Some("delete") { o.deletes.push(args.path.clone()) }
+        if e.rename is .Some(to) { if e.op is .None || e.op == .Some("update") { o.moves.push((args.path.clone(), to.clone())) } }
+    }
+    if !texts.is_empty() { o.added.push((args.path.clone(), std.text.join(texts, "\n"))) }
+    o
+}

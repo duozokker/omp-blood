@@ -1,0 +1,343 @@
+/// The loop between a program and its terminal: keys and messages go in, frames come out.
+namespace omp.tui
+
+/// What the terminal said.
+pub enum Input {
+    Key { key: Key },
+    Paste { text: str },
+    Mouse { mouse: Mouse },
+    Focus { gained: bool },
+    /// The terminal's background is light or dark now.
+    Ground { light: bool, rgb: Option<u32> },
+    /// The size of a cell in pixels, for pictures.
+    Cell { width: u64, height: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum MouseKind { Press, Release, Drag, Move, WheelUp, WheelDown, WheelLeft, WheelRight }
+
+/// Only reported while a frame fills the screen. `row` and `col` count from 0, `button` is 0 left, 1 middle, 2 right.
+@derive(Copy, Eq, Show)
+pub struct Mouse {
+    pub kind: MouseKind
+    pub row: u64
+    pub col: u64
+    pub button: u64 = 0
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+}
+
+/// The window a frame is made for.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub cols: u64
+    pub rows: u64
+    /// The width or height changed since the last frame. A transcript that should follow the new width is handed over
+    /// again in `done`, with `clear` set.
+    pub resized: bool = false
+    /// The last frame of this run: hand over all that is finished.
+    pub last: bool = false
+}
+
+/// What to show.
+pub struct Frame {
+    /// Finished rows. They go into the scrollback once, so the next frame must not bring them again.
+    pub done: Vec<Line> = []
+    /// The live rows under them.
+    pub page: Vec<Line> = []
+    pub cursor: Option<Place> = .None
+    /// Fills the whole screen instead, with the mouse on; `cursor` is then a place in it. `done` waits.
+    pub full: Option<Vec<Line>> = .None
+    /// Empties screen and scrollback first.
+    pub clear: bool = false
+    pub title: str = ""
+    /// Sequences that move no cell: a bell, a notification, a clipboard write.
+    pub raw: str = ""
+    /// What the rows' pictures need first, from `Pictures.outfit`.
+    pub pictures: str = ""
+    /// Milliseconds until the next frame when nothing happens; 0 waits for an event.
+    pub wake_in: u64 = 0
+}
+
+pub enum Step {
+    /// Nothing to show for it.
+    Same,
+    Draw,
+    /// `run` ends with `.Left`; an editor can use the terminal, and the next `run` goes on below.
+    Leave,
+    Quit { code: i32 },
+}
+
+@derive(Eq, Show)
+pub enum End {
+    Quit { code: i32 },
+    Left,
+    /// A signal asked the program to end; `code` is 129, 130 or 143.
+    Signal { code: i32 },
+    /// The terminal went away. The program should end with 129.
+    Gone { why: str },
+    /// Standard input or output is no terminal.
+    NoTerminal,
+}
+
+/// What the loop sleeps on: messages and signals. Open it once, before the program starts any task: a thread that is
+/// already there would take a signal in the old way and end the program.
+pub struct Ears {
+    priv wake: terminal.WakeChannel
+    priv watch: Option<std.sys.SignalWatcher>
+}
+
+pub fn open_ears() -> Ears needs { std.sys.Signals, terminal.TermWakeCtlSys, std.os.Libc } {
+    Ears { watch: (try std.sys.Signals.open([.Term, .Hup, .Int])).ok(), wake: terminal.WakeChannel.open() }
+}
+
+pub fn Ears.close(move e: Ears) needs { std.sys.Signals, terminal.TermWakeCtlSys, std.os.Libc } {
+    let Ears { wake, watch } = move e
+    if move watch is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+    terminal.WakeChannel.close(move wake)
+}
+
+/// The exit code of a signal that came since the last look.
+priv fn Ears.signalled(e: Ears) -> Option<i32> needs { std.sys.Signals } {
+    let .Some(w) = e.watch else { return .None }
+    let came: Option<std.sys.Signal> = std.sys.Signals.try_recv(w) ?? .None
+    match came { .Some(.Hup) => .Some(129), .Some(.Int) => .Some(130), .Some(_) => .Some(143), .None => .None }
+}
+
+/// Where other tasks leave messages for the loop. Lives as long as the program, over several runs.
+pub struct Mailbox<Msg> {
+    priv waker: terminal.Waker
+    priv inbox: std.sync.Channel<Msg>
+}
+
+/// Leaves a message, from any task. `false` once the mailbox is closed.
+pub fn Mailbox.post<Msg: std.Portable + std.Storable>(b: Mailbox<Msg>, move m: Msg) -> bool needs { terminal.TermWakeSys } {
+    if b.inbox.send(move m).is_err() { return false }
+    let _ = b.waker.wake()
+    true
+}
+
+pub fn open_mailbox<Msg: std.Portable + std.Storable>(ears: Ears) -> Mailbox<Msg> { Mailbox { waker: ears.wake.waker(), inbox: std.sync.Channel.unbounded<Msg>() } }
+
+/// Close it when no task uses it any more.
+pub fn Mailbox.close<Msg: std.Portable + std.Storable>(move b: Mailbox<Msg>) {
+    let Mailbox { inbox, .. } = move b
+    std.sync.Channel.release(move inbox)
+}
+
+/// No more frames than this a second while messages pour in; a key is answered at once.
+priv const FRAME_NS: u64 = 16_000_000
+priv const MS: u64 = 1_000_000
+priv const ESC_NS: u64 = 20_000_000
+/// With the Kitty protocol Escape is a sequence of its own, so a bare ESC is half of one.
+priv const KITTY_ESC_NS: u64 = 1_000_000_000
+
+/// The mouse and the alternate screen, with what undoes them if the program dies.
+priv const FULL_ON: [u8] = b"\x1b[?1049h\x1b[?1002h\x1b[?1006h"
+priv const FULL_OFF: [u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1049l"
+
+/// The terminal's side of the loop.
+priv struct Desk {
+    host: terminal.Host
+    paint: Painter
+    modes: terminal.Modes
+    stream: terminal.InputStream
+    bytes: std.bytes.Bytes
+    title: str = ""
+    full: bool = false
+    /// An environment variable decided about synchronized output.
+    sync_fixed: bool
+    resized: bool = false
+    /// The last event of this read was a paste.
+    pasted: bool = false
+}
+
+priv fn stream_with(esc: u64) -> terminal.InputStream {
+    terminal.InputStream.with_options(terminal.Decoder.Options { esc_timeout_ns: esc, max_string_bytes: 4096 })
+}
+
+/// Runs until a step or the terminal ends it.
+///
+/// `view` makes the next frame, `on` takes a message from the mailbox, `hear` what the terminal said. All three run in
+/// this one task, so they may change the state freely but must not wait for anything.
+pub fn run<S: std.Storable, Msg: std.Portable + std.Storable>(
+    mut state: S, ears: Ears, box: Mailbox<Msg>, term: Terminal,
+    view: |mut S, Window| -> Frame, on: |mut S, move Msg| -> Step, hear: |mut S, Input| -> Step,
+) -> End needs { std.sys.Signals, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: true, probes: true, inline: 1 })
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        return .NoTerminal
+    }
+    let size = host.size()
+    let desk = Desk {
+        host: move host, paint: Painter.new(size.ws_col.to_u64(), size.ws_row.to_u64(), term.can, term.mux), sync_fixed: term.sync_fixed
+        modes: terminal.Modes { kitty: 7, mouse: false }, stream: stream_with(ESC_NS), bytes: std.bytes.Bytes.new()
+    }
+    let end = turn(mut state, mut desk, ears, box, view, on, hear)
+    // Whatever finished last goes into the scrollback, the page stays above the prompt.
+    if !(end is .Gone { .. }) { let _ = desk.show(view(mut state, desk.window(true)), true) }
+    let Desk { host, .. } = move desk
+    let _ = terminal.Host.close(move host)
+    end
+}
+
+priv fn turn<S: std.Storable, Msg: std.Portable + std.Storable>(
+    mut state: S, mut desk: Desk, ears: Ears, box: Mailbox<Msg>,
+    view: |mut S, Window| -> Frame, on: |mut S, move Msg| -> Step, hear: |mut S, Input| -> Step,
+) -> End needs { std.sys.Signals, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let signal_fd: i32 = match ears.watch { .Some(w) => match std.sys.Signals.poll_fd(w) { .Some(fd) => fd.raw_fd(), .None => -1 }, .None => -1 }
+    let stale = true
+    let urgent = true
+    let drawn: u64 = 0
+    let wake_at: u64 = 0
+    let scratch: [u8; 4096] = [0; 4096]
+    loop {
+        let more = false
+        for i in 0..256 {
+            let .Ok(m) = box.inbox.try_recv() else { break }
+            match on(mut state, move m) { .Same => {}, .Draw => { stale = true }, .Leave => return .Left, .Quit { code } => return .Quit { code } }
+            more = i == 255
+        }
+        let now = desk.host.now()
+        if wake_at != 0 && now >= wake_at { stale = true }
+        if stale && (urgent || now >= drawn + FRAME_NS) {
+            let frame = view(mut state, desk.window(false))
+            let wake_in = frame.wake_in
+            if !desk.show(frame, false) { return .Gone { why: "stdout failed" } }
+            stale = false
+            urgent = false
+            drawn = now
+            wake_at = if wake_in == 0 { 0 } else { now + wake_in * MS }
+        }
+        let until = desk.stream.wait_deadline(if stale { drawn + FRAME_NS } else { wake_at })
+        desk.host.sync_input_deadline(desk.stream.deadline)
+        let left: i64 = if more { 0 } else if until == 0 { -1 } else if until <= now { 0 } else { (until - now).to_i64() }
+        let ready = ears.wake.wait_host(mut desk.host, signal_fd, left)
+        if ready < 0 { return .Gone { why: "stdin failed" } }
+        if ears.signalled() is .Some(code) { return .Signal { code } }
+        if ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0 {
+            desk.measure()
+            if ready & terminal.WAIT_RESUMED != 0 { desk.paint.forget() }
+            stale = true
+            urgent = true
+        }
+        let report = false
+        if ready & terminal.WAIT_INPUT != 0 {
+            let n = desk.host.read(std.num.max(desk.host.now(), 1), mut scratch)
+            if n < 0 { return .Gone { why: "stdin ended" } }
+            report = desk.host.last_read_was_report()
+            desk.bytes.push_bytes(scratch[0..n.to_u64()])
+        }
+        let events = desk.events(report)
+        for e in events {
+            if !desk.answered(e) { return .Gone { why: "stdout failed" } }
+            for input in desk.told(e) {
+                match hear(mut state, input) {
+                    .Same => {}, .Leave => return .Left, .Quit { code } => return .Quit { code }
+                    .Draw => {
+                        stale = true
+                        urgent = true
+                    }
+                }
+            }
+        }
+        if desk.resized { 
+            stale = true
+            urgent = true
+        }
+        terminal.compact_input(mut desk.stream, mut desk.bytes)
+    }
+}
+
+priv fn Desk.window(mut d: Desk, last: bool) -> Window {
+    let w = Window { cols: d.paint.cols, rows: d.paint.rows, resized: d.resized, last }
+    d.resized = false
+    w
+}
+
+priv fn Desk.measure(mut d: Desk) needs { terminal.HostSys, std.os.Libc } {
+    let size = d.host.size()
+    d.fit(size.ws_col.to_u64(), size.ws_row.to_u64())
+}
+
+priv fn Desk.fit(mut d: Desk, cols: u64, rows: u64) {
+    if cols == 0 || rows == 0 || (cols == d.paint.cols && rows == d.paint.rows) { return }
+    d.paint.resize(cols, rows)
+    d.resized = true
+}
+
+/// What the bytes read so far say, with the text of pastes taken out while the bytes are still there.
+priv struct Heard { event: terminal.Event, text: str = "" }
+
+priv fn Desk.events(mut d: Desk, report: bool) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    let now = d.host.now()
+    loop {
+        let e = if report { terminal.decode_host_report(mut d.stream, d.bytes.view_of(), now) } else { terminal.decode(mut d.stream, d.bytes.view_of(), now) }
+        match e {
+            .None => break
+            .Paste { span } => out.push(Heard { event: e, text: std.text.from_utf8_lossy(d.bytes.view_of()[span.off.to_u64()..(span.off + span.len).to_u64()]) })
+            _ => out.push(Heard { event: e })
+        }
+    }
+    out
+}
+
+/// Follows what an answer of the terminal allows. `false` when it is gone.
+priv fn Desk.answered(mut d: Desk, h: Heard) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    d.modes.hear(h.event, d.stream.cursor.form)
+    match h.event {
+        .Mode { mode, value } => if mode == 2026 && !d.sync_fixed { d.paint.can.sync = value == 1 || value == 2 }
+        .Resize { cols, rows, .. } => d.fit(cols.to_u64(), rows.to_u64())
+        .KittyFlags { .. } => { d.stream.cursor.options.esc_timeout_ns = KITTY_ESC_NS }
+        _ => {}
+    }
+    d.host.apply(mut d.modes)
+}
+
+priv fn Desk.told(mut d: Desk, h: Heard) -> Vec<Input> {
+    let after = d.pasted
+    d.pasted = false
+    match h.event {
+        .Key { .. } => match key_of(h.event, after) { .Some(key) => [Input.Key { key: if d.stream.cursor.options.esc_timeout_ns == ESC_NS { plain_key(key) } else { key } }], .None => [] }
+        .Paste { .. } => {
+            d.pasted = true
+            [Input.Paste { text: h.text.clone() }]
+        }
+        .Focus { gained } => [Input.Focus { gained }]
+        .Background { light, rgb } => [Input.Ground { light, rgb }]
+        .Resize { cols, rows, width, height, .. } => if width > 0 && height > 0 && cols > 0 && rows > 0 { [Input.Cell { width: (width / cols).to_u64(), height: (height / rows).to_u64() }] } else { [] }
+        .Mouse { kind, button, col, row, mods, .. } => {
+            let what: MouseKind = if kind == terminal.MOUSE_PRESS { .Press } else if kind == terminal.MOUSE_RELEASE { .Release } else if kind == terminal.MOUSE_DRAG { .Drag }
+                else if kind == terminal.MOUSE_SCROLL_UP { .WheelUp } else if kind == terminal.MOUSE_SCROLL_DOWN { .WheelDown }
+                else if kind == terminal.MOUSE_SCROLL_LEFT { .WheelLeft } else if kind == terminal.MOUSE_SCROLL_RIGHT { .WheelRight } else { .Move }
+            [Input.Mouse { mouse: Mouse {
+                kind: what, row: row.to_u64(), col: col.to_u64(), button: button.to_u64()
+                ctrl: mods & terminal.MOD_CTRL != 0, alt: mods & terminal.MOD_ALT != 0, shift: mods & terminal.MOD_SHIFT != 0
+            } }]
+        }
+        _ => []
+    }
+}
+
+/// Puts a frame on the screen. `false` when the terminal is gone.
+priv fn Desk.show(mut d: Desk, f: Frame, last: bool) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let out = ""
+    if f.title != "" && f.title != d.title {
+        d.title = f.title.clone()
+        out.push("\x1b]0;${harmless(f.title)}\x07")
+    }
+    out.push(f.raw)
+    let fills = f.full is .Some(_) && !last
+    if fills != d.full {
+        d.full = fills
+        // Known to the exit path before it is switched on, so a crash leaves the shell its screen.
+        if fills && std.os.term_exit_step_for(1, 1, FULL_ON, FULL_OFF) != 0 { return false }
+        if !fills { out.push("\x1b[?1006l\x1b[?1002l") }
+    }
+    if f.clear { out.push(d.paint.clear()) }
+    out.push(match f.full { .Some(lines) if !last => d.paint.draw_full(lines, f.cursor, f.pictures), _ => d.paint.draw(f.done, f.page, f.cursor, f.pictures) })
+    out == "" || d.host.write(std.bytes.of_str(out))
+}
