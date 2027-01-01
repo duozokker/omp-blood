@@ -369,7 +369,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-253 (P1) `context_pct`: `12.3%/200K` (`200K` before first usage, `N/?` without window) plus auto-compaction mark (accent while running or armed, pulse on native spans only) and pending-compaction shrink glyph; colour warning/purple/error at 50/70/90% or 150K/270K/500K tokens, whichever is earlier. packages/coding-agent/src/ui/status/segments.ts:549 — The renderer accepts a queued compaction, but the agent does not yet supply the pending cold-resume target.
 - [x] TUI-254 (P1) `cost`: `$0.00`, `S0.00` or `(sub)` for subscriptions, `(+x)` subagents, `↑`/`↓` peak pricing, `★ n` premium requests, `n cr` credits, `[$x]` fork baseline, `+ (adv) $x` advisor; hidden when all zero. packages/coding-agent/src/ui/status/format.ts:87
 - [ ] TUI-255 (P1) `mode` segment shows one of Plan, Prewalk, Goal (with tokens/budget; active/paused/complete/budget-limited/dropped), Vibe, Precise, Loop (`Loop: next prompt repeats`, `3/10`, `1h2m left`, `while: cmd`). packages/coding-agent/src/ui/status/segments.ts:299
-- [ ] TUI-256 (P1) Draft-mode chip: `python`, `shell` (faint when excluded from context), `btw`, or tangent id while composing. packages/coding-agent/src/ui/status/segments.ts:163
+- [ ] TUI-256 (P1) Draft-mode chip: `python`, `shell` (faint when excluded from context), `btw`, or tangent id while composing. packages/coding-agent/src/ui/status/segments.ts:163 — The terminal has no tangent-card target for the composer yet.
 - [ ] TUI-257 (P2) Presets minimal, compact, full, nerd, ascii, custom with their segment lists, separators and options; `custom` uses `leftSegments`/`rightSegments` (default left vim, model, mode, path, git, pr; right session_name, token_total, cost, context_pct); `segmentOptions` merge per segment over the preset. packages/coding-agent/src/ui/status/segments.ts:44
 - [ ] TUI-258 (P2) `pi` segment: logo glyph, animated while a turn runs (timer in seconds), fades at turn edges, profile name beside it; in a focused subagent shows its id in warning. packages/coding-agent/src/ui/status/segments.ts:183
 - [ ] TUI-259 (P2) `token_in/out/total`, `token_rate` (`12.3 tok/s`), `cache_read/write`, `cache_hit` (2 decimals), `cache` warmth (`?` unverified), `subagents`, hidden when zero. packages/coding-agent/src/ui/status/segments.ts:773
@@ -389,9 +389,9 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Dock: live chrome above the composer
 
-- [ ] TUI-270 (P1) Terminal order top to bottom: pending shell runs, queued messages, todo, subagents, btw, report, omfg, cleanse, error banner, role-cycle, deferred commands, progress, ask, attachments, status, jobs, gap, widgets above, composer, widgets below. packages/coding-agent/src/ui/shell/dock.ts:1
+- [ ] TUI-270 (P1) Terminal order top to bottom: pending shell runs, queued messages, todo, subagents, btw, report, omfg, cleanse, error banner, role-cycle, deferred commands, progress, ask, attachments, status, jobs, gap, widgets above, composer, widgets below. packages/coding-agent/src/ui/shell/dock.ts:1 — Some dock slots still have no producers, so the complete order cannot be verified.
 - [x] TUI-271 (P1) While work runs the dock keeps its height at the screen bottom so the composer does not jump; idle it rises under the transcript. Only `report` may cover the transcript. packages/coding-agent/src/ui/shell/dock.ts:105
-- [ ] TUI-272 (P1) Working row: spinner or shimmering label (tool intent or `Working…`), `(<interrupt key> to cancel)` on retry/compaction, idle tok/s trailer docked right; at most one status row. packages/coding-agent/src/ui/dock/working.tsx:115
+- [x] TUI-272 (P1) Working row: spinner or shimmering label (tool intent or `Working…`), `(<interrupt key> to cancel)` on retry/compaction, idle tok/s trailer docked right; at most one status row. packages/coding-agent/src/ui/dock/working.tsx:115
 - [x] TUI-273 (P1) Retry row: `Retrying (2/5) in 3s · <reason>` with countdown; when waiting on a quota reset the reason adds `resets in …`; idle after a failure shows `<f5> to retry`. packages/coding-agent/src/ui/dock/working.tsx:100
 - [x] TUI-274 (P1) Todo HUD: `TODO` header, stages with `name · done/total`, checkbox rows (completed struck green, abandoned struck red, in progress accent, `⁺n` notes), windowed to 5 active tasks and 4 following stages with `n more stages`; collapses to one line `TODO 3/7 · <task>` on short terminals (18 rows). packages/coding-agent/src/ui/dock/todo.tsx:33
 - [x] TUI-275 (P1) Queued messages show as `Steering · n` and `After yield · n` groups, numbered one-line previews, with `<alt+up> to edit`. packages/coding-agent/src/ui/styles/dock/queue.ts:1
@@ -405,7 +405,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Shell and overlays
 
-- [ ] TUI-283 (P1) One surface holds transcript, dock and an overlay stack; an opened overlay takes focus and closing returns it (to the composer by default); focus requests under a modal wait for it to close. packages/coding-agent/src/ui/shell/overlays.ts:1
+- [x] TUI-283 (P1) One surface holds transcript, dock and an overlay stack; an opened overlay takes focus and closing returns it (to the composer by default); focus requests under a modal wait for it to close. packages/coding-agent/src/ui/shell/overlays.ts:1
 
 ### Renderer: frames, history and layout
 
@@ -415,9 +415,9 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-287 (P1) Transcript blocks are separated by one blank row; compact blocks pack with none; blank edge rows of blocks are trimmed (welcome card keeps its own). packages/coding-agent/src/ui/shell/transcript.tsx:1
 - [x] TUI-288 (P1) A settled block with work in flight (figure raster) stays live until it lands, so history gets final rows. packages/coding-agent/src/ui/shell/transcript.tsx:1
 - [x] TUI-289 (P1) On quit a final flush writes every live block to history and leaves the dock as the last viewport. packages/tui/src/term/backend.ts:661
-- [ ] TUI-290 (P1) Repaints are coalesced: at most one frame per 16 ms (or `tui.maxFps`), painted only for changed nodes; animation ticks run at the spinner interval (0 = still spinners) and `reduceMotion` draws still frames. packages/tui/src/term/backend.ts:822
-- [ ] TUI-291 (P1) Keys go to `onKey` handlers from the focused node upward, then the focused widget, then global shortcuts; clicks resolve against hit regions of the last frame, and reports queued before a modal opened cannot click through it. packages/tui/src/term/backend.ts:1
-- [ ] TUI-292 (P1) Each painted block is never wider than its width; a painter reports cursor position (the editor caret places the hardware cursor) and clickable regions. packages/tui/src/term/paint.ts:1
+- [x] TUI-290 (P1) Repaints are coalesced: at most one frame per 16 ms (or `tui.maxFps`), painted only for changed nodes; animation ticks run at the spinner interval (0 = still spinners) and `reduceMotion` draws still frames. packages/tui/src/term/backend.ts:822
+- [ ] TUI-291 (P1) Keys go to `onKey` handlers from the focused node upward, then the focused widget, then global shortcuts; clicks resolve against hit regions of the last frame, and reports queued before a modal opened cannot click through it. packages/tui/src/term/backend.ts:1 — The app tests cover modal focus and queued clicks. Generic bubbling through parent onKey handlers is still unproven.
+- [x] TUI-292 (P1) Each painted block is never wider than its width; a painter reports cursor position (the editor caret places the hardware cursor) and clickable regions. packages/tui/src/term/paint.ts:1
 - [x] TUI-293 (P2) Columns and rows lay out with gap, justify start/between/end, grow shares; rows that do not fit shrink from the right; text wraps by word, char or not at all with `…` truncation. packages/tui/src/term/painters/layout.ts:1
 - [x] TUI-294 (P2) Overlays take a fraction of the screen or `full`/cell width, anchor top, bottom or centre, and are a rounded frame with the title in the top border and one column inset. packages/tui/src/term/backend.ts:309
 
