@@ -27,6 +27,8 @@ pub struct Memory {
     /// How often somebody asked for fresh limits, by provider and as `""` for all, and up to where that was followed, by key.
     pub fresh_asked: Map<str, u64>
     pub fresh_done: Map<str, u64>
+    /// Refresh tokens that were refused while a stalled process may still save their successor: `<until ms> <token>` by login id.
+    pub stalled: Map<str, str>
     /// When limits last came with a model answer, by key.
     pub headers_at: Map<str, i64>
     pub usage_rules: UsageRules
@@ -62,15 +64,18 @@ pub struct Memory {
     pub count: u64
 }
 
-@derive(Copy)
+/// Who holds the lease on renewing a login, and until when.
+pub struct LeaseHolder { pub owner: str, pub until_ms: i64 }
+
 pub enum Lease {
     /// Another one holds it.
     Refused,
-    /// `stalled`: its last holder went silent less than two minutes ago and may still save a token.
-    Taken { stalled: bool },
+    /// `stalled`: its last holder went silent less than two minutes ago and may still save a token. Who can do nothing with the lease
+    /// gives it back with `Book.hand_back`, so that the next one knows too.
+    Taken { stalled: Option<LeaseHolder> },
 }
 
-pub fn Memory.new() -> Memory { Memory { runtime: Map.new(), config: Map.new(), fallback: Map.new(), pins: Map.new(), turns: Map.new(), held_back: Map.new(), minted: Map.new(), adopting: Map.new(), printed: Map.new(), retry_at: Map.new(), probing: Map.new(), fresh_asked: Map.new(), fresh_done: Map.new(), headers_at: Map.new(), usage_rules: UsageRules {}, policies: [], reserve_pct: 10.0, spending: Map.new(), spent: Map.new(), unsettled: Map.new(), tries: ResetTries.new(), broker_trouble: "", signed_out: [], pools: Map.new(), left: Map.new(), unpaused: [], refused_tiers: Map.new(), vault_after: 0, loose_blocks: [], notes: [], count: 0 } }
+pub fn Memory.new() -> Memory { Memory { runtime: Map.new(), config: Map.new(), fallback: Map.new(), pins: Map.new(), turns: Map.new(), held_back: Map.new(), minted: Map.new(), stalled: Map.new(), adopting: Map.new(), printed: Map.new(), retry_at: Map.new(), probing: Map.new(), fresh_asked: Map.new(), fresh_done: Map.new(), headers_at: Map.new(), usage_rules: UsageRules {}, policies: [], reserve_pct: 10.0, spending: Map.new(), spent: Map.new(), unsettled: Map.new(), tries: ResetTries.new(), broker_trouble: "", signed_out: [], pools: Map.new(), left: Map.new(), unpaused: [], refused_tiers: Map.new(), vault_after: 0, loose_blocks: [], notes: [], count: 0 } }
 
 /// Logins on disk, shared with every other omp of this user. A login that cannot be opened is not listed.
 pub shareable service Book {
@@ -99,6 +104,8 @@ pub shareable service Book {
     /// Takes or extends the lease on renewing a login.
     fn lease(id: i64, owner: str, until_ms: i64) -> Lease;
     fn release(id: i64, owner: str);
+    /// Ends the lease of `owner` in favour of the one before.
+    fn hand_back(id: i64, owner: str, to: LeaseHolder);
     /// Who holds the lease on a login right now, or `""`.
     fn holder(id: i64) -> str;
     /// A cached text; also one past its time when `is_stale_ok`.
@@ -140,10 +147,21 @@ priv fn tidy(mut db: bsqlite.Database, key: Option<MasterKey>, seals: bool, mut 
 
 priv fn open_shared(path: str, key: Option<MasterKey>, seals: bool, mind: std.sync.Mutex<Memory>) -> std.sync.Mutex<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
     let notes: Vec<LogNote> = []
-    let db = match move (try open_db(path)) { .Ok(db) => move db, .Err(e) => open_beside(path, key, seals, bsqlite.error_text(e), mut notes)? }
+    let db = match move (try open_db(path)) {
+        .Ok(db) => brought_home(move db, path, key, seals),
+        .Err(e) => match move (try { make_writable(path)?; open_db(path)? }) {
+            .Ok(db) => brought_home(move db, path, key, seals),
+            .Err(_) => open_beside(path, key, seals, bsqlite.error_text(e), mut notes)?,
+        },
+    }
     tidy(mut db, key, seals, mut notes)
     mind.with { mut m => m.notes = notes.clone() }
     std.sync.Mutex.new<bsqlite.Database>(move db)
+}
+
+priv fn brought_home(move db: bsqlite.Database, path: str, key: Option<MasterKey>, seals: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    bring_home(mut db, own_path(path), key, seals) ?? ()
+    move db
 }
 
 /// The file of this port's own for a `path` that cannot be written because of `why`, with the logins from there.
@@ -155,7 +173,7 @@ priv fn open_beside(path: str, key: Option<MasterKey>, seals: bool, why: str, mu
     // A file that upstream has written is readable here but not writable; a broken one is neither.
     let fault: Option<bsqlite.Error> = match move (try bsqlite.Database.open(path)) {
         .Ok(theirs) => {
-            let r = try adopt(mut db, mut theirs, key, seals)
+            let r = try adopt(mut db, mut theirs, key, seals, true)
             bsqlite.Database.close(move theirs)
             match r { .Ok(_) => .None, .Err(e) => .Some(e) }
         },
@@ -187,9 +205,10 @@ priv fn hold_loosely(mut m: Memory, b: Block, e: bsqlite.Error, path: str) needs
     }
 }
 
-/// Logins in the SQLite file `path`, upstream's `agent.db`. A file that upstream itself has written cannot be written here: it
-/// stays untouched, and `own_path` beside it takes over its logins, now and whenever upstream has newer ones. A broken file is left alone too, and
-/// what can be read of it comes along. `store_key` finds `key` and `seals`: what is written is sealed, or sealed rows are opened for good.
+/// Logins in the SQLite file `path`, upstream's `agent.db`, which both programs share: renewals, leases and blocks stand there for
+/// either of them (`make_writable`). Where that fails the file stays untouched, and `own_path` beside it borrows its logins: they are
+/// used while they last but never renewed, because that would spend the token upstream holds. A broken file is left alone too, and what
+/// can be read of it comes along. `store_key` finds `key` and `seals`: what is written is sealed, or sealed rows are opened for good.
 pub layer Book.File(path: str, key: Option<MasterKey>, seals: bool): Book needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
     let mind: std.sync.Mutex<Memory> = std.sync.Mutex.new<Memory>(Memory.new())
     let lock: std.sync.Mutex<StoreKey> = lock_of(key, seals)
@@ -254,6 +273,7 @@ pub layer Book.File(path: str, key: Option<MasterKey>, seals: bool): Book needs 
     fn release(id: i64, owner: str) {
         file.with { mut db => let _ = try db.exec_params("DELETE FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ?", [n(id), t(owner)]) }
     }
+    fn hand_back(id: i64, owner: str, to: LeaseHolder) { file.with { mut db => let _ = try return_lease(mut db, id, owner, to) } }
     fn holder(id: i64) -> str {
         file.with { mut db =>
             let rows = db.query_params("SELECT owner FROM auth_credential_refresh_leases WHERE credential_id = ? AND expires_at_ms > ?", [n(id), n(now_ms().to_i64())]) catch { _ => return "" }

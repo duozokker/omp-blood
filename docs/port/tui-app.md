@@ -195,7 +195,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [x] APP-129 (P2) `/session info` lists `Fast tier`, `Slow mode`, `Computer use`, `Computer prelude` and `Computer settings` with display, size limits and takeover. packages/coding-agent/src/slash-commands/helpers/session-modes.ts:18
 - [ ] APP-130 (P2) `/session pin` matches by 1-based position, `active`, email, account id or credential id. packages/coding-agent/src/slash-commands/helpers/session-pin.ts:18
 - [ ] APP-131 (P3) `/dose` accepts `L43N1087+0.2` with optional spaces between the parts and presets as `name*0.5`, separated by spaces or commas; bad words are named in the error. packages/coding-agent/src/slash-commands/helpers/dose.ts:17
-- [ ] APP-132 (P3) Security command errors are printed as `Security: <error>`; `Security is disabled. Enable security.enabled before using /security.`; a disposition other than `open` needs a rationale. packages/coding-agent/src/slash-commands/helpers/security.ts:312, packages/coding-agent/src/slash-commands/helpers/security.ts:413
+- [x] APP-132 (P3) Security command errors are printed as `Security: <error>`; `Security is disabled. Enable security.enabled before using /security.`; a disposition other than `open` needs a rationale. packages/coding-agent/src/slash-commands/helpers/security.ts:312, packages/coding-agent/src/slash-commands/helpers/security.ts:413
 
 ### Autocomplete: commands, paths, prompt actions
 
