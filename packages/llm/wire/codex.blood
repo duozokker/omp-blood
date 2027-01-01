@@ -1,7 +1,8 @@
 /// `openai-codex-responses`: the Responses API behind a ChatGPT plan.
 ///
 /// `codex_body` writes the body, `codex_identity` says who asks, `codex_errors` reads refusals, `responses_read` reads the
-/// answer. This file sends over HTTP with server-sent events, and sends again when trouble passes.
+/// answer. Requests go over the session's websocket (`codex_line`) while that works, else over HTTP with server-sent events.
+/// This file decides between the two, and sends again when trouble passes.
 namespace omp.llm.wire
 
 priv const CODEX_RETRIES: u64 = 5
@@ -90,18 +91,41 @@ priv fn codex_install_id() -> str needs { omp.llm.Learned, std.sys.Random } {
 }
 
 pub fn codex_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
-    needs { http.Client, std.sys.Clock, std.sys.Random, omp.llm.Learned }
+    needs { http.Client, std.sys.Clock, std.sys.Random, omp.llm.Learned, omp.llm.Lines }
 {
     let call = match codex_call(config, req) { .Ok(c) => c, .Err(why) => return refused_here(req, why) }
     let limit = (omp.llm.option(req, "maxHttpAttempts") ?? .Null).as_u64() ?? CODEX_RETRIES + 1
     let attempt: u64 = 1
     let again: u64 = 0
+    let by_line = codex_prefers_line(config.codex, req, call)
+    let breaks: u64 = 0
     if !on(.Start) { return omp.llm.aborted().reply(req.model, omp.llm.now_ms()) }
     loop {
         let r = ResponsesReading.new(req)
-        let end = try codex_exchange(req, call, mut r, on)
+        let fault: Option<omp.llm.Trouble> = .None
+        if by_line {
+            match codex_by_line(config.codex, req, call, mut r, on, breaks) {
+                .Answered => {},
+                .Failed { t } => fault = .Some(t.clone()),
+                .OverHttp => {
+                    by_line = false
+                    continue
+                },
+                .NewLine { t } => {
+                    breaks += 1
+                    if omp.llm.pause(t, breaks, config.codex.line_retry_ms * breaks, on) { continue }
+                    fault = .Some(omp.llm.aborted())
+                },
+                // Counted with the other second chances, so that a server that always says this is asked a few times only.
+                .Unchained { t } => {
+                    again += 1
+                    if again <= CODEX_RETRIES { continue }
+                    fault = .Some(t.clone())
+                },
+            }
+        } else { fault = (try codex_exchange(req, call, mut r, on)).err() }
         if r.draft.is_stopped { return r.draft.fail(omp.llm.aborted(), req.model.price) }
-        let t = match end.err() {
+        let t = match fault {
             .None => {
                 r.draft.release(on)
                 r.draft.message.put_extra(PAYLOAD, payload_of(req.model, r.native, false))
@@ -110,6 +134,7 @@ pub fn codex_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: o
             },
             .Some(t) => codex_words(t),
         }
+        codex_unsettle(call, t)
         let is_again = if r.is_open { again < CODEX_RETRIES && !r.draft.is_shown } else { attempt < limit }
         let asked = t.failure.retry_after_ms ?? 0
         if t.is_transient && is_again && asked <= CODEX_LONGEST_WAIT_MS {
@@ -139,6 +164,9 @@ priv fn codex_exchange(req: omp.core.ModelRequest, call: CodexCall, mut r: Respo
         .Err(t) => fail if t.failure.status == 0 { t } else { codex_refusal(t, codex_header_map(t.headers), t.body, omp.llm.now_ms()) },
     }
     r.is_open = true
+    // What the websocket's last answer was built on is not what the conversation ends with any more.
+    let chain = codex_chain(call)
+    chain.cut()
     codex_note(call, stream.header("x-codex-turn-state") ?? "", stream.header("x-models-etag") ?? "")
     let end = try codex_read(call, mut stream, mut r, on)
     stream.close()
@@ -160,6 +188,16 @@ priv fn codex_note(call: CodexCall, state: str, etag: str) needs { omp.llm.Learn
     if !state.is_empty() && !t.turn_states.any({ x => x.0 == call.lane }) { t.turn_states.push((call.lane.clone(), state.clone())) }
     if !etag.is_empty() { t.models_etag = etag.clone() }
     codex_keep_thread(call.session, t)
+}
+
+/// After trouble the next request starts afresh. Only a server that merely wants a pause still knows where the two were.
+priv fn codex_unsettle(call: CodexCall, t: omp.llm.Trouble) needs { omp.llm.Learned } {
+    if omp.llm.is_one(std.text.ascii_lower_str(t.failure.code), ["rate_limit_exceeded", "slow_down"]) { return }
+    let chain = codex_chain(call)
+    chain.cut()
+    let thread = codex_kept_thread(call.session) ?? return
+    thread.models_etag = ""
+    codex_keep_thread(call.session, thread)
 }
 
 /// The same headers, told as an event.

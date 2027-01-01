@@ -1,0 +1,209 @@
+/// Websockets against a real server on this machine, and Codex on top of them.
+namespace omp.llm
+
+priv fn line_frame(opcode: u8, data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut out, true, opcode, data, .None)
+    out
+}
+
+/// One connection of the server. Every entry of `answers` answers one request; `!cut` in it drops the connection without a word.
+priv struct Visit { refuses: bool = false, answers: Vec<Vec<str>> }
+
+/// What the server heard: `.0` the heads of the connections, `.1` the requests.
+priv struct Heard { heads: Vec<str> = [], requests: Vec<std.json.Value> = [] }
+
+priv fn read_text(mut sock: http.Socket, mut rx: std.bytes.Bytes, until: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error }
+{
+    loop {
+        if http.ws_decode_frame(rx.view_of(), 1_000_000) is .Frame { frame, consumed } {
+            let (opcode, data) = (frame.opcode, std.text.from_utf8_lossy(frame.payload.view_of()))
+            rx.consume(consumed)
+            if opcode == 8 { return .None }
+            if opcode == 1 { return .Some(data) }
+            continue
+        }
+        let chunk = std.bytes.Bytes.new()
+        if sock.read(mut chunk, 65_536, until)? == 0 { return .None }
+        rx.push_bytes(chunk.view_of())
+    }
+}
+
+priv fn visit(listener: std.os.Fd, v: Visit, mut heard: Heard)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed }
+{
+    let until = http.read_deadline(std.sys.Clock.now(), 8_000)
+    let sock = http.Socket.from_fd(std.sys.Net.accept(listener)?)?
+    defer sock.close_before(until)
+    let key = ""
+    let head = ""
+    loop {
+        let .Some(line) = sock.read_line_str(8_192, until)? else { return }
+        if line.is_empty() { break }
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
+        head.push("$line\n")
+    }
+    heard.heads.push(head)
+    if v.refuses {
+        sock.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", until)?
+        return
+    }
+    sock.write_all("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n", until)?
+    let rx = std.bytes.Bytes.new()
+    for lines in v.answers {
+        let .Some(text) = read_text(mut sock, mut rx, until)? else { return }
+        heard.requests.push(std.json.Value.parse(text) ?? .Null)
+        for l in lines {
+            if l == "!cut" { return }
+            sock.write_all(line_frame(1, std.bytes.of_str(l).view_of()).view_of(), until)?
+        }
+    }
+    // Waits for the goodbye, so that the client finds the connection open until then.
+    let _ = read_text(mut sock, mut rx, until)?
+}
+
+priv struct LinePlay { heard: Heard, replies: Vec<omp.core.Message>, events: Vec<str>, http: u64 }
+
+priv fn play_lines(visits: Vec<Visit>, turns: u64, change: (u64, omp.core.ModelRequest) -> omp.core.ModelRequest) -> LinePlay
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    play_within(LineLimits { first_ms: 400, idle_ms: 400 }, visits, turns, change)?
+}
+
+/// Plays the turns of one Codex session against a server that gets these visits. HTTP answers with "over http".
+priv fn play_within(limits: LineLimits, visits: Vec<Visit>, turns: u64, change: (u64, omp.core.ModelRequest) -> omp.core.ModelRequest) -> LinePlay
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    provide { tls.Unaudited, http.LiteralLookup, http.Client.Stub(.empty()), Learned.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let events: Vec<str> = []
+        let replies: Vec<omp.core.Message> = []
+        let heard = scope {
+            let server = fork {
+                let all = Heard {}
+                for v in visits { visit(listener, v, mut all) ?? () }
+                all
+            }
+            provide { Lines.Live, Scripted([(200, sse_of([spoken("over http"), RESPONSE_HELLO[2]]))]) } {
+                let keys = FetchedKeys.none()
+                defer keys.release()
+                let req = codex_ask()
+                req.model.base_url = "http://127.0.0.1:$port/backend-api"
+                let config = LlmConfig { codex: omp.llm.wire.CodexSwitches { line_retry_ms: 1, line_retries: 2, line: limits.clone() } }
+                for i in 0..turns {
+                    let r = dispatch(config, keys, change(i, req)) { e =>
+                        events.push(event_line(e))
+                        true
+                    }
+                    replies.push(r.message.clone())
+                    req.messages.push(r.message)
+                    req.messages.push(omp.core.Message.user("turn $i", 2))
+                }
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+        LinePlay { heard, replies, events, http: http.ClientStubCtrl.request_count() }
+    }
+}
+
+priv fn as_is(i: u64, req: omp.core.ModelRequest) -> omp.core.ModelRequest { req.clone() }
+
+priv fn spoken(text: str) -> str { r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"TEXT"}]}}"#.replace("TEXT", text) }
+priv fn line_end(id: str) -> str { r#"{"type":"response.completed","response":{"id":"ID","status":"completed"}}"#.replace("ID", id) }
+priv fn answer_of(text: str, id: str) -> Vec<str> { [spoken(text), line_end(id)] }
+priv fn previous(v: std.json.Value) -> str { omp.core.text_or(v, "previous_response_id", "") }
+
+test "Codex: a session stays on one websocket and sends only what is new" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = answer_of("one", "resp_1")
+        first.insert(0, r#"{"type":"codex.response.metadata","headers":{"x-codex-turn-state":"lane-7"}}"#) ?? ()
+        let p = play_lines([Visit { answers: [first, answer_of("two", "resp_2"), answer_of("three", "resp_3")] }], 3, as_is)?
+        assert p.replies.map({ m => m.text() }) == ["one", "two", "three"] && p.http == 0
+        assert p.heard.heads.len() == 1 && p.heard.requests.len() == 3
+        let head = std.text.ascii_lower_str(p.heard.heads[0])
+        assert head.starts_with("get /backend-api/codex/responses ") && head.contains("openai-beta: responses_websockets=2026-02-06") && head.contains("authorization: bearer test-key")
+        assert p.heard.requests.map({ v => previous(v) }) == ["", "resp_1", "resp_2"]
+        assert p.heard.requests.map({ v => omp.core.items_at(v, "input").len() }) == [1, 1, 1]
+        assert p.heard.requests[1].encode().starts_with(r#"{"type":"response.create","model":"claude-x","stream":true,"previous_response_id":"resp_1""#)
+    }
+}
+
+test "Codex: another history goes whole, on the same websocket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_lines([Visit { answers: [answer_of("one", "resp_1"), answer_of("two", "resp_2")] }], 2, { i, req =>
+            let out = req.clone()
+            if i == 1 { out.messages[0] = omp.core.Message.user("something else", 1) }
+            out
+        })?
+        assert p.replies[1].text() == "two" && p.heard.heads.len() == 1
+        assert previous(p.heard.requests[1]).is_empty() && omp.core.items_at(p.heard.requests[1], "input").len() == 3
+    }
+}
+
+test "Codex: a websocket that breaks is replaced, then HTTP goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let broken: Vec<Vec<str>> = [["!cut"]]
+        let once = play_lines([Visit { answers: broken.clone() }, Visit { answers: [answer_of("one", "resp_1")] }], 1, as_is)?
+        assert once.replies[0].text() == "one" && once.http == 0 && once.heard.heads.len() == 2
+        assert once.events.any({ e => e.starts_with("retry 1 Codex websocket transport error: websocket closed (") })
+        let thrice = play_lines([Visit { answers: broken.clone() }, Visit { answers: broken.clone() }, Visit { answers: broken }], 2, as_is)?
+        assert thrice.replies.map({ m => m.text() }) == ["over http", "over http"] && thrice.http == 2 && thrice.heard.heads.len() == 3
+        let silent = play_lines([Visit { answers: [[]] }, Visit { answers: [answer_of("one", "resp_1")] }], 1, as_is)?
+        assert silent.replies[0].text() == "one" && silent.events.any({ e => e.contains("timeout waiting for first websocket event (last event: none; last progress: none)") })
+    }
+}
+
+test "Codex: a server without websockets is asked over HTTP from then on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_lines([Visit { refuses: true, answers: [] }], 2, as_is)?
+        assert p.replies.map({ m => m.text() }) == ["over http", "over http"] && p.http == 2 && p.heard.heads.len() == 1
+    }
+}
+
+test "Codex: what the server lost is sent again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let lost: Vec<str> = [r#"{"type":"error","error":{"code":"previous_response_not_found","message":"Previous response with id 'resp_1' not found."}}"#]
+        let p = play_lines([Visit { answers: [answer_of("one", "resp_1"), lost, answer_of("two", "resp_2")] }], 2, as_is)?
+        assert p.replies[1].text() == "two" && p.heard.requests.map({ v => previous(v) }) == ["", "resp_1", ""]
+        let full: Vec<str> = [r#"{"type":"error","error":{"code":"websocket_connection_limit_reached","message":"Too many connections."}}"#]
+        let q = play_lines([Visit { answers: [full] }, Visit { answers: [answer_of("one", "resp_1")] }], 1, as_is)?
+        assert q.replies[0].text() == "one" && q.heard.heads.len() == 2
+        let taken: Vec<str> = [r#"{"type":"error","error":{"code":"unsupported_native_inflight_message","message":"busy"}}"#]
+        let t = play_lines([Visit { answers: [taken, answer_of("one", "resp_1")] }], 1, as_is)?
+        assert t.replies[0].text() == "one" && t.heard.heads.len() == 1
+    }
+}
+
+test "Codex: the caller or the model may refuse the websocket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_lines([], 1, { i, req =>
+            let out = req.clone()
+            out.options.push(("preferWebsockets", .Bool(false)))
+            out
+        })?
+        assert p.http == 1 && p.heard.heads.is_empty()
+    }
+}
+
+test "Codex: a connection that answers no ping counts as broken, and one that was silent is not used again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dead = play_within(LineLimits { first_ms: 5_000, idle_ms: 5_000, ping_ms: 20, pong_ms: 60 }, [Visit { answers: [[]] }, Visit { answers: [answer_of("one", "resp_1")] }], 1, as_is)?
+        assert dead.replies[0].text() == "one" && dead.events.any({ e => e.contains("websocket pong timeout") })
+        let old = play_within(LineLimits { first_ms: 400, idle_ms: 400, reuse_ms: 30 }, [Visit { answers: [answer_of("one", "resp_1")] }, Visit { answers: [answer_of("two", "resp_2")] }], 2, { i, req =>
+            if i == 1 { std.sys.Clock.sleep(std.time.millis(80)) }
+            req.clone()
+        })?
+        assert old.heard.heads.len() == 2 && old.heard.requests.map({ v => previous(v) }) == ["", ""]
+    }
+}
+
+test "the environment sets the limits of Codex's websocket" {
+    let usual = omp.llm.wire.CodexSwitches {}
+    assert usual.line.connect_ms == 10_000 && usual.line.ping_ms == 10_000 && usual.line.pong_ms == 60_000 && usual.line.first_ms == 300_000 && usual.line.idle_ms == 300_000 && usual.line.reuse_ms == 30_000
+    let env = std.sys.EnvMap.from([("PI_CODEX_WEBSOCKET", "0"), ("PI_CODEX_WEBSOCKET_PING_INTERVAL_MS", "1"), ("PI_CODEX_WEBSOCKET_PONG_TIMEOUT_MS", "2"), ("PI_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS", "3"), ("PI_CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS", "4"), ("PI_CODEX_WEBSOCKET_MAX_IDLE_REUSE_MS", "5"), ("PI_CODEX_WEBSOCKET_RETRY_BUDGET", "6"), ("PI_CODEX_WEBSOCKET_RETRY_DELAY_MS", "7")])?
+    let s = provide { std.sys.Env.Fixed(env) } { omp.llm.wire.CodexSwitches.read() }
+    assert s.websocket == .Some(false) && s.line.ping_ms == 1 && s.line.pong_ms == 2 && s.line.idle_ms == 3 && s.line.first_ms == 4 && s.line.reuse_ms == 5 && s.line_retries == 6 && s.line_retry_ms == 7
+}
