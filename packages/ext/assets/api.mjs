@@ -280,7 +280,12 @@ export function createContext({ signal, budget, agent, context, nativeTool } = {
 		shutdown: () => tell("act", { what: "shutdown" }),
 		compact,
 		getSystemPrompt: () => facts.systemPrompt ?? [],
-		getContextUsage: () => facts.contextUsage,
+		getContextUsage: () => {
+			if (facts.liveContext) {
+				try { return askNow("contextUsage"); } catch { /* The session may be closing. */ }
+			}
+			return facts.contextUsage;
+		},
 		getContextBreakdown: async () => ask("contextBreakdown"),
 		getApprovalMode: () => facts.approvalMode,
 		getAsyncJobSnapshot: () => askNow("jobs") ?? null,

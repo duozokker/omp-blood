@@ -1,6 +1,7 @@
 // How events reach the handlers of extensions: order, time limits, and what becomes of several answers.
 import { isDeepStrictEqual } from "node:util";
 import { createContext, extensions, flushRegistry, reportError, textOf } from "./api.mjs";
+import { approvalEvent } from "./running.mjs";
 import { logger } from "./sdk.mjs";
 
 /** Limits in milliseconds; omp sets `toolCall` from `extensionHandlers.toolCallTimeoutMs`. */
@@ -309,7 +310,22 @@ async function assistantMessage(event, scope) {
 	return isDeepStrictEqual(content, original) ? undefined : { content };
 }
 
+// Picking a link is a user action. Its owner may open a dialog and wait for an answer.
+async function linkActivate(event) {
+	const owner = extensions.find(extension => extension.linkSchemes.includes(event.scheme));
+	if (!owner) return;
+	const context = createContext();
+	for (const handler of owner.handlers.get("link_activate") ?? []) {
+		try {
+			await handler(event, context);
+		} catch (error) {
+			reportError(owner.path, "link_activate", error);
+		}
+	}
+}
+
 const RULES = {
+	link_activate: linkActivate,
 	tool_call: toolCall,
 	tool_call_final: finalToolCall,
 	tool_result: toolResult,
@@ -417,6 +433,7 @@ export const endThem = (list, reason) => shutdown({ type: "session_shutdown", re
 
 /** Delivers one event; the answer is what its handlers decided together. */
 export async function emit(event, scope = {}) {
+	approvalEvent(event, scope.signal);
 	// An abort signal cannot travel, so events that have one get it here.
 	if (scope.signal && (event.type === "session_stop" || event.type.startsWith("session_before_"))) event.signal = scope.signal;
 	if (event.type === "session_start") start = event;

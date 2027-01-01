@@ -1,0 +1,376 @@
+/// What happens to files, as the system tells it (inotify) or as scans find it: `crates/xfs/src/watch`.
+/// The watcher below `fswatch` and `entr`. It has no thread of its own; whoever watches asks it again and again.
+namespace omp.shell.tools
+
+pub const SEEN_PLATFORM: u32 = 1
+pub const SEEN_CREATED: u32 = 2
+pub const SEEN_UPDATED: u32 = 4
+pub const SEEN_REMOVED: u32 = 8
+pub const SEEN_RENAMED: u32 = 16
+pub const SEEN_OWNER: u32 = 32
+pub const SEEN_ATTRIBUTES: u32 = 64
+pub const SEEN_MOVED_FROM: u32 = 128
+pub const SEEN_MOVED_TO: u32 = 256
+pub const SEEN_FILE: u32 = 512
+pub const SEEN_DIR: u32 = 1024
+pub const SEEN_SYMLINK: u32 = 2048
+pub const SEEN_LINK: u32 = 4096
+pub const SEEN_OVERFLOW: u32 = 8192
+pub const SEEN_CLOSE_WRITE: u32 = 16384
+
+priv const IN_ACCESS: u32 = 0x1
+priv const IN_MODIFY: u32 = 0x2
+priv const IN_ATTRIB: u32 = 0x4
+priv const IN_CLOSE_WRITE: u32 = 0x8
+priv const IN_CLOSE_NOWRITE: u32 = 0x10
+priv const IN_OPEN: u32 = 0x20
+priv const IN_MOVED_FROM: u32 = 0x40
+priv const IN_MOVED_TO: u32 = 0x80
+priv const IN_CREATE: u32 = 0x100
+priv const IN_DELETE: u32 = 0x200
+priv const IN_DELETE_SELF: u32 = 0x400
+priv const IN_MOVE_SELF: u32 = 0x800
+priv const IN_Q_OVERFLOW: u32 = 0x4000
+priv const IN_IGNORED: u32 = 0x8000
+priv const IN_ONLYDIR: u32 = 0x100_0000
+priv const IN_DONT_FOLLOW: u32 = 0x200_0000
+priv const IN_EXCL_UNLINK: u32 = 0x400_0000
+priv const IN_ISDIR: u32 = 0x4000_0000
+
+priv const IN_ACCESSES: u32 = 0x31
+/// How long between two looks for a root that is missing.
+priv const RECHECK_NS: u64 = 250_000_000
+
+/// One thing that happened. `native` is the system's own mask, 0 for what the watcher found itself.
+pub struct Change { pub path: str, pub flags: u32, pub native: u32 = 0, pub id: u64 = 0 }
+
+pub struct WatchRoot { pub path: str, pub recursive: bool, priv missing: bool = false }
+
+/// A watched folder: its name below the root it belongs to, and the single files watched through it.
+priv struct WatchPlace { path: str, tree: Option<u64>, files: Vec<(str, u64)> }
+
+/// What a scan remembers of a path.
+@derive(Copy)
+priv struct Stamp { kind: u32, modified: i64, modified_ns: i64, changed: i64, changed_ns: i64, size: u64, mode: u16, uid: u32, gid: u32, links: u64 }
+
+priv struct Known { stamp: Stamp, scan: u64 }
+
+pub struct Watching {
+    roots: Vec<WatchRoot>
+    follow: bool
+    /// Folders whose path matches one of these are left out.
+    prune: Vec<Pattern>
+    mask: u32
+    handles: std.sys.LinuxWatchHandles
+    places: std.Map<i32, WatchPlace>
+    /// The scans instead of the system's own words, and the next one.
+    polls: bool, next_scan: u64, every: u64, scan: u64
+    known: std.Map<str, Known>
+    missing: u64, next_look: u64
+    changes: Vec<Change>
+}
+
+pub struct WatchFailed { pub why: str }
+
+priv const LIMIT: str = "inotify watch limit reached (fs.inotify.max_user_watches)"
+
+/// Starts to watch. What happens from here on is told.
+pub fn start_watching(move roots: Vec<WatchRoot>, move prune: Vec<Pattern>, follow: bool, access: bool, polls: bool, every: u64) -> Watching needs { Machine } fails { WatchFailed } {
+    let handles = std.sys.LinuxWatchHandles { ifd: -1, ep: -1 }
+    if !polls { handles = std.sys.pal_watch_linux_open() catch { e => fail WatchFailed { why: "$e" } } }
+    let w = Watching {
+        roots: move roots, follow, prune: move prune
+        mask: 0x400_0FCE | (if access { IN_ACCESSES } else { 0 })
+        handles, places: std.Map.new(), polls, next_scan: clock_ns() + every, every, scan: 0, known: std.Map.new(), missing: 0, next_look: 0, changes: []
+    }
+    if polls { walk_known(mut w, false); return w }
+    for i in 0..w.roots.len() {
+        match (try watch_root(mut w, i, false)) {
+            .Ok(_) => {},
+            .Err(e) => if e.why == ABSENT { lose_root(mut w, i) } else {
+                let why = if e.why == LIMIT { e.why.clone() } else { "${w.roots[i].path}: ${e.why}" }
+                w.close()
+                fail WatchFailed { why }
+            },
+        }
+    }
+    w
+}
+
+pub fn Watching.close(mut w: Watching) needs { std.sys.Fs } {
+    std.sys.pal_watch_linux_close(w.handles.ifd, w.handles.ep)
+    w.handles = std.sys.LinuxWatchHandles { ifd: -1, ep: -1 }
+}
+
+/// What has happened by now; waits up to `ms` for the first of it.
+pub fn Watching.take(mut w: Watching, ms: u64) -> Vec<Change> needs { Machine } fails { WatchFailed } {
+    if w.polls {
+        let now = clock_ns()
+        if now < w.next_scan { std.time.sleep(std.time.nanos(std.num.min(ms * 1_000_000, w.next_scan - now))) }
+        if clock_ns() >= w.next_scan {
+            walk_known(mut w, true)
+            w.next_scan = clock_ns() + w.every
+        }
+    } else {
+        let ready = std.sys.pal_watch_linux_wait(w.handles.ep, ms.to_i32()) catch { e => fail WatchFailed { why: "$e" } }
+        if ready { drain(mut w)? }
+        if w.missing > 0 && clock_ns() >= w.next_look { restore(mut w)? }
+    }
+    std.mem.replace(mut w.changes, [])
+}
+
+/// Why a root cannot be watched yet: it is not there.
+priv const ABSENT: str = "No such file or directory (os error 2)"
+
+priv fn os_error(e: std.os.Errno) -> str { "${e.message()} (os error ${e.code})" }
+
+/// Watches a folder; -1 is told apart from a full table by looking at the folder itself.
+priv fn add_watch(w: Watching, path: str, extra: u32) -> i32 needs { Machine } fails { WatchFailed } {
+    let wd = std.sys.pal_watch_linux_add_watch(w.handles.ifd, std.bytes.of_str(path), w.mask | extra)
+    if wd >= 0 { return wd }
+    match (try std.os.stat_bytes(path)) {
+        .Err(e) => fail WatchFailed { why: os_error(e) },
+        .Ok(st) => if !is_dir(st) { fail WatchFailed { why: os_error(std.os.Errno { code: std.os.ENOTDIR }) } },
+    }
+    match (try std.os.list_dir(path)) {
+        .Err(e) => fail WatchFailed { why: os_error(e) },
+        .Ok(_) => fail WatchFailed { why: LIMIT },
+    }
+}
+
+/// Watches a root: the tree of a folder, or a file through its folder. Answers whether it is there.
+priv fn watch_root(mut w: Watching, root: u64, announce: bool) -> bool needs { Machine } fails { WatchFailed } {
+    let path = w.roots[root].path.clone()
+    let here = match (try std.os.stat_bytes(path)) {
+        .Ok(st) => {
+            if is_dir(st) { add_tree(mut w, path, root, true, announce)?; return true }
+            true
+        },
+        .Err(e) => if e.code == std.os.ENOENT { false } else { fail WatchFailed { why: os_error(e) } },
+    }
+    let folder = dir_name(path)
+    let name = base_name(path)
+    let wd = add_watch(w, folder, 0)?
+    let place = w.places.lookup(wd) ?? WatchPlace { path: folder, tree: .None, files: [] }
+    if !place.files.any({ f => f.1 == root }) { place.files.push((name, root)) }
+    w.places.insert(wd, place)
+    here
+}
+
+/// Whether the folder is left out.
+priv fn pruned(w: Watching, path: str) -> bool { w.prune.any({ p => p.matches(path) }) }
+
+/// Watches a folder and, below a recursive root, every folder in it. `announce` tells what it holds as created.
+priv fn add_tree(mut w: Watching, folder: str, root: u64, first: bool, announce: bool) needs { Machine } fails { WatchFailed } {
+    let recursive = w.roots[root].recursive
+    let stack: Vec<(str, bool)> = [(folder.clone(), first)]
+    while !stack.is_empty() {
+        let (path, top) = stack[stack.len() - 1].clone()
+        stack.truncate(stack.len() - 1)
+        let wd = match (try add_watch(w, path, IN_ONLYDIR | (if top || w.follow { 0 } else { IN_DONT_FOLLOW }))) {
+            .Ok(wd) => wd,
+            .Err(e) => if top || e.why == LIMIT { fail e } else { continue },
+        }
+        let place = w.places.lookup(wd) ?? WatchPlace { path: path.clone(), tree: .None, files: [] }
+        // Reached again under another name (links in a circle): the first name stays.
+        if place.tree is .Some(_) && place.path != path && !top { continue }
+        place.path = path.clone()
+        place.tree = .Some(root)
+        w.places.insert(wd, place)
+        if !recursive && !announce { continue }
+        for e in std.os.list_dir(path) ?? [] {
+            let below = join(path, e.name)
+            let st = std.os.lstat_bytes(below) ?? continue
+            let folder_here = is_dir(st) || (is_link(st) && w.follow && folder_at(below))
+            if announce { w.changes.push(Change { path: below.clone(), flags: SEEN_CREATED | (if is_link(st) { SEEN_SYMLINK } else if folder_here { SEEN_DIR } else { SEEN_FILE }) }) }
+            if recursive && folder_here && !pruned(w, below) { stack.push((below, false)) }
+        }
+    }
+}
+
+priv fn folder_at(path: str) -> bool needs { std.os.Libc } { match (try std.os.stat_bytes(path)) { .Ok(st) => is_dir(st), .Err(_) => false } }
+
+/// Drops the watches of everything below a folder, and its own with `inclusive`.
+priv fn forget_below(mut w: Watching, folder: str, inclusive: bool) needs { std.sys.Fs } {
+    for wd in w.places.keys() {
+        let path = (w.places.lookup(wd) ?? continue).path
+        if if path == folder { inclusive } else { path.starts_with("$folder/") } {
+            std.sys.pal_watch_linux_rm_watch(w.handles.ifd, wd)
+            let _ = w.places.remove(wd)
+        }
+    }
+}
+
+priv fn lose_root(mut w: Watching, root: u64) needs { std.sys.Clock } {
+    if !w.roots[root].missing {
+        w.roots[root].missing = true
+        w.missing += 1
+        w.next_look = clock_ns() + RECHECK_NS
+    }
+}
+
+/// Watches the roots that are there again, and tells that they came.
+priv fn restore(mut w: Watching) needs { Machine } fails { WatchFailed } {
+    w.next_look = clock_ns() + RECHECK_NS
+    for i in 0..w.roots.len() {
+        if !w.roots[i].missing { continue }
+        match (try watch_root(mut w, i, true)) {
+            .Ok(here) => {
+                w.roots[i].missing = false
+                w.missing -= 1
+                // One that is still absent is watched through its folder now, which tells when it comes.
+                if here {
+                    let path = w.roots[i].path.clone()
+                    w.changes.push(Change { flags: SEEN_CREATED | (if folder_at(path) { SEEN_DIR } else { SEEN_FILE }), path })
+                }
+            },
+            .Err(e) => if e.why == LIMIT { fail e },
+        }
+    }
+}
+
+/// The system dropped words: say so for every root and look for folders that came unheard.
+priv fn rescan(mut w: Watching) needs { Machine } fails { WatchFailed } {
+    for i in 0..w.roots.len() {
+        w.changes.push(Change { path: w.roots[i].path.clone(), flags: SEEN_OVERFLOW, native: IN_Q_OVERFLOW })
+        if w.roots[i].missing { continue }
+        if (try watch_root(mut w, i, false)) is .Err(e) { if e.why == LIMIT { fail e } else { lose_root(mut w, i) } }
+    }
+}
+
+priv fn flags_of(mask: u32) -> u32 {
+    let flags: u32 = 0
+    if mask & IN_CREATE != 0 { flags |= SEEN_CREATED }
+    if mask & (IN_DELETE | IN_DELETE_SELF) != 0 { flags |= SEEN_REMOVED }
+    if mask & IN_MODIFY != 0 { flags |= SEEN_UPDATED }
+    if mask & IN_CLOSE_WRITE != 0 { flags |= SEEN_CLOSE_WRITE }
+    if mask & (IN_MOVED_FROM | IN_MOVE_SELF) != 0 { flags |= SEEN_RENAMED | SEEN_MOVED_FROM }
+    if mask & IN_MOVED_TO != 0 { flags |= SEEN_RENAMED | SEEN_MOVED_TO }
+    if mask & IN_ATTRIB != 0 { flags |= SEEN_ATTRIBUTES }
+    if mask & IN_ACCESSES != 0 { flags |= SEEN_PLATFORM }
+    flags
+}
+
+priv fn drain(mut w: Watching) needs { Machine } fails { WatchFailed } {
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let n = std.sys.pal_watch_linux_read(w.handles.ifd, mut buf)
+        if n <= 0 { return }
+        let end = n.to_u64()
+        let at: u64 = 0
+        while at + 16 <= end {
+            let long = word_at(buf, at + 12).to_u64()
+            let from = at + 16
+            if from + long > end { break }
+            let stop = from
+            while stop < from + long && buf[stop] != 0 { stop += 1 }
+            heard(mut w, watch_number(word_at(buf, at)), word_at(buf, at + 4), word_at(buf, at + 8), std.text.from_utf8_lossy(buf[from..stop]))?
+            at = from + long
+        }
+    }
+}
+
+priv fn word_at(b: Vec<u8>, at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+
+priv fn heard(mut w: Watching, wd: i32, mask: u32, cookie: u32, name: str) needs { Machine } fails { WatchFailed } {
+    if mask & IN_Q_OVERFLOW != 0 { rescan(mut w)?; return }
+    let place = w.places.lookup(wd) ?? return
+    if name.is_empty() { heard_self(mut w, wd, mask, place); return }
+    if flags_of(mask) == 0 { return }
+    let folder = mask & IN_ISDIR != 0
+    let flags = flags_of(mask) | (if folder { SEEN_DIR } else { SEEN_FILE })
+    let came = mask & (IN_CREATE | IN_MOVED_TO) != 0
+    // A single file that turns out to be a folder.
+    let grown: Option<u64> = .None
+    for (file, root) in place.files {
+        if file != name { continue }
+        w.changes.push(Change { path: w.roots[root].path.clone(), flags, native: mask, id: cookie.to_u64() })
+        if folder && came { grown = .Some(root) }
+    }
+    if grown is .Some(root) { if (try add_tree(mut w, w.roots[root].path.clone(), root, true, true)) is .Err(e) { if e.why == LIMIT { fail e } } }
+    let .Some(root) = place.tree else { return }
+    let path = join(place.path, name)
+    w.changes.push(Change { path: path.clone(), flags, native: mask, id: cookie.to_u64() })
+    if !folder { return }
+    // Created or moved in: what it holds by now came before the watch.
+    if came { if w.roots[root].recursive && !pruned(w, path) { add_tree(mut w, path, root, false, true)? } }
+    else if mask & IN_MOVED_FROM != 0 { forget_below(mut w, path, true) }
+}
+
+/// Something about a watched folder itself.
+priv fn heard_self(mut w: Watching, wd: i32, mask: u32, place: WatchPlace) needs { Machine } {
+    let root: Option<u64> = match place.tree { .Some(r) => if w.roots[r].path == place.path { .Some(r) } else { .None }, .None => .None }
+    if mask & IN_IGNORED != 0 {
+        let _ = w.places.remove(wd)
+        if root is .Some(r) { lose_root(mut w, r) }
+        for (_, r) in place.files { lose_root(mut w, r) }
+        return
+    }
+    if root is .Some(_) && flags_of(mask) != 0 { w.changes.push(Change { path: place.path.clone(), flags: flags_of(mask) | SEEN_DIR, native: mask }) }
+    if mask & IN_MOVE_SELF != 0 && (root is .Some(_) || !place.files.is_empty()) {
+        // The watches go with the folder, but its old name is what is watched.
+        forget_below(mut w, place.path, false)
+        std.sys.pal_watch_linux_rm_watch(w.handles.ifd, wd)
+    }
+}
+
+/// -1, as the kernel writes it, goes with a message that events were lost.
+priv fn watch_number(word: u32) -> i32 { if word > 2147483647 { -1 } else { word.to_i32() } }
+
+priv fn stamp_of(st: std.sys.CStat) -> Stamp {
+    let (m, c) = (std.sys.stat_mtime(st), std.sys.stat_ctime(st))
+    Stamp {
+        kind: if is_dir(st) { SEEN_DIR } else if is_link(st) { SEEN_SYMLINK } else { SEEN_FILE }
+        modified: m.sec, modified_ns: m.nsec, changed: c.sec, changed_ns: c.nsec, size: std.sys.stat_size(st).to_u64(), mode: std.sys.stat_mode(st)
+        uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st), links: std.sys.stat_nlink(st)
+    }
+}
+
+priv fn stamp_changes(old: Stamp, now: Stamp) -> u32 {
+    let flags: u32 = 0
+    if old.modified != now.modified || old.modified_ns != now.modified_ns || old.size != now.size { flags |= SEEN_UPDATED }
+    if old.uid != now.uid || old.gid != now.gid { flags |= SEEN_OWNER }
+    if old.links != now.links { flags |= SEEN_LINK }
+    // Every write moves the time of the last change; alone it tells of attributes.
+    if old.mode != now.mode || (flags == 0 && (old.changed != now.changed || old.changed_ns != now.changed_ns)) { flags |= SEEN_ATTRIBUTES }
+    flags
+}
+
+/// Looks at every root and compares with the time before.
+priv fn walk_known(mut w: Watching, tell: bool) needs { std.os.Libc } {
+    w.scan += 1
+    for root in w.roots {
+        let stack: Vec<(str, bool)> = [(root.path.clone(), true)]
+        while !stack.is_empty() {
+            let (path, top) = stack[stack.len() - 1].clone()
+            stack.truncate(stack.len() - 1)
+            let first: Option<std.sys.CStat> = if top || w.follow { try std.os.stat_bytes(path) } else { .None }
+            let st = match first { .Some(st) => st, .None => std.os.lstat_bytes(path) ?? continue }
+            let now = stamp_of(st)
+            if w.known.lookup_str(path) is .Some(k) {
+                // Listed already, through a second root.
+                if k.scan == w.scan { continue }
+                if tell {
+                    if k.stamp.kind == now.kind {
+                        let flags = stamp_changes(k.stamp, now)
+                        if flags != 0 { w.changes.push(Change { path: path.clone(), flags: flags | now.kind }) }
+                    } else {
+                        w.changes.push(Change { path: path.clone(), flags: SEEN_REMOVED | k.stamp.kind })
+                        w.changes.push(Change { path: path.clone(), flags: SEEN_CREATED | now.kind })
+                    }
+                }
+            } else if tell { w.changes.push(Change { path: path.clone(), flags: SEEN_CREATED | now.kind }) }
+            w.known.insert(path.clone(), Known { stamp: now, scan: w.scan })
+            if is_dir(st) && (top || root.recursive) { for e in std.os.list_dir(path) ?? [] { stack.push((join(path, e.name), false)) } }
+        }
+    }
+    if !tell { return }
+    for path in w.known.keys() {
+        let k = w.known.lookup_str(path) ?? continue
+        if k.scan == w.scan { continue }
+        w.changes.push(Change { path: path.clone(), flags: SEEN_REMOVED | k.stamp.kind })
+        let _ = w.known.remove(path)
+    }
+}
+
+priv fn clock_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
