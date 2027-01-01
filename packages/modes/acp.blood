@@ -1,0 +1,187 @@
+/// `omp acp` and `--mode acp`: an editor drives any number of sessions over the Agent Client Protocol.
+///
+///     let link = omp.modes.AcpLink.new()
+///     defer omp.modes.AcpLink.release(move link)
+///     provide { the program's layer of omp.modes.AcpHost } { omp.modes.serve_acp(link) }
+///
+/// The host runs a turn inside `provide { omp.modes.Front.Acp(link, id) }` and asks before the calls `acp_always_asks` names.
+/// Beside its own calls it uses `link.say` (what a slash command prints), `link.push` (the result of a background job),
+/// `link.changed` (title, model, mode or commands are different now), and `link.shares_files` with `link.read_file` and
+/// `link.write_file` where the editor's unsaved texts count.
+namespace omp.modes
+
+/// How long a client that left keeps its running prompts, and how long a cancelled run may take to end.
+priv const DRAIN_MS: i64 = 30_000
+priv const CANCEL_MS: i64 = 9_000
+
+priv struct AcpCall { id: std.json.Value, method: str, params: std.json.Value }
+
+/// The tasks that carry requests out: in order, beside everything else, and prompts by session.
+priv struct AcpLanes {
+    serial: std.sync.Channel<AcpCall>
+    aside: std.sync.Channel<AcpCall>
+    prompts: std.sync.Channel<str>
+}
+
+/// Serves one client until it closes stdin. Nothing else may write to stdout.
+pub fn serve_acp(link: AcpLink) needs { AcpHost, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    if std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.eprintln("omp acp: ACP server speaking JSON-RPC over stdio.")
+        std.sys.Stdio.eprintln("This command is meant to be spawned by an ACP client (e.g. Zed's \"agent_servers\" config), not run directly.")
+        std.sys.Stdio.eprintln("Waiting for protocol frames on stdin; logs: ${std.path.join(omp.core.config_root(), "logs")}")
+    }
+    let (home, host) = (omp.core.user_home(), std.sys.Env.hostname() ?? "unknown")
+    std.sync.Shared.with_mutex(link.desk) { mut d =>
+        d.home = home.clone()
+        d.host = host.clone()
+    }
+    let lanes = AcpLanes { serial: std.sync.Channel.new<AcpCall>(4096), aside: std.sync.Channel.new<AcpCall>(4096), prompts: std.sync.Channel.new<str>(4096) }
+    defer {
+        let AcpLanes { serial, aside, prompts } = move lanes
+        std.sync.Channel.release(move serial)
+        std.sync.Channel.release(move aside)
+        std.sync.Channel.release(move prompts)
+    }
+    scope {
+        let writer = fork { write_acp(link) }
+        let keeper = fork { keep_time(link) }
+        serve_lanes(link, lanes)
+        keeper.join_ok()
+        let left: Vec<str> = std.sync.Shared.with_mutex(link.desk) { mut d =>
+            let ids: Vec<str> = []
+            for s in d.sessions { ids.push(s.id.clone()) }
+            d.sessions = []
+            ids
+        }
+        for id in left { AcpHost.close(id, false) }
+        std.sync.Channel.close(link.out)
+        writer.join_ok()
+    }
+}
+
+priv fn serve_lanes(l: AcpLink, lanes: AcpLanes) needs { AcpHost, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let serial = fork { serve_requests(l, lanes.serial) }
+        let aside = fork { std.tasks.parallel_for(4) { _ => serve_requests(l, lanes.aside) } }
+        // Each of these runs the prompts of one session at a time.
+        let prompts = fork { std.tasks.parallel_for(8) { _ => serve_prompts(l, lanes.prompts) } }
+        read_acp(l, lanes)
+        std.sync.Channel.close(lanes.serial)
+        std.sync.Channel.close(lanes.aside)
+        // What is running may finish; a script can pipe a prompt in and wait for the answer.
+        let begun = wall_ms()
+        while is_working(l) && wall_ms() - begun < DRAIN_MS { std.sys.Clock.sleep(std.time.millis(4)) }
+        std.sync.Shared.with_mutex(l.desk) { mut d => d.closing = true }
+        std.sync.Channel.close(lanes.prompts)
+        serial.join_ok()
+        aside.join_ok()
+        prompts.join_ok()
+    }
+}
+
+priv fn is_working(l: AcpLink) -> bool { std.sync.Shared.with_mutex(l.desk) { mut d => d.requests > 0 || d.sessions.any({ s => s.served }) } }
+
+/// Keeps taking lines after the client is gone, so nobody waits for a full channel.
+priv fn write_acp(l: AcpLink) needs { std.sys.Stdio } {
+    let gone = false
+    loop {
+        let frame = try { l.out.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if !gone && (try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("${json_line(frame)}\n"))) is .Err(_) { gone = true }
+    }
+}
+
+priv fn read_acp(l: AcpLink, lanes: AcpLanes) needs { AcpHost, std.sys.Stdio, std.sys.Random } {
+    let buf = std.bytes.Bytes.with_capacity(READ_BYTES)
+    let seen: u64 = 0
+    loop {
+        if (std.sys.Stdio.read_in_max(mut buf, READ_BYTES) ?? 0) == 0 { break }
+        let start: u64 = 0
+        while std.bytes.find_byte_opt(buf.view_range(seen, buf.len()), '\n') is .Some(n) {
+            on_acp_line(l, lanes, buf.view_range(start, seen + n))
+            start = seen + n + 1
+            seen = start
+        }
+        buf.consume(start)
+        seen = buf.len()
+    }
+    // The last line may have no line feed.
+    if !buf.is_empty() { on_acp_line(l, lanes, buf.view_of()) }
+}
+
+priv fn on_acp_line(l: AcpLink, lanes: AcpLanes, raw: [u8]) needs { AcpHost } {
+    let text = std.text.from_utf8_slice(raw) ?? ""
+    if text.trim().is_empty() && !raw.is_empty() && raw[0] < 0x80 { return }
+    let frame = std.json.Value.parse(text) ?? .Null
+    if !frame.is_object() {
+        acp_send(l, [acp_error(.Null, AcpRefusal { code: -32700, message: "Parse error" })])
+        return
+    }
+    let .Some(method) = omp.core.text_at(frame, "method") else {
+        take_editor_answer(l, frame)
+        return
+    }
+    let params = omp.core.at(frame, "params") ?? .Null
+    let id = omp.core.at(frame, "id")
+    if method == "session/cancel" {
+        // Stopping cannot wait for anything.
+        cancel_session(l, omp.core.text_or(params, "sessionId", ""))
+        if id is .Some(asked) { acp_send(l, [acp_answer(asked, nothing())]) }
+        return
+    }
+    // Other notifications have nobody to hear them.
+    let .Some(asked) = id else { return }
+    if method == "initialize" { std.sync.Shared.with_mutex(l.desk) { mut d => d.client = omp.core.at(params, "clientCapabilities") ?? .Null } }
+    let call = AcpCall { id: asked, method: method.clone(), params }
+    std.sync.Shared.with_mutex(l.desk) { mut d => d.requests += 1 }
+    // Opening may wait for servers, and steering for the turn to begin.
+    let is_slow = ["session/new", "session/load", "session/resume", "session/fork", "session/list", "_session/steering"].any({ m => m == method })
+        || (method.starts_with("_") || method == "speech.models.list")
+    if method == "session/prompt" { queue_prompt(l, lanes, call) } else { let _ = if is_slow { lanes.aside.send(call) } else { lanes.serial.send(call) } }
+}
+
+priv fn serve_requests(l: AcpLink, lane: std.sync.Channel<AcpCall>) needs { AcpHost, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    loop {
+        let c = try { lane.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let frame = match (try acp_request(l, c.method, c.params)) {
+            .Ok(result) => acp_answer(c.id, result),
+            .Err(why) => acp_error(c.id, acp_refusal(why, omp.core.text_or(c.params, "sessionId", ""))),
+        }
+        acp_send(l, [frame])
+        std.sync.Shared.with_mutex(l.desk) { mut d => d.requests -= 1 }
+    }
+}
+
+/// Greets new sessions, tells changes, and ends sessions whose cancelled run does not stop.
+priv fn keep_time(l: AcpLink) needs { AcpHost, std.sys.Clock } {
+    loop {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let now = wall_ms()
+        let (over, due, changed): (bool, Vec<AcpDue>, Vec<str>) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+            let later: Vec<(i64, AcpDue)> = []
+            for (session, turn) in d.stopping { later.push((now + CANCEL_MS, .Expire { session: session.clone(), turn })) }
+            d.stopping = []
+            let due: Vec<AcpDue> = []
+            for (at, what) in d.due { if at <= now { due.push(what.clone()) } else { later.push((at, what.clone())) } }
+            d.due = later
+            let changed: Vec<str> = []
+            for i in 0..d.sessions.len() {
+                if !d.sessions[i].changed || !d.sessions[i].known { continue }
+                d.sessions[i].changed = false
+                changed.push(d.sessions[i].id.clone())
+            }
+            (d.closing, due, changed)
+        }
+        if over { return }
+        for what in due {
+            match what {
+                .Greet { session, troubles } => greet(l, session, troubles),
+                .Expire { session, turn } => if is_stuck(l, session, turn) { drop_session(l, session, false) },
+            }
+        }
+        for id in changed { tell_changes(l, id) }
+    }
+}
+
+priv fn is_stuck(l: AcpLink, id: str, turn: u64) -> bool {
+    std.sync.Shared.with_mutex(l.desk) { mut d => match session_at(d, id) { .Some(i) => d.sessions[i].running && d.sessions[i].turn == turn, .None => false } }
+}

@@ -1,0 +1,325 @@
+/// What can go wrong between omp and a server, and how the model and the person read it.
+namespace omp.mcp
+
+@derive(Copy, Eq, Show)
+pub enum Failure { Connect, Timeout, Eof, Reset, Malformed, Rpc, Http, Closed, Unknown, Aborted }
+
+pub fn Failure.name(f: Failure) -> str {
+    match f {
+        .Connect => "connect", .Timeout => "timeout", .Eof => "eof", .Reset => "reset", .Malformed => "malformed_response"
+        .Rpc => "json_rpc", .Http => "http_status", .Closed => "closed", .Unknown => "unknown", .Aborted => "aborted"
+    }
+}
+
+/// The step a request had reached.
+@derive(Copy, Eq, Show)
+pub enum Stage { Connect, Send, Receive, Decode, Protocol }
+
+pub fn Stage.name(s: Stage) -> str {
+    match s { .Connect => "connect", .Send => "send", .Receive => "receive", .Decode => "decode", .Protocol => "protocol" }
+}
+
+pub struct Fault {
+    /// `stdio`, `http` or `unknown`.
+    pub transport: str = "unknown"
+    pub stage: Stage = .Protocol
+    pub failure: Failure
+    /// Cleaned of credentials when it is shown, see `Fault.text`.
+    pub message: str
+    /// The server never ran the request, so it may be sent again.
+    pub retryable: bool = false
+    /// An HTTP status, an exit code or a JSON-RPC code.
+    pub code: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    /// The server's JSON-RPC error as it came.
+    pub rpc: std.json.Value = .Null
+    /// The HTTP status, also when the body was a JSON-RPC error; 0 without one.
+    pub status: u64 = 0
+    /// The `WWW-Authenticate` header of a refusal.
+    pub challenge: str = ""
+    /// The `Mcp-Auth-Server` header of a refusal.
+    pub auth_server: str = ""
+}
+
+pub fn aborted() -> Fault { Fault { failure: .Aborted, message: "Operation aborted" } }
+
+/// The server wants to know who asks.
+pub fn Fault.wants_login(f: Fault) -> bool { f.status == 401 || f.status == 403 }
+
+pub fn not_connected(transport: str) -> Fault {
+    Fault { transport: transport.clone(), stage: .Connect, failure: .Closed, message: "Transport not connected", retryable: true }
+}
+
+pub fn malformed(transport: str, message: str) -> Fault {
+    Fault { transport: transport.clone(), stage: .Decode, failure: .Malformed, message: message.clone() }
+}
+
+/// The message without credentials.
+pub fn Fault.text(f: Fault) -> str { clean(f.message, 1_000) }
+
+/// The JSON-RPC code, when the server answered with an error of its own.
+pub fn Fault.rpc_code(f: Fault) -> Option<i64> {
+    match omp.core.at(f.rpc, "code") { .Some(c) => c.as_i64(), .None => .None }
+}
+
+/// The fault for the `error` of a JSON-RPC response.
+pub fn rpc_fault(transport: str, error: std.json.Value, trace_id: Option<str>) -> Fault {
+    let .Some(code) = (omp.core.at(error, "code") ?? .Null).as_i64() else { return malformed(transport, "Malformed JSON-RPC error response") }
+    let .Some(said) = omp.core.text_at(error, "message") else { return malformed(transport, "Malformed JSON-RPC error response") }
+    let message = "MCP error $code: $said"
+    if code == -32021 {
+        let names: Vec<str> = []
+        for n in needed_capabilities(error) { names.push("\"$n\"") }
+        let listed = if names.is_empty() { "it did not name" } else { std.text.join(names, ", ") }
+        message = "MCP error $code: the server needs the client capability $listed, which this request did not declare"
+    }
+    Fault {
+        transport: transport.clone(), stage: .Protocol, failure: .Rpc, message, code: .Some("$code")
+        trace_id: match trace_id { .Some(t) => .Some(t.clone()), .None => find_trace(omp.core.at(error, "data") ?? .Null, 0) }
+        rpc: error.clone()
+    }
+}
+
+priv fn needed_capabilities(error: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    omp.core.each_field(omp.core.at(omp.core.at(error, "data") ?? .Null, "requiredCapabilities") ?? .Null) { k, _v => out.push(k.clone()) }
+    out
+}
+
+/// Whether the server dropped the session the request was sent on.
+pub fn Fault.is_stale_session(f: Fault) -> bool {
+    if !(f.failure is .Http | .Rpc) { return false }
+    let text = std.text.ascii_lower_str(f.message)
+    for words in ["unknown session", "expired session", "invalid session", "session not found", "session expired", "session is invalid"] {
+        if text.contains(words) { return true }
+    }
+    false
+}
+
+/// Whether a new connection and one more try may help without running anything twice.
+pub fn Fault.may_retry(f: Fault) -> bool {
+    match f.failure {
+        .Connect | .Reset | .Eof | .Closed => f.retryable,
+        .Http => f.status == 404 || f.status == 502 || f.status == 503 || f.is_stale_session(),
+        .Rpc => f.is_stale_session(),
+        _ => false,
+    }
+}
+
+/// The scopes a 403 for want of scope asks for; none for every other refusal.
+pub fn Fault.missing_scope(f: Fault) -> Option<str> {
+    if !(f.failure is .Http) || challenge_value(f.challenge, "error") != .Some("insufficient_scope") { return .None }
+    .Some(challenge_value(f.challenge, "scope") ?? "")
+}
+
+/// One parameter of a `WWW-Authenticate` challenge, quoted or not.
+pub fn challenge_value(header: str, name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(header)
+    let from: u64 = 0
+    loop {
+        let .Ok(at) = try lower.find_from(name, from) else { return .None }
+        from = at + name.len()
+        let starts = at == 0 || lower.byte(at - 1) == ' ' || lower.byte(at - 1) == ',' || lower.byte(at - 1) == '\t'
+        let rest = header[from..header.len()].trim()
+        if !starts || !rest.starts_with("=") || is_quoted(header, at) { continue }
+        let value = rest[1..rest.len()].trim()
+        if value.starts_with("\"") { return .Some(unquoted(value)) }
+        let end: u64 = 0
+        while end < value.len() && value.byte(end) != ',' && value.byte(end) != ' ' { end += 1 }
+        return .Some(value[0..end].clone())
+    }
+}
+
+priv fn unquoted(value: str) -> str {
+    let out = ""
+    let i: u64 = 1
+    while i < value.len() && value.byte(i) != '"' {
+        if value.byte(i) == '\\' && i + 1 < value.len() { i += 1 }
+        let d = std.text.decode_char(value, i)
+        out.push(value[i..i + d.len])
+        i += d.len
+    }
+    out
+}
+
+/// Whether the byte sits inside a quoted string of the header.
+priv fn is_quoted(header: str, at: u64) -> bool {
+    let inside = false
+    let i: u64 = 0
+    while i < at {
+        if header.byte(i) == '\\' && inside { i += 1 } else if header.byte(i) == '"' { inside = !inside }
+        i += 1
+    }
+    inside
+}
+
+priv fn Fault.next_step(f: Fault) -> str {
+    if !f.retryable && f.failure is .Connect | .Eof | .Reset | .Closed {
+        return "The connection was lost after the request was sent, so it may already have run; check its effect before retrying."
+    }
+    match f.failure {
+        .Connect => "Check that the MCP server is running and reachable, then retry.",
+        .Timeout => "Raise this server's `timeout` (ms) in its MCP config or set OMP_MCP_TIMEOUT_MS; the request outcome is unknown.",
+        .Eof | .Reset => if f.transport == "stdio" {
+            "Inspect the MCP subprocess logs, restart the server, then retry."
+        } else {
+            "Check the MCP server logs and availability, then retry."
+        },
+        .Malformed => "Inspect the MCP server logs for an invalid JSON-RPC response.",
+        .Rpc => if f.rpc_code() != .Some(-32021) {
+            "Address the server-reported MCP error before retrying."
+        } else if needed_capabilities(f.rpc).contains("elicitation") {
+            "The server asks questions, which a tool call can answer only where omp can show it a form: the TUI, --mode rpc-ui, or an ACP client with forms. Retrying here fails the same way."
+        } else {
+            "omp does not offer this capability, so retrying fails the same way."
+        },
+        .Http => if f.retryable { "Check the MCP server status, then retry." } else { "Check the MCP endpoint and authentication configuration." },
+        .Closed => "Reconnect the MCP server, then retry.",
+        .Unknown | .Aborted => "Inspect the MCP server logs and transport configuration.",
+    }
+}
+
+/// The failure of a tool call as the model reads it.
+pub fn Fault.report(f: Fault, server: str, tool: str) -> str {
+    let lines: Vec<str> = [
+        "MCP failure", "server: ${clean(server, 1_000)}", "tool: ${clean(tool, 1_000)}", "transport: ${f.transport}", "stage: ${f.stage.name()}"
+        "failure: ${f.failure.name()}", "retryable: ${if f.retryable { "yes" } else { "no" }}", "message: ${f.text()}"
+    ]
+    if f.code is .Some(code) { lines.push("code: $code") }
+    if f.trace_id is .Some(id) { lines.push("trace_id: $id") }
+    if omp.core.at(f.rpc, "data") is .Some(data) { lines.push("data: ${shown_data(data)}") }
+    lines.push("next: ${f.next_step()}")
+    std.text.join(lines, "\n")
+}
+
+/// The headers a server may name its request in.
+pub const TRACE_HEADERS: [str; 5] = ["traceparent", "x-request-id", "x-trace-id", "x-correlation-id", "cf-ray"]
+
+/// An id that is safe to show, or nothing.
+pub fn trace_of(raw: str) -> Option<str> {
+    let id = raw.trim()
+    if id.is_empty() || id.len() > 128 { return .None }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != ':' && b != '/' && b != '-' { return .None }
+    }
+    .Some(id.clone())
+}
+
+priv fn find_trace(data: std.json.Value, depth: u64) -> Option<str> {
+    if depth > 5 { return .None }
+    let found: Option<str> = .None
+    omp.core.each_field(data) { key, value =>
+        if found is .None {
+            let plain = std.text.ascii_lower_str(key).replace("-", "").replace("_", "")
+            if plain == "traceid" || plain == "requestid" || plain == "correlationid" || plain == "traceparent" { found = trace_of(value.as_str() ?? "") }
+            if found is .None { found = find_trace(value, depth + 1) }
+        }
+    }
+    found
+}
+
+priv const SECRET_WORDS: [str; 10] = ["authorization", "bearer", "cookie", "secret", "password", "passwd", "pwd", "token", "credential", "signature"]
+
+priv fn is_secret_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    for w in SECRET_WORDS { if lower.contains(w) { return true } }
+    let plain = lower.replace("-", "").replace("_", "")
+    plain.contains("apikey") || plain.contains("privatekey") || plain.contains("accesskey")
+}
+
+priv fn cleaned_data(v: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 5 { return .Str("[truncated]") }
+    match v {
+        .Str(s) => .Str(clean(s, 256)),
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..std.num.min(items.len(), 30u64) { out.push(cleaned_data(items[i], depth + 1)) }
+            omp.core.list(move out)
+        },
+        .Object { .. } => {
+            let o = omp.core.Obj.new()
+            let count: u64 = 0
+            omp.core.each_field(v) { key, value =>
+                count += 1
+                if count <= 30 { o.put(key, if is_secret_key(key) { std.json.Value.Str("[redacted]") } else { cleaned_data(value, depth + 1) }) }
+            }
+            omp.core.Obj.done(move o)
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn shown_data(data: std.json.Value) -> str {
+    let text = cleaned_data(data, 0).encode()
+    if text.len() <= 2_000 { return text }
+    let room: u64 = 1_936
+    loop {
+        let o = omp.core.Obj.new()
+        o.flag("truncated", true)
+        o.text("preview", omp.core.clip(text, room))
+        let bounded = omp.core.Obj.encode(move o)
+        if bounded.len() <= 2_000 || room < 64 { return bounded }
+        room -= std.num.min(room, bounded.len() - 2_000)
+    }
+}
+
+/// Text of a server or a transport without the credentials it may carry.
+pub fn clean(text: str, max: u64) -> str {
+    let out = redact(r#"\b(Bearer|Basic)\s+(?![\w.~+/-]+\s*=\s*")[^\s,;]+"#, text, " [redacted]")
+    out = redact(r#"([?&](?:access[-_]?token|api[-_]?key|key|token|secret|password)=)[^&#\s]+"#, out, "[redacted]")
+    out = redact(r#"((?:authorization|api[-_]?key|private[-_]?key|access[-_]?key|token|secret|passw(?:or)?d|pwd|credential)\s*[:=]\s*)[^\s,;}]+"#, out, "[redacted]")
+    omp.core.clip(out, max).trim().clone()
+}
+
+/// Replaces what follows group 1 of every match, in any case.
+priv fn redact(pattern: str, text: str, mark: str) -> str {
+    let m = match (try regex.compile_pcre_with(pattern, regex.PcreOptions { case_insensitive: true })) { .Ok(m) => m, .Err(_) => return "[unreadable]" }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let .Ok(found) = try m.try_captures_at(text, at) else { return "[unreadable]" }
+        let .Some(groups) = found else { break }
+        let (.Some(whole), .Some(kept)) = (groups[0], groups[1]) else { break }
+        out.push(text[at..kept.hi])
+        out.push(mark)
+        at = whole.hi
+    }
+    if at == 0 { return text.clone() }
+    out.push(text[at..text.len()])
+    out
+}
+
+test "a failure names what happened and what to do, without credentials" {
+    let f = Fault { transport: "http", stage: .Receive, failure: .Http, message: "HTTP 401: Authorization: Bearer abc.def?token=xyz", status: 401, code: .Some("401"), trace_id: .Some("req-1") }
+    let said = f.report("s", "t")
+    assert !said.contains("abc.def") && !said.contains("xyz")
+    assert said.starts_with("MCP failure\nserver: s\ntool: t\ntransport: http\nstage: receive\nfailure: http_status\nretryable: no\nmessage: HTTP 401: ")
+    assert said.ends_with("\ncode: 401\ntrace_id: req-1\nnext: Check the MCP endpoint and authentication configuration.")
+}
+
+test "the error of a server keeps its data, with secrets and depth bounded" {
+    let e = std.json.Value.parse(r#"{"code":-32000,"message":"boom","data":{"request_id":"r/7","client_secret":"s3","list":[1,"password=hunter2"]}}"#)?
+    let f = rpc_fault("stdio", e, .None)
+    assert f.message == "MCP error -32000: boom" && f.trace_id == .Some("r/7")
+    assert f.report("s", "t").contains(r#"data: {"request_id":"r/7","client_secret":"[redacted]","list":[1,"password=[redacted]"]}"#)
+    assert rpc_fault("http", std.json.Value.parse(r#"{"message":"x"}"#)?, .None).failure is .Malformed
+    let needs = rpc_fault("http", std.json.Value.parse(r#"{"code":-32021,"message":"x","data":{"requiredCapabilities":{"elicitation":{}}}}"#)?, .None)
+    assert needs.message.contains("client capability \"elicitation\"") && needs.report("s", "t").contains("where omp can show it a form")
+}
+
+test "only what never ran is sent again" {
+    assert not_connected("stdio").may_retry()
+    assert !Fault { failure: .Eof, message: "x" }.may_retry()
+    assert Fault { failure: .Http, status: 503, message: "x" }.may_retry()
+    assert !Fault { failure: .Http, status: 500, message: "x" }.may_retry()
+    assert Fault { failure: .Rpc, message: "MCP error -32001: Unknown or expired session" }.may_retry()
+    assert !Fault { failure: .Timeout, message: "x", retryable: true }.may_retry()
+}
+
+test "challenge parameters are read quoted and bare, never from inside a quoted value" {
+    let h = r#"Bearer error="insufficient_scope", scope="a b", resource_metadata=https://x/y"#
+    assert challenge_value(h, "scope") == .Some("a b") && challenge_value(h, "resource_metadata") == .Some("https://x/y")
+    assert challenge_value(r#"Bearer realm="scope=no""#, "scope") is .None
+    assert clean(h, 1_000).contains("scope=\"a b\"")
+}

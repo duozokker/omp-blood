@@ -1,0 +1,235 @@
+/// Reads the answer of `generateContent`: one JSON chunk after the other becomes blocks, usage and a stop reason.
+namespace omp.llm.wire
+
+/// Token counts as Google reports them.
+@derive(Copy)
+pub struct GoogleCounts { pub prompt: u64 = 0, pub answer: u64 = 0, pub thoughts: u64 = 0, pub total: u64 = 0, pub cached: u64 = 0 }
+
+priv fn GoogleCounts.of(v: std.json.Value) -> GoogleCounts {
+    GoogleCounts {
+        prompt: omp.core.uint_at(v, "promptTokenCount") ?? 0, answer: omp.core.uint_at(v, "candidatesTokenCount") ?? 0
+        thoughts: omp.core.uint_at(v, "thoughtsTokenCount") ?? 0, total: omp.core.uint_at(v, "totalTokenCount") ?? 0
+        cached: omp.core.uint_at(v, "cachedContentTokenCount") ?? 0
+    }
+}
+
+priv fn GoogleCounts.plus(a: GoogleCounts, b: GoogleCounts) -> GoogleCounts {
+    GoogleCounts { prompt: a.prompt + b.prompt, answer: a.answer + b.answer, thoughts: a.thoughts + b.thoughts, total: a.total + b.total, cached: a.cached + b.cached }
+}
+
+/// The cached tokens are part of the prompt. Google leaves the prompt out at times.
+pub fn GoogleCounts.usage(c: GoogleCounts) -> omp.core.Usage {
+    let output = c.answer + c.thoughts
+    let prompt = if c.prompt > 0 { c.prompt } else if c.total > output { c.total - output } else { 0 }
+    let cache_read = std.num.min(c.cached, prompt)
+    omp.core.Usage { input: prompt - cache_read, output, cache_read, total: c.total, reasoning: if c.thoughts > 0 { .Some(c.thoughts) } else { .None } }
+}
+
+/// An answer being read. A long one comes in segments: `resume` holds the token that asks for the next.
+pub struct GoogleAnswer {
+    pub draft: omp.llm.Draft
+    pub resume: Option<str> = .None
+    priv finish: str = ""
+    /// The text or thinking block still open.
+    priv block: Option<u64> = .None
+    priv fence: FenceStrip = FenceStrip {}
+    /// The call whose arguments still stream.
+    priv call: Option<u64> = .None
+    priv args: PartialArgs
+    /// What the finished segments used, and the current one.
+    priv earlier: Option<GoogleCounts> = .None
+    priv segment: GoogleCounts = GoogleCounts {}
+}
+
+pub fn GoogleAnswer.new(model: omp.core.Model) -> GoogleAnswer needs { std.sys.Clock } {
+    GoogleAnswer { draft: omp.llm.Draft.new(model), args: PartialArgs.new() }
+}
+
+/// Takes one chunk in.
+pub fn GoogleAnswer.push(mut a: GoogleAnswer, chunk: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    if omp.core.at(chunk, "error") is .Some(e) { if !(e is .Null) { fail google_stream_error(e) } }
+    let candidates = omp.core.items_at(chunk, "candidates")
+    let feedback = omp.core.at(chunk, "promptFeedback") ?? .Null
+    let reason = omp.core.text_or(feedback, "blockReason", "")
+    if candidates.is_empty() && !reason.is_empty() {
+        let detail = omp.core.text_or(feedback, "blockReasonMessage", "")
+        let t = omp.llm.Trouble.of(.Refused, "Request blocked by Google ($reason)${if detail.is_empty() { "" } else { ": $detail" }}")
+        t.failure.final = true
+        fail t
+    }
+    if !candidates.is_empty() {
+        for part in omp.core.items_at(omp.core.at(candidates[0], "content") ?? .Null, "parts") {
+            a.words(part, on)
+            if omp.core.at(part, "functionCall") is .Some(call) {
+                a.end_block(on)
+                a.take_call(part, call, on)?
+            }
+        }
+        let finish = omp.core.text_or(candidates[0], "finishReason", "")
+        let token = omp.core.text_or(candidates[0], "continuationToken", "")
+        if finish == "CONTINUATION" && !token.is_empty() { a.resume = .Some(token) } else if !finish.is_empty() { a.finish = finish }
+    }
+    if omp.core.at(chunk, "usageMetadata") is .Some(u) { a.count(GoogleCounts.of(u)) }
+}
+
+/// Every segment is billed in full, so the counts add up; the size of the conversation is the last segment's own total.
+priv fn GoogleAnswer.count(mut a: GoogleAnswer, now: GoogleCounts) {
+    a.segment = now
+    let .Some(before) = a.earlier else {
+        a.draft.message.usage = now.usage()
+        return
+    }
+    a.draft.message.usage = before.plus(now).usage()
+    let size = if now.total > 0 { now.total } else { now.prompt + now.answer + now.thoughts }
+    a.draft.message.usage_carry = [("contextTokens", std.json.Value.from_u64(size))]
+}
+
+/// Begins the next segment.
+pub fn GoogleAnswer.next_segment(mut a: GoogleAnswer) {
+    a.earlier = .Some((a.earlier ?? GoogleCounts {}).plus(a.segment))
+    a.segment = GoogleCounts {}
+    a.resume = .None
+}
+
+/// Text or a thought. An empty part with a signature signs the open block.
+priv fn GoogleAnswer.words(mut a: GoogleAnswer, part: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let .Some(text) = omp.core.text_at(part, "text") else { return }
+    let is_thought = omp.core.flag_at(part, "thought") ?? false
+    let signature = omp.core.text_or(part, "thoughtSignature", "")
+    if text.is_empty() {
+        if signature.is_empty() || omp.core.at(part, "functionCall") is .Some(_) { return }
+        if is_thought && !a.is_thinking() { a.open_block(true, on) }
+        a.sign_block(signature)
+        return
+    }
+    if a.block is .None || a.is_thinking() != is_thought { a.open_block(is_thought, on) }
+    a.sign_block(signature)
+    a.draft.add(on, a.block ?? 0, if is_thought { a.fence.push(text) } else { text })
+}
+
+priv fn GoogleAnswer.is_thinking(a: GoogleAnswer) -> bool {
+    match a.block { .Some(i) => a.draft.message.content[i] is .Thinking { .. }, .None => false }
+}
+
+priv fn GoogleAnswer.open_block(mut a: GoogleAnswer, is_thought: bool, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    a.end_block(on)
+    let index = if is_thought { a.draft.open_thinking(on) } else { a.draft.open_text(on) }
+    // Gemini shows summaries, never the thoughts themselves.
+    if is_thought { a.draft.note(index, "summary", .Bool(true)) }
+    a.block = .Some(index)
+}
+
+priv fn GoogleAnswer.sign_block(mut a: GoogleAnswer, signature: str) {
+    let .Some(index) = a.block else { return }
+    if signature.is_empty() { return }
+    if a.is_thinking() { a.draft.sign(index, signature) } else { a.draft.note(index, "textSignature", .Str(signature.clone())) }
+}
+
+priv fn GoogleAnswer.end_block(mut a: GoogleAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let .Some(index) = a.block else { return }
+    if a.is_thinking() { a.draft.add(on, index, a.fence.finish()) }
+    a.block = .None
+    a.draft.close(on, index)
+}
+
+/// A whole call, or a piece of one that Vertex streams.
+priv fn GoogleAnswer.take_call(mut a: GoogleAnswer, part: std.json.Value, call: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    let name = omp.core.text_or(call, "name", "")
+    let pieces = omp.core.at(call, "partialArgs")
+    let goes_on = omp.core.flag_at(call, "willContinue")
+    let args = omp.core.at(call, "args")
+    let is_streamed = pieces is .Some(_) || goes_on is .Some(_) || (a.call is .Some(_) && args is .None)
+    if !is_streamed {
+        a.end_call(on)
+        let index = a.open_call(part, call, name, on)
+        a.draft.add(on, index, (args ?? omp.core.Obj.done(omp.core.Obj.new())).encode())
+        a.draft.close(on, index)
+        return
+    }
+    // Another name starts a new call even when the end of the open one never came.
+    if a.call is .Some(open) { if !name.is_empty() && a.name_of(open) != name { a.end_call(on) } }
+    if a.call is .None {
+        a.call = .Some(a.open_call(part, call, name, on))
+        a.args = PartialArgs.new()
+    }
+    let index = a.call ?? 0
+    for piece in omp.core.items_at(call, "partialArgs") {
+        let .Some(json) = a.args.push(piece) else {
+            fail omp.llm.cut_off("Streamed function call argument ${omp.core.text_or(piece, "jsonPath", "")} does not continue the arguments in order")
+        }
+        a.draft.add(on, index, json)
+    }
+    if goes_on != .Some(true) { a.end_call(on) }
+}
+
+priv fn GoogleAnswer.name_of(a: GoogleAnswer, index: u64) -> str { match a.draft.message.content[index] { .Call(c) => c.name.clone(), _ => "" } }
+
+priv fn GoogleAnswer.open_call(mut a: GoogleAnswer, part: std.json.Value, call: std.json.Value, name: str, on: omp.core.StreamEvent -> bool) -> u64 needs { std.sys.Clock } {
+    let id = omp.core.text_or(call, "id", "")
+    let calls = a.draft.message.calls()
+    if id.is_empty() || calls.any({ c => c.id == id }) { id = google_call_id(name, calls.len()) }
+    let index = a.draft.open_call(on, id, name)
+    if omp.core.text_at(part, "thoughtSignature") is .Some(s) { a.draft.note(index, "thoughtSignature", .Str(s)) }
+    index
+}
+
+/// An id for a call that came without one, or with one that is taken.
+priv fn google_call_id(name: str, before: u64) -> str needs { std.sys.Clock } { "${first_of(name, "tool")}_${omp.llm.now_ms()}_${before + 1}" }
+
+priv fn GoogleAnswer.end_call(mut a: GoogleAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let .Some(index) = a.call else { return }
+    a.draft.add(on, index, a.args.finish())
+    a.call = .None
+    a.draft.close(on, index)
+}
+
+/// Ends the last segment: open blocks close and the finish reason becomes the stop reason, or a trouble.
+pub fn GoogleAnswer.finish(mut a: GoogleAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    a.end_block(on)
+    a.end_call(on)
+    let has_calls = !a.draft.message.calls().is_empty()
+    a.draft.message.stop = match a.finish {
+        "" => fail omp.llm.cut_off("Google API stream ended without a finish reason (connection dropped or response truncated)"),
+        "STOP" => if has_calls { .ToolUse } else { .Stop },
+        "MAX_TOKENS" | "CONTINUATION" => if has_calls { .ToolUse } else { .Length },
+        reason => fail google_finish_trouble(reason),
+    }
+}
+
+/// Whether the answer has a call or visible text. Gemini at times stops with neither.
+pub fn GoogleAnswer.is_empty(a: GoogleAnswer) -> bool {
+    !a.draft.message.content.any({ b => match b { .Call(_) => true, .Text { text, .. } => !text.trim().is_empty(), _ => false } })
+}
+
+priv fn google_finish_trouble(reason: str) -> omp.llm.Trouble {
+    let message = "Generation failed with finish reason: $reason"
+    match reason {
+        "MALFORMED_FUNCTION_CALL" | "MALFORMED_RESPONSE" => omp.llm.cut_off(message),
+        "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "SAFETY" | "RECITATION" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" => {
+            let t = omp.llm.Trouble.of(.Refused, message)
+            t.failure.final = true
+            t
+        },
+        _ => omp.llm.Trouble.of(.Malformed, message),
+    }
+}
+
+/// An `error` told inside a stream that began with status 200. Its RPC status stays in the text: it may be the only sign of a used-up quota.
+priv fn google_stream_error(e: std.json.Value) -> omp.llm.Trouble {
+    let status = omp.core.text_or(e, "status", "")
+    let said = omp.core.text_or(e, "message", "")
+    let detail = if !said.is_empty() && !status.is_empty() { "$said ($status)" } else if !said.is_empty() { said } else if !status.is_empty() { status.clone() } else { "unknown error" }
+    let message = "Google API stream error: $detail"
+    let details = omp.core.items_at(e, "details")
+    if !details.is_empty() {
+        let inner = omp.core.Obj.new()
+        inner.text("status", status)
+        inner.list("details", details)
+        message.push(" ${only("error", omp.core.Obj.done(move inner)).encode()}")
+    }
+    let code = omp.core.uint_at(e, "code") ?? 0
+    if code < 400 { return omp.llm.text_trouble(message, "") }
+    let t = omp.llm.http_trouble(code, message, .None, .None)
+    t.message = message
+    t
+}
