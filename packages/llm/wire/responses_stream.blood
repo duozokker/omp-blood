@@ -1,0 +1,181 @@
+/// `openai-responses`: OpenAI's Responses API and the hosts that copy it, OpenRouter among them; and Azure's (`responses_azure`).
+///
+/// The parts: `responses_history` and `responses_items` write the conversation as items, `responses_request` puts the body
+/// together, `responses_read` reads the answer, `responses_chain` sends only what is new. This file sends, and sends again:
+/// changed as the endpoint wants it, or after a pause when trouble passes.
+namespace omp.llm.wire
+
+priv const RESPONSES_ATTEMPTS: u64 = 6
+priv const RESPONSES_EMPTY_ATTEMPTS: u64 = 2
+priv const SEAL_REFUSED: str = r"encrypted[ _](?:content|reasoning)\b.*?\b(?:was not issued to this caller|has expired|could not be verified|was created for a different account or provider)"
+
+priv fn known_responses_cuts(req: omp.core.ModelRequest) -> ResponsesCuts needs { omp.llm.Learned } {
+    let cuts = ResponsesCuts {}
+    for n in omp.llm.Learned.notes(omp.llm.learning_place(req)) {
+        if n == "strict" { cuts.strict = true } else if n == "warm" { cuts.is_warm = true } else if n.starts_with("effort:") { cuts.effort = n[7..].clone() }
+    }
+    cuts
+}
+
+/// Keeps for the session what helped. An effort found for a turn without thinking would weaken later turns.
+priv fn remember_responses(req: omp.core.ModelRequest, cuts: ResponsesCuts) needs { omp.llm.Learned } {
+    let place = omp.llm.learning_place(req)
+    if cuts.strict { omp.llm.Learned.note(place, "strict") }
+    if !req.no_reasoning && !cuts.effort.is_empty() { omp.llm.Learned.note(place, "effort:${cuts.effort}") }
+    if omp.llm.quirk(req.model, "connectionBoundNativeHistory") { omp.llm.Learned.note(place, "warm") }
+}
+
+/// The server cannot open reasoning it sealed earlier: its keys changed, or the credential did.
+priv fn refuses_seal(t: omp.llm.Trouble, body: std.json.Value) -> bool {
+    (t.failure.code == "invalid_encrypted_content" || omp.llm.says(t.message, SEAL_REFUSED)) && omp.core.items_at(body, "input").any({ x => is_sealed(x) })
+}
+
+/// Changes the cuts for what `t` refuses. `false` when nothing new can be changed.
+priv fn cut_responses(t: omp.llm.Trouble, req: omp.core.ModelRequest, body: ResponsesBody, mut cuts: ResponsesCuts, mut tried: Vec<str>) -> bool {
+    let next = effort_instead(t, body.json, req.no_reasoning)
+    if !next.is_empty() && !tried.contains(next) {
+        tried.push(next.clone())
+        cuts.effort = next
+        return true
+    }
+    if !cuts.sealed && refuses_seal(t, body.json) {
+        cuts.sealed = true
+        return true
+    }
+    if body.is_strict && !cuts.strict && refuses_strict_tools(t, req.model) {
+        cuts.strict = true
+        return true
+    }
+    false
+}
+
+/// Where a request goes, and what the endpoint is called when it fails.
+priv struct ResponsesRoute { url: str, headers: Vec<(str, str)>, patience: omp.llm.Patience, name: str = "OpenAI" }
+
+priv fn responses_route(config: omp.llm.LlmConfig, req: omp.core.ModelRequest) -> Result<ResponsesRoute, str> {
+    let patience = openai_patience(config, req.model)
+    if req.model.api != "azure-openai-responses" {
+        return .Ok(ResponsesRoute { url: responses_url(config, req), headers: openai_headers(req, prompt_cache_key(config, req), patience.first_ms), patience })
+    }
+    match azure_route(config.azure, req, patience.first_ms) {
+        .Ok((url, headers)) => .Ok(ResponsesRoute { url, headers, patience, name: "Azure OpenAI" }),
+        .Err(why) => .Err(why),
+    }
+}
+
+pub fn responses_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random, omp.llm.Learned }
+{
+    let history = omp.llm.replayable(req) { id => responses_call_id(id) }
+    let cuts = known_responses_cuts(req)
+    let is_azure = req.model.api == "azure-openai-responses"
+    let route = match responses_route(config, req) { .Ok(r) => r, .Err(why) => return refused_here(req, why) }
+    let chain = Chain.open(config, req)
+    let own_limit = (omp.llm.option(req, "maxHttpAttempts") ?? .Null).as_u64()
+    let limit = own_limit ?? RESPONSES_ATTEMPTS
+    // A stream that failed before it showed anything gets one more chance, unless the caller counts attempts.
+    let is_spent = own_limit is .Some(_)
+    let attempt: u64 = 1
+    let empty: u64 = 0
+    let tried: Vec<str> = []
+    if !on(.Start) { return omp.llm.aborted().reply(req.model, omp.llm.now_ms()) }
+    loop {
+        let body = match (if is_azure { azure_body(config, req, history, cuts) } else { responses_body(config, req, history, cuts) }) { .Ok(b) => b, .Err(why) => return refused_here(req, why) }
+        if chain.is_on { body.json = stored(body.json) }
+        let r = ResponsesReading.new(req)
+        let t = match (try responses_exchange(route, chain.request(body.json), mut r, on)).err() {
+            .None => {
+                let is_blank = r.draft.is_empty() && r.draft.message.stop == .Stop && r.draft.message.extra("stopDetails") is .None
+                if is_blank && !is_azure && !r.draft.is_shown && empty < RESPONSES_EMPTY_ATTEMPTS && !omp.llm.option_on(req, "acceptEmptyResponse") {
+                    empty += 1
+                    if omp.llm.pause(omp.llm.cut_off("empty completion"), empty, 500 << (empty - 1), on) { continue }
+                }
+                r.draft.release(on)
+                remember_responses(req, cuts)
+                chain.extend(body.json, match r.draft.message.extra("responseId") { .Some(.Str(id)) => id.clone(), _ => "" }, r.native, omp.llm.quirk(req.model, "supportsImageDetailOriginal"))
+                r.draft.message.put_extra(PAYLOAD, payload_of(req.model, r.native, cuts.sealed))
+                r.draft.settle(req.model.price)
+                return omp.core.Reply { message: r.draft.message.clone() }
+            },
+            .Some(t) => responses_words(t, route.name),
+        }
+        if r.draft.is_stopped {
+            chain.cut()
+            return r.draft.fail(omp.llm.aborted(), req.model.price)
+        }
+        if !r.is_open && (cut_responses(t, req, body, mut cuts, mut tried) || chain.refused(t)) { continue }
+        if r.is_open && !r.is_bound && !cuts.sealed && refuses_seal(t, body.json) {
+            cuts.sealed = true
+            continue
+        }
+        let delay: Option<u64> = .None
+        if !r.is_open && attempt < limit {
+            delay = omp.llm.retry_delay(config, t, attempt)
+            attempt += 1
+        } else if r.is_open && !r.is_bound && !is_spent && t.is_transient && !omp.llm.says(t.message, "malformed.?function.?call") {
+            is_spent = true
+            delay = .Some(500)
+        }
+        if delay is .Some(ms) {
+            if omp.llm.pause(t, std.num.max(attempt - 1, 1), ms, on) { continue }
+            t = omp.llm.aborted()
+        }
+        chain.cut()
+        r.draft.release(on)
+        return r.draft.fail(with_raw_reason(t), req.model.price)
+    }
+}
+
+/// A chain builds on answers the server keeps.
+priv fn stored(body: std.json.Value) -> std.json.Value {
+    let n = omp.llm.Node.of(body) ?? return body.clone()
+    n.set("store", .Bool(true))
+    n.done()
+}
+
+/// The answer's items as the next request sends them back. `is_floor` leaves out all sealed reasoning up to here.
+priv fn payload_of(m: omp.core.Model, items: Vec<std.json.Value>, is_floor: bool) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", "openaiResponsesHistory")
+    o.text("provider", m.provider)
+    o.flag("dt", true)
+    o.list("items", items.clone())
+    if is_floor { o.flag("encryptedReasoningFloor", true) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn responses_words(t: omp.llm.Trouble, name: str) -> omp.llm.Trouble {
+    let out = t.clone()
+    if t.message.starts_with("Provider stream ") { out.message = "$name responses stream ${t.message[16..]}" }
+    out
+}
+
+/// One request and its answer.
+priv fn responses_exchange(route: ResponsesRoute, body: std.json.Value, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool)
+    needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble }
+{
+    let stream = omp.llm.EventStream.open(omp.llm.json_post(route.url, route.headers, body.encode())?, route.patience)?
+    r.is_open = true
+    let end = try read_responses(mut stream, mut r, on)
+    stream.close()
+    if r.draft.is_stopped { fail omp.llm.aborted() }
+    if end is .Err(t) {
+        r.close_items(on)
+        fail t.clone()
+    }
+}
+
+priv fn read_responses(mut stream: omp.llm.EventStream, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool) needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble } {
+    loop {
+        let event = stream.next()? ?? break ()
+        if event.data.trim() == "[DONE]" { break () }
+        let v = match (try std.json.Value.parse(event.data)) {
+            .Ok(v) => v,
+            .Err(_) => fail omp.llm.cut_off("Provider stream sent an event that is no JSON: ${omp.core.clip(event.data, 200)}"),
+        }
+        if is_responses_progress(v) { stream.progress() }
+        // Some servers keep the line open after the last event; nobody waits for them.
+        if r.take(v, on)? || r.draft.is_stopped { return }
+    }
+    fail omp.llm.cut_off("Provider stream closed before a terminal response event was received")
+}
