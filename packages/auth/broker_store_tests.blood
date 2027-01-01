@@ -1,0 +1,300 @@
+/// A client of the broker, after upstream's `auth-broker-remote-store`, `-local-providers`, `-snapshot-cache` and `-startup-errors` tests.
+namespace omp.auth
+
+priv const FAR: str = "http://broker.test"
+priv const FAR_NEVER: i64 = 9_999_999_999_999
+
+priv fn far_link() -> BrokerLink { BrokerLink { url: FAR, token: "t" } }
+
+priv fn far_oauth(id: i64, access: str, expires: i64, more: str = "") -> str {
+    "{\"id\":$id,\"provider\":\"anthropic\",\"identityKey\":\"email:$id@example.test\",\"rotatesInMs\":null,\"credential\":{\"type\":\"oauth\",\"access\":\"$access\",\"refresh\":\"__remote__\",\"expires\":$expires,\"email\":\"$id@example.test\"}$more}"
+}
+
+priv fn far_key(id: i64, provider: str, key: str) -> str { "{\"id\":$id,\"provider\":\"$provider\",\"identityKey\":null,\"rotatesInMs\":null,\"credential\":{\"type\":\"api_key\",\"key\":\"$key\"}}" }
+
+priv fn far_shot(generation: i64, rows: Vec<str>) -> str needs { std.sys.Clock } {
+    let now = now_ms()
+    "{\"generation\":$generation,\"generatedAt\":$now,\"serverNowMs\":$now,\"refresher\":{\"enabled\":false,\"intervalMs\":0,\"skewMs\":0,\"nextSweepInMs\":0},\"credentials\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn far_start(rows: Vec<str>) -> BrokerStart needs { std.sys.Clock } { BrokerStart { link: far_link(), shot: parsed(far_shot(1, rows)), install: "me" } }
+
+/// From now on the broker answers only this.
+priv fn far_says(answers: Vec<(http.Method, str, u16, str)>) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    for (method, path, status, body) in answers { http.ClientStubCtrl.on(method, .Exact { path: path.clone() }, status, body) }
+}
+
+priv fn verb_of(m: http.Method) -> str { match m { .Get => "GET", .Post => "POST", .Delete => "DELETE", _ => "other" } }
+
+/// What the broker was asked since then, as `METHOD path?query`, without the looks at its logins.
+priv fn far_asked() -> Vec<str> needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests().filter({ r => !r.url.contains("/v1/snapshot") }).map({ r => "${verb_of(r.method)} ${r.url[FAR.len()..r.url.len()]}" })
+}
+
+priv fn far_bodies(path: str) -> Vec<str> needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests().filter({ r => r.url.contains(path) }).map({ r => match r.body { .Text { data } => data.clone(), .Json { data } => data.clone(), _ => "" } })
+}
+
+priv fn keys_of(provider: str) -> str needs { Book } { std.text.join(Book.logins(provider, false).map({ l => "${l.provider}:${if l.kind == .Key { l.key() } else { l.access() }}" }), " ") }
+
+priv fn far_failure(l: Login) -> str needs { Book, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } {
+    match try renew_by_id(l.id, "") { .Ok(x) => "ok ${x.access()}", .Err(e) => e.message }
+}
+
+test "a snapshot on disk is sealed for one broker and one token, private, and ages" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Clock.Test } {
+        pass(9_000_000_000_000)
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "cache/shot.enc")
+        let shot = with_fields(parsed(far_shot(3, [far_key(1, "groq", "secret-key")])), [("credentials", omp.core.list([with_fields(parsed(far_key(1, "groq", "secret-key")), [("rotatesInMs", std.json.Value.from_i64(60_000))])]))])
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "cache"))?
+        std.sys.write_text("$path.dead.tmp", "left behind")?
+        assert write_shot(path, far_link(), shot)
+        assert std.sys.Fs.list(std.path.join(dir.path(), "cache"))?.len() == 1
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+        let raw = std.sys.Fs.read(path)?
+        assert raw.slice(0, 4) == std.bytes.of_str("OMPS") && !std.text.from_utf8_lossy(raw.view_of()).contains("secret-key")
+        assert read_shot(path, far_link(), 3_600_000) is .Some(_)
+        assert read_shot(path, BrokerLink { url: FAR, token: "other" }, 3_600_000) is .None
+        assert read_shot(path, BrokerLink { url: "http://else.test", token: "t" }, 3_600_000) is .None
+        assert read_shot(path, far_link(), 0) is .None
+        pass(20_000)
+        let later = read_shot(path, far_link(), 3_600_000) ?? .Null
+        assert lent("200 ${later.encode()}", "credentials.0.rotatesInMs") == "40000"
+        pass(3_600_000)
+        assert read_shot(path, far_link(), 3_600_000) is .None
+        std.sys.write_text(path, "OMPS")?
+        assert read_shot(path, far_link(), 3_600_000) is .None
+    }
+}
+
+priv fn pool_said(text: str) -> str { match (try pool_rules(parsed(text))) { .Ok(_) => "ok", .Err(e) => e.message } }
+
+test "an account pool shows only what it lists, and a mistake in it is named" {
+    let cases: Vec<(str, str)> = [
+        (r#"{"*":false,"anthropic":{"accounts":["a"],"apiKeys":false},"openrouter":true,"xai":["b"]}"#, "ok"),
+        ("[]", "$POOL must contain a JSON object"),
+        (r#"{" ":true}"#, "$POOL contains an empty provider id"),
+        (r#"{" x":true}"#, "$POOL contains a provider id with surrounding whitespace"),
+        (r#"{"x":1}"#, "$POOL entry for x must be an array of identity keys, a boolean, or an object with \"accounts\"/\"apiKeys\""),
+        (r#"{"anthropic":{"apiKeys":"no"}}"#, "$POOL entry for anthropic has \"apiKeys\" that is not a boolean"),
+        (r#"{"x":{"accounts":1}}"#, "$POOL entry for x has \"accounts\" that is not an array of identity keys"),
+        (r#"{"x":{"more":1}}"#, "$POOL entry for x has unknown field \"more\""),
+        (r#"{"x":[""]}"#, "$POOL entry for x contains an invalid identity key"),
+        (r#"{"x":["a "]}"#, "$POOL entry for x contains an identity key with surrounding whitespace"),
+    ]
+    for (text, said) in cases { assert pool_said(text) == said }
+    let pool = pool_rules(parsed(cases[0].0))?
+    let person = Login.of_oauth("anthropic", .Null)
+    assert in_pool(pool, person, "a") && !in_pool(pool, person, "b") && !in_pool(pool, person, "") && !in_pool(pool, Login.of_key("anthropic", "k", false), "")
+    assert in_pool(pool, Login.of_key("openrouter", "k", false), "") && !in_pool(pool, Login.of_key("moonshot", "k", false), "")
+    assert in_pool(pool, Login.of_oauth("xai", .Null), "b") && in_pool(pool, Login.of_key("xai", "k", false), "")
+    assert in_pool([pool[1].clone()], Login.of_key("moonshot", "k", false), "")
+}
+
+test "omp waits for a broker that starts late, but not for one that refuses" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Clock.Test, std.Log.Null, http.Client.Stub(.empty()) } {
+        pass(1_700_000_000_000)
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [("HOME", dir.path().clone())])?) } {
+            let heard: Vec<str> = []
+            for (status, waits, asks) in [(401u16, true, 1u64), (503, false, 1), (503, true, 7)] {
+                far_says([(.Get, "/v1/snapshot", status, "refused")])
+                let e = match try broker_start(far_link(), waits, { x => heard.push(x.clone()) }) { .Ok(_) => AuthError.of("no failure"), .Err(e) => e }
+                assert e.status == status.to_u64() && http.ClientStubCtrl.request_count() == asks
+                assert e.message.starts_with("Auth broker gave no initial snapshot after retrying for 30s: ") == (asks > 1)
+                assert broker_startup_text(far_link(), e).contains("will not fall back to local credentials automatically.\nStart the broker with `omp auth-broker serve`, or disable it with `omp config reset auth.broker.url` and `omp config reset auth.broker.token`")
+            }
+            assert heard == ["Waiting for auth broker at $FAR (Auth broker request failed: 503 Service Unavailable); retrying for up to 30s..."]
+            // The first snapshot is kept, and the next start does not need the broker.
+            far_says([(.Get, "/v1/snapshot", 200, far_shot(1, [far_key(1, "groq", "k")]))])
+            assert lent("200 ${broker_start(far_link(), false, { _ => () })?.shot.encode()}", "credentials.0.credential.key") == "k"
+            far_says([(.Get, "/v1/snapshot", 503, "")])
+            assert lent("200 ${broker_start(far_link(), false, { _ => () })?.shot.encode()}", "credentials.0.credential.key") == "k" && http.ClientStubCtrl.request_count() == 0
+        }
+        for (text, body) in [("Auth broker returned malformed JSON", "{"), ("Auth broker response failed schema validation", r#"{"generation":1}"#)] {
+            far_says([(.Get, "/v1/snapshot", 200, body.clone())])
+            assert (match try ask_broker(far_link(), BrokerCall { method: .Get, path: "/v1/snapshot", shape: SHOT_SHAPE }) { .Ok(_) => "ok", .Err(e) => e.message }) == text
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        assert (try ask_broker(far_link(), BrokerCall { method: .Get, path: "/v1/snapshot", shape: SHOT_SHAPE })) is .Err(_) && http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "the broker renews; its changes arrive, also from a restarted broker that counts from the beginning" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Clock.Test, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        pass(1_700_000_000_000)
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let start = far_start([far_oauth(1, "old", 1_000), far_key(2, "groq", "g")])
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } { provide { Book.Broker(start) } {
+            assert keys_of("") == "anthropic:old groq:g" && Book.keeper() == FAR
+            let old = Book.logins("anthropic", false)[0].clone()
+            far_says([(.Get, "/v1/snapshot", 503, ""), (.Post, "/v1/credential/1/refresh", 200, "{\"entry\":${far_oauth(1, "new", FAR_NEVER)}}")])
+            assert renew(old, "")?.access() == "new" && keys_of("anthropic") == "anthropic:new" && far_asked() == ["POST /v1/credential/1/refresh"]
+            // A refused token says why it is renewed.
+            let _ = renew(Book.logins("anthropic", false)[0], "new")?
+            assert far_asked()[1] == "POST /v1/credential/1/refresh?reason=auth-recovery"
+            far_says([(.Get, "/v1/snapshot", 200, far_shot(1, [far_key(7, "google", "after"), far_oauth(1, "old", 1_000)]))])
+            let before = Book.revision()
+            pass(6_000)
+            assert Book.revision() > before && keys_of("") == "google:after anthropic:old"
+            let same = Book.revision()
+            pass(6_000)
+            assert Book.revision() == same
+            // Signed out at the broker while this client wanted a token.
+            far_says([(.Get, "/v1/snapshot", 200, far_shot(2, [far_key(7, "google", "after")])), (.Post, "/v1/credential/1/refresh", 404, r#"{"error":"No credential with id=1"}"#)])
+            assert far_failure(old) == "Credential id=1 was removed during refresh" && keys_of("") == "google:after"
+        } }
+    }
+}
+
+test "blocks and sign-outs reach the broker and hold here even when it is deaf" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Clock.Test, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        pass(1_700_000_000_000)
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let row = far_oauth(1, "a", FAR_NEVER)
+        let start = far_start([row.clone(), far_key(2, "groq", "g")])
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } { provide { Book.Broker(start) } {
+            let until = now_ms().to_i64() + 600_000
+            let ok = r#"{"ok":true}"#
+            far_says([(.Get, "/v1/snapshot", 200, far_shot(1, [row.clone(), far_key(2, "groq", "g")])), (.Post, "/v1/credential/1/block", 200, ok.clone()), (.Delete, "/v1/credential/1/block", 200, ok.clone()), (.Delete, "/v1/credential/1/blocks", 200, ok.clone())])
+            Book.block(Block { login: 1, provider_key: "anthropic:oauth", scope: "", until_ms: until })
+            assert far_bodies("/block") == ["{\"providerKey\":\"anthropic:oauth\",\"blockScope\":\"\",\"blockedUntilMs\":$until}"]
+            // A snapshot from before the broker heard of it does not free the login.
+            pass(6_000)
+            assert Book.blocks("anthropic:oauth").map({ b => b.until_ms }) == [until]
+            Book.unblock(1, "anthropic:oauth", "")
+            Book.unblock(1, "anthropic:oauth", "")
+            assert Book.blocks("").is_empty() && far_asked() == ["POST /v1/credential/1/block", "DELETE /v1/credential/1/block"]
+            http.ClientStubCtrl.clear_routes()
+            Book.block(Block { login: 1, provider_key: "anthropic:oauth", scope: "x", until_ms: until })
+            let asked = http.ClientStubCtrl.request_count()
+            Book.block(Block { login: 2, provider_key: "groq:api_key", scope: "", until_ms: until })
+            assert Book.blocks("").len() == 2 && http.ClientStubCtrl.request_count() == asked
+            pass(60_000)
+            far_says([(.Get, "/v1/snapshot", 503, ""), (.Post, "/v1/credential/1/disable-if-matches", 409, "{}"), (.Post, "/v1/credential/1/disable", 200, ok.clone()), (.Post, "/v1/credential/2/disable", 500, "")])
+            assert !Book.disable(1, "why", parsed("{}"), "") && Book.disable(1, "why", .Null, "") && !Book.disable(2, "why", .Null, "")
+            assert far_bodies("/v1/credential/1/disable")[1] == r#"{"cause":"why"}"# && keys_of("") == "groq:g"
+        } }
+    }
+}
+
+test "a login the broker never hands out stays on this machine until its last sign-out" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Clock.Test, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        pass(1_700_000_000_000)
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "agent.db")
+        let start = far_start([far_key(1, "groq", "g")])
+        let (far_row, far_file) = (far_key(5, "newcomer", "k2"), far_key(1, "groq", "g"))
+        provide { Book.File(path, .None, false) } {
+            provide { Book.Broker(start) } {
+                far_says([(.Get, "/v1/snapshot", 200, far_shot(1, [far_file.clone()])), (.Post, "/v1/credential", 200, "{\"entries\":[$far_row]}")])
+                let id = Book.save(Login.of_key("newcomer", "k1", false))?
+                assert id < 0 && keys_of("") == "groq:g newcomer:k1" && credential_place("newcomer") == store_path() && credential_place("groq") == "auth broker $FAR"
+                Book.block(Block { login: id, provider_key: "newcomer:api_key", scope: "", until_ms: now_ms().to_i64() + 5_000 })
+                assert Book.blocks("newcomer:api_key")[0].login == id && far_bodies("/block").is_empty()
+            }
+            assert keys_of("") == "newcomer:k1"
+            // After a restart the login is still here. Signed out, the next one goes to the broker.
+            provide { Book.Broker(start) } {
+                let held = Book.logins("newcomer", false)
+                assert held.len() == 1 && held[0].id < 0 && Book.disable(held[0].id, "logged out by user", .Null, "")
+                far_says([(.Get, "/v1/snapshot", 200, far_shot(2, [far_file.clone(), far_row.clone()])), (.Post, "/v1/credential", 200, "{\"entries\":[$far_row]}")])
+                assert Book.save(Login.of_key("newcomer", "k2", false))? == 5 && keys_of("") == "groq:g newcomer:k2"
+            }
+            assert keys_of("") == ""
+            // Another omp of this user keeps a provider here; this one follows.
+            provide { Book.Broker(start) } {
+                far_says([(.Get, "/v1/snapshot", 503, "")])
+                let before = Book.revision()
+                Book.memory({ mut m => m.reserve_pct = 1.0 })
+                let peer = keep_as_peer(path, "groq")?
+                assert peer > 0 && Book.revision() != before && keys_of("") == "groq:mine"
+                // Bound to the device: the broker is not even asked.
+                http.ClientStubCtrl.clear_requests()
+                assert Book.save(Login.of_oauth("google-ai-ultra", parsed("{\"access\":\"a\",\"refresh\":\"r\",\"expires\":$FAR_NEVER}")))? < 0 && far_asked().is_empty()
+            }
+        }
+    }
+}
+
+priv fn keep_as_peer(path: str, provider: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    provide { Book.File(path, .None, false) } { Book.keep_here(provider, true); Book.save(Login.of_key(provider, "mine", false))? }
+}
+
+test "limits come from the broker, and what this machine used goes there in one go" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Clock.Test, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        pass(1_700_000_000_000)
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let start = far_start([far_oauth(1, "a", FAR_NEVER)])
+        let ok = r#"{"ok":true}"#
+        let report = "{\"provider\":\"anthropic\",\"fetchedAt\":1,\"limits\":[{\"id\":\"anthropic:5h\",\"label\":\"5h\",\"scope\":{\"provider\":\"anthropic\"},\"amount\":{\"unit\":\"percent\",\"used\":25,\"usedFraction\":0.25}}],\"metadata\":{\"email\":\"1@example.test\"}}"
+        let hidden = "{\"provider\":\"anthropic\",\"fetchedAt\":1,\"limits\":[],\"metadata\":{\"email\":\"other@example.test\"}}"
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } { provide { Book.Broker(start) } {
+            far_says([(.Get, "/v1/snapshot", 503, ""), (.Get, "/v1/usage", 200, "{\"generatedAt\":1,\"reports\":[$report,$hidden]}"), (.Post, "/v1/usage/stale", 200, ok.clone()), (.Post, "/v1/usage/observed", 200, ok.clone())])
+            for _ in 0..2 { let all = usage_reports("anthropic", UsageRules {}); assert all.len() == 1 && five(all) == .Some(25.0) }
+            assert far_asked() == ["GET /v1/usage?provider=anthropic"]
+            pass(16_000)
+            assert usage_of(Book.logins("anthropic", false)[0], UsageRules {}) is .Some(_) && far_asked().len() == 2
+            invalidate_usage("anthropic")
+            assert far_asked()[2] == "POST /v1/usage/stale?provider=anthropic"
+            http.ClientStubCtrl.clear_requests()
+            let at = now_ms().to_i64()
+            let one = Burn { at, app: "omp", provider: "anthropic", model: "m", requests: 1, input: 100, output: 50, cache_read: 10, cache_write: 5, cost: 0.5 }
+            Book.burn("me", .Some("h"), .None, [one.clone()])
+            Book.burn("me", .Some("h"), .None, [Burn { at: at + 1, input: 200, ..one.clone() }, Burn { model: "n", ..one.clone() }])
+            assert far_asked().is_empty()
+            pass(10_000)
+            Book.burn("gate", .None, .None, [Burn { app: "other", ..one.clone() }])
+            let told = far_bodies("/v1/usage/observed")
+            assert told.len() == 2 && lent("200 ${told[0]}", "installId") == "me" && lent("200 ${told[0]}", "entries.0.inputTokens") == "300" && lent("200 ${told[0]}", "entries.0.requests") == "2" && lent("200 ${told[0]}", "entries.1.model") == "n"
+            assert lent("200 ${told[1]}", "installId") == "gate" && lent("200 ${told[1]}", "app") == "other"
+            http.ClientStubCtrl.clear_requests()
+            Book.burn("me", .Some("h"), .None, [one.clone()])
+            assert far_asked().is_empty()
+        } }
+        // What was counted last goes out when the program ends.
+        assert far_asked() == ["POST /v1/usage/observed"]
+    }
+}
+
+test "an older broker is not told of use again, a proxy's 404 is no such answer" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Clock.Test, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        pass(1_700_000_000_000)
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let one = Burn { at: now_ms().to_i64(), app: "omp", provider: "groq", model: "m", requests: 1, input: 1, output: 1, cache_read: 0, cache_write: 0, cost: 0.0 }
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            for (body, asks) in [("<html>", 3u64), (r#"{"error":"No route: POST /v1/usage/observed"}"#, 1)] {
+                let start = far_start([])
+                far_says([(.Post, "/v1/usage/observed", 404, body.clone())])
+                provide { Book.Broker(start) } {
+                    for _ in 0..3 { Book.burn("me", .None, .None, [one.clone()]); pass(11_000) }
+                }
+                assert far_asked().len() == asks
+            }
+        }
+    }
+}
+
+test "what a client remembers is bounded, and the coldest goes first" {
+    let m = Mirror { limits: Map.new(), cache: Map.new() }
+    for i in 0..4096 { mirror_remember(mut m, "s$i", "x", 1) }
+    mirror_remember(mut m, "s0", "x", 1)
+    for i in 4096..4100 { mirror_remember(mut m, "s$i", "x", 1) }
+    assert m.cache.len() == 4096 && m.cache.contains("s0") && !m.cache.contains("s1") && m.cache.contains("s4099")
+    let big = "x".repeat(2_097_152)
+    for k in ["first", "second", "third"] { mirror_remember(mut m, k, big, 1) }
+    assert !m.cache.contains("first") && m.cache.contains("third")
+    mirror_remember(mut m, "third", "$big$big!", 1)
+    assert !m.cache.contains("third")
+}

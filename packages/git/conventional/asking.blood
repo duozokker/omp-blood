@@ -1,0 +1,146 @@
+/// The questions to the models: asked again when the answer cannot be used, and answered from a cache when they were asked before.
+namespace omp.git.conventional
+
+
+pub struct Question {
+    pub operation: str
+    pub system: str
+    pub user: str
+    /// Only part of the key under which the answer is kept.
+    pub tool: str
+    pub label: str
+}
+
+pub struct Heard { pub text: str, pub stop: str }
+
+/// Who is asked: a large model for the analysis, a small one for the rest.
+pub struct Asker { pub large: omp.git.CommitModel, pub small: omp.git.CommitModel, pub session: str = "", pub cache: str = "", pub days: i64 = 14 }
+
+/// A prompt of `assets/conventional-*.md`, whose instructions end at a mark.
+pub fn question(operation: str, family: str, vars: std.json.Value, tool: str, label: str) -> Question {
+    let two = omp.git.asset("conventional-$family.md").split("<!-- USER -->")
+    Question {
+        operation: operation.clone(), system: two[0].trim().clone(), user: (omp.util.render(two[1], vars) ?? "").trim().clone(), tool: tool.clone(), label: label.clone()
+    }
+}
+
+priv fn Asker.model_for(a: Asker, q: Question) -> omp.git.CommitModel { if q.operation == "analysis" || q.operation == "map-reduce/reduce" { a.large.clone() } else { a.small.clone() } }
+
+priv fn model_name(m: omp.git.CommitModel) -> str { match m.model { .Some(x) => x.key(), .None => "" } }
+
+priv fn effort_name(m: omp.git.CommitModel) -> str { match m.effort { .Some(e) => e.name(), .None => "" } }
+
+/// The key upstream keeps the same answer under.
+pub fn answer_key(q: Question, m: omp.git.CommitModel) -> str {
+    let api = match m.model { .Some(x) => x.api.clone(), .None => "" }
+    let text = "llm-cache/v1\n"
+    for (k, v) in [("operation", q.operation.clone()), ("model", model_name(m)), ("api_mode", api), ("tool_name", q.tool.clone()), ("system", q.system.clone()), ("user", q.user.clone())] { text.push("$k\0$v\n") }
+    if m.effort is .Some(_) { text.push("reasoning_effort\0${effort_name(m)}\n") }
+    text.push("\n")
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+/// Why an answer cannot be used.
+priv fn trouble_in(q: Question, text: str) -> Option<str> {
+    match q.operation {
+        "map-reduce/map" => .None,
+        "summary" | "summary-rewrite" => match (try read_summary(text)) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) },
+        _ => match (try read_analysis(text)) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) },
+    }
+}
+
+priv const TRIES: u64 = 3
+priv const LONGEST: i64 = 120
+
+/// An answer and what there is to keep of the way to it.
+priv struct Asked { heard: Option<Heard>, error: str, kept: Vec<Kept> }
+
+priv fn Asker.try_out(a: Asker, q: Question, is_told: bool) -> Asked needs { omp.core.Llm, std.sys.Clock, std.sys.Stdio } {
+    let m = a.model_for(q)
+    let .Some(model) = m.model.clone() else { return Asked { heard: .None, error: m.error.clone(), kept: [] } }
+    let out = Asked { heard: .None, error: "", kept: [] }
+    let request = omp.core.Obj.new()
+    request.text("model", model.key())
+    request.text("system", q.system)
+    request.text("user", q.user)
+    if m.effort is .Some(e) { request.text("reasoning", e.name()) }
+    let note = Kept { key: answer_key(q, m), model: model.key(), operation: q.operation.clone(), request: request.encode() }
+    for n in 0..TRIES {
+        if n > 0 || !is_told { omp.git.say("${q.label}\n") }
+        let begun = std.sys.Clock.wall().ns
+        let r = omp.core.Llm.stream(omp.core.ModelRequest {
+            model: model.clone(), system: if q.system.is_empty() { [] } else { [q.system.clone()] }, messages: [omp.core.Message.user(q.user, begun / 1_000_000)]
+            effort: m.effort, no_reasoning: m.no_reasoning, max_tokens: .Some(16_384), session_id: a.session.clone()
+        }, { _ => std.sys.Clock.wall().ns - begun < LONGEST * 1_000_000_000 })
+        let text = r.message.text().trim().clone()
+        let wrong: Option<str> = if r.message.stop == .Error { .Some(r.message.error ?? "Provider error") } else if text.is_empty() { .Some("Empty model response") } else { trouble_in(q, text) }
+        if wrong is .Some(why) {
+            out.error = why.clone()
+            out.kept.push(Kept { response: text, error: why, ..note.clone() })
+            if n + 1 < TRIES { std.sys.Clock.sleep(std.time.seconds(if n == 0 { 1 } else { 2 })) }
+            continue
+        }
+        out.kept.push(Kept { response: text.clone(), stop: r.message.stop.name(), usage: .Some(r.message.usage.clone()), ..note.clone() })
+        out.heard = .Some(Heard { text, stop: r.message.stop.name() })
+        return out
+    }
+    out
+}
+
+/// Answers every question, in order; `at_once` of them are out at the same time.
+pub fn Asker.ask_all(a: Asker, questions: Vec<Question>, at_once: u64) -> Vec<Heard>
+    needs { omp.core.Llm, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Unfit }
+{
+    let found: Vec<Option<Heard>> = []
+    let open: Vec<u64> = []
+    for i in 0..questions.len() {
+        let q = questions[i].clone()
+        let known = kept_answer(a.cache, a.days, answer_key(q, a.model_for(q)))
+        if known is .Some(h) && trouble_in(q, h.text) is .None {
+            omp.git.say("Cache hit: ${q.label}\n")
+            found.push(.Some(h.clone()))
+            continue
+        }
+        // Told here, so that the first lines stand in order.
+        if open.len() < at_once && a.model_for(q).model is .Some(_) { omp.git.say("${q.label}\n") }
+        open.push(i)
+        found.push(.None)
+    }
+    let asked: Vec<(u64, Asked)> = []
+    if open.len() == 1 { asked.push((open[0], a.try_out(questions[open[0]], true))) } else if !open.is_empty() {
+        let next = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move next)
+        let done = std.sync.Shared.new_mutex<Vec<(u64, Asked)>>([])
+        defer std.sync.Shared.release_mutex(move done)
+        std.tasks.parallel_for(std.num.min(at_once, open.len())) { _ =>
+            loop {
+                let k = std.sync.Shared.with_mutex(next) { mut n =>
+                    n += 1
+                    n - 1
+                }
+                if k >= open.len() { break }
+                let one = a.try_out(questions[open[k]], k < at_once)
+                std.sync.Shared.with_mutex(done) { mut d => d.push((open[k], one.clone())) }
+            }
+        }
+        asked = std.sync.Shared.with_mutex(done) { mut d => d.clone() }
+    }
+    let notes: Vec<Kept> = []
+    for (_, x) in asked { notes.append_cloned(x.kept) }
+    keep_answers(a.cache, a.days, notes)
+    for (i, x) in asked {
+        if x.heard is .None { fail Unfit { message: x.error.clone() } }
+        found[i] = x.heard.clone()
+    }
+    let out: Vec<Heard> = []
+    for f in found { if f is .Some(h) { out.push(h.clone()) } }
+    out
+}
+
+pub fn Asker.analysis(a: Asker, q: Question) -> Analysis needs { omp.core.Llm, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Unfit } {
+    read_analysis(a.ask_all([q.clone()], 1)?[0].text)?
+}
+
+pub fn Asker.summary(a: Asker, q: Question) -> str needs { omp.core.Llm, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Unfit } {
+    read_summary(a.ask_all([q.clone()], 1)?[0].text)?
+}

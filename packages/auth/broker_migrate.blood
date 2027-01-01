@@ -1,0 +1,244 @@
+/// `omp auth-broker migrate --from-local`: this machine's logins and keys go to its broker. A refresh token works once, so a login
+/// that moved is taken out of use here.
+namespace omp.auth
+
+/// Long enough for the two tries of one request; taken anew before each.
+priv const MOVE_LEASE_MS: i64 = 60_000
+priv const MOVER: str = "auth-broker-migrate:"
+priv const MOVE_AGAIN: str = "the local login changed; run migrate again"
+
+/// A credential to be moved. `from` is `local-sqlite` or `env`.
+priv struct Move { from: str, login: Login, who: str }
+priv struct Stay { from: str, provider: str, who: str, reason: str }
+
+priv fn mover_name(l: Login) -> str {
+    if l.kind == .Key { return "(api key)" }
+    let base = l.text("email") ?? l.text("accountId") ?? l.text("projectId") ?? "<${l.provider} oauth>"
+    match l.text("orgId") { .Some(org) => "$base (${l.text("orgName") ?? org})", .None => base }
+}
+
+/// Whether the broker has this credential. It has one key for a provider at most.
+priv fn has_already(there: Vec<Login>, l: Login) -> bool {
+    there.any({ x => x.provider == l.provider && x.kind == l.kind && (l.kind == .Key || replaces(x, l) || same_account(x, l)) })
+}
+
+priv fn held_there(provider: str) -> str { "the broker already has a login for this account; the local one is still active (`omp auth-broker logout $provider` removes the local $provider logins)" }
+priv fn key_in_the_way(provider: str) -> str { "the broker already has an API key for $provider; the local login is still active. Remove that key on the broker to move this login" }
+priv fn dead_login(provider: str) -> str { "its refresh token no longer works; run /login $provider in omp to sign in again" }
+
+priv fn logins_there(link: BrokerLink) -> Vec<Login> needs { http.Client } fails { AuthError } {
+    let a = ask_broker(link, BrokerCall { method: .Get, path: "/v1/snapshot", shape: SHOT_SHAPE })?
+    let out: Vec<Login> = []
+    for e in omp.core.items_at(a.body, "credentials") { out.push(entry_login(e)?.0.clone()) }
+    out
+}
+
+/// Holds the login so that no omp here renews it meanwhile.
+priv fn hold_still(id: i64, owner: str) needs { Book, std.sys.Clock } fails { AuthError } {
+    let busy = "another omp process is refreshing or moving this login; run migrate again in a few minutes"
+    match Book.lease(id, owner, now_ms().to_i64() + MOVE_LEASE_MS) {
+        .Refused => fail AuthError.of(busy),
+        // The one before may have spent the token and still be saving the next. A migrate that died never does.
+        .Taken { stalled } => if stalled { Book.release(id, owner); fail AuthError.of(busy) },
+    }
+}
+
+/// The last step: the broker has the login, so it ends here.
+priv fn retire(l: Login, owner: str) needs { Book } fails { AuthError } {
+    if !Book.disable(l.id, "replaced by its copy on the auth broker", l.data, owner) { fail AuthError.of("the broker has this login, but the local one changed during the move and was not retired") }
+}
+
+/// Moves one login. Answers why it stays, or `""` once it moved.
+priv fn move_login(link: BrokerLink, l: Login) -> str
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthError }
+{
+    let owner = "$MOVER${std.Uuid.v4() ?? fail AuthError.of("No random numbers")}"
+    hold_still(l.id, owner)?
+    let done = try taken_over(link, l, owner)
+    Book.release(l.id, owner)
+    match done {
+        .Ok(why) => why.clone(),
+        .Err(e) => if has_no_route(e) { move_by_upload(link, l, owner)? } else { fail e.clone() },
+    }
+}
+
+priv fn taken_over(link: BrokerLink, planned: Login, owner: str) -> str needs { Book, http.Client } fails { AuthError } {
+    let l = find_login(planned.provider, planned.id) ?? fail AuthError.of(MOVE_AGAIN)
+    let (o, lease) = (omp.core.Obj.new(), omp.core.Obj.new())
+    lease.int("credentialId", l.id)
+    lease.text("owner", owner)
+    o.text("provider", l.provider)
+    o.put("credential", with_kind(l))
+    o.put("sourceLease", omp.core.Obj.done(move lease))
+    let a = match try ask_broker(link, BrokerCall { method: .Post, path: "/v1/credential/adopt", shape: "outcome:string reason?:string", body: omp.core.Obj.done(move o) }) {
+        .Ok(x) => x.clone(),
+        .Err(e) => {
+            // Only these are the broker's own refusals. Anything else may come from a proxy after the question arrived.
+            if e.status == 400 || e.status == 401 || e.status == 403 || has_no_route(e) { fail e.clone() }
+            fail AuthError.of("the broker did not say whether it took this login (${e.message}). Run migrate again to settle it; until then the local login may no longer work")
+        },
+    }
+    let reason = omp.core.text_or(a.body, "reason", "")
+    let more = if reason.is_empty() { "" } else { " ($reason)" }
+    match omp.core.text_or(a.body, "outcome", "") {
+        "adopted" => { retire(l, owner)?; "" },
+        "same-store" => "the broker serves this same database",
+        // Only a key in the way comes with a reason.
+        "held" => if reason.is_empty() { held_there(l.provider) } else { key_in_the_way(l.provider) },
+        "rejected" => fail AuthError.of(dead_login(l.provider)),
+        "unserved" => fail AuthError.of("the broker does not serve ${l.provider}$more; the local login was kept"),
+        "failed" => fail AuthError.of("the broker could not refresh this login$more; the local login was kept"),
+        other => fail AuthError.of("the broker answered $other; the local login was kept"),
+    }
+}
+
+priv fn copy_in(there: Vec<Login>, l: Login) -> i64 {
+    for x in there { if x.provider == l.provider && x.kind == .OAuth && x.access() == l.access() { return x.id } }
+    0
+}
+
+/// What of the broker stands in the way, leaving out its copy of this very login.
+priv fn in_the_way(there: Vec<Login>, l: Login, copy: i64) -> str {
+    let others = there.filter({ x => x.provider == l.provider && x.id != copy })
+    if has_already(others, l) { held_there(l.provider) } else if others.any({ x => x.kind == .Key }) { key_in_the_way(l.provider) } else { "" }
+}
+
+/// For a broker that cannot take a login over (omp 19.9.0 and older). The login is renewed here first: that proves that it works and
+/// makes any copy sent earlier a stale one. It stays the working one until the broker shows the new token, so this can be repeated.
+priv fn move_by_upload(link: BrokerLink, planned: Login, owner: str) -> str
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthError }
+{
+    let provider = planned.provider.clone()
+    let old = find_login(provider, planned.id) ?? fail AuthError.of(MOVE_AGAIN)
+    let before = logins_there(link)?
+    let stale = copy_in(before, old)
+    let blocked = in_the_way(before, old, stale)
+    if !blocked.is_empty() { return blocked }
+    match try renew_as(old, Wish { refused: old.access(), keeps_dead: true, wait_ms: ADOPT_WAIT_MS }) {
+        .Ok(_) => {},
+        .Err(e) => {
+            if is_over(e) { fail AuthError.of("${dead_login(provider)}, unless an earlier run already gave this login to the broker and it works there") }
+            fail AuthError.of("could not refresh this login (${e.message}); the local login was kept")
+        },
+    }
+    hold_still(planned.id, owner)?
+    let done = try sent_over(link, provider, planned.id, owner, stale)
+    Book.release(planned.id, owner)
+    done?
+}
+
+priv fn sent_over(link: BrokerLink, provider: str, id: i64, owner: str, stale: i64) -> str needs { Book, http.Client, std.sys.Clock } fails { AuthError } {
+    let l = find_login(provider, id) ?? fail AuthError.of(MOVE_AGAIN)
+    let there = logins_there(link)?
+    // Nobody but this store can have the new token yet.
+    if copy_in(there, l) != 0 { return "the broker already shows this login's current token, most likely because it serves this same database; nothing was moved" }
+    let blocked = in_the_way(there, l, stale)
+    if !blocked.is_empty() { return blocked }
+    hold_still(id, owner)?
+    let sent = try upload_login(link, l)
+    hold_still(id, owner)?
+    let given: i64 = 0
+    if sent is .Ok(a) {
+        let rows: Vec<Login> = []
+        for e in omp.core.items_at(a, "entries") { rows.push(entry_login(e)?.0.clone()) }
+        given = copy_in(rows, l)
+    }
+    let after = logins_there(link) catch { e => fail AuthError.of("the broker did not say whether it has this login (${e.message}); the local login was kept. Run migrate again to finish") }
+    // By id where it is known: the broker may have renewed a token that was short.
+    let served = if given == 0 { copy_in(after, l) } else if after.any({ x => x.id == given }) { given } else { 0 }
+    if served == 0 {
+        if sent is .Err(e) { fail e.clone() }
+        fail AuthError.of("the broker does not serve $provider; the local login was kept")
+    }
+    // A login without a name is stored beside its stale copy.
+    if stale != 0 && stale != served { let _ = try ask_broker(link, BrokerCall { method: .Post, path: "/v1/credential/$stale/disable", shape: "ok:boolean", body: cause_json("replaced by newer credential", .Null) }) }
+    retire(l, owner)?
+    ""
+}
+
+/// What is to move and what stays, in the order in which it is told.
+priv fn move_plan(c: BrokerCommand, there: Vec<Login>) -> (Vec<Move>, Vec<Stay>) needs { Book, std.sys.Env, std.sys.Fs } {
+    let plan: Vec<Move> = []
+    let stays: Vec<Stay> = []
+    let bound = bound_here()
+    for l in Book.logins("", false) {
+        let who = mover_name(l)
+        let reason = if l.kind == .Key && l.key() == "<authenticated>" { "placeholder sentinel '<authenticated>' is not a real key" }
+            else if bound.contains(l.provider) { "login is bound to this machine's key and never leaves it" }
+            else if l.kind == .OAuth && !c.takes_oauth { "OAuth from local SQLite skipped by default (use --include-oauth)" }
+            // Of an OAuth login only the broker can tell whether an earlier move was cut short.
+            else if (l.kind == .Key || c.is_dry) && has_already(there, l) { "already on broker" }
+            else if l.kind == .Key && plan.any({ p => p.login.provider == l.provider && p.login.kind == .Key }) { "another local api_key for this provider already planned" }
+            else { "" }
+        if reason.is_empty() { plan.push(Move { from: "local-sqlite", login: l.clone(), who }) } else { stays.push(Stay { from: "local-sqlite", provider: l.provider.clone(), who, reason }) }
+    }
+    if !c.takes_env { return (plan, stays) }
+    for id in env_providers() {
+        let key = env_key(id) ?? ""
+        if key.is_empty() || key == "<authenticated>" { continue }
+        let l = Login.of_key(id, key, false)
+        let reason = if has_already(there, l) { "already on broker (provider has an api_key)" }
+            else if plan.any({ p => p.login.provider == id && p.login.kind == .Key }) { "local SQLite already supplied an api_key for this provider" }
+            else { "" }
+        if reason.is_empty() { plan.push(Move { from: "env", login: l, who: "(api key)" }) } else { stays.push(Stay { from: "env", provider: id.clone(), who: "(api key)", reason }) }
+    }
+    (plan, stays)
+}
+
+priv fn plan_json(from: str, provider: str, who: str, reason: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("source", from)
+    o.text("provider", provider)
+    o.text("identity", who)
+    if !reason.is_empty() { o.text("reason", reason) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn told_move(key: str, text: str, provider: str) needs { std.sys.Stdio } {
+    let o = omp.core.Obj.new()
+    o.text(key, text)
+    o.text("provider", provider)
+    say("${omp.core.Obj.encode(move o)}\n")
+}
+
+priv fn migrate(c: BrokerCommand) -> u8
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { AuthError }
+{
+    let .Some(link) = broker_link()? else { fail AuthError.of("OMP_AUTH_BROKER_URL must be set (or `auth.broker.url` in config.yml). `migrate` uploads local credentials to a configured broker.") }
+    if !c.from_local { fail AuthError.of("`omp auth-broker migrate` requires an explicit source. Pass `--from-local` to migrate from the local SQLite store and env vars.") }
+    let color = has_colors()
+    let (plan, stays) = move_plan(c, logins_there(link)?)
+    if c.is_json {
+        let o = omp.core.Obj.new()
+        o.flag("dryRun", c.is_dry)
+        o.put("plan", omp.core.list(plan.map({ p => plan_json(p.from, p.login.provider, p.who, "") })))
+        o.put("skipped", omp.core.list(stays.map({ x => plan_json(x.from, x.provider, x.who, x.reason) })))
+        say("${omp.core.Obj.encode(move o)}\n")
+    } else { for x in stays { say("${tinted("skip", .Yellow, color)} [${x.from}] ${x.provider} ${x.who}: ${x.reason}\n") } }
+    if plan.is_empty() {
+        if !c.is_json { say("Nothing to migrate.\n") }
+        return 0
+    }
+    if c.is_dry {
+        if !c.is_json {
+            say("Dry run — would upload ${plan.len()} credential(s):\n")
+            for p in plan { say("  [${p.from}] ${p.login.provider} ${p.who}\n") }
+        }
+        return 0
+    }
+    let code: u8 = 0
+    for p in plan {
+        let id = p.login.provider.clone()
+        let is_key = p.login.kind == .Key
+        let done = try { if is_key { let _ = upload_login(link, p.login)?; "" } else { move_login(link, p.login)? } }
+        match done {
+            .Ok("") => if !c.is_json { say("${tinted("uploaded", .Green, color)} [${p.from}] $id ${p.who}${if is_key { "" } else { " (local login retired)" }}\n") },
+            .Ok(why) => if c.is_json { told_move("skipped", why, id) } else { say("${tinted("skip", .Yellow, color)} [${p.from}] $id ${p.who}: $why\n") },
+            .Err(e) => {
+                code = 1
+                if c.is_json { told_move("error", e.message, id) } else { say("${tinted("failed", .Red, color)} [${p.from}] $id: ${e.message}\n") }
+            },
+        }
+    }
+    code
+}

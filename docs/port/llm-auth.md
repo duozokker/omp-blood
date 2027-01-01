@@ -273,7 +273,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [ ] AUTH-181 (P2) A retry-after block with window id `retry-after` and media-tier limits are displayed but do not feed chat routing reserve checks packages/ai/src/usage.ts:1
 - [x] AUTH-182 (P2) A fresh report showing quota restored lifts the matching usage block early (reconcile), except blocks the provider strategy cannot vouch for packages/ai/src/auth/usage.ts:622
 - [ ] AUTH-183 (P2) Extensions can register or replace a usage adapter at runtime; a replaced adapter invalidates cached reports, a first adapter keeps them, and a `supports` that throws is warned once and skipped packages/ai/src/auth/usage.ts:248
-- [ ] AUTH-184 (P2) When a broker-covered account is used, usage comes from the broker store rather than a local probe (except local-only and on-demand providers) packages/ai/src/auth/usage.ts:1104
+- [x] AUTH-184 (P2) When a broker-covered account is used, usage comes from the broker store rather than a local probe (except local-only and on-demand providers) packages/ai/src/auth/usage.ts:1104
 
 ### Usage limits: providers
 
@@ -318,19 +318,19 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-220 (P2) Claude redeem refuses with codes unknown_program, unavailable (reason credit_not_usable), invalid_credit, invalid_request, invalid_base_url, network_error, malformed_response, auth_error, organization_unavailable packages/ai/src/usage/claude-reset.ts:585
 - [x] AUTH-221 (P2) An unanswered or 5xx Claude consume keeps its idempotency key and is retried under it before any new claim; a definitive answer or a vanished credit settles the key packages/ai/src/auth/resets.ts:1
 - [x] AUTH-222 (P2) A successful reset drops the spent credit and restored limits from cached reports (all limits if the restored ids are unknown) and lifts only the blocks for covered limits packages/ai/src/auth/usage-cache.ts:1
-- [ ] AUTH-223 (P2) Auto-redeem runs on two triggers: a live usage-limit block (restore one account) and a salvage sweep driven by fresh usage snapshots (at most once per 60s) packages/coding-agent/src/session/agent-session.ts:19928
+- [x] AUTH-223 (P2) Auto-redeem runs on two triggers: a live usage-limit block (restore one account) and a salvage sweep driven by fresh usage snapshots (at most once per 60s) packages/coding-agent/src/session/agent-session.ts:19928
 - [ ] AUTH-224 (P2) Plans ignore reports older than 10 minutes, accounts outside the session pool, and accounts whose spendable count minus keepCredits is below 1 (imminent expiry within 5 min ignores the reserve for Claude) packages/coding-agent/src/session/codex-auto-reset.ts:75
-- [ ] AUTH-225 (P2) Restore requires an exhausted window (used >= 0.999 or live block) with a plausible reset time (5h window <= 6h, weekly <= 7d+1h for Codex, 8d for Claude) at least minBlockedMinutes away; spark models never restore packages/coding-agent/src/session/codex-auto-reset.ts:429
-- [ ] AUTH-226 (P2) Claude restore needs a grant that clears every blocking limit; a grant clearing more than needed is held when another narrower grant covers the block; juniper_tide only clears a 5h-only block packages/coding-agent/src/session/claude-auto-reset.ts:466
-- [ ] AUTH-227 (P2) Restore candidates are ordered: preapproved (yes) first, then (Claude) not wider than needed, active account, soonest credit expiry, then longest wait packages/coding-agent/src/session/codex-auto-reset.ts:550
-- [ ] AUTH-228 (P2) Salvage spends a credit expiring within salvageHorizonHours only if the fullest covered window is at least 25% used (any use if it expires within 5 minutes); sorted by soonest expiry packages/coding-agent/src/session/codex-auto-reset.ts:588
-- [ ] AUTH-229 (P2) Attempts are debounced: one per episode key, 60s cooldown per account, 30 min deferral after a failed redeem, and a per-account file lock `<agent.db>.reset-<hash>` marking pending/reset so concurrent processes do not double-spend packages/coding-agent/src/session/reset-fence.ts:25
+- [x] AUTH-225 (P2) Restore requires an exhausted window (used >= 0.999 or live block) with a plausible reset time (5h window <= 6h, weekly <= 7d+1h for Codex, 8d for Claude) at least minBlockedMinutes away; spark models never restore packages/coding-agent/src/session/codex-auto-reset.ts:429
+- [x] AUTH-226 (P2) Claude restore needs a grant that clears every blocking limit; a grant clearing more than needed is held when another narrower grant covers the block; juniper_tide only clears a 5h-only block packages/coding-agent/src/session/claude-auto-reset.ts:466
+- [x] AUTH-227 (P2) Restore candidates are ordered: preapproved (yes) first, then (Claude) not wider than needed, active account, soonest credit expiry, then longest wait packages/coding-agent/src/session/codex-auto-reset.ts:550
+- [x] AUTH-228 (P2) Salvage spends a credit expiring within salvageHorizonHours only if the fullest covered window is at least 25% used (any use if it expires within 5 minutes); sorted by soonest expiry packages/coding-agent/src/session/codex-auto-reset.ts:588
+- [x] AUTH-229 (P2) Attempts are debounced: one per episode key, 60s cooldown per account, 30 min deferral after a failed redeem, and a per-account file lock `<agent.db>.reset-<hash>` marking pending/reset so concurrent processes do not double-spend packages/coding-agent/src/session/reset-fence.ts:25
 - [ ] AUTH-230 (P2) When the mode is unset the user is asked `Spend a saved <Codex\|Claude> rate-limit reset?` with options `Not now`, `Redeem once`, `Always redeem`, `Never redeem`; Always/Never persist yes/no to the unset keys packages/coding-agent/src/session/agent-session.ts:20096
-- [ ] AUTH-231 (P2) With no UI a one-shot warning says `Saved <p> resets are eligible to spend, but auto-redeem is unset and no prompt UI is available. Run `/usage reset` or set <keys>.` packages/coding-agent/src/session/agent-session.ts:20076
-- [ ] AUTH-232 (P2) Success notice: `Auto-redeemed a saved <p> rate-limit reset for <label> (N left); cleared <windows>; retrying now.`; elsewhere-redeemed warns `A saved <p> reset for <label> was already redeemed elsewhere.` packages/coding-agent/src/session/agent-session.ts:20360
-- [ ] AUTH-233 (P2) A saved reset expiring within 6h raises a one-time notice `Saved <Provider> reset on <account> expires in <t> · /usage` (or `N saved ... resets ... expire, soonest in <t>`, `(and N more accounts)`), only when worth spending (window >= 25% used) packages/coding-agent/src/session/reset-expiry.ts:281
-- [ ] AUTH-234 (P2) /usage marks expiring resets `soon` within 7 days and `imminent` within 24h, with whether they are auto, ask or off under current settings packages/coding-agent/src/session/reset-expiry.ts:82
-- [ ] AUTH-235 (P2) With retry.waitForUsageReset the turn sleeps to the reset time, polling every 5s and resuming early when a new unblocked account was logged in packages/coding-agent/src/session/usage-reset-wait.ts:36
+- [x] AUTH-231 (P2) With no UI a one-shot warning says `Saved <p> resets are eligible to spend, but auto-redeem is unset and no prompt UI is available. Run `/usage reset` or set <keys>.` packages/coding-agent/src/session/agent-session.ts:20076
+- [x] AUTH-232 (P2) Success notice: `Auto-redeemed a saved <p> rate-limit reset for <label> (N left); cleared <windows>; retrying now.`; elsewhere-redeemed warns `A saved <p> reset for <label> was already redeemed elsewhere.` packages/coding-agent/src/session/agent-session.ts:20360
+- [x] AUTH-233 (P2) A saved reset expiring within 6h raises a one-time notice `Saved <Provider> reset on <account> expires in <t> · /usage` (or `N saved ... resets ... expire, soonest in <t>`, `(and N more accounts)`), only when worth spending (window >= 25% used) packages/coding-agent/src/session/reset-expiry.ts:281
+- [x] AUTH-234 (P2) /usage marks expiring resets `soon` within 7 days and `imminent` within 24h, with whether they are auto, ask or off under current settings packages/coding-agent/src/session/reset-expiry.ts:82
+- [x] AUTH-235 (P2) With retry.waitForUsageReset the turn sleeps to the reset time, polling every 5s and resuming early when a new unblocked account was logged in packages/coding-agent/src/session/usage-reset-wait.ts:36
 - [ ] AUTH-236 (P3) Stencil saved resets list with ETag and retry-after and redeem with JSON POST; a response code other than `reset` is returned as the failure code packages/ai/src/usage/stencil-reset.ts:65
 - [ ] AUTH-237 (P3) Every reset spend is logged at info `reset spend` with provider, credential id, credit id, trigger blocked/sweep/manual and result code packages/coding-agent/src/session/reset-fence.ts:56
 
@@ -364,17 +364,17 @@ Tables that live in code and must be carried over as data: usage provider list a
 ### Auth broker: client
 
 - [x] AUTH-259 (P2) Broker URL/token come from env, then config.yml, then the token file; a `!command` value in this startup path is not executed packages/ai/src/auth-broker/discover.ts:100
-- [ ] AUTH-260 (P2) Client requests time out after 10s with 1 retry; a truncated body errors `Auth broker response body was cut off`, schema mismatch `Auth broker response failed schema validation` packages/ai/src/auth-broker/client.ts:121
+- [x] AUTH-260 (P2) Client requests time out after 10s with 1 retry; a truncated body errors `Auth broker response body was cut off`, schema mismatch `Auth broker response failed schema validation` packages/ai/src/auth-broker/client.ts:121
 - [ ] AUTH-261 (P2) The stream client errors on non-2xx, missing body, non-SSE content, malformed JSON, schema failure or a first event that is not a snapshot packages/ai/src/auth-broker/client.ts:240
-- [ ] AUTH-262 (P2) Startup fetches a snapshot, retrying transient failures (no status, 5xx, 408, 429) with 500ms–8s backoff inside 30s when retry is enabled; a rejected token fails at once packages/ai/src/auth-broker/discover.ts:425
-- [ ] AUTH-263 (P2) The snapshot is cached in ~/.omp/cache/auth-broker-snapshot.enc, AES-256-GCM keyed from broker URL and token, magic `OMPS`, mode 0600, TTL 1h (OMP_AUTH_BROKER_SNAPSHOT_TTL_MS, 0 disables, invalid warns) packages/ai/src/auth-broker/snapshot-cache.ts:14
+- [x] AUTH-262 (P2) Startup fetches a snapshot, retrying transient failures (no status, 5xx, 408, 429) with 500ms–8s backoff inside 30s when retry is enabled; a rejected token fails at once packages/ai/src/auth-broker/discover.ts:425
+- [x] AUTH-263 (P2) The snapshot is cached in ~/.omp/cache/auth-broker-snapshot.enc, AES-256-GCM keyed from broker URL and token, magic `OMPS`, mode 0600, TTL 1h (OMP_AUTH_BROKER_SNAPSHOT_TTL_MS, 0 disables, invalid warns) packages/ai/src/auth-broker/snapshot-cache.ts:14
 - [ ] AUTH-264 (P2) A background long-poll (30s waits, 500ms–30s backoff, stopped after 20s idle) keeps the remote store current; a request whose token expires within 1s waits up to 5s for a fresh snapshot packages/ai/src/auth-broker/remote-store.ts:124
-- [ ] AUTH-265 (P2) Remote refresh goes to the broker; a removed row errors `Credential id=N was removed during refresh`; block and disable changes propagate to the broker, failures are warned packages/ai/src/auth-broker/remote-store.ts:1460
-- [ ] AUTH-266 (P2) Remote usage is cached 15s; observed usage is batched and flushed every 10s and within 2s at exit packages/ai/src/auth-broker/remote-store.ts:124
-- [ ] AUTH-267 (P2) Logins the broker accepts but never serves, and device-bound providers, are kept in the local agent.db and recorded in auth_broker_local_providers, with a warning `Auth broker does not serve this provider's logins; keeping them in the local agent.db` packages/ai/src/auth-broker/hybrid-store.ts:252
+- [x] AUTH-265 (P2) Remote refresh goes to the broker; a removed row errors `Credential id=N was removed during refresh`; block and disable changes propagate to the broker, failures are warned packages/ai/src/auth-broker/remote-store.ts:1460
+- [x] AUTH-266 (P2) Remote usage is cached 15s; observed usage is batched and flushed every 10s and within 2s at exit packages/ai/src/auth-broker/remote-store.ts:124
+- [x] AUTH-267 (P2) Logins the broker accepts but never serves, and device-bound providers, are kept in the local agent.db and recorded in auth_broker_local_providers, with a warning `Auth broker does not serve this provider's logins; keeping them in the local agent.db` packages/ai/src/auth-broker/hybrid-store.ts:252
 - [x] AUTH-268 (P2) auth.accountPolicies entries are strictly validated (unknown fields, provider/account strings, finite priority, reservePct 0–100, reclaimAbovePct) with errors naming the path packages/ai/src/auth-broker/discover.ts:160
 - [ ] AUTH-269 (P3) Cache writes are coalesced over 2s, unchanged ones rewritten at most every 60s, flushed on exit, and stale tmp files older than 1h removed packages/ai/src/auth-broker/snapshot-cache.ts:25
-- [ ] AUTH-270 (P3) OMP_AUTH_BROKER_ACCOUNT_POOL_FILE is a JSON object per provider: identity-key array, true, false, or {accounts, apiKeys}; malformed files fail startup with exact field errors packages/ai/src/auth-broker/discover.ts:320
+- [x] AUTH-270 (P3) OMP_AUTH_BROKER_ACCOUNT_POOL_FILE is a JSON object per provider: identity-key array, true, false, or {accounts, apiKeys}; malformed files fail startup with exact field errors packages/ai/src/auth-broker/discover.ts:320
 
 ### Auth gateway: access and lifecycle
 
@@ -420,7 +420,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-304 (P2) `omp auth export` prints {version:1, credentials} with all active secrets to stdout and warns on stderr about OAuth refresh tokens packages/coding-agent/src/commands/auth.ts:250
 - [x] AUTH-305 (P2) `omp auth import <file\|->` merges: OAuth replaces the same account, an API key replaces the provider's key, others kept; errors name the entry (`… is not valid JSON.`, wrong version, missing key, missing refresh token from a broker snapshot, unknown type) packages/coding-agent/src/commands/auth.ts:104
 - [x] AUTH-306 (P2) `omp auth key [<key>\|-]` prints the agent.db master key or installs one and re-encrypts under it packages/coding-agent/src/commands/auth.ts:1
-- [ ] AUTH-307 (P2) With a broker configured export/import refuse: `error: omp uses the auth broker at <url>; credentials live there, not in this machine's agent.db.` exit 1 packages/coding-agent/src/commands/auth.ts:240
+- [x] AUTH-307 (P2) With a broker configured export/import refuse: `error: omp uses the auth broker at <url>; credentials live there, not in this machine's agent.db.` exit 1 packages/coding-agent/src/commands/auth.ts:240
 - [x] AUTH-308 (P2) Bad arguments give usage errors: `Missing credential file. Usage: omp auth import <file\|->`, `Unexpected argument "x". Usage: …` packages/coding-agent/src/commands/auth.ts:232
 - [x] AUTH-309 (P2) `omp token` prints the resolved access token or key for a provider packages/coding-agent/src/commands/token.ts:1
 - [ ] AUTH-310 (P2) /session pin [account] pins a stored OAuth account for this session's provider, /session unpin returns to automatic selection packages/coding-agent/src/slash-commands/builtin-session.ts:485
@@ -450,15 +450,15 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-328 (P2) `auth-broker status` prints `OK <url> (version=…)` with skew note, `FAILED <url>: …`, or `No auth-broker configured (set OMP_AUTH_BROKER_URL to enable).` packages/coding-agent/src/cli/auth-broker-cli.ts:1105
 - [ ] AUTH-329 (P3) `login --via=user@host` runs ssh with `-L port:127.0.0.1:port`, ExitOnForwardFailure and OMP_AUTH_BROKER_CALLBACK_PORT; --dry-run prints the command; providers without a fixed callback port error `No known OAuth callback port for '<p>'. Use device-code flow on the broker host directly.` packages/coding-agent/src/cli/auth-broker-cli.ts:305
 - [x] AUTH-330 (P3) `auth-broker import <file\|dir>` reads CLIProxyAPI JSON files (claude→anthropic, codex→openai-codex, filename fallback, expiry parsing), skips disabled unless --include-disabled, with --provider and --dry-run packages/coding-agent/src/cli/auth-broker-cli.ts:398
-- [ ] AUTH-331 (P3) `auth-broker migrate --from-local` uploads local API keys (--include-env adds env keys, --include-oauth moves OAuth logins) without overwriting newer broker logins, retires the local copy only after the broker refreshed it, else keeps it with a stated reason packages/coding-agent/src/cli/auth-broker-cli.ts:895
+- [x] AUTH-331 (P3) `auth-broker migrate --from-local` uploads local API keys (--include-env adds env keys, --include-oauth moves OAuth logins) without overwriting newer broker logins, retires the local copy only after the broker refreshed it, else keeps it with a stated reason packages/coding-agent/src/cli/auth-broker-cli.ts:895
 
 ### Session wiring: broker configuration
 
-- [ ] AUTH-332 (P1) Credential storage shows as the agent.db path, or `auth broker <url>`; device-bound and broker-local providers report local packages/coding-agent/src/session/auth-broker-config.ts:175
+- [x] AUTH-332 (P1) Credential storage shows as the agent.db path, or `auth broker <url>`; device-bound and broker-local providers report local packages/coding-agent/src/session/auth-broker-config.ts:175
 - [ ] AUTH-333 (P1) Project-level config can never set the broker URL/token or unpause providers packages/coding-agent/src/config/model-settings.ts:122
 - [ ] AUTH-334 (P2) Changing broker settings swaps the credential store live (`Auth credential store switched after broker settings change`); failure keeps the current one with `Auth broker change not applied; keeping the current credential store` packages/coding-agent/src/session/auth-broker-config.ts:228
-- [ ] AUTH-335 (P2) Non-interactive startup retries an unreachable broker printing `Waiting for auth broker at <url> (<msg>); retrying for up to <n>s...` packages/coding-agent/src/session/auth-broker-config.ts:353
-- [ ] AUTH-336 (P2) An unreachable broker is a startup error that states it will not fall back to local credentials and names `omp auth-broker serve` and `omp config reset auth.broker.url`/`auth.broker.token` packages/coding-agent/src/session/auth-broker-config.ts:437
+- [x] AUTH-335 (P2) Non-interactive startup retries an unreachable broker printing `Waiting for auth broker at <url> (<msg>); retrying for up to <n>s...` packages/coding-agent/src/session/auth-broker-config.ts:353
+- [x] AUTH-336 (P2) An unreachable broker is a startup error that states it will not fall back to local credentials and names `omp auth-broker serve` and `omp config reset auth.broker.url`/`auth.broker.token` packages/coding-agent/src/session/auth-broker-config.ts:437
 
 ### CLI: token
 

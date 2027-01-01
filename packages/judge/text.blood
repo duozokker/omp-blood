@@ -1,0 +1,240 @@
+/// A judge that is an ordinary chat model: the questions become one prompt that asks for keywords, and the keywords become answers.
+/// A keyword says nothing about how sure the model is, so the chosen answer has probability 1.
+namespace omp.judge
+
+pub struct TextPrompt { pub system: str, pub user: str }
+
+priv fn is_tag(key: str) -> bool {
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        let starts = std.text.is_ascii_alpha(c) || c == '_'
+        if !starts && (i == 0 || !(std.text.is_ascii_digit(c) || c == '.' || c == '-')) { return false }
+    }
+    !key.is_empty()
+}
+
+priv fn state_field(key: str, v: std.json.Value) -> str {
+    let open = if is_tag(key) { "<$key>" } else { "<field name=\"${omp.util.escape_xml_attribute(key)}\">" }
+    let close = if is_tag(key) { "</$key>" } else { "</field>" }
+    match v {
+        .Str(s) => "$open${omp.util.escape_xml_text(s)}$close",
+        .Object { .. } | .List { .. } => "$open\n${omp.util.escape_xml_text(omp.util.to_yaml(v))}\n$close",
+        _ => "$open${v.encode()}$close",
+    }
+}
+
+/// The thing to be judged, each field in a tag of its own.
+pub fn state_text(state: std.json.Value) -> str {
+    if !(state is .Object { .. }) { return state_field("state", state) }
+    let fields: Vec<str> = []
+    omp.core.each_field(state) { key, v => fields.push(state_field(key, v)) }
+    if fields.is_empty() { "<state>{}</state>" } else { std.text.join(fields, "\n") }
+}
+
+/// A question as the prompt's template reads it.
+priv fn put_question(mut o: omp.core.Obj, q: Question) {
+    o.text("id", q.id)
+    o.text("instructions", q.ask)
+    match q.kind {
+        .Choice { options } => o.list("options", options.map({ x =>
+            let row = omp.core.Obj.new()
+            row.text("label", x.0)
+            row.text_opt("description", x.1)
+            omp.core.Obj.done(move row)
+        })),
+        .Score { levels } => {
+            let rows: Vec<std.json.Value> = []
+            for i in 0..levels.len() {
+                let row = omp.core.Obj.new()
+                row.uint("index", i)
+                row.text("description", levels[i])
+                rows.push(omp.core.Obj.done(move row))
+            }
+            o.list("levels", move rows)
+        },
+        .YesNo { yes, no } => {
+            o.flag("yesno", true)
+            o.text_opt("yes", yes)
+            o.text_opt("no", no)
+        },
+        .Box { .. } => {},
+    }
+}
+
+/// The system prompt is the same for every state, so that providers can cache it.
+pub fn prompt_of(questions: Vec<Question>, state: std.json.Value) -> TextPrompt fails { omp.util.TemplateError } {
+    let many = questions.len() > 1
+    let rows: Vec<std.json.Value> = []
+    for q in questions {
+        let row = omp.core.Obj.new()
+        put_question(mut row, q)
+        rows.push(omp.core.Obj.done(move row))
+    }
+    let above = omp.core.Obj.new()
+    above.list("questions", move rows)
+    above.flag("multi", many)
+    above.flag("guardState", true)
+    let below = omp.core.Obj.new()
+    if !questions.is_empty() { put_question(mut below, questions[0]) }
+    below.flag("guardState", true)
+    below.flag("multi", many)
+    below.text("state", state_text(state))
+    TextPrompt { system: omp.util.render(JUDGE_PROMPT, omp.core.Obj.done(move above))?, user: omp.util.render(STATE_PROMPT, omp.core.Obj.done(move below))? }
+}
+
+/// The system prompt after an answer that could not be read.
+pub fn retry_system(system: str, many: bool) -> str fails { omp.util.TemplateError } {
+    let o = omp.core.Obj.new()
+    o.text("system", system)
+    o.flag("multi", many)
+    omp.util.render(RETRY_PROMPT, omp.core.Obj.done(move o))?
+}
+
+/// Whether the letter that begins at `at` belongs to a word.
+priv fn is_word_at(text: str, at: u64) -> bool {
+    for (_, c) in text[at..text.len()].char_indices() { return c == 95 || std.text.is_alphanumeric(c) }
+    false
+}
+
+priv fn is_word_before(text: str, at: u64) -> bool {
+    if at == 0 { return false }
+    let from = at - 1
+    while !text.is_char_boundary(from) { from -= 1 }
+    is_word_at(text, from)
+}
+
+/// The first place where `word` stands by itself, in any case.
+priv fn word_at(text: str, word: str) -> Option<u64> {
+    let low = text.lower()
+    let wanted = word.lower()
+    if wanted.is_empty() { return .Some(0) }
+    let from: u64 = 0
+    while from + wanted.len() <= low.len() {
+        let at = from + ((try low[from..low.len()].find(wanted)).ok() ?? return .None)
+        let end = at + wanted.len()
+        let starts = !is_word_before(low, at) || !is_word_at(wanted, 0)
+        let ends = end == low.len() || !is_word_at(low, end) || !is_word_before(wanted, wanted.len())
+        if starts && ends { return .Some(at) }
+        from = at + 1
+        while !low.is_char_boundary(from) { from += 1 }
+    }
+    .None
+}
+
+/// The label that comes first. Where two begin at one place, the longer one counts.
+priv fn chosen_label(reply: str, options: Vec<(str, Option<str>)>) -> Option<str> {
+    let best: Option<(u64, str)> = .None
+    for (label, _) in options {
+        let at = word_at(reply, label) ?? continue
+        let is_better = match best { .None => true, .Some((b, l)) => at < b || (at == b && label.len() > l.len()) }
+        if is_better { best = .Some((at, label.clone())) }
+    }
+    match best { .Some((_, l)) => .Some(l), .None => .None }
+}
+
+priv fn first_of(reply: str, words: [str; 2]) -> Option<u64> {
+    let out: Option<u64> = .None
+    for w in words { if word_at(reply, w) is .Some(at) { if out is .None || at < (out ?? 0) { out = .Some(at) } } }
+    out
+}
+
+priv fn says_yes(reply: str) -> Option<bool> {
+    match (first_of(reply, ["yes", "true"]), first_of(reply, ["no", "false"])) {
+        (.None, .None) => .None,
+        (.Some(y), .Some(n)) => .Some(y < n),
+        (y, _) => .Some(y is .Some(_)),
+    }
+}
+
+/// The first whole number below `levels`, not part of a word or of a decimal.
+priv fn level_in(reply: str, levels: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < reply.len() {
+        if !std.text.is_ascii_digit(reply.byte(i)) { i += 1; continue }
+        let end = i
+        while end < reply.len() && std.text.is_ascii_digit(reply.byte(end)) { end += 1 }
+        let glued = is_word_before(reply, i) || (end < reply.len() && is_word_at(reply, end))
+        let after_point = i >= 2 && reply.byte(i - 1) == '.' && std.text.is_ascii_digit(reply.byte(i - 2))
+        let before_point = end + 1 < reply.len() && reply.byte(end) == '.' && std.text.is_ascii_digit(reply.byte(end + 1))
+        if !glued && !after_point && !before_point {
+            if (try std.num.parse_u64(reply[i..end])).ok() is .Some(n) && n < levels { return .Some(n) }
+        }
+        i = end
+    }
+    .None
+}
+
+/// `id: answer` lines. Lines about nothing that was asked are left out.
+priv fn answer_lines(text: str, questions: Vec<Question>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw in text.split("\n") {
+        let line = raw.trim().clone()
+        while line.starts_with("-") || line.starts_with("*") || line.starts_with("•") { line = line[if line.starts_with("•") { 3 } else { 1 }..line.len()].trim().clone() }
+        let (head, rest) = split_line(line) ?? continue
+        let id = head
+        for q in ["`", "\"", "'"] { if id.starts_with(q) { id = id[1..id.len()].clone(); break () } }
+        for q in ["`", "\"", "'"] { if id.ends_with(q) { id = id[0..id.len() - 1].clone(); break () } }
+        if !questions.any({ q => q.id == id }) || out.any({ a => a.0 == id }) { continue }
+        out.push((id, rest))
+    }
+    out
+}
+
+/// At the first `:` or `=`, or a `-` with blanks around it.
+priv fn split_line(line: str) -> Option<(str, str)> {
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        let is_dash = c == '-' && i > 0 && i + 1 < line.len() && (line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t') && (line.byte(i + 1) == ' ' || line.byte(i + 1) == '\t')
+        if c != ':' && c != '=' && !is_dash { continue }
+        let head = line[0..i].trim().clone()
+        return if head.is_empty() { .None } else { .Some((head, line[i + 1..line.len()].trim().clone())) }
+    }
+    .None
+}
+
+priv fn unreadable(id: str, why: str, reply: str) -> Result<std.json.Value, str> { .Err("judgment \"$id\": $why: ${std.json.Value.Str(reply.clone()).encode()}") }
+
+/// One answer as a cell sees it.
+priv fn answer_of(q: Question, reply: str) -> Result<std.json.Value, str> {
+    let o = omp.core.Obj.new()
+    match q.kind {
+        .Choice { options } => {
+            let .Some(label) = chosen_label(reply, options) else { return unreadable(q.id, "no option label in reply", reply) }
+            o.text("type", "choice")
+            o.text("choice", label)
+            let odds = omp.core.Obj.new()
+            for (l, _) in options { odds.uint(l, if l == label { 1 } else { 0 }) }
+            o.put("probabilities", omp.core.Obj.done(move odds))
+            o.uint("confidence", 1)
+        },
+        .YesNo { .. } => {
+            let .Some(yes) = says_yes(reply) else { return unreadable(q.id, "no yes/no in reply", reply) }
+            o.text("type", "bool")
+            o.uint("bool", if yes { 1 } else { 0 })
+        },
+        .Score { levels } => {
+            let .Some(n) = level_in(reply, levels.len()) else { return unreadable(q.id, "no level number in reply", reply) }
+            o.text("type", "score")
+            o.uint("score", n)
+            let odds = omp.core.Obj.new()
+            for i in 0..levels.len() { odds.uint("$i", if i == n { 1 } else { 0 }) }
+            o.put("probabilities", omp.core.Obj.done(move odds))
+            o.uint("confidence", 1)
+        },
+        .Box { .. } => return .Err("judgment \"${q.id}\": text judges cannot answer box questions"),
+    }
+    .Ok(omp.core.Obj.done(move o))
+}
+
+/// The answers to all questions in what the model wrote, or what is missing.
+pub fn answers_in(questions: Vec<Question>, text: str) -> Result<std.json.Value, str> {
+    let lines: Vec<(str, str)> = if questions.len() == 1 { [(questions[0].id.clone(), text.clone())] } else { answer_lines(text, questions) }
+    let o = omp.core.Obj.new()
+    for q in questions {
+        let reply: Option<str> = .None
+        for (id, r) in lines { if id == q.id { reply = .Some(r.clone()) } }
+        let .Some(r) = reply else { return unreadable(q.id, "no answer line for question", text) }
+        match answer_of(q, r) { .Ok(v) => o.put(q.id, v.clone()), .Err(why) => return .Err(why) }
+    }
+    .Ok(omp.core.Obj.done(move o))
+}

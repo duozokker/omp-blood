@@ -1,0 +1,285 @@
+/// Reads one changed path of a repository: HEAD against the worktree, line by line where both sides are text.
+namespace omp.git.selective
+
+/// A larger file is taken whole.
+priv const TEXT_LIMIT: u64 = 4_194_304
+priv const SNIFFED: u64 = 8192
+const LINK: str = "120000"
+const MODULE: str = "160000"
+/// How many commits are searched for the HEAD of the time of the first write.
+priv const RECENT: u64 = 256
+/// Commits are dated in whole seconds.
+priv const SLACK_MS: i64 = 1000
+
+@derive(Copy, Eq, Show, Default)
+pub struct Lines { pub added: u64 = 0, pub removed: u64 = 0 }
+
+/// Why a path is committed whole: it is no text or too long, a link, only its mode changed, or it is a submodule.
+@derive(Copy, Eq, Show)
+pub enum Why { Content, Link, Mode, Module }
+
+/// An object of the repository under its mode.
+@derive(Eq)
+pub struct Blob { pub id: str, pub mode: str }
+
+pub struct Whole { pub why: Why, pub before: Option<Blob>, pub after: Option<Blob> }
+
+/// A changed path of a draft.
+pub struct Changed {
+    pub path: str
+    pub head: Option<str> = .None
+    pub work: Option<str> = .None
+    pub head_mode: Option<str> = .None
+    pub mode: Option<str> = .None
+    pub lines: Lines = Lines {}
+    /// The chosen changes of `attribution`, by their place in its `ops`.
+    pub chosen: Set<u64>
+    pub is_chosen: bool = false
+    /// Agents with a write of this path on record.
+    pub editors: Vec<str> = []
+    pub whole: Option<Whole> = .None
+    /// Kept only when writes on record shaped the file; else [[omp.git.selective.Changed.lines_of]] makes it anew.
+    pub attribution: Option<Attribution> = .None
+    pub classified: Option<Classified> = .None
+}
+
+/// The lines of a file that is not taken whole.
+pub fn Changed.lines_of(c: Changed) -> Attribution {
+    if c.attribution is .Some(a) { return a.clone() }
+    let (head, work) = (to_lines(c.head), to_lines(c.work))
+    attribute(head, history_steps(head, [], work), work) ?? Attribution {}
+}
+
+/// Counts the changes at these places, all of them without. The last newline of a file that comes or goes is no line.
+fn Changed.count(c: Changed, a: Attribution, only: Option<Set<u64>> = .None) -> Lines {
+    let newline = a.ops.len()
+    if (c.head is .None || c.work is .None) && !a.ops.is_empty() && a.ops[a.ops.len() - 1].text.is_empty() { newline = a.ops.len() - 1 }
+    let n = Lines {}
+    for i in 0..a.ops.len() {
+        if i == newline { continue }
+        if only is .Some(some) && !some.contains(i) { continue }
+        if a.ops[i].added { n.added += 1 } else { n.removed += 1 }
+    }
+    n
+}
+
+/// A commit since the first write on record.
+struct Past { time: i64, parent: Option<str> }
+
+/// What all paths of a draft are read with.
+struct Reader {
+    repo: omp.git.Repo
+    dir: str
+    head: Option<str>
+    file_mode: bool
+    links: bool
+    past: Vec<Past>
+    filters: Filters
+}
+
+/// How git changes a file on its way in.
+struct Filters { crlf: bool, by_path: Map<str, Attributes> }
+struct Attributes { crlf: Option<bool> = .None, runs: bool = false }
+
+/// `true`, `yes`, `on` and numbers, as git reads them.
+fn git_bool(value: Option<str>) -> Option<bool> {
+    let v = std.text.lower((value ?? return .None).trim())
+    if ["true", "yes", "on"].any({ w => w == v }) { return .Some(true) }
+    if ["false", "no", "off", ""].any({ w => w == v }) { return .Some(false) }
+    let n: Option<u64> = try std.num.parse_u64(v)
+    match n { .Some(x) => .Some(x != 0), .None => .None }
+}
+
+/// Reads the attributes that change contents, for all paths at once.
+fn read_filters(r: omp.git.Repo, paths: Vec<str>) -> Filters needs { std.sys.Process } fails { omp.git.Trouble } {
+    let auto = std.text.lower(r.config("core.autocrlf") ?? "false")
+    let out = Filters { crlf: auto == "input" || git_bool(.Some(auto)) == .Some(true), by_path: Map.new() }
+    let from: u64 = 0
+    while from < paths.len() {
+        let to = std.num.min(from + 200, paths.len())
+        let words: Vec<str> = ["check-attr", "-z", "text", "eol", "crlf", "filter", "ident", "working-tree-encoding", "--"]
+        words.append_cloned(paths[from..to].to_vec())
+        from = to
+        let f = r.read(words)?.split("\0")
+        let i: u64 = 0
+        while i + 2 < f.len() {
+            let (path, name, value) = (f[i].clone(), f[i + 1].clone(), f[i + 2].clone())
+            i += 3
+            if value == "unspecified" { continue }
+            let a = out.by_path.remove(path) ?? Attributes {}
+            match name {
+                "text" | "crlf" => a.crlf = .Some(value != "unset"),
+                "eol" => if a.crlf != .Some(false) { a.crlf = .Some(true) },
+                _ => if value != "unset" { a.runs = true },
+            }
+            out.by_path.insert(path, a)
+        }
+    }
+    out
+}
+
+/// The bytes as `git add` would store them.
+fn Reader.stored(r: Reader, path: str, bytes: Vec<u8>) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let a = r.filters.by_path.get(path) ?? Attributes {}
+    let has_crlf = std.bytes.find(bytes.view_of(), 0, bytes.len(), "\r\n") < bytes.len()
+    if !a.runs && !(has_crlf && (a.crlf ?? r.filters.crlf)) { return bytes.clone() }
+    let id = omp.git.with_file(r.repo, "content", bytes, { file => r.repo.change(["hash-object", "-w", "--path=$path", "--", file.clone()])?.trim() })?
+    r.repo.blob(id)?
+}
+
+/// Puts bytes into the repository as they are.
+fn Reader.keep(r: Reader, bytes: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    omp.git.with_file(r.repo, "content", bytes, { file => r.repo.change(["hash-object", "-w", "--no-filters", "--", file.clone()])?.trim() })?
+}
+
+/// The bytes as text, unless the file counts as no text.
+priv fn text_of(bytes: Vec<u8>) -> Option<str> {
+    let sniffed = std.num.min(bytes.len(), SNIFFED)
+    if bytes.len() > TEXT_LIMIT || std.bytes.find_byte(bytes.view_of(), 0, sniffed, 0) < sniffed { return .None }
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// The commits on HEAD's own line since `since`, the newest first.
+fn past_commits(r: omp.git.Repo, head: str, since: i64) -> Vec<Past> needs { std.sys.Process } fails { omp.git.Trouble } {
+    let out: Vec<Past> = []
+    for line in r.read(["log", "--first-parent", "-n", "$RECENT", "--no-show-signature", "--format=%at %P", "--end-of-options", head.clone()])?.lines() {
+        let words = line.split(" ")
+        let time = ((try std.num.parse_i64(words[0])).ok() ?? break) * 1000
+        if time + SLACK_MS <= since { break }
+        out.push(Past { time, parent: if words.len() > 1 && !words[1].is_empty() { .Some(words[1].clone()) } else { .None } })
+    }
+    out
+}
+
+/// Whether a commit changed the file after its first write on record.
+priv fn Reader.head_moved(r: Reader, path: str, since: i64) -> bool needs { std.sys.Process } {
+    let head = r.head ?? return false
+    let after = r.past.filter({ p => p.time + SLACK_MS > since })
+    if after.is_empty() { return false }
+    let base = after[after.len() - 1].parent.clone()
+    let then: Option<str> = match base { .Some(b) => r.repo.resolve("$b:$path"), .None => .None }
+    r.repo.resolve("$head:$path") != then
+}
+
+/// Git does not follow a linked folder: a path behind one is gone.
+priv fn Reader.reaches(r: Reader, path: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    while !dir.is_empty() && dir != "." && dir != "/" {
+        let st = (try std.sys.Fs.lstat(std.path.join(r.repo.root, dir))).ok() ?? return false
+        if st.kind != .Dir { return false }
+        dir = std.path.parent(dir) ?? ""
+    }
+    true
+}
+
+fn io_failed(e: std.sys.IoError) -> omp.git.Trouble { omp.git.io_trouble(e) }
+
+/// What became of a path.
+enum Loaded { Same, Skipped, Found { change: Changed } }
+
+/// A submodule: its HEAD against the one on record.
+priv fn Reader.load_module(r: Reader, path: str, head_mode: Option<str>) -> Loaded needs { std.sys.Fs, std.sys.Process } {
+    let at = std.path.join(r.repo.root, path)
+    if (try std.sys.Fs.lstat(at)).ok() is .Some(st) && st.kind == .Dir {} else { return .Skipped }
+    let module = omp.git.find(at) ?? return .Skipped
+    if (std.sys.Fs.resolve(module.root) ?? "") != (std.sys.Fs.resolve(at) ?? "-") { return .Skipped }
+    let before = r.repo.line_of(["rev-parse", "-q", "--verify", "${r.head ?? ""}:$path"]) ?? return .Skipped
+    let after = module.head().commit ?? return .Skipped
+    if before == after { return .Same }
+    let c = Changed { path: path.clone(), head_mode: head_mode.clone(), mode: .Some(MODULE), chosen: Set.new() }
+    c.whole = .Some(Whole { why: .Module, before: .Some(Blob { id: before, mode: MODULE }), after: .Some(Blob { id: after, mode: MODULE }) })
+    .Found { change: c }
+}
+
+/// Freezes the path as it is now.
+priv fn Reader.whole(r: Reader, c: Changed, why: Why, bytes: Option<Vec<u8>>) -> Loaded needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let before: Option<Blob> = .None
+    if r.head is .Some(head) && c.head_mode is .Some(mode) {
+        let id = r.repo.resolve("$head:${c.path}") ?? return fail omp.git.Trouble { kind: .NotFound, err: "Could not resolve ${c.path} at draft HEAD $head." }
+        before = .Some(Blob { id, mode: mode.clone() })
+    }
+    let after: Option<Blob> = .None
+    if c.mode is .Some(mode) {
+        let all = bytes ?? return fail omp.git.Trouble { kind: .Refused, err: "Could not capture ${c.path} for the draft." }
+        after = .Some(Blob { id: r.keep(all)?, mode: mode.clone() })
+    }
+    let out = c.clone()
+    out.whole = .Some(Whole { why, before, after })
+    .Found { change: out }
+}
+
+/// The writes in git's form.
+priv fn Reader.steps(r: Reader, path: str, writes: Vec<Recorded>) -> Vec<Step> needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let out: Vec<Step> = []
+    let last: Option<str> = .None
+    let lines: Vec<str> = []
+    for w in writes {
+        let sides: Vec<Vec<str>> = []
+        for side in [w.before.clone(), w.after.clone()] {
+            let text = side ?? { sides.push([]); continue }
+            if last != .Some(text.clone()) {
+                last = .Some(text.clone())
+                lines = to_lines(.Some(std.text.from_utf8_lossy(r.stored(path, omp.git.bytes_of(text))?.view_of())))
+            }
+            sides.push(lines.clone())
+        }
+        out.push(Step { actor: w.agent.clone(), before: sides[0].clone(), after: sides[1].clone() })
+    }
+    out
+}
+
+/// One changed path. `head_mode` is its mode at HEAD, none when HEAD lacks it.
+fn Reader.load(r: Reader, path: str, head_mode: Option<str>, records: Vec<Change>) -> Loaded needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let c = Changed { path: path.clone(), head_mode: head_mode.clone(), chosen: Set.new() }
+    for e in records { if !c.editors.contains(e.agent) { c.editors.push(e.agent.clone()) } }
+    if head_mode == .Some(MODULE) { return r.load_module(path, head_mode) }
+    let at = std.path.join(r.repo.root, path)
+    let bytes: Option<Vec<u8>> = .None
+    let is_link = false
+    if r.reaches(path) {
+        match (try std.sys.Fs.lstat(at)) {
+            .Ok(st) => if st.kind == .Symlink {
+                is_link = true
+                c.mode = .Some(LINK)
+                bytes = .Some(omp.git.bytes_of((try std.sys.Fs.read_link(at)).ok() ?? ""))
+            } else if st.kind != .File { return .Skipped } else {
+                c.mode = .Some(
+                    if !r.links && head_mode == .Some(LINK) { LINK } else if r.file_mode { if st.mode.to_u32() & 0o111 != 0 { "100755" } else { "100644" } } else if head_mode == .Some("100755") { "100755" } else { "100644" }
+                )
+                bytes = .Some(match (try std.sys.Fs.read(at)) { .Ok(b) => b, .Err(e) => return fail io_failed(e) })
+            },
+            .Err(e) => if e.kind != .NotFound { fail io_failed(e) },
+        }
+    }
+    if c.head_mode is .None && c.mode is .None { return .Same }
+    let stored: Option<Vec<u8>> = match bytes { .Some(b) => .Some(if is_link { b.clone() } else { r.stored(path, b)? }), .None => .None }
+    if head_mode == .Some(LINK) || c.mode == .Some(LINK) { return r.whole(c, .Link, stored)? }
+    let old: Option<Vec<u8>> = .None
+    if r.head is .Some(head) && head_mode is .Some(_) { old = .Some(r.repo.blob("$head:$path")?) }
+    if old is .Some(b) { c.head = text_of(b) }
+    if stored is .Some(b) { c.work = text_of(b) }
+    if (old is .Some(_) && c.head is .None) || (stored is .Some(_) && c.work is .None) {
+        c.head = .None
+        c.work = .None
+        return r.whole(c, .Content, stored)?
+    }
+    if c.head == c.work {
+        if c.head_mode == c.mode { return .Same }
+        c.head = .None
+        c.work = .None
+        return r.whole(c, .Mode, stored)?
+    }
+    let writes: Vec<Recorded> = if records.is_empty() { [] } else { replay(r.dir, records, .Some(c.head.clone())) }
+    let edits = r.steps(path, writes)?
+    // A replay from HEAD's text opens with the write that left it. In git's form it may be another text: then all writes count.
+    if !writes.is_empty() && writes[0].settled && c.head is .Some(_) && edits[0].before != to_lines(c.head) {
+        writes = replay(r.dir, records, .None)
+        edits = r.steps(path, writes)?
+    }
+    let (head, work) = (to_lines(c.head), to_lines(c.work))
+    let moved = !records.is_empty() && head_mode is .Some(_) && r.head_moved(path, records[0].at)
+    let a = match (try attribute(head, history_steps(head, edits, work), work, moved)) { .Ok(a) => a.clone(), .Err(e) => return fail omp.git.Trouble { kind: .Refused, err: e.message.clone() } }
+    c.lines = c.count(a)
+    if !writes.is_empty() { c.attribution = .Some(a) }
+    .Found { change: c }
+}
