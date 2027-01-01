@@ -1,0 +1,114 @@
+/// Getting the logins out of a broken `agent.db`.
+namespace omp.auth
+
+priv fn is_broken(e: bsqlite.Error) -> bool { e is .Corrupt || e is .InvalidHeader || e is .Truncated }
+
+/// Lowers the page count in the header to the pages that are there. A torn write can leave a header that claims more, and then
+/// nothing can be read although every table is whole. Nothing when the header is right.
+priv fn with_true_pages(file: Vec<u8>) -> Option<Vec<u8>> {
+    if file.len() < 100 || !std.text.from_utf8_lossy(file.slice(0, 15).view_of()).starts_with("SQLite format 3") { return .None }
+    let raw = file[16].to_u64() * 256 + file[17].to_u64()
+    let size = if raw == 1 { 65_536 } else { raw }
+    if size < 512 { return .None }
+    let real = file.len() / size
+    let told = ((file[28].to_u64() * 256 + file[29].to_u64()) * 256 + file[30].to_u64()) * 256 + file[31].to_u64()
+    if real < 1 || told <= real { return .None }
+    let out = file.clone()
+    let left = real
+    for back in 0..4 { out[31 - back] = (left % 256).to_u8(); left = left / 256 }
+    .Some(out)
+}
+
+priv fn write_copy(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+priv fn remove_store(path: str) needs { std.sys.Fs } { for end in ["", "-wal", "-shm", "-journal"] { let _ = try std.sys.Fs.remove("$path$end") } }
+
+/// The columns of `auth_credentials` that a rescue takes along.
+priv const RESCUED: str = "id, provider, credential_type, data, salt, disabled_cause, identity_key, created_at, updated_at"
+
+/// Every row that can be read. When the table as a whole cannot, its rows are tried one by one.
+priv fn rescued_rows(mut from: bsqlite.Database) -> Vec<Vec<bsqlite.OwnedVal>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let columns = login_columns(mut from)?
+    for needed in ["id", "provider", "credential_type", "data"] { if !columns.contains(needed) { fail bsqlite.Error.NotFound } }
+    // Every cause takes a login out of use, also one that is damaged itself.
+    let cause = if columns.contains("disabled_cause") { "CASE WHEN disabled_cause IS NULL OR typeof(disabled_cause) = 'text' THEN disabled_cause ELSE 'disabled' END" } else if columns.contains("disabled") { "CASE WHEN disabled = 1 THEN 'disabled' END" } else { "NULL" }
+    let names = RESCUED.split(", ").map({ c => if c == "disabled_cause" { cause.clone() } else if columns.contains(c) { c.clone() } else { "NULL" } })
+    let sql = "SELECT ${std.text.join(names, ", ")} FROM auth_credentials"
+    let out: Vec<Vec<bsqlite.OwnedVal>> = []
+    if (try from.query("$sql ORDER BY id")) is .Ok(all) {
+        for r in all.rows { out.push(r.vals.clone()) }
+        return out
+    }
+    for id in 1i64..2_000i64 { if (try from.query_params("$sql WHERE id = ?", [n(id)])) is .Ok(one) { for r in one.rows { out.push(r.vals.clone()) } } }
+    out
+}
+
+/// Copies rows with their ids. Sealed ones stay sealed.
+priv fn take_rows(mut db: bsqlite.Database, mut from: bsqlite.Database) -> (i64, u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = rescued_rows(mut from)?
+    let kept: Vec<Vec<bsqlite.OwnedVal>> = []
+    for r in rows { if r[0].as_i64() is .Some(_) && r[1].as_str() is .Some(_) && r[2].as_str() is .Some(_) && r[3].as_str() is .Some(_) { kept.push(r.clone()) } }
+    let local: Vec<str> = []
+    if (try from.query("SELECT provider FROM auth_broker_local_providers")) is .Ok(all) { for r in all.rows { if r.vals[0].as_str() is .Some(p) { local.push(p) } } }
+    let now = epoch()
+    let count: i64 = 0
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        for r in kept {
+            count += tx.exec_params("INSERT OR IGNORE INTO auth_credentials ($RESCUED) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, ?), COALESCE(?, ?))",
+                [r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone(), t_opt(r[4].as_str()), t_opt(r[5].as_str()), t_opt(r[6].as_str()), r[7].clone(), n(now), r[8].clone(), n(now)])?
+        }
+        for p in local { let _ = tx.exec_params("INSERT OR IGNORE INTO auth_broker_local_providers (provider, created_at) VALUES (?, ?)", [t(p), n(now)])? }
+        // Written before that provider became two.
+        split_singularity(mut tx)?
+    })?
+    (count, kept.len())
+}
+
+/// Brings the logins of the broken file `path` into `db`, which has none yet. `path` is only read. What came of it is noted.
+priv fn rescue(mut db: bsqlite.Database, path: str, mut notes: Vec<LogNote>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let why = "the file cannot be read"
+    let whole: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let log: Option<Vec<u8>> = try std.sys.Fs.read("$path-wal")
+    let name: Option<str> = try random_hex(8)
+    if whole is .Some(bytes) && name is .Some(mark) {
+        for is_repaired in [false, true] {
+            let copy = "$path.rescue-$mark"
+            let image = if is_repaired { with_true_pages(bytes) ?? continue } else { bytes.clone() }
+            defer remove_store(copy)
+            let written: Result<(), std.sys.IoError> = try { write_copy(copy, image)?; if log is .Some(l) { write_copy("$copy-wal", l)? } }
+            if written is .Err(e) { why = "no copy could be made: ${e.kind}"; break }
+            let taken: Result<(i64, u64), bsqlite.Error> = try {
+                let from = bsqlite.Database.open(copy)?
+                defer bsqlite.Database.close(move from)
+                take_rows(mut db, mut from)?
+            }
+            match taken {
+                .Ok(x) => { notes.push(.Rescued { path: path.clone(), restored: x.0, readable: x.1.to_i64(), is_repaired }); return },
+                .Err(e) => why = bsqlite.error_text(e),
+            }
+        }
+    }
+    notes.push(.Lost { path: path.clone(), why })
+}
+
+/// A broken file of this port's own goes aside under another name, with everything in it, and a new one takes its place. Only one
+/// process does so; the others find the new file.
+priv fn replace_broken(path: str, mut notes: Vec<LogNote>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let found: Vec<LogNote> = []
+    let done: Option<()> = try omp.util.with_file_lock(path, { =>
+        let is_still_broken = match move (try open_db(path)) { .Ok(db) => { bsqlite.Database.close(move db); false }, .Err(e) => is_broken(e) }
+        if is_still_broken {
+            let aside = "$path.corrupt-${now_ms()}-${random_hex(8)?}"
+            for end in ["-wal", "-shm", "-journal", ""] { if (try std.sys.Fs.stat("$path$end")) is .Ok(_) { std.sys.Fs.rename("$path$end", "$aside$end")? } }
+            let db = open_db(path) catch { e => fail store_error(e) }
+            defer bsqlite.Database.close(move db)
+            rescue(mut db, aside, mut found)
+        }
+    }, omp.util.LockPatience { tries: 300 })
+    for f in found { notes.push(f.clone()) }
+    if done is .None { fail AuthError.of("Could not put the broken $path aside") }
+}
