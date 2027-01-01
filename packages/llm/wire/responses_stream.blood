@@ -1,4 +1,4 @@
-/// `openai-responses`: OpenAI's Responses API and the hosts that copy it, OpenRouter among them.
+/// `openai-responses`: OpenAI's Responses API and the hosts that copy it, OpenRouter among them; and Azure's (`responses_azure`).
 ///
 /// The parts: `responses_history` and `responses_items` write the conversation as items, `responses_request` puts the body
 /// together, `responses_read` reads the answer, `responses_chain` sends only what is new. This file sends, and sends again:
@@ -49,11 +49,27 @@ priv fn cut_responses(t: omp.llm.Trouble, req: omp.core.ModelRequest, body: Resp
     false
 }
 
+/// Where a request goes, and what the endpoint is called when it fails.
+priv struct ResponsesRoute { url: str, headers: Vec<(str, str)>, patience: omp.llm.Patience, name: str = "OpenAI" }
+
+priv fn responses_route(config: omp.llm.LlmConfig, req: omp.core.ModelRequest) -> Result<ResponsesRoute, str> {
+    let patience = openai_patience(config, req.model)
+    if req.model.api != "azure-openai-responses" {
+        return .Ok(ResponsesRoute { url: responses_url(config, req), headers: openai_headers(req, prompt_cache_key(config, req), patience.first_ms), patience })
+    }
+    match azure_route(config.azure, req, patience.first_ms) {
+        .Ok((url, headers)) => .Ok(ResponsesRoute { url, headers, patience, name: "Azure OpenAI" }),
+        .Err(why) => .Err(why),
+    }
+}
+
 pub fn responses_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
     needs { http.Client, std.sys.Clock, std.sys.Random, omp.llm.Learned }
 {
     let history = omp.llm.replayable(req) { id => responses_call_id(id) }
     let cuts = known_responses_cuts(req)
+    let is_azure = req.model.api == "azure-openai-responses"
+    let route = match responses_route(config, req) { .Ok(r) => r, .Err(why) => return refused_here(req, why) }
     let chain = Chain.open(config, req)
     let own_limit = (omp.llm.option(req, "maxHttpAttempts") ?? .Null).as_u64()
     let limit = own_limit ?? RESPONSES_ATTEMPTS
@@ -64,13 +80,13 @@ pub fn responses_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, o
     let tried: Vec<str> = []
     if !on(.Start) { return omp.llm.aborted().reply(req.model, omp.llm.now_ms()) }
     loop {
-        let body = match responses_body(config, req, history, cuts) { .Ok(b) => b, .Err(why) => return refused_here(req, why) }
+        let body = match (if is_azure { azure_body(config, req, history, cuts) } else { responses_body(config, req, history, cuts) }) { .Ok(b) => b, .Err(why) => return refused_here(req, why) }
         if chain.is_on { body.json = stored(body.json) }
         let r = ResponsesReading.new(req)
-        let t = match (try responses_exchange(config, req, chain.request(body.json), mut r, on)).err() {
+        let t = match (try responses_exchange(route, chain.request(body.json), mut r, on)).err() {
             .None => {
                 let is_blank = r.draft.is_empty() && r.draft.message.stop == .Stop && r.draft.message.extra("stopDetails") is .None
-                if is_blank && !r.draft.is_shown && empty < RESPONSES_EMPTY_ATTEMPTS && !omp.llm.option_on(req, "acceptEmptyResponse") {
+                if is_blank && !is_azure && !r.draft.is_shown && empty < RESPONSES_EMPTY_ATTEMPTS && !omp.llm.option_on(req, "acceptEmptyResponse") {
                     empty += 1
                     if omp.llm.pause(omp.llm.cut_off("empty completion"), empty, 500 << (empty - 1), on) { continue }
                 }
@@ -81,7 +97,7 @@ pub fn responses_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, o
                 r.draft.settle(req.model.price)
                 return omp.core.Reply { message: r.draft.message.clone() }
             },
-            .Some(t) => responses_words(t),
+            .Some(t) => responses_words(t, route.name),
         }
         if r.draft.is_stopped {
             chain.cut()
@@ -128,19 +144,17 @@ priv fn payload_of(m: omp.core.Model, items: Vec<std.json.Value>, is_floor: bool
     omp.core.Obj.done(move o)
 }
 
-priv fn responses_words(t: omp.llm.Trouble) -> omp.llm.Trouble {
+priv fn responses_words(t: omp.llm.Trouble, name: str) -> omp.llm.Trouble {
     let out = t.clone()
-    if t.message.starts_with("Provider stream ") { out.message = "OpenAI responses stream ${t.message[16..]}" }
+    if t.message.starts_with("Provider stream ") { out.message = "$name responses stream ${t.message[16..]}" }
     out
 }
 
 /// One request and its answer.
-priv fn responses_exchange(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, body: std.json.Value, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool)
+priv fn responses_exchange(route: ResponsesRoute, body: std.json.Value, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool)
     needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble }
 {
-    let patience = openai_patience(config, req.model)
-    let request = omp.llm.json_post(responses_url(config, req), openai_headers(req, prompt_cache_key(config, req), patience.first_ms), body.encode())?
-    let stream = omp.llm.EventStream.open(request, patience)?
+    let stream = omp.llm.EventStream.open(omp.llm.json_post(route.url, route.headers, body.encode())?, route.patience)?
     r.is_open = true
     let end = try read_responses(mut stream, mut r, on)
     stream.close()
@@ -157,11 +171,11 @@ priv fn read_responses(mut stream: omp.llm.EventStream, mut r: ResponsesReading,
         if event.data.trim() == "[DONE]" { break () }
         let v = match (try std.json.Value.parse(event.data)) {
             .Ok(v) => v,
-            .Err(_) => fail omp.llm.cut_off("OpenAI responses stream sent an event that is no JSON: ${omp.core.clip(event.data, 200)}"),
+            .Err(_) => fail omp.llm.cut_off("Provider stream sent an event that is no JSON: ${omp.core.clip(event.data, 200)}"),
         }
         if is_responses_progress(v) { stream.progress() }
         // Some servers keep the line open after the last event; nobody waits for them.
         if r.take(v, on)? || r.draft.is_stopped { return }
     }
-    fail omp.llm.cut_off("OpenAI responses stream closed before a terminal response event was received")
+    fail omp.llm.cut_off("Provider stream closed before a terminal response event was received")
 }

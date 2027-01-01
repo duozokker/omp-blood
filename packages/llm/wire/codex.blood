@@ -1,0 +1,184 @@
+/// `openai-codex-responses`: the Responses API behind a ChatGPT plan.
+///
+/// `codex_body` writes the body, `codex_identity` says who asks, `codex_errors` reads refusals, `responses_read` reads the
+/// answer. This file sends over HTTP with server-sent events, and sends again when trouble passes.
+namespace omp.llm.wire
+
+priv const CODEX_RETRIES: u64 = 5
+priv const CODEX_RETRY_MS: u64 = 500
+/// A limit that takes longer to pass ends the request.
+priv const CODEX_LONGEST_WAIT_MS: u64 = 300_000
+
+/// The declared tools. Only a tool that asks for it gets a strict schema.
+priv fn codex_tools(m: omp.core.Model, tools: Vec<omp.core.ToolSpec>, no_strict: bool) -> Vec<std.json.Value> {
+    tools.map({ t => codex_tool(m, t, no_strict) })
+}
+
+priv fn codex_tool(m: omp.core.Model, t: omp.core.ToolSpec, no_strict: bool) -> std.json.Value {
+    if takes_custom_tools(m) && t.grammar is .Some(g) { return custom_tool(t, g) }
+    let schema = omp.llm.responses_schema(omp.llm.wire_schema(t.parameters), true)
+    let strict: Option<std.json.Value> = if t.strict && !no_strict { omp.llm.strict_schema(schema) } else { .None }
+    let o = omp.core.Obj.new()
+    o.text("type", "function")
+    o.text("name", t.name)
+    o.text("description", t.description)
+    o.put("parameters", strict.clone() ?? schema)
+    if strict is .Some(_) { o.flag("strict", true) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn codex_choice(req: omp.core.ModelRequest) -> std.json.Value {
+    if req.tools.is_empty() { return .Null }
+    let .Some(name) = req.force_tool else { return match req.tool_choice { .Required => .Str("required"), .None => .Str("none"), .Auto => .Null } }
+    if takes_custom_tools(req.model) {
+        for t in req.tools { if t.grammar is .Some(_) { if t.name == name || t.wire_name == .Some(name.clone()) { return part_of("custom", "name", t.wire_name ?? t.name) } } }
+    }
+    if req.tools.any({ t => t.name == name }) { part_of("function", "name", name) } else { .Null }
+}
+
+/// One request, made ready: everything that stays the same when it is sent again.
+priv struct CodexCall {
+    url: str
+    body: std.json.Value
+    sender: CodexSender
+    /// The session as the thread is kept under it.
+    session: str
+    lane: str
+    told: str
+    tier: str
+    patience: omp.llm.Patience
+}
+
+priv fn codex_call(config: omp.llm.LlmConfig, req: omp.core.ModelRequest) -> Result<CodexCall, str> needs { omp.llm.Learned, std.sys.Clock, std.sys.Random } {
+    let token = secret_of(req)
+    if token.is_empty() { return .Err("No API key for provider: ${req.model.provider}") }
+    let history = omp.llm.replayable(req) { id => "${codex_call_id(id)}|${codex_item_id(id)}" }
+    let items = responses_input(req.model, req.tools, history, InputPlan { is_codex: true })
+    let body = match codex_body(req, items, codex_tools(req.model, req.tools, config.no_strict), codex_choice(req), config.codex, codex_account(token)) { .Ok(b) => b, .Err(why) => return .Err(why) }
+    let session = if req.session_id.is_empty() { fresh_uuid() } else { codex_cache_key(req.session_id) }
+    let thread = codex_thread(req, session)
+    let (metadata, told) = codex_metadata(req, thread, session, codex_install_id())
+    body.set("client_metadata", metadata)
+    let is_lite = match omp.llm.option(req, "responsesLite") { .Some(.Bool(b)) => b, _ => config.codex.lite }
+    let affinity = if req.cache == "none" { "" } else { omp.llm.option_text(req, "cacheAffinitySessionId") }
+    .Ok(CodexCall {
+        url: codex_url(req.model.base_url), sender: CodexSender { token: token.clone(), session: session.clone(), affinity: if affinity.is_empty() { "" } else { codex_cache_key(affinity) }, is_lite }
+        session, told, tier: body.text("service_tier") ?? "", patience: openai_patience(config, req.model)
+        // The token itself is kept nowhere.
+        lane: "${omp.llm.hash36(token)} ${req.model.base_url} ${wire_id(req.model)} ${if is_lite { "lite" } else { "" }}"
+        body: body.done()
+    })
+}
+
+/// The second half of a call's id, as this wire names calls of other models.
+priv fn codex_item_id(id: str) -> str {
+    let item = match divider(id) { .Some(at) if at > 0 => id[at + 1..].clone(), _ => omp.llm.hash36(id) }
+    let out = omp.llm.plain_call_id(if item.starts_with("fc") { item } else { "fc_$item" })
+    while out.ends_with("_") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// One id for this process. It tells the backend that requests come from the same program, and nothing about the machine.
+priv fn codex_install_id() -> str needs { omp.llm.Learned, std.sys.Random } {
+    if omp.llm.Learned.kept("codex install") is .Str(id) { return id.clone() }
+    let id = fresh_uuid()
+    omp.llm.Learned.keep("codex install", .Str(id.clone()))
+    id
+}
+
+pub fn codex_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random, omp.llm.Learned }
+{
+    let call = match codex_call(config, req) { .Ok(c) => c, .Err(why) => return refused_here(req, why) }
+    let limit = (omp.llm.option(req, "maxHttpAttempts") ?? .Null).as_u64() ?? CODEX_RETRIES + 1
+    let attempt: u64 = 1
+    let again: u64 = 0
+    if !on(.Start) { return omp.llm.aborted().reply(req.model, omp.llm.now_ms()) }
+    loop {
+        let r = ResponsesReading.new(req)
+        let end = try codex_exchange(req, call, mut r, on)
+        if r.draft.is_stopped { return r.draft.fail(omp.llm.aborted(), req.model.price) }
+        let t = match end.err() {
+            .None => {
+                r.draft.release(on)
+                r.draft.message.put_extra(PAYLOAD, payload_of(req.model, r.native, false))
+                r.draft.settle(req.model.price)
+                return omp.core.Reply { message: r.draft.message.clone() }
+            },
+            .Some(t) => codex_words(t),
+        }
+        let is_again = if r.is_open { again < CODEX_RETRIES && !r.draft.is_shown } else { attempt < limit }
+        let asked = t.failure.retry_after_ms ?? 0
+        if t.is_transient && is_again && asked <= CODEX_LONGEST_WAIT_MS {
+            if r.is_open { again += 1 } else { attempt += 1 }
+            let n = if r.is_open { again } else { attempt - 1 }
+            if omp.llm.pause(t, n, std.num.max(asked, CODEX_RETRY_MS * n), on) { continue }
+            t = omp.llm.aborted()
+        }
+        r.draft.release(on)
+        return r.draft.fail(t, req.model.price)
+    }
+}
+
+priv fn codex_words(t: omp.llm.Trouble) -> omp.llm.Trouble {
+    let out = t.clone()
+    if t.message.starts_with("Provider stream ") { out.message = "OpenAI Codex SSE stream ${t.message[16..]}" }
+    out
+}
+
+priv fn codex_exchange(req: omp.core.ModelRequest, call: CodexCall, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool)
+    needs { http.Client, std.sys.Clock, omp.llm.Learned } fails { omp.llm.Trouble }
+{
+    let thread = codex_kept_thread(call.session) ?? CodexThread { thread: "", window: "" }
+    let headers = codex_headers(req, call.sender, thread, call.lane, call.told, call.tier, false)
+    let stream = match (try omp.llm.EventStream.open(omp.llm.json_post(call.url, headers, call.body.encode())?, call.patience)) {
+        .Ok(s) => move s,
+        .Err(t) => fail if t.failure.status == 0 { t } else { codex_refusal(t, codex_header_map(t.headers), t.body, omp.llm.now_ms()) },
+    }
+    r.is_open = true
+    codex_note(call, stream.header("x-codex-turn-state") ?? "", stream.header("x-models-etag") ?? "")
+    let end = try codex_read(call, mut stream, mut r, on)
+    stream.close()
+    if end is .Err(t) {
+        r.close_items(on)
+        fail t.clone()
+    }
+}
+
+priv fn codex_header_map(rows: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for (k, v) in rows { h.set(k, v) ?? () }
+    h
+}
+
+/// Keeps what the server wants back. The first state of a turn stays for the whole turn.
+priv fn codex_note(call: CodexCall, state: str, etag: str) needs { omp.llm.Learned } {
+    let t = codex_kept_thread(call.session) ?? return
+    if !state.is_empty() && !t.turn_states.any({ x => x.0 == call.lane }) { t.turn_states.push((call.lane.clone(), state.clone())) }
+    if !etag.is_empty() { t.models_etag = etag.clone() }
+    codex_keep_thread(call.session, t)
+}
+
+priv fn codex_read(call: CodexCall, mut stream: omp.llm.EventStream, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool)
+    needs { http.Client, std.sys.Clock, omp.llm.Learned } fails { omp.llm.Trouble }
+{
+    loop {
+        let event = stream.next()? ?? break ()
+        if event.data.trim() == "[DONE]" { break () }
+        let v = match (try std.json.Value.parse(event.data)) {
+            .Ok(v) => v,
+            .Err(_) => fail omp.llm.cut_off("Codex sent an event that is no JSON: ${omp.core.clip(event.data, 200)}"),
+        }
+        if is_responses_progress(v) { stream.progress() }
+        match kind_of(v) {
+            "error" | "response.failed" => fail codex_failure(v, omp.llm.now_ms()),
+            "codex.response.metadata" | "response.metadata" => {
+                let headers = http.ClientHeaders.new()
+                omp.core.each_field(omp.core.at(v, "headers") ?? .Null) { k, x => if x is .Str(s) { headers.set(k, s) ?? () } }
+                codex_note(call, headers.get("x-codex-turn-state") ?? "", headers.get("x-models-etag") ?? "")
+            },
+            _ => if r.take(v, on)? || r.draft.is_stopped { return },
+        }
+    }
+    fail omp.llm.cut_off("Codex stream ended before terminal completion event")
+}
