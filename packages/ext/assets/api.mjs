@@ -376,8 +376,27 @@ const models = {
 	list: () => askNow("models") ?? [],
 	current: () => facts.model,
 	resolve: spec => askNow("model", { spec }),
-	family: model => askNow("modelFamily", { model: `${model.provider}/${model.id}` }),
+	family: model => model.identity?.class && model.identity.class !== "unknown" ? model.identity.class : model.provider.toLowerCase(),
 };
+
+function sideReply(text, maxBytes = 4096) {
+	const lines = text.split("\n");
+	const out = [];
+	for (let i = 0; i < lines.length;) {
+		let end = i + 1;
+		while (lines[end] === lines[i]) end++;
+		if (end - i > 3) out.push(lines[i], `[…${end - i}×]`);
+		else out.push(...lines.slice(i, end));
+		i = end;
+	}
+	const result = out.join("\n");
+	const bytes = Buffer.from(result);
+	if (bytes.length <= maxBytes) return result;
+	const suffix = "\n[…truncated]";
+	let end = Math.max(0, maxBytes - Buffer.byteLength(suffix));
+	while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+	return bytes.toString("utf8", 0, end) + suffix;
+}
 
 /** `scope` carries what belongs to one handler or call: its signal, its budget, the agent it serves. */
 export function createContext({ signal, budget, agent, context, nativeTool } = {}) {
@@ -421,11 +440,19 @@ export function createContext({ signal, budget, agent, context, nativeTool } = {
 		},
 		hideSkill: async name => void (await ask("hideSkill", { name, hidden: true })),
 		unhideSkill: async name => void (await ask("hideSkill", { name, hidden: false })),
-		runEphemeralTurn: ({ signal: own, onTextDelta, ...request }) =>
-			ask("ephemeralTurn", { purpose: "extension", ...request }, own ?? signal).then(result => {
-				if (result?.replyText) onTextDelta?.(result.replyText);
-				return result;
-			}),
+		runEphemeralTurn: async ({ signal: own, onTextDelta, ...request }) => {
+			for (const key of ["maxTokens", "maxContextBytes"]) {
+				const n = request[key];
+				if (n !== undefined && (!Number.isSafeInteger(n) || n <= 0)) throw new Error(`${key} must be a positive safe integer.`);
+			}
+			const stop = own && signal ? AbortSignal.any([own, signal]) : own ?? signal;
+			stop?.throwIfAborted();
+			const result = await ask("ephemeralTurn", { purpose: "extension", ...request }, stop);
+			if (result.replyText) await onTextDelta?.(result.replyText);
+			const text = result.replyText.trim();
+			result.replyText = request.dedupeReply === false ? text : sideReply(text, request.replyMaxBytes);
+			return result;
+		},
 		...managed,
 		...(context ? { addAdditionalContext: text => context.push(text) } : {}),
 		// An extension's tool that took the name of a built-in one may still run that.
@@ -579,7 +606,7 @@ export function createApi(extension) {
 			tell("act", { what: "appendEntry", customType, data });
 		},
 		exec: (command, args, options) => exec(command, args, options),
-		getActiveTools: () => (needLive(), [...(facts.activeTools ?? [])]),
+		getActiveTools: () => (needLive(), [...((facts.liveContext ? askNow("activeTools") : facts.activeTools) ?? [])]),
 		getAllTools: () => (needLive(), askNow("tools") ?? []),
 		setActiveTools: async names => {
 			needLive();
@@ -594,13 +621,13 @@ export function createApi(extension) {
 			facts.thinkingLevel = level;
 			tell("act", { what: "setThinkingLevel", level, persist });
 		},
-		getServiceTiers: () => (needLive(), { ...facts.serviceTiers }),
+		getServiceTiers: () => (needLive(), { ...(facts.liveContext ? askNow("serviceTiers") : facts.serviceTiers) }),
 		setServiceTier: (family, tier) => {
 			if (!Object.hasOwn(TIERS, family) || (tier !== undefined && !TIERS[family].includes(tier))) {
 				throw new TypeError(`Invalid service tier "${String(tier)}" for family "${String(family)}"`);
 			}
 			needLive();
-			tell("act", { what: "setServiceTier", family, tier });
+			askNow("setServiceTier", { family, tier });
 		},
 		getSessionName: () => (needLive(), createSessionManager(facts).getSessionName()),
 		setSessionName: async name => {

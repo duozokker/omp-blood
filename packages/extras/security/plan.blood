@@ -1,0 +1,340 @@
+/// The plan of a scan (`security/preflight.ts`): what is looked at, with which model and account, and a fingerprint of all of it. Nothing
+/// of it may change before the scan starts.
+namespace omp.extras.security
+
+/// What a scan is to look at, as it was asked for.
+pub struct Aim {
+    /// `repository`, `scoped_path`, `ref_diff` or `working_tree`.
+    pub kind: str = "repository"
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    pub base: str = ""
+    pub head: str = ""
+}
+
+pub struct PlanWish {
+    pub aim: Aim = Aim {}
+    pub knowledge: Vec<str> = []
+    /// Where the results go as well; empty for a folder of the store.
+    pub output: str = ""
+    pub archive: bool = false
+    /// The id of the stored login; 0 for the one in use.
+    pub login: i64 = 0
+}
+
+/// What the program knows: model (`provider`, `modelId`), account and the settings that count.
+pub struct Footing { pub model: std.json.Value, pub account: std.json.Value }
+
+priv fn objects(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    for (k, v) in pairs { o.put(k, v.clone()) }
+    o.done()
+}
+
+/// The id of a stored login; 0 when there is none.
+pub fn id_at(v: std.json.Value, key: str) -> i64 { (omp.core.uint_at(v, key) ?? 0).to_i64() }
+
+priv fn strs(all: Vec<str>) -> std.json.Value { omp.core.list(omp.core.texts(all)) }
+
+priv fn marked(kind: str, v: std.json.Value) -> str { "omp-security-$kind/v1:sha256:${sha(canonical(v))}" }
+
+priv fn upstream() -> std.json.Value {
+    objects([
+        ("repository", .Str("https://github.com/openai/codex-security")), ("revision", .Str("f22d4a36f26d16287bcdfd707b369116e02a08c3")), ("packageVersion", .Str("0.1.1"))
+        ("pluginVersion", .Str("0.1.14")), ("archiveSha256", .Str("13745c495b7c5cf5273cf2115df86b9c3ec3056f43151c869e004aa3f30bcffb"))
+    ])
+}
+
+priv const WORKFLOW: str = "1.0.0"
+
+/// The texts that lead a scan. Others make another plan.
+pub fn workflow_print() -> str {
+    let texts: Vec<str> = []
+    for name in ["security/scan-coordinator.md", "security/scan-request.md", "agents/security-reviewer.md"] { texts.push(omp.prompt.other_text(name) ?? "") }
+    texts.push(omp.prompt.tools_text("tools/security-publish.md") ?? "")
+    marked("workflow", objects([("workflowVersion", .Str(WORKFLOW.clone())), ("upstream", upstream()), ("inputs", strs(texts))]))
+}
+
+fn settings_print(enabled: bool) -> str { marked("config", objects([("securityEnabled", .Bool(enabled))])) }
+
+// Paths
+
+/// A path of the scope: inside the repository, without `./` and a last `/`.
+priv fn scope_path(text: str) -> str fails { omp.extras.Trouble } {
+    let p = text.replace("\\", "/")
+    if p.contains("\0") { fail broken("Security scope path contains a null byte: $text") }
+    if p.is_empty() { return "" }
+    let flat = std.path.normalize(p)
+    if flat.ends_with("/") && flat.len() > 1 { flat = flat[0..flat.len() - 1].clone() }
+    if flat == "." { return flat }
+    let drive = p.len() > 1 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':'
+    if p.split("/").contains("..") || flat.starts_with("/") || drive { fail broken("Security scope path must be repository-relative: $text") }
+    flat
+}
+
+priv fn scope_paths(all: Vec<str>) -> Vec<str> fails { omp.extras.Trouble } {
+    let out: Vec<str> = []
+    for a in all {
+        let p = scope_path(a)?
+        if !out.contains(p) { out.push(p) }
+    }
+    out.sort()
+    out
+}
+
+priv fn covers(scope: str, path: str) -> bool { scope.is_empty() || scope == "." || path == scope || path.starts_with("$scope/") }
+
+fn in_scope(path: str, include: Vec<str>, exclude: Vec<str>) -> bool {
+    (include.is_empty() || include.any({ s => covers(s, path) })) && !exclude.any({ s => covers(s, path) })
+}
+
+priv fn is_below(path: str, root: str) -> bool { path == root || path.starts_with("$root/") }
+
+priv fn real(path: str) -> str needs { std.sys.Fs } fails { omp.extras.Trouble } { std.sys.Fs.resolve(path) catch { e => fail io_trouble(e, "realpath", path) } }
+
+priv fn must_be_inside(root: str, all: Vec<str>) needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    for p in all {
+        if p.is_empty() { continue }
+        let full = std.path.normalize(std.path.join(root, p))
+        if !is_below(full, root) { fail broken("Security scope escapes repository: $p") }
+        if !is_below(real(full)?, root) { fail broken("Security scope resolves outside repository: $p") }
+    }
+}
+
+// What the scan looks at
+
+priv fn git_trouble(e: omp.git.Trouble) -> omp.extras.Trouble { broken(e.message()) }
+
+/// A fingerprint of every file in the scope, tracked or new, and of the commit they stand on.
+priv fn tree_print(r: omp.git.Repo, root: str, include: Vec<str>, exclude: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { omp.extras.Trouble } {
+    let files: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for others in [false, true] {
+        for f in r.files(others) catch { e => fail git_trouble(e) } {
+            let p = scope_path(f)?
+            if in_scope(p, include, exclude) && seen.insert(p.clone()) { files.push(p) }
+        }
+    }
+    files.sort()
+    let h = std.crypto.Sha256.new()
+    for f in files {
+        let path = std.path.join(root, f)
+        h.update(std.bytes.of_str("$f\0"))
+        let .Ok(st) = try std.sys.Fs.lstat(path) else {
+            h.update(std.bytes.of_str("missing\0"))
+            continue
+        }
+        h.update(std.bytes.of_str("mode:${st.mode & 0o111}\0"))
+        match st.kind {
+            .Symlink => h.update(std.bytes.of_str("symlink\0${std.sys.Fs.read_link(path) catch { e => fail io_trouble(e, "readlink", path) }}")),
+            .File => {
+                let bytes = std.sys.Fs.read(path) catch { e => fail io_trouble(e, "open", path) }
+                h.update(bytes.view_of())
+            },
+            _ => h.update(std.bytes.of_str("unsupported\0")),
+        }
+        h.update(std.bytes.of_str("\0"))
+    }
+    h.update(std.bytes.of_str(r.resolve("HEAD") ?? "unborn"))
+    "omp-security-tree/v1:sha256:${std.enc.hex_str(h.finish())}"
+}
+
+priv fn aimed(r: omp.git.Repo, root: str, a: Aim) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { omp.extras.Trouble } {
+    if a.kind == "scoped_path" && !a.include.any({ p => !p.trim().is_empty() }) { fail broken("scoped_path security scans require at least one include path") }
+    let (include, exclude) = (scope_paths(a.include)?, scope_paths(a.exclude)?)
+    must_be_inside(root, include)?
+    must_be_inside(root, exclude)?
+    let o = omp.core.Obj.new()
+    o.text("kind", a.kind)
+    o.text("repositoryRoot", root)
+    o.text("displayName", std.path.file_name(root) ?? "")
+    if a.kind == "ref_diff" {
+        let base = r.resolve(a.base) ?? fail broken("Unknown security scan base revision: ${a.base}")
+        let head = r.resolve(a.head) ?? fail broken("Unknown security scan head revision: ${a.head}")
+        let patch = diff_between(r, base, head)?
+        o.text("baseRevision", base)
+        o.text("headRevision", head)
+        o.put("includePaths", strs(include))
+        o.put("excludePaths", strs(exclude))
+        o.text("treeDigest", marked("diff", objects([("baseRevision", .Str(base.clone())), ("headRevision", .Str(head.clone())), ("includePaths", strs(include)), ("excludePaths", strs(exclude)), ("rawDiff", .Str(patch))])))
+        return o.done()
+    }
+    o.put("includePaths", strs(include))
+    o.put("excludePaths", strs(exclude))
+    o.text("treeDigest", tree_print(r, root, include, exclude)?)
+    if r.resolve("HEAD") is .Some(h) { o.text("revision", h) }
+    o.done()
+}
+
+fn diff_between(r: omp.git.Repo, base: str, head: str) -> str needs { std.sys.Process } fails { omp.extras.Trouble } {
+    r.diff(omp.git.Diff { base: .Some(base.clone()), head: .Some(head.clone()) }) catch { e => fail git_trouble(e) }
+}
+
+priv fn knowledge_of(all: Vec<str>, root: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { omp.extras.Trouble } {
+    let out: Vec<(str, std.json.Value)> = []
+    for k in all {
+        let path = real(omp.core.resolve_path(root, k))?
+        let st = std.sys.Fs.stat(path) catch { e => fail io_trouble(e, "stat", path) }
+        if st.kind != .File { fail broken("Security knowledge base is not a file: $k") }
+        let bytes = std.sys.Fs.read(path) catch { e => fail io_trouble(e, "open", path) }
+        out.push((path.clone(), objects([("path", .Str(path)), ("sha256", .Str(std.enc.hex_str(std.crypto.sha256(bytes.view_of())))), ("size", std.json.Value.from_u64(bytes.len()))])))
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    omp.core.list(out.map({ p => p.1.clone() }))
+}
+
+// Where the results go
+
+priv const NOT_EMPTY: str = "Security output directory is not empty; enable archiveExisting or choose another directory"
+
+/// A folder of its own that is not reached through a link. Answers whether something lies in it; nothing when there is no such folder.
+priv fn look_into(path: str) -> Option<bool> needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    let st = std.sys.Fs.lstat(path) catch { e => { if e.kind == .NotFound { return .None }; fail io_trouble(e, "lstat", path) } }
+    if st.kind == .Symlink { fail broken("Security output directory must not be a symbolic link") }
+    if st.kind != .Dir { fail broken("Security output path exists and is not a directory") }
+    if real(path)? != path { fail broken("Security output directory does not have a canonical identity") }
+    let held = std.sys.Fs.list(path) catch { e => fail io_trouble(e, "scandir", path) }
+    .Some(!held.is_empty())
+}
+
+priv fn new_folder(path: str) needs { std.sys.Fs } fails { omp.extras.Trouble } { std.sys.Fs.create_dir_mode(path, 0o700) catch { e => fail io_trouble(e, "mkdir", path) } }
+
+priv fn close_to_others(path: str) needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail io_trouble(e, "chmod", path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700) catch { e => fail io_trouble(e, "chmod", path) }
+}
+
+priv fn output_of(root: str, wanted: str, archive: bool) -> std.json.Value needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    let path = std.path.join(real(std.path.parent(wanted) ?? "/")?, std.path.file_name(wanted) ?? "")
+    if is_below(path, root) { fail broken("Security output directory must be outside the scanned repository") }
+    let state = match look_into(path)? {
+        .Some(true) => { if !archive { fail broken(NOT_EMPTY) }; "archivable" },
+        .Some(false) => "empty",
+        .None => { new_folder(path)?; "empty" },
+    }
+    close_to_others(path)?
+    objects([("root", .Str(path)), ("archiveExisting", .Bool(archive)), ("existingState", .Str(state.clone()))])
+}
+
+/// The folder as the scan finds it: what lay in it goes to one beside it.
+fn clear_output(output: std.json.Value, suffix: str) needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    let path = omp.core.text_or(output, "root", "")
+    let held = look_into(path)? ?? fail broken(omp.files.os_words(.NotFound, "lstat", path))
+    if held {
+        if omp.core.flag_at(output, "archiveExisting") != .Some(true) { fail broken(NOT_EMPTY) }
+        let aside = "$path.archive-$suffix"
+        std.sys.Fs.rename(path, aside) catch { e => fail io_trouble(e, "rename", path) }
+        new_folder(path)?
+    }
+    close_to_others(path)?
+}
+
+// The plan
+
+priv fn plan_id(print: str) -> str { "secplan_${sha(print)[0..24]}" }
+
+/// The plan for the repository around `cwd`. `output` is an absolute path.
+fn make_plan(cwd: str, w: PlanWish, output: str, f: Footing, enabled: bool, created: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { omp.extras.Trouble } {
+    let r = omp.git.find(cwd) ?? fail broken("Security scans require a Git repository: $cwd")
+    let root = real(r.root)?
+    let target = aimed(r, root, w.aim)?
+    let knowledge = knowledge_of(w.knowledge, root)?
+    let material: Vec<(str, std.json.Value)> = [
+        ("repositoryRoot", .Str(root.clone())), ("target", target), ("knowledgeBases", knowledge), ("output", output_of(root, output, w.archive)?), ("model", f.model.clone()), ("account", f.account.clone())
+        ("configFingerprint", .Str(settings_print(enabled))), ("workflowFingerprint", .Str(workflow_print()))
+    ]
+    let print = marked("plan", objects(material))
+    let all: Vec<(str, std.json.Value)> = [("documentType", .Str("omp-security.scan-plan")), ("schemaVersion", .Str("1.0")), ("id", .Str(plan_id(print))), ("createdAt", .Str(created.clone()))]
+    all.append_cloned(material)
+    all.push(("fingerprint", .Str(print)))
+    let plan = objects(all)
+    check_plan(plan)?
+    plan
+}
+
+/// Fails when a scan by this plan would not see what the plan was made of.
+fn must_be_fresh(plan: std.json.Value, enabled: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { omp.extras.Trouble } {
+    let t = inner(plan, "target")
+    let aim = Aim { kind: omp.core.text_or(t, "kind", ""), include: words_at(t, "includePaths"), exclude: words_at(t, "excludePaths"), base: omp.core.text_or(t, "baseRevision", ""), head: omp.core.text_or(t, "headRevision", "") }
+    let output = inner(plan, "output")
+    let wish = PlanWish { aim, knowledge: omp.core.items_at(plan, "knowledgeBases").map({ k => omp.core.text_or(k, "path", "") }), archive: omp.core.flag_at(output, "archiveExisting") == .Some(true) }
+    let now = make_plan(omp.core.text_or(plan, "repositoryRoot", ""), wish, omp.core.text_or(output, "root", ""), Footing { model: inner(plan, "model"), account: inner(plan, "account") }, enabled, omp.core.text_or(plan, "createdAt", ""))?
+    let (was, is_now) = (omp.core.text_or(plan, "fingerprint", ""), omp.core.text_or(now, "fingerprint", ""))
+    if was != is_now { fail broken("Security scan plan is stale: expected $was, got $is_now. Run security preflight again.") }
+}
+
+// Who pays
+
+/// The account a scan is bound to: a stored login, or the way a provider has of its own for this kind of API.
+pub fn account_of(provider: str, api: str, session: str, wanted: i64) -> std.json.Value needs { omp.auth.Book } fails { omp.extras.Trouble } {
+    if login_of(provider, session, wanted)? is .Some(a) { return a }
+    let ways = match omp.auth.policy(provider) { .Some(p) => words_at(p.rule, "nativeAuthApis"), .None => [] }
+    if ways.contains(api) { return objects([("provider", .Str(provider.clone())), ("api", .Str(api.clone()))]) }
+    if !ways.is_empty() { fail broken("Security scans do not support provider authentication for $provider/$api") }
+    fail broken("Security scans require a stored OAuth account for $provider")
+}
+
+priv fn login_of(provider: str, session: str, wanted: i64) -> Option<std.json.Value> needs { omp.auth.Book } fails { omp.extras.Trouble } {
+    let all = omp.auth.session_accounts(provider, session)
+    let found: Option<omp.auth.SessionAccount> = if wanted != 0 { all.find({ a => a.login.id == wanted }) } else { if all.find({ a => a.is_active }) is .Some(a) { .Some(a.clone()) } else if all.len() == 1 { .Some(all[0].clone()) } else { .None } }
+    if found is .Some(a) {
+        let o = omp.core.Obj.new()
+        o.text("provider", provider)
+        o.put("credentialId", std.json.Value.from_i64(a.login.id))
+        for (from, to) in IDENTITY { if a.login.text(from) is .Some(v) { o.text(to, v) } }
+        return .Some(o.done())
+    }
+    if wanted != 0 { fail broken("Security OAuth credential $wanted is not available for $provider") }
+    if !all.is_empty() { fail broken("Multiple OAuth accounts are available for $provider; supply credentialId to pin one exact account") }
+    .None
+}
+
+priv const IDENTITY: [(str, str); 4] = [("accountId", "accountId"), ("email", "email"), ("orgId", "organizationId"), ("orgName", "organizationName")]
+
+/// Whether a stored login is still the account a plan was made for. Somebody may have logged in anew under the same id.
+pub fn is_same_account(l: omp.auth.Login, account: std.json.Value) -> bool {
+    for (from, to) in IDENTITY { if omp.core.text_at(account, to) is .Some(was) && l.text(from) != .Some(was) { return false } }
+    true
+}
+
+/// Like [[account_of]], for the cloud, which takes stored logins only.
+pub fn stored_account(provider: str, session: str, wanted: i64) -> std.json.Value needs { omp.auth.Book } fails { omp.extras.Trouble } {
+    login_of(provider, session, wanted)? ?? fail broken("Security scans require a stored OAuth account for $provider")
+}
+
+/// `--path`, `--diff` and the others of `/security plan` and `/security scan`.
+pub fn plan_words(rest: str) -> PlanWish fails { omp.extras.Trouble } {
+    let words = omp.util.parse_command_args(rest)
+    let w = PlanWish {}
+    let i: u64 = 0
+    while i < words.len() {
+        let flag = words[i].clone()
+        i += 1
+        let value: str = if ["--path", "--exclude", "--diff", "--knowledge-base", "--output", "--credential"].to_vec().contains(flag) { i += 1; value_after(words, i - 1, flag)? } else { "" }
+        match flag {
+            // A scope narrows; it never takes the place of a diff or the working tree.
+            "--path" => { w.aim.include.push(value); if w.aim.kind == "repository" { w.aim.kind = "scoped_path" } },
+            "--exclude" => w.aim.exclude.push(value),
+            "--working-tree" => w.aim.kind = "working_tree",
+            "--diff" => {
+                w.aim.kind = "ref_diff"
+                w.aim.base = value
+                w.aim.head = value_after(words, i, flag)?
+                i += 1
+            },
+            "--knowledge-base" => w.knowledge.push(value),
+            "--output" => w.output = value,
+            "--archive-existing" => w.archive = true,
+            "--credential" => w.login = login_number(value)?,
+            _ => fail broken("Unknown security plan option: $flag"),
+        }
+    }
+    w
+}
+
+fn login_number(text: str) -> i64 fails { omp.extras.Trouble } {
+    let n = std.num.parse_i64(text.trim()) ?? 0
+    if n > 0 { return n }
+    fail broken("Invalid credential id: $text")
+}
