@@ -1,0 +1,247 @@
+/// The other side: a program that wants something of the daemon, and starts it when none runs.
+namespace omp.daemon
+
+const DIAL_RETRY_MS: u64 = 50
+const START_MS: u64 = 10_000
+const HELLO_MS: u64 = 10_000
+const REQUEST_MS: u64 = 30_000
+const CALL_MS: u64 = 300_000
+/// What a request adds to the time it told the daemon.
+const SLACK_MS: u64 = 5_000
+/// A daemon that was launched gets this long before somebody launches another one.
+const RESPAWN_MS: u64 = 1_000
+
+/// Who this program is.
+pub struct Caller {
+    /// See [[omp.daemon.build_id]].
+    pub build: str
+    /// The command that runs this program again; the daemon is started with it.
+    pub program: Vec<str>
+}
+
+/// A connection to the daemon. Requests go one after another; what the daemon tells meanwhile is kept for
+/// [[Client.take_events]]. Its leases end with it.
+pub linear struct Client {
+    priv peer: omp.collab.LocalPeer
+    priv ids: u64
+    priv events: Vec<std.json.Value>
+    pub pid: u64
+    pub build: str
+    /// Unix milliseconds.
+    pub started_ms: u64
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { peer, .. } = move c
+    omp.collab.LocalPeer.close(move peer)
+}
+
+/// Why a connection did not come about.
+priv enum Refusal {
+    /// Nobody is there, or it is just leaving: another try may help.
+    Passing { why: str },
+    Final { why: str },
+}
+
+priv fn dial(p: Place) -> omp.collab.LocalPeer from {} needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Dns } fails { Refusal } {
+    let tcp = tcp_address() catch { e => fail .Final { why: e.message } }
+    let .Some((host, port)) = tcp else {
+        return omp.collab.call_local(p.socket()) catch {
+            omp.collab.LocalError.Dead => fail .Passing { why: "endpoint unavailable" },
+            omp.collab.LocalError.Trouble { message } => fail .Final { why: message },
+        }
+    }
+    let found = std.sys.Dns.resolve(host) ?? []
+    let ip = std.sys.IpAddr.parse(if found.is_empty() { host } else { found[0] }) catch { _ => fail .Final { why: "Cannot resolve $host" } }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(std.os.Timespec { sec: 0, nsec: 250_000_000 })) catch { e => fail .Passing { why: "$e" } }
+    omp.collab.LocalPeer.of(move fd)
+}
+
+/// Says hello and hears who answers.
+priv fn greet_daemon(move peer: omp.collab.LocalPeer, token: str, who: Caller) -> Client from {} needs { std.sys.Net, std.sys.Clock, std.sys.Process } fails { Refusal } {
+    let c = Client { peer: move peer, ids: 0, events: [], pid: 0, build: "", started_ms: 0 }
+    let heard = try c.say_hello(token, who)
+    if heard is .Err(why) {
+        Client.close(move c)
+        fail why
+    }
+    move c
+}
+
+fn Client.say_hello(mut c: Client, token: str, who: Caller) needs { std.sys.Net, std.sys.Clock, std.sys.Process } fails { Refusal } {
+    let me = omp.core.Obj.new()
+    me.uint("pid", std.sys.Process.pid().to_u64())
+    me.text("build", who.build)
+    me.list("exe", omp.core.texts(who.program))
+    let o = omp.core.Obj.new()
+    o.uint("v", PROTOCOL)
+    o.text("token", token)
+    o.put("client", omp.core.Obj.done(move me))
+    let until = std.sys.Clock.now() + HELLO_MS * 1_000_000
+    if (try c.peer.send(omp.core.Obj.encode(move o), until)) is .Err(_) { fail .Passing { why: "The omp daemon closed the connection during the hello" } }
+    let line = match (try c.peer.line(MOST_LINE, until)) {
+        .Ok(.Some(text)) => text.clone(),
+        .Ok(.None) | .Err(.Dead) => fail .Passing { why: "The omp daemon closed the connection during the hello" },
+        .Err(.Trouble { .. }) => fail .Final { why: "The omp daemon did not answer the hello" },
+    }
+    let v = std.json.Value.parse(line) ?? .Null
+    if omp.core.text_at(v, "error") is .Some(why) { if why == "Daemon is shutting down" { fail .Passing { why } } else { fail .Final { why } } }
+    let about = omp.core.at(v, "daemon") ?? .Null
+    let .Some(version) = omp.core.uint_at(v, "v") else { fail .Final { why: "Malformed daemon welcome" } }
+    let .Some(pid) = omp.core.uint_at(about, "pid") else { fail .Final { why: "Malformed daemon welcome" } }
+    if version != PROTOCOL { fail .Final { why: "Daemon protocol $version does not match client protocol $PROTOCOL" } }
+    c.pid = pid
+    c.build = omp.core.text_or(about, "build", "")
+    c.started_ms = omp.core.uint_at(about, "startedAt") ?? 0
+}
+
+/// The daemon that runs, or nothing. Never starts one.
+pub fn Client.probe(p: Place, who: Caller) -> Option<Client> from {}
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock, std.sys.Process }
+{
+    let token = (std.sys.Fs.read_text(p.token()) ?? "").trim().clone()
+    if token.is_empty() { return .None }
+    match move (try dial(p)) {
+        .Ok(peer) => match move (try greet_daemon(move peer, token, who)) { .Ok(c) => .Some(move c), .Err(_) => .None },
+        .Err(_) => .None,
+    }
+}
+
+/// Connects to the daemon, and starts it when none answers. An older daemon that has nothing to lose makes room for this
+/// build.
+pub fn Client.reach(p: Place, who: Caller) -> Client from {}
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Random } fails { DaemonError }
+{
+    let c = establish(p, who)?
+    if !is_newer(who.build, c.build) { return move c }
+    let goes = match (try c.ask("upgrade", { _ => })) { .Ok(v) => omp.core.flag_at(v, "reexec") ?? false, .Err(_) => false }
+    if !goes { return move c }
+    Client.close(move c)
+    establish(p, who)?
+}
+
+priv fn establish(p: Place, who: Caller) -> Client from {}
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Random } fails { DaemonError }
+{
+    let until = mono() + START_MS
+    let launched: Option<u64> = .None
+    loop {
+        // Read anew each time: with the folder gone a new secret is needed.
+        let token = p.secret() catch { e => fail DaemonError { message: "$e" } }
+        let why = match move (try dial(p)) {
+            .Ok(peer) => match move (try greet_daemon(move peer, token, who)) {
+                .Ok(c) => return move c,
+                .Err(e) => {
+                    launched = .None
+                    e
+                },
+            },
+            .Err(e) => {
+                if e is .Passing { .. } && (launched is .None || mono() >= (launched ?? 0) + RESPAWN_MS) {
+                    launched = .Some(mono())
+                    launch_daemon(p, who)?
+                }
+                e
+            },
+        }
+        let text = match why { .Final { why: w } => fail DaemonError { message: w.clone() }, .Passing { why: w } => w.clone() }
+        if mono() >= until {
+            let starting = match p.starting() { .Some(pid) => "Process $pid was launched but has not started; no other is launched until it exits. ", .None => "" }
+            fail DaemonError {
+                message: "The omp daemon did not answer at ${p.address()} within ${START_MS / 1000}s: $text. Runtime dir: ${p.dir}. ${starting}Run `omp --smoke-test` to verify daemon startup, or `omp ps` to inspect it."
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(DIAL_RETRY_MS.to_i64()))
+    }
+}
+
+/// Starts the daemon unless somebody else just did, or the last one failed a moment ago.
+priv fn launch_daemon(p: Place, who: Caller) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DaemonError } {
+    if p.start_failure() is .Some(f) && f.address == p.address() && unix_ms() < f.retry_ms() { fail DaemonError { message: f.held_back(p) } }
+    if who.program.is_empty() || p.replacing() is .Some(_) || !p.claim_launch(RESPAWN_MS) { return }
+    let cmd = std.sys.command(who.program[0])
+    cmd.args = who.program.slice(1, who.program.len())
+    cmd.args.push(DAEMON_ARG.clone())
+    cmd.cwd = p.dir.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) catch { e => fail DaemonError { message: "Cannot start the omp daemon: $e" } }
+    p.note_launched(child.pid().to_u64())
+    leave_child(move child)
+}
+
+// Requests.
+
+/// How long the answer to `op` may take.
+priv fn patience(op: str, v: std.json.Value) -> u64 {
+    if op == "call" { return CALL_MS }
+    let told = omp.core.uint_at(v, "timeoutMs") ?? 0
+    let ready = omp.core.uint_at(omp.core.at(omp.core.at(v, "proc") ?? .Null, "ready") ?? .Null, "timeoutMs") ?? 0
+    std.num.max(REQUEST_MS, std.num.max(told, ready) + SLACK_MS)
+}
+
+/// Asks for something; `fill` adds what belongs to the request. Fails with the daemon's own words.
+pub fn Client.ask(mut c: Client, op: str, fill: |mut omp.core.Obj| -> () from { fill }) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { DaemonError } {
+    c.ids += 1
+    let id = "${c.ids}"
+    let o = omp.core.Obj.new()
+    o.text("id", id)
+    o.text("op", op)
+    fill(mut o)
+    let request = omp.core.Obj.done(move o)
+    let until = std.sys.Clock.now() + patience(op, request) * 1_000_000
+    if (try c.peer.send(request.encode(), until)) is .Err(_) { fail DaemonError { message: "Daemon connection closed" } }
+    loop {
+        let line = match (try c.peer.line(MOST_LINE, until)) {
+            .Ok(.Some(text)) => text.clone(),
+            .Ok(.None) | .Err(.Dead) => fail DaemonError { message: "Daemon connection closed" },
+            .Err(.Trouble { .. }) => fail DaemonError { message: "Daemon $op request timed out" },
+        }
+        let v = std.json.Value.parse(line) ?? .Null
+        if omp.core.text_at(v, "ev") is .Some(_) {
+            c.events.push(v)
+            continue
+        }
+        // The answer to a request that was given up.
+        if omp.core.text_or(v, "id", "") != id { continue }
+        if omp.core.flag_at(v, "ok") == .Some(true) { return omp.core.at(v, "result") ?? .Null }
+        fail DaemonError { message: omp.core.text_or(v, "error", "Daemon $op request failed") }
+    }
+}
+
+/// Everything told since the last call: `unit`, `completed` and `notify` events. Nothing when the connection is gone.
+pub fn Client.take_events(mut c: Client) -> Option<Vec<std.json.Value>> needs { std.sys.Net } {
+    loop {
+        match c.peer.take(MOST_LINE) {
+            .Line { text } => {
+                let v = std.json.Value.parse(text) ?? .Null
+                if omp.core.text_at(v, "ev") is .Some(_) { c.events.push(v) }
+            },
+            .Nothing => return .Some(std.mem.take(mut c.events)),
+            .Gone { .. } => return if c.events.is_empty() { .None } else { .Some(std.mem.take(mut c.events)) },
+        }
+    }
+}
+
+priv fn card_in(v: std.json.Value) -> Card fails { DaemonError } { Card.from_json(omp.core.at(v, "unit") ?? .Null) ?? { fail DaemonError { message: "Malformed daemon answer" } } }
+
+/// What an open brought: the unit, the lease if one was asked for, and whether the unit is new.
+pub struct Opened { pub card: Card, pub lease: str, pub created: bool }
+
+pub fn Client.open(mut c: Client, order: Order) -> Opened needs { std.sys.Net, std.sys.Clock } fails { DaemonError } {
+    let fields = order.to_json()
+    let v = c.ask("open", { mut o => omp.core.each_field(fields, { k, x => o.put(k, x.clone()) }) })?
+    Opened { card: card_in(v)?, lease: omp.core.text_or(v, "lease", ""), created: omp.core.flag_at(v, "created") ?? false }
+}
+
+/// Asks something about one unit, named by its id, and answers how it stands then.
+pub fn Client.on_unit(mut c: Client, op: str, unit: str, fill: |mut omp.core.Obj| -> () from { fill }) -> Card needs { std.sys.Net, std.sys.Clock } fails { DaemonError } {
+    card_in(c.ask(op, { mut o =>
+        o.text("unit", unit)
+        fill(mut o)
+    })?)?
+}
+
+pub fn Client.units(mut c: Client) -> Vec<Card> needs { std.sys.Net, std.sys.Clock } fails { DaemonError } {
+    let out: Vec<Card> = []
+    for v in omp.core.items_at(c.ask("list", { _ => })?, "units") { if Card.from_json(v) is .Some(card) { out.push(card) } }
+    out
+}

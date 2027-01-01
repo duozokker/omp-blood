@@ -1,0 +1,96 @@
+namespace omp.agent
+
+priv fn plain_tool(name: str) -> omp.core.ToolSpec { omp.core.ToolSpec { name: name.clone(), description: "", parameters: parsed(r#"{"type":"object","properties":{}}"#) } }
+
+/// `write` takes a moment, `read` and `bash` none; `wait` only waits, `listen` waits and notices by itself what arrives.
+priv layer Tools.Linked: omp.core.Tools needs { omp.core.Front, std.tasks.Tasks } {
+    fn specs(_ctx: omp.core.ToolContext) -> Vec<omp.core.ToolSpec> {
+        [
+            plain_tool("read"), plain_tool("write"), plain_tool("bash"),
+            omp.core.ToolSpec { interruptible: true, intent: .Optional, ..plain_tool("wait") },
+            omp.core.ToolSpec { interruptible: true, handles_interrupt: true, intent: .Omit, ..plain_tool("listen") },
+        ]
+    }
+    fn risk(call: omp.core.ToolCall, _ctx: omp.core.ToolContext) -> omp.core.Risk { omp.core.Risk.of(match call.name { "write" => .Write, "bash" => .Exec, _ => .Read }) }
+    fn call(call: omp.core.ToolCall, _ctx: omp.core.ToolContext) -> omp.core.ToolResult {
+        match call.name {
+            "write" => std.tasks.sleep(std.time.millis(80)) ?? (),
+            "wait" => std.tasks.sleep(std.time.seconds(20)) ?? (),
+            "listen" => while omp.core.Front.waiting().steering.is_empty() { std.tasks.sleep(std.time.millis(5)) ?? () },
+            _ => {},
+        }
+        omp.core.ToolResult.text("${call.name} done")
+    }
+    fn waits_for(call: omp.core.ToolCall, earlier: omp.core.ToolCall, _ctx: omp.core.ToolContext) -> Option<bool> { .Some(call.name == "read" && earlier.name == "write") }
+    fn intent(call: omp.core.ToolCall) -> Option<str> { if call.name == "listen" { .Some("listening") } else { .None } }
+}
+
+priv fn batch_of(list: Vec<(str, str, str)>, move seen: omp.core.Seen) -> (str, Vec<omp.core.Message>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let front = std.sync.Shared.new_mutex<omp.core.Seen>(move seen)
+    let log = std.sync.Shared.new_mutex<Vec<omp.core.Entry>>([])
+    let results = provide { omp.core.Front.Recorded(front), omp.core.Session.Memory(log), omp.core.Settings.None, Memo.None } {
+        provide { Tools.Linked } {
+            let o = options()
+            run_calls(calls(list), omp.core.Tools.specs(o.context), o)
+        }
+    }
+    let told = story(std.sync.Shared.with_mutex(front) { mut s => s.events.clone() })
+    front.release_mutex()
+    log.release_mutex()
+    (told, results)
+}
+
+test "a call waits for the earlier one it builds on, and for no other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (told, results) = batch_of([("w", "write", "{}"), ("b", "bash", "{}"), ("r", "read", "{}")], omp.core.Seen {})
+        assert told.starts_with("tool_execution_start:w tool_execution_start:b tool_execution_start:r tool_execution_end:b tool_execution_end:w")
+        assert results.map({ m => m.text() }) == ["write done".clone(), "bash done", "read done"]
+    }
+}
+
+test "a queued message ends a mere wait and nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (_, results) = batch_of([("a", "wait", "{}"), ("b", "write", "{}"), ("c", "listen", "{}")], omp.core.Seen { steering: hi() })
+        assert results[0].is_error && results[0].text() == "Skipped due to queued user message. Do not count this skipped result as completed work or verification. After the queued message is handled on the next step, retry the skipped tool if it is still needed."
+        assert (results[0].details ?? .Null).encode() == r#"{"__interrupted":true,"source":"interrupt_skipped","execution":"started"}"#
+        assert results[1].text() == "write done" && results[2].text() == "listen done" && !results[2].is_error
+        let (_, aside) = batch_of([("a", "wait", "{}")], omp.core.Seen { asides: hi() })
+        assert aside[0].text().starts_with("Skipped due to a queued aside message. ") && aside[0].text().contains("After the aside is handled")
+    }
+}
+
+test "a tool may leave its intent out, or word it itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omp.core.Front.Silent } {
+        provide { Tools.Linked } {
+            let specs = omp.core.Tools.specs(options().context)
+            assert parameters_shown(specs[0], true).encode().contains(r#""required":["i"]"#)
+            assert parameters_shown(specs[3], true).encode() == r#"{"type":"object","properties":{"i":{"type":"string","description":"concise intent"}}}"#
+            assert parameters_shown(specs[4], true).encode() == specs[4].parameters.encode()
+            let m = calls([("a", "listen", "{}"), ("b", "read", r#"{"i":"Looking."}"#), ("c", "wait", "{}")])
+            note_intents(mut m, specs)
+            let said = m.calls().map({ c => (omp.core.field(c.carry, "intent") ?? .Null).encode() })
+            assert said == [r#""listening""#.clone(), r#""Looking""#, "null"]
+        }
+    }
+}
+
+test "late steering, asides and follow-ups go on in one batch and in this order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = played(replies([says("one"), says("two")]), hi(), options(), omp.core.Seen { asides: [omp.core.Message.user("aside", 1)], follow_up: [omp.core.Message.user("later", 1)] }, [])
+        assert r.outcome.turns == 2 && r.stored.map({ m => m.text() }) == ["hi".clone(), "one", "aside", "later", "two"]
+    }
+}
+
+test "a stop hands queued messages back unread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let inputs = from(.Own, hi())
+        inputs.append_cloned(from(.Steering, [omp.core.Message.user("a", 1)]))
+        inputs.append_cloned(from(.FollowUp, [omp.core.Message.user("b", 1)]))
+        let front = std.sync.Shared.new_mutex<omp.core.Seen>(omp.core.Seen { steering: [omp.core.Message.user("c", 1)] })
+        let kept = provide { omp.core.Front.Recorded(front) } { returned(inputs) }
+        let (steering, later) = std.sync.Shared.with_mutex(front) { mut s => (s.steering.map({ m => m.text() }), s.follow_up.map({ m => m.text() })) }
+        front.release_mutex()
+        assert kept.len() == 1 && kept[0].1.text() == "hi"
+        assert steering == ["a".clone(), "c"] && later == ["b".clone()]
+    }
+}

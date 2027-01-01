@@ -1,0 +1,306 @@
+/// One cell: what it is asked to do, what it has said so far, and the loop that attends it.
+namespace omp.code.eval
+
+/// How long an interrupted interpreter gets before it is killed with everything in it.
+priv const PYTHON_PATIENCE_MS: u64 = 5000
+priv const JS_PATIENCE_MS: u64 = 1000
+/// Between two live updates.
+priv const UPDATE_MS: u64 = 50
+/// How much output a live update shows.
+priv const LIVE_BYTES: u64 = 102_400
+/// A longer view shows as text only, and so does every view past the total.
+priv const VIEW_MAX: u64 = 32 * 1024
+priv const VIEWS_MAX: u64 = 256 * 1024
+/// A cell that polls in a loop makes an event each time; the oldest go.
+priv const EVENTS_MAX: u64 = 200
+
+/// What to run.
+pub struct Order {
+    pub code: str
+    /// Where the code came from, for tracebacks.
+    pub filename: Option<str> = .None
+    pub cwd: str
+    /// The `PI_*` variables of the call; `null` clears one.
+    pub env: std.json.Value = .Null
+    /// `.None`: it may take forever.
+    pub timeout_ms: Option<u64> = .None
+}
+
+/// A table, tree or Markdown text that stands for a piece of the printed output.
+priv struct View { text: str, view: std.json.Value, is_small: bool, site: str, size: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Stop { No, TimedOut, Cancelled }
+
+pub struct Cell {
+    pub run: str
+    pub output: omp.shell.Output
+    priv views: Vec<View> = []
+    /// Image blocks, in the order they came.
+    pub images: Vec<omp.core.Block> = []
+    pub events: Vec<std.json.Value> = []
+    /// How many events were dropped from the front.
+    pub elided: u64 = 0
+    /// How many lines went to `log()`.
+    pub logged: u64 = 0
+    pub has_failed: bool = false
+    pub is_done: bool = false
+    /// The interpreter says itself that the cell was interrupted.
+    pub was_cancelled: bool = false
+    pub stop: Stop = .No
+    /// The kernel did not survive the cell.
+    pub was_killed: bool = false
+    priv stopped_ms: u64 = 0
+    /// It was stopped, and what its code throws on the way out is no news.
+    priv is_unwinding: bool = false
+    /// The deadline counts from here. A tool that works for the cell moves it.
+    priv window_ms: u64 = 0
+    /// What it was waiting for when it was stopped.
+    pub during: str = ""
+    /// Something new to show.
+    priv is_news: bool = false
+    priv shown_ms: u64 = 0
+}
+
+pub fn Cell.new(run: str) -> Cell { Cell { run: run.clone(), output: omp.shell.Output.new() } }
+
+pub fn Cell.print(mut c: Cell, text: str) {
+    c.output.add(std.bytes.of_str(text).view_of())
+    c.is_news = true
+}
+
+/// Progress of one thing replaces its earlier progress.
+priv fn event_key(e: std.json.Value) -> Option<str> {
+    let op = omp.core.text_or(e, "op", "")
+    if op != "agent" && op != "judge_batch" && op != "mcp_progress" { return .None }
+    let .Some(id) = omp.core.text_at(e, "id") else { return .None }
+    .Some("$op $id")
+}
+
+pub fn Cell.note(mut c: Cell, event: std.json.Value) {
+    c.is_news = true
+    if omp.core.text_or(event, "op", "") == "log" { c.logged += 1 }
+    if event_key(event) is .Some(key) {
+        for i in 0..c.events.len() { if (event_key(c.events[i]) ?? "") == key { c.events[i] = event.clone(); return } }
+    }
+    c.events.push(event.clone())
+    if c.events.len() <= EVENTS_MAX { return }
+    // The newest committed plan stays: the plan on the screen is read from it.
+    let plan: Option<u64> = .None
+    for i in 0..c.events.len() { if omp.core.text_or(c.events[i], "op", "") == "todo" && omp.core.flag_at(c.events[i], "committed") == .Some(true) { plan = .Some(i) } }
+    for i in 0..c.events.len() {
+        if plan == .Some(i) || (omp.core.text_or(c.events[i], "op", "") != "mcp_progress" && event_key(c.events[i]) is .Some(_)) { continue }
+        let _ = try c.events.remove(i)
+        c.elided += 1
+        return
+    }
+}
+
+priv fn image_block(v: std.json.Value) -> Option<omp.core.Block> {
+    let .Some(data) = omp.core.text_at(v, "data") else { return .None }
+    let .Some(mime) = omp.core.text_at(v, "mimeType") else { return .None }
+    let carry: Vec<(str, std.json.Value)> = []
+    for key in ["detail", "url", "providerFile"] { if omp.core.at(v, key) is .Some(x) { carry.push((key.clone(), x.clone())) } }
+    .Some(.Image { data, mime, carry })
+}
+
+/// Takes in one line of the interpreter.
+pub fn Cell.take(mut c: Cell, line: str) {
+    let .Ok(f) = (try std.json.Value.parse(line)) else { return }
+    if omp.core.text_or(f, "id", "") != c.run { return }
+    match omp.core.text_or(f, "type", "") {
+        "stdout" | "stderr" => c.print(omp.core.text_or(f, "data", "")),
+        "view" => {
+            let .Some(view) = omp.core.at(f, "view") else { return }
+            let size = view.encode().len()
+            let text = omp.util.sanitize_text(omp.core.text_or(f, "text", "")).trim().clone()
+            if size > VIEW_MAX || text.is_empty() { return }
+            c.views.push(View { text, view: view.clone(), is_small: omp.core.flag_at(f, "small") == .Some(true), site: omp.core.text_or(f, "site", ""), size })
+        },
+        "image" => if image_block(omp.core.at(f, "image") ?? .Null) is .Some(b) {
+            c.images.push(b.clone())
+            c.is_news = true
+        },
+        "status" => if omp.core.at(f, "event") is .Some(e) { if omp.core.text_at(e, "op") is .Some(_) { c.note(e) } },
+        "error" => if !c.is_unwinding {
+            c.has_failed = true
+            let lines: Vec<str> = []
+            for l in omp.core.items_at(f, "traceback") { if l.as_str() is .Some(s) { lines.push(s.clone()) } }
+            c.print(if lines.is_empty() {
+                "${omp.core.text_or(f, "ename", "Error")}: ${omp.core.text_or(f, "evalue", "")}\n"
+            } else { "${std.text.join(lines, "\n")}\n" })
+        },
+        "done" => {
+            if omp.core.text_or(f, "status", "ok") == "error" { c.has_failed = true }
+            if omp.core.flag_at(f, "cancelled") == .Some(true) { c.was_cancelled = true }
+            c.is_done = true
+        },
+        _ => {},
+    }
+}
+
+/// The views worth keeping. A small one only counts beside a big one that the same place in the code printed.
+pub fn Cell.kept_views(c: Cell) -> Vec<(str, std.json.Value)> {
+    let sites: Vec<str> = []
+    for v in c.views { if !v.is_small && !v.site.is_empty() { sites.push(v.site.clone()) } }
+    let out: Vec<(str, std.json.Value)> = []
+    let total: u64 = 0
+    for v in c.views {
+        if v.is_small && !sites.contains(v.site) { continue }
+        total += v.size
+        if total > VIEWS_MAX { break }
+        out.push((v.text.clone(), v.view.clone()))
+    }
+    out
+}
+
+priv fn request(run: str, order: Order, silent: bool) -> str {
+    let o = omp.core.Obj.new()
+    o.text("id", run)
+    o.text("code", order.code)
+    o.text("cwd", order.cwd)
+    o.text_opt("filename", order.filename)
+    o.put("env", order.env.clone())
+    o.flag("silent", silent)
+    o.flag("storeHistory", !silent)
+    omp.core.Obj.encode(move o)
+}
+
+/// Runs code nobody sees the output of, such as the helpers every kernel starts with. The error says what went wrong.
+pub fn prepare(mut k: Kernel, code: str, cwd: str, budget_ms: u64, label: str) -> Option<str> needs { std.sys.Clock } {
+    let c = Cell.new("init")
+    let o = omp.core.Obj.new()
+    o.text("id", c.run)
+    o.text("code", code)
+    o.flag("silent", true)
+    o.flag("storeHistory", false)
+    k.runner.say(omp.core.Obj.encode(move o))
+    let until = omp.code.now_ms() + budget_ms
+    while !c.is_done {
+        let is_open = k.runner.pump(5)
+        for line in k.runner.lines() { c.take(line) }
+        if c.is_done { break }
+        if !is_open { return .Some("$label failed: ${name_of(k.language)} kernel ${k.runner.last_words()}") }
+        if omp.code.now_ms() > until { return .Some("$label timed out") }
+    }
+    let said = c.output.text().trim().clone()
+    if c.has_failed { return .Some("$label failed: $said") }
+    if !said.is_empty() { k.about = said }
+    .None
+}
+
+pub fn name_of(l: Language) -> str { match l { .Python => "Python", .Js => "JavaScript" } }
+
+priv fn Cell.ask_to_stop(mut c: Cell, mut k: Kernel, why: Stop) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    c.stop = why
+    c.is_unwinding = k.language == .Js
+    c.stopped_ms = omp.code.now_ms()
+    let o = omp.core.Obj.new()
+    o.text("type", "interrupt")
+    o.text("id", c.run)
+    k.runner.say(omp.core.Obj.encode(move o))
+    let _ = k.runner.pump(0)
+    // The JavaScript host needs no signal, and would die of one.
+    if k.language == .Python { let _ = k.runner.interrupt() }
+}
+
+/// The interpreter ended under the cell.
+priv fn Cell.lose(mut c: Cell, mut k: Kernel) {
+    k.is_dead = true
+    let words = k.runner.last_words()
+    if k.language == .Python {
+        c.was_killed = true
+        c.print("[kernel] Python kernel ${words.split("; its last")[0]}\n")
+    } else if c.stop != .No { c.was_killed = true } else {
+        c.has_failed = true
+        c.print("ToolError: JS worker crashed: JS eval worker $words; earlier state gone\n")
+    }
+}
+
+/// What a call from the cell came to. `is_own_time`: the deadline starts over, because the tool had its own.
+pub struct Served { pub value: Result<std.json.Value, str>, pub is_own_time: bool = false }
+
+pub fn begin_cell(mut k: Kernel, order: Order, mut c: Cell) needs { std.sys.Clock } {
+    k.uses += 1
+    k.runner.say(request(c.run, order, false))
+    c.window_ms = omp.code.now_ms()
+}
+
+/// Looks after the cell for a moment; `true` once it is over. `serve` answers calls from it; its third argument is how long the cell may
+/// still take. `show` gets the cell when there is news, `is_stopped` says that nobody wants it any more.
+pub fn attend_cell(mut k: Kernel, order: Order, session: str, mut c: Cell, serve: (str, std.json.Value, Option<u64>, mut Cell, () -> bool) -> Served, show: (Cell) -> (), is_stopped: () -> bool) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let is_open = k.runner.pump(3)
+    for line in k.runner.lines() { c.take(line) }
+    if c.is_done { return true }
+    if !is_open {
+        c.lose(mut k)
+        return true
+    }
+    answer_calls(mut k, order, session, mut c, serve, is_stopped)
+    let now = omp.code.now_ms()
+    if c.stop == .No {
+        if is_stopped() { c.ask_to_stop(mut k, .Cancelled) } else if order.timeout_ms is .Some(ms) {
+            if now >= c.window_ms + ms { c.ask_to_stop(mut k, .TimedOut) }
+        }
+    } else if now > c.stopped_ms + (if k.language == .Python { PYTHON_PATIENCE_MS } else { JS_PATIENCE_MS }) {
+        k.is_dead = true
+        c.was_killed = true
+        if k.language == .Python { c.print("[kernel] Python kernel shutdown\n") }
+        return true
+    }
+    if c.is_news && now >= c.shown_ms + UPDATE_MS {
+        c.is_news = false
+        c.shown_ms = now
+        show(c)
+    }
+    false
+}
+
+priv fn answer_calls(mut k: Kernel, order: Order, session: str, mut c: Cell, serve: (str, std.json.Value, Option<u64>, mut Cell, () -> bool) -> Served, is_stopped: () -> bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    while move k.door.knock() is .Some(ask) {
+        if ask.session != session || ask.run != c.run {
+            let who = "${ask.session}:${ask.run}"
+            ask.answer(.Err("No active ${name_of(k.language)} tool bridge session: $who"))
+            continue
+        }
+        if c.stop != .No || is_stopped() {
+            let name = std.json.Value.Str(ask.name.clone()).encode()
+            ask.answer(.Err("bridge call $name aborted: eval cell was interrupted"))
+            continue
+        }
+        let left: Option<u64> = match order.timeout_ms { .Some(ms) => .Some((c.window_ms + ms).saturating_sub(omp.code.now_ms())), .None => .None }
+        let served = serve(ask.name, ask.args, left, mut c, is_stopped)
+        if served.is_own_time { c.window_ms = omp.code.now_ms() }
+        ask.answer(served.value)
+        // What it printed before and after the call, in between.
+        let _ = k.runner.pump(0)
+        for line in k.runner.lines() { c.take(line) }
+    }
+}
+
+test "the newest events stay, progress replaces itself and plans are kept" {
+    let c = Cell.new("r")
+    c.note(std.json.Value.parse(r#"{"op":"todo","committed":true}"#)?)
+    for i in 0..250 {
+        c.note(std.json.Value.parse("{\"op\":\"read\",\"path\":\"$i\"}")?)
+        c.note(std.json.Value.parse("{\"op\":\"agent\",\"id\":\"a\",\"step\":$i}")?)
+    }
+    assert c.events.len() == 200 && c.elided == 52
+    assert omp.core.text_or(c.events[0], "op", "") == "todo"
+    assert omp.core.uint_at(c.events[1], "step") == .Some(249)
+    assert omp.core.text_or(c.events[199], "path", "") == "249"
+}
+
+test "small views count only beside a big one of the same place" {
+    let c = Cell.new("r")
+    c.take(r#"{"type":"view","id":"r","text":"1","view":{"kind":"json","value":1},"site":"a","small":true}"#)
+    c.take(r#"{"type":"view","id":"r","text":"2","view":{"kind":"json","value":2},"site":"b","small":true}"#)
+    c.take(r#"{"type":"view","id":"r","text":"3","view":{"kind":"json","value":3},"site":"b"}"#)
+    c.take(r#"{"type":"view","id":"other","text":"4","view":{"kind":"json","value":4}}"#)
+    let kept = c.kept_views()
+    assert kept.len() == 2 && kept[0].0 == "2" && kept[1].0 == "3"
+}

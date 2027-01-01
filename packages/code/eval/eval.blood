@@ -1,0 +1,317 @@
+/// The `eval` tool: cells of Python and JavaScript in interpreters that keep their state between the calls of a session.
+///
+/// How the program calls it:
+/// - `provide { omp.code.eval.Kernels.Live(env) }` with `env` from `omp.shell.read_env()`, beside `omp.shell.Shells`. The layer owns the
+///   interpreters and ends them with itself.
+/// - `specs(ctx, can)`, `risk(call)` and `call(call, ctx, can, bridge)` are the toolset. `can` says what the session offers to cells.
+/// - `bridge` runs a tool for a cell (`tool.read(…)`), with the approval a direct call would need, and answers `.None` for a tool there is
+///   none of. It also gets the helpers that only the program can answer, named `__agent__`, `__wait__`, `__completion__` and so on, with
+///   their value in `details`. While it works, the cell waits; calls of parallel tasks in a cell come one after the other.
+/// - With `can.tends_cells`, a cell that takes longer than its call waits goes on as a job. `tend_cells(bridge)` between steps and while
+///   idle keeps it going, `take_finished_cells(owner)` and `cells_message` bring its result, `cells_of` and `cancel_cell` are for the lists.
+/// - `end_kernels(session_id)` when a session closes before the program does.
+/// - `user_cell` runs what a person types after `$` or `$$`.
+///
+/// One file per job: `python.blood` finds an interpreter, `start.blood` starts one, `runner.blood` is the pipe to it, `door.blood` the way back for its calls,
+/// `bridge.blood` answers those, `kernels.blood` keeps interpreters, `cell.blood` attends a running cell, `background.blood`
+/// keeps those that outlive their call, `result.blood` words the result.
+namespace omp.code.eval
+
+priv const DEFAULT_TIMEOUT_S: f64 = 30.0
+priv const MAX_TIMEOUT_S: f64 = 3600.0
+
+pub const RESTARTED_PYTHON: str = "[Python kernel restarted; earlier state gone]\n"
+priv const RESTARTED_JS: str = "[JS worker restarted; earlier state gone]\n"
+
+/// What the session offers to cells.
+pub struct Abilities {
+    /// The names of its tools.
+    pub tools: Vec<str> = []
+    /// The bridge answers `__agent__`, `__workpool__`, `__wait__`, `__status__` and `__cancel__`.
+    pub has_agents: bool = false
+    /// Whom the agent may start, from `spawns` in its file.
+    pub spawns: Option<Vec<str>> = .None
+    /// The bridge answers `__completion__`, `__judge__` and `__judge_batch__`.
+    pub has_models: bool = false
+    /// Somebody calls [[omp.code.eval.tend_cells]], so a long cell may go on in the background.
+    pub tends_cells: bool = false
+    /// The `read` tool opens `help://eval/<topic>`, which [[omp.code.eval.help_topics]] answers.
+    pub reads_help: bool = false
+}
+
+priv fn languages(ctx: omp.core.ToolContext) -> Vec<Language>
+    needs { Kernels, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let out: Vec<Language> = []
+    if is_enabled(.Python) && may_have_python(ctx.cwd) { out.push(.Python) }
+    if is_enabled(.Js) && find_js(own_env()) is .Some(_) { out.push(.Js) }
+    out
+}
+
+pub fn is_enabled(l: Language) -> bool needs { Kernels, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } {
+    let (name, key) = match l { .Python => ("PI_PY", "eval.py"), .Js => ("PI_JS", "eval.js") }
+    match omp.shell.env_value(own_env(), name) {
+        .Some("0") | .Some("false") => false,
+        .Some("1") | .Some("true") => true,
+        _ => omp.core.setting_flag(key, true),
+    }
+}
+
+priv fn max_timeout() -> f64 needs { omp.core.Settings } { omp.core.setting_uint("tools.maxTimeout", 0).to_f64() }
+
+/// Seconds between the limits; `cap` is the user's own limit or 0.
+priv fn clamped(seconds: f64, cap: f64) -> f64 {
+    let s = if cap > 0.0 && seconds > cap { cap } else { seconds }
+    if s < 1.0 { 1.0 } else if s > MAX_TIMEOUT_S { MAX_TIMEOUT_S } else { s }
+}
+
+/// `30`, `1.5`
+priv fn number(n: f64) -> str { if n == n.floor() { "${n.to_i64()}" } else { "$n" } }
+
+priv fn template_vars(ctx: omp.core.ToolContext, can: Abilities) -> omp.core.Obj
+    needs { Kernels, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let known = languages(ctx)
+    let cap = max_timeout()
+    let o = omp.core.Obj.new()
+    o.flag("py", known.contains(.Python))
+    o.flag("js", known.contains(.Js))
+    o.flag("evalTools", false)
+    o.flag("eagerDelegation", false)
+    o.flag("waitTool", can.tools.contains("wait"))
+    o.flag("timedPromotion", can.tends_cells)
+    let policy = omp.tasks.spawn_policy(can.spawns)
+    o.flag("spawns", can.has_agents && policy.enabled)
+    o.text("spawnDefaultAgent", policy.default_agent)
+    if policy.allowed is .Some(names) {
+        let marked: Vec<str> = []
+        for n in names { marked.push("`$n`") }
+        o.text("spawnAllowedAgentsText", std.text.join(marked, ", "))
+    }
+    o.flag("autoProvision", omp.core.setting_flag("eval.autoProvision", true))
+    o.flag("perCallModel", false)
+    o.text("timeoutDefault", number(clamped(DEFAULT_TIMEOUT_S, cap)))
+    o.flag("timeoutRaisable", clamped(MAX_TIMEOUT_S, cap) > clamped(DEFAULT_TIMEOUT_S, cap))
+    o
+}
+
+/// A prompt with its variables. One that does not fit says so, where a reader sees it.
+priv fn filled(name: str, vars: std.json.Value) -> str { match (try omp.util.render(asset(name), vars)) { .Ok(t) => t, .Err(e) => e.message.clone() } }
+
+/// The documents behind `help://eval/<topic>`.
+pub fn help_topics(ctx: omp.core.ToolContext, can: Abilities) -> Vec<(str, str)>
+    needs { Kernels, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let vars = omp.core.Obj.done(template_vars(ctx, can))
+    let out: Vec<(str, str)> = []
+    for topic in ["judge", "helpers", "agents"] {
+        if (topic == "judge" && !can.has_models) || (topic == "agents" && !(can.has_agents && omp.tasks.spawn_policy(can.spawns).enabled)) { continue }
+        out.push((topic.clone(), filled("eval-$topic.md", vars)))
+    }
+    out
+}
+
+/// Upstream's prompt with what holds for this session.
+priv fn describe(ctx: omp.core.ToolContext, can: Abilities) -> str
+    needs { Kernels, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let source = asset("eval.md")
+    if !can.has_models {
+        let lines: Vec<str> = []
+        for line in source.split("\n") { if !line.starts_with("- `judge`") { lines.push(line.clone()) } }
+        source = std.text.join(lines, "\n")
+    }
+    let vars = template_vars(ctx, can)
+    vars.list("toolNames", omp.core.texts(can.tools))
+    for name in ["preludes", "firstCallPreludes"] { vars.list(name, []) }
+    vars.flag("inlineTopics", !can.reads_help)
+    let text = match (try render_topics(source, omp.core.Obj.done(move vars), if can.reads_help { [] } else { help_topics(ctx, can) })) { .Ok(t) => t, .Err(e) => e.message.clone() }
+    text
+}
+
+priv fn render_topics(source: str, vars: std.json.Value, topics: Vec<(str, str)>) -> str fails { omp.util.TemplateError } {
+    let doc = omp.util.Document.new(source, vars)?
+    for (_, text) in topics { doc.append("inlineTopics", .Str(text.clone()))? }
+    doc.render()?.text
+}
+
+priv fn property(kind: str, description: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", kind)
+    if !description.is_empty() { o.text("description", description) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn parameters(known: Vec<Language>, cap: f64) -> std.json.Value {
+    let tokens: Vec<str> = []
+    let names: Vec<str> = []
+    for l in known {
+        tokens.push(if l == .Python { "py" } else { "js" })
+        names.push(if l == .Python { "\"py\": Python" } else { "\"js\": Bun" })
+    }
+    let language = omp.core.Obj.new()
+    language.list("enum", omp.core.texts(tokens))
+    language.text("type", "string")
+    language.text("description", std.text.join(names, "; "))
+    let zero = if cap > 0.0 {
+        "0 means the ceiling. Configured tools.maxTimeout: ${number(cap)}s (effective ceiling ${number(clamped(MAX_TIMEOUT_S, cap))}s)."
+    } else { "0 disables it." }
+    let p = omp.core.Obj.new()
+    p.put("language", omp.core.Obj.done(move language))
+    p.put("code", property("string", "Code or standalone % command."))
+    p.put("title", property("string", ""))
+    p.put("timeout", property("number", "Cell deadline in seconds (default ${number(clamped(DEFAULT_TIMEOUT_S, cap))}); nonzero values clamp to 1–3600; $zero"))
+    p.put("reset", property("boolean", "Wipe only this kernel."))
+    let o = omp.core.Obj.new()
+    o.text("type", "object")
+    o.put("properties", omp.core.Obj.done(move p))
+    o.list("required", omp.core.texts(["language", "code"]))
+    o.flag("additionalProperties", false)
+    omp.core.Obj.done(move o)
+}
+
+pub fn specs(ctx: omp.core.ToolContext, can: Abilities) -> Vec<omp.core.ToolSpec>
+    needs { Kernels, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let known = languages(ctx)
+    if known.is_empty() { return [] }
+    [omp.core.ToolSpec { name: "eval", label: "Eval", description: describe(ctx, can), parameters: parameters(known, max_timeout()), strict: true }]
+}
+
+/// The code for the question, cut at 2000 characters.
+priv fn for_prompt(text: str) -> str {
+    let n = std.text.char_count(text)
+    let shown: u64 = 0
+    for (at, _) in text.char_indices() {
+        if shown == 2000 { return "${text[0..at]}[…${n - 2000}ch elided…]" }
+        shown += 1
+    }
+    text.clone()
+}
+
+pub fn risk(call: omp.core.ToolCall) -> omp.core.Risk {
+    let given = omp.core.text_or(call.arguments, "language", "")
+    let language = match given { "py" => "python", "js" => "javascript", "" => "javascript (default)", _ => given }
+    omp.core.Risk { tier: .Exec, lines: ["Language: $language", "Code:\n${for_prompt(omp.core.text_or(call.arguments, "code", ""))}"] }
+}
+
+/// What a call comes down to.
+priv struct Plan { card: Card, source: Source, timeout_ms: Option<u64>, reset: bool }
+
+priv fn plan_call(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> Result<Plan, str>
+    needs { Kernels, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Env }
+{
+    let language = match omp.core.text_or(call.arguments, "language", "") {
+        "py" => Language.Python,
+        "js" => Language.Js,
+        other => return .Err("Validation failed for tool \"eval\": language must be \"js\" or \"py\" (was ${std.json.Value.Str(other).encode()})"),
+    }
+    let code = omp.core.text_at(call.arguments, "code") ?? return .Err("Validation failed for tool \"eval\": code must be a string (was missing)")
+    let cap = max_timeout()
+    let seconds = clamped(DEFAULT_TIMEOUT_S, cap)
+    let notice = ""
+    if omp.core.at(call.arguments, "timeout") is .Some(v) { if v.as_f64() is .Some(asked) {
+        seconds = if asked == 0.0 { if cap > 0.0 { clamped(cap, cap) } else { 0.0 } } else { clamped(asked, cap) }
+        if seconds != asked { notice = "[timeout clamped: ${number(asked)}s → ${number(seconds)}s]" }
+    } }
+    if !is_enabled(language) {
+        return .Err(if language == .Js { "JavaScript backend is disabled (PI_JS=0 or eval.js = false)." } else { "Python backend is disabled (PI_PY=0 or eval.py = false)." })
+    }
+    let source = match read_source(language, code, ctx.cwd, own_env(), omp.files.local_root(ctx)) { .Ok(s) => s, .Err(why) => return .Err(why) }
+    .Ok(Plan {
+        card: Card { language, code, title: omp.core.text_at(call.arguments, "title"), notice }, source
+        timeout_ms: if seconds == 0.0 { .None } else { .Some((seconds * 1000.0).to_u64()) }, reset: omp.core.flag_at(call.arguments, "reset") ?? false
+    })
+}
+
+/// The variables a cell's helpers read.
+priv fn request_env(k: Kernel, session: str, mode: str, ctx: omp.core.ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let o = omp.core.Obj.new()
+    for name in ["PI_SESSION_FILE", "PI_ARTIFACTS_DIR"] { o.null(name) }
+    if !ctx.artifacts.is_empty() {
+        // A session file `x.jsonl` has its folder `x` beside it.
+        o.text("PI_SESSION_FILE", "${ctx.artifacts}.jsonl")
+        o.text("PI_ARTIFACTS_DIR", ctx.artifacts)
+    }
+    o.text("PI_TOOL_BRIDGE_URL", k.door.url())
+    o.text("PI_TOOL_BRIDGE_TOKEN", k.door.token)
+    o.text("PI_TOOL_BRIDGE_SESSION", session)
+    let roots = omp.core.Obj.new()
+    roots.text("local", omp.files.local_root(ctx))
+    o.text("PI_EVAL_LOCAL_ROOTS", omp.core.Obj.encode(move roots))
+    if k.language == .Js { o.text("PI_EVAL_PACKAGE_ROOT", package_place(ctx.cwd, mode).root) }
+    for name in ["PI_TOUCH_SOCK", "PI_TOUCH_ID", "PI_TOUCH_SYNC"] { o.null(name) }
+    omp.core.Obj.done(move o)
+}
+
+/// The name cells of one agent in one folder share a kernel under.
+pub fn kernel_key(l: Language, ctx: omp.core.ToolContext) -> str { "${ctx.session_id}/${ctx.agent}/${l.id()}:${ctx.cwd}" }
+
+pub fn call(call: omp.core.ToolCall, ctx: omp.core.ToolContext, can: Abilities, bridge: (omp.core.ToolCall) -> Option<omp.core.ToolResult>) -> omp.core.ToolResult
+    needs {
+        Kernels, omp.shell.Shells, omp.core.Settings, omp.core.Front, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+        std.sys.Threads, std.sys.Net, std.sys.Env
+    }
+{
+    let plan = match plan_call(call, ctx) { .Ok(p) => p, .Err(why) => return omp.core.ToolResult.error(why) }
+    let key = kernel_key(plan.card.language, ctx)
+    if plan.reset { end_running(key, plan.card.language) }
+    let keep = plan.card.language == .Js || omp.core.setting_text("python.kernelMode", "session") != "per-call"
+    let mode = if plan.source.environment.is_empty() { package_mode(key) } else { plan.source.environment.clone() }
+    let c = Cell.new("${if plan.card.language == .Python { "py" } else { "js" }}-${random_mark()}")
+    let began_ms = omp.code.now_ms()
+    let reset = plan.reset
+    if !plan.source.packages.is_empty() {
+        if !install_packages(plan.source.packages, ctx.cwd, mode, mut c, { => omp.core.Front.stopped() }) {
+            return finish(plan.card, c, .None, omp.code.now_ms() - began_ms, "", ctx)
+        }
+        // Bun remembers what a folder held, so a running one would not find them.
+        if !reset && has_kernel(key) { c.print("[JS worker restarted for new packages; globals cleared]\n") }
+        reset = true
+    }
+    let taken = take_kernel(key, reset, { => start_kernel(plan.card.language, ctx.cwd) }, { => tend_cells(bridge) }, { => omp.core.Front.stopped() })
+    match move taken {
+        .Err(why) => omp.core.ToolResult.error(why),
+        .Ok(t) => {
+            let Taken { kernel, was_lost } = move t
+            if was_lost { c.print(if plan.card.language == .Python { RESTARTED_PYTHON } else { RESTARTED_JS }) }
+            let order = Order { code: plan.source.code.clone(), filename: plan.source.filename.clone(), cwd: ctx.cwd.clone(), env: request_env(kernel, key, mode, ctx), timeout_ms: plan.timeout_ms }
+            if keep { note_kernel(key, kernel, if plan.card.language == .Js { package_place(ctx.cwd, mode).about } else { "" }) }
+            begin_cell(mut kernel, order, mut c)
+            attend_to_end(Running {
+                kernel: move kernel, cell: c, order, card: plan.card.clone(), call: call.clone(), ctx: ctx.clone(), tools: can.tools.clone(), key, keep
+                environment: plan.source.environment.clone(), began_ms: omp.code.now_ms()
+            }, can.tends_cells, bridge)
+        },
+    }
+}
+
+/// How long a call waits before its cell goes on in the background.
+priv const FOREGROUND_MS: u64 = 60_000
+
+/// Stays with the cell until it is over, or until it has to go on without its call.
+priv fn attend_to_end(move r: Running, may_leave: bool, bridge: (omp.core.ToolCall) -> Option<omp.core.ToolResult>) -> omp.core.ToolResult
+    needs {
+        Kernels, omp.shell.Shells, omp.core.Settings, omp.core.Front, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+        std.sys.Threads, std.sys.Net, std.sys.Env
+    }
+{
+    // A cell that goes to the background keeps the last second of its time.
+    let window_ms = std.num.min(FOREGROUND_MS, (r.order.timeout_ms ?? FOREGROUND_MS + 1000).saturating_sub(1000))
+    let card = r.card.clone()
+    let call = r.call.clone()
+    loop {
+        if r.attend(bridge, { cell => omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial: live_result(card, cell) }) }, { => omp.core.Front.stopped() }) { return r.end() }
+        if may_leave && r.cell.stop == .No && omp.code.now_ms() >= r.began_ms + window_ms { return send_to_background(move r) }
+    }
+}
+
+test "the question for a person names the language and shows the code" {
+    let r = risk(omp.core.ToolCall { id: "1", name: "eval", arguments: std.json.Value.parse(r#"{"language":"py","code":"1+1"}"#)? })
+    assert r.tier == .Exec && r.lines == ["Language: python", "Code:\n1+1"]
+}
+
+test "timeouts stay between a second and an hour or the user's limit" {
+    assert clamped(0.2, 0.0) == 1.0 && clamped(9999.0, 0.0) == 3600.0 && clamped(1.5, 0.0) == 1.5
+    assert clamped(30.0, 10.0) == 10.0 && number(1.5) == "1.5" && number(30.0) == "30"
+}
