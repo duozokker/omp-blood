@@ -433,6 +433,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-314 (P2) OpenRouter-reported cost overrides computed cost where given. packages/ai/src/providers/openai-shared.ts:496
 - [x] WIRE-315 (P2) GitHub Copilot requests add the editor headers, `X-Initiator` user or agent from the last message, a vision header when images are present, and count premium requests. packages/ai/src/providers/github-copilot-headers.ts:305 (Without changing the client's name after a refusal: D20.)
 - [x] WIRE-316 (P2) Copilot's billed usage (AI units) reported in the stream is recorded on usage. packages/ai/src/providers/github-copilot-billing.ts:26
+- [ ] WIRE-455 (P2) When an organization refuses a Copilot client, the request goes out again under the name of another GitHub client, and the name that got through is remembered. packages/ai/src/providers/github-copilot-headers.ts:191 (Left out on purpose: D20. The refusal names the HTTP status and the organization's policy.)
 
 ### Amazon Bedrock
 - [x] WIRE-317 (P2) Uses the Converse stream over HTTPS at `bedrock-runtime.<region>.amazonaws.com`; region comes from the ARN in the model id, an inference-profile geography, the environment, the guardrail ARN or the base URL, else us-east-1. packages/ai/src/providers/amazon-bedrock.ts:422
