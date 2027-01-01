@@ -1,15 +1,14 @@
-/// The calls of one answer: ids and names put right, arguments checked, run side by side where that is safe, answered in call order.
+/// The calls of one answer: ids and names put right, arguments checked, and the answers of calls that never ran.
 namespace omp.agent
 
 const MAX_ID: u64 = 64
-const MAX_SIDE_BY_SIDE: u64 = 8
-/// How long a tool may take to notice a stop before it is left behind.
-const STOP_GRACE_MS: u64 = 3_000
 
 /// A call that is ready to run, or the reason why it is not.
 priv struct Ready {
     call: omp.core.ToolCall
     fault: Option<str>
+    /// The tool only waits, so that anything that arrives may end it.
+    waits: bool = false
 }
 
 /// Gives every call an id of its own within the run. `used` holds the ids of earlier answers.
@@ -80,12 +79,13 @@ priv fn spec_for(name: str, specs: Vec<omp.core.ToolSpec>) -> Option<omp.core.To
 }
 
 /// Notes the intent of every call on the message, before anybody sees it.
-priv fn note_intents(mut m: omp.core.Message, specs: Vec<omp.core.ToolSpec>) {
+priv fn note_intents(mut m: omp.core.Message, specs: Vec<omp.core.ToolSpec>) needs { omp.core.Tools } {
     for i in 0..m.content.len() {
         let .Call(old) = m.content[i] else { continue }
         let call = old.clone()
         let schema: std.json.Value = match spec_for(call.name, specs) { .Some(s) => s.parameters.clone(), .None => .Null }
-        let (why, _) = split_intent(call.arguments, schema)
+        let (why, rest) = split_intent(call.arguments, schema)
+        if why is .None { why = omp.core.Tools.intent(omp.core.ToolCall { arguments: rest, ..call.clone() }) }
         let .Some(text) = why else { continue }
         if omp.core.field(call.carry, "intent") is .None { call.carry.push(("intent", .Str(text.clone()))) }
         m.content[i] = .Call { call }
@@ -99,7 +99,7 @@ priv fn ready(call: omp.core.ToolCall, specs: Vec<omp.core.ToolSpec>, intent: bo
     match (try checked(call.name, spec.parameters, args, spec.lenient)) {
         .Ok(good) => {
             next.arguments = good.clone()
-            Ready { call: next, fault: .None }
+            Ready { call: next, fault: .None, waits: spec.interruptible && !spec.handles_interrupt }
         },
         .Err(e) => Ready { call: next, fault: .Some(e.message.clone()) },
     }
@@ -125,129 +125,9 @@ priv fn never_empty(r: omp.core.ToolResult) -> omp.core.ToolResult {
     omp.core.ToolResult { content: [omp.core.Block.text("Tool failed with no output.")], ..r.clone() }
 }
 
-const TIME_UP: str = "Deadline exceeded"
-
-priv fn is_late(o: Options) -> bool needs { std.sys.Clock } { match o.deadline_ms { .Some(at) => now_ms() >= at, .None => false } }
-
-/// Runs the tool. It should notice a stop itself; one that does not is left behind after a grace time. The deadline cancels it.
-priv fn perform(call: omp.core.ToolCall, o: Options) -> omp.core.ToolResult
-    needs { omp.core.Tools, omp.core.Front, std.sys.Clock, std.tasks.Tasks }
-{
-    let timer = std.time.Timer.start()
-    let stopped_at: Option<u64> = .None
-    let nap: i64 = 1
-    never_empty(omp.core.beside({ => omp.core.Tools.call(call, o.context) }, { =>
-        if is_late(o) { return .Some(error_result("Tool execution was aborted: $TIME_UP")) }
-        if stopped_at is .None && omp.core.Front.stopped() { stopped_at = .Some(timer.elapsed_ms()) }
-        if stopped_at is .Some(at) && timer.elapsed_ms() >= at + STOP_GRACE_MS { return .Some(error_result("Tool execution was aborted: $INTERRUPTED")) }
-        std.tasks.sleep(std.time.millis(nap)) ?? ()
-        if nap < 50 { nap *= 2 }
-        .None
-    }))
-}
-
-/// Results that wait for their turn in the conversation.
-priv struct Waiting {
-    done: Vec<Option<omp.core.Message>>
-    next: u64 = 0
-    /// Calls that ended and were not told of yet.
-    ended: Vec<(u64, omp.core.ToolCall, omp.core.ToolResult)> = []
-    busy: bool = false
-}
-
-priv enum News { End(u64, omp.core.ToolCall, omp.core.ToolResult), Row(omp.core.Message), Nothing }
-
-/// Tells of a call that ended, and hands on every result whose predecessors are through. Only one task at a time does it, so that
-/// neither the order nor the events of one message are torn apart.
-priv fn hand_on(w: std.sync.Shared<std.sync.Mutex<Waiting>>, index: u64, call: omp.core.ToolCall, result: omp.core.ToolResult) needs { omp.core.Front, omp.core.Session, std.sys.Clock } {
-    let mine = std.sync.Shared.with_mutex(w) { mut s =>
-        s.ended.push((index, call.clone(), result.clone()))
-        let free = !s.busy
-        if free { s.busy = true }
-        free
-    }
-    if !mine { return }
-    loop {
-        let news: News = std.sync.Shared.with_mutex(w) { mut s =>
-            let due: Option<omp.core.Message> = if s.next < s.done.len() { s.done[s.next].clone() } else { .None }
-            if due is .Some(m) {
-                s.next += 1
-                .Row(m.clone())
-            } else if s.ended.is_empty() {
-                s.busy = false
-                .Nothing
-            } else {
-                let (i, c, r) = s.ended[0].clone()
-                s.ended = s.ended[1..s.ended.len()].to_vec()
-                .End(i, c, r)
-            }
-        }
-        match news {
-            .Nothing => return,
-            .Row(m) => publish(m),
-            .End(i, c, r) => {
-                omp.core.Front.emit(.ToolEnd { call: c.clone(), result: r.clone() })
-                let m = r.to_message(c, now_ms())
-                std.sync.Shared.with_mutex(w) { mut s => s.done[i] = .Some(m.clone()) }
-            },
-        }
-    }
-}
-
-/// Runs the calls of `answer` and gives their results in call order, already shown and stored.
-priv fn run_calls(answer: omp.core.Message, specs: Vec<omp.core.ToolSpec>, o: Options) -> Vec<omp.core.Message>
-    needs { omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, std.sys.Clock, std.tasks.Tasks }
-{
-    let calls: Vec<Ready> = []
-    for c in answer.calls() { calls.push(ready(c, specs, o.intent)) }
-    let blank: Vec<Option<omp.core.Message>> = []
-    for _ in calls { blank.push(.None) }
-    let waiting = std.sync.Shared.new_mutex<Waiting>(Waiting { done: move blank })
-    let from: u64 = 0
-    while from < calls.len() {
-        let to = from + 1
-        if may_share(calls[from], o) { while to < calls.len() && may_share(calls[to], o) { to += 1 } }
-        for i in from..to {
-            store_start(calls[i].call)
-            omp.core.Front.emit(.ToolStart { call: calls[i].call.clone() })
-        }
-        let base = from
-        let _ = std.tasks.for_n_bounded(to - from, MAX_SIDE_BY_SIDE, { k =>
-            let i = base + k
-            hand_on(waiting, i, calls[i].call, run_one(calls[i], o))
-            true
-        })
-        from = to
-    }
-    let results = std.sync.Shared.with_mutex(waiting) { mut s =>
-        let out: Vec<omp.core.Message> = []
-        for m in s.done { if m is .Some(x) { out.push(x.clone()) } }
-        out
-    }
-    waiting.release_mutex()
-    results
-}
-
-/// Whether a call may run beside its neighbours. A question to a person is asked alone.
-priv fn may_share(r: Ready, o: Options) -> bool needs { omp.core.Tools, omp.core.Settings, Memo } {
-    if r.fault is .Some(_) { return true }
-    omp.core.Tools.parallel(r.call) && decision_for(r.call, omp.core.Tools.risk(r.call, o.context), o.auto_approve).policy != .Prompt
-}
-
-priv fn run_one(r: Ready, o: Options) -> omp.core.ToolResult
-    needs { omp.core.Tools, omp.core.Front, omp.core.Settings, Memo, std.sys.Clock, std.tasks.Tasks }
-{
-    if omp.core.Front.stopped() {
-        error_result("Tool was not executed because the run was aborted: $INTERRUPTED.")
-    } else if is_late(o) { error_result("Tool was not executed because the run was aborted: $TIME_UP.") } else if r.fault is .Some(why) {
-        omp.core.ToolResult { details: details_of([("isError", .Bool(true)), ("error", .Str(why.clone()))]), ..error_result(why) }
-    } else {
-        let risk = omp.core.Tools.risk(r.call, o.context)
-        match refusal(r.call, risk, decision_for(r.call, risk, o.auto_approve), o.context.interactive) {
-            .Some(why) => error_result(why),
-            .None => perform(r.call, o),
-        }
-    }
+/// Arguments the tool cannot take, or a tool that does not exist.
+priv fn misfit(why: str) -> omp.core.ToolResult {
+    omp.core.ToolResult { details: details_of([("isError", .Bool(true)), ("error", .Str(why.clone()))]), ..error_result(why) }
 }
 
 @derive(Copy, Eq, Show)
