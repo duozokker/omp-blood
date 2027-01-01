@@ -1,0 +1,419 @@
+/// Which language servers a project has: the built-in table, the user's and the project's `lsp.json`, markers and programs.
+namespace omp.code.lsp
+
+/// How a server of its own command line is run instead of the protocol.
+@derive(Copy, Eq, Show)
+pub enum Cli { Biome, SwiftLint }
+
+pub struct Server {
+    pub name: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub file_types: Vec<str>
+    pub markers: Vec<str>
+    pub options: std.json.Value = .Null
+    pub settings: std.json.Value = .Null
+    /// Names every file's language; empty for the one that fits the file's name.
+    pub language: str = ""
+    pub is_linter: bool = false
+    pub warmup_ms: Option<u64> = .None
+    /// The program found for `command`.
+    pub program: str = ""
+    pub cli: Option<Cli> = .None
+}
+
+/// A folder outside the working directory that holds files somebody asked about.
+pub struct Project { pub dir: str, pub servers: Vec<Server>, pub missing: Vec<Server>, pub considered: Vec<str> }
+
+/// The servers of one working directory. Servers whose marker lies deeper are found when a file needs them.
+pub struct Table {
+    pub cwd: str
+    pub servers: Vec<Server> = []
+    /// Not in use yet: no marker in `cwd`.
+    pub dormant: Vec<Server> = []
+    /// All that had no marker in `cwd` when the table was made.
+    pub candidates: Vec<Server> = []
+    /// Marked, but the program is not there.
+    pub missing: Vec<Server> = []
+    pub projects: Vec<Project> = []
+    /// The files that woke dormant servers, to do it again after a reload.
+    pub woken_by: Vec<str> = []
+    /// Programs of the project's own folders count.
+    pub has_local_programs: bool = true
+    /// After how long without use a server ends; 0 never.
+    pub idle_ms: u64 = IDLE_MS
+}
+
+pub const IDLE_MS: u64 = 900_000
+
+/// The folder of an installed plugin that may bring an `lsp.json`.
+pub struct Plugin { pub path: str, pub name: str, pub is_project: bool = false }
+
+/// Where definitions and programs may come from. `app/` asks the operator's layers, never the project's files.
+pub struct Policy {
+    pub project_config: bool = true
+    pub local_programs: bool = true
+    pub plugins: Vec<Plugin> = []
+}
+
+pub fn load_table(cwd: str, policy: Policy) -> Table needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let entries: Vec<(str, std.json.Value)> = []
+    merge_entries(mut entries, std.json.Value.parse(DEFAULTS) ?? .Null)
+    let idle_ms = IDLE_MS
+    for found in config_files(cwd, policy) {
+        let servers = field(found, "servers")
+        merge_entries(mut entries, if servers is .Object { .. } { servers } else { without_idle(found) })
+        match field(found, "idleTimeoutMs").as_f64() { .Some(ms) => { idle_ms = if ms > 0.0 { ms.to_u64() } else { 0 } }, .None => {} }
+    }
+    let t = Table { cwd: std.path.normalize(cwd), has_local_programs: policy.local_programs, idle_ms }
+    for (name, raw) in entries {
+        if omp.core.flag_at(raw, "disabled") == .Some(true) { continue }
+        let .Some(s) = server_of(name, raw) else { continue }
+        if !has_marker(t.cwd, s.markers) {
+            t.dormant.push(s.clone())
+            t.candidates.push(s.clone())
+            continue
+        }
+        match find_program(s.command, if policy.local_programs { [t.cwd.clone()] } else { [] }) {
+            .Some(p) => { let found = s.clone(); found.program = p.clone(); t.servers.push(found) },
+            .None => t.missing.push(s.clone()),
+        }
+    }
+    choose_typescript(mut t.servers, t.cwd)
+    t
+}
+
+priv fn without_idle(v: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(v) { k, x => if k != "idleTimeoutMs" { o.put(k, x.clone()) } }
+    omp.core.Obj.done(move o)
+}
+
+/// Lays `over` on the entries field by field. An entry that would become invalid stays as it was.
+priv fn merge_entries(mut entries: Vec<(str, std.json.Value)>, over: std.json.Value) {
+    omp.core.each_field(over) { name, raw =>
+        let at: Option<u64> = .None
+        for i in 0..entries.len() { if entries[i].0 == name { at = .Some(i) } }
+        match at {
+            .Some(i) => {
+                let o = omp.core.Obj.new()
+                omp.core.each_field(entries[i].1) { k, x => o.put(k, x.clone()) }
+                omp.core.each_field(raw) { k, x => o.put(k, x.clone()) }
+                let both = omp.core.Obj.done(move o)
+                if server_of(name, both) is .Some(_) { entries[i] = (name.clone(), both) }
+            },
+            .None => if server_of(name, raw) is .Some(_) { entries.push((name.clone(), raw.clone())) },
+        }
+    }
+}
+
+priv fn texts_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in omp.core.items_at(v, key) { if x is .Str(s) && !s.is_empty() { out.push(s.clone()) } }
+    out
+}
+
+/// Nothing without a command, file types and markers. Claude Code's spelling counts too.
+priv fn server_of(name: str, raw: std.json.Value) -> Option<Server> {
+    let command = omp.core.text_or(raw, "command", "")
+    let file_types = texts_at(raw, "fileTypes")
+    let by_ending = field(raw, "extensionToLanguage")
+    if file_types.is_empty() { omp.core.each_field(by_ending) { k, _ => if !k.is_empty() { file_types.push(k.clone()) } } }
+    let markers = texts_at(raw, "rootMarkers")
+    if markers.is_empty() && !(by_ending is .Null) { markers.push(".") }
+    if command.is_empty() || file_types.is_empty() || markers.is_empty() { return .None }
+    let args: Vec<str> = []
+    for x in omp.core.items_at(raw, "args") { if x is .Str(s) { args.push(s.clone()) } }
+    let options = field(raw, "initOptions")
+    if !(options is .Object { .. }) { options = field(raw, "initializationOptions") }
+    .Some(Server {
+        name: name.clone(), command, args, file_types, markers
+        options: if options is .Object { .. } { options } else { .Null }, settings: field(raw, "settings")
+        language: omp.core.text_or(raw, "languageId", ""), is_linter: omp.core.flag_at(raw, "isLinter") ?? false, warmup_ms: omp.core.uint_at(raw, "warmupTimeoutMs")
+        cli: match name { "biome" => .Some(.Biome), "swiftlint" => .Some(.SwiftLint), _ => .None }
+    })
+}
+
+/// The configuration files, the weakest first: home, plugins, the agent folder, the project's `.omp`, the project itself.
+priv fn config_files(cwd: str, policy: Policy) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<std.json.Value> = []
+    add_files(mut out, omp.core.user_home())
+    for i in 0..policy.plugins.len() {
+        let p = policy.plugins[policy.plugins.len() - 1 - i]
+        if p.is_project && !policy.project_config { continue }
+        if marketplace_entry(p) is .Some(v) { out.push(v) }
+        add_files(mut out, p.path)
+    }
+    add_files(mut out, omp.core.agent_dir())
+    if policy.project_config {
+        add_files(mut out, std.path.join(cwd, ".omp"))
+        add_files(mut out, cwd)
+    }
+    out
+}
+
+priv fn add_files(mut out: Vec<std.json.Value>, dir: str) needs { std.sys.Fs } {
+    for file in [".lsp.yml", "lsp.yml", ".lsp.yaml", "lsp.yaml", ".lsp.json", "lsp.json"] {
+        if read_config(std.path.join(dir, file)) is .Some(v) { out.push(v) }
+    }
+}
+
+pub fn read_config(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else { return .None }
+    let v = if path.ends_with(".json") { (try std.json.Value.parse(text)).ok() } else { (try omp.util.parse_yaml(text)).ok() }
+    match v { .Some(x) if x is .Object { .. } => .Some(x.clone()), _ => .None }
+}
+
+/// What the marketplace a plugin came from says about its servers: a map, or a file inside the plugin.
+priv fn marketplace_entry(p: Plugin) -> Option<std.json.Value> needs { std.sys.Fs } {
+    for file in ["../../marketplace.json", "../../.claude-plugin/marketplace.json"] {
+        let .Some(catalog) = read_config(std.path.normalize(std.path.join(p.path, file))) else { continue }
+        for entry in omp.core.items_at(catalog, "plugins") {
+            if omp.core.text_at(entry, "name") != .Some(p.name.clone()) { continue }
+            match field(entry, "lspServers") {
+                .Str(inside) => {
+                    let path = std.path.normalize(std.path.join(p.path, inside))
+                    return if is_inside(path, p.path) { read_config(path) } else { .None }
+                },
+                .Object { .. } => return .Some(object([("servers", field(entry, "lspServers"))])),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Whether `dir` holds one of the markers. Patterns are compared with the names in the folder only.
+pub fn has_marker(dir: str, markers: Vec<str>) -> bool needs { std.sys.Fs } {
+    let names: Option<Vec<str>> = .None
+    for m in markers {
+        if !m.contains("*") {
+            if is_there(std.path.join(dir, m)) { return true }
+            continue
+        }
+        if names is .None {
+            let read: Vec<str> = []
+            for e in std.sys.Fs.list(dir) ?? [] { read.push(e.name.clone()) }
+            names = .Some(read)
+        }
+        if names is .Some(all) && all.any({ n => omp.util.glob_matches(m, n) }) { return true }
+    }
+    false
+}
+
+/// The nearest folder above the file that holds a marker.
+pub fn marker_dir(path: str, markers: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let dir = parent_of(path)
+    loop {
+        if has_marker(dir, markers) { return .Some(dir) }
+        let up = parent_of(dir)
+        if up == dir { return .None }
+        dir = up
+    }
+}
+
+pub fn parent_of(path: str) -> str { std.path.parent(path) ?? "/" }
+pub fn is_inside(path: str, dir: str) -> bool { path == dir || path.starts_with(if dir.ends_with("/") { dir.clone() } else { "$dir/" }) }
+
+priv fn local_folders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let python: Vec<str> = ["pyproject.toml", "ty.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile", "pyrightconfig.json", "ruff.toml", ".ruff.toml"]
+    if has_marker(dir, ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"]) { out.push("node_modules/.bin") }
+    if has_marker(dir, python) { for f in [".venv/bin", ".venv/Scripts", "venv/bin", "venv/Scripts", ".env/bin", ".env/Scripts"] { out.push(f.clone()) } }
+    if has_marker(dir, ["Gemfile", "Gemfile.lock"]) { out.push("vendor/bundle/bin"); out.push("bin") }
+    if has_marker(dir, ["go.mod", "go.sum", "go.work"]) { out.push("bin") }
+    out
+}
+
+/// The program for a command: first in the project folders `roots`, then on `PATH`. One with a slash names a file.
+pub fn find_program(command: str, roots: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !command.contains("/") {
+        for root in roots {
+            for folder in local_folders(root) {
+                let path = std.path.join(std.path.join(root, folder), command)
+                if is_there(path) { return .Some(path) }
+            }
+        }
+    }
+    std.sys.which(command, .BinaryOnly)
+}
+
+/// The npm package behind a `tsc`.
+priv fn typescript_package(tsc: str) -> Option<str> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(tsc) ?? tsc.clone()
+    let dirs: Vec<str> = []
+    if name_of(parent_of(real)) == "bin" { dirs.push(parent_of(parent_of(real))) }
+    dirs.push(std.path.normalize(std.path.join(parent_of(tsc), "../typescript")))
+    dirs.push(std.path.join(parent_of(tsc), "node_modules/typescript"))
+    for d in dirs { if is_there(std.path.join(d, "package.json")) { return .Some(d.clone()) } }
+    .None
+}
+
+/// TypeScript 7 has no `tsserver.js` any more and speaks the protocol itself.
+priv fn speaks_lsp(tsc: str, package: Option<str>, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if package is .Some(dir) { return !is_there(std.path.join(dir, "lib/tsserver.js")) }
+    let run = omp.code.run_program(tsc, ["--version"], cwd, std.sys.Env.vars(), 3_000)
+    let .Ok(at) = try run.out.find("Version ") else { return false }
+    let digits = ""
+    for i in at + 8..run.out.len() { if run.out.byte(i) >= '0' && run.out.byte(i) <= '9' { digits.push(run.out[i..i + 1]) } else { break } }
+    (std.num.parse_u64(digits) ?? 0) >= 7
+}
+
+/// Keeps exactly one TypeScript server, and tells the older one where its `tsserver.js` is.
+priv fn choose_typescript(mut servers: Vec<Server>, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(native) = named(servers, "typescript-native") else { return }
+    let package = typescript_package(native.program)
+    let gone = if speaks_lsp(native.program, package, cwd) { "typescript-language-server" } else { "typescript-native" }
+    servers = servers.filter { s => s.name != gone }
+    let .Some(dir) = package else { return }
+    for i in 0..servers.len() {
+        if servers[i].name != "typescript-language-server" { continue }
+        let own = field(servers[i].options, "tsserver")
+        if !(field(own, "fallbackPath") is .Null) { return }
+        servers[i].options = with_field(servers[i].options, "tsserver", with_field(own, "fallbackPath", text(std.path.join(dir, "lib/tsserver.js"))))
+    }
+}
+
+/// A copy of the object with one field set.
+pub fn with_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(v) { k, x => o.put(k, x.clone()) }
+    o.put(key, value.clone())
+    omp.core.Obj.done(move o)
+}
+
+pub fn named(servers: Vec<Server>, name: str) -> Option<Server> {
+    for s in servers { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// Whether the server wants the file, by its ending or its whole name, with or without the dot.
+pub fn Server.takes(s: Server, path: str) -> bool {
+    let ending = ending_of(path)
+    let bare = if ending.is_empty() { "" } else { ending[1..ending.len()].clone() }
+    let name = std.text.ascii_lower_str(name_of(path))
+    s.file_types.any { t =>
+        let low = std.text.ascii_lower_str(t)
+        let plain = if low.starts_with(".") { low[1..low.len()].clone() } else { low.clone() }
+        low == ending || low == name || plain == bare || plain == name
+    }
+}
+
+/// Puts the dormant servers of a file below `cwd` to use, its project's programs first.
+priv fn Table.wake(mut t: Table, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !is_inside(path, t.cwd) { return }
+    let awake: Vec<Server> = []
+    let dormant: Vec<Server> = []
+    let project = ""
+    for s in t.dormant {
+        let dir = if s.takes(path) { marker_dir(path, s.markers) } else { Option<str>.None }
+        let .Some(d) = dir else { dormant.push(s.clone()); continue }
+        if !t.woken_by.contains(path) { t.woken_by.push(path.clone()) }
+        let roots: Vec<str> = if !t.has_local_programs { [] } else if is_inside(d, t.cwd) { [d.clone(), t.cwd.clone()] } else { [t.cwd.clone(), d.clone()] }
+        match find_program(s.command, roots) {
+            .Some(p) => {
+                let found = s.clone()
+                found.program = p.clone()
+                awake.push(found)
+                if project.is_empty() { project = d.clone() }
+            },
+            .None => t.missing.push(s.clone()),
+        }
+    }
+    t.dormant = dormant
+    if awake.is_empty() { return }
+    choose_typescript(mut awake, project)
+    for s in awake { t.servers.push(s.clone()) }
+}
+
+/// A project outside `cwd`. Programs of its own folders never run.
+priv fn Table.look_at(t: Table, dir: str) -> Project needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let p = Project { dir: dir.clone(), servers: [], missing: [], considered: [] }
+    for s in t.candidates {
+        if !has_marker(dir, s.markers) { continue }
+        p.considered.push(s.name.clone())
+        match find_program(s.command, []) {
+            .Some(program) => { let found = s.clone(); found.program = program.clone(); p.servers.push(found) },
+            .None => p.missing.push(s.clone()),
+        }
+    }
+    choose_typescript(mut p.servers, dir)
+    p
+}
+
+/// For a file outside `cwd`: every candidate that takes it, with its project if a marker names one.
+priv fn Table.outside(mut t: Table, path: str) -> Vec<(Server, Option<Project>)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out: Vec<(Server, Option<Project>)> = []
+    if is_inside(path, t.cwd) { return out }
+    for s in t.candidates {
+        if !s.takes(path) { continue }
+        let .Some(dir) = marker_dir(path, s.markers) else { out.push((s.clone(), .None)); continue }
+        let known: Option<Project> = .None
+        for p in t.projects { if p.dir == dir && p.considered.contains(s.name) { known = .Some(p.clone()) } }
+        let project = match known { .Some(p) => p.clone(), .None => t.look_at(dir) }
+        if known is .None {
+            t.projects = t.projects.filter { p => p.dir != dir }
+            t.projects.push(project.clone())
+        }
+        out.push((s.clone(), .Some(project)))
+    }
+    out
+}
+
+/// The servers of a file, those that understand the language before those that only check style.
+pub fn Table.servers_for(mut t: Table, file: str) -> Vec<Server> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let path = std.path.normalize(std.path.join(t.cwd, file))
+    t.wake(path)
+    let found: Vec<Server> = []
+    for s in t.servers { if s.takes(path) { found.push(s.clone()) } }
+    for (s, project) in t.outside(path) {
+        let .Some(p) = project else { continue }
+        if named(p.servers, s.name) is .Some(own) { found = found.filter({ x => x.name != own.name }); found.push(own.clone()) }
+    }
+    let out = found.filter { s => !s.is_linter }
+    for s in found { if s.is_linter { out.push(s.clone()) } }
+    out
+}
+
+/// Why no server takes the file.
+pub fn Table.explain_none(mut t: Table, file: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let path = std.path.normalize(std.path.join(t.cwd, file))
+    let ending = match ending_of(path) { "" => name_of(path), _ => shown_ending(path) }
+    let why: Vec<str> = []
+    for s in t.missing { if s.takes(path) { why.push("${s.name}: `${s.command}` not found on PATH") } }
+    if is_inside(path, t.cwd) { for s in t.dormant { if s.takes(path) { why.push(s.lacks_marker()) } } }
+    for (s, project) in t.outside(path) {
+        match project {
+            .None => why.push(s.lacks_marker()),
+            .Some(p) => if named(p.missing, s.name) is .Some(_) { why.push("${s.name}: `${s.command}` not found on PATH") },
+        }
+    }
+    if why.is_empty() { return "No language server handles $ending files" }
+    "No language server for $ending:\n  ${std.text.join(why, "\n  ")}"
+}
+
+/// The ending as the file name spells it.
+pub fn shown_ending(path: str) -> str {
+    let name = name_of(path)
+    name[name.len() - ending_of(path).len()..name.len()].clone()
+}
+
+priv fn Server.lacks_marker(s: Server) -> str { "${s.name}: no ${std.text.join(s.markers, ", ")} in the file's directory or its parents" }
+
+/// Reads everything anew and finds the same nested and outside projects again.
+pub fn Table.reload(t: Table, policy: Policy) -> Table needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let fresh = load_table(t.cwd, policy)
+    for path in t.woken_by { fresh.wake(path) }
+    for p in t.projects { fresh.projects.push(fresh.look_at(p.dir)) }
+    fresh
+}
+
+/// Every server of the table, those of outside projects too.
+pub fn Table.all(t: Table) -> Vec<Server> {
+    let out = t.servers.clone()
+    for p in t.projects { for s in p.servers { out.push(s.clone()) } }
+    out
+}
