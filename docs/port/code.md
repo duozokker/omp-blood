@@ -354,8 +354,8 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-247 (P3) Tool result texts: "Security plan <id> is ready. Fingerprint: <fp>. Start it with action=start and plan_id=<id>.", "Security scan <id> started as <op>.", "Security scan <id>: <phase>; N finding(s).", "Cancellation requested for <op>." / "No running operation <op>.", "Finding <id> validation is now <status>.". packages/coding-agent/src/tools/security-scan.ts:154, packages/coding-agent/src/prompts/tools/security-scan.md
 - [ ] CODE-248 (P3) `/security <plan|scan|status|cancel|scans|cloud|show|import|export|validate|compare|disposition>` with that usage line; errors print "Security: <error>". packages/coding-agent/src/slash-commands/helpers/security.ts:407, packages/coding-agent/src/slash-commands/builtin-modes.ts:320
 - [ ] CODE-249 (P3) plan/scan flags `--path` (narrows to scoped_path), `--exclude`, `--working-tree`, `--diff <base> [head]`, `--knowledge-base`, `--output`, `--archive-existing`, `--credential <id>`; "Unknown security plan option: X", "Invalid credential id: X". packages/coding-agent/src/slash-commands/helpers/security.ts:71
-- [ ] CODE-250 (P3) import takes SARIF or a Codex Security bundle; export needs `<scan-id> --output <path> [--format bundle|sarif|report]` ("has no SARIF result", "has no report", "Exported security scan <id> to <path>."). packages/coding-agent/src/slash-commands/helpers/security.ts:155
-- [ ] CODE-251 (P3) disposition sets open, false_positive, accepted_risk, fixed or wont_fix with rationale; validate takes a finding URI or `<scan-id> <finding-id>`. packages/coding-agent/src/slash-commands/helpers/security.ts:317, packages/coding-agent/src/security/contracts/types.ts:1
+- [x] CODE-250 (P3) import takes SARIF or a Codex Security bundle; export needs `<scan-id> --output <path> [--format bundle|sarif|report]` ("has no SARIF result", "has no report", "Exported security scan <id> to <path>."). packages/coding-agent/src/slash-commands/helpers/security.ts:155
+- [x] CODE-251 (P3) disposition sets open, false_positive, accepted_risk, fixed or wont_fix with rationale; validate takes a finding URI or `<scan-id> <finding-id>`. packages/coding-agent/src/slash-commands/helpers/security.ts:317, packages/coding-agent/src/security/contracts/types.ts:1
 
 ### security: preflight, execution, store
 
@@ -373,7 +373,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 
 ### security: interchange and cloud
 
-- [ ] CODE-263 (P3) SARIF 2.1.0 import ("Expected SARIF 2.1.0 input") rejects URIs outside the repository, unknown URI bases, symlink escapes; export writes SARIF 2.1.0. packages/coding-agent/src/security/importers/sarif.ts:224, packages/coding-agent/src/security/sarif.ts:24
+- [x] CODE-263 (P3) SARIF 2.1.0 import ("Expected SARIF 2.1.0 input") rejects URIs outside the repository, unknown URI bases, symlink escapes; export writes SARIF 2.1.0. packages/coding-agent/src/security/importers/sarif.ts:224, packages/coding-agent/src/security/sarif.ts:24
 - [ ] CODE-264 (P3) Codex Security bundle import checks manifest, findings and coverage documentType/schemaVersion 1.0 and matching scan ids. packages/coding-agent/src/security/importers/codex-security.ts:193
 - [ ] CODE-265 (P3) compare matches findings by fingerprint, then rule+location, then taxonomy+location into unchanged/new/resolved; needs a completed after-scan ("Security lineage comparison requires a completed after-scan; …"). packages/coding-agent/src/security/comparison.ts:218
 - [ ] CODE-266 (P3) Codex Security cloud (`https://chatgpt.com/backend-api/aardvark`, openai-codex ChatGPT OAuth, one refresh retry on 401): scans, start (repo id, url, environment; lookback default 30 or "all"), status, pull findings into a local scan; must match origin remote; "Codex Security cloud request failed (N) at <path>". packages/coding-agent/src/security/cloud.ts:31, packages/coding-agent/src/slash-commands/helpers/security.ts:251
@@ -381,8 +381,8 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 
 ### cleanse: command and checkers
 
-- [ ] CODE-268 (P2) `omp cleanse [request]`: `-n/--agents` (32), `-m/--model` (@smol), `-t/--tests`, `-a/--all`; "--agents must be a positive integer". packages/coding-agent/src/commands/cleanse.ts:7
-- [ ] CODE-269 (P2) Without a request on a TTY a picker "Select what to cleanse:" offers all checkers, each one, or "Describe what to fix…"; cancel prints "Cleanse cancelled." (exit 130). Without a TTY all run. packages/coding-agent/src/cleanse/picker.ts:1, packages/coding-agent/src/cleanse/index.ts:100
+- [x] CODE-268 (P2) `omp cleanse [request]`: `-n/--agents` (32), `-m/--model` (@smol), `-t/--tests`, `-a/--all`; "--agents must be a positive integer". packages/coding-agent/src/commands/cleanse.ts:7
+- [x] CODE-269 (P2) Without a request on a TTY a picker "Select what to cleanse:" offers all checkers, each one, or "Describe what to fix…"; cancel prints "Cleanse cancelled." (exit 130). Without a TTY all run. packages/coding-agent/src/cleanse/picker.ts:1, packages/coding-agent/src/cleanse/index.ts:100
 - [x] CODE-270 (P2) No checker: "No supported checker with an available executable was found." (TTY may ask a request), exit 1; skipped ones print "- <label>: skipped (<reason>)" (executable not found, empty command, cwd escapes project). packages/coding-agent/src/cleanse/index.ts:115
 - [x] CODE-271 (P2) Files come from git tracked+untracked (else a glob) minus ignored dirs (.git, build, dist, coverage, .venv, bazel-*, …); only topmost marker roots are used. packages/coding-agent/src/cleanse/checkers.ts:8, packages/coding-agent/src/cleanse/checkers.ts:280
 - [x] CODE-272 (P2) Binaries resolve from node_modules/.bin, .venv, venv, vendor/bin up to the project root, then PATH. packages/coding-agent/src/cleanse/checkers.ts:349
