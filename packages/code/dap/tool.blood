@@ -1,0 +1,319 @@
+/// The `debug` tool: runs a program under a debugger and looks into it.
+///
+/// `specs`, `risk` and `call` are for `app/`, which also provides `Desks.Live` once for the program and runs `tend` beside it.
+namespace omp.code.dap
+
+priv const MIN_S: u64 = 5
+priv const MAX_S: u64 = 300
+priv const DEFAULT_S: u64 = 30
+
+pub fn specs() -> Vec<omp.core.ToolSpec> needs { omp.core.Settings } {
+    if !omp.core.setting_flag("debug.enabled", true) { return [] }
+    let fields = omp.core.Obj.new()
+    fields.put("action", omp.code.lsp.object([("type", omp.code.lsp.text("string")), ("enum", omp.core.list(omp.core.texts(ACTIONS.to_vec())))]))
+    for (name, kind, about) in FIELDS {
+        let parts: Vec<(str, std.json.Value)> = match kind {
+            "string[]" => [("type", omp.code.lsp.text("array")), ("items", omp.code.lsp.object([("type", omp.code.lsp.text("string"))]))],
+            "access" => [("type", omp.code.lsp.text("string")), ("enum", omp.core.list(omp.core.texts(["read", "write", "readWrite"])))],
+            "object" => [("type", omp.code.lsp.text("object")), ("properties", omp.code.lsp.empty_object()), ("additionalProperties", .Bool(true))],
+            _ => [("type", omp.code.lsp.text(kind))],
+        }
+        if !about.is_empty() { parts.push(("description", omp.code.lsp.text(about))) }
+        fields.put(name, omp.code.lsp.object(parts))
+    }
+    let schema = omp.code.lsp.object([("type", omp.code.lsp.text("object")), ("properties", omp.core.Obj.done(move fields)), ("required", omp.core.list(omp.core.texts(["action"]))), ("additionalProperties", .Bool(false))])
+    [omp.core.ToolSpec { name: "debug", label: "Debug", description: "${PROMPT.trim()}\n\n$EXAMPLES", parameters: schema, strict: true, discoverable: true }]
+}
+
+/// Looking at the program is reading; whatever makes it or the adapter do something is running code.
+pub fn risk(args: std.json.Value) -> omp.core.Risk {
+    let action = omp.core.text_at(args, "action")
+    let lines: Vec<str> = ["Action: ${action ?? "(missing)"}"]
+    let program = omp.core.text_or(args, "program", "")
+    if !program.is_empty() { lines.push("Program: ${omp.core.clip(program, 2000)}") }
+    let is_reading = match std.text.ascii_lower_str(action ?? "") {
+        "output" | "threads" | "stack_trace" | "scopes" | "variables" | "disassemble" | "read_memory" | "loaded_sources" | "modules" | "sessions" => true,
+        _ => false,
+    }
+    omp.core.Risk { tier: if is_reading { .Read } else { .Exec }, lines }
+}
+
+pub fn seconds_of(args: std.json.Value) -> u64 needs { omp.core.Settings } {
+    let asked = match omp.code.lsp.field(args, "timeout").as_f64() { .Some(n) => std.num.max(n, 0.0).to_u64(), .None => DEFAULT_S }
+    let cap = omp.core.setting_uint("tools.maxTimeout", 0)
+    std.num.max(MIN_S, std.num.min(MAX_S, if cap > 0 { std.num.min(asked, cap) } else { asked }))
+}
+
+/// One call, read and bounded.
+priv struct Call { action: str, args: std.json.Value, cwd: str, until: u64 }
+
+/// What a call says, whose session it was about, and what the details have besides.
+priv struct Reply { words: str, session: str = "", last: std.json.Value = .Null, more: Vec<(str, std.json.Value)> = [] }
+
+/// Runs one call.
+pub fn call(args: std.json.Value, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front, omp.core.Settings }
+{
+    let c = Call { action: omp.core.text_or(args, "action", ""), args: args.clone(), cwd: std.path.normalize(ctx.cwd), until: omp.code.now_ms() + seconds_of(args) * 1000 }
+    turn()
+    match (try c.run()) {
+        .Err(f) => omp.core.ToolResult.error(f.message),
+        .Ok(r) => {
+            let o = omp.core.Obj.new()
+            o.text("action", c.action)
+            o.flag("success", true)
+            let now = r.last.clone()
+            if !r.session.is_empty() { let _ = with_session(r.session) { mut s => now = s.summary() } }
+            if !(now is .Null) { o.put("snapshot", now) }
+            for (k, v) in r.more { if !(v is .Null) { o.put(k, v.clone()) } }
+            omp.core.ToolResult { content: [omp.core.Block.text(r.words)], details: .Some(omp.core.Obj.done(move o)), is_error: false }
+        },
+    }
+}
+
+priv fn Call.text(c: Call, key: str) -> str { omp.core.text_or(c.args, key, "") }
+priv fn Call.value(c: Call, key: str) -> std.json.Value { omp.code.lsp.field(c.args, key) }
+
+/// A text that this action cannot do without.
+priv fn Call.need(c: Call, key: str) -> str fails { Fault } {
+    let s = c.text(key)
+    if s.is_empty() { fail fault("$key is required for ${c.action}") }
+    s
+}
+
+/// The caller's arguments that are there, under the protocol's names.
+priv fn Call.fields(c: Call, names: Vec<(str, str)>) -> std.json.Value { picked_fields(c.args, names) }
+
+priv fn require(capability: str, what: str) needs { Desks, std.sys.Clock } fails { Fault } {
+    let (id, can) = (attention()?, false)
+    let _ = with_session(id) { mut s => can = omp.core.flag_at(s.capabilities, capability) == .Some(true) }
+    if !can { fail fault("Current adapter does not support $what") }
+}
+
+/// Asks the session with the attention.
+priv fn Call.look(c: Call, command: str, args: std.json.Value) -> (str, std.json.Value)
+    needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let id = attention()?
+    let v = ask_ready(id, command, args, c.until)?
+    (id, v)
+}
+
+priv fn summary_of(id: str) -> std.json.Value needs { Desks } { let v: std.json.Value = .Null; let _ = with_session(id) { mut s => v = s.summary() }; v }
+
+priv fn Call.run(c: Call) -> Reply
+    needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    match c.action {
+        "launch" => c.launch()?,
+        "attach" => c.attach()?,
+        "set_breakpoint" | "remove_breakpoint" | "set_instruction_breakpoint" | "remove_instruction_breakpoint" | "set_data_breakpoint" | "remove_data_breakpoint" => c.mark()?,
+        "data_breakpoint_info" => {
+            require("supportsDataBreakpoints", "data breakpoints")?
+            let args = merged(omp.code.lsp.object([("name", omp.code.lsp.text(c.need("name")?))]), c.fields([("scope_id", "variablesReference"), ("variable_ref", "variablesReference"), ("frame_id", "frameId")]))
+            let (id, v) = c.look("dataBreakpointInfo", args)?
+            Reply { words: show_data_info(v), session: id, more: [("dataBreakpointInfo", v)] }
+        },
+        "continue" => c.go_on("continue", "Continue")?,
+        "step_over" => c.go_on("next", "Step over")?,
+        "step_in" => c.go_on("stepIn", "Step in")?,
+        "step_out" => c.go_on("stepOut", "Step out")?,
+        "pause" => { let id = halt(c.until)?; Reply { words: "${show_session(summary_of(id))}\nProgram paused.", session: id } },
+        "evaluate" => {
+            let words = c.need("expression")?
+            let id = attention()?
+            let frame = c.value("frame_id")
+            if frame is .Null { let _ = with_session(id) { mut s => frame = omp.code.lsp.field(s.stop, "frameId") } }
+            let args = omp.code.lsp.object([("expression", omp.code.lsp.text(words)), ("context", omp.code.lsp.text(omp.core.text_or(c.args, "context", "repl")))])
+            let v = ask_ready(id, "evaluate", with_set(args, "frameId", frame), c.until)?
+            Reply { words: show_evaluation(v), session: id, more: [("evaluation", v)] }
+        },
+        "stack_trace" => { let (id, list) = frames(c.value("levels"), c.until)?; Reply { words: show_frames(list), session: id, more: [("stackFrames", omp.core.list(list))] } },
+        "threads" => { let (id, list) = threads(c.until)?; Reply { words: show_threads(list), session: id, more: [("threads", omp.core.list(list))] } },
+        "scopes" => {
+            let id = attention()?
+            let frame = c.value("frame_id")
+            if frame is .Null { let _ = with_session(id) { mut s => frame = omp.code.lsp.field(s.stop, "frameId") } }
+            if frame is .Null { fail fault("No active stack frame. Run stack_trace first or supply frame_id.") }
+            let list = omp.core.items_at(ask_ready(id, "scopes", omp.code.lsp.object([("frameId", frame)]), c.until)?, "scopes")
+            Reply { words: show_scopes(list), session: id, more: [("scopes", omp.core.list(list))] }
+        },
+        "variables" => {
+            let args = c.fields([("scope_id", "variablesReference"), ("variable_ref", "variablesReference")])
+            if omp.core.at(args, "variablesReference") is .None { fail fault("variables requires variable_ref or scope_id") }
+            c.list("variables", args, "variables", "variables", { l => show_variables(l) })?
+        },
+        "disassemble" | "read_memory" | "write_memory" => c.memory()?,
+        "modules" => {
+            require("supportsModulesRequest", "module introspection")?
+            c.list("modules", c.fields([("start_module", "startModule"), ("module_count", "moduleCount")]), "modules", "modules", { l => show_modules(l) })?
+        },
+        "loaded_sources" => {
+            require("supportsLoadedSourcesRequest", "loaded sources")?
+            c.list("loadedSources", omp.code.lsp.empty_object(), "sources", "sources", { l => show_sources(l) })?
+        },
+        "custom_request" => {
+            let command = c.need("command")?
+            let (id, v) = c.look(command, c.value("arguments"))?
+            Reply { words: "$command response:\n${std.json.encode_pretty(v)}", session: id, more: [("customBody", v)] }
+        },
+        "output" => {
+            let (id, words) = (attention()?, "")
+            let _ = with_session(id) { mut s => words = s.output.clone() }
+            Reply { words: if words.is_empty() { "(no output captured)" } else { words.clone() }, session: id, more: [("output", omp.code.lsp.text(words))] }
+        },
+        "terminate" => match terminate(c.until) {
+            .Some(last) => Reply { words: "${show_session(last)}\nDebug session terminated.", last },
+            .None => Reply { words: "No debug session to terminate." },
+        },
+        "sessions" => {
+            let list: Vec<std.json.Value> = []
+            Desks.with { mut d => for i in 0..d.sessions.len() { list.push(d.sessions[i].summary()) } }
+            Reply { words: show_sessions(list), more: [("sessions", omp.core.list(list))] }
+        },
+        _ => fail fault("Unsupported debug action: ${c.action}"),
+    }
+}
+
+/// A request whose answer is a list.
+priv fn Call.list(c: Call, command: str, args: std.json.Value, from: str, to: str, show: |Vec<std.json.Value>| -> str) -> Reply
+    needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let (id, v) = c.look(command, args)?
+    let list = omp.core.items_at(v, from)
+    Reply { words: show(list), session: id, more: [(to.clone(), omp.core.list(list))] }
+}
+
+priv fn Call.go_on(c: Call, command: str, verb: str) -> Reply needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    let id = step(command, c.until)?
+    let s = summary_of(id)
+    let state = match omp.core.text_or(s, "status", "") { "stopped" => "stopped", "terminated" => "terminated", _ => "running" }
+    Reply { words: show_outcome(s, verb), last: s, more: [("state", omp.code.lsp.text(state)), ("timedOut", .Bool(false))] }
+}
+
+priv fn Call.mark(c: Call) -> Reply needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    let m = Mark { condition: omp.core.text_at(c.args, "condition"), hits: omp.core.text_at(c.args, "hit_condition") }
+    let (g, name): (Group, str) = match c.action {
+        "set_instruction_breakpoint" | "remove_instruction_breakpoint" => {
+            require("supportsInstructionBreakpoints", "instruction breakpoints")?
+            m.key = c.need("instruction_reference")?
+            m.offset = c.value("offset")
+            (.Instruction, "instructionBreakpoints")
+        },
+        "set_data_breakpoint" | "remove_data_breakpoint" => {
+            require("supportsDataBreakpoints", "data breakpoints")?
+            m.key = c.need("data_id")?
+            m.access = omp.core.text_at(c.args, "access_type")
+            (.Data, "dataBreakpoints")
+        },
+        _ => {
+            m.hits = .None
+            m.key = c.text("function")
+            if !m.key.is_empty() { (.Function, "functionBreakpoints") } else {
+                m.line = c.value("line")
+                if c.text("file").is_empty() || m.line is .Null { fail fault("${c.action} requires file+line or function") }
+                (.Source(omp.files.absolute(c.text("file"), c.cwd)), "breakpoints")
+            }
+        },
+    }
+    let (id, list) = if c.action.starts_with("set_") { set_mark(g, m, c.until)? } else { remove_mark(g, m, c.until)? }
+    let shown: Vec<std.json.Value> = []
+    for x in list { shown.push(x.to_json(g)) }
+    Reply { words: show_marks(g, list), session: id, more: [(name, omp.core.list(shown))] }
+}
+
+priv fn Call.memory(c: Call) -> Reply needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    if c.action == "disassemble" {
+        require("supportsDisassembleRequest", "disassembly")?
+        if c.value("instruction_count") is .Null { fail fault("instruction_count is required for disassemble") }
+        let place = c.text("memory_reference")
+        if place.is_empty() { let _ = with_session(attention()?) { mut s => place = omp.core.text_or(s.stop, "instructionPointerReference", "") } }
+        if place.is_empty() { fail fault("disassemble requires memory_reference unless the current stop location has an instruction pointer reference") }
+        let args = merged(omp.code.lsp.object([("memoryReference", omp.code.lsp.text(place))]), c.fields([
+            ("instruction_count", "instructionCount"), ("offset", "offset"), ("instruction_offset", "instructionOffset"), ("resolve_symbols", "resolveSymbols"),
+        ]))
+        return c.list("disassemble", args, "instructions", "disassembly", { l => show_instructions(l) })?
+    }
+    let is_read = c.action == "read_memory"
+    if is_read { require("supportsReadMemoryRequest", "memory reads")? } else { require("supportsWriteMemoryRequest", "memory writes")? }
+    let place = c.need("memory_reference")?
+    let whole = omp.code.lsp.object([("memoryReference", omp.code.lsp.text(place))])
+    if is_read {
+        if c.value("count") is .Null { fail fault("count is required for read_memory") }
+        let (id, v) = c.look("readMemory", merged(whole, c.fields([("count", "count"), ("offset", "offset")])))?
+        let (address, rest) = (omp.core.text_or(v, "address", place), omp.code.lsp.field(v, "unreadableBytes"))
+        return Reply { words: show_memory(address, omp.core.text_or(v, "data", ""), rest), session: id, more: [("memoryAddress", omp.code.lsp.text(address)), ("memoryData", omp.code.lsp.field(v, "data")), ("unreadableBytes", rest)] }
+    }
+    let _ = c.need("data")?
+    let (id, v) = c.look("writeMemory", merged(whole, c.fields([("data", "data"), ("offset", "offset"), ("allow_partial", "allowPartial")])))?
+    Reply { words: "Memory write completed.${number_line(v, "bytesWritten", "Bytes written")}${number_line(v, "offset", "Offset")}", session: id, more: [("bytesWritten", omp.code.lsp.field(v, "bytesWritten"))] }
+}
+
+priv fn number_line(v: std.json.Value, key: str, title: str) -> str { if omp.core.at(v, key) is .Some(_) { "\n$title: ${js(v, key)}" } else { "" } }
+
+priv fn Call.launch(c: Call) -> Reply
+    needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let named = c.need("program")?
+    let cwd = if c.text("cwd").is_empty() { c.cwd.clone() } else { omp.files.absolute(c.text("cwd"), c.cwd) }
+    let program = omp.files.absolute(named, cwd)
+    let target: Target = match (try omp.files.info_at(program)) {
+        .Ok(s) => if s.kind == .Dir { .Folder } else { .File },
+        .Err(e) => if e.kind == .NotFound { .Missing } else { fail fault(omp.files.os_words(e.kind, "stat", program)) },
+    }
+    let list = adapters(cwd)
+    let a = match choose(list, program, cwd, omp.core.text_at(c.args, "adapter"), target) {
+        .Ready(a) => a,
+        .Unavailable(a) => fail fault(why_not(a.name, a.command, list, cwd)),
+        .Nothing => fail fault("No debugger adapter available. Installed adapters: ${installed(list, cwd)}"),
+    }
+    if target == .Folder && !a.takes_folders {
+        fail fault("launch program resolves to a directory: ${omp.files.display_path(program, cwd, true)}. Pass an executable file path or choose an adapter that supports package directories.")
+    }
+    let args = a.launch.clone()
+    if a.name == "dlv" && target != .Missing || a.name == "dlv" && program.lower().ends_with(".go") {
+        args = omp.code.lsp.with_field(args, "mode", omp.code.lsp.text(if target == .Folder || program.lower().ends_with(".go") { "debug" } else { "exec" }))
+    }
+    args = merged(args, omp.code.lsp.object([("program", omp.code.lsp.text(program)), ("cwd", omp.code.lsp.text(cwd))]))
+    let id = start(Start { adapter: a.clone(), cwd, program: .Some(program), how: "launch", args: with_set(args, "args", c.value("args")) }, c.until)?
+    Reply { words: show_session(summary_of(id)), session: id, more: [("adapter", omp.code.lsp.text(a.name))] }
+}
+
+priv fn Call.attach(c: Call) -> Reply
+    needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let name: Option<str> = if c.text("adapter").is_empty() { .None } else { .Some(c.text("adapter")) }
+    if c.value("pid") is .Null && c.value("port") is .Null && name is .None { fail fault("attach requires pid or port") }
+    let cwd = if c.text("cwd").is_empty() { c.cwd.clone() } else { omp.files.absolute(c.text("cwd"), c.cwd) }
+    let list = adapters(cwd)
+    let .Some(a) = choose_for_attach(list, cwd, name, omp.core.uint_at(c.args, "pid"), omp.core.uint_at(c.args, "port"), c.text("host")) else {
+        if name is .Some(n) { fail fault(why_not(n, match list.find({ x => x.name == n }) { .Some(x) => x.command, .None => n }, list, cwd)) }
+        fail fault("No debugger adapter available. Installed adapters: ${installed(list, cwd)}")
+    }
+    let args = merged(omp.code.lsp.with_field(a.attach, "cwd", omp.code.lsp.text(cwd)), c.fields([("pid", "pid"), ("pid", "processId"), ("port", "port")]))
+    if !c.text("host").is_empty() { args = omp.code.lsp.with_field(args, "host", omp.code.lsp.text(c.text("host"))) }
+    let id = start(Start { adapter: a.clone(), cwd, how: "attach", args, is_attached: omp.core.flag_at(a.attach, "skipAttachRequest") == .Some(true) }, c.until)?
+    Reply { words: show_session(summary_of(id)), session: id, more: [("adapter", omp.code.lsp.text(a.name))] }
+}
+
+priv fn installed(list: Vec<Adapter>, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let names = available(list, cwd).map({ a => a.name.clone() })
+    omp.util.truncate_to_width(omp.util.replace_tabs(if names.is_empty() { "none" } else { std.text.join(names, ", ") }), 100)
+}
+
+/// Why an adapter that was asked for, or would fit, cannot be used, and what helps.
+priv fn why_not(name: str, command: str, list: Vec<Adapter>, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let shown = omp.util.truncate_to_width(omp.util.replace_tabs(name), 40)
+    if command != (if name == "debugpy" { "python" } else { name }) {
+        let home = omp.core.user_home()
+        let short = if command.starts_with("$home/") { "~${command[home.len()..command.len()]}" } else { command.clone() }
+        return "adapter '$shown' is not available: configured command '${omp.util.truncate_to_width(omp.util.replace_tabs(short), 80)}' did not resolve. Check the DAP adapter config for this workspace."
+    }
+    match name {
+        "debugpy" => "adapter 'debugpy' is not available: python not found in PATH",
+        "dlv" => "adapter 'dlv' is not available: install with 'go install github.com/go-delve/delve/cmd/dlv@latest'",
+        "rdbg" => "adapter 'rdbg' is not available: install with 'gem install debug'",
+        "js-debug-adapter" => "adapter 'js-debug-adapter' is not available: download it from https://github.com/microsoft/vscode-js-debug",
+        _ => "adapter '$shown' is not available. Installed adapters: ${installed(list, cwd)}",
+    }
+}

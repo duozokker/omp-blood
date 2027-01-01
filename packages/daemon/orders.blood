@@ -1,0 +1,556 @@
+/// What clients ask of units. What can be answered at once is; the rest becomes a [[Task]] that the loop looks at again
+/// every turn, until it is done or too late.
+namespace omp.daemon
+
+/// Asks for a unit: the one that runs under this name, or a new one.
+pub struct Order {
+    pub kind: str = "proc"
+    pub scope: Scope
+    pub key: str
+    pub label: str = ""
+    pub program: Option<Program> = .None
+    /// A process that runs already, to be watched instead of starting one.
+    pub adopt: Option<u64> = .None
+    /// What differs from the usual policy, as its JSON has it.
+    pub policy: std.json.Value = .Null
+    /// Who wants to hear how it ends.
+    pub owner: str = ""
+    /// Ends the one that runs and starts anew.
+    pub replace: bool = false
+    /// Answer only when it is ready.
+    pub waits: bool = true
+    /// Hold it until the connection ends.
+    pub lease: bool = true
+}
+
+pub fn Order.to_json(o: Order) -> std.json.Value {
+    let out = omp.core.Obj.new()
+    out.text("kind", o.kind)
+    out.put("scope", o.scope.to_json())
+    out.text("key", o.key)
+    if !o.label.is_empty() { out.text("label", o.label) }
+    if o.program is .Some(p) { out.put("proc", p.to_json()) }
+    if o.adopt is .Some(pid) { out.uint("adopt", pid) }
+    if !(o.policy is .Null) { out.put("policy", o.policy.clone()) }
+    if !o.owner.is_empty() { out.text("owner", o.owner) }
+    if o.replace { out.flag("replace", true) }
+    if !o.waits { out.flag("awaitReady", false) }
+    if !o.lease { out.flag("lease", false) }
+    omp.core.Obj.done(move out)
+}
+
+priv fn Order.from_json(v: std.json.Value) -> Option<Order> {
+    .Some(Order {
+        kind: omp.core.text_at(v, "kind")?, scope: Scope.from_json(omp.core.at(v, "scope")?)?, key: omp.core.text_at(v, "key")?, label: omp.core.text_or(v, "label", "")
+        program: Program.from_json(omp.core.at(v, "proc") ?? .Null), adopt: omp.core.uint_at(v, "adopt"), policy: omp.core.at(v, "policy") ?? .Null
+        owner: omp.core.text_or(v, "owner", ""), replace: omp.core.flag_at(v, "replace") ?? false, waits: omp.core.flag_at(v, "awaitReady") ?? true, lease: omp.core.flag_at(v, "lease") ?? true
+    })
+}
+
+/// What a request waits for.
+pub enum Aim {
+    Open { order: Order },
+    Ready { unit: str, lease: str, created: bool },
+    Stop { unit: str },
+    Restart { unit: str },
+    Wait { unit: str, generation: str, ready: bool, pattern: Option<regex.Matcher> },
+    Logs { unit: str, request: std.json.Value, cursor: u64 },
+}
+
+pub struct Task {
+    /// 0 when the one who asked is gone.
+    conn: u64
+    id: str
+    aim: Aim
+    until: u64
+}
+
+/// The answer to a request, or what it waits for.
+pub enum Reply { Now { value: std.json.Value }, Later { aim: Aim, ms: u64 } }
+
+/// No limit of its own: what is waited for ends in any case.
+const LONG_MS: u64 = 3_600_000
+
+priv fn refuse(message: str) fails { DaemonError } { fail DaemonError { message: message.clone() } }
+
+priv fn empty() -> std.json.Value { omp.core.Obj.done(omp.core.Obj.new()) }
+
+pub fn Table.card_answer(t: Table, i: u64) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.put("unit", t.units[i].card.to_json())
+    omp.core.Obj.done(move o)
+}
+
+pub fn Table.assert_live(t: Table, i: u64) fails { DaemonError } {
+    let c = t.units[i].card
+    if c.state.is_over() || c.state == .Stopping { refuse("Unit ${c.key} is ${c.state.name()}")? }
+}
+
+/// Starts to answer a request about units. `op` is known to be one of them.
+pub fn Table.ask(mut t: Table, conn: u64, op: str, v: std.json.Value, now: u64) -> Reply
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, pty.PtySys, std.os.Libc } fails { DaemonError }
+{
+    match op {
+        "list" => return .Now { value: t.list(omp.core.text_or(v, "kind", ""), Scope.from_json(omp.core.at(v, "scope") ?? .Null)) },
+        "open" => {
+            let .Some(order) = Order.from_json(v) else { fail DaemonError { message: "Malformed daemon request" } }
+            check_order(order)?
+            return .Later { aim: .Open { order }, ms: LONG_MS }
+        },
+        "release" => {
+            let lease = omp.core.text_or(v, "lease", "")
+            t.unlease(now, 0, { id, by => id == lease && by == conn })
+            return .Now { value: empty() }
+        },
+        "register" => return .Now { value: t.register(conn, v, now)? },
+        "unregister" => return .Now { value: t.unregister(conn, omp.core.at(v, "unit") ?? .Null)? },
+        "subscribe" => {
+            t.subscribe(conn, v, now)
+            return .Now { value: empty() }
+        },
+        "call" => refuse("Daemon module ${omp.core.text_or(v, "module", "")} has no calls")?,
+        _ => {},
+    }
+    let i = t.look_up(omp.core.at(v, "unit") ?? .Null)?
+    t.refresh(i, now)
+    let id = t.units[i].card.id.clone()
+    let key = t.units[i].card.key.clone()
+    let wait_ms = omp.core.uint_at(v, "timeoutMs") ?? 0
+    match op {
+        "describe" => {
+            let o = omp.core.Obj.new()
+            o.put("unit", t.units[i].card.to_json())
+            if t.units[i].program is .Some(p) { o.put("proc", p.to_json()) }
+            .Now { value: omp.core.Obj.done(move o) }
+        },
+        "stop" => {
+            let generation = omp.core.text_or(v, "generation", "")
+            if !generation.is_empty() && generation != t.units[i].card.generation { return .Now { value: t.card_answer(i) } }
+            if t.units[i].lister != 0 {
+                let answer = t.card_answer(i)
+                t.drop_unit(i)
+                return .Now { value: answer }
+            }
+            t.assert_may_end(i)?
+            t.stop(i, wait_ms, "stopped", now)
+            .Later { aim: .Stop { unit: id }, ms: LONG_MS }
+        },
+        "detach" => {
+            if !t.units[i].card.adopted { refuse("Unit $key is not an adopted process")? }
+            if t.units[i].card.state == .Stopping { refuse("Unit $key is already stopping")? }
+            t.units[i].pending = []
+            let answer = t.card_answer(i)
+            t.drop_unit(i)
+            .Now { value: answer }
+        },
+        "restart" => {
+            if t.units[i].lister != 0 { refuse("Unit $key cannot be restarted")? }
+            if t.units[i].program is .None { refuse("Service $key was adopted and has no command to restart")? }
+            t.assert_may_end(i)?
+            t.stop(i, 2_000, "restarting", now)
+            .Later { aim: .Restart { unit: id }, ms: LONG_MS }
+        },
+        "mode" => t.set_mode(i, omp.core.text_or(v, "mode", ""), now)?,
+        "logs" => {
+            let cursor = omp.core.uint_at(v, "cursor") ?? t.units[i].card.output_bytes
+            let pattern = omp.core.text_or(v, "grep", "")
+            if !pattern.is_empty() && plain_pattern(pattern) is .Err(why) { refuse("Invalid log regex: $why")? }
+            .Later { aim: .Logs { unit: id, request: v.clone(), cursor }, ms: wait_ms }
+        },
+        "wait" => {
+            let text = omp.core.text_or(v, "pattern", "")
+            let pattern: Option<regex.Matcher> = .None
+            if !text.is_empty() {
+                match pattern_of(text) { .Ok(m) => pattern = .Some(m), .Err(why) => refuse("Invalid wait regex: $why")? }
+            }
+            .Later { aim: .Wait { unit: id, generation: t.units[i].card.generation.clone(), ready: omp.core.text_or(v, "for", "") != "exit", pattern }, ms: wait_ms }
+        },
+        "send" => {
+            t.send(i, omp.core.text_at(v, "data"), omp.core.text_or(v, "signal", ""))?
+            .Now { value: t.card_answer(i) }
+        },
+        _ => fail DaemonError { message: "Unknown daemon operation $op" },
+    }
+}
+
+priv fn plain_pattern(pattern: str) -> Result<regex.Matcher, str> {
+    match (try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })) { .Ok(m) => .Ok(m), .Err(e) => .Err(e.why.clone()) }
+}
+
+pub fn Table.list(t: Table, kind: str, scope: Option<Scope>) -> std.json.Value {
+    let some = t.units.map({ u => u.card.clone() }).filter({ c => (kind.is_empty() || c.kind == kind) && (match scope { .Some(s) => s.key() == c.scope.key(), .None => true }) })
+    let o = omp.core.Obj.new()
+    o.list("units", in_order(some).map({ c => c.to_json() }))
+    omp.core.Obj.done(move o)
+}
+
+/// Those that run first, the oldest at the top, then the others, the last one that ended at the top.
+pub fn in_order(cards: Vec<Card>) -> Vec<Card> {
+    let live = cards.filter({ c => !c.state.is_over() })
+    live.sort_by({ a, b => a.created_ms.cmp(b.created_ms) })
+    let over = cards.filter({ c => c.state.is_over() })
+    over.sort_by({ a, b => (b.exited_ms ?? b.created_ms).cmp(a.exited_ms ?? a.created_ms) })
+    live.append_cloned(over)
+    live
+}
+
+// Opening.
+
+/// The policy of a new service.
+priv fn policy_for(o: Order) -> Policy {
+    let hold = omp.core.text_or(o.policy, "hold", "leases")
+    let p = Policy { survive: if hold == "detached" { "detached" } else { "exec" } }.with(o.policy)
+    if p.hold == "detached" { p.survive = "detached" }
+    if o.adopt is .Some(_) {
+        p.survive = "detached"
+        p.restart = "no"
+    }
+    p
+}
+
+priv fn check_order(o: Order) needs { std.sys.Fs } fails { DaemonError } {
+    if o.kind != "proc" { refuse("Unknown daemon unit kind ${o.kind}")? }
+    if !is_unit_name(o.key) { refuse("Service name must be 1-48 letters, numbers, dots, underscores, or hyphens")? }
+    if o.adopt is .Some(_) { return }
+    let .Some(p) = o.program else { fail DaemonError { message: "A proc unit needs a proc spec" } }
+    if policy_for(o).survive == "detached" && p.pty { refuse("A detached service cannot allocate a PTY")? }
+    if p.ready is .Some(r) { if !r.log.is_empty() { if pattern_of(r.log) is .Err(why) { refuse("Invalid readiness regex: $why")? } } }
+    if !p.notify.is_empty() { if omp.shell.watch_for(p.notify, false, false, 0) is .Err(why) { refuse(why)? } }
+    match (try stat_of(p.cwd)) {
+        .Ok(st) => if st.kind != .Dir { refuse("Service cwd is not a directory: ${p.cwd}")? },
+        .Err(e) => refuse("$e")?,
+    }
+}
+
+/// Goes on with an open. Answers the unit's place once there is one, and whether it is new.
+pub fn Table.open_step(mut t: Table, o: Order, now: u64) -> Option<(u64, bool)>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, pty.PtySys } fails { DaemonError }
+{
+    let there = t.find_named(identity(o.kind, o.scope, o.key))
+    if there is .Some(i) {
+        t.refresh(i, now)
+        let state = t.units[i].card.state
+        if !state.is_over() {
+            if o.adopt is .Some(_) { refuse("Service ${o.key} already exists")? }
+            if state != .Stopping {
+                if !o.replace { return .Some((i, false)) }
+                t.assert_may_end(i)?
+                t.stop(i, 2_000, "replaced", now)
+            }
+            if !t.units[i].card.state.is_over() { return .None }
+        }
+        if !t.units[i].pending.is_empty() && !o.replace && o.adopt is .None { refuse("Service ${o.key} has unacknowledged completion notifications")? }
+    }
+    let policy = policy_for(o)
+    if !t.make_room(o.scope.key(), policy.cap, now) { return .None }
+    let u = if o.adopt is .Some(pid) { t.adopted(o, pid, policy)? } else { t.unstarted(o, policy, now)? }
+    u.used = now
+    u.capable = !o.owner.is_empty() && t.subscriptions.lookup(o.owner) is .Some(_)
+    u.subscription = t.subscriptions.lookup(o.owner) ?? ""
+    // `there` may have moved: making room can take units away.
+    if t.find_named(identity(o.kind, o.scope, o.key)) is .Some(old) {
+        u.pending = std.mem.take(mut t.units[old].pending)
+        t.drop_unit(old)
+    }
+    t.units.push(u)
+    let i = t.units.len() - 1
+    if o.adopt is .Some(_) { t.changed(i) } else { t.launch(i, now) }
+    .Some((i, true))
+}
+
+priv fn new_card(o: Order, policy: Policy) -> Card needs { std.sys.Clock, std.sys.Random } {
+    let at = unix_ms()
+    Card {
+        id: new_id(), kind: o.kind.clone(), scope: o.scope.clone(), key: o.key.clone(), label: if o.label.is_empty() { o.key.clone() } else { o.label.clone() }
+        generation: new_id(), created_ms: at, started_ms: at, owner: o.owner.clone(), policy: policy.clone()
+    }
+}
+
+pub fn Table.unstarted(t: Table, o: Order, policy: Policy, now: u64) -> Unit needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns } fails { DaemonError } {
+    let .Some(p) = o.program.clone() else { fail DaemonError { message: "A proc unit needs a proc spec" } }
+    if p.ready is .Some(r) {
+        if r.port > 0 {
+            // Somebody who listens there already would pass for the service.
+            if listener_at(addresses_of(r), r.port) is .Some(host) {
+                refuse("Port ${r.port} already accepts connections on $host before ${o.key} started; another process holds it, so ready.port cannot tell when ${o.key} is ready. Stop that process or use another port.")?
+            }
+        }
+    }
+    let card = new_card(o, policy)
+    let words: Vec<str> = [p.application.clone()]
+    words.append_cloned(p.args)
+    card.command = std.text.join(words, " ")
+    card.cwd = p.cwd.clone()
+    let log = UnitLog.open(t.place.logs(card.id), true) catch { e => fail DaemonError { message: "$e" } }
+    Unit { card, program: .Some(p), log: .Some(log), lines: Lines.new(), look_at: now }
+}
+
+/// Takes in a process that runs already. It is watched and can be stopped, but never started again.
+pub fn Table.adopted(t: Table, o: Order, pid: u64, policy: Policy) -> Unit needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { DaemonError } {
+    if pid == 0 { refuse("Invalid pid $pid")? }
+    let me = std.sys.Process.pid().to_u64()
+    if pid == me { refuse("The daemon cannot adopt itself")? }
+    let .Some(began) = began_ms(pid) else { fail DaemonError { message: "No process with pid $pid" } }
+    if untouchable(omp.shell.all_processes(), me).contains(pid) { refuse("Process $pid runs the daemon and cannot be adopted")? }
+    // The environment is readable for its owner only.
+    if (try std.sys.Fs.read("/proc/$pid/environ")) is .Err(_) { refuse("Process $pid belongs to another user")? }
+    for u in t.units { if !u.card.state.is_over() && u.card.pids.contains(pid) { refuse("Process $pid already belongs to ${u.card.kind} unit ${u.card.key}")? } }
+    let card = new_card(o, policy)
+    card.adopted = true
+    card.supervised = false
+    card.state = .Running
+    card.pids = [pid]
+    card.started_ms = began
+    card.command = std.text.from_utf8_lossy((std.sys.Fs.read("/proc/$pid/cmdline") ?? []).view_of()).replace("\u{0}", " ").trim().clone()
+    let u = Unit { card, began: .Some(began), proven: true, lines: Lines.new() }
+    let dir = t.place.logs(u.card.id)
+    omp.collab.private_dir(dir) catch { e => fail DaemonError { message: "$e" } }
+    for fd in ["1", "2"] {
+        let target = std.sys.Fs.read_link("/proc/$pid/fd/$fd") ?? ""
+        let is_file = match (try std.sys.Fs.stat(target)) { .Ok(st) => st.kind == .File, .Err(_) => false }
+        if !is_file { continue }
+        std.sys.Fs.symlink(target, log_file(dir)) catch { e => fail DaemonError { message: "$e" } }
+        // What it wrote before is in its log, but nothing new.
+        u.offset = size_of(log_file(dir))
+        u.card.output_bytes = u.offset
+        break
+    }
+    u
+}
+
+// Waiting.
+
+priv fn opened(c: Card, lease: str, created: bool) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.put("unit", c.to_json())
+    if !lease.is_empty() { o.text("lease", lease) }
+    o.flag("created", created)
+    omp.core.Obj.done(move o)
+}
+
+/// Looks at a task again. Nothing while it has to wait on.
+pub fn Table.step(mut t: Table, mut task: Task, now: u64) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, pty.PtySys } fails { DaemonError }
+{
+    let late = now >= task.until
+    match task.aim.clone() {
+        .Open { order } => {
+            let (i, created) = t.open_step(order, now)? ?? return .None
+            let id = t.units[i].card.id.clone()
+            t.units[i].used = now
+            let lease = if order.lease && task.conn != 0 { t.lease(i, task.conn) } else { "" }
+            let ready: Option<Ready> = match t.units[i].program { .Some(p) => p.ready.clone(), .None => .None }
+            if !order.waits || ready is .None { return .Some(opened(t.units[i].card, lease, created)) }
+            task.aim = .Ready { unit: id, lease, created }
+            task.until = now + (match ready { .Some(r) => r.timeout_ms, .None => 0 })
+            .None
+        },
+        .Ready { unit, lease, created } => {
+            let i = t.still(unit)?
+            let c = t.units[i].card
+            if c.ready_ms is .None && !c.state.is_over() && !late { return .None }
+            .Some(opened(c, lease, created))
+        },
+        .Stop { unit } => {
+            let i = t.still(unit)?
+            if !t.units[i].card.state.is_over() && !late { return .None }
+            .Some(t.card_answer(i))
+        },
+        .Restart { unit } => {
+            let i = t.still(unit)?
+            if !t.units[i].card.state.is_over() { return .None }
+            t.launch_again(i, now)
+            .Some(t.card_answer(i))
+        },
+        .Wait { unit, generation, ready, pattern } => t.wait_step(unit, generation, ready, pattern, late)?,
+        .Logs { unit, request, cursor } => {
+            let i = t.still(unit)?
+            let c = t.units[i].card
+            if (omp.core.flag_at(request, "follow") ?? false) && c.output_bytes <= cursor && !c.state.is_over() && !late { return .None }
+            .Some(t.logs(i, request))
+        },
+    }
+}
+
+pub fn Table.still(t: Table, unit: str) -> u64 fails { DaemonError } { t.find(unit) ?? { fail DaemonError { message: "Unknown unit $unit" } } }
+
+pub fn Table.wait_step(t: Table, unit: str, generation: str, ready: bool, pattern: Option<regex.Matcher>, late: bool) -> Option<std.json.Value> fails { DaemonError } {
+    let i = t.still(unit)?
+    let u = t.units[i]
+    let c = u.card
+    if c.generation != generation || c.state == .Restarting {
+        let exit = match c.exit_code { .Some(n) => " with exit code $n", .None => "" }
+        refuse("Unit ${c.key} generation $generation exited$exit; the wait was rejected instead of continuing against a replacement generation")?
+    }
+    let hit: Option<str> = match pattern { .Some(m) => first_match(m, u.seen()), .None => .None }
+    let asks_ready = match u.program { .Some(p) => p.ready is .Some(_), .None => false }
+    let met = if pattern is .Some(_) { hit is .Some(_) } else if ready { c.ready_ms is .Some(_) || c.state == .Ready || (c.state == .Running && !asks_ready) } else { c.state.is_over() }
+    if !met && !c.state.is_over() && !late { return .None }
+    let o = omp.core.Obj.new()
+    o.put("unit", c.to_json())
+    o.flag("matched", met)
+    if hit is .Some(text) { o.text("match", text) }
+    .Some(omp.core.Obj.done(move o))
+}
+
+pub fn Table.logs(t: Table, i: u64, request: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let u = t.units[i]
+    let head = omp.core.flag_at(request, "head") ?? false
+    let lines = std.num.max(1, std.num.min(1_000, omp.core.uint_at(request, "lines") ?? 1))
+    let on_terminal = match u.program { .Some(p) => p.pty, .None => false }
+    let grep = omp.core.text_or(request, "grep", "")
+    let rows = if on_terminal && grep.is_empty() { lines } else { 0 }
+    let shown = replay(read_log(t.place.logs(u.card.id), head).view_of(), Look { pty: on_terminal, head, lines: if grep.is_empty() { lines } else { 1_000_000 }, rows })
+    let some = if plain_pattern(grep) is .Ok(m) { shown.lines.filter({ l => grep.is_empty() || m.find_bytes_at(std.bytes.of_str(l), 0) is .Some(_) }) } else { shown.lines.clone() }
+    let o = omp.core.Obj.new()
+    o.text("text", log_text(some, head, lines))
+    o.text("terminalOutput", std.text.join(shown.rows, "\n"))
+    o.uint("cursor", u.card.output_bytes)
+    o.put("unit", u.card.to_json())
+    omp.core.Obj.done(move o)
+}
+
+// The rest.
+
+pub fn Table.set_mode(mut t: Table, i: u64, mode: str, now: u64) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { DaemonError } {
+    let key = t.units[i].card.key.clone()
+    if t.units[i].lister != 0 { refuse("Unit $key is not a supervised process")? }
+    t.assert_live(i)?
+    let p = t.units[i].card.policy.clone()
+    if mode == "detached" {
+        if p.survive == "detached" {
+            t.units[i].card.policy.hold = "detached"
+            t.changed(i)
+            return .Now { value: t.card_answer(i) }
+        }
+        let .Some(program) = t.units[i].program.clone() else { fail DaemonError { message: "Unit $key has no launch command to relaunch detached" } }
+        t.assert_may_end(i)?
+        t.stop(i, 2_000, "restarting", now)
+        t.units[i].program = .Some(Program { pty: false, ..program })
+        t.units[i].card.policy = Policy { hold: "detached", survive: "detached", ..p }
+        return .Later { aim: .Restart { unit: t.units[i].card.id.clone() }, ms: LONG_MS }
+    }
+    if p.hold == "detached" && mode == "session" { refuse("Detached unit $key must remain persistent")? }
+    t.units[i].card.policy.hold = if mode == "persist" { "persist" } else { "leases" }
+    t.changed(i)
+    .Now { value: t.card_answer(i) }
+}
+
+pub fn Table.live_of(t: Table, unit: str) -> Option<u64> {
+    for n in 0..t.lives.len_linear() { if t.lives[n].unit == unit { return .Some(n) } }
+    .None
+}
+
+pub fn Table.send(mut t: Table, i: u64, data: Option<str>, signal: str) needs { std.sys.Fs, std.sys.Process } fails { DaemonError } {
+    let c = t.units[i].card
+    let key = c.key.clone()
+    if t.units[i].lister != 0 { refuse("Unit $key accepts no input")? }
+    t.assert_live(i)?
+    if data is .None && signal.is_empty() { refuse("send requires data or signal")? }
+    if data is .Some(text) {
+        if c.policy.survive == "detached" { refuse("Unit $key runs detached and has no stdin; only signals can be sent")? }
+        let .Some(n) = t.live_of(c.id) else { fail DaemonError { message: "Unit $key stdin is unavailable" } }
+        // A terminal takes Enter as CR, a pipe needs LF to end a line.
+        let on_pipe = !t.lives[n].link.is_terminal() && !t.lives[n].link.detached
+        t.lives[n].input.push_str(if on_pipe && text.ends_with("\r") { "${text[0..text.len() - 1]}\n" } else { text })
+    }
+    if signal.is_empty() { return }
+    let .Some(number) = signal_number(signal) else { fail DaemonError { message: "Unknown signal $signal" } }
+    t.assert_may_end(i)?
+    let members = t.reached(i, false)
+    if members.is_empty() { refuse("Unit $key process is unavailable")? }
+    signal_all(members, number)
+}
+
+/// Lists a process that a client owns, as long as its connection lasts.
+pub fn Table.register(mut t: Table, conn: u64, v: std.json.Value, now: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DaemonError } {
+    let .Some(scope) = Scope.from_json(omp.core.at(v, "scope") ?? .Null) else { fail DaemonError { message: "Malformed daemon request" } }
+    let card = new_card(
+        Order { kind: omp.core.text_or(v, "kind", ""), scope, key: omp.core.text_or(v, "key", ""), label: omp.core.text_or(v, "label", "") }
+        Policy { hold: "persist", survive: "none" }
+    )
+    card.supervised = false
+    card.state = .Running
+    if omp.core.uint_at(v, "pid") is .Some(pid) { card.pids = [pid] }
+    t.units.push(Unit { card, lister: conn, lines: Lines.new(), used: now })
+    let i = t.units.len() - 1
+    t.show(i, false)
+    t.card_answer(i)
+}
+
+pub fn Table.unregister(mut t: Table, conn: u64, what: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    let found: Option<u64> = .None
+    if what is .Str(id) { found = t.find(id) } else if Scope.from_json(omp.core.at(what, "scope") ?? .Null) is .Some(scope) {
+        let name = identity(omp.core.text_or(what, "kind", ""), scope, omp.core.text_or(what, "key", ""))
+        for i in 0..t.units.len() { if found is .None && t.units[i].lister == conn && t.units[i].card.identity() == name { found = .Some(i) } }
+    }
+    let o = omp.core.Obj.new()
+    o.flag("removed", found is .Some(_))
+    if found is .Some(i) {
+        if t.units[i].lister != conn { refuse("Unit ${t.units[i].card.key} was not registered by this connection")? }
+        t.drop_unit(i)
+    }
+    omp.core.Obj.done(move o)
+}
+
+// Who hears how services end.
+
+priv fn names_at(v: std.json.Value, key: str) -> Vec<str> { omp.core.items_at(v, key).map({ x => x.as_str() ?? "" }).filter({ s => !s.is_empty() }) }
+
+/// Settles which connection hears of whose units, takes back what was acknowledged, and sends again what was not.
+pub fn Table.subscribe(mut t: Table, conn: u64, v: std.json.Value, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let mine = omp.core.text_or(v, "subscriptionId", "")
+    for owner in names_at(v, "unsubscribes") { if t.subscriptions.lookup(owner) is .Some(s) && (s.is_empty() || s == mine) { t.forget_owner(owner) } }
+    let acks = names_at(v, "acks")
+    for i in 0..t.units.len() {
+        if acks.is_empty() || t.units[i].pending.is_empty() { continue }
+        if t.readers.lookup(t.units[i].card.owner) != .Some((conn, mine.clone())) { continue }
+        let kept = t.units[i].pending.filter({ p => !acks.contains(omp.core.text_or(p, "completionId", "")) })
+        if kept.len() == t.units[i].pending.len() { continue }
+        t.units[i].pending = kept
+        t.save(i)
+    }
+    if !acks.is_empty() { return }
+    let active = names_at(v, "owners")
+    let away = names_at(v, "detachedOwners")
+    let again = names_at(v, "replays")
+    let dropped: Vec<str> = []
+    for (owner, s) in t.subscriptions.entries() { if s == mine && !active.contains(owner) && !away.contains(owner) { dropped.push(owner.clone()) } }
+    for owner in dropped { t.forget_owner(owner) }
+    for owner in active {
+        t.subscriptions.insert(owner.clone(), mine.clone())
+        t.set_capable(owner, true)
+        let same = match t.readers.lookup(owner) { .Some((c, _)) => c == conn, .None => false }
+        // What was printed while nobody listened is read past first.
+        if !same { for i in 0..t.units.len() { if t.units[i].card.owner == owner { t.refresh(i, now) } } }
+        t.readers.insert(owner.clone(), (conn, mine.clone()))
+        if same && !again.contains(owner) { continue }
+        for i in 0..t.units.len() { if t.units[i].card.owner == owner { for p in t.units[i].pending { t.events.push((conn, p.encode())) } } }
+    }
+    for owner in away {
+        if t.subscriptions.lookup(owner) is .Some(s) && s != mine { continue }
+        t.subscriptions.insert(owner.clone(), mine.clone())
+        t.set_capable(owner, true)
+        let reader: str = match t.readers.lookup(owner) { .Some((_, s)) => s.clone(), .None => "" }
+        if !reader.is_empty() && reader == mine { let _ = t.readers.remove(owner) }
+    }
+}
+
+pub fn Table.forget_owner(mut t: Table, owner: str) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = t.readers.remove(owner)
+    let _ = t.subscriptions.remove(owner)
+    t.set_capable(owner, false)
+}
+
+pub fn Table.set_capable(mut t: Table, owner: str, capable: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let subscription = if capable { t.subscriptions.lookup(owner) ?? "" } else { "" }
+    for i in 0..t.units.len() {
+        let u = t.units[i]
+        if u.card.owner != owner || (u.card.state.is_over() && u.pending.is_empty()) { continue }
+        if u.capable == capable && u.subscription == subscription && (capable || u.pending.is_empty()) { continue }
+        t.units[i].capable = capable
+        t.units[i].subscription = subscription.clone()
+        if !capable { t.units[i].pending = [] }
+        t.save(i)
+    }
+}
