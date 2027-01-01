@@ -910,7 +910,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-746 (P3) `spotlight.url` (string; default Stencil cloud URL + /v1/spotlight; env STENCIL_SPOTLIGHT_URL_ENV (overrides all layers)): Spotlight service endpoint. packages/coding-agent/src/spotlight/settings.ts:92
 - [x] EXT-747 (P3) `spotlight.model` (string; default "whiskers-latest"): Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model. packages/coding-agent/src/spotlight/settings.ts:100
 - [x] EXT-748 (P3) `spotlight.thinking` (enum {"low", "med", "high", "max"}; default "med"): thinking option of Spotlight requests. packages/coding-agent/src/spotlight/settings.ts:114
-- [ ] EXT-749 (P3) `spotlight.timeoutMs` (number; default 5000): Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. packages/coding-agent/src/spotlight/settings.ts:122
+- [x] EXT-749 (P3) `spotlight.timeoutMs` (number; default 5000): Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. packages/coding-agent/src/spotlight/settings.ts:122
 
 ### Settings keys: perf
 

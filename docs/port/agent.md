@@ -185,7 +185,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-124 (P3) `compaction.remoteEndpoint`: POST `{systemPrompt,prompt}` → `{summary,shortSummary?}`; 300 s timeout. packages/agent/src/compaction/openai.ts:95
 - [ ] AGENT-125 (P3) `compaction.handoffTimeoutSeconds` (0 = none) → `Handoff timed out after Ns (compaction.handoffTimeoutSeconds)`; `handoffSaveToDisk` writes auto handoffs to `handoff-<iso>.md` in artifacts. packages/coding-agent/src/session/compaction/handoff.ts:30
 - [ ] AGENT-126 (P3) `snapcompact.systemPrompt` (none/agents-md/all, default none) and `snapcompact.toolResults` (false) move those into images per request; `snapcompact.shape` auto; archive re-rendered for readers with other image rules. packages/coding-agent/src/session/context-settings.ts:517
-- [ ] AGENT-127 (P3) `spotlight`: ranks regions against the follow-up query via the remote Spotlight service (`spotlight.url`, `model`, `thinking` med, `timeoutMs` 5000) and trims to `compaction.spotlightTargetTokens` (64000). packages/coding-agent/src/session/compaction/spotlight.ts:535
+- [x] AGENT-127 (P3) `spotlight`: ranks regions against the follow-up query via the remote Spotlight service (`spotlight.url`, `model`, `thinking` med, `timeoutMs` 5000) and trims to `compaction.spotlightTargetTokens` (64000). packages/coding-agent/src/session/compaction/spotlight.ts:535
 
 ### Compaction: manual, idle, speculative, pruning
 
