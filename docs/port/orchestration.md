@@ -278,14 +278,14 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-199 (P2) Without a job manager: "Vibe sessions require async execution (no background job manager is available)."; a /tan clone cannot direct workers. packages/coding-agent/src/vibe/runtime.ts:506
 
 ### Isolated subagents
-- [ ] TASK-200 (P2) `task.isolation.enabled` (false) exposes `isolated`; without it an isolation request fails "Subagent isolated execution requires task.isolation.enabled; it is currently false." packages/coding-agent/src/task/structured-subagent.ts:616
+- [x] TASK-200 (P2) `task.isolation.enabled` (false) exposes `isolated`; without it an isolation request fails "Subagent isolated execution requires task.isolation.enabled; it is currently false." packages/coding-agent/src/task/structured-subagent.ts:616
 - [x] TASK-201 (P2) Requires a git work tree: pure jj says to run `jj git init --colocate`; a bare repo lists its work trees or says to add one; else "Git repository not found for isolated task execution." packages/coding-agent/src/task/worktree.ts:66
 - [x] TASK-202 (P2) The child sees HEAD plus the parent's staged, unstaged and untracked state; the baseline is capped at 1 GiB ("Working tree at X carries N of uncommitted content… Commit or gitignore the bulk…"). packages/coding-agent/src/task/worktree.ts:205
 - [x] TASK-203 (P2) Nested repositories are discovered and captured separately; nested patches apply after the root with their pre-existing dirty state stashed and restored (warning when restore fails). packages/coding-agent/src/task/worktree.ts:519
 - [x] TASK-204 (P2) The isolation directory is `<worktree base>/t<9-char digest of repo+id>/m`; submodules are detached from the source. packages/coding-agent/src/task/worktree.ts:675
 - [x] TASK-205 (P2) `task.isolation.merge` = `patch` (default): successful runs' diffs are written to `<artifacts>/<id>.patch` and applied with git apply ("Applied patches: yes", "No changes to apply.", already-applied treated as applied); failures keep the patch and report not-applied. packages/coding-agent/src/task/isolation-runner.ts:212
 - [x] TASK-206 (P2) `branch`: commits go to `omp/task/<id>`, the agent's own commits are replayed with the parent's uncommitted state filtered out, then merged ("Merged branch: …"); conflicts keep a rescue branch; `git apply --3way` failures are reported. packages/coding-agent/src/task/worktree.ts:1068
-- [ ] TASK-207 (P2) `task.isolation.apply` false keeps patch/branch artifacts without touching the parent. packages/coding-agent/src/task/isolation-runner.ts:655
+- [x] TASK-207 (P2) `task.isolation.apply` false keeps patch/branch artifacts without touching the parent. packages/coding-agent/src/task/isolation-runner.ts:655
 - [ ] TASK-208 (P2) `task.isolation.commits` = `generic` or `ai` (model-written messages for nested repo commits). packages/coding-agent/src/task/isolation-runner.ts:172
 - [x] TASK-209 (P2) The result carries an isolation summary; capture or merge errors use `isolation-error.md`, and a workspace holding uncaptured changes is retained (`<dir>.retained-…`) with a recovery hint. packages/coding-agent/src/task/isolation-runner.ts:484
 - [ ] TASK-210 (P2) Isolated runs cannot be messaged or revived; cleanup also runs at process exit ("Finishing isolated task cleanup"). packages/coding-agent/src/task/isolation-runner.ts:585
