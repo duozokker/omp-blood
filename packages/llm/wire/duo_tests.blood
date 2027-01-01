@@ -1,0 +1,122 @@
+namespace omp.llm.wire
+
+test "Duo inline flow and prompt security rewrites match upstream" {
+    provide { std.sys.Host } {
+        let data = std.json.Value.parse(std.sys.Fs.read_text("packages/llm/wire/testdata/duo-agy.json")?)?
+        for pair in omp.core.items_at(data, "cases") {
+            let values = std.json.decode<Vec<str>>(pair.encode())?
+            assert duo_clean(values[0]) == values[1]
+        }
+        let req = gitlab_ask("model", "fake")
+        assert duo_start(req, "9", "5", "hello", "safe").encode() == (omp.core.at(data, "start") ?? .Null).encode()
+    }
+}
+
+priv layer DuoSocket: omp.llm.Lines {
+    fn close(key: str) {}
+    fn ask(ask: omp.llm.LineAsk, frame: bool -> str, on: std.json.Value -> omp.llm.LineStep) fails { omp.llm.LineError } {
+        assert ask.url.contains("/api/v4/ai/duo_workflows/ws?namespace_id=5&root_namespace_id=5")
+        assert ask.limits.idle_ms == 90000
+        let sent = std.json.Value.parse(frame(true)) ?? .Null
+        if omp.core.at(sent, "actionResponse") is .Some(response) {
+            assert omp.core.text_or(response, "requestID", "") == "call-1"
+            assert omp.core.text_or(omp.core.at(response, "plainTextResponse") ?? .Null, "response", "") == "contents"
+            let _ = on(std.json.Value.parse(r#"{"newCheckpoint":{"message":"done","status":"FINISHED"}}"#) ?? .Null)
+            return
+        }
+        let start = omp.core.at(sent, "startRequest") ?? .Null
+        assert omp.core.text_or(start, "workflowID", "") == "9"
+        let goal = omp.core.text_or(start, "goal", "")
+        if goal.len() >= 1048576 {
+            let _ = on(std.json.Value.parse(r#"{"status":"FAILED","error":"socket fault"}"#) ?? .Null)
+            return
+        }
+        assert goal == "hi"
+        let _ = on(std.json.Value.parse(r#"{"newCheckpoint":{"text":"A"}}"#) ?? .Null)
+        let _ = on(std.json.Value.parse(r#"{"newCheckpoint":{"text":"AB"}}"#) ?? .Null)
+        let _ = on(std.json.Value.parse(r#"{"action":{"requestID":"call-1","runMCPTool":{"toolName":"mcp__omp__read","args":"{}"}}}"#) ?? .Null)
+    }
+}
+
+test "Duo workflow creates, traces, answers MCP on the same line and classifies both goal byte limits" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), omp.llm.Learned.Memory, DuoSocket } {
+        let dir = std.r#test.TempDir.with_prefix("duo-turn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "trace.log")
+        let answers = ["[{\"id\":5}]", "{}", "[]", "[]", "{\"token\":\"direct\"}", "{\"id\":9}"].to_vec().map({ s => WireSaid { status: 200, body: std.bytes.of_str(s) } })
+        provide { WireServer(answers), std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [("GITLAB_DUO_WORKFLOW_TRACE", "1"), ("GITLAB_DUO_WORKFLOW_TRACE_FILE", file.clone())])?) } {
+            let req = gitlab_ask("model", "fake")
+            req.model.api = "gitlab-duo-agent"
+            req.model.provider = "gitlab-duo-agent"
+            req.options = []
+            let first = duo_stream(req, { _ => true }).message
+            assert first.text() == "AB"
+            let data = std.json.Value.parse(std.sys.Fs.read_text("packages/llm/wire/testdata/duo-agy.json")?)?
+            let requests = http.ClientStubCtrl.requests()
+            let checks: Vec<(u64, str)> = [(1, "settings"), (4, "access"), (5, "create")]
+            for (index, key) in checks {
+                let expected = (omp.core.at(data, key) ?? .Null).encode()
+                assert requests[index].body is .Json { data: body } && body == expected
+            }
+            assert first.calls()[0].name == "read"
+            let reply = omp.core.Message.tool_result(first.calls()[0], "contents", false, 1)
+            req.messages.push(first)
+            req.messages.push(reply)
+            assert duo_stream(req, { _ => true }).message.text() == "done"
+            assert std.sys.Fs.read_text(file)?.contains("websocket.message")
+            let size = http.ClientStubCtrl.request_count()
+            req.messages = [omp.core.Message.user(std.text.join(Vec.filled(1000000, "ä"), ""), 1)]
+            assert (duo_stream(req, { _ => true }).message.error ?? "").starts_with("prompt is too long: 2000000 bytes")
+            assert http.ClientStubCtrl.request_count() == size
+            req.options = [("workflowToken", .Str("direct"))]
+            req.messages = [omp.core.Message.user(std.text.join(Vec.filled(524288, "ä"), ""), 1)]
+            assert (duo_stream(req, { _ => true }).message.error ?? "").starts_with("prompt is too long: 1048576 bytes")
+            assert http.ClientStubCtrl.request_count() > size
+        }
+    }
+}
+
+priv layer DuoFailed(reason: str): omp.llm.Lines {
+    fn close(key: str) {}
+    fn ask(ask: omp.llm.LineAsk, frame: bool -> str, on: std.json.Value -> omp.llm.LineStep) fails { omp.llm.LineError } {
+        assert ask.limits.idle_ms == 90000
+        assert !frame(true).is_empty()
+        if reason == "stall" {
+            let _ = on(std.json.Value.parse(r#"{"newCheckpoint":{"text":"A"}}"#) ?? .Null)
+            let _ = on(std.json.Value.parse(r#"{"requestID":"read-1","runMCPTool":{"name":"read","args":{}}}"#) ?? .Null)
+        } else {
+            let fail_frame = omp.core.Obj.new()
+            fail_frame.text("status", "FAILED")
+            fail_frame.text("error", reason)
+            let _ = on(omp.core.Obj.done(move fail_frame))
+        }
+    }
+}
+
+test "Duo bounds step limit, generic failure and equal checkpoint restarts" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), omp.llm.Learned.Memory } {
+        let cases: Vec<(str, u64)> = [("reached its maximum step limit", 5), ("error processing your request in the Duo Agent Platform", 2), ("stall", 3)]
+        for (reason, count) in cases {
+            http.ClientStubCtrl.clear_requests()
+            let req = gitlab_ask("model", "fake")
+            req.options = [("namespaceId", .Str("5")), ("projectId", .Str("22")), ("workflowToken", .Str("token"))]
+            let answers: Vec<WireSaid> = [WireSaid { status: 200, body: std.bytes.of_str(r#"{"id":9}"#) }]
+            provide { WireServer(answers), DuoFailed(reason) } {
+                let message = duo_stream(req, { _ => true }).message
+                if reason == "stall" {
+                    for _ in 0..3 {
+                        assert message.calls().len() == 1
+                        let result = omp.core.Message.tool_result(message.calls()[0], "ok", false, 1)
+                        req.messages.push(message.clone())
+                        req.messages.push(result)
+                        message = duo_stream(req, { _ => true }).message
+                    }
+                    assert message.error == .Some(DUO_STALLED)
+                } else { assert message.error == .Some(reason.clone()) }
+                let sent = http.ClientStubCtrl.requests()
+                assert sent.filter({ r => r.method is .Post }).len() == count
+                assert sent.filter({ r => r.method is .Patch }).len() == count
+            }
+        }
+    }
+}
