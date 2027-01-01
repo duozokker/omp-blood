@@ -40,8 +40,20 @@ pub struct Memory {
     pub unsettled: Map<str, Unsettled>
     /// What was tried lately to spend resets without being asked.
     pub tries: ResetTries
+    /// Why the broker did not tell limits or use when it was asked last.
+    pub broker_trouble: str
     /// What to tell the person about logins that were taken out of use without them.
     pub signed_out: Vec<str>
+    /// The accounts a session may use, by `provider` and session id. It may use all without an entry.
+    pub pools: Map<str, AccountPool>
+    /// The account a session left and why, until it has a new one.
+    pub left: Map<str, str>
+    /// Providers that upstream paused and the person turned on again: `auth.unpausedProviders`.
+    pub unpaused: Vec<str>
+    /// Lines for the log, which most of these functions cannot reach. `log_notes` writes them.
+    pub notes: Vec<LogNote>
+    /// Counts pins and pools, to tell one from the next.
+    pub count: u64
 }
 
 @derive(Copy)
@@ -52,7 +64,7 @@ pub enum Lease {
     Taken { stalled: bool },
 }
 
-pub fn Memory.new() -> Memory { Memory { runtime: Map.new(), config: Map.new(), fallback: Map.new(), pins: Map.new(), turns: Map.new(), held_back: Map.new(), minted: Map.new(), adopting: Map.new(), printed: Map.new(), retry_at: Map.new(), probing: Map.new(), fresh_asked: Map.new(), fresh_done: Map.new(), headers_at: Map.new(), usage_rules: UsageRules {}, policies: [], reserve_pct: 10.0, spending: Map.new(), spent: Map.new(), unsettled: Map.new(), tries: ResetTries.new(), signed_out: [] } }
+pub fn Memory.new() -> Memory { Memory { runtime: Map.new(), config: Map.new(), fallback: Map.new(), pins: Map.new(), turns: Map.new(), held_back: Map.new(), minted: Map.new(), adopting: Map.new(), printed: Map.new(), retry_at: Map.new(), probing: Map.new(), fresh_asked: Map.new(), fresh_done: Map.new(), headers_at: Map.new(), usage_rules: UsageRules {}, policies: [], reserve_pct: 10.0, spending: Map.new(), spent: Map.new(), unsettled: Map.new(), tries: ResetTries.new(), broker_trouble: "", signed_out: [], pools: Map.new(), left: Map.new(), unpaused: [], notes: [], count: 0 } }
 
 /// Logins on disk, shared with every other omp of this user. A login that cannot be opened is not listed.
 pub shareable service Book {
@@ -111,34 +123,54 @@ priv fn store_error(e: bsqlite.Error) -> AuthError { AuthError.of("The credentia
 
 priv fn close_db(move m: std.sync.Mutex<bsqlite.Database>) needs { std.sys.Fs } { bsqlite.Database.close(std.sync.Mutex.into_inner(move m)) }
 
-priv fn open_shared(path: str, key: Option<MasterKey>, seals: bool) -> std.sync.Mutex<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
-    let why = match move (try open_db(path)) {
-        .Ok(db) => {
-            drop_doubles(mut db, key) ?? ()
-            return std.sync.Mutex.new<bsqlite.Database>(move db)
-        },
-        .Err(e) => bsqlite.error_text(e),
-    }
-    // A file that upstream has written is readable here but not writable.
-    let theirs = match move (try bsqlite.Database.open(path)) { .Ok(db) => move db, .Err(_) => fail AuthError.of("Could not open $path: $why") }
-    defer bsqlite.Database.close(move theirs)
+/// What is done to every store that was opened for writing.
+priv fn tidy(mut db: bsqlite.Database, key: Option<MasterKey>, seals: bool, mut notes: Vec<LogNote>) needs { std.sys.Fs, std.sys.Clock } {
+    if !seals && key is .Some(k) { unseal_rows(mut db, k) ?? () }
+    drop_doubles(mut db, key) ?? ()
+    note_sealed(mut db, key, mut notes)
+}
+
+priv fn open_shared(path: str, key: Option<MasterKey>, seals: bool, mind: std.sync.Mutex<Memory>) -> std.sync.Mutex<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let notes: Vec<LogNote> = []
+    let db = match move (try open_db(path)) { .Ok(db) => move db, .Err(e) => open_beside(path, key, seals, bsqlite.error_text(e), mut notes)? }
+    tidy(mut db, key, seals, mut notes)
+    mind.with { mut m => m.notes = notes.clone() }
+    std.sync.Mutex.new<bsqlite.Database>(move db)
+}
+
+/// The file of this port's own for a `path` that cannot be written because of `why`, with the logins from there.
+priv fn open_beside(path: str, key: Option<MasterKey>, seals: bool, why: str, mut notes: Vec<LogNote>) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
     let own = own_path(path)
-    match move (try open_db(own)) {
-        .Ok(db) => {
-            let _: Option<()> = try adopt(mut db, mut theirs, key, seals)
-            drop_doubles(mut db, key) ?? ()
-            std.sync.Mutex.new<bsqlite.Database>(move db)
+    match move (try open_db(own)) { .Ok(db) => bsqlite.Database.close(move db), .Err(e) => if is_broken(e) { replace_broken(own, mut notes)? } }
+    let db = open_db(own) catch { e => fail AuthError.of("Could not open $own: ${bsqlite.error_text(e)}") }
+    errdefer bsqlite.Database.close(move db)
+    // A file that upstream has written is readable here but not writable; a broken one is neither.
+    let fault: Option<bsqlite.Error> = match move (try bsqlite.Database.open(path)) {
+        .Ok(theirs) => {
+            let r = try adopt(mut db, mut theirs, key, seals)
+            bsqlite.Database.close(move theirs)
+            match r { .Ok(_) => .None, .Err(e) => .Some(e) }
         },
-        .Err(e) => fail AuthError.of("Could not open $own: ${bsqlite.error_text(e)}"),
+        .Err(e) => .Some(e),
     }
+    match fault {
+        .Some(e) => {
+            if !is_broken(e) { fail AuthError.of("Could not open $path: $why") }
+            // The broken file stays as it is. Later starts find its logins here already.
+            if (first_int(mut db, "SELECT count(*) FROM auth_credentials") ?? 1) == 0 { rescue(mut db, path, mut notes) }
+        },
+        .None => notes.push(.Beside { path: path.clone(), own }),
+    }
+    move db
 }
 
 /// Logins in the SQLite file `path`, upstream's `agent.db`. A file that upstream itself has written cannot be written here: it
-/// stays untouched, and `own_path` beside it takes over its logins, now and whenever upstream has newer ones. `key` opens sealed rows, `seals` also seals what is written.
+/// stays untouched, and `own_path` beside it takes over its logins, now and whenever upstream has newer ones. A broken file is left alone too, and
+/// what can be read of it comes along. `store_key` finds `key` and `seals`: what is written is sealed, or sealed rows are opened for good.
 pub layer Book.File(path: str, key: Option<MasterKey>, seals: bool): Book needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
-    let file: std.sync.Mutex<bsqlite.Database> = open_shared(path, key, seals)?
-    defer close_db(move file)
     let mind: std.sync.Mutex<Memory> = std.sync.Mutex.new<Memory>(Memory.new())
+    let file: std.sync.Mutex<bsqlite.Database> = open_shared(path, key, seals, mind)?
+    defer close_db(move file)
 
     fn logins(provider: str, is_disabled: bool) -> Vec<Login> {
         let all: Vec<Login> = file.with { mut db => read_logins(mut db, key, provider, is_disabled) ?? [] }
