@@ -1,0 +1,166 @@
+/// Tool output the model no longer needs: older reads of a file it read again, and results that said nothing. They give way
+/// to a short notice at the end of a run, where that does not cost the provider's prompt cache more than it saves.
+namespace omp.agent
+
+const SUPERSEDED: str = "[Superseded by a newer read of this file]"
+const UNEVENTFUL: str = "[Uneventful result elided]"
+/// The cache behind a changed result is written again, so no more than this may follow it.
+const WARM_SUFFIX: u64 = 8_000
+/// No provider keeps a cache this long.
+const COLD_AFTER_MS: i64 = 90 * 60_000
+/// Places in the cache's reach that the next request needs for itself.
+const OWN_PLACES: u64 = 6
+
+priv struct Stale { at: u64, call: str, notice: str }
+
+/// What the newer results of one target showed: whether one worked, and whether the newest of those left nothing out.
+priv struct Newer { key: str, success: bool = false, complete: bool = false }
+
+priv fn drop_stale(mut l: Loop) needs { omp.core.Session, omp.core.Settings, std.sys.Clock } {
+    let reads = omp.core.setting_flag("compaction.supersedeReads", true)
+    let useless = omp.core.setting_flag("compaction.dropUseless", true)
+    if !reads && !useless { return }
+    let entries = omp.core.model_branch(omp.core.Session.branch())
+    let now = now_ms()
+    let items = stale_results(entries, l.o.model, reads, useless, now)
+    if items.is_empty() { return }
+    let ops: Vec<std.json.Value> = []
+    for s in items {
+        ops.push(json_of([("kind", .Str("prune")), ("entryId", .Str(entries[s.at].id.clone())), ("toolCallId", .Str(s.call.clone())), ("notice", .Str(s.notice.clone()))]))
+    }
+    let pass = json_of([("at", std.json.Value.from_i64(now)), ("ops", omp.core.list(move ops))])
+    let _ = omp.core.Session.append("custom", [("customType", .Str(omp.core.REWRITES.clone())), ("data", pass)])
+    l.rows = omp.core.Session.messages()
+}
+
+/// What can go now, oldest first.
+priv fn stale_results(entries: Vec<omp.core.Entry>, model: omp.core.Model, reads: bool, useless: bool, now: i64) -> Vec<Stale> {
+    let start = first_sent(entries)
+    let rows: Vec<Option<omp.core.Message>> = []
+    for e in entries { rows.push(if e.kind == "message" { omp.core.Message.from_json(omp.core.at(e.body, "message") ?? .Null) } else { .None }) }
+    let found: Vec<Stale> = []
+    let newer: Vec<Newer> = []
+    let i = rows.len()
+    while i > start {
+        i -= 1
+        let .Some(m) = rows[i] else { continue }
+        if m.role != .ToolResult || m.extra("prunedAt") is .Some(_) { continue }
+        if reads && m.tool == "read" && is_superseded(m, rows, mut newer) {
+            found.push(Stale { at: i, call: m.call_id.clone(), notice: SUPERSEDED.clone() })
+        } else if useless && !m.is_error && m.tool != "skill" && m.tool != "ask" && (m.extra("useless") ?? .Null).as_bool() == .Some(true) && message_tokens(m) > (UNEVENTFUL.len() + 3) / 4 {
+            found.push(Stale { at: i, call: m.call_id.clone(), notice: UNEVENTFUL.clone() })
+        }
+    }
+    if found.is_empty() { return [] }
+    let last: Option<i64> = .None
+    for r in rows { if r is .Some(m) { last = .Some(m.timestamp) } }
+    let out: Vec<Stale> = []
+    if last is .Some(t) && t > 0 && now - t >= COLD_AFTER_MS { out = found } else {
+        let most = if omp.core.flag_at(omp.core.at(model.raw, "thinking") ?? .Null, "prefixBinding") == .Some(true) { 0 } else { WARM_SUFFIX }
+        let floor = cache_floor(entries, start, model)
+        let behind: u64 = 0
+        let k = entries.len()
+        while k > floor && behind <= most {
+            k -= 1
+            for s in found { if s.at == k { out.push(s.clone()) } }
+            if rows[k] is .Some(m) { behind += message_tokens(m) }
+        }
+    }
+    out.reverse()
+    out
+}
+
+/// Entries before this one were summarized away.
+priv fn first_sent(entries: Vec<omp.core.Entry>) -> u64 {
+    let kept = ""
+    for e in entries { if e.kind == "compaction" { kept = omp.core.text_or(e.body, "firstKeptEntryId", "") } }
+    for i in 0..entries.len() { if entries[i].id == kept { return i } }
+    0
+}
+
+/// Whether a newer read shows what this one did. Called from the newest result to the oldest. A failed read only takes the
+/// place of older failed ones; a read of the whole file that left nothing out also covers reads of its parts.
+priv fn is_superseded(m: omp.core.Message, rows: Vec<Option<omp.core.Message>>, mut newer: Vec<Newer>) -> bool {
+    let .Some(call) = call_of(rows, m.call_id) else { return false }
+    let path = omp.core.text_or(call.arguments, "path", "")
+    if call.name != "read" || path.is_empty() || path.contains("://") { return false }
+    let (file, part) = read_target(path, m.details ?? .Null)
+    let is_other_form = part.lower().split(":").any({ p => p == "raw" || p == "conflicts" || p == "img" })
+    let key = if part.is_empty() { file.clone() } else { "$file${if is_other_form { "\u{1}" } else { "\u{0}" }}$part" }
+    let (same, whole): (Option<u64>, Option<u64>) = (.None, .None)
+    for i in 0..newer.len() {
+        if newer[i].key == key { same = .Some(i) }
+        if newer[i].key == file && !part.is_empty() && !is_other_form { whole = .Some(i) }
+    }
+    let out = if m.is_error {
+        same is .Some(_) || (whole is .Some(w) && newer[w].success)
+    } else {
+        (same is .Some(s) && newer[s].success) || (whole is .Some(w) && newer[w].complete)
+    }
+    let at = same ?? newer.len()
+    if at == newer.len() { newer.push(Newer { key }) }
+    if !m.is_error && !newer[at].success {
+        newer[at].success = true
+        newer[at].complete = shows_all(m)
+    }
+    out
+}
+
+priv fn call_of(rows: Vec<Option<omp.core.Message>>, id: str) -> Option<omp.core.ToolCall> {
+    for r in rows { if r is .Some(m) { for c in m.calls() { if c.id == id { return .Some(c.clone()) } } } }
+    .None
+}
+
+/// The file and the part of it a `read` was asked for. What the tool says it opened wins over the argument.
+priv fn read_target(path: str, details: std.json.Value) -> (str, str) {
+    if omp.core.at(details, "readTarget") is .Some(t) { return (omp.core.text_or(t, "path", path), omp.core.text_or(t, "sel", "")) }
+    let file = bare_path(path)
+    let part = if file.len() < path.len() { path[file.len() + 1..path.len()].clone() } else { "" }
+    (file, part)
+}
+
+/// A read that left nothing of its file out.
+priv fn shows_all(m: omp.core.Message) -> bool {
+    let d = m.details.clone() ?? .Null
+    let meta = omp.core.at(d, "meta") ?? .Null
+    if omp.core.at(d, "summary") is .Some(_) || omp.core.flag_at(omp.core.at(d, "truncation") ?? .Null, "truncated") == .Some(true) { return false }
+    if omp.core.at(meta, "truncation") is .Some(_) || omp.core.at(omp.core.at(meta, "limits") ?? .Null, "columnTruncated") is .Some(_) { return false }
+    omp.core.at(d, "totalLines") is .Some(_) || m.content.any({ b => b is .Image { .. } })
+}
+
+/// How many places back from its end a request the provider looks for something it has cached.
+priv fn cache_reach(m: omp.core.Model) -> Option<u64> {
+    if omp.core.at(m.raw, "promptCacheLookback") is .Some(n) { return n.as_u64() }
+    if m.id.lower().contains("claude") { .Some(20) } else { .None }
+}
+
+/// The oldest entry whose change leaves the next request something cached within reach. A run of calls, or of results, is one place.
+priv fn cache_floor(entries: Vec<omp.core.Entry>, start: u64, model: omp.core.Model) -> u64 {
+    let .Some(reach) = cache_reach(model) else { return start }
+    let places = OWN_PLACES
+    let later = ""
+    let floor = entries.len()
+    let i = entries.len()
+    while i > start {
+        i -= 1
+        let .Some(m) = entry_row(entries[i]) else { continue }
+        let kinds: Vec<str> = []
+        if m.role == .ToolResult { kinds.push("result") } else {
+            for b in m.content { match b { .Text { text, .. } => if !text.trim().is_empty() { kinds.push("") }, .Call(_) => kinds.push("call"), _ => kinds.push("") } }
+            // Command output and summaries are sent as one text.
+            if m.content.is_empty() && m.role != .Assistant { kinds.push("") }
+        }
+        // Two answers in a row get a turn of the user between them.
+        if m.role == .Assistant && later == "answer" { places += 1 }
+        let k = kinds.len()
+        while k > 0 {
+            k -= 1
+            if kinds[k].is_empty() || kinds[k] != later { places += 1 }
+            later = kinds[k].clone()
+        }
+        if m.role == .Assistant && !kinds.is_empty() && later.is_empty() { later = "answer" }
+        if places >= reach { return floor }
+        if m.role == .Assistant { floor = i }
+    }
+    start
+}
