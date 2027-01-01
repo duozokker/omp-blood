@@ -143,9 +143,9 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Notifications
 
-- [ ] TUI-090 (P1) A notification is the bell, OSC 9 (`title: body`) or OSC 99 by terminal; `PI_NOTIFICATIONS=off|0|false` suppresses all. packages/tui/src/driver/notify.ts:36
+- [x] TUI-090 (P1) A notification is the bell, OSC 9 (`title: body`) or OSC 99 by terminal; `PI_NOTIFICATIONS=off|0|false` suppresses all. packages/tui/src/driver/notify.ts:36
 - [ ] TUI-091 (P2) On Linux with a session bus and only a bell, a desktop notification is sent too with `notify-send` (else `gdbus`), app `omp`, 5000 ms, urgency low/normal/critical; `PI_NO_DESKTOP_NOTIFY=1` disables. packages/tui/src/driver/desktop-notify.ts:46
-- [ ] TUI-092 (P2) Inside Herdr or cmux their own notify command is run; inside tmux the sequence is passthrough-wrapped plus BEL; Zellij gets sequence plus BEL. packages/tui/src/driver/mux/notify.ts:40
+- [x] TUI-092 (P2) Inside Herdr or cmux their own notify command is run; inside tmux the sequence is passthrough-wrapped plus BEL; Zellij gets sequence plus BEL. packages/tui/src/driver/mux/notify.ts:40
 - [ ] TUI-093 (P3) Rich OSC 99 (when the terminal answered `title` support) sends id, app name, actions, urgency, type, icon, sound, expiry, with title and body in 2048-byte chunks, unsafe text base64 (`e=1`). packages/tui/src/driver/notify.ts:155
 
 ### Driver lifecycle, disconnect, backpressure
@@ -188,13 +188,13 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Terminal images
 
-- [ ] TUI-120 (P1) Images are sized to fit `maxColumns`/`maxRows` keeping aspect with the cell pixel size (default 9×18); without bounds they take natural size. packages/tui/src/driver/images/fit.ts:53
-- [ ] TUI-121 (P1) Without an image protocol (or for non-placeholder images inside table cells) the fallback label, truncated to the width, is shown. packages/tui/src/driver/images/store.ts:236
-- [ ] TUI-122 (P2) Kitty: PNG transmitted `a=t,f=100,q=2` in 4096-byte base64 chunks, placed per row with source rectangles (`a=p,C=1`), deleted with `a=d,d=I`; non-PNG images are converted to PNG first; a failed conversion shows the label. packages/tui/src/driver/images/kitty.ts:24
-- [ ] TUI-123 (P2) Kitty placeholders (U+10EEEE with row/column diacritics, id in the foreground color) are used where supported, e.g. under tmux. packages/tui/src/driver/images/kitty.ts:119
-- [ ] TUI-124 (P2) iTerm2: `OSC 1337;File=inline=1;width=C;height=R:<base64>`, anchored on the last reserved row. packages/tui/src/driver/images/iterm.ts:12
-- [ ] TUI-125 (P2) Sixel: encoded to the pixel size with the terminal background (else black/white), "pending" rows reserve space until done, encode failure shows the label; sixel/iTerm images are never taller than the screen. packages/tui/src/driver/images/sixel.ts:20
-- [ ] TUI-126 (P2) At most `tui.maxInlineImages` (default 8) newest images stay live; older ones are deleted from the terminal and replaced by their label (not on iTerm2). packages/tui/src/driver/images/store.ts:309
+- [x] TUI-120 (P1) Images are sized to fit `maxColumns`/`maxRows` keeping aspect with the cell pixel size (default 9×18); without bounds they take natural size. packages/tui/src/driver/images/fit.ts:53
+- [x] TUI-121 (P1) Without an image protocol (or for non-placeholder images inside table cells) the fallback label, truncated to the width, is shown. packages/tui/src/driver/images/store.ts:236
+- [x] TUI-122 (P2) Kitty: PNG transmitted `a=t,f=100,q=2` in 4096-byte base64 chunks, placed per row with source rectangles (`a=p,C=1`), deleted with `a=d,d=I`; non-PNG images are converted to PNG first; a failed conversion shows the label. packages/tui/src/driver/images/kitty.ts:24
+- [x] TUI-123 (P2) Kitty placeholders (U+10EEEE with row/column diacritics, id in the foreground color) are used where supported, e.g. under tmux. packages/tui/src/driver/images/kitty.ts:119
+- [x] TUI-124 (P2) iTerm2: `OSC 1337;File=inline=1;width=C;height=R:<base64>`, anchored on the last reserved row. packages/tui/src/driver/images/iterm.ts:12
+- [x] TUI-125 (P2) Sixel: encoded to the pixel size with the terminal background (else black/white), "pending" rows reserve space until done, encode failure shows the label; sixel/iTerm images are never taller than the screen. packages/tui/src/driver/images/sixel.ts:20
+- [x] TUI-126 (P2) At most `tui.maxInlineImages` (default 8) newest images stay live; older ones are deleted from the terminal and replaced by their label (not on iTerm2). packages/tui/src/driver/images/store.ts:309
 - [ ] TUI-127 (P2) An image whose top has scrolled off the viewport is replaced by blank rows rather than drawn partially (sixel is cut in 6-pixel bands). packages/tui/src/driver/images/anchor.ts:65
 - [ ] TUI-128 (P2) tmux passthrough wraps image and notification sequences (`ESC P tmux; … ESC \` with doubled ESC); screen uses its own DCS wrap; kitty under tmux needs `allow-passthrough`. packages/tui/src/driver/mux/tmux.ts:98
 - [ ] TUI-129 (P3) On a local kitty-capable terminal images are sent as a file path (`t=f`) after a probe succeeds; files over 400 MiB or changed are sent inline. packages/tui/src/driver/images/store.ts:572
@@ -299,7 +299,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-201 (P1) A draft starting `!`/`!!` is bash mode, `$`/`$$` Python, `?` a /btw question: sigil and border take the mode colour (dimmed for the excluded doubles) and a title says `Runs in your shell` / `Runs in Python` / `Asks a /btw side question` (`· not sent to the model`). packages/coding-agent/src/ui/composer/composer.tsx:420
 - [x] TUI-202 (P1) A paste over 10 lines or 1000 characters collapses into a text chip `📄 #N` showing `+N lines` or `N chars`; it expands to the full text on submit. packages/coding-agent/src/ui/composer/attachments.ts:35
 - [x] TUI-203 (P1) Chips (paste, image, video, audio, file, skill, mention, secret) are atomic: the caret never rests inside, one delete removes the whole, copy/cut/yank keep them, numbering is compacted after removal. packages/coding-agent/src/ui/composer/atom-doc.ts:100
-- [ ] TUI-204 (P1) Above the composer one card per attachment is shown (hidden when none): title token, preview lines or picture with pixel size, `Loading…` with progress; a failed load removes the chip; a submit waits for loads. packages/coding-agent/src/ui/composer/chips.tsx:30
+- [x] TUI-204 (P1) Above the composer one card per attachment is shown (hidden when none): title token, preview lines or picture with pixel size, `Loading…` with progress; a failed load removes the chip; a submit waits for loads. packages/coding-agent/src/ui/composer/chips.tsx:30
 - [x] TUI-205 (P1) The dim ghost at the line end is, in order: selected completion hint, shown prediction, ` Tab N more`, the command's argument hint, the word completion. packages/coding-agent/src/ui/composer/composer.tsx:1665
 - [ ] TUI-206 (P2) Images restored from history are re-linked so their chips open the file again. packages/coding-agent/src/ui/composer/composer.tsx:1889
 - [ ] TUI-207 (P2) Magic keywords in prose (not in code) glow with a moving 14-stop HSL gradient, 1800 ms per sweep, still under reduced motion; `magicKeywords.enabled` and per-word settings gate them. packages/coding-agent/src/ui/composer/magic-keywords.ts:40
@@ -453,7 +453,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-316 (P1) `code`: highlighted source with optional line numbers (dim `…` where numbers jump, marked lines `*`), wrap under the gutter or cut. packages/tui/src/term/painters/code.ts:1
 - [x] TUI-317 (P1) `diff`: gutter rows `-12│old` `+13│new`, context muted and highlighted, `…` between hunks, wrapping under the gutter; accepts unified or compact text. packages/tui/src/term/painters/diff.ts:1
 - [x] TUI-318 (P1) `editor`/`input` paint: word wrap with grapheme fallback, block/underline/bar caret, inverse selection, dim ghost text, right-aligned placeholder, windowed by maxLines. packages/tui/src/term/painters/editor.ts:1
-- [ ] TUI-319 (P1) `image` draws through kitty/iTerm2/SIXEL at natural size, only shrinking; otherwise the muted `alt` text in the same rows. packages/tui/src/term/painters/image.ts:1
+- [x] TUI-319 (P1) `image` draws through kitty/iTerm2/SIXEL at natural size, only shrinking; otherwise the muted `alt` text in the same rows. packages/tui/src/term/painters/image.ts:1
 - [x] TUI-320 (P2) `table`: header, rule, rows; lowest-priority columns hide first, then widest shrink (gap 2, min 3). packages/tui/src/term/painters/table.ts:13
 - [x] TUI-321 (P2) `tree` uses `├─ └─ │` with `▾`/`▸` fold marks; `checklist` draws phased todos (`I. Name 1/3`, `☑` struck done, `☐` accent/error/warning/dim) in full, hud (`☑ 4/13`) and reminder forms. packages/tui/src/term/painters/checklist.ts:1
 - [ ] TUI-322 (P2) `kv` grid (key column at most 40%) or inline ` · `; `json` tree with inline containers up to 60 chars, previews to 100, `{…}` nesting, coloured by type, 10-item list windows. packages/tui/src/term/painters/json.ts:31
