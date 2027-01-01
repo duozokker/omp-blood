@@ -1,0 +1,263 @@
+/// Logins of remote servers, kept in omp's credential store under `mcp_oauth:profile:<profile>:<url>`.
+namespace omp.mcp
+
+/// A token this close to its end is renewed first.
+priv const RENEW_BEFORE_MS: i64 = 300_000
+priv const LEASE_MS: i64 = 30_000
+/// How long to wait for another omp that is renewing the same login.
+priv const TURN_MS: u64 = 10_000
+priv const REJECTED: str = "oauth refresh failed: "
+priv const REFUSED_LOGIN: str = "MCP OAuth login was refused by its authorization server on refresh and has been cleared; log in again"
+
+/// What a finished login leaves behind, for the configuration.
+pub struct SignedIn { pub credential_id: str, pub token_url: str, pub client_id: str = "", pub resource: str = "" }
+
+/// Only one login runs at a time; `last` is the newest one that was asked for.
+priv struct Turns { last: u64 = 0, is_busy: bool = false }
+
+priv fn no_turns() -> std.sync.Mutex<Turns> { std.sync.Mutex.new<Turns>(Turns {}) }
+
+/// Logins in `omp.auth`'s store. `profile` is the active profile, empty for the default one.
+pub layer Logins.Stored(profile: str): Logins needs { omp.auth.Book, omp.core.Front, http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let turns: std.sync.Mutex<Turns> = no_turns()
+    fn token(server: Server, is_refused: bool) -> Login { stored_token(server, credential_ids(server, profile), is_refused) }
+    fn login(server: Server, refusal: Option<Fault>, go_on: || -> bool) -> SignedIn fails { Fault } {
+        let mine = turns.with({ mut t => t.last += 1; t.last })
+        // A newer login ends the one before and waits until its port is free.
+        loop {
+            let is_free = turns.with({ mut t => if t.is_busy || t.last != mine { false } else { t.is_busy = true; true } })
+            if is_free { break }
+            if !go_on() || turns.with({ mut t => t.last != mine }) { fail cancelled() }
+            std.tasks.sleep(std.time.millis(10)) ?? fail cancelled()
+        }
+        let done = try log_in(server, refusal, profile, { => go_on() && turns.with({ mut t => t.last == mine }) })
+        turns.with({ mut t => t.is_busy = false })
+        done?
+    }
+    fn logout(server: Server) -> bool {
+        let is_gone = false
+        let ids: Vec<str> = []
+        let named = omp.core.text_or(server.auth, "credentialId", "")
+        if omp.core.text_or(server.auth, "type", "") == "oauth" && named.starts_with("mcp_oauth") { ids.push(named) }
+        // Also when a header of the configuration hides it.
+        if server.is_remote() { ids.push(credential_id(server.url, profile)) }
+        for id in ids {
+            if newest(id) is .None { continue }
+            if (try omp.auth.Book.replace_all(id, [])) is .Ok(_) { is_gone = true }
+        }
+        is_gone
+    }
+}
+
+priv fn cancelled() -> Fault { Fault { failure: .Aborted, message: "OAuth flow cancelled" } }
+
+priv fn credential_id(url: str, profile: str) -> str { "mcp_oauth:profile:${if profile.is_empty() { "default" } else { profile.clone() }}:$url" }
+
+/// Under which names a server's login may stand, best first.
+pub fn credential_ids(s: Server, profile: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !(s.auth is .Null) && omp.core.text_or(s.auth, "type", "") != "oauth" { return out }
+    let by_url = if s.is_remote() { credential_id(s.url, profile) } else { "" }
+    let named = omp.core.text_or(s.auth, "credentialId", "")
+    // The name of another profile's login, copied with the file, does not count.
+    if !named.is_empty() && (!named.starts_with("mcp_oauth:profile:") || named == by_url) { out.push(named) }
+    if !by_url.is_empty() && !s.has_own_authorization() && !out.contains(by_url) { out.push(by_url) }
+    out
+}
+
+/// The configuration itself says how to get in.
+pub fn Server.has_own_authorization(s: Server) -> bool { s.headers.any({ h => std.text.eq_ignore_ascii_case(h.0, "authorization") }) }
+
+priv fn newest(id: str) -> Option<omp.auth.Login> needs { omp.auth.Book } {
+    let out: Option<omp.auth.Login> = .None
+    for l in omp.auth.Book.logins(id, false) { if l.kind == .OAuth { out = .Some(l.clone()) } }
+    out
+}
+
+priv fn was_rejected(ids: Vec<str>) -> bool needs { omp.auth.Book } {
+    let last: i64 = 0
+    let is_rejected = false
+    for id in ids { for l in omp.auth.Book.logins(id, true) { if l.id > last { last = l.id; is_rejected = (l.disabled ?? "").starts_with(REJECTED) } } }
+    is_rejected
+}
+
+priv fn stored_token(s: Server, ids: Vec<str>, is_refused: bool) -> Login needs { omp.auth.Book, http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let found: Option<omp.auth.Login> = .None
+    for id in ids { if found is .None { found = newest(id) } }
+    let .Some(row) = found else { return if was_rejected(ids) { Login { warning: REFUSED_LOGIN } } else { Login {} } }
+    let token_url = row.text("tokenUrl") ?? omp.core.text_or(s.auth, "tokenUrl", "")
+    let hindrance = if row.refresh().is_empty() { "holds no refresh token to renew it" } else if token_url.is_empty() { "cannot be refreshed: no token endpoint is known for it" } else { "" }
+    if hindrance.is_empty() && (is_refused || row.expires() <= wall_ms() + RENEW_BEFORE_MS) {
+        match renewed(row, s, token_url) { .Some(next) => row = next, .None => return Login { warning: REFUSED_LOGIN } }
+    } else if !hindrance.is_empty() && row.expires() <= wall_ms() && omp.core.flag_at(row.data, "expiresInferred") == .Some(false) {
+        // Only an end the provider itself named is believed.
+        return Login { warning: "MCP OAuth login expired at ${iso_ms(row.expires())} and $hindrance; log in again" }
+    }
+    Login { token: .Some(row.access()) }
+}
+
+priv fn iso_ms(ms: i64) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1_000 * 1_000_000_000 })
+    let rest = "${ms % 1_000 + 1_000}"
+    text.replace("Z", ".${rest[1..4]}Z")
+}
+
+/// The login with a new token, the old one when the provider cannot be asked now, or nothing when it is over.
+priv fn renewed(old: omp.auth.Login, s: Server, token_url: str) -> Option<omp.auth.Login> needs { omp.auth.Book, http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let owner = match (try std.sys.Random.bytes(16)) { .Ok(b) => std.enc.hex_str(b.view_of()), .Err(_) => return .Some(old.clone()) }
+    let until = now_ms() + TURN_MS
+    loop {
+        if omp.auth.Book.lease(old.id, owner, wall_ms() + LEASE_MS) is .Taken { .. } { break }
+        if now_ms() >= until || (try std.tasks.sleep(std.time.millis(50))) is .Err(_) { return .Some(old.clone()) }
+    }
+    defer omp.auth.Book.release(old.id, owner)
+    // Another omp may have renewed it while this one waited.
+    let .Some(row) = newest(old.provider) else { return .None }
+    if row.access() != old.access() { return .Some(row) }
+    match (try refreshed(row, s, token_url)) {
+        .Ok(data) => {
+            let next = row.clone()
+            next.data = data
+            if omp.auth.Book.swap(row.id, row.data, next.data, owner) { .Some(next) } else { newest(old.provider) }
+        },
+        .Err(f) => {
+            if !is_over(f.message) { return .Some(row) }
+            if omp.auth.Book.disable(row.id, "$REJECTED${f.message}", row.data, owner) { .None } else { newest(old.provider) }
+        },
+    }
+}
+
+/// Whether the provider has ended the login, not merely failed to answer.
+priv fn is_over(why: str) -> bool {
+    let text = std.text.ascii_lower_str(why)
+    for word in ["invalid_grant", "invalid_token", "unauthorized_client", "revoked", "failed: 401"] { if text.contains(word) { return true } }
+    false
+}
+
+priv fn refreshed(row: omp.auth.Login, s: Server, token_url: str) -> std.json.Value needs { http.Client, std.sys.Clock } fails { Fault } {
+    // A login that knows its token endpoint knows the rest too; else the configuration does.
+    let from = if row.text("tokenUrl") is .Some(_) { row.data.clone() } else { s.auth.clone() }
+    let fields: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", row.refresh())]
+    let client = omp.core.text_or(from, "clientId", "").trim().clone()
+    if !client.is_empty() { fields.push(("client_id", client)) }
+    let resource = omp.core.text_or(from, "resource", "")
+    if resource.is_empty() && s.is_remote() && !is_same_origin(s.url, omp.core.text_or(from, "authorizationUrl", token_url)) { resource = s.url.clone() }
+    for (k, v) in [("resource", resource), ("client_secret", omp.core.text_or(from, "clientSecret", "")), ("scope", (row.text("scope") ?? "").trim().clone())] { if !v.is_empty() { fields.push((k.clone(), v.clone())) } }
+    let a = web_call(token_url, .Some(("application/x-www-form-urlencoded", web_form(fields))), 30_000)?
+    if !a.is_ok() { fail trouble("MCP OAuth refresh failed: ${a.status} ${a.body}") }
+    let v = a.json()
+    let access = omp.core.text_or(v, "access_token", "")
+    if access.is_empty() { fail trouble("MCP OAuth refresh failed: no access token") }
+    let o = omp.core.Obj.new()
+    omp.core.each_field(row.data) { k, x => o.put(k, x.clone()) }
+    for k in ["tokenUrl", "clientId", "clientSecret", "resource", "authorizationUrl"] { if omp.core.text_at(from, k) is .Some(t) { o.text(k, t) } }
+    o.text("access", access)
+    o.text("refresh", omp.core.text_or(v, "refresh_token", row.refresh()))
+    o.put("expires", std.json.Value.from_i64(wall_ms() + lifetime_ms(v)))
+    let granted = omp.core.text_or(v, "scope", "").trim().clone()
+    if !granted.is_empty() { o.text("scope", granted) }
+    omp.core.Obj.done(move o)
+}
+
+/// Finds out where to log in, runs the login and stores it. `refusal` is what the server said to omp without a login.
+priv fn log_in(s: Server, refusal: Option<Fault>, profile: str, go_on: || -> bool) -> SignedIn
+    needs { omp.auth.Book, omp.core.Front, http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Fault }
+{
+    if !s.is_remote() { fail trouble(local_refusal(s)) }
+    let at = endpoints_for(s.url, refusal)?
+    let stored = match newest(credential_id(s.url, profile)) { .Some(l) => l.data.clone(), .None => std.json.Value.Null }
+    // The configuration's own client first, then the one used last; a discovered one only if omp cannot register.
+    let client = ""
+    let secret = ""
+    for from in [s.oauth.clone(), s.auth.clone(), stored.clone()] {
+        if !client.is_empty() { break }
+        client = omp.core.text_or(from, "clientId", "").trim().clone()
+        secret = if client.is_empty() { "" } else { omp.core.text_or(from, "clientSecret", "") }
+    }
+    if client.is_empty() && at.registration.is_empty() { client = at.client_id.clone() }
+    let base = omp.core.text_or(s.oauth, "scope", "").trim().clone()
+    if base.is_empty() { base = at.scopes.clone() }
+    let missing: Option<str> = .None
+    if refusal is .Some(f) { missing = f.missing_scope() }
+    let scopes = match missing {
+        .Some(more) => joined_scopes("${omp.core.text_or(stored, "scope", "")} $base $more"),
+        .None => base,
+    }
+    let configured = omp.core.text_or(s.auth, "resource", "")
+    let resource = if !at.resource.is_empty() { at.resource.clone() } else if !configured.is_empty() { configured.clone() } else { s.url.clone() }
+    let token_url = at.token.clone()
+    let plan = SignInPlan {
+        client_id: client, client_secret: secret, scopes, prompt: omp.core.text_at(s.oauth, "prompt"), redirect_uri: omp.core.text_or(s.oauth, "redirectUri", "")
+        callback_port: omp.core.uint_at(s.oauth, "callbackPort"), callback_path: omp.core.text_or(s.oauth, "callbackPath", "")
+        resource, is_guess: at.resource.is_empty() && configured.is_empty(), at
+    }
+    let data = sign_in(plan, go_on)?
+    let id = credential_id(s.url, profile)
+    if (try omp.auth.Book.replace_all(id, [omp.auth.Login.of_oauth(id, data)])) is .Err(e) { fail trouble(e.message) }
+    // A login the configuration named differently is replaced by this one.
+    let named = omp.core.text_or(s.auth, "credentialId", "")
+    if named.starts_with("mcp_oauth") && named != id && credential_ids(s, profile).contains(named) { omp.auth.Book.replace_all(named, []) ?? () }
+    SignedIn { credential_id: id, token_url, client_id: omp.core.text_or(data, "clientId", ""), resource: omp.core.text_or(data, "resource", "") }
+}
+
+priv fn joined_scopes(text: str) -> str {
+    let out: Vec<str> = []
+    for w in text.split(" ") { if !w.is_empty() && !out.contains(w) { out.push(w.clone()) } }
+    std.text.join(out, " ")
+}
+
+/// Why omp has no login for a local server.
+pub fn local_refusal(s: Server) -> str {
+    let url = "<remote url>"
+    for a in s.args { if url.starts_with("<") && (a.starts_with("http://") || a.starts_with("https://")) { url = a.clone() } }
+    let hint = "{ \"type\": \"http\", \"url\": ${std.json.Value.Str(url).encode()} }"
+    if s.command.contains("mcp-remote") || s.args.any({ a => a.contains("mcp-remote") }) {
+        return "this server proxies OAuth through mcp-remote, which caches tokens machine-wide in ~/.mcp-auth (shared across every OMP profile). Clear ~/.mcp-auth to force a fresh login, or replace the proxy with $hint so OMP manages OAuth per profile."
+    }
+    "stdio servers manage their own credentials, so OMP has no OAuth to reauthorize. If the service supports OAuth over HTTP, configure it as $hint instead."
+}
+
+/// A configuration entry that held a login or a bearer header of its own now names the stored login. `.None`: nothing to change.
+pub fn bound_entry(entry: std.json.Value, done: SignedIn) -> Option<std.json.Value> {
+    let old = omp.core.at(entry, "auth") ?? .Null
+    let headers = omp.core.Obj.new()
+    let had_header = false
+    omp.core.each_field(omp.core.at(entry, "headers") ?? .Null) { k, v => if std.text.eq_ignore_ascii_case(k, "authorization") { had_header = true } else { headers.put(k, v.clone()) } }
+    let kept = omp.core.Obj.done(move headers)
+    if old is .Null && !had_header { return .None }
+    let oauth = omp.core.at(entry, "oauth") ?? empty()
+    let own_client = omp.core.text_or(oauth, "clientId", "")
+    let has_secret_only = own_client.is_empty() && omp.core.text_at(oauth, "clientSecret") is .Some(_)
+    let secret = if own_client.is_empty() { if omp.core.text_or(old, "clientId", "").is_empty() { Option<str>.None } else { omp.core.text_at(old, "clientSecret") } } else { omp.core.text_at(oauth, "clientSecret") }
+    let auth = omp.core.Obj.new()
+    auth.text("type", "oauth")
+    auth.text("credentialId", done.credential_id)
+    auth.text("tokenUrl", done.token_url)
+    let resource = if done.resource.is_empty() { omp.core.text_or(old, "resource", "") } else { done.resource.clone() }
+    for (k, v) in [("clientId", done.client_id.clone()), ("clientSecret", secret ?? ""), ("resource", resource)] { if !v.is_empty() { auth.text(k, v) } }
+    let next = omp.agent.with_field(entry, "auth", omp.core.Obj.done(move auth))
+    if had_header { next = omp.agent.with_field(next, "headers", kept) }
+    if !done.client_id.is_empty() && !has_secret_only { next = omp.agent.with_field(next, "oauth", omp.agent.with_field(oauth, "clientId", .Str(done.client_id.clone()))) }
+    .Some(next)
+}
+
+test "which stored login a server uses" {
+    let s = Server { name: "s", transport: "http", url: "https://a/mcp" }
+    assert credential_ids(s, "") == ["mcp_oauth:profile:default:https://a/mcp"] && credential_ids(s, "work") == ["mcp_oauth:profile:work:https://a/mcp"]
+    s.auth = std.json.Value.parse(r#"{"type":"oauth","credentialId":"mcp_oauth_1"}"#)?
+    assert credential_ids(s, "") == ["mcp_oauth_1", "mcp_oauth:profile:default:https://a/mcp"]
+    s.headers = [("authorization", "Bearer x")]
+    assert credential_ids(s, "") == ["mcp_oauth_1"]
+    s.auth = std.json.Value.parse(r#"{"type":"oauth","credentialId":"mcp_oauth:profile:other:https://a/mcp"}"#)?
+    assert credential_ids(s, "").is_empty()
+    s.headers = []
+    s.auth = std.json.Value.parse(r#"{"type":"apikey"}"#)?
+    assert credential_ids(s, "").is_empty() && iso_ms(1_700_000_000_045) == "2023-11-14T22:13:20.045Z"
+}
+
+test "an entry with a header of its own is bound to the stored login, any other stays as it is" {
+    let done = SignedIn { credential_id: "id", token_url: "https://t", client_id: "c" }
+    assert bound_entry(std.json.Value.parse(r#"{"type":"http","url":"u"}"#)?, done) is .None
+    let had = std.json.Value.parse(r#"{"type":"http","url":"u","headers":{"AUTHORIZATION":"Bearer old","X":"1"}}"#)?
+    assert bound_entry(had, done) is .Some(e) && e.encode() == r#"{"type":"http","url":"u","headers":{"X":"1"},"auth":{"type":"oauth","credentialId":"id","tokenUrl":"https://t","clientId":"c"},"oauth":{"clientId":"c"}}"#
+}

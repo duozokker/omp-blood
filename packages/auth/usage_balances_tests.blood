@@ -1,0 +1,144 @@
+namespace omp.auth
+
+priv const CC: str = "https://api.commandcode.ai/alpha"
+
+test "Command Code: two windows and the balance of the organisation that owns them" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let l = test_key("commandcode")
+        route("$CC/whoami", 200, r#"{"data":{"user":{"id":"user_1","email":"ada@example.com"},"org":{"id":"org_1","login":"acme"}}}"#)
+        route("$CC/billing/credits?orgId=org_1", 200, r#"{"credits":{"monthlyCredits":12.5,"purchasedCredits":3,"freeCredits":0.5,"planId":"pro"},"windowLimits":{"fiveHour":{"used":4,"cap":10,"resetAt":1790000000},"weekly":{"used":3,"cap":100,"exceeded":true}}}"#)
+        let .Some(r) = ask_limits(Probe { login: l.clone(), base_url: "https://api.commandcode.ai/provider/v1" }).report else { fail NotFound {} }
+        assert states(r) == ["commandcode:5h ok 40", "commandcode:7d exhausted 3", "commandcode:balance - -"].to_vec() && labels(r) == ["5-hour limit", "Weekly limit", "Credit balance"].to_vec()
+        assert resets_of(r.limits[0]) == .Some(1_790_000_000_000) && r.limits[2].amount.remaining == .Some(16.0) && r.limits[2].in_scope("orgId") == "org_1"
+        assert r.says("orgName") == "acme" && r.says("planType") == "pro" && r.says("email") == "ada@example.com"
+        http.ClientStubCtrl.clear_routes()
+        route("$CC/whoami", 200, r#"{"user":{"id":"user_2"}}"#)
+        route("$CC/billing/credits", 200, r#"{"credits":{"purchasedCredits":5}}"#)
+        let .Some(plain) = ask_limits(Probe { login: l.clone() }).report else { fail NotFound {} }
+        assert states(plain) == ["commandcode:balance - -"].to_vec()
+        assert answered(l, "", 401, "{}").status == 401 && answered(l, "", 403, "{}").status == 0
+    }
+}
+
+test "Synthetic: the weekly credits, which come back bit by bit" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let l = test_key("synthetic")
+        let r = reported(l, r#"{"planWeeklyLimit":{"percentRemaining":7.615,"nextRegenAt":"2026-07-10T08:17:04.000Z","nextRegenPercent":2}}"#)
+        assert states(r) == ["synthetic:usd:7d warning 92.385"].to_vec() && labels(r)[0] == "Synthetic Credits"
+        let .Some(w) = r.limits[0].window else { fail NotFound {} }
+        assert w.label == "7d · regen 2%/tick" && w.reset_label == .Some("regen") && w.resets_at == iso_ms("2026-07-10T08:17:04Z")
+        let bare = reported(l, r#"{"planWeeklyLimit":{"percentRemaining":0}}"#)
+        assert states(bare) == ["synthetic:usd:7d exhausted 100"].to_vec() && resets_of(bare.limits[0]) is .None
+        for body in ["{}", r#"{"planWeeklyLimit":{"nextRegenAt":"2026-07-10T08:17:04.000Z"}}"#, r#"{"planWeeklyLimit":"nope"}"#] { assert answered(l, "", 200, body).report is .None }
+    }
+}
+
+test "Venice: balances, whose state is the provider's word" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let l = test_key("venice")
+        let body = r#"{"data":{"accessPermitted":true,"apiTier":{"id":"ultra"},"balances":{"USD":0,"DIEM":0.03181079,"BUNDLED_CREDITS":12.5},"nextEpochBegins":"2026-11-24T00:00:00.000Z"}}"#
+        let r = reported(l, body)
+        assert states(r) == ["venice:usd ok -", "venice:diem-credits:epoch ok -", "venice:bundled-credits ok -"].to_vec() && labels(r) == ["USD balance", "DIEM balance", "Bundled credits"].to_vec()
+        assert windows_of(r) == "- epoch -" && resets_of(r.limits[1]) == iso_ms("2026-11-24T00:00:00Z") && r.says("apiTier") == "ultra"
+        let shut = reported(l, body.replace("true", "false").replace("12.5", "0").replace("2026-11-24T00:00:00.000Z", "unknown"))
+        assert states(shut) == ["venice:usd exhausted -", "venice:diem-credits:epoch exhausted -"].to_vec() && windows_of(shut) == "- -"
+        assert asked_with()[0] == "https://api.venice.ai/api/v1/api_keys/rate_limits Bearer test-key" && answered(l, "", 401, "{}").status == 401
+    }
+}
+
+test "Neuralwatt: energy and credits, whichever side of the total is told" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let l = test_key("neuralwatt")
+        let r = reported(l, r#"{"daily_free_energy":{"kwh_included":"0.2","kwh_remaining":0.15,"reset_at":"2100-01-01T00:00:00Z"},"subscription":{"kwh_used":1,"kwh_included":4,"kwh_reset_date":"2100-01-15T02:30:00Z"},"balance":{"credits_used_usd":3,"total_credits_usd":12,"credits_remaining_usd":9}}"#)
+        assert states(r) == ["neuralwatt:daily-free ok 25", "neuralwatt:subscription ok 25", "neuralwatt:credits ok 25"].to_vec() && labels(r) == ["Daily free", "Subscription", "API credits"].to_vec()
+        assert is_near(r.limits[0].amount.used, 0.05) && r.limits[1].amount.remaining == .Some(3.0)
+        let owing = reported(l, r#"{"daily_free_energy":null,"subscription":{"kwh_used":5,"kwh_included":4,"kwh_remaining":0,"in_overage":true},"balance":{"credits_remaining_usd":-1.5}}"#)
+        assert states(owing) == ["neuralwatt:subscription warning 100", "neuralwatt:credits exhausted -"].to_vec()
+        assert answered(l, "", 200, "{}").report is .None && answered(l, "", 503, "").report is .None && answered(l, "", 401, "").status == 401
+    }
+}
+
+test "Neuralwatt shows how full the last days were with this key, and the month's costs" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        pass(1_700_000_000_000)
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let l = test_key("neuralwatt")
+            let end = (1_700_000_000_000 / DAY_MS + 1) * DAY_MS
+            let seen: Vec<UsageEntry> = []
+            for (ago, hour, part) in [(14i64, 5i64, 1.0f64), (3, 5, 0.0), (1, 1, 0.2), (1, 20, 0.5)] {
+                seen.push(UsageEntry { at: end - (ago + 1) * DAY_MS + hour * HOUR_MS, provider: "neuralwatt", account: usage_identity(l), limit: "neuralwatt:daily-free", label: "Daily free", used: .Some(part), resets_at: .Some(end - ago * DAY_MS) })
+            }
+            Book.add_history(seen)
+            let body = "{\"daily_free_energy\":{\"kwh_included\":1,\"kwh_used\":1,\"reset_at\":\"${iso_of(end)}\"},\"usage\":{\"current_month\":{\"cost_usd\":\"10.10\",\"energy_kwh\":1.6}}}"
+            usage_answer(200, body, "")
+            let .Some(mine) = limits_of(Ask { login: l }, UsageRules {}) else { fail NotFound {} }
+            assert mine.limits[0].notes == ["Last 14 days (last seen): ··········○·▅█ (○ zero, · no data)"].to_vec()
+            assert mine.notes == ["Metered this month: $$10.10 · 1.6 kWh"].to_vec()
+            let .Some(other) = limits_of(Ask { login: Login.of_key("neuralwatt", "other", false) }, UsageRules {}) else { fail NotFound {} }
+            assert other.limits[0].notes.is_empty()
+        }
+    }
+}
+
+test "Charm Hyper tells a balance for all keys of an account; Ollama tells nothing, and says so" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let l = test_key("charm-hyper")
+        let r = reported(l, r#"{"balance":95}"#)
+        assert states(r) == ["charm-hyper:credits - -"].to_vec() && r.limits[0].amount.remaining == .Some(95.0) && is_shared(r.limits[0])
+        let _ = answered(l, "https://proxy.example", 200, "{}")
+        assert asked_with()[1] == "https://proxy.example/v1/credits Bearer test-key" && answered(l, "", 403, "{}").status == 403 && answered(l, "", 200, r#"{"balance":"95"}"#).report is .None
+        let count = http.ClientStubCtrl.request_count()
+        let quiet = reported(test_key("ollama-cloud"), "{}")
+        assert quiet.limits.is_empty() && quiet.notes == ["Ollama does not expose a standalone quota usage API; per-response token usage is reported during requests."].to_vec()
+        assert http.ClientStubCtrl.request_count() == count
+    }
+}
+
+priv fn umans_body(raw: i64, weighted: str, cap: i64, ceiling: str) -> str {
+    "{\"plan\":{\"display_name\":\"Code Pro\"},\"limits\":{\"requests\":{\"limit\":$cap,\"hard_cap\":$ceiling,\"window_seconds\":18000},\"concurrency\":{\"limit\":4}},\"window\":{\"resets_at\":\"2026-09-01T00:00:00Z\"},\"usage\":{\"requests_in_window\":$raw,\"remaining_requests\":152,$weighted\"concurrent_sessions\":1}}"
+}
+
+test "Umans: only the burst ceiling stops requests, unless there is none" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let l = test_key("umans")
+        for (raw, weighted, cap, ceiling, want) in [
+            (48i64, "\"weighted_in_window\":96,", 200i64, "400", "umans:requests:soft ok 48,umans:requests:hard ok 12"),
+            (838, "\"weighted_in_window\":207,", 500, "1000", "umans:requests:soft ok 41.4,umans:requests:hard ok 83.8"),
+            (1000, "\"weighted_in_window\":500,", 200, "400", "umans:requests:soft warning 100,umans:requests:hard exhausted 100"),
+            (400, "\"weighted_in_window\":200,", 200, "null", "umans:requests exhausted 100"),
+            (300, "\"weighted_in_window\":100,", 200, "null", "umans:requests ok 50"),
+            (48, "", 200, "400", "umans:requests ok 24"),
+        ] {
+            assert std.text.join(states(reported(l, umans_body(raw, weighted, cap, ceiling))), ",") == "$want,umans:concurrency ok 25"
+        }
+        let r = reported(l, umans_body(48, "\"priority\":{\"low\":true},", 200, "400"))
+        assert r.notes == ["Requests deprioritized after a rate-limit burst."].to_vec() && r.says("plan") == "Code Pro"
+        let .Some(w) = r.limits[0].window else { fail NotFound {} }
+        assert w.label == "rolling 5h" && w.reset_label == .Some("tick") && w.resets_at == iso_ms("2026-09-01T00:00:00Z")
+        let _ = answered(l, "https://gateway.example/team/umans/v1", 200, "{}")
+        assert urls_with("https://gateway.example/team/umans/v1/usage").len() == 1 && answered(l, "", 401, "{}").status == 401 && answered(l, "", 500, "{}").status == 0
+    }
+}
+
+test "Fireworks Nexus: a pasted key finds its user first" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let f = "https://api.fireworks.ai"
+        let who = http.ClientHeaders.new()
+        who.set("x-fireworks-account-id", "a") ?? ()
+        who.set("x-fireworks-developer-email", "u@x.dev") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url { url: "$f/verifyApiKey" }, reply: .Ok { status: 200, headers: who, body: [] } })
+        route("$f/v1/accounts/a/users?filter=email%3D%22u%40x.dev%22&pageSize=2", 200, r#"{"users":[{"name":"accounts/a/users/u"}]}"#)
+        route("$f/v1/accounts/a/users/u/nexusPlanUsage", 200, r#"{"rollingWindow":{"usedPercent":40},"monthly":{"usedPercent":95}}"#)
+        route("$f/v1/accounts/a/nexusPlans", 200, r#"{"nexusPlans":[{"state":"ENDED","level":"MINI"},{"state":"ACTIVE","level":"ULTRA"}]}"#)
+        let .Some(r) = ask_limits(Probe { login: test_key("fireworks-nexus") }).report else { fail NotFound {} }
+        assert states(r) == ["fireworks-nexus:5h ok 40", "fireworks-nexus:monthly warning 95"].to_vec() && labels(r) == ["5-hour window", "Monthly limit"].to_vec() && r.says("subscriptionPlan") == "Ultra"
+        let count = http.ClientStubCtrl.request_count()
+        let known = Login.of_oauth("fireworks-nexus", parsed(r#"{"access":"fw","accountId":"accounts/a/users/u","expires":9999999999999}"#))
+        assert ask_limits(Probe { login: known }).report is .Some(_) && http.ClientStubCtrl.request_count() == count + 2
+        pass(1_700_000_000_000)
+        assert ask_limits(Probe { login: Login.of_oauth("fireworks-nexus", parsed(r#"{"access":"fw","accountId":"accounts/a/users/u","expires":1600000000000}"#)) }).report is .None
+        assert http.ClientStubCtrl.request_count() == count + 2
+    }
+}

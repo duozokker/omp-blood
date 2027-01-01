@@ -248,30 +248,30 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [ ] AUTH-159 (P2) Saving an exchanged token retries a busy store for up to 60 s; shutdown waits for refreshes in flight (up to 125 s). packages/ai/src/auth/refresh.ts:92
 - [x] AUTH-160 (P2) A rejected refresh token after taking over a stalled refresher's lease does not disable the login. packages/ai/src/auth/refresh.ts:812
 - [x] AUTH-161 (P2) After refresh the stored organization/residency fields carry over only while the organization is unchanged; a known grant end only moves earlier. packages/ai/src/auth/refresh.ts:543
-- [ ] AUTH-162 (P2) 3, 2 and 1 days before an Anthropic grant ends (refreshExpires, else authorized+30 d), once per day: `<Provider> login for <account> expires in <duration>. Run /login <id> to renew it.` packages/coding-agent/src/session/login-expiry.ts:30
+- [x] AUTH-162 (P2) 3, 2 and 1 days before an Anthropic grant ends (refreshExpires, else authorized+30 d), once per day: `<Provider> login for <account> expires in <duration>. Run /login <id> to renew it.` packages/coding-agent/src/session/login-expiry.ts:30
 
 ### Usage limits: service and cache
 
 - [x] AUTH-163 (P1) A usage report holds provider, fetchedAt, limits[] (id, label, scope{provider, accountId, projectId, orgId, modelId, tier, windowId, shared, sharedGroup}, window{id,label,durationMs,resetsAt}, amount{used,limit,remaining,usedFraction,unit percent/tokens/requests/credits/usd/kwh/minutes/bytes/unknown}, status ok/warning/exhausted/unknown, notes), optional resetCredits, credits, notes, metadata, raw packages/ai/src/usage.ts:1
 - [x] AUTH-164 (P1) Used fraction is taken from usedFraction, else used/limit (limit>0), else used/100 for percent, else 1-remainingFraction floored at 0 packages/ai/src/usage.ts:1
-- [ ] AUTH-165 (P1) Only providers with a usage adapter get usage rows; a provider paused by its auth rules (`disabled "<reason>"`) has none and is never probed packages/ai/src/auth/usage.ts:213
-- [ ] AUTH-166 (P1) A successful report is cached for usage.refreshInterval (default 5m) shortened by up to 25% random jitter, never below the provider's minimum interval or the report's metadata.pollAfterMs packages/ai/src/auth/usage.ts:629
-- [ ] AUTH-167 (P1) A failed fetch serves the last good report (kept at most 24h past its last success) and cools that account down for the provider backoff (default 10s) with ±25% jitter; with no prior value the account shows nothing packages/ai/src/auth/usage.ts:643
-- [ ] AUTH-168 (P1) An OAuth token within the refresh skew is refreshed before the usage probe and persisted; a definitive failure on an expired token is handled as a dead credential, any other failure probes with the old token packages/ai/src/auth/usage.ts:404
-- [ ] AUTH-169 (P1) Usage requests time out after 10s; concurrent requests for one account share a single in-flight fetch; a user-forced refresh bypasses the cache at most once per 5 min TTL floor where a provider declares one packages/ai/src/auth/usage.ts:603
-- [ ] AUTH-170 (P1) Cache keys use the stable account identity (account id / email / org), falling back to a hash of the secret only when none exists, so token refresh does not miss the cache; keys are prefixed `usage_cache:` and persisted in agent.db across processes packages/ai/src/auth/usage-cache.ts:10
+- [x] AUTH-165 (P1) Only providers with a usage adapter get usage rows; a provider paused by its auth rules (`disabled "<reason>"`) has none and is never probed packages/ai/src/auth/usage.ts:213
+- [x] AUTH-166 (P1) A successful report is cached for usage.refreshInterval (default 5m) shortened by up to 25% random jitter, never below the provider's minimum interval or the report's metadata.pollAfterMs packages/ai/src/auth/usage.ts:629
+- [x] AUTH-167 (P1) A failed fetch serves the last good report (kept at most 24h past its last success) and cools that account down for the provider backoff (default 10s) with ±25% jitter; with no prior value the account shows nothing packages/ai/src/auth/usage.ts:643
+- [x] AUTH-168 (P1) An OAuth token within the refresh skew is refreshed before the usage probe and persisted; a definitive failure on an expired token is handled as a dead credential, any other failure probes with the old token packages/ai/src/auth/usage.ts:404
+- [x] AUTH-169 (P1) Usage requests time out after 10s; concurrent requests for one account share a single in-flight fetch; a user-forced refresh bypasses the cache at most once per 5 min TTL floor where a provider declares one packages/ai/src/auth/usage.ts:603
+- [x] AUTH-170 (P1) Cache keys use the stable account identity (account id / email / org), falling back to a hash of the secret only when none exists, so token refresh does not miss the cache; keys are prefixed `usage_cache:` and persisted in agent.db across processes packages/ai/src/auth/usage-cache.ts:10
 - [ ] AUTH-171 (P1) Status-line and routing lookups do not wait on the network: the last-known report is returned at once while a background refresh runs, with limits whose window already reset dropped packages/ai/src/auth/usage.ts:1057
-- [ ] AUTH-172 (P1) Rate-limit response headers update the cached report of the account that signed the request, at most once per 60s per account unless a limit is exhausted; header limits replace same-id limits and keep the others packages/ai/src/auth/usage.ts:768
-- [ ] AUTH-173 (P1) Reports of the same account are merged only when comparable identifiers agree (org scoped: one email with two orgs stays two rows); merged reports keep every contributing credential id packages/ai/src/auth/usage-report.ts:1
-- [ ] AUTH-174 (P2) With usage polling off, a report is fetched only when a manual refresh epoch advanced or a cached exhausted limit's reset time passed; otherwise the last good value is shown packages/ai/src/auth/usage.ts:540
-- [ ] AUTH-175 (P2) A 429 with Retry-After (seconds or HTTP date) holds the usage endpoint until the later of that time and the failure backoff; the cached value is served meanwhile packages/ai/src/auth/usage.ts:521
-- [ ] AUTH-176 (P2) A 401/403 from the usage endpoint clears that account's cached report instead of serving last-good, and counts as an auth failure for health checks packages/ai/src/auth/usage.ts:502
-- [ ] AUTH-177 (P2) Every fetched report with limits is appended to the usage_history table (account key, limit id, label, window, used fraction, status, reset time), updating the last row of a series instead of always inserting packages/ai/src/auth/sqlite-credential-store.ts:696
+- [x] AUTH-172 (P1) Rate-limit response headers update the cached report of the account that signed the request, at most once per 60s per account unless a limit is exhausted; header limits replace same-id limits and keep the others packages/ai/src/auth/usage.ts:768
+- [x] AUTH-173 (P1) Reports of the same account are merged only when comparable identifiers agree (org scoped: one email with two orgs stays two rows); merged reports keep every contributing credential id packages/ai/src/auth/usage-report.ts:1
+- [x] AUTH-174 (P2) With usage polling off, a report is fetched only when a manual refresh epoch advanced or a cached exhausted limit's reset time passed; otherwise the last good value is shown packages/ai/src/auth/usage.ts:540
+- [x] AUTH-175 (P2) A 429 with Retry-After (seconds or HTTP date) holds the usage endpoint until the later of that time and the failure backoff; the cached value is served meanwhile packages/ai/src/auth/usage.ts:521
+- [x] AUTH-176 (P2) A 401/403 from the usage endpoint clears that account's cached report instead of serving last-good, and counts as an auth failure for health checks packages/ai/src/auth/usage.ts:502
+- [x] AUTH-177 (P2) Every fetched report with limits is appended to the usage_history table (account key, limit id, label, window, used fraction, status, reset time), updating the last row of a series instead of always inserting packages/ai/src/auth/sqlite-credential-store.ts:696
 - [ ] AUTH-178 (P2) Each completed model request records observed usage (provider, model, input/output/cache tokens, costUsd, client) for the client-usage summary packages/ai/src/auth/usage.ts:725
 - [ ] AUTH-179 (P2) Usage collection covers stored accounts plus env-token or env-key accounts when nothing is stored; a runtime --api-key or config key replaces the stored pool; duplicate stored accounts are pruned first packages/ai/src/auth/usage.ts:858
-- [ ] AUTH-180 (P2) A provider with no usage endpoint still shows rows from live rate-limit blocks: each blocked account reads exhausted until the retry-after deadline, others 0% packages/ai/src/auth/usage-report.ts:180
+- [x] AUTH-180 (P2) A provider with no usage endpoint still shows rows from live rate-limit blocks: each blocked account reads exhausted until the retry-after deadline, others 0% packages/ai/src/auth/usage-report.ts:180
 - [ ] AUTH-181 (P2) A retry-after block with window id `retry-after` and media-tier limits are displayed but do not feed chat routing reserve checks packages/ai/src/usage.ts:1
-- [ ] AUTH-182 (P2) A fresh report showing quota restored lifts the matching usage block early (reconcile), except blocks the provider strategy cannot vouch for packages/ai/src/auth/usage.ts:622
+- [x] AUTH-182 (P2) A fresh report showing quota restored lifts the matching usage block early (reconcile), except blocks the provider strategy cannot vouch for packages/ai/src/auth/usage.ts:622
 - [ ] AUTH-183 (P2) Extensions can register or replace a usage adapter at runtime; a replaced adapter invalidates cached reports, a first adapter keeps them, and a `supports` that throws is warned once and skipped packages/ai/src/auth/usage.ts:248
 - [ ] AUTH-184 (P2) When a broker-covered account is used, usage comes from the broker store rather than a local probe (except local-only and on-demand providers) packages/ai/src/auth/usage.ts:1104
 
@@ -284,29 +284,29 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-189 (P1) openai-codex response headers `x-codex-{primary,secondary}-{used-percent,window-minutes,reset-at}` update the report without a probe packages/ai/src/usage/openai-codex.ts:625
 - [x] AUTH-190 (P2) anthropic report also fetches the profile (plan, rate_limit_tier; a `*_zero` tier marks Extra Usage as the quota), fast-mode availability and saved resets; a failed side probe keeps the previous values packages/ai/src/usage/claude.ts:816
 - [ ] AUTH-191 (P2) openai-codex account tier: pro/promax → pro; plus/business/team/enterprise/edu/teacher/health/gov and prolite → paid; free/go → free; unknown never gates model selection; verified-access lookup adds a badge and never fails the report packages/ai/src/usage/openai-codex.ts:866
-- [ ] AUTH-192 (P2) github-copilot: monthly Premium Requests or AI Credits quotas plus per-model items, from api.github.com or the enterprise api.<domain>; token-based billing flag is recorded on the stored row packages/ai/src/usage/github-copilot.ts:76
-- [ ] AUTH-193 (P2) cursor: weekly or USD limits (Cursor Models, Other Models, Personal Usage) from api2.cursor.sh DashboardService GetPlanInfo and GetCurrentPeriodUsage packages/ai/src/usage/cursor.ts:64
-- [ ] AUTH-194 (P2) google-ai-ultra (OAuth): one `Monthly allowance` window from generativelanguage.googleapis.com packages/ai/src/usage/google-ai-ultra.ts:38
-- [ ] AUTH-195 (P2) kimi-code and kimi-code-global: GET <base>/usages, windows labelled by duration (Nd/Nh) with a 7 Day summary; accepts OAuth token or API key packages/ai/src/usage/kimi.ts:270
-- [ ] AUTH-196 (P2) zai: GET api.z.ai/api/monitor/usage/quota/limit and model-usage; `ZAI <window> Token Quota` and `Credit Quota` limits with per-model shares packages/ai/src/usage/zai.ts:15
-- [ ] AUTH-197 (P2) minimax-code: GET api.minimax.io/v1/token_plan/remains, one limit per model bucket and window labelled `N Hour`/`N Minute` packages/ai/src/usage/minimax-code.ts:92
-- [ ] AUTH-198 (P2) opencode-go: GET opencode.ai/zen/go/v1/usage, limits 5 Hour, Weekly, Monthly packages/ai/src/usage/opencode-go.ts:31
-- [ ] AUTH-199 (P2) cline-pass: /users/me/plan/usage-limits and /users/me, limits 5 Hour, Weekly, Monthly labelled ClinePass packages/ai/src/usage/cline-pass.ts:14
-- [ ] AUTH-200 (P2) commandcode: api.commandcode.ai /alpha/whoami and /alpha/billing/credits, `5-hour limit`, `Weekly limit` and `Credit balance` packages/ai/src/usage/commandcode.ts:95
-- [ ] AUTH-201 (P2) kiro: monthly credit limits labelled with plan name, bonus and add-on rows, `Overage credits`, and an effective-credits summary packages/ai/src/usage/kiro.ts:208
-- [ ] AUTH-202 (P2) xai-oauth: `SuperGrok Weekly Credits`, per product (Grok Build, API) weekly limits, `SuperGrok Monthly Included` and `On-demand` packages/ai/src/usage/xai-oauth.ts:240
-- [ ] AUTH-203 (P2) devin: protobuf GetUserStatus yields plan period, daily/weekly quotas, prompt/flow/flex credit buckets and ACU packages/ai/src/usage/devin.ts:46
-- [ ] AUTH-204 (P2) umans: GET api.code.umans.ai/v1/usage, `Requests (rolling 5h)`, soft cap, burst ceiling and `Concurrency` packages/ai/src/usage/umans.ts:80
-- [ ] AUTH-205 (P2) ollama and ollama-cloud accounts appear in usage with no limits and the note \`Ollama does not expose a standalone quota usage API; per-response token usage is reported during requests.\` packages/ai/src/usage/ollama.ts:1
-- [ ] AUTH-206 (P3) alibaba-token-plan: console cookie credential scraped from home.qwencloud.com or bailian.console.aliyun.com, 5h/7d/monthly credit limits packages/ai/src/usage/alibaba-token-plan.ts:20
-- [ ] AUTH-207 (P3) synthetic: api.synthetic.new/v2/quotas, 7d USD `Synthetic Credits` limit packages/ai/src/usage/synthetic.ts:12
-- [ ] AUTH-208 (P3) venice: `USD balance`, `DIEM balance` (epoch reset) and `Bundled credits` from api.venice.ai/api/v1 packages/ai/src/usage/venice.ts:66
-- [ ] AUTH-209 (P3) neuralwatt: `Daily free` (1d) and kWh `Subscription` limits packages/ai/src/usage/neuralwatt.ts:90
-- [ ] AUTH-210 (P3) fireworks-nexus: 5 Hour and Monthly limits, 10s timeout, expired OAuth skipped packages/ai/src/usage/fireworks-nexus.ts:85
-- [ ] AUTH-211 (P3) charm-hyper: `Credit balance` from <base>/credits packages/ai/src/usage/charm-hyper.ts:25
-- [ ] AUTH-212 (P3) muse-code (OAuth): `Weekly` limit, 5 min failure backoff packages/ai/src/usage/muse-code.ts:110
-- [ ] AUTH-213 (P3) stencil: 5 Hour, Weekly and 30 Day (media) limits with server poll hint (default 15s) packages/ai/src/usage/stencil.ts:28
-- [ ] AUTH-214 (P3) litellm: api-key usage row id `litellm` for proxy spend/budget packages/ai/src/usage/litellm.ts:90
+- [x] AUTH-192 (P2) github-copilot: monthly Premium Requests or AI Credits quotas plus per-model items, from api.github.com or the enterprise api.<domain>; token-based billing flag is recorded on the stored row packages/ai/src/usage/github-copilot.ts:76
+- [x] AUTH-193 (P2) cursor: weekly or USD limits (Cursor Models, Other Models, Personal Usage) from api2.cursor.sh DashboardService GetPlanInfo and GetCurrentPeriodUsage packages/ai/src/usage/cursor.ts:64
+- [x] AUTH-194 (P2) google-ai-ultra (OAuth): one `Monthly allowance` window from generativelanguage.googleapis.com packages/ai/src/usage/google-ai-ultra.ts:38
+- [x] AUTH-195 (P2) kimi-code and kimi-code-global: GET <base>/usages, windows labelled by duration (Nd/Nh) with a 7 Day summary; accepts OAuth token or API key packages/ai/src/usage/kimi.ts:270
+- [x] AUTH-196 (P2) zai: GET api.z.ai/api/monitor/usage/quota/limit and model-usage; `ZAI <window> Token Quota` and `Credit Quota` limits with per-model shares packages/ai/src/usage/zai.ts:15
+- [x] AUTH-197 (P2) minimax-code: GET api.minimax.io/v1/token_plan/remains, one limit per model bucket and window labelled `N Hour`/`N Minute` packages/ai/src/usage/minimax-code.ts:92
+- [x] AUTH-198 (P2) opencode-go: GET opencode.ai/zen/go/v1/usage, limits 5 Hour, Weekly, Monthly packages/ai/src/usage/opencode-go.ts:31
+- [x] AUTH-199 (P2) cline-pass: /users/me/plan/usage-limits and /users/me, limits 5 Hour, Weekly, Monthly labelled ClinePass packages/ai/src/usage/cline-pass.ts:14
+- [x] AUTH-200 (P2) commandcode: api.commandcode.ai /alpha/whoami and /alpha/billing/credits, `5-hour limit`, `Weekly limit` and `Credit balance` packages/ai/src/usage/commandcode.ts:95
+- [x] AUTH-201 (P2) kiro: monthly credit limits labelled with plan name, bonus and add-on rows, `Overage credits`, and an effective-credits summary packages/ai/src/usage/kiro.ts:208
+- [x] AUTH-202 (P2) xai-oauth: `SuperGrok Weekly Credits`, per product (Grok Build, API) weekly limits, `SuperGrok Monthly Included` and `On-demand` packages/ai/src/usage/xai-oauth.ts:240
+- [x] AUTH-203 (P2) devin: protobuf GetUserStatus yields plan period, daily/weekly quotas, prompt/flow/flex credit buckets and ACU packages/ai/src/usage/devin.ts:46
+- [x] AUTH-204 (P2) umans: GET api.code.umans.ai/v1/usage, `Requests (rolling 5h)`, soft cap, burst ceiling and `Concurrency` packages/ai/src/usage/umans.ts:80
+- [x] AUTH-205 (P2) ollama and ollama-cloud accounts appear in usage with no limits and the note \`Ollama does not expose a standalone quota usage API; per-response token usage is reported during requests.\` packages/ai/src/usage/ollama.ts:1
+- [x] AUTH-206 (P3) alibaba-token-plan: console cookie credential scraped from home.qwencloud.com or bailian.console.aliyun.com, 5h/7d/monthly credit limits packages/ai/src/usage/alibaba-token-plan.ts:20
+- [x] AUTH-207 (P3) synthetic: api.synthetic.new/v2/quotas, 7d USD `Synthetic Credits` limit packages/ai/src/usage/synthetic.ts:12
+- [x] AUTH-208 (P3) venice: `USD balance`, `DIEM balance` (epoch reset) and `Bundled credits` from api.venice.ai/api/v1 packages/ai/src/usage/venice.ts:66
+- [x] AUTH-209 (P3) neuralwatt: `Daily free` (1d) and kWh `Subscription` limits packages/ai/src/usage/neuralwatt.ts:90
+- [x] AUTH-210 (P3) fireworks-nexus: 5 Hour and Monthly limits, 10s timeout, expired OAuth skipped packages/ai/src/usage/fireworks-nexus.ts:85
+- [x] AUTH-211 (P3) charm-hyper: `Credit balance` from <base>/credits packages/ai/src/usage/charm-hyper.ts:25
+- [x] AUTH-212 (P3) muse-code (OAuth): `Weekly` limit, 5 min failure backoff packages/ai/src/usage/muse-code.ts:110
+- [x] AUTH-213 (P3) stencil: 5 Hour, Weekly and 30 Day (media) limits with server poll hint (default 15s) packages/ai/src/usage/stencil.ts:28
+- [x] AUTH-214 (P3) litellm: api-key usage row id `litellm` for proxy spend/budget packages/ai/src/usage/litellm.ts:90
 
 ### Saved rate-limit resets
 
@@ -336,11 +336,11 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Usage display rules
 
-- [ ] AUTH-238 (P1) Limits sharing a sharedGroup are shown once; a limit whose tier is not in its label is titled `<label> (<tier>)`; a window label already contained in the title or `quota window`/`allowance` is omitted packages/coding-agent/src/session/usage-display.ts:61
-- [ ] AUTH-239 (P2) A window stranded by a longer exhausted window of covering scope is shown exhausted with note `Blocked until <label> resets` and that reset time packages/coding-agent/src/session/usage-display.ts:293
-- [ ] AUTH-240 (P2) Credits render as `N credits` (max 2 decimals, `<0.01 credits`), `unlimited credits`, `credits available`, `no credits` or `credit balance unknown`, with `· paying for requests`, `· overage cap reached` or `· spend cap reached` packages/coding-agent/src/session/usage-display.ts:202
-- [ ] AUTH-241 (P2) Neuralwatt and google-ai-ultra use custom allowance text (` /  · left`, `X% used (Y% remaining)`); Ultra is critical at 95% and shows `Usage temporarily unavailable` instead of `no usage data` packages/coding-agent/src/session/usage-display.ts:17
-- [ ] AUTH-242 (P2) Per-model shares render under `Share of usage by model:` as `<model>: N%` packages/coding-agent/src/session/usage-display.ts:42
+- [x] AUTH-238 (P1) Limits sharing a sharedGroup are shown once; a limit whose tier is not in its label is titled `<label> (<tier>)`; a window label already contained in the title or `quota window`/`allowance` is omitted packages/coding-agent/src/session/usage-display.ts:61
+- [x] AUTH-239 (P2) A window stranded by a longer exhausted window of covering scope is shown exhausted with note `Blocked until <label> resets` and that reset time packages/coding-agent/src/session/usage-display.ts:293
+- [x] AUTH-240 (P2) Credits render as `N credits` (max 2 decimals, `<0.01 credits`), `unlimited credits`, `credits available`, `no credits` or `credit balance unknown`, with `· paying for requests`, `· overage cap reached` or `· spend cap reached` packages/coding-agent/src/session/usage-display.ts:202
+- [x] AUTH-241 (P2) Neuralwatt and google-ai-ultra use custom allowance text (` /  · left`, `X% used (Y% remaining)`); Ultra is critical at 95% and shows `Usage temporarily unavailable` instead of `no usage data` packages/coding-agent/src/session/usage-display.ts:17
+- [x] AUTH-242 (P2) Per-model shares render under `Share of usage by model:` as `<model>: N%` packages/coding-agent/src/session/usage-display.ts:42
 
 ### Auth broker: server
 
@@ -421,7 +421,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-305 (P2) `omp auth import <file\|->` merges: OAuth replaces the same account, an API key replaces the provider's key, others kept; errors name the entry (`… is not valid JSON.`, wrong version, missing key, missing refresh token from a broker snapshot, unknown type) packages/coding-agent/src/commands/auth.ts:104
 - [x] AUTH-306 (P2) `omp auth key [<key>\|-]` prints the agent.db master key or installs one and re-encrypts under it packages/coding-agent/src/commands/auth.ts:1
 - [ ] AUTH-307 (P2) With a broker configured export/import refuse: `error: omp uses the auth broker at <url>; credentials live there, not in this machine's agent.db.` exit 1 packages/coding-agent/src/commands/auth.ts:240
-- [ ] AUTH-308 (P2) Bad arguments give usage errors: `Missing credential file. Usage: omp auth import <file\|->`, `Unexpected argument "x". Usage: …` packages/coding-agent/src/commands/auth.ts:232
+- [x] AUTH-308 (P2) Bad arguments give usage errors: `Missing credential file. Usage: omp auth import <file\|->`, `Unexpected argument "x". Usage: …` packages/coding-agent/src/commands/auth.ts:232
 - [x] AUTH-309 (P2) `omp token` prints the resolved access token or key for a provider packages/coding-agent/src/commands/token.ts:1
 - [ ] AUTH-310 (P2) /session pin [account] pins a stored OAuth account for this session's provider, /session unpin returns to automatic selection packages/coding-agent/src/slash-commands/builtin-session.ts:485
 - [ ] AUTH-311 (P2) /usage reset [provider/credential-id\|provider/active][:credit-id] spends a saved reset; claude, codex, omp and pass are provider aliases; unknown provider errors `Use anthropic, openai-codex or stencil.` packages/coding-agent/src/slash-commands/helpers/reset-usage.ts:41
@@ -429,18 +429,18 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### CLI: usage
 
-- [ ] AUTH-313 (P1) `omp usage [--provider] [--json] [--redact]` loads credentials and extension providers and prints per provider: `<name> — N account(s)`, per account identity · org · plan and each limit with bar, percent and reset time packages/coding-agent/src/cli/usage-cli.ts:963
-- [ ] AUTH-314 (P1) Accounts without data show `<label> — no usage data`; rejected ones a red re-login line; disabled ones `✗ <label> — disabled …: <cause> (re-login to restore)`; blocked ones `(retry in <t>)` packages/coding-agent/src/cli/usage-cli.ts:1006
-- [ ] AUTH-315 (P1) With nothing to show: `No usage data. Stored credentials are for providers without a usage endpoint.` or `No credentials found. Run \`omp\` and use /login to add accounts.` packages/coding-agent/src/cli/usage-cli.ts:1947
-- [ ] AUTH-316 (P2) Account headers add `✦ N saved reset(s)`, `M usable now`, expiry date, `expired (date)`, `unavailable: <reason>` and `fetched <t> ago` packages/coding-agent/src/cli/usage-cli.ts:395
-- [ ] AUTH-317 (P2) Expiring logins warn `re-login within <t>` (Anthropic grants expire ~30d after login) and expired ones `re-login now` packages/coding-agent/src/cli/usage-cli.ts:611
-- [ ] AUTH-318 (P2) With several accounts a `capacity:` line aggregates remaining quota per window packages/coding-agent/src/cli/usage-cli.ts:1038
+- [x] AUTH-313 (P1) `omp usage [--provider] [--json] [--redact]` loads credentials and extension providers and prints per provider: `<name> — N account(s)`, per account identity · org · plan and each limit with bar, percent and reset time packages/coding-agent/src/cli/usage-cli.ts:963
+- [x] AUTH-314 (P1) Accounts without data show `<label> — no usage data`; rejected ones a red re-login line; disabled ones `✗ <label> — disabled …: <cause> (re-login to restore)`; blocked ones `(retry in <t>)` packages/coding-agent/src/cli/usage-cli.ts:1006
+- [x] AUTH-315 (P1) With nothing to show: `No usage data. Stored credentials are for providers without a usage endpoint.` or `No credentials found. Run \`omp\` and use /login to add accounts.` packages/coding-agent/src/cli/usage-cli.ts:1947
+- [x] AUTH-316 (P2) Account headers add `✦ N saved reset(s)`, `M usable now`, expiry date, `expired (date)`, `unavailable: <reason>` and `fetched <t> ago` packages/coding-agent/src/cli/usage-cli.ts:395
+- [x] AUTH-317 (P2) Expiring logins warn `re-login within <t>` (Anthropic grants expire ~30d after login) and expired ones `re-login now` packages/coding-agent/src/cli/usage-cli.ts:611
+- [x] AUTH-318 (P2) With several accounts a `capacity:` line aggregates remaining quota per window packages/coding-agent/src/cli/usage-cli.ts:1038
 - [ ] AUTH-319 (P2) `omp usage --json` prints reports plus accounts without usage as JSON; broker failures print `Error: usage fetch failed: the auth broker did not answer.` or `Error: auth broker request failed: …` packages/coding-agent/src/cli/usage-cli.ts:1935
-- [ ] AUTH-320 (P2) `--history [--days 7]` shows recorded snapshots as peak per bucket per account and window (`Usage history · last <t>`), JSON with --json packages/coding-agent/src/cli/usage-cli.ts:1155
-- [ ] AUTH-321 (P2) `omp usage invalidate [--provider]` prints `Invalidated cached usage reports for provider "<p>".` or `… for all providers.` packages/coding-agent/src/cli/usage-cli.ts:1733
-- [ ] AUTH-322 (P2) `omp usage accounts` lists OAuth accounts with their identity keys (for account pools and clients files) packages/coding-agent/src/cli/usage-cli.ts:1770
+- [x] AUTH-320 (P2) `--history [--days 7]` shows recorded snapshots as peak per bucket per account and window (`Usage history · last <t>`), JSON with --json packages/coding-agent/src/cli/usage-cli.ts:1155
+- [x] AUTH-321 (P2) `omp usage invalidate [--provider]` prints `Invalidated cached usage reports for provider "<p>".` or `… for all providers.` packages/coding-agent/src/cli/usage-cli.ts:1733
+- [x] AUTH-322 (P2) `omp usage accounts` lists OAuth accounts with their identity keys (for account pools and clients files) packages/coding-agent/src/cli/usage-cli.ts:1770
 - [ ] AUTH-323 (P2) `omp usage reset` lists `Saved rate-limit resets:` per account and spends a targeted one; other providers are refused with `Saved resets exist only for Codex, Claude and omp pass accounts.…` packages/coding-agent/src/cli/usage-cli.ts:1516
-- [ ] AUTH-324 (P3) `omp usage clients [--days]` prints per-client token burn or says how clients report it packages/coding-agent/src/cli/usage-cli.ts:1353
+- [x] AUTH-324 (P3) `omp usage clients [--days]` prints per-client token burn or says how clients report it packages/coding-agent/src/cli/usage-cli.ts:1353
 
 ### CLI: auth-broker
 

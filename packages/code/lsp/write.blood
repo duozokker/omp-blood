@@ -1,0 +1,298 @@
+/// What writing a file sets off: the servers learn of it, one of them may format the text before it is saved, and their complaints
+/// go back with the answer.
+///
+/// `write_through` saves one file. A server that is slow does not hold the caller: the text is saved after `BUDGET_MS` at the latest,
+/// and complaints that come later are in `late_notice`.
+namespace omp.code.lsp
+
+/// For starting the servers, and then for all that comes before the complaints.
+priv const BUDGET_MS: u64 = 5_000
+/// How long the caller waits for complaints.
+priv const INLINE_MS: u64 = 500
+
+pub struct Batch {
+    /// The same for all writes of one answer of the model.
+    pub id: str
+    /// No further write follows in that answer: now the files are formatted and looked at.
+    pub is_last: bool
+}
+
+pub struct Write {
+    pub session: str
+    pub cwd: str
+    /// Absolute.
+    pub path: str
+    /// The bytes as they are to be on the disk.
+    pub body: str
+    pub batch: Option<Batch> = .None
+}
+
+pub struct Written {
+    /// `false`: `save` refused, and nothing else was done.
+    pub is_saved: bool = true
+    /// What is on the disk now.
+    pub body: str = ""
+    /// A formatter changed the text.
+    pub was_formatted: bool = false
+    pub findings: Option<Findings> = .None
+    /// Files of earlier writes of the batch that were formatted now: path, text before, text after.
+    pub others: Vec<(str, str, str)> = []
+}
+
+pub struct WriteOptions {
+    pub formats: bool = false
+    pub diagnoses: bool = false
+    /// Complaints the session has been told already are left out.
+    pub skips_known: bool = false
+    pub late_ms: u64 = 12_000
+}
+
+/// The settings for the `edit` tool or for `write`.
+pub fn write_options(is_edit: bool) -> WriteOptions needs { omp.core.Settings } {
+    let is_on = omp.core.setting_flag("lsp.enabled", true)
+    WriteOptions {
+        formats: is_on && omp.core.setting_flag("lsp.formatOnWrite", false)
+        diagnoses: is_on && (if is_edit { omp.core.setting_flag("lsp.diagnosticsOnEdit", false) } else { omp.core.setting_flag("lsp.diagnosticsOnWrite", true) })
+        skips_known: omp.core.setting_flag("lsp.diagnosticsDeduplicate", true)
+        late_ms: std.num.max(12_000, omp.core.setting_uint("lsp.requestTimeout", 10) * 1000)
+    }
+}
+
+/// A file of a batch that is saved and waits for the last write.
+pub struct Waiting { pub path: str, pub body: str, pub change: Change }
+pub struct Open { pub files: Vec<Waiting> = [], pub options: WriteOptions }
+
+/// Writes one file. `save` puts a text at a path and says whether that worked; it is called once, or again with the formatted text,
+/// and in a batch also for the other files. It must keep the reason of a failure itself.
+pub fn write_through(w: Write, o: WriteOptions, policy: Policy, save: |str, str| -> bool) -> Written
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front }
+{
+    let change: Change = if is_there(w.path) { .Changed } else { .Created }
+    let .Some(b) = w.batch else { return run_write(w, o, policy, change, false, save) }
+    if !save(w.path, w.body) {
+        if b.is_last { let _ = flush_batch(w.session, b.id, w.cwd, policy, save) }
+        return Written { is_saved: false }
+    }
+    let key = "${w.session}\n${b.id}"
+    Servers.with { mut h =>
+        let open = match h.batches.lookup(key) { .Some(x) => x.clone(), .None => Open { options: o.clone() } }
+        open.options.formats = open.options.formats || o.formats
+        open.options.diagnoses = open.options.diagnoses || o.diagnoses
+        open.options.skips_known = open.options.skips_known || o.skips_known
+        open.options.late_ms = std.num.max(open.options.late_ms, o.late_ms)
+        let file = Waiting { path: w.path.clone(), body: w.body.clone(), change }
+        match open.files.find_index({ f => f.path == w.path }) { .Some(i) => open.files[i] = file, .None => open.files.push(file) }
+        h.batches.insert(key.clone(), open)
+    }
+    if !b.is_last { return Written { body: w.body.clone() } }
+    let out = flush_batch(w.session, b.id, w.cwd, policy, save)
+    let own = out.others.find({ x => x.0 == w.path })
+    out.body = match own { .Some(x) => x.2.clone(), .None => read_back(w.path) ?? w.body.clone() }
+    out.was_formatted = own is .Some(_)
+    out.others.retain({ x => x.0 != w.path })
+    out
+}
+
+priv fn read_back(path: str) -> Option<str> needs { std.sys.Fs } { match (try std.sys.Fs.read(path)) { .Ok(b) => .Some(std.text.from_utf8_lossy(b)), .Err(_) => .None } }
+
+/// Formats and looks at the saved files of a batch. Also for a batch whose last write failed before it got here.
+pub fn flush_batch(session: str, id: str, cwd: str, policy: Policy, save: |str, str| -> bool) -> Written
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front }
+{
+    let found: Option<Open> = .None
+    Servers.with { mut h => found = h.batches.remove("$session\n$id") }
+    let out = Written {}
+    let .Some(open) = found else { return out }
+    let list: Vec<Findings> = []
+    for f in open.files {
+        // Another write of the batch may have changed it since.
+        let body = match (try std.sys.Fs.read(f.path)) { .Ok(b) => std.text.from_utf8_lossy(b), .Err(e) => if omp.files.is_missing(e) { continue } else { f.body.clone() } }
+        let one = run_write(Write { session: session.clone(), cwd: cwd.clone(), path: f.path.clone(), body: body.clone() }, open.options, policy, f.change, true, save)
+        if one.was_formatted { out.others.push((f.path.clone(), body, one.body.clone())) }
+        if one.findings is .Some(x) { list.push(x.clone()) }
+    }
+    out.findings = join_findings(list, open.options.diagnoses)
+    out
+}
+
+/// How far the save is.
+priv struct Commit { disk: Option<str>, has_failed: bool = false, is_told: bool = false }
+
+/// A server of the file, as far as it runs.
+priv struct Hand { server: Server, id: Option<u64> = .None, after: u64 = 0, version: Option<u64> = .None }
+
+priv fn run_write(w: Write, o: WriteOptions, policy: Policy, change: Change, is_on_disk: bool, save: |str, str| -> bool) -> Written
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front }
+{
+    let doc = document_path(w.cwd, w.path)
+    let serial = note_write(w.session, w.path)
+    let c = Commit { disk: if is_on_disk { .Some(w.body.clone()) } else { .None } }
+    let out = Written { body: w.body.clone() }
+    let servers: Vec<Server> = []
+    if o.formats || o.diagnoses {
+        let table = table_of(w.cwd, policy)
+        servers = table.servers_for(w.path)
+        keep_table(w.cwd, table)
+    }
+    if servers.is_empty() {
+        out.is_saved = c.commit(w.path, w.body, save)
+        if out.is_saved { c.tell(w.cwd, doc, change) }
+        return out
+    }
+    let hands: Vec<Hand> = []
+    for s in servers { if s.cli is .None { hands.push(Hand { server: s.clone() }) } }
+    // A server that does not come up must not hold every edit for its whole start.
+    let is_slow = false
+    if o.diagnoses { for i in 0..hands.len() { if !hands[i].reach(w.cwd, omp.code.now_ms() + BUDGET_MS) { is_slow = true } } }
+    let formatter = ""
+    begin_write(doc)
+    let done: Result<(), Fault> = if is_slow { .Err(Fault { kind: .Timeout, message: "" }) } else { try bring(w, o, doc, change, servers, mut hands, mut c, mut out.body, mut formatter, save) }
+    // Whatever went wrong with the servers, the text is saved.
+    out.is_saved = !c.has_failed && c.commit(w.path, out.body, save)
+    if out.is_saved { c.tell(w.cwd, doc, change) }
+    end_write(doc)
+    if !out.is_saved { return out }
+    out.was_formatted = out.body != w.body
+    let shown = omp.files.display_path(doc, w.cwd)
+    if done is .Err(f) && f.kind == .Timeout { formatter = "" }
+    if o.diagnoses && (done is .Ok(_) || (done is .Err(f) && f.kind == .Timeout)) {
+        let ask = Inquest {
+            session: w.session.clone(), cwd: w.cwd.clone(), path: w.path.clone(), doc: doc.clone(), shown, serial, skips_known: o.skips_known
+            until: omp.code.now_ms() + o.late_ms + GRACE_MS, late_ms: o.late_ms
+        }
+        for s in servers {
+            let hand = hands.find({ h => h.server.name == s.name })
+            ask.add(s, match hand { .Some(h) => h.id, .None => .None }, match hand { .Some(h) => h.after, .None => 0 }, match hand { .Some(h) => h.version, .None => .None })
+        }
+        if done is .Ok(_) { out.findings = ask.hear(omp.code.now_ms() + INLINE_MS) } else { ask.leave() }
+    }
+    if !formatter.is_empty() {
+        let names: Vec<str> = servers.map({ s => s.name.clone() })
+        let found = out.findings.clone() ?? Findings { servers: names.clone(), summary: if o.diagnoses { unreported_summary(names, "") } else { "OK" }, unreported: if o.diagnoses { names } else { [] } }
+        found.formatter = formatter
+        out.findings = .Some(found)
+    }
+    out
+}
+
+/// Puts `body` on the disk unless it is there.
+priv fn Commit.commit(mut c: Commit, path: str, body: str, save: |str, str| -> bool) -> bool {
+    if c.disk is .Some(now) && now == body { return true }
+    if c.has_failed || !save(path, body) { c.has_failed = true; return false }
+    c.disk = .Some(body.clone())
+    true
+}
+priv fn Commit.tell(mut c: Commit, cwd: str, doc: str, change: Change) needs { Servers, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if c.is_told { return }
+    c.is_told = true
+    announce(cwd, [(doc.clone(), change)])
+}
+
+/// Finds or starts the server. `false`: the time ran out meanwhile.
+priv fn Hand.reach(mut x: Hand, cwd: str, until: u64) -> bool
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front }
+{
+    if x.id is .Some(_) { return true }
+    match (try acquire(x.server, cwd, until, .Some(BUDGET_MS))) {
+        .Ok(id) => {
+            x.id = .Some(id)
+            let after: u64 = 0
+            let _ = with_client(id) { mut c, _now => after = c.serial }
+            x.after = after
+            true
+        },
+        .Err(f) => f.kind == .Cancelled || omp.code.now_ms() < until,
+    }
+}
+
+priv fn save_failed() -> Fault { fault("the file could not be saved") }
+
+/// Brings the new text to the servers and to the disk, formatted by the way. Fails when the budget is used up; what was not done then
+/// stays undone.
+priv fn bring(w: Write, o: WriteOptions, doc: str, change: Change, servers: Vec<Server>, mut hands: Vec<Hand>, mut c: Commit, mut body: str, mut formatter: str, save: |str, str| -> bool)
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let until = omp.code.now_ms() + BUDGET_MS
+    // Complaints about the new text may rest on other open files.
+    if o.diagnoses { for x in hands { if x.id is .Some(id) { sync_all(id, true)? } } }
+    let program = servers.find({ s => s.cli is .Some(_) })
+    if program is .Some(p) && o.formats {
+        // These read the disk.
+        if !c.commit(w.path, body, save) { fail save_failed() }
+        if p.cli is .Some(.Biome) {
+            let r = omp.code.run_program(p.started(), ["format", "--write", doc.clone()], w.cwd, environment(w.cwd), until - std.num.min(until, omp.code.now_ms()))
+            if r.is_late { fail Fault { kind: .Timeout, message: "" } }
+            if r.code == .Some(0) && read_back(w.path) is .Some(now) { body = now.clone(); c.disk = .Some(now.clone()) }
+        }
+        formatter = if body == w.body { "unchanged" } else { "formatted" }
+        c.tell(w.cwd, doc, change)
+        if change == .Created { reload_projects(hands, until)? }
+    } else {
+        if change == .Created {
+            // A document opened before its file exists leaves the files that import it without it.
+            if !c.commit(w.path, body, save) { fail save_failed() }
+            c.tell(w.cwd, doc, change)
+        }
+        for i in 0..hands.len() { if !hands[i].reach(w.cwd, until) { fail Fault { kind: .Timeout, message: "" } } }
+        if change == .Created { reload_projects(hands, until)? }
+        for x in hands { if x.id is .Some(id) { sync_text(id, doc, body) } }
+        if o.formats {
+            formatter = format_with(hands, doc, mut body, until)?
+            if body != w.body { for x in hands { if x.id is .Some(id) { sync_text(id, doc, body) } } }
+        }
+        if !c.commit(w.path, body, save) { fail save_failed() }
+        c.tell(w.cwd, doc, change)
+    }
+    if program is .Some(_) && o.formats { for x in hands { if x.id is .Some(id) { sync_text(id, doc, body) } } }
+    for i in 0..hands.len() {
+        if hands[i].id is .Some(id) {
+            let version: Option<u64> = .None
+            let _ = with_client(id) { mut k, _now => version = k.version_of(doc) }
+            hands[i].version = version
+            saved(id, doc)
+        }
+    }
+}
+
+priv const TSSERVER: str = "typescript.tsserverRequest"
+
+/// tsserver keeps in mind which imports it could not find; after a new file it has to look again.
+priv fn reload_projects(hands: Vec<Hand>, until: u64)
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    for x in hands {
+        let .Some(id) = x.id else { continue }
+        let can = false
+        let _ = with_client(id) { mut c, _now => can = items_of(field(field(c.capabilities, "executeCommandProvider"), "commands")).any({ n => n.as_str() == .Some(TSSERVER) }) }
+        if !can { continue }
+        let how = object([("executionTarget", number(0)), ("expectsResult", .Bool(true)), ("isAsync", .Bool(false)), ("lowPriority", .Bool(false))])
+        let args: Vec<std.json.Value> = [text("reloadProjects"), empty_object(), how]
+        let answer = request(id, "workspace/executeCommand", object([("command", text(TSSERVER)), ("arguments", omp.core.list(move args))]), until)?
+        if omp.core.flag_at(answer, "success") == .Some(false) { fail fault("typescript-language-server rejected reloadProjects after a file create") }
+    }
+}
+
+/// Lets the first server format that can: tools made for it come before type checkers, which only indent. Answers how it went.
+priv fn format_with(hands: Vec<Hand>, doc: str, mut body: str, until: u64) -> str
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let has_failed = false
+    for turn in [true, false] {
+        for x in hands {
+            if x.server.is_linter != turn { continue }
+            let .Some(id) = x.id else { has_failed = true; continue }
+            let can = false
+            let _ = with_client(id) { mut c, _now => can = is_set(c.capabilities, "documentFormattingProvider") }
+            if !can { continue }
+            let params = object([("textDocument", object([("uri", text(to_uri(doc)))])), ("options", format_options(doc, body))])
+            match (try request(id, "textDocument/formatting", params, until)) {
+                .Ok(v) => match (try apply_text_edits(body, text_edits(v))) {
+                    .Ok(new) => { let has_changed = new != body; body = new; return if has_changed { "formatted" } else { "unchanged" } },
+                    .Err(_) => has_failed = true,
+                },
+                .Err(f) => if f.kind == .Timeout || f.kind == .Cancelled { fail f } else { has_failed = true },
+            }
+        }
+    }
+    if has_failed { "failed" } else { "unsupported" }
+}

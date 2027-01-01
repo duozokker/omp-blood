@@ -3,45 +3,75 @@ namespace omp.auth
 
 priv fn block_key(provider: str, kind: LoginKind) -> str { "$provider:${kind_text(kind)}" }
 
-/// The scopes that stop a login for a request to `model`. Blocks of a service tier stop nothing.
-priv fn stops(scope: str, model: str) -> bool {
-    if scope.starts_with("service-tier:") { return false }
-    if scope.starts_with("model-policy:") || scope.starts_with("model-limit:") { return !model.is_empty() && scope[(scope.find(":") ?? 0) + 1..scope.len()] == model }
-    if scope == "chat" || scope == "spark" { return (scope == "spark") == model.contains("spark") }
-    true
-}
-
 /// Until when the login is blocked for the model, or 0.
 priv fn blocked_until(blocks: Vec<Block>, id: i64, model: str) -> i64 {
     let until: i64 = 0
-    for b in blocks { if b.login == id && stops(b.scope, model) && b.until_ms > until { until = b.until_ms } }
+    for b in blocks { if b.login == id && stops(b, model) && b.until_ms > until { until = b.until_ms } }
     until
 }
 
-/// The logins to try, best first: the one the session has, then the others from the session's own starting point, blocked ones last
-/// and the soonest free first. `is_peek` leaves the turn of the next session alone.
+/// The logins to try, best first. A session stays with its login while that serves; the others follow by their limits where the
+/// provider tells them, else from the session's own starting point. Blocked ones come last, the soonest free first.
+/// `is_peek` leaves the turn of the next session alone.
 priv fn candidates(provider: str, kind: LoginKind, session: str, model: str, is_peek: bool, wanted: (Login) -> bool) -> Vec<Login> needs { Book, std.sys.Clock } {
     let all = Book.logins(provider, false).filter({ l => l.kind == kind && wanted(l) })
+    let need = if kind == .OAuth { plan_need(provider, model) } else { "" }
     if all.len() < 2 { return all }
-    let blocks = Book.blocks(block_key(provider, kind))
-    let count = all.len()
-    let start = if !session.is_empty() { xxh32(session).to_u64() % count } else if is_peek { 0 } else { next_turn(block_key(provider, kind)) % count }
-    let pinned = pinned_login(provider, session) ?? 0
-    let free: Vec<Login> = []
-    let rest: Vec<(i64, Login)> = []
-    for i in 0..count {
-        let l = all[(start + i) % count]
-        let until = blocked_until(blocks, l.id, model)
-        if until == 0 { free.push(l.clone()); continue }
-        // An organization that refuses this kind of login keeps refusing it.
-        if blocks.any({ b => b.login == l.id && b.scope == "oauth-org-policy" }) { continue }
-        rest.push((until, l.clone()))
+    let row = standings(all, provider, kind, model)
+    let now = now_ms().to_i64()
+    let pin = pin_of(provider, session)
+    let place = row.len()
+    for i in 0..row.len() { if row[i].login.id == pin.id { place = i } }
+    let has_policy = row.any({ s => s.policy is .Some(_) })
+    let can_rank = is_ranked(provider) || kind == .OAuth && has_policy && usage_providers().contains(provider)
+    // Keys of providers without a ranking are spread anew each time.
+    if kind == .Key && !is_ranked(provider) { place = row.len() }
+    let is_held = place < row.len() && row[place].until == 0 && (kind == .Key || !row[place].login.refresh().is_empty() || row[place].login.expires() > now)
+    let is_warm = provider != "anthropic" || pin.used_at == 0 || now - pin.used_at < HOUR_MS
+    let again = !is_held || !is_warm || !need.is_empty() || kind == .OAuth && has_policy && !pin.is_chosen || !pin.is_chosen && is_held && row[place].is_used_up && kind == .OAuth
+    let is_ranking = can_rank && again
+    if is_ranking {
+        for s in mut row { if s.until == 0 { rate(mut s, model, now, !is_peek) } }
     }
+    let order = first_order(row, session, is_ranking, if need.is_empty() { place } else { row.len() }, if is_peek { 0 } else if session.is_empty() { next_turn(block_key(provider, kind)) } else { xxh32(session).to_u64() })
+    let must_fit = !need.is_empty() && row.any({ s => s.fits == .Some(true) })
+    if is_ranking { order.sort_by({ a, b => before(row[a], row[b], !need.is_empty()) }) }
+    let keeps = is_held && row[place].until == 0 && (pin.is_chosen || !is_ranking || is_warm && !is_outdone(row, order, place))
+    if !need.is_empty() && !pin.is_chosen && keeps { keeps = row[place].fits == .Some(true) || !must_fit && row[place].fits != .Some(false) }
+    if keeps { order = first_then(place, order) }
     let out: Vec<Login> = []
-    for l in free { if l.id == pinned { out.push(l.clone()) } }
-    for l in free { if l.id != pinned { out.push(l.clone()) } }
-    rest.sort_by({ a, b => a.0.cmp(b.0) })
-    for r in rest { out.push(r.1.clone()) }
+    let waiting = order.filter({ i => row[i].until > 0 })
+    waiting.sort_by({ a, b => row[a].until.cmp(row[b].until) })
+    // A chosen login is asked first even when everything is blocked.
+    if pin.is_chosen && place < row.len() && row[place].until > 0 { waiting = first_then(place, waiting) }
+    let tried = order.filter({ i => row[i].until == 0 })
+    for i in waiting { tried.push(i) }
+    for fits in [true, false] {
+        for i in tried {
+            let s = row[i]
+            // An organization that refuses this kind of login keeps refusing it.
+            if s.is_barred || (!must_fit || s.fits == .Some(true)) != fits { continue }
+            out.push(s.login.clone())
+        }
+    }
+    out
+}
+
+priv fn first_then(first: u64, rest: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = [first]
+    for i in rest { if i != first { out.push(i) } }
+    out
+}
+
+/// The order before the logins are compared.
+priv fn first_order(row: Vec<Standing>, session: str, is_ranking: bool, pinned: u64, turn: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let has_priority = row.any({ s => s.policy is .Some(p) && p.priority is .Some(_) })
+    let start = if has_priority || is_ranking && !session.is_empty() { 0 } else { turn % row.len() }
+    for i in 0..row.len() { out.push((start + i) % row.len()) }
+    if is_ranking && !session.is_empty() {
+        if pinned < row.len() { return first_then(pinned, out) }
+    } else if has_priority { out.sort_by({ a, b => compare_down(priority_of(row[a]), priority_of(row[b])) }) }
     out
 }
 
@@ -62,6 +92,15 @@ pub fn pinned_login(provider: str, session: str) -> Option<i64> needs { Book } {
     if id is .Some(_) { return id }
     let .Some(text) = Book.cached(key, false) else { return .None }
     ms_at(std.json.Value.parse(text) ?? .Null, "credentialId")
+}
+
+/// How a session holds on to its login.
+priv struct Pin { id: i64 = 0, is_chosen: bool = false, used_at: i64 = 0 }
+
+priv fn pin_of(provider: str, session: str) -> Pin needs { Book } {
+    let .Some(id) = pinned_login(provider, session) else { return Pin {} }
+    let old = std.json.Value.parse(Book.cached(pin_key(provider, session), false) ?? "") ?? .Null
+    Pin { id, is_chosen: omp.core.flag_at(old, "explicit") == .Some(true), used_at: ms_at(old, "lastUsedAtMs") ?? 0 }
 }
 
 /// Keeps a session with a login. `is_chosen` marks a choice of the user.
