@@ -49,13 +49,13 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-002 (P1) The `/login` list shows every provider that has a login and is not hidden, in the `login-order` of `_order.kdl` (stencil, google-ai-ultra, google, openai-codex, openai-codex-device, anthropic, anthropic-long-lived, zai …); providers without a login (openai, groq, azure, minimax …) are absent. packages/catalog/src/compat/rules/auth/_order.kdl:4
 - [x] AUTH-003 (P1) `login-group` nodes collapse alternatives into one top-level entry with a given label (e.g. `OpenAI (ChatGPT Plus/Pro subscription)`, `Anthropic (Claude Pro/Max)`, `Google (Google AI Ultra plan or Gemini API key)`); choosing it lists the members. packages/catalog/src/compat/rules/auth/_order.kdl:12
 - [x] AUTH-004 (P2) A provider with a `login-warning` (antigravity-cli) is listed as `<name> (at your own risk)` and the warning text is available to the login UI. packages/ai/src/registry/oauth/index.ts:31
-- [ ] AUTH-005 (P2) `disabled \"<reason>\" from=\"<RFC3339>\"` pauses a provider from that instant (yolo-auto 2026-12-18, inception 2026-12-29): it leaves the login list, sends no credential and login/refresh throw ProviderDisabledError with the reason; the setting that lists unpaused providers turns it back on, and a provider registered at runtime under the id overrides the pause. packages/ai/src/registry/oauth/index.ts:102
-- [ ] AUTH-006 (P2) A provider with `listed-from` is hidden from the login list until that time unless a credential for it is already stored. packages/ai/src/registry/oauth/index.ts:129
+- [x] AUTH-005 (P2) `disabled \"<reason>\" from=\"<RFC3339>\"` pauses a provider from that instant (yolo-auto 2026-12-18, inception 2026-12-29): it leaves the login list, sends no credential and login/refresh throw ProviderDisabledError with the reason; the setting that lists unpaused providers turns it back on, and a provider registered at runtime under the id overrides the pause. packages/ai/src/registry/oauth/index.ts:102
+- [x] AUTH-006 (P2) A provider with `listed-from` is hidden from the login list until that time unless a credential for it is already stored. packages/ai/src/registry/oauth/index.ts:129
 - [ ] AUTH-007 (P2) Extensions can register and unregister OAuth providers (by sourceId); a registered one replaces the built-in of the same id, is listed, and refresh for one without refreshToken fails with `OAuth provider \"<id>\" does not support token refresh`. packages/ai/src/registry/oauth/index.ts:77
 - [x] AUTH-008 (P2) `store-as` saves a login under another provider id: openai-codex-device→openai-codex, anthropic-long-lived→anthropic, zai-coding-plan→zai, devin-cli and devin-windsurf→devin. packages/ai/src/registry/build.ts:68
 - [x] AUTH-009 (P2) A login or refresh that names an unknown provider fails with `Unknown OAuth provider: <id>`; refresh of a provider with `refresh \"none\"` returns the credential unchanged. packages/ai/src/registry/oauth/index.ts:154
-- [ ] AUTH-010 (P2) The API key handed to a transport is the access token; with `api-key-format \"structured\"` it is JSON `{apiEndpoint,token,enterpriseUrl,projectId,refreshToken,expiresAt,email,accountId,tokenBasedBilling}`; an already expired credential is an error, never sent. packages/ai/src/registry/oauth/index.ts:227
-- [ ] AUTH-011 (P3) Providers with `expiry \"jwt-or-never\"` (perplexity, muse-code) take expiry from the token's JWT exp minus 5 minutes, else never expire; stored second-based expiries are read as seconds. packages/ai/src/registry/oauth/index.ts:202
+- [x] AUTH-010 (P2) The API key handed to a transport is the access token; with `api-key-format \"structured\"` it is JSON `{apiEndpoint,token,enterpriseUrl,projectId,refreshToken,expiresAt,email,accountId,tokenBasedBilling}`; an already expired credential is an error, never sent. packages/ai/src/registry/oauth/index.ts:227
+- [x] AUTH-011 (P3) Providers with `expiry \"jwt-or-never\"` (perplexity, muse-code) take expiry from the token's JWT exp minus 5 minutes, else never expire; stored second-based expiries are read as seconds. packages/ai/src/registry/oauth/index.ts:202
 
 ### API key login
 
@@ -94,7 +94,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-038 (P1) Credential mapping: access from the response path (else `<p> token response missing access token: …`), expiry never/JWT exp/timestamp/seconds (optional `from` base) minus skew, refresh kept from the previous credential when absent, optional email/accountId/orgId/orgName/projectId/apiEndpoint/enterpriseUrl/scope from response path, JWT claim or literal, refreshExpires from refresh-expires-in. packages/ai/src/registry/engine/common.ts:138
 - [x] AUTH-039 (P1) Cancelling the login (abort) at any stage ends with a login-cancelled error and stops the server. packages/ai/src/registry/oauth/callback-server.ts:264
 - [x] AUTH-040 (P2) Port busy: try the rule's fallback port (openai-codex 1455 then 1457, `Preferred port N unavailable, using registered port M`); where port fallback is off fail with `OAuth callback port N is in use. The OAuth provider validates redirect URIs …`; otherwise use a random port and say so. packages/ai/src/registry/oauth/callback-server.ts:420
-- [ ] AUTH-041 (P2) Env overrides: PI_ANTHROPIC_OAUTH_CALLBACK_PORT, GITLAB_REDIRECT_URI, STENCIL_REDIRECT_URI, ZAI_OAUTH_REDIRECT_URI; bad port `<NAME> must be a port number between 0 and 65535, got: <v>`; redirect override must be http(s), loopback must be http. packages/ai/src/registry/engine/oauth-code.ts:59
+- [x] AUTH-041 (P2) Env overrides: PI_ANTHROPIC_OAUTH_CALLBACK_PORT, GITLAB_REDIRECT_URI, STENCIL_REDIRECT_URI, ZAI_OAUTH_REDIRECT_URI; bad port `<NAME> must be a port number between 0 and 65535, got: <v>`; redirect override must be http(s), loopback must be http. packages/ai/src/registry/engine/oauth-code.ts:59
 - [x] AUTH-042 (P2) OMP_AUTH_BROKER_CALLBACK_PORT (set by broker tunnelled login) forces the port for rules with a port env and disables fallback ports. packages/ai/src/registry/engine/oauth-code.ts:34
 - [x] AUTH-043 (P2) A `userinfo` URL is fetched with the access token to fill email/accountId; its failure is ignored. packages/ai/src/registry/engine/common.ts:351
 - [x] AUTH-044 (P2) `paste-key` rules accept a pasted API key instead of a code (openrouter `sk-or-`, fireworks-nexus `fw_`), validated against the rule URL and stored never-expiring. packages/ai/src/registry/engine/oauth-code.ts:116
@@ -131,7 +131,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-063 (P2) Cursor: open cursor.com/loginDeepControl?challenge&uuid&mode=login&redirectTarget=cli, poll api2.cursor.sh/auth/poll (404 pending, 1 s ×1.2 up to 10 s, 150 attempts, 3 consecutive errors fail); expiry = JWT exp−5 min (else 1 h); email from GetMe (3 s) when authId matches sub. packages/ai/src/registry/oauth/cursor.ts:47
 - [x] AUTH-064 (P2) Cursor refresh POSTs api2.cursor.sh/oauth/token; `shouldLogout:true` fails `invalid_grant: Cursor ended this session; run /login cursor again`. packages/ai/src/registry/oauth/cursor.ts:127
 - [x] AUTH-065 (P2) xAI Grok OAuth: device code at auth.x.ai/oauth2/device/code, token endpoint from OIDC discovery (must be https on x.ai), accountId=sub, userinfo email; XAI_OAUTH_TOKEN supplies a token from env. packages/ai/src/registry/oauth/xai-oauth.ts:80
-- [ ] AUTH-066 (P2) Kimi Code (global auth.kimi.ai, China auth.kimi.com) device flow with fingerprint headers User-Agent KimiCLI/<v>, X-Msh-* and a persisted device id file `kimi-device-id` (0600) in the agent dir; host overridable by the KIMI_*_HOST env vars; refresh is standard. packages/ai/src/registry/oauth/kimi.ts:61
+- [x] AUTH-066 (P2) Kimi Code (global auth.kimi.ai, China auth.kimi.com) device flow with fingerprint headers User-Agent KimiCLI/<v>, X-Msh-* and a persisted device id file `kimi-device-id` (0600) in the agent dir; host overridable by the KIMI_*_HOST env vars; refresh is standard. packages/ai/src/registry/oauth/kimi.ts:61
 - [x] AUTH-067 (P2) Muse Code: device flow at auth.meta.com/oidc, then POST api.meta.ai/muse-code/key {onboard:true}; inactive sub `invalid_grant: Muse Code subscription is inactive`, payment needed `Muse Code subscription is required: <url>`; stored access is JSON {oauthAccessToken,apiKey}; never expires. packages/ai/src/registry/oauth/muse-code.ts:115
 - [x] AUTH-068 (P2) Stencil: OAuth at auth.stencil.so (port 54547, STENCIL_BASE_URL/AUTH_URL/CLIENT_ID overrides), userinfo email+sub, standard refresh with 5-minute skew. packages/catalog/src/compat/rules/auth/stencil.kdl:1
 - [x] AUTH-069 (P2) Kiro login prompts for method 1-5 or name (idc, builder, api, google, github), else `Invalid Kiro authentication selection`; IdC asks Start URL (https, `Invalid AWS access portal URL`) and Region (`Invalid AWS Identity Center Region`). packages/ai/src/registry/oauth/kiro.ts:352
@@ -152,14 +152,14 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-084 (P3) devin-cli reads `devin/credentials.toml` (APPDATA, XDG_DATA_HOME, ~/.local/share, ~/Library/Application Support) key windsurf_api_key; missing file, bad TOML, no key or unknown api_server_url each have their own error. packages/ai/src/registry/oauth/devin-cli.ts:35
 - [x] AUTH-085 (P3) devin-windsurf: PKCE at windsurf.com/editor/signin, port 59654, protobuf ExchangePKCEAuthorizationCode; a `gsk-` key loses its first character. packages/ai/src/registry/oauth/devin-windsurf.ts:63
 - [x] AUTH-086 (P3) Snowflake: prompt for account identifier or URL (normalised to https://<host>.snowflakecomputing.com; rejects non-https, .cn, legacy Snowsight links), OAuth client LOCAL_APPLICATION on 127.0.0.1:54551 path /, scope refresh_token. packages/ai/src/registry/oauth/snowflake.ts:137
-- [ ] AUTH-087 (P3) Snowflake refresh without a refresh token keeps a still-valid credential, else tells to /login snowflake or set SNOWFLAKE_ACCOUNT and SNOWFLAKE_PAT. packages/ai/src/registry/oauth/snowflake.ts:149
+- [x] AUTH-087 (P3) Snowflake refresh without a refresh token keeps a still-valid credential, else tells to /login snowflake or set SNOWFLAKE_ACCOUNT and SNOWFLAKE_PAT. packages/ai/src/registry/oauth/snowflake.ts:149
 - [x] AUTH-088 (P3) If Google grants no plan scope or no refresh token, `google-ai-ultra-reconsent.json` is written in the agent dir and the next login sends prompt=consent and login_hint. packages/ai/src/registry/oauth/google-ai-ultra-consent.ts:22
 - [ ] AUTH-089 (P3) Antigravity CLI: resolves/installs `agy`, runs `agy acp --login --gemini-dir <dir>`, takes the accounts.google.com URL (client id checked, 64 KiB cap), feeds the pasted code or callback URL to stdin, exports credentials; 60 s to URL, 10 min overall. packages/ai/src/registry/oauth/antigravity-cli.ts:153
 - [ ] AUTH-090 (P3) Antigravity login directories without a token older than 24 h are removed at next login; a signed-in but unexported one is kept. packages/ai/src/registry/oauth/antigravity-cli.ts:113
 
 ### Credential store (agent.db)
 
-- [ ] AUTH-091 (P1) Credentials live in SQLite `~/.omp/agent/agent.db` (XDG-aware data path); dir created 0700, file chmod 0600, WAL, synchronous=NORMAL, busy_timeout from the DB setting. packages/ai/src/auth/sqlite-credential-store.ts:717
+- [x] AUTH-091 (P1) Credentials live in SQLite `~/.omp/agent/agent.db` (XDG-aware data path); dir created 0700, file chmod 0600, WAL, synchronous=NORMAL, busy_timeout from the DB setting. packages/ai/src/auth/sqlite-credential-store.ts:717
 - [x] AUTH-092 (P1) Table auth_credentials(id, provider, credential_type api_key\|oauth, data JSON, salt, disabled_cause, identity_key, created_at, updated_at); api_key data `{\"key\"}` plus `\"source\":\"login\"` for /login keys; oauth data is every credential field except type. packages/ai/src/auth/sqlite-credential-store.ts:191
 - [x] AUTH-093 (P1) Schema version 9 in auth_schema_version(id=1); older stores (v0 with a `disabled` column onward) migrate in transactions without losing rows; a newer version only warns. packages/ai/src/auth/sqlite-credential-store.ts:155
 - [x] AUTH-094 (P1) Delete is soft: disabled_cause set (`deleted by user`, `deduplicated duplicate credential`, a refresh error …); empty cause becomes `disabled`; active queries skip disabled rows. packages/ai/src/auth/sqlite-credential-store.ts:251
@@ -167,18 +167,18 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-096 (P1) Logging in again with the same identity updates the existing row (and purges superseded disabled rows) instead of adding one; API keys match on exact key (token part for alibaba-token-plan, otari, cloudflare-*). packages/ai/src/auth/sqlite-credential-store.ts:323
 - [x] AUTH-097 (P1) Same email in two orgs of an org-scoped provider stays two accounts; an org-less legacy row is upgraded by a login that carries the org. packages/ai/src/auth/sqlite-credential-store.ts:323
 - [x] AUTH-098 (P1) At load, duplicate OAuth rows of one identity are pruned keeping the newest. packages/ai/src/auth/pool.ts:471
-- [ ] AUTH-099 (P2) Migration v7→v8 splits provider `singularityapi` into -dev (keys starting `sk-sapi-`) and -tech. packages/ai/src/auth/sqlite-credential-store.ts:1795
+- [x] AUTH-099 (P2) Migration v7→v8 splits provider `singularityapi` into -dev (keys starting `sk-sapi-`) and -tech. packages/ai/src/auth/sqlite-credential-store.ts:1795
 - [ ] AUTH-100 (P2) A corrupt agent.db is preserved aside and recreated, salvaging readable credential and local-provider rows. packages/ai/src/auth/sqlite-credential-store.ts:1066
 - [ ] AUTH-101 (P2) Other processes' writes are noticed via data_version and a trigger-maintained auth_change_revision, and the in-memory pool reloads. packages/ai/src/auth/pool.ts:189
 - [x] AUTH-102 (P2) Tables auth_credential_blocks(credential_id, provider_key `<provider>:<type>`, block_scope, blocked_until_ms) keep the later of two expiries; expired rows are swept. packages/ai/src/auth/sqlite-credential-store.ts:1370
 - [x] AUTH-103 (P2) Table auth_credential_refresh_leases(credential_id, owner, expires_at_ms) is a cross-process refresh lock, taken over only once expired. packages/ai/src/auth/sqlite-credential-store.ts:1160
-- [ ] AUTH-104 (P2) The same file holds cache(key,value,expires_at), usage_history, clients, client_usage and auth_broker_local_providers tables. packages/ai/src/auth/sqlite-credential-store.ts:1197
+- [x] AUTH-104 (P2) The same file holds cache(key,value,expires_at), usage_history, clients, client_usage and auth_broker_local_providers tables. packages/ai/src/auth/sqlite-credential-store.ts:1197
 - [x] AUTH-105 (P2) Sealing: AES-256-GCM, per-row 16-byte salt, key+nonce by HKDF-SHA256 info `omp credential v1`, data = base64(ciphertext+tag); master key 32 bytes in the OS vault (service `sh.omp.agent`, name `credential-key`). packages/ai/src/auth/credential-cipher.ts:55
 - [ ] AUTH-106 (P2) `auth.encrypt` (env OMP_AUTH_ENCRYPT): unset keeps the store's mode, fresh stores encrypt only when the vault answers without prompting (never over SSH, CI or Linux without display); false unseals; no vault leaves plaintext. packages/ai/src/auth/sqlite-credential-store.ts:769
 - [ ] AUTH-107 (P2) Sealed rows that cannot be opened are skipped with a warning (different master key: log in again; vault locked: unlock), retried every 5 s; a request then fails with a sealed-credential error instead of \"no key\". packages/ai/src/auth/sqlite-credential-store.ts:992
 - [ ] AUTH-108 (P2) Disabled events are logged, delivered to listeners and buffered (max 32) until the first subscriber. packages/ai/src/auth/pool.ts:599
 - [ ] AUTH-109 (P3) Codex block scope `shared` is mirrored by triggers to `chat` and `spark` scopes and back for older binaries. packages/ai/src/auth/sqlite-credential-store.ts:1430
-- [ ] AUTH-110 (P3) Rekey reseals all sealed auth_credentials and user_secrets rows, restores the previous vault key on failure, else raises CredentialRekeyError with the previous key. packages/ai/src/auth/sqlite-credential-store.ts:910
+- [x] AUTH-110 (P3) Rekey reseals all sealed auth_credentials and user_secrets rows, restores the previous vault key on failure, else raises CredentialRekeyError with the previous key. packages/ai/src/auth/sqlite-credential-store.ts:910
 - [ ] AUTH-111 (P3) Extensions may lend OAuth logins (credential source polled every 60 s): ids ≥ 2^52, never written to disk, refresh token replaced by the remote sentinel, a stored account of the same identity wins, refresh refetches and errors say `Lent <p> login unavailable: …`. packages/ai/src/auth/sources.ts:148
 
 ### API key resolution
@@ -188,31 +188,31 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-114 (P1) An env value named in a config apiKey is substituted: the configured string is looked up as an environment variable, else used literally. packages/ai/src/auth/cascade.ts:42
 - [x] AUTH-115 (P1) A keyless fallback credential (llama-cpp-local, lm-studio-local, vllm-local) counts as no authentication for source selection but the provider still works. packages/ai/src/auth/cascade.ts:204
 - [x] AUTH-116 (P1) The source description reads `runtime override (--api-key)`, `config override (models.yml)`, `local store · oauth #<id> (<email>)`, `provider config (fallback)`, `env (over local store)`. packages/ai/src/auth/cascade.ts:724
-- [ ] AUTH-117 (P2) Google Vertex: GOOGLE_CLOUD_API_KEY, else `<authenticated>` when ADC file, project and location env vars all exist. packages/ai/src/registry/hooks/env.ts:1
-- [ ] AUTH-118 (P2) AWS providers report `<authenticated>` for access keys, bearer token, web identity, container credentials, EC2 instance role or a configured profile (re-probed when the files change); AWS_BEDROCK_SKIP_AUTH short-circuits Bedrock. packages/ai/src/registry/aws.ts:1
-- [ ] AUTH-119 (P2) A session restricted to an OAuth account pool never uses runtime/config keys: `No API key for provider: <p> (session <s> is restricted …)`. packages/ai/src/auth/cascade.ts:560
-- [ ] AUTH-120 (P2) A paused provider resolves no key from any source; explicit requests throw the disabled error. packages/ai/src/auth/cascade.ts:547
-- [ ] AUTH-121 (P2) github-copilot peek returns JSON {token,enterpriseUrl,apiEndpoint}. packages/ai/src/auth/cascade.ts:326
-- [ ] AUTH-122 (P2) hasSubscription is true for any OAuth login, or a /login key of a `login-subscription` provider (mistral, coralbricks-subscription). packages/ai/src/auth/pool.ts:761
+- [x] AUTH-117 (P2) Google Vertex: GOOGLE_CLOUD_API_KEY, else `<authenticated>` when ADC file, project and location env vars all exist. packages/ai/src/registry/hooks/env.ts:1
+- [x] AUTH-118 (P2) AWS providers report `<authenticated>` for access keys, bearer token, web identity, container credentials, EC2 instance role or a configured profile (re-probed when the files change); AWS_BEDROCK_SKIP_AUTH short-circuits Bedrock. packages/ai/src/registry/aws.ts:1
+- [x] AUTH-119 (P2) A session restricted to an OAuth account pool never uses runtime/config keys: `No API key for provider: <p> (session <s> is restricted …)`. packages/ai/src/auth/cascade.ts:560
+- [x] AUTH-120 (P2) A paused provider resolves no key from any source; explicit requests throw the disabled error. packages/ai/src/auth/cascade.ts:547
+- [x] AUTH-121 (P2) github-copilot peek returns JSON {token,enterpriseUrl,apiEndpoint}. packages/ai/src/auth/cascade.ts:326
+- [x] AUTH-122 (P2) hasSubscription is true for any OAuth login, or a /login key of a `login-subscription` provider (mistral, coralbricks-subscription). packages/ai/src/auth/pool.ts:761
 - [ ] AUTH-123 (P3) A requested service tier prefers an account or key that offers it (stored login key, env key, stored key) before giving up the tier. packages/ai/src/auth/cascade.ts:496
 
 ### Account policies
 
 - [x] AUTH-124 (P2) `auth.accountPolicies[]` {provider, account{email\|accountId\|projectId[,orgId]}, priority, reservePct, reclaimAbovePct} is validated with exact messages (`…must include at least one of email, accountId, or projectId`, reservePct 0-100, reclaimAbovePct above reserve and ≤100). packages/ai/src/auth/policy.ts:62
-- [ ] AUTH-125 (P2) A selector matching two stored accounts, or two policies matching one, is a configuration error; matching none only warns once. packages/ai/src/auth/policy.ts:129
+- [x] AUTH-125 (P2) A selector matching two stored accounts, or two policies matching one, is a configuration error; matching none only warns once. packages/ai/src/auth/policy.ts:129
 - [x] AUTH-126 (P2) reservePct/reclaimAbovePct on a provider without usage reporting is an error `… requires a usage provider for <p>`. packages/ai/src/auth/policy.ts:114
 
 ### Account selection and session stickiness
 
 - [x] AUTH-127 (P1) With several accounts of one type a session starts at xxHash32(sessionId) mod n and skips blocked ones; without a session id the order is stored order for peeks and round-robin for load distribution. packages/ai/src/auth/select.ts:170
 - [x] AUTH-128 (P1) The account that served a session stays pinned until blocked or failing (and, for providers with a warm window, idle past it); pins persist in the store cache `session:sticky:…` for 30 days, rewritten at most every 60 s, max 256 per provider in memory. packages/ai/src/auth/affinity.ts:11
-- [ ] AUTH-129 (P2) An automatic selection never overwrites an explicit pin installed while it was in flight; a move to another OAuth account logs `Session OAuth account switched` with reason (blocked, unavailable, idle, model-unavailable, accounts-changed). packages/ai/src/auth/affinity.ts:302
+- [x] AUTH-129 (P2) An automatic selection never overwrites an explicit pin installed while it was in flight; a move to another OAuth account logs `Session OAuth account switched` with reason (blocked, unavailable, idle, model-unavailable, accounts-changed). packages/ai/src/auth/affinity.ts:302
 - [x] AUTH-130 (P2) Selection ladder: unblocked accounts within limits and plan gate; then plan-fitting blocked ones (pinned first, then earliest unblocking); then every account; a request in hand beats `no API key`. packages/ai/src/auth/select.ts:769
 - [x] AUTH-131 (P2) Ranked order: unblocked, plan-eligible, offers service tier, allowance left, outside reserve, priority boost, 5h window below 85 %, account priority, measured, weekly required drain, weekly used, 5h drain, 5h used, original order. packages/ai/src/auth/rank.ts:94
 - [x] AUTH-132 (P2) Ranking uses only already known usage; a request never waits for a quota fetch (except to learn tier entitlement). packages/ai/src/auth/select.ts:609
-- [ ] AUTH-133 (P2) Lists of accounts for /login-style UIs carry credentialId, email, accountId, projectId, orgId, orgName, active flag. packages/ai/src/auth/oauth.ts:295
-- [ ] AUTH-134 (P2) Restricted sessions (account pool) use only OAuth accounts whose identity key is allowed; the restriction survives store replacement. packages/ai/src/auth/affinity.ts:112
-- [ ] AUTH-135 (P2) `/session pin` pins one stored account by durable id; a removed account never hands its slot to a neighbour. packages/ai/src/auth/affinity.ts:498
+- [x] AUTH-133 (P2) Lists of accounts for /login-style UIs carry credentialId, email, accountId, projectId, orgId, orgName, active flag. packages/ai/src/auth/oauth.ts:295
+- [x] AUTH-134 (P2) Restricted sessions (account pool) use only OAuth accounts whose identity key is allowed; the restriction survives store replacement. packages/ai/src/auth/affinity.ts:112
+- [x] AUTH-135 (P2) `/session pin` pins one stored account by durable id; a removed account never hands its slot to a neighbour. packages/ai/src/auth/affinity.ts:498
 - [ ] AUTH-136 (P2) Session files record a credential pin = sha256(provider\\0accountId\\0email\\0orgId\\0projectId) whenever it changes (never without accountId or email); resume restores it unless the active account was used more recently. packages/coding-agent/src/session/credential-pin.ts:44
 
 ### Rate limits, blocks and rotation
@@ -233,8 +233,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-147 (P1) When rotation fails the first usage-limit error is reported rather than a later 401. packages/ai/src/auth-retry.ts:267
 - [ ] AUTH-148 (P1) Missing credentials raise a missing-API-key error; a resolver failure raises `Failed to resolve API key: <cause>`. packages/ai/src/auth-retry.ts:416
 - [ ] AUTH-149 (P2) A token-refresh error replays once with a refreshed key. packages/ai/src/auth-retry.ts:342
-- [ ] AUTH-150 (P2) The same policy applies to OAuth-access users (usage probes, web search, images) with `No OAuth credential available for provider: <p>`. packages/ai/src/auth-retry.ts:518
-- [ ] AUTH-151 (P2) A 401 or revoked-bearer 403 refresh names the rejected access token, so a peer's newer token is adopted instead of exchanging again. packages/ai/src/auth-retry.ts:185
+- [x] AUTH-150 (P2) The same policy applies to OAuth-access users (usage probes, web search, images) with `No OAuth credential available for provider: <p>`. packages/ai/src/auth-retry.ts:518
+- [x] AUTH-151 (P2) A 401 or revoked-bearer 403 refresh names the rejected access token, so a peer's newer token is adopted instead of exchanging again. packages/ai/src/auth-retry.ts:185
 
 ### OAuth token refresh
 
@@ -244,9 +244,9 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-155 (P1) A definitive failure (dead grant) disables the row with cause `oauth refresh failed: <error>` and notifies; a transient failure keeps the still-valid token and retries after 10 s; refresh-failure block lasts 5 min. packages/ai/src/auth/refresh.ts:686
 - [x] AUTH-156 (P1) A credential disabled automatically shows `<Login name> account <email> was signed out automatically. Run /login to sign in again.` (only for OAuth-login providers). packages/coding-agent/src/session/credential-disabled-notice.ts:14
 - [ ] AUTH-157 (P2) Callers wait at most 10 s (`OAuth token refresh timed out for provider: <p>`) but the exchange runs up to 60 s and is still persisted. packages/ai/src/auth/refresh.ts:77
-- [ ] AUTH-158 (P2) A recovery refresh within 5 min of this token's minting reuses it instead of exchanging. packages/ai/src/auth/refresh.ts:70
+- [x] AUTH-158 (P2) A recovery refresh within 5 min of this token's minting reuses it instead of exchanging. packages/ai/src/auth/refresh.ts:70
 - [ ] AUTH-159 (P2) Saving an exchanged token retries a busy store for up to 60 s; shutdown waits for refreshes in flight (up to 125 s). packages/ai/src/auth/refresh.ts:92
-- [ ] AUTH-160 (P2) A rejected refresh token after taking over a stalled refresher's lease does not disable the login. packages/ai/src/auth/refresh.ts:812
+- [x] AUTH-160 (P2) A rejected refresh token after taking over a stalled refresher's lease does not disable the login. packages/ai/src/auth/refresh.ts:812
 - [x] AUTH-161 (P2) After refresh the stored organization/residency fields carry over only while the organization is unchanged; a known grant end only moves earlier. packages/ai/src/auth/refresh.ts:543
 - [x] AUTH-162 (P2) 3, 2 and 1 days before an Anthropic grant ends (refreshExpires, else authorized+30 d), once per day: `<Provider> login for <account> expires in <duration>. Run /login <id> to renew it.` packages/coding-agent/src/session/login-expiry.ts:30
 
@@ -283,7 +283,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-188 (P1) openai-codex (OAuth): GET <base>/wham/usage with Bearer, ChatGPT-Account-Id and omp User-Agent; yields primary/secondary windows labelled by duration (e.g. 5 hours, 7 days), additional metered limits, spend cap, credits and planType; expired token is skipped packages/ai/src/usage/openai-codex.ts:690
 - [x] AUTH-189 (P1) openai-codex response headers `x-codex-{primary,secondary}-{used-percent,window-minutes,reset-at}` update the report without a probe packages/ai/src/usage/openai-codex.ts:625
 - [x] AUTH-190 (P2) anthropic report also fetches the profile (plan, rate_limit_tier; a `*_zero` tier marks Extra Usage as the quota), fast-mode availability and saved resets; a failed side probe keeps the previous values packages/ai/src/usage/claude.ts:816
-- [ ] AUTH-191 (P2) openai-codex account tier: pro/promax → pro; plus/business/team/enterprise/edu/teacher/health/gov and prolite → paid; free/go → free; unknown never gates model selection; verified-access lookup adds a badge and never fails the report packages/ai/src/usage/openai-codex.ts:866
+- [x] AUTH-191 (P2) openai-codex account tier: pro/promax → pro; plus/business/team/enterprise/edu/teacher/health/gov and prolite → paid; free/go → free; unknown never gates model selection; verified-access lookup adds a badge and never fails the report packages/ai/src/usage/openai-codex.ts:866
 - [x] AUTH-192 (P2) github-copilot: monthly Premium Requests or AI Credits quotas plus per-model items, from api.github.com or the enterprise api.<domain>; token-based billing flag is recorded on the stored row packages/ai/src/usage/github-copilot.ts:76
 - [x] AUTH-193 (P2) cursor: weekly or USD limits (Cursor Models, Other Models, Personal Usage) from api2.cursor.sh DashboardService GetPlanInfo and GetCurrentPeriodUsage packages/ai/src/usage/cursor.ts:64
 - [x] AUTH-194 (P2) google-ai-ultra (OAuth): one `Monthly allowance` window from generativelanguage.googleapis.com packages/ai/src/usage/google-ai-ultra.ts:38
@@ -488,7 +488,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 - [x] AUTH-355 (P2) Models-endpoint validated key logins work for abliteration, aiand, arkanecloud, baseten, chutes, gmi-cloud, helmcode, modular, nanogpt, refuseless, sakana, sambanova, siliconflow(-cn), singularityapi-dev/-tech, stepfun-cn, stepfun-plan(-cn), together, verda, wafer-serverless and zenmux, each with its KDL auth URL, instructions, prompt and placeholder packages/catalog/src/compat/rules/auth/together.kdl:1
 - [x] AUTH-356 (P2) Chat-completion validated key logins work for cerebras, deepinfra, firepass, huggingface, novita, qwen-portal, xiaomi-token-plan-{ams,cn,sgp} and zhipu-coding-plan with the model named in each KDL file packages/catalog/src/compat/rules/auth/cerebras.kdl:1
-- [ ] AUTH-357 (P2) The callback server answers the browser with the embedded oauth.html success or error page packages/ai/src/registry/oauth/oauth.html:1
+- [x] AUTH-357 (P2) The callback server answers the browser with the embedded oauth.html success or error page packages/ai/src/registry/oauth/oauth.html:1
 - [x] AUTH-358 (P3) apple needs no login or key entry: its policy file declares neither packages/catalog/src/compat/rules/auth/apple.kdl:1
 
 ### TUI sign-in and account dialogs
