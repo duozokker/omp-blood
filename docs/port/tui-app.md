@@ -413,7 +413,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Approvals asked by the app
 
-- [ ] APP-311 (P1) A `cfg://` write by the agent asks with old and new value: Allow once (default), Always for this session, Deny; dismissal and an aborted turn deny. packages/coding-agent/src/modes/interactive-mode.ts:696, packages/coding-agent/src/modes/interactive-mode.ts:6751
+- [ ] APP-311 (P1) A `cfg://` write by the agent asks with old and new value: Allow once (default), Always for this session, Deny; dismissal and an aborted turn deny. packages/coding-agent/src/modes/interactive-mode.ts:696, packages/coding-agent/src/modes/interactive-mode.ts:6751 Open: what FILE-509 names.
 - [ ] APP-312 (P2) The first tool complaint by the agent asks for consent and shows tool, report, model and version (preview 8 lines, 600 characters); Yes also covers later reports. packages/coding-agent/src/modes/interactive-mode.ts:699, packages/coding-agent/src/modes/interactive-mode.ts:6726
 
 ### Reports and session actions
