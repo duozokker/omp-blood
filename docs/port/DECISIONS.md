@@ -21,7 +21,7 @@ Settled by the orchestrator so that no worker has to guess. Reopen one only with
 | D15 | Error texts | Upstream's words. Own words only where upstream shows a JavaScript stack or a Bun message. |
 | D16 | Concurrency inside a turn | Never `fork` a block that calls services inside a turn; use `omp.core.beside`. |
 | D17 | HTML export viewer | The exported page loads the viewer script from the same hosted address as upstream; the port ships no copy of its own. |
-| D18 | Token counts | A slice of its own (`packages/util/tokens*`) ports upstream's tokenizers. Until it is there everybody calls one function, `omp.core.token_estimate`, which counts bytes / 4 as upstream does for an unknown encoding; nobody writes a second estimate. |
+| D18 | Token counts | `omp.util.tokens` counts with the model's own tokenizer. `omp.agent.text_tokens(model, text)` and `message_tokens(m, model)` say how large something is in a request; they need `omp.util.tokens.TokenCount`, which `app/` provides once (`Embedded`, with `omp.agent.Remembered` over it, so that a long text is counted once). Tests provide `omp.agent.Estimated`, four bytes a token, as upstream's tests do. `omp.core.token_estimate` is for nothing else. |
 
 ## Packages
 
