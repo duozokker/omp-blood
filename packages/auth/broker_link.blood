@@ -1,0 +1,106 @@
+/// Which auth broker this machine uses, and the calls to it.
+namespace omp.auth
+
+pub struct BrokerLink { pub url: str, pub token: str }
+
+/// The token file of this machine, for the broker itself and for clients that were told an address only.
+pub fn broker_token_path() -> str needs { std.sys.Env } { std.path.join(omp.core.config_root(), "auth-broker.token") }
+
+/// A file's text, or nothing when there is no such file.
+priv fn file_text(path: str) -> Option<str> needs { std.sys.Fs } fails { AuthError } {
+    if (try std.sys.Fs.stat(path)) is .Err(e) { if e.kind is .NotFound { return .None } }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    .Some(text ?? fail AuthError.of("Unable to read $path"))
+}
+
+priv fn token_in(path: str) -> Option<str> needs { std.sys.Fs } fails { AuthError } {
+    match file_text(path)? { .Some(x) if !x.trim().is_empty() => .Some(x.trim()), _ => .None }
+}
+
+/// The token of a server's file. It is made on first use, or anew when `renews`; two first runs at once agree on one.
+pub fn server_token(path: str, renews: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    if !renews && token_in(path)? is .Some(held) { return held }
+    let fresh = std.enc.base64_str(random_bytes(32)?.view_of(), .UrlNoPad)
+    let made: Option<str> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        omp.util.with_file_lock(path, { =>
+            // Another process may have made it while this one waited.
+            let held: Option<str> = if renews { .None } else { (try token_in(path)).ok() ?? Option<str>.None }
+            match held { .Some(h) => h, .None => { omp.util.write_file_atomically(path, fresh)?; fresh.clone() } }
+        }, omp.util.LockPatience { tries: 300 })?
+    }
+    made ?? fail AuthError.of("Unable to write $path")
+}
+
+/// The value a configured text stands for: a variable's, or itself. A `!command` is not run this early.
+priv fn early_value(text: str) -> str needs { std.sys.Env } { if text.starts_with("!") { "" } else { env(text) ?? text } }
+
+/// A setting of the main config file, written nested or as one dotted key.
+priv fn setting_in(config: std.json.Value, dotted: str) -> str {
+    let nested = dig(config, dotted)
+    (if nested is .Null { omp.core.at(config, dotted) ?? .Null } else { nested }).as_str() ?? ""
+}
+
+/// The user's own main config file, never a project's: whoever sets the broker gets the credentials.
+priv fn main_config() -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { AuthError } {
+    for name in ["config.yml", "config.yaml"] {
+        let path = std.path.join(omp.core.agent_dir(), name)
+        let .Some(text) = file_text(path)? else { continue }
+        let v = omp.util.parse_yaml(text) catch { e => fail AuthError.of("$path contains invalid YAML: ${e.message}") }
+        if v is .Null { return v }
+        if !(v is .Object { .. }) { fail AuthError.of("$path must contain a YAML object") }
+        return v
+    }
+    .Null
+}
+
+/// The broker to use: `OMP_AUTH_BROKER_URL` and `OMP_AUTH_BROKER_TOKEN`, then `auth.broker.url` and `auth.broker.token` of the
+/// main config, and for the token its file. Nothing when no address is set; an address without a token is an error.
+pub fn broker_link() -> Option<BrokerLink> needs { std.sys.Env, std.sys.Fs } fails { AuthError } {
+    let url = env("OMP_AUTH_BROKER_URL") ?? ""
+    let token = env("OMP_AUTH_BROKER_TOKEN") ?? ""
+    if url.is_empty() || token.is_empty() {
+        let config = main_config()?
+        if url.is_empty() { url = early_value(setting_in(config, "auth.broker.url")) }
+        if url.is_empty() { return .None }
+        if token.is_empty() { token = early_value(setting_in(config, "auth.broker.token")) }
+        if token.is_empty() { token = ((try token_in(broker_token_path())).ok() ?? Option<str>.None) ?? "" }
+    }
+    if token.is_empty() {
+        fail AuthError.of("OMP_AUTH_BROKER_URL is set ($url) but no bearer token is available. Set OMP_AUTH_BROKER_TOKEN, the `auth.broker.token` config entry, or place one at ${broker_token_path()}.")
+    }
+    .Some(BrokerLink { url, token })
+}
+
+/// What to tell a person whose broker does not answer when omp starts.
+pub fn broker_startup_text(link: BrokerLink, e: AuthError) -> str {
+    "Auth broker at ${link.url} is unreachable (${e.message}). omp is configured to use this broker for credentials and will not fall back to local credentials automatically.\nStart the broker with `omp auth-broker serve`, or disable it with `omp config reset auth.broker.url` and `omp config reset auth.broker.token` (or unset OMP_AUTH_BROKER_URL / OMP_AUTH_BROKER_TOKEN)."
+}
+
+/// One call to a broker and the shape its answer must have. `tag` is the generation this client has already.
+priv struct BrokerCall { method: http.Method, path: str, shape: str, body: std.json.Value = .Null, tag: Option<i64> = .None, wait_ms: u64 = 10_000, is_open: bool = false, is_relayed: bool = false }
+
+/// Asks the broker. Fails with the status of a refusal and its body as `code`; status 0 means that no whole answer came.
+priv fn ask_broker(link: BrokerLink, c: BrokerCall) -> Answer needs { http.Client } fails { AuthError } {
+    let base = link.url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), (CAPS_HEADER, METERS)]
+    // What was counted for another client must not carry the version of this one.
+    if !c.is_relayed { headers.push((CLIENT_HEADER, omp.core.VERSION)) }
+    if !c.is_open { headers.push(bearer(link.token)) }
+    if c.tag is .Some(g) { headers.push(("If-None-Match", "\"$g\"")) }
+    let send: Send = if c.body is .Null { .None } else { .Json { value: c.body.clone() } }
+    let got = try call(c.method, "$base${c.path}", headers, send, c.wait_ms)
+    if got is .Err(e) && e.code != "cut-off" { got = try call(c.method, "$base${c.path}", headers, send, c.wait_ms) }
+    let a = match move got { .Ok(x) => x, .Err(e) => fail AuthError { message: if e.code == "cut-off" { "Auth broker response body was cut off" } else { "Auth broker request failed after 2 attempt(s)" }, code: e.code.clone() } }
+    if a.status == 304 { return a }
+    if !is_good(a) { fail AuthError { message: "Auth broker request failed: ${a.status} ${http.reason(a.status.to_u16())}", status: a.status, code: a.text } }
+    if a.body is .Null && a.text.trim() != "null" { fail AuthError { message: "Auth broker returned malformed JSON", status: a.status, code: a.text } }
+    let faults: Vec<str> = []
+    if a.body is .Object { .. } { check_shape(c.shape, a.body, "", true, mut faults) } else { faults.push("must be an object (was ${type_words(a.body)})") }
+    if !faults.is_empty() { fail AuthError { message: "Auth broker response failed schema validation", status: a.status, code: std.text.join(faults, "\n") } }
+    a
+}
+
+/// Whether the broker itself said that it has no such route, as an older one does. A proxy in front answers in other words.
+priv fn has_no_route(e: AuthError) -> bool { e.status == 404 && (omp.core.text_at(std.json.Value.parse(e.code) ?? .Null, "error") ?? "").starts_with("No route: ") }
