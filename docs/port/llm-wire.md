@@ -103,7 +103,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-040 (P1) Time the consumer spends on local work the provider waits for (tool bridges) does not count as provider silence. packages/ai/src/utils/event-stream.ts:207
 - [ ] WIRE-041 (P1) A caller abort yields an `error` event with `stopReason: "aborted"`, message = the abort reason text or `Request was aborted`, zero usage and the Abort flag. packages/ai/src/providers/register-builtins.ts:175
 - [ ] WIRE-042 (P1) Aborting `stallSignal` ends the request as a retryable stream-timeout error, not a caller abort. packages/ai/src/providers/register-builtins.ts:106
-- [ ] WIRE-043 (P2) Google Interactions uses 300000 ms for both timeouts. packages/ai/src/providers/register-builtins.ts:81
+- [x] WIRE-043 (P2) Google Interactions uses 300000 ms for both timeouts. packages/ai/src/providers/register-builtins.ts:81
 - [ ] WIRE-044 (P2) `onProviderRetry` receives `{at, attempt, maxAttempts?, status?, reason (first line, 200 chars), delayMs}`; observer errors are ignored. packages/ai/src/utils/retry-wait.ts:15
 - [ ] WIRE-045 (P3) Extensions can register custom API streams and replace the Bedrock/Cursor implementation; `createAssistantMessageEventStream()` is public. packages/ai/src/providers/register-builtins.ts:30
 
@@ -467,7 +467,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-344 (P2) Vertex with an API key uses the express endpoint `publishers/google/models/<id>`; otherwise project and location are required (`Vertex AI requires a project ID. …`, `Vertex AI requires a location. …`) and a Bearer token is used. packages/ai/src/providers/google-vertex.ts:130
 - [x] WIRE-345 (P2) Application Default Credentials: GOOGLE_CLOUD_ACCESS_TOKEN, GOOGLE_APPLICATION_CREDENTIALS (missing file is an error) or the gcloud file; service account, user refresh and impersonation types; none says to run `gcloud auth application-default login`. packages/ai/src/providers/google-auth.ts:318
 - [x] WIRE-346 (P2) Access tokens are cached and refreshed 60 s before expiry (GOOGLE_VERTEX_REFRESH_SKEW_MS). packages/ai/src/providers/google-auth.ts:11
-- [ ] WIRE-347 (P3) Gemini interactions transport (`/interactions:createPerUserQuota`, store false) for the AI Ultra plan; non-subscribers get the upgrade message; a non-completed status fails with `Gemini interaction ended with status <status>`. packages/ai/src/providers/google-interactions.ts:78
+- [x] WIRE-347 (P3) Gemini interactions transport (`/interactions:createPerUserQuota`, store false) for the AI Ultra plan; non-subscribers get the upgrade message; a non-completed status fails with `Gemini interaction ended with status <status>`. packages/ai/src/providers/google-interactions.ts:78
 - [x] WIRE-348 (P3) Partial streamed function-call arguments are assembled by path, and contradictory fragments are errors. packages/ai/src/providers/google-partial-args.ts:96
 
 ### Ollama
@@ -504,7 +504,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### GitLab Duo
 - [ ] WIRE-375 (P2) GitLab Duo exchanges the GitLab token for a direct-access token (cached 25 minutes) and routes the model through cloud.gitlab.com's Anthropic or OpenAI proxy. packages/ai/src/providers/gitlab-duo.ts:18
-- [ ] WIRE-376 (P2) Errors: `Missing GitLab access token. Run /login gitlab-duo or set GITLAB_TOKEN.`, `Unsupported GitLab Duo model: <id>`, missing token or headers in the direct-access response. packages/ai/src/providers/gitlab-duo.ts:104
+- [x] WIRE-376 (P2) Errors: `Missing GitLab access token. Run /login gitlab-duo or set GITLAB_TOKEN.`, `Unsupported GitLab Duo model: <id>`, missing token or headers in the direct-access response. packages/ai/src/providers/gitlab-duo.ts:104
 - [ ] WIRE-377 (P3) Duo Agent Platform workflows run over a WebSocket: create the workflow, send the goal, answer tool actions with host MCP tools, and map checkpoints to stream events. packages/ai/src/providers/gitlab-duo-workflow.ts:42
 - [ ] WIRE-378 (P3) The root namespace is discovered per account and workspace (or pinned by option/env) and the Duo settings it needs are enabled. packages/ai/src/providers/gitlab-duo-workflow.ts:137
 - [ ] WIRE-379 (P3) Idle 90 s; step-limit restarts up to 4, stall restarts up to 2 then `GitLab Duo Agent stopped making progress (…)`, generic errors retried once. packages/ai/src/providers/gitlab-duo-workflow.ts:72
@@ -513,10 +513,10 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-382 (P3) GITLAB_DUO_WORKFLOW_TRACE writes a protocol trace file. packages/ai/src/providers/gitlab-duo-workflow.ts:36
 
 ### Devin
-- [ ] WIRE-383 (P2) Devin chat posts gzip-able Connect protobuf to `/exa.api_server_pb.ApiServerService/GetChatMessage` after GetUserJwt and AssignModel. packages/ai/src/providers/devin.ts:91
-- [ ] WIRE-384 (P2) HTTP and trailer errors are reported with bounded detail (4096 and 2000 characters; HTML bodies summarised); an empty body and empty JWT are errors. packages/ai/src/providers/devin.ts:121
-- [ ] WIRE-385 (P2) Frames are limited to 16 MiB; tool call ids to 40 characters; large histories over 512 KiB have a recovery path. packages/ai/src/providers/devin.ts:120
-- [ ] WIRE-386 (P3) Connect frames are 5-byte prefixed with gzip and end-of-stream flags; error details decode Cursor/Devin error info. packages/ai/src/providers/connect-frame.ts:11
+- [x] WIRE-383 (P2) Devin chat posts gzip-able Connect protobuf to `/exa.api_server_pb.ApiServerService/GetChatMessage` after GetUserJwt and AssignModel. packages/ai/src/providers/devin.ts:91
+- [x] WIRE-384 (P2) HTTP and trailer errors are reported with bounded detail (4096 and 2000 characters; HTML bodies summarised); an empty body and empty JWT are errors. packages/ai/src/providers/devin.ts:121
+- [x] WIRE-385 (P2) Frames are limited to 16 MiB; tool call ids to 40 characters; large histories over 512 KiB have a recovery path. packages/ai/src/providers/devin.ts:120
+- [x] WIRE-386 (P3) Connect frames are 5-byte prefixed with gzip and end-of-stream flags; error details decode Cursor/Devin error info. packages/ai/src/providers/connect-frame.ts:11
 
 ### Antigravity CLI and Apple on-device
 - [ ] WIRE-387 (P2) Antigravity CLI runs Google's `agy` binary as an agent-protocol child; without sign-in it says `Antigravity CLI requires sign-in. Run /login antigravity-cli.`. packages/ai/src/providers/antigravity-cli.ts:81

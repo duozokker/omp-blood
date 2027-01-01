@@ -1,0 +1,318 @@
+/// The `task` tool: checks what a call wants, puts the agents in the queue and, for blocking ones, waits for them.
+///
+/// It never runs an agent itself: a turn inside a turn would copy the whole loop. Whoever runs the program takes
+/// [[omp.tasks.next_child]] beside the main turn and gives each to [[omp.tasks.work]].
+namespace omp.tasks
+
+/// One wish with everything that had to be looked up for it.
+priv struct Ready { wish: Wish, agent: omp.prompt.AgentFile, models: Vec<str>, role: Option<str> }
+
+/// Whom the caller may start.
+priv fn policy_of(ctx: omp.core.ToolContext) -> SpawnPolicy needs { Crew } {
+    match find_member(ctx.agent) { .Some(m) => spawn_policy(.Some(m.agent.spawns.clone() ?? [])), .None => spawn_policy(.None) }
+}
+
+/// Whether an agent may write to others: the main one when it can have any, the rest unless that is switched off.
+priv fn may_message(depth: u64) -> bool needs { omp.core.Settings } { if depth > 0 { omp.core.setting_flag("task.peerMessaging", true) } else { may_spawn_at(0) } }
+
+priv fn agents_at(cwd: str) -> omp.prompt.Agents needs { Crew, omp.core.Settings, std.sys.Fs } {
+    let place = Crew.place()
+    place.cwd = cwd.clone()
+    omp.prompt.load_agents(place)
+}
+
+/// Refuses a wish before anything has started.
+priv fn prepare(wish: Wish, policy: SpawnPolicy, all: omp.prompt.Agents, ctx: omp.core.ToolContext) -> Ready needs { omp.core.Settings, std.sys.Env } fails { Refusal } {
+    let name = if wish.agent.is_empty() { policy.default_agent.clone() } else { wish.agent.clone() }
+    if spawn_denial(policy, name, ctx.depth) is .Some(why) { fail Refusal { message: why } }
+    let off = omp.prompt.setting_list("task.disabledAgents")
+    let names: Vec<str> = []
+    let usable: Vec<str> = []
+    let found: Option<omp.prompt.AgentFile> = .None
+    for a in all.list {
+        names.push(a.name.clone())
+        if !off.contains(a.name) { usable.push(a.name.clone()) }
+        if a.name == name { found = .Some(a.clone()) }
+    }
+    let agent = found ?? {
+        let home = omp.core.user_home()
+        let dirs: Vec<str> = []
+        for d in all.searched { dirs.push(if d.starts_with("$home/") { "~${d[home.len()..d.len()]}" } else { d.clone() }) }
+        fail Refusal { message: "Unknown agent \"$name\". Available: ${or_none(names)}. Searched: ${or_none(dirs)}" }
+    }
+    if off.contains(name) {
+        let rest = if usable.is_empty() { "" } else { " Available: ${std.text.join(usable, ", ")}" }
+        fail Refusal { message: "Agent \"$name\" is disabled in settings. Enable it via /agents, or use a different agent type.$rest" }
+    }
+    if omp.core.setting_flag("task.structured", false) && wish.schema is .Some(_) { fail Refusal { message: "not ported yet: output schemas of subagents" } }
+    if wish.isolated {
+        fail Refusal { message: if omp.core.setting_flag("task.isolation.enabled", false) { "not ported yet: isolated subagents" } else { "Subagent isolated execution requires task.isolation.enabled; it is currently false." } }
+    }
+    let active = match ctx.model { .Some(m) => m.key(), .None => "" }
+    let (models, role) = omp.catalog.Rules.open().agent_patterns(
+        omp.catalog.AgentWish { override: entry_for("task.agentModelOverrides", name), agent: std.text.join(agent.model, ","), active: active.clone(), fallback: active.clone() }
+        model_roles()
+    )
+    Ready { wish: wish.clone(), agent, models, role }
+}
+
+priv fn or_none(list: Vec<str>) -> str { if list.is_empty() { "none" } else { std.text.join(list, ", ") } }
+
+priv fn refusal(text: str) -> omp.core.ToolResult {
+    let r = omp.core.ToolResult.error(text)
+    r.details = .Some(schema(r#"{"projectAgentsDir":null,"results":[],"totalDurationMs":0}"#))
+    r
+}
+
+/// Puts an agent and its first run on the lists. The queue is worked off elsewhere.
+priv fn enlist(r: Ready, id: str, dir: str, wave: str, ctx: omp.core.ToolContext) needs { Crew, std.sys.Clock } {
+    let now = now_ms()
+    let prompt = omp.core.Message.user(assignment_text(r.wish), now)
+    at_table { mut t =>
+        t.members.push(Member {
+            id: id.clone(), agent: r.agent.clone(), parent: ctx.agent.clone(), parent_ctx: ctx.clone(), wish: r.wish.clone(), depth: ctx.depth + 1
+            file: std.path.join(dir, "$id.jsonl"), output: std.path.join(dir, "$id.md"), cwd: ctx.cwd.clone(), models: r.models.clone(), role: r.role.clone()
+            seen_ms: now.to_u64()
+        })
+        t.jobs.push(AgentJob { id: id.clone(), agent: id.clone(), owner: omp.shell.owner_of(ctx), label: id.clone(), made_ms: now.to_u64(), wave: wave.clone() })
+        t.queue.push(Assignment { agent: id.clone(), job: id.clone(), prompt: prompt.clone() })
+    }
+}
+
+priv fn assignment_text(w: Wish) -> str {
+    let body = if w.steps.is_empty() { w.task.clone() } else if w.steps.len() == 1 { return w.steps[0].trim().replace("\r\n", "\n") } else { std.text.join(w.steps, "\n\n") }
+    (omp.prompt.asset_text("system/subagent-user-prompt.md", json_of([("assignment", .Str("\u{1}"))])) ?? "\u{1}").replace("\u{1}", body.trim().replace("\r\n", "\n").replace("\r", "\n"))
+}
+
+/// Tips that follow a result: a more fitting agent type, and how siblings share files.
+priv fn advice(agents: Vec<str>, async_count: u64, policy: SpawnPolicy, ctx: omp.core.ToolContext) -> str needs { omp.core.Settings } {
+    if !may_spawn_at(ctx.depth) { return "" }
+    let parts: Vec<str> = []
+    let plain: Vec<str> = []
+    let count: u64 = 0
+    for a in agents { if a == "task" || a == "sonic" {
+        count += 1
+        if !plain.contains("`$a`") { plain.push("`$a`") }
+    } }
+    if count >= 2 {
+        parts.push(told("task-specialization-advisory", [("count", std.json.Value.from_u64(count)), ("agents", .Str(std.text.join(plain, ", "))), ("scoutAvailable", .Bool(has_scout(policy)))]).trim())
+    }
+    if async_count >= 2 && may_message(ctx.depth) { parts.push(told("task-coordination-advisory", [("count", std.json.Value.from_u64(async_count))]).trim()) }
+    std.text.join(parts, "\n\n")
+}
+
+/// Runs a `task` call. Blocking agents are waited for, the others go on after the answer.
+priv fn task(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { Crew, omp.core.Front, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+{
+    let begun = wall()
+    let shape = call_shape()
+    let wishes = match (try wishes_of(call.arguments, shape)) { .Ok(list) => list, .Err(e) => { return refusal(e.message) } }
+    let policy = policy_of(ctx)
+    let all = agents_at(ctx.cwd)
+    let ready: Vec<Ready> = []
+    let bad: Vec<str> = []
+    for i in 0..wishes.len() { match (try prepare(wishes[i], policy, all, ctx)) {
+        .Ok(r) => ready.push(r),
+        .Err(e) => bad.push(if shape.batch { "Task ${if wishes[i].name.is_empty() { "#${i + 1}" } else { wishes[i].name }} failed preflight: ${e.message}" } else { "Task execution failed: ${e.message}" }),
+    } }
+    if !bad.is_empty() { return refusal(std.text.join(bad, "\n")) }
+
+    let dir = agents_dir(ctx)
+    let wave = at_table { mut t =>
+        t.counter += 1
+        "wave:${t.counter}"
+    }
+    let ids: Vec<str> = []
+    let later: Vec<str> = []
+    let here: Vec<str> = []
+    let kinds: Vec<str> = []
+    let later_kinds: Vec<str> = []
+    let together: u64 = 0
+    for r in ready {
+        let id = claim_name(r.wish.name, ctx, dir)
+        let waits = r.agent.blocking ?? false
+        enlist(r, id, dir, if r.wish.together && !waits { wave.clone() } else { "" }, ctx)
+        ids.push(id.clone())
+        kinds.push(r.agent.name.clone())
+        if waits { here.push(id) } else {
+            if r.wish.together { together += 1 }
+            later.push(id)
+            if !later_kinds.contains(r.agent.name) { later_kinds.push(r.agent.name.clone()) }
+        }
+    }
+    let parts: Vec<str> = []
+    let failed = false
+    if !here.is_empty() {
+        wait_here(here, ids, begun, call)
+        for id in here {
+            let j = find_agent_job(id) ?? continue
+            failed = failed || j.state != .Completed
+            parts.push(if j.result is .None { "Task $id: cancelled before start." } else { j.text.clone() })
+        }
+    }
+    if !later.is_empty() { parts.push(spawn_notice(later, later_kinds, together, ids.len(), ctx)) }
+    let tips = advice(kinds, later.len(), policy, ctx)
+    if !tips.is_empty() { parts.push(tips) }
+    let out = omp.core.ToolResult.text(std.text.join(parts, "\n\n"))
+    out.is_error = failed
+    out.details = .Some(task_details(ids, later, begun))
+    out
+}
+
+/// Waits for agents whose results belong into this very answer. A stop ends them.
+priv fn wait_here(here: Vec<str>, all: Vec<str>, begun: u64, call: omp.core.ToolCall) needs { Crew, omp.core.Front, std.sys.Clock } {
+    let shown = ""
+    let stopped = false
+    loop {
+        let open = false
+        for id in here { if (find_agent_job(id) ?? return).state == .Running { open = true } }
+        if !open { break }
+        if !stopped && omp.core.Front.stopped() {
+            stopped = true
+            for id in here { stop_agent(id, "Cancelled by caller") }
+        }
+        let partial = omp.core.ToolResult.text("Running ${all.len()} agents...")
+        partial.details = .Some(task_details(all, [], begun))
+        let now = (partial.details.clone() ?? .Null).encode()
+        // The time alone is no news.
+        if now.len() != shown.len() {
+            shown = now
+            omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial })
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    // The answer carries them.
+    for id in here { change_job(id) { mut j => j.told = true } }
+}
+
+priv fn spawn_notice(later: Vec<str>, kinds: Vec<str>, together: u64, total: u64, ctx: omp.core.ToolContext) -> str needs { Crew, omp.core.Settings } {
+    let owner = omp.shell.owner_of(ctx)
+    let first = at_table { mut t =>
+        let is_new = !t.instructed.contains(owner)
+        if is_new { t.instructed.push(owner.clone()) }
+        is_new
+    }
+    let rows: Vec<std.json.Value> = []
+    for id in later { rows.push(json_of([("agentId", .Str(id.clone())), ("jobId", .Str(id.clone()))])) }
+    let mixed = later.len() < total
+    told("task-spawn-feedback", [
+        ("mixed", .Bool(mixed)), ("lifecycle", .Bool(first)), ("ircEnabled", .Bool(may_message(ctx.depth))), ("singular", .Bool(later.len() == 1))
+        ("singleCall", .Bool(total == 1)), ("showListing", .Bool(mixed || total > 1)), ("count", std.json.Value.from_u64(later.len()))
+        ("agentId", .Str(later[0].clone())), ("jobId", .Str(later[0].clone())), ("agentLabel", .Str(std.text.join(kinds, ", ")))
+        ("started", omp.core.list(move rows)), ("scheduleFailureSummary", .Str("")), ("waveCount", std.json.Value.from_u64(if together > 1 { together } else { 0 }))
+    ]).trim().clone()
+}
+
+/// Upstream's `TaskToolDetails`.
+priv fn task_details(ids: Vec<str>, later: Vec<str>, begun: u64) -> std.json.Value needs { Crew, std.sys.Clock } {
+    let o = omp.core.Obj.new()
+    o.null("projectAgentsDir")
+    let results: Vec<std.json.Value> = []
+    let rows: Vec<std.json.Value> = []
+    let paths: Vec<str> = []
+    let open = false
+    let failed = false
+    for i in 0..ids.len() {
+        let m = find_member(ids[i]) ?? continue
+        let j = find_agent_job(ids[i]) ?? continue
+        rows.push(progress_json(m, j, i))
+        if later.contains(ids[i]) {
+            open = open || j.state == .Running
+            failed = failed || j.state == .Failed || j.state == .Cancelled
+        } else if j.result is .Some(r) {
+            results.push(r.clone())
+            if omp.core.text_at(r, "outputPath") is .Some(p) { paths.push(p.clone()) }
+        }
+    }
+    o.list("results", move results)
+    o.uint("totalDurationMs", wall().saturating_sub(begun))
+    if !paths.is_empty() { o.list("outputPaths", omp.core.texts(paths)) }
+    o.list("progress", move rows)
+    if !later.is_empty() {
+        let a = omp.core.Obj.new()
+        a.text("state", if open { "running" } else if failed { "failed" } else { "completed" })
+        a.text("jobId", later[0])
+        if later.len() > 1 { a.list("jobIds", omp.core.texts(later)) }
+        a.text("type", "task")
+        o.put("async", omp.core.Obj.done(move a))
+    }
+    omp.core.Obj.done(move o)
+}
+
+/// Upstream's `AgentProgress`.
+pub fn progress_json(m: Member, j: AgentJob, index: u64) -> std.json.Value {
+    let p = m.progress
+    let o = omp.core.Obj.new()
+    o.uint("index", index)
+    o.text("id", m.id)
+    o.text("agent", m.agent.name)
+    o.text("agentSource", m.agent.origin)
+    o.text("status", match j.state {
+        .Running => if j.queued { "pending" } else { "running" }, .Completed => "completed", .Failed => "failed", .Cancelled => "aborted"
+    })
+    o.text("task", assignment_text(m.wish))
+    o.text("assignment", m.wish.task)
+    if !p.tool.is_empty() {
+        o.text("currentTool", p.tool)
+        o.text("currentToolArgs", p.tool_args)
+    }
+    let recent: Vec<std.json.Value> = []
+    for r in p.recent { recent.push(json_of([("tool", .Str(r.clone()))])) }
+    o.list("recentTools", move recent)
+    o.list("recentOutput", [])
+    o.uint("toolCount", p.tools)
+    o.uint("requests", p.requests)
+    o.uint("tokens", p.usage.total)
+    if p.context > 0 { o.uint("contextTokens", p.context) }
+    if p.window > 0 { o.uint("contextWindow", p.window) }
+    o.float("cost", p.usage.cost.total)
+    o.uint("durationMs", if j.ended_ms > 0 { j.ended_ms.saturating_sub(m.started_ms) } else { 0 })
+    if !p.model.is_empty() { o.text("resolvedModel", p.model) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn agent_in(v: std.json.Value, fallback: str) -> str {
+    let name = omp.core.text_or(v, "agent", "").trim().clone()
+    if name.is_empty() { fallback.clone() } else { name }
+}
+
+/// Lines for the approval prompt.
+priv fn task_lines(args: std.json.Value, default_agent: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if omp.core.text_at(args, "agent") is .Some(a) { out.push("Agent: ${clipped(a)}") }
+    if omp.core.text_at(args, "name") is .Some(n) { if !n.trim().is_empty() { out.push("Name: ${clipped(n)}") } }
+    if omp.core.text_at(args, "model") is .Some(m) { out.push("Model: ${clipped(m)}") }
+    if omp.core.text_at(args, "task") is .Some(t) { out.push("Task:\n${clipped(t)}") }
+    step_lines(mut out, args)
+    if omp.core.text_at(args, "context") is .Some(c) { if !c.trim().is_empty() { out.push("Context:\n${clipped(c)}") } }
+    let tasks = omp.core.items_at(args, "tasks")
+    if tasks.is_empty() { return out }
+    let kinds: Vec<str> = []
+    for t in tasks { if !kinds.contains(agent_in(t, default_agent)) { kinds.push(agent_in(t, default_agent)) } }
+    let counts: Vec<str> = []
+    for k in kinds {
+        let n: u64 = 0
+        for t in tasks { if agent_in(t, default_agent) == k { n += 1 } }
+        counts.push("$k ×$n")
+    }
+    out.push("Batch agents: ${clipped(std.text.join(counts, ", "))}")
+    if omp.core.text_at(tasks[0], "name") is .Some(n) { if !n.trim().is_empty() { out.push("Name: ${clipped(n)}") } }
+    out.push("Agent: ${clipped(agent_in(tasks[0], default_agent))}")
+    if omp.core.text_at(tasks[0], "task") is .Some(t) { out.push("Task:\n${clipped(t)}") }
+    step_lines(mut out, tasks[0])
+    for i in 0..tasks.len() { if omp.core.text_at(tasks[i], "model") is .Some(m) { out.push("Task ${i + 1} model: ${clipped(m)}") } }
+    if tasks.len() > 1 { out.push("+${tasks.len() - 1} more task${if tasks.len() == 2 { "" } else { "s" }}") }
+    out
+}
+
+priv fn step_lines(mut out: Vec<str>, v: std.json.Value) {
+    let steps = texts_at(v, "steps")
+    for i in 0..steps.len() { out.push("Step ${i + 1}:\n${clipped(steps[i])}") }
+}
+
+/// Long texts are cut in the approval prompt.
+priv fn clipped(text: str) -> str {
+    let n = omp.util.utf16_len(text)
+    if n <= 2000 { text.clone() } else { "${omp.util.utf16_prefix(text, 2000)}[…${n - 2000}ch elided…]" }
+}
