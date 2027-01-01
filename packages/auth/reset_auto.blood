@@ -1,0 +1,252 @@
+/// Spends saved resets by itself where the settings allow it, or after a question where they say nothing: `restore_by_reset` when a
+/// refusal blocks a session, `sweep_resets` whenever limits were asked for. One task and one process at a time for an account.
+namespace omp.auth
+
+/// Who wants it. `until` is when the refusal says that the block ends, `root` the path of the database, beside which the locks are.
+pub struct ResetWish { pub provider: str, pub session: str, pub model: str = "", pub until: i64 = 0, pub rules: ResetRules, pub usage: UsageRules = UsageRules {}, pub root: str }
+
+/// What to ask the person. `keys` are the settings that `Always` and `Never` answer for good; the one who asks writes them, those
+/// that say `unset` only.
+pub struct ResetQuestion { pub text: str, pub keys: Vec<str> }
+@derive(Copy, std.Eq)
+pub enum ResetAnswer { NotNow, Once, Always, Never, NoPerson }
+/// The choices of the question with their descriptions, in this order: not now, once, always, never.
+pub fn ResetQuestion.choices(q: ResetQuestion) -> Vec<(str, str)> {
+    let keys = std.text.join(q.keys, ", ")
+    [("Not now", "Do not redeem; ask again next time."), ("Redeem once", "Redeem now without changing settings."), ("Always redeem", "Redeem now and set $keys to yes."), ("Never redeem", "Do not redeem, and set $keys to no.")]
+}
+
+pub struct ResetNotice { pub is_warning: bool, pub text: str }
+/// `restored` are the logins that can be used again, also because of another process.
+pub struct ResetPass { pub restored: Vec<i64> = [], pub notices: Vec<ResetNotice> = [] }
+
+priv const RETRY_LATER_MS: i64 = 1_800_000
+priv const SWEEP_MS: i64 = 60_000
+
+priv fn maker(provider: str) -> str { if provider == "anthropic" { "Claude" } else { "Codex" } }
+
+/// Takes the one place for passes of a provider. Another pass is waited for, unless this one is a sweep.
+priv fn begin_pass(key: str, waits: bool) -> bool needs { Book, std.sys.Clock } {
+    loop {
+        let is_mine = false
+        Book.memory({ mut m => is_mine = !m.tries.busy.contains(key); if is_mine { m.tries.busy.push(key.clone()) } })
+        if is_mine || !waits { return is_mine }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+priv fn end_pass(key: str) needs { Book } { Book.memory({ mut m => m.tries.busy = m.tries.busy.filter({ k => k != key }) }) }
+
+priv fn tries_now() -> ResetTries needs { Book } {
+    let out = ResetTries.new()
+    Book.memory({ mut m => out = m.tries.clone() })
+    out
+}
+
+/// The session's account is blocked. Frees one account if that is worth a reset; then the request can be sent again.
+pub fn restore_by_reset(w: ResetWish, ask: |ResetQuestion| -> ResetAnswer) -> ResetPass
+    needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let out = ResetPass {}
+    if w.provider != "anthropic" && w.provider != "openai-codex" || !w.rules.is_on(w.provider) { return out }
+    let _ = begin_pass(w.provider, true)
+    defer end_pass(w.provider)
+    let listed = with_known_limits(list_resets(w.provider, w.session, w.usage), w.usage)
+    let plan = plan_resets(ResetCase { accounts: listed.clone(), now: now_ms().to_i64(), rules: w.rules.clone(), is_blocked: true, model: w.model.clone(), until: w.until, tries: tries_now() })
+    if plan.spends.is_empty() && reset_by_others(w, listed) is .Some(id) { out.restored.push(id); return out }
+    for h in plan.held { note_hold(mut out, h) }
+    spend_allowed(mut out, w, plan.spends, "blocked", ask)
+    out
+}
+
+/// Uses resets that would lapse. Call it after every look at the limits; it does something once a minute at most.
+pub fn sweep_resets(w: ResetWish, ask: |ResetQuestion| -> ResetAnswer) -> ResetPass
+    needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let out = ResetPass {}
+    if !w.rules.is_on(w.provider) || !begin_pass(w.provider, false) { return out }
+    defer end_pass(w.provider)
+    let now = now_ms().to_i64()
+    let is_due = false
+    Book.memory({ mut m =>
+        let last = m.tries.last.lookup("sweep ${w.provider}") ?? 0
+        is_due = now - last >= SWEEP_MS
+        if is_due { m.tries.last.insert("sweep ${w.provider}", now) }
+    })
+    if !is_due { return out }
+    let active = pinned_login(w.provider, w.session)
+    let known: Vec<SavedAccount> = []
+    for l in Book.logins(w.provider, false) {
+        if l.kind != .OAuth { continue }
+        let a = SavedAccount { login: l.clone(), report: known_usage(l, w.usage), is_active: active == .Some(l.id) }
+        if a.report is .Some(r) { a.resets = r.reset_credits.clone() }
+        if a.resets is .Null { a.error = "Usage report has no saved-reset inventory" }
+        known.push(a)
+    }
+    let case = ResetCase { accounts: known, now, rules: w.rules.clone(), tries: tries_now() }
+    // Claude's listing is dear, so only an account whose known resets are worth it is asked. Codex tells too little without.
+    if w.provider == "anthropic" && plan_resets(case).spends.is_empty() { return out }
+    case.accounts = with_known_limits(list_resets(w.provider, w.session, w.usage), w.usage)
+    spend_allowed(mut out, w, plan_resets(case).spends, "sweep", ask)
+    out
+}
+
+/// Codex lists its resets without the limits, so those come from the last look at them.
+priv fn with_known_limits(all: Vec<SavedAccount>, rules: UsageRules) -> Vec<SavedAccount> needs { Book, std.sys.Clock } {
+    let out: Vec<SavedAccount> = []
+    for a in all { out.push(if a.report is .None { SavedAccount { report: known_usage(a.login, rules), ..a.clone() } } else { a.clone() }) }
+    out
+}
+
+/// A reset that another process spent less than a minute ago on an account of this session; each counts once.
+priv fn reset_by_others(w: ResetWish, all: Vec<SavedAccount>) -> Option<i64> needs { Book, std.sys.Fs, std.sys.Clock } {
+    for a in all {
+        let lock = reset_lock_key(a.login)
+        if lock.is_empty() { continue }
+        let (state, at) = read_mark(reset_lock_path(w.root, lock))
+        if adopt_mark(w.session, lock, state, at) { return .Some(a.login.id) }
+    }
+    .None
+}
+
+priv fn adopt_mark(session: str, lock: str, state: str, at: i64) -> bool needs { Book, std.sys.Clock } {
+    if state != "reset" || now_ms().to_i64() - at >= TRY_PAUSE_MS { return false }
+    let key = "$session|$lock"
+    let is_new = false
+    Book.memory({ mut m => is_new = at > (m.tries.adopted.lookup(key) ?? 0); if is_new { m.tries.adopted.insert(key.clone(), at) } })
+    is_new
+}
+
+/// Whether this notice has not been given yet.
+priv fn is_news(episode: str) -> bool needs { Book } {
+    let out = false
+    Book.memory({ mut m => out = !m.tries.told.contains(episode); if out { m.tries.told.push(episode.clone()) } })
+    out
+}
+
+priv fn window_list(ids: Vec<str>) -> str { std.text.join(ids.map({ id => reset_window_name(id) }), " + ") }
+priv fn for_about(ms: i64) -> str { omp.util.format_duration(std.num.max(ms, 0).to_u64()) }
+
+priv fn offer_name(c: std.json.Value) -> str {
+    let title = omp.core.text_or(c, "title", "")
+    one_line(if title.is_empty() { credit_id(c) } else { "“$title” (${credit_id(c)})" })
+}
+
+priv fn note_hold(mut out: ResetPass, h: ResetHold) needs { Book } {
+    if !is_news(h.spend.episode) { return }
+    out.notices.push(ResetNotice { is_warning: true, text: "${h.spend.label} is blocked by ${window_list(h.spend.blocked)} for about ${for_about(h.spend.remaining_ms)}. The saved reset Claude offers next, ${offer_name(h.offered)}, also clears ${window_list(h.beyond)}, so it was not spent automatically. ${offer_name(h.narrower)} clears only what blocks it, but Claude offers it after that one. To spend it anyway: `/usage reset anthropic/${h.spend.account.login.id}:${h.spend.credit}`." })
+}
+
+/// First what the settings allow outright, then what the person allows.
+priv fn spend_allowed(mut out: ResetPass, w: ResetWish, spends: Vec<ResetSpend>, trigger: str, ask: |ResetQuestion| -> ResetAnswer)
+    needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    for s in spends { if w.rules.consent(s.window) == .Yes { spend_one(mut out, w, s, trigger) } }
+    let open = spends.filter({ s => w.rules.consent(s.window) == .Unset })
+    if open.is_empty() { return }
+    let q = reset_question(w.provider, open)
+    match ask(q) {
+        .Once | .Always => { for s in open { spend_one(mut out, w, s, trigger) } },
+        .NoPerson => if is_news(open[0].episode) {
+            out.notices.push(ResetNotice { is_warning: true, text: "Saved ${maker(w.provider)} resets are eligible to spend, but auto-redeem is unset and no prompt UI is available. Run `/usage reset` or set ${std.text.join(q.keys, ", ")}." })
+        },
+        .NotNow | .Never => {},
+    }
+}
+
+priv fn reset_question(provider: str, spends: Vec<ResetSpend>) -> ResetQuestion {
+    let group = if provider == "anthropic" { "claudeResets" } else { "codexResets" }
+    let keys: Vec<str> = []
+    for s in spends {
+        for window in if s.window.is_empty() { ["5h", "weekly"].to_vec() } else { [s.window.clone()].to_vec() } {
+            let key = "$group.autoRedeem${match window { "5h" => "5h", "weekly" => "Weekly", _ => "Fable" }}"
+            if !keys.contains(key) { keys.push(key) }
+        }
+    }
+    let lines = std.text.join(spends.map({ s => if provider == "anthropic" { claude_reason(s) } else { codex_reason(s) } }), "\n")
+    ResetQuestion { keys, text: if spends.len() == 1 { "Spend a saved ${maker(provider)} rate-limit reset?\n$lines" } else { "Spend ${spends.len()} saved ${maker(provider)} rate-limit resets?\n$lines" } }
+}
+
+priv fn percent(x: f64) -> str { omp.util.js_number((x * 100.0 + 0.5).floor()) }
+
+priv fn codex_reason(s: ResetSpend) -> str {
+    if s.is_restore { return "${s.label} is blocked by the Codex ${if s.blocked.is_empty() { "usage" } else { std.text.join(s.blocked, " + ") }} limit for about ${for_about(s.remaining_ms)}." }
+    "${s.label}: a saved reset expires in ${for_about(s.expires_in ?? 0)} (${if s.fullest.is_empty() { "weekly" } else { s.fullest.clone() }} window ${percent(s.used)}% used)."
+}
+
+priv fn claude_reason(s: ResetSpend) -> str {
+    let found = omp.core.items_at(s.account.resets, "credits").filter({ c => credit_id(c) == s.credit })
+    let c: std.json.Value = if found.is_empty() { .Null } else { found[0].clone() }
+    let title = omp.core.text_or(c, "title", "")
+    let grant = if omp.core.text_or(c, "program", "") == JUNIPER { "5h session-only reset" } else if title.is_empty() { "saved reset" } else { title }
+    let early = if omp.core.flag_at(c, "requiresLimit") == .Some(true) { "" } else { " This grant permits early use before the covered window is fully blocked." }
+    if s.is_restore { "${s.label}: $grant covers ${window_list(s.blocked)} with about ${for_about(s.remaining_ms)} left.$early" } else { "${s.label}: $grant expires in ${for_about(s.expires_in ?? 0)}; ${reset_window_name(s.fullest)} is ${percent(s.used)}% used.$early" }
+}
+
+/// The line in the log that names who spent a reset and why. The account is named by its number only.
+priv fn log_spend(w: ResetWish, s: ResetSpend, trigger: str, code: str, credit: str, more: str) needs { std.Log } {
+    let reason = if s.is_restore { "blocked-account" } else { "expiring-credit" }
+    std.Log.log(.Info, "", "reset spend", [.Str("provider", w.provider), .Int("credentialId", s.account.login.id), .Str("creditId", if credit.is_empty() { s.credit } else { credit }), .Str("trigger", trigger), .Str("reason", reason), .Str("window", s.window), .Str("code", code), .Str("detail", more)])
+}
+
+priv fn put_off(s: ResetSpend) needs { Book, std.sys.Clock } {
+    let until = now_ms().to_i64() + RETRY_LATER_MS
+    Book.memory({ mut m => m.tries.done = m.tries.done.filter({ k => k != s.episode }); m.tries.later.insert(s.episode.clone(), until) })
+}
+
+priv fn spend_one(mut out: ResetPass, w: ResetWish, s: ResetSpend, trigger: str)
+    needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let now = now_ms().to_i64()
+    let is_new = false
+    // Noted before the request: whatever goes wrong afterwards, this episode is not tried twice.
+    Book.memory({ mut m =>
+        is_new = !m.tries.done.contains(s.episode)
+        if is_new { m.tries.done.push(s.episode.clone()); m.tries.last.insert(s.key.clone(), now) }
+    })
+    if !is_new { return }
+    let lock = reset_lock_key(s.account.login)
+    // Claude checks the offer itself. Codex takes the one that lapses first.
+    let credit = if w.provider == "anthropic" { s.credit.clone() } else { "" }
+    let got: FencedReset = if lock.is_empty() { .Done { outcome: redeem_reset(w.provider, s.account.login.id, credit, w.usage) } } else { spend_fenced(s.account, credit, w.usage, w.root) }
+    let o = match got {
+        .Busy { why } => { put_off(s); log_spend(w, s, trigger, "error", "", why); return },
+        .Recent { state, ago_ms } => {
+            log_spend(w, s, trigger, "fenced", "", state)
+            if adopt_mark(w.session, lock, state, now_ms().to_i64() - ago_ms) { out.restored.push(s.account.login.id) }
+            return
+        },
+        .Done { outcome } => outcome.clone(),
+    }
+    // Another process spent it between the look and the lock.
+    if w.provider == "openai-codex" && o.code == "offer_changed" { log_spend(w, s, trigger, "balance_spent", "", ""); return }
+    log_spend(w, s, trigger, o.code, o.credit, std.text.join(o.cleared ?? [], ","))
+    if o.code != "reset" && o.code != "already_redeemed" && o.code != "no_credit" { put_off(s) }
+    let who = maker(w.provider)
+    match o.code {
+        "reset" => {
+            out.restored.push(s.account.login.id)
+            let _ = adopt_mark(w.session, lock, "reset", now_ms().to_i64())
+            let cleared = o.cleared ?? []
+            let detail = if !s.is_restore { "it was set to expire in ${for_about(s.expires_in ?? 0)}" } else if cleared.is_empty() { "retrying now" } else { "cleared ${window_list(cleared)}; retrying now" }
+            out.notices.push(ResetNotice { is_warning: false, text: "Auto-redeemed a saved $who rate-limit reset for ${s.label} (${std.num.max(0, s.count - 1)} left); $detail." })
+        },
+        "already_redeemed" => out.notices.push(ResetNotice { is_warning: true, text: "A saved $who reset for ${s.label} was already redeemed elsewhere." }),
+        "no_credit" => {},
+        "nothing_to_reset" => if s.is_restore { out.notices.push(ResetNotice { is_warning: true, text: "$who reset for ${s.label} reported nothing to reset; will retry later." }) },
+        code => if s.is_restore { out.notices.push(ResetNotice { is_warning: true, text: "$who auto-redeem for ${s.label} failed ($code); will retry later." }) },
+    }
+}
+
+/// Sleeps until `until`, a blocked session's time of reset, and looks every five seconds whether a login that is free was added.
+/// Answers whether one was. Fails when the task is cancelled.
+pub fn wait_for_reset(provider: str, model: str, until: i64) -> bool needs { Book, std.sys.Clock, std.tasks.Tasks } fails { AuthError } {
+    let known = Book.logins(provider, false).map({ l => l.id })
+    loop {
+        let left = until - now_ms().to_i64()
+        if left <= 0 { return false }
+        std.tasks.sleep(std.time.millis(std.num.min(left, 5_000))) ?? fail AuthError { message: "Request was aborted", code: "aborted" }
+        for l in Book.logins(provider, false) {
+            if !known.contains(l.id) && blocked_until(Book.blocks(block_key(provider, l.kind)), l.id, model) == 0 { return true }
+        }
+    }
+}
