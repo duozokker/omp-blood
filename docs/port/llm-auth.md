@@ -159,7 +159,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Credential store (agent.db)
 
-- [x] AUTH-091 (P1) Credentials live in SQLite `~/.omp/agent/agent.db` (XDG-aware data path); dir created 0700, file chmod 0600, WAL, synchronous=NORMAL, busy_timeout from the DB setting. packages/ai/src/auth/sqlite-credential-store.ts:717
+- [ ] AUTH-091 (P1) Credentials live in SQLite `~/.omp/agent/agent.db` (XDG-aware data path); dir created 0700, file chmod 0600, WAL, synchronous=NORMAL, busy_timeout from the DB setting. packages/ai/src/auth/sqlite-credential-store.ts:717
 - [x] AUTH-092 (P1) Table auth_credentials(id, provider, credential_type api_key\|oauth, data JSON, salt, disabled_cause, identity_key, created_at, updated_at); api_key data `{\"key\"}` plus `\"source\":\"login\"` for /login keys; oauth data is every credential field except type. packages/ai/src/auth/sqlite-credential-store.ts:191
 - [x] AUTH-093 (P1) Schema version 9 in auth_schema_version(id=1); older stores (v0 with a `disabled` column onward) migrate in transactions without losing rows; a newer version only warns. packages/ai/src/auth/sqlite-credential-store.ts:155
 - [x] AUTH-094 (P1) Delete is soft: disabled_cause set (`deleted by user`, `deduplicated duplicate credential`, a refresh error …); empty cause becomes `disabled`; active queries skip disabled rows. packages/ai/src/auth/sqlite-credential-store.ts:251
@@ -246,7 +246,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [ ] AUTH-157 (P2) Callers wait at most 10 s (`OAuth token refresh timed out for provider: <p>`) but the exchange runs up to 60 s and is still persisted. packages/ai/src/auth/refresh.ts:77
 - [ ] AUTH-158 (P2) A recovery refresh within 5 min of this token's minting reuses it instead of exchanging. packages/ai/src/auth/refresh.ts:70
 - [ ] AUTH-159 (P2) Saving an exchanged token retries a busy store for up to 60 s; shutdown waits for refreshes in flight (up to 125 s). packages/ai/src/auth/refresh.ts:92
-- [x] AUTH-160 (P2) A rejected refresh token after taking over a stalled refresher's lease does not disable the login. packages/ai/src/auth/refresh.ts:812
+- [ ] AUTH-160 (P2) A rejected refresh token after taking over a stalled refresher's lease does not disable the login. packages/ai/src/auth/refresh.ts:812
 - [x] AUTH-161 (P2) After refresh the stored organization/residency fields carry over only while the organization is unchanged; a known grant end only moves earlier. packages/ai/src/auth/refresh.ts:543
 - [x] AUTH-162 (P2) 3, 2 and 1 days before an Anthropic grant ends (refreshExpires, else authorized+30 d), once per day: `<Provider> login for <account> expires in <duration>. Run /login <id> to renew it.` packages/coding-agent/src/session/login-expiry.ts:30
 
