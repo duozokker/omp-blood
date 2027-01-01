@@ -93,9 +93,9 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-046 (P1) Mouse: SGR `CSI <b;x;y M/m` (and legacy X10) gives 0-based row/col, left/middle/right/none, press/release/drag/move, wheel up/down/left/right, shift/alt/ctrl. packages/tui/src/driver/input/mouse.ts:23
 - [ ] TUI-047 (P2) Byte 0x08 is `backspace`, or `ctrl+backspace` where the terminal sends it for that chord (Windows Terminal family). packages/tui/src/driver/input/keys.ts:72
 - [ ] TUI-048 (P2) rxvt forms: `CSI a-e` = shift+arrows, `SS3 a-e` = ctrl+arrows, `CSI n$` shift and `CSI n^` ctrl variants; Linux console `ESC[[A-E` = F1–F5; application keypad `SS3 j-y`, `X`, `M` type digits, operators and Enter. packages/tui/src/driver/input/keys.ts:371
-- [ ] TUI-049 (P2) The first key delivered after a paste in the same read is flagged `afterPaste`. packages/tui/src/driver/input/decoder.ts:166
+- [x] TUI-049 (P2) The first key delivered after a paste in the same read is flagged `afterPaste`. packages/tui/src/driver/input/decoder.ts:166
 - [ ] TUI-050 (P2) `CSI <n>;5u` / `CSI 27;5;<n>~` control keys re-encoded inside a paste (tmux popups) are turned back into the control bytes. packages/tui/src/driver/input/decoder.ts:187
-- [ ] TUI-051 (P2) Focus reports `CSI I`/`CSI O` become focus events. packages/tui/src/driver/input/decoder.ts:148
+- [x] TUI-051 (P2) Focus reports `CSI I`/`CSI O` become focus events. packages/tui/src/driver/input/decoder.ts:148
 - [ ] TUI-052 (P3) Windows win32-input-mode records `CSI vk;sc;uc;down;state;repeat_` are translated to VT bytes (AltGr types its character, surrogates joined, repeat capped at 65535, Alt-code on Alt release), inside pastes too. packages/tui/src/driver/input/win32.ts:104
 - [ ] TUI-053 (P3) Tern protocol messages `ESC _ <id>;verb;k=v;…;body ST` (or OSC 877) are parsed into events. packages/tui/src/driver/input/tsp.ts:21
 
@@ -137,9 +137,9 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-084 (P1) Synchronized output is off with `PI_NO_SYNC_OUTPUT=1` or `PI_TUI_SYNC_OUTPUT=0`, on with `PI_FORCE_SYNC_OUTPUT=1`/`PI_TUI_SYNC_OUTPUT=1`; else on for Herdr, off in other multiplexers, on with TERM_FEATURES `Sy`, Windows Terminal, or the profile. packages/tui/src/driver/caps/env.ts:11
 - [x] TUI-085 (P1) OSC 8 links: `PI_NO_HYPERLINKS=1`/`PI_FORCE_HYPERLINKS=1` override; off in screen, in tmux only with tmux ≥3.4, on in Herdr, else by profile. packages/tui/src/driver/caps/env.ts:18
 - [ ] TUI-086 (P2) `PI_FORCE_IMAGE_PROTOCOL` = kitty|sixel|iterm|iterm2|none|off|0 forces the image protocol; images are off in VS Code, Alacritty, Herdr, Paseo, Warp on Windows/WSL, and kitty under tmux without passthrough. packages/tui/src/driver/caps/env.ts:82
-- [ ] TUI-087 (P2) Before the background reply, dark mode comes from `COLORFGBG` (background 7 or ≥9 means light), else dark. packages/tui/src/driver/caps/env.ts:133
+- [x] TUI-087 (P2) Before the background reply, dark mode comes from `COLORFGBG` (background 7 or ≥9 means light), else dark. packages/tui/src/driver/caps/env.ts:133
 - [ ] TUI-088 (P2) Background color specs `rgb:`/`rgba:` (1–4 hex digits per channel) and `#RRGGBB` are accepted; dark when relative luminance < 0.5. packages/tui/src/driver/caps/color.ts:17
-- [ ] TUI-089 (P3) Italics are off in GNU screen. packages/tui/src/driver/caps/env.ts:146
+- [x] TUI-089 (P3) Italics are off in GNU screen. packages/tui/src/driver/caps/env.ts:146
 
 ### Notifications
 
@@ -333,7 +333,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-229 (P2) Optional tokens fall back: thinkingMax→thinkingXhigh, btwMode and thinkingPersistent→accent, assistantMessageText unset = default fg, mdExtensionLink = 45% mdLink/55% text, subagent1–6 generated (3:1 contrast, 0.10 OKLab apart). packages/tui/src/theme/theme.ts:1
 - [ ] TUI-230 (P2) Indexed colors at 16 depth map the same way; underline colors use `58:2::r:g:b` / `58:5:n`; empty value resets (39/49/59). packages/tui/src/theme/color.ts:104
 - [ ] TUI-231 (P2) A custom theme file in use is watched and reloaded (debounced) when it changes; a bad edit keeps the previous theme. packages/tui/src/theme/runtime.ts:1
-- [ ] TUI-232 (P3) `colorBlindMode` (default false) shifts the diff-added green to a distinguishable hue. packages/tui/src/theme/theme.ts:1
+- [x] TUI-232 (P3) `colorBlindMode` (default false) shifts the diff-added green to a distinguishable hue. packages/tui/src/theme/theme.ts:1
 
 ### Symbols, spinners, key labels
 
@@ -399,7 +399,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-277 (P2) Subagents HUD: `Subagents · n running` with hub key, tree of up to 3 (`… n more — expand`/`… show less`), each `● model id [type]: description`, elapsed after 5 s and the current tool call. packages/coding-agent/src/ui/dock/subagents.tsx:78
 - [ ] TUI-278 (P2) Progress rows (above the working row): right-aligned label, 18-cell bar and `12/40 · $0.031 · 2 failed` or byte counts; downloads appear after 150 ms and stay 1.5 s when done, 10 s when failed. packages/coding-agent/src/ui/dock/progress.tsx:31
 - [ ] TUI-279 (P2) Role cycle track shows the roles with the active one highlighted and clears after 4 s. packages/coding-agent/src/ui/dock/model-cycle.tsx:27
-- [ ] TUI-280 (P2) Command output issued while streaming previews in the dock (at least 6 rows, up to 40% of the screen), Escape hides it, and it enters the transcript at the next pause. packages/coding-agent/src/ui/dock/deferred.tsx:20
+- [x] TUI-280 (P2) Command output issued while streaming previews in the dock (at least 6 rows, up to 40% of the screen), Escape hides it, and it enters the transcript at the next pause. packages/coding-agent/src/ui/dock/deferred.tsx:20
 - [ ] TUI-281 (P2) `!`/`$` runs started while streaming stay live in the dock and move into the transcript when the turn ends. packages/coding-agent/src/ui/dock/pending-shell.tsx:1
 - [ ] TUI-282 (P2) Extension widgets above/below the editor: up to 10 word-wrapped lines then `... (widget truncated)`, or a component. packages/coding-agent/src/ui/dock/widgets.tsx:33
 
