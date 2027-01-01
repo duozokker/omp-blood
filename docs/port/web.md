@@ -46,7 +46,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-002 (P1) The tool description is `prompts/tools/web-search.md`; the X-posts line is rendered only if an xAI-grounded model with credentials exists, decided once per process so the description never changes mid-session. packages/coding-agent/src/web/search/index.ts:655
 - [x] WEB-003 (P1) `web_search.enabled` (default true) gates the tool. packages/coding-agent/src/tools/settings.ts:1270
 - [x] WEB-004 (P1) The search walks the model-role chain `web` (`modelRoles.web`, then `retry.fallbackChains.web`, else the built-in defaults `web/parallel, web/hosted, web/exa, web/firecrawl, web/searxng, web/startpage, web/duckduckgo, web/ecosia, web/google, web/mojeek, web/public`), deduplicated, and returns the first candidate that produces content. packages/catalog/src/compat/rules/runtime/behavior.kdl:603
-- [ ] WEB-005 (P1) `web/hosted` expands to models on the session model's own provider: first the session model's cheaper `webSearchModel` (if the pool has it and it differs), then the session model, keeping only those with grounding; an automatic `web/hosted` that cannot expand is skipped, an explicit one fails with "The session model has no web search grounding." packages/coding-agent/src/web/search/index.ts:294
+- [x] WEB-005 (P1) `web/hosted` expands to models on the session model's own provider: first the session model's cheaper `webSearchModel` (if the pool has it and it differs), then the session model, keeping only those with grounding; an automatic `web/hosted` that cannot expand is skipped, an explicit one fails with "The session model has no web search grounding." packages/coding-agent/src/web/search/index.ts:294
 - [x] WEB-006 (P1) An automatically listed candidate that is unavailable (no credential) is skipped silently; an explicitly configured one fails with "<Label> web search is unavailable. Configure its credentials or select the automatic provider chain." and the chain continues. packages/coding-agent/src/web/search/index.ts:462
 - [x] WEB-007 (P1) Result text: `Note: …` lines first; then the answer followed by `\n## Sources` and "N source(s)"; then `[i] <title> (<age or date>)\n    <url>` per source with `    <snippet>` cut to 240 characters; then `\n## Citations` (count, title, url, cited text cut to 240), `\n## Related` (count, `- q`), `Search queries: N` with at most 3 queries cut to 120. packages/coding-agent/src/web/search/index.ts:128
 - [x] WEB-008 (P1) When a later candidate answers, the first note is "answered by <Label> after <A> failed (<reason>) and <B> failed (<reason>)"; each reason is whitespace-flattened, loses its final period and is capped at 240 characters; `details.failures` carries `{provider,label,reason,status?}`. packages/coding-agent/src/web/search/index.ts:181
@@ -54,7 +54,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-010 (P1) With no candidate run, the error is one of: "No web search backend is available on the active model's provider under --offline.", `No web search model matches selector "<s>".`, "No configured web search service is available, and providers.webKeyless is off. Configure a search credential or turn providers.webKeyless on.", "No web search model configured." (provider-pinned variants name the label). packages/coding-agent/src/web/search/index.ts:577
 - [x] WEB-011 (P1) Failure message mapping: Anthropic 404 → "Anthropic web search returned 404 (model or endpoint not found)."; 401/403 → "<Label> authorization failed (<status>). Check API key or base URL." (Z.AI keeps its own message). packages/coding-agent/src/web/search/provider.ts:76
 - [x] WEB-012 (P1) HTTP errors are first classified: a body matching `credits? (exhausted|exceeded)|quota|insufficient` → "<id>: credits exhausted"; 402 → "<id>: 402 credits exhausted"; 401 → "<id>: 401 unauthorized"; 403 → "<id>: 403 forbidden". packages/coding-agent/src/web/search/providers/utils.ts:166
-- [ ] WEB-013 (P1) Each provider call has a hard timeout of `providers.webSearchTimeoutSeconds` (default 60, capped at 300, non-positive → 60); a timeout is "<label> timed out." with status 504, another transport error "<label> failed: <msg>" with 503. packages/coding-agent/src/web/search/index.ts:397
+- [x] WEB-013 (P1) Each provider call has a hard timeout of `providers.webSearchTimeoutSeconds` (default 60, capped at 300, non-positive → 60); a timeout is "<label> timed out." with status 504, another transport error "<label> failed: <msg>" with 503. packages/coding-agent/src/web/search/index.ts:397
 - [x] WEB-014 (P1) `providers.webKeyless` (default true): when false, every candidate that would reach a third party without a user credential or endpoint is skipped, unless the CLI names the model with `--model`. packages/coding-agent/src/session/settings.ts:1696
 - [ ] WEB-015 (P1) A cancelled search aborts at once; it is never counted as a provider failure and no fallback runs. packages/coding-agent/src/web/search/index.ts:540
 - [x] WEB-016 (P1) A response without answer, sources, citations, related questions or queries counts as failure "<Label> returned no renderable search content." (204). packages/coding-agent/src/web/search/index.ts:536
@@ -65,8 +65,8 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-021 (P2) `providers.webSearchProviderChoice` (default false) adds an optional `provider` argument: enum `auto` plus the search families of the configured `web` chain (engine id, `hosted`, or grounding id), schema fixed after first build; a named family only narrows the chain, and a family not in it errors "<Label> is not in the configured web search chain (modelRoles.web / retry.fallbackChains.web). Omit the provider argument to use the configured chain." packages/coding-agent/src/web/search/index.ts:694
 - [x] WEB-022 (P2) `--offline` allows only hosted search of chat models on the session model's provider. packages/coding-agent/src/web/search/index.ts:108
 - [ ] WEB-023 (P2) Token usage a provider reports is journaled to the session as `web-search` usage at catalog price (also for responses later rejected); total tokens larger than input+output are kept. packages/coding-agent/src/web/search/index.ts:261
-- [ ] WEB-024 (P2) X-only queries (`from:handle` or all `site:` on X hosts) that are not pinned try xAI candidates first, adding the xAI chain if the role has none; `modelProviderOrder` ranks `xai` against `xai-oauth`. packages/coding-agent/src/web/search/index.ts:308
-- [ ] WEB-025 (P2) Unpinned queries whose every `site:` host is `news.ycombinator.com` try `web/hackernews` first. packages/coding-agent/src/web/search/index.ts:391
+- [x] WEB-024 (P2) X-only queries (`from:handle` or all `site:` on X hosts) that are not pinned try xAI candidates first, adding the xAI chain if the role has none; `modelProviderOrder` ranks `xai` against `xai-oauth`. packages/coding-agent/src/web/search/index.ts:308
+- [x] WEB-025 (P2) Unpinned queries whose every `site:` host is `news.ycombinator.com` try `web/hackernews` first. packages/coding-agent/src/web/search/index.ts:391
 - [ ] WEB-026 (P2) `omp q` (aliases `web-search`) searches once: positional query words joined, `--model <selector>`, `--recency day|week|month|year`, `-l/--limit`, `--compact`; a non-numeric limit prints "Error: --limit must be a number". packages/coding-agent/src/commands/web-search.ts:1
 - [ ] WEB-027 (P3) Snippet passages (Spotlight experiment only, agent's own call): snippets over 240 chars show up to 2 best passages (≤236 chars each, `…` marks), ranked by the judge or by rarer-query-word weight; plain result over the short size or over 64,000 ranked chars is left alone. packages/coding-agent/src/web/search/passages.ts:150
 
@@ -87,11 +87,11 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 
 - [x] WEB-038 (P1) Parallel (`web/parallel`, first default): with `PARALLEL_API_KEY`/stored key, POST `https://api.parallel.ai/v1/search` with header `x-api-key`, 10 results by default, max 40, excerpts capped at 100,000 chars total and joined with blank lines; errors "Parallel API error (<status>): <detail>". packages/coding-agent/src/web/search/providers/parallel.ts:300
 - [x] WEB-039 (P1) Parallel without key uses the public MCP `https://mcp.parallel.ai/mcp`, tool `web_search {objective, search_queries}`, reading `structuredContent` or the first JSON text block; 429 → "parallel: MCP rate limit reached (429); configure a Parallel API key for higher limits". packages/coding-agent/src/web/search/providers/parallel.ts:140
-- [ ] WEB-040 (P1) A stored but unresolvable key never falls back to an anonymous tier: "<Provider> credentials could not be resolved. Check your configured API key or credential helper." (Parallel, Exa, Firecrawl, Keenable). packages/coding-agent/src/web/search/providers/parallel.ts:278
-- [ ] WEB-041 (P1) Exa (`web/exa`, off with `exa.enabled=false`): with key, POST `https://api.exa.ai/search` (`x-api-key`); `exa.searchMode` `lite` (default: `type:lite`, highlights ≤500 chars) or `full` (`type:auto`, per-result summary, answer = first 3 summaries as `**title**: summary`); 10 results; `site:` → include/exclude domains, dates → published date bounds. packages/coding-agent/src/web/search/providers/exa.ts:240
+- [x] WEB-040 (P1) A stored but unresolvable key never falls back to an anonymous tier: "<Provider> credentials could not be resolved. Check your configured API key or credential helper." (Parallel, Exa, Firecrawl, Keenable). packages/coding-agent/src/web/search/providers/parallel.ts:278
+- [x] WEB-041 (P1) Exa (`web/exa`, off with `exa.enabled=false`): with key, POST `https://api.exa.ai/search` (`x-api-key`); `exa.searchMode` `lite` (default: `type:lite`, highlights ≤500 chars) or `full` (`type:auto`, per-result summary, answer = first 3 summaries as `**title**: summary`); 10 results; `site:` → include/exclude domains, dates → published date bounds. packages/coding-agent/src/web/search/providers/exa.ts:240
 - [x] WEB-042 (P1) Exa without key calls MCP `https://mcp.exa.ai/mcp?tools=web_search_exa` with header `x-exa-source: oh-my-pi`, constraints re-added as operators; parses JSON or `Title:/URL:/Highlights:` text sections; 429 → "exa: MCP rate limit reached (429); configure an Exa API key for higher limits". packages/coding-agent/src/web/search/providers/exa.ts:306
 - [ ] WEB-043 (P2) Parallel without key but with a Stencil credential first posts to Stencil Cloud `/v1/search`; 400/413/422 throw, other refusals pause that route (6 h for access, 10 min for limits, `retry-after`) and fall back to the public MCP, unless keyless is off ("Stencil Cloud did not run this search, and providers.webKeyless is off, so Parallel's public MCP may not."). packages/coding-agent/src/web/search/providers/parallel.ts:218
-- [ ] WEB-044 (P2) Exa requests are spaced by `exa.searchDelayMs` (default 1000, 0 disables), process-wide, abortable while waiting. packages/coding-agent/src/web/search/providers/exa.ts:30
+- [x] WEB-044 (P2) Exa requests are spaced by `exa.searchDelayMs` (default 1000, 0 disables), process-wide, abortable while waiting. packages/coding-agent/src/web/search/providers/exa.ts:30
 - [x] WEB-045 (P2) Firecrawl (`web/firecrawl`): POST `<base>/search` `{query,limit,sources:[{type:"web"}],tbs?}` with bearer key or keyless; 10 results, max 100; recency → `qdr:d|w|m|y`, before/after → `cdr:1,cd_min:MM/DD/YYYY,cd_max:…`; custom base URL counts as configured. packages/coding-agent/src/web/search/providers/firecrawl.ts:60
 - [x] WEB-046 (P2) Brave: GET `api.search.brave.com/res/v1/web/search` with `X-Subscription-Token`, 10 (max 20), `extra_snippets=true`, `text_decorations=false`, `safesearch=moderate`, `freshness` `pd|pw|pm|py` or `<from>to<to>`; query >500 chars → "Brave search queries cannot exceed 500 characters"; HTML stripped, snippets deduplicated and joined to ≤8000. packages/coding-agent/src/web/search/providers/brave.ts:17
 - [x] WEB-047 (P2) Tavily: POST `api.tavily.com/search` bearer, `search_depth:basic`, `include_answer:advanced`, 5 (max 20), domains and start/end date or `time_range`; an empty time-filtered response is retried once without time filters. packages/coding-agent/src/web/search/providers/tavily.ts:60
@@ -113,10 +113,10 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 ### Keyless scraped engines
 
 - [x] WEB-062 (P1) DuckDuckGo: POST form to `https://html.duckduckgo.com/html/` (`q`, `kl` from `lang:` else `us-en`, `df` d|w|m|y), unwraps `uddg=` links, drops `y.js` ads, follows the continuation form until 10 (max 20) results; challenge page → 429 "DuckDuckGo blocked the request with a bot-detection challenge. …". packages/coding-agent/src/web/search/providers/duckduckgo.ts:295
-- [ ] WEB-063 (P1) Startpage: loads the home page for hidden form fields, then searches `/sp/search` with `with_date` for recency; 10 (max 20); bot walls and non-2xx are errors. packages/coding-agent/src/web/search/providers/startpage.ts:125
+- [x] WEB-063 (P1) Startpage: loads the home page for hidden form fields, then searches `/sp/search` with `with_date` for recency; 10 (max 20); bot walls and non-2xx are errors. packages/coding-agent/src/web/search/providers/startpage.ts:125
 - [ ] WEB-064 (P1) Scraped requests send Chrome-like navigation headers with cookies kept per session, `Referer`, and fall back to a real headless browser render when the engine serves a JS or challenge page. packages/coding-agent/src/web/search/providers/browser-page.ts:40
-- [ ] WEB-065 (P2) Ecosia: GET `ecosia.org/search?q=`, 10 (max 20), browser render wait 10 s; "Ecosia search timed out." (504) / "Ecosia search failed: <msg>" (503). packages/coding-agent/src/web/search/providers/ecosia.ts:100
-- [ ] WEB-066 (P2) Google: GET `google.com/search` with `num`, `hl=en`, `gl=us`, `udm=14`, `pws=0`, `tbs` for recency, warmed from the home page; 10 (max 20); consent/challenge pages are errors. packages/coding-agent/src/web/search/providers/google.ts:90
+- [x] WEB-065 (P2) Ecosia: GET `ecosia.org/search?q=`, 10 (max 20), browser render wait 10 s; "Ecosia search timed out." (504) / "Ecosia search failed: <msg>" (503). packages/coding-agent/src/web/search/providers/ecosia.ts:100
+- [x] WEB-066 (P2) Google: GET `google.com/search` with `num`, `hl=en`, `gl=us`, `udm=14`, `pws=0`, `tbs` for recency, warmed from the home page; 10 (max 20); consent/challenge pages are errors. packages/coding-agent/src/web/search/providers/google.ts:90
 - [ ] WEB-067 (P2) Mojeek: `mojeek.de/search` with `t`, `since`, dark/en params; 10 (max 20); solves its captcha in the browser within 45 s. packages/coding-agent/src/web/search/providers/mojeek.ts:100
 - [ ] WEB-068 (P2) Public Web (`web/public`, keyless, never auto-available; runs when listed): queries startpage, google, duckduckgo, ecosia, mojeek in parallel, returns at 5 s if any answered else at first answer, hard 30 s; merges by host(without www)+path+query, orders by number of engines then best rank; 15 (max 30); all failed → "All public engines failed: …". packages/coding-agent/src/web/search/providers/public.ts:80
 - [x] WEB-069 (P2) Hacker News: `hn.algolia.com/api/v1/search` for stories and (with keywords) comments, OR terms as `optionalWords`, date numeric filters; 10 (max 30), stories get at least half; story snippet "N points, N comments, by X — url — text", comment title "Comment by X on: <story>", links to `news.ycombinator.com/item?id=`. packages/coding-agent/src/web/search/providers/hackernews.ts:150
@@ -141,7 +141,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [ ] WEB-082 (P1) URL selectors: `:raw`, `:N`, `:N-M`, comma ranges, tail `:-N`, `:raw` combined with ranges; two range groups → "URL selector has multiple range groups; combine them with commas (e.g. `:5-10,20-30`)."; bad token → "Invalid URL line selector: <t>". packages/coding-agent/src/tools/fetch.ts:159
 - [ ] WEB-083 (P1) Request timeout is 30 s clamped by the `fetch` tool limits and `tools.maxTimeout`. packages/coding-agent/src/tools/fetch.ts:620
 - [ ] WEB-084 (P1) The inline result is head-truncated to 300 lines and the default byte limit; the whole output is saved as an artifact and the truncation notice names it; a first line over the limit shows its byte prefix. packages/coding-agent/src/tools/fetch.ts:755
-- [ ] WEB-085 (P1) Bodies are capped at 50 MiB; beyond it note "Response body exceeded <size> and was cut mid-stream; content is incomplete". packages/coding-agent/src/tools/fetch.ts:630
+- [x] WEB-085 (P1) Bodies are capped at 50 MiB; beyond it note "Response body exceeded <size> and was cut mid-stream; content is incomplete". packages/coding-agent/src/tools/fetch.ts:630
 - [x] WEB-086 (P1) Methods `failed` and `blocked` (2xx challenge) have empty content and notes explaining; HTTP 204 gives method `no-content` with note "HTTP 204 No Content". packages/coding-agent/src/tools/fetch.ts:500
 - [x] WEB-087 (P1) HTML is converted by the local reader to Markdown; 3+ consecutive blank lines are collapsed except inside fences, `<pre>` and indented code. packages/coding-agent/src/web/scrapers/utils.ts:1
 - [ ] WEB-088 (P1) `image/png|jpeg|gif|webp` (by MIME, or extension on generic MIME) is inlined: source ≤20 MiB, resized to ≤300 KiB ("Fetched image content (<mime>)." plus dimension note); else methods `image-too-large`, `image-invalid` or a text notice. packages/coding-agent/src/tools/fetch.ts:545
@@ -158,7 +158,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 
 - [x] WEB-097 (P1) Page fetches try user agents `curl/8.0`, `Mozilla/5.0 (compatible; TextBot/1.0)`, then current stable Chrome (131 plus one major per 4 weeks), rotating on 403/429/503/999 and bot walls; browser-like agents send `Sec-Fetch-*` and `Upgrade-Insecure-Requests`. crates/web/src/reader.rs:44
 - [x] WEB-098 (P1) Transport errors are retried up to 3 attempts; then "Failed to fetch URL" plus "Cause: <error>"; HTTP failures "Failed to fetch URL (HTTP <n>)", walls "Blocked by bot protection (<name>[, HTTP <n>])". crates/web/src/reader.rs:1268
-- [ ] WEB-099 (P1) Redirects ≤10; HTTPS→HTTP refused; credentials in URLs refused; cross-origin redirect drops authorization/cookie/referer and refuses to forward a body or non-GET; 303 and 301/302-on-POST become GET; cookies are kept in a session jar. packages/coding-agent/src/web/http-session.ts:150
+- [x] WEB-099 (P1) Redirects ≤10; HTTPS→HTTP refused; credentials in URLs refused; cross-origin redirect drops authorization/cookie/referer and refuses to forward a body or non-GET; 303 and 301/302-on-POST become GET; cookies are kept in a session jar. packages/coding-agent/src/web/http-session.ts:150
 - [x] WEB-100 (P1) One retry on 429 waits `retry-after` (≤10 s, default 1 s); probe requests retry 408/429/5xx after ≤2 s. packages/coding-agent/src/web/http-session.ts:90
 - [x] WEB-101 (P1) Probe order for a readable HTML page: page Markdown alternate, `Accept: text/markdown` negotiation, preferred remote reader, local rendering; notes "Used markdown alternate: <href>", "Content negotiation returned <type>", "Read through <kind> (preferred reader)". crates/web/src/reader.rs:927
 - [x] WEB-102 (P1) Local Markdown gets front matter `title, description, author, published, canonical` (YAML-quoted where needed). crates/web/src/reader.rs:1327
@@ -166,13 +166,13 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-104 (P1) An empty rendering then tries feed alternates (≤2), llms.txt candidates and the first linked document ("Used feed alternate: …", "Used llms.txt fallback: …"). crates/web/src/reader.rs:950
 - [x] WEB-105 (P1) Wall detection: `cf-mitigated: challenge`, `_cf_chl_opt`, DataDome, PerimeterX, "blocked by network security", browser-check titles, js_challenge inputs, short block-phrase pages, and redirect to a login path ("login wall"). crates/web/src/wall.rs:86
 - [x] WEB-106 (P1) JS shells are flagged ("Page appears to require JavaScript or is mostly navigation"); embedded page data is read instead when present ("Read from data embedded in the page"), else the Open Graph summary. crates/web/src/reader.rs:1081
-- [ ] WEB-107 (P1) With the browser enabled, walls, refusals (incl. 401), transport failure and JS shells are loaded in a headless browser ("Rendered in a headless browser" / "The headless browser failed: <e>" / "…was also stopped by <name>" / "…got HTTP <n>"). crates/web/src/reader.rs:1141
-- [ ] WEB-108 (P1) `providers.fetch` (`auto|local|parallel|firecrawl|jina`, default `auto`): remote readers in order parallel (with key), firecrawl (with key), jina (with key, or keyless if `providers.webKeyless`); the named one moves first and is preferred before local rendering; `local`/`auto` use them only after failure, only for 2xx walls or empty pages, never for refusals. packages/coding-agent/src/tools/fetch.ts:330
-- [ ] WEB-109 (P2) llms.txt: homepage tries `/.well-known/llms.txt`, `/llms.txt`, `/llms.md`; other pages only their own directory's `llms.txt`/`llms.md`; soft-404, HTML or ≤100-char answers are rejected. crates/web/src/strategy.rs:429
+- [x] WEB-107 (P1) With the browser enabled, walls, refusals (incl. 401), transport failure and JS shells are loaded in a headless browser ("Rendered in a headless browser" / "The headless browser failed: <e>" / "…was also stopped by <name>" / "…got HTTP <n>"). crates/web/src/reader.rs:1141
+- [x] WEB-108 (P1) `providers.fetch` (`auto|local|parallel|firecrawl|jina`, default `auto`): remote readers in order parallel (with key), firecrawl (with key), jina (with key, or keyless if `providers.webKeyless`); the named one moves first and is preferred before local rendering; `local`/`auto` use them only after failure, only for 2xx walls or empty pages, never for refusals. packages/coding-agent/src/tools/fetch.ts:330
+- [x] WEB-109 (P2) llms.txt: homepage tries `/.well-known/llms.txt`, `/llms.txt`, `/llms.md`; other pages only their own directory's `llms.txt`/`llms.md`; soft-404, HTML or ≤100-char answers are rejected. crates/web/src/strategy.rs:429
 - [x] WEB-110 (P2) Meta/`Refresh` redirects are followed ≤5 hops, delay ≤10 s same host and 0 s across hosts, notes "Followed refresh from A to B" / "Redirected from A to B". crates/web/src/reader.rs:876
-- [ ] WEB-111 (P2) Jina: GET `https://r.jina.ai/<url>` (`Accept: text/markdown`, `X-No-Cache`), needs "Markdown Content:", rejects "Warning: Target URL returned error", ≤2 MiB. crates/web/src/remote.rs:150
-- [ ] WEB-112 (P2) Firecrawl: POST `/scrape {url, formats:["markdown"]}` with bearer; base `FIRECRAWL_BASE_URL`/`FIRECRAWL_API_URL` (http/https, no credentials, `/v2` appended unless `/v1|/v2`). packages/coding-agent/src/web/firecrawl.ts:1
-- [ ] WEB-113 (P2) Parallel: POST `/v1/extract {urls, objective, advanced_settings}` with `x-api-key`; answers under 100 chars or block pages are rejected from all remote readers; "No remote reader returned the page". crates/web/src/remote.rs:180
+- [x] WEB-111 (P2) Jina: GET `https://r.jina.ai/<url>` (`Accept: text/markdown`, `X-No-Cache`), needs "Markdown Content:", rejects "Warning: Target URL returned error", ≤2 MiB. crates/web/src/remote.rs:150
+- [x] WEB-112 (P2) Firecrawl: POST `/scrape {url, formats:["markdown"]}` with bearer; base `FIRECRAWL_BASE_URL`/`FIRECRAWL_API_URL` (http/https, no credentials, `/v2` appended unless `/v1|/v2`). packages/coding-agent/src/web/firecrawl.ts:1
+- [x] WEB-113 (P2) Parallel: POST `/v1/extract {urls, objective, advanced_settings}` with `x-api-key`; answers under 100 chars or block pages are rejected from all remote readers; "No remote reader returned the page". crates/web/src/remote.rs:180
 - [x] WEB-114 (P2) Charset comes from the header, else `<meta charset>` in the first 2048 bytes of HTML; unknown labels fall back to UTF-8. packages/coding-agent/src/web/response-body.ts:1
 
 ### Site handlers (not for `:raw`)
@@ -221,38 +221,38 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-156 (P2) RFC Editor / datatracker / tools.ietf: RFC metadata and text. crates/web/src/sites/rfc.rs:1
 - [x] WEB-157 (P2) cheat.sh and cht.sh topic as a fenced block. crates/web/src/sites/cheatsh.rs:1
 - [x] WEB-158 (P2) tldr pages, trying common, linux, osx. crates/web/src/sites/tldr.rs:1
-- [ ] WEB-159 (P3) Artifact Hub package metadata. crates/web/src/sites/artifacthub.rs:1
-- [ ] WEB-160 (P3) bioRxiv/medRxiv preprint metadata and abstract. crates/web/src/sites/biorxiv.rs:1
-- [ ] WEB-161 (P3) IACR ePrint metadata and abstract; `.pdf` left to the PDF path. crates/web/src/sites/iacr.rs:1
-- [ ] WEB-162 (P3) Chocolatey package metadata (JSON or Atom). crates/web/src/sites/chocolatey.rs:1
-- [ ] WEB-163 (P3) choosealicense.com license front matter and text. crates/web/src/sites/choosealicense.rs:1
-- [ ] WEB-164 (P3) CISA KEV entry for a CVE in the URL. crates/web/src/sites/cisa_kev.rs:1
-- [ ] WEB-165 (P3) Clojars artifact metadata. crates/web/src/sites/clojars.rs:1
-- [ ] WEB-166 (P3) CoinGecko coin price and market data. crates/web/src/sites/coingecko.rs:1
-- [ ] WEB-167 (P3) Discogs release/master tracklist and credits. crates/web/src/sites/discogs.rs:1
-- [ ] WEB-168 (P3) F-Droid localized package metadata. crates/web/src/sites/fdroid.rs:1
-- [ ] WEB-169 (P3) Firefox Add-ons metadata and permissions. crates/web/src/sites/firefox_addons.rs:1
-- [ ] WEB-170 (P3) Flathub app metadata, permissions, releases. crates/web/src/sites/flathub.rs:1
-- [ ] WEB-171 (P3) Hackage latest version and `.cabal` metadata. crates/web/src/sites/hackage.rs:1
-- [ ] WEB-172 (P3) JetBrains Marketplace plugin and newest update. crates/web/src/sites/jetbrains_marketplace.rs:1
-- [ ] WEB-173 (P3) MetaCPAN module and release metadata. crates/web/src/sites/metacpan.rs:1
-- [ ] WEB-174 (P3) MusicBrainz artists, releases, recordings. crates/web/src/sites/musicbrainz.rs:1
+- [x] WEB-159 (P3) Artifact Hub package metadata. crates/web/src/sites/artifacthub.rs:1
+- [x] WEB-160 (P3) bioRxiv/medRxiv preprint metadata and abstract. crates/web/src/sites/biorxiv.rs:1
+- [x] WEB-161 (P3) IACR ePrint metadata and abstract; `.pdf` left to the PDF path. crates/web/src/sites/iacr.rs:1
+- [x] WEB-162 (P3) Chocolatey package metadata (JSON or Atom). crates/web/src/sites/chocolatey.rs:1
+- [x] WEB-163 (P3) choosealicense.com license front matter and text. crates/web/src/sites/choosealicense.rs:1
+- [x] WEB-164 (P3) CISA KEV entry for a CVE in the URL. crates/web/src/sites/cisa_kev.rs:1
+- [x] WEB-165 (P3) Clojars artifact metadata. crates/web/src/sites/clojars.rs:1
+- [x] WEB-166 (P3) CoinGecko coin price and market data. crates/web/src/sites/coingecko.rs:1
+- [x] WEB-167 (P3) Discogs release/master tracklist and credits. crates/web/src/sites/discogs.rs:1
+- [x] WEB-168 (P3) F-Droid localized package metadata. crates/web/src/sites/fdroid.rs:1
+- [x] WEB-169 (P3) Firefox Add-ons metadata and permissions. crates/web/src/sites/firefox_addons.rs:1
+- [x] WEB-170 (P3) Flathub app metadata, permissions, releases. crates/web/src/sites/flathub.rs:1
+- [x] WEB-171 (P3) Hackage latest version and `.cabal` metadata. crates/web/src/sites/hackage.rs:1
+- [x] WEB-172 (P3) JetBrains Marketplace plugin and newest update. crates/web/src/sites/jetbrains_marketplace.rs:1
+- [x] WEB-173 (P3) MetaCPAN module and release metadata. crates/web/src/sites/metacpan.rs:1
+- [x] WEB-174 (P3) MusicBrainz artists, releases, recordings. crates/web/src/sites/musicbrainz.rs:1
 - [x] WEB-175 (P3) Open VSX metadata and README. crates/web/src/sites/open_vsx.rs:1
-- [ ] WEB-176 (P3) OpenCorporates company record. crates/web/src/sites/opencorporates.rs:1
-- [ ] WEB-177 (P3) Open Library work, edition, ISBN with up to 5 authors. crates/web/src/sites/openlibrary.rs:1
-- [ ] WEB-178 (P3) ORCID person record with up to 50 works. crates/web/src/sites/orcid.rs:1
-- [ ] WEB-179 (P3) pub.dev metadata and README; subpages generic. crates/web/src/sites/pub_dev.rs:1
-- [ ] WEB-180 (P3) RAWG game metadata. crates/web/src/sites/rawg.rs:1
-- [ ] WEB-181 (P3) Repology packaging status. crates/web/src/sites/repology.rs:1
-- [ ] WEB-182 (P3) searchcode snippet and search pages. crates/web/src/sites/searchcode.rs:1
-- [ ] WEB-183 (P3) SEC EDGAR company submissions profile. crates/web/src/sites/sec_edgar.rs:1
-- [ ] WEB-184 (P3) Snapcraft snap, publisher, channel map. crates/web/src/sites/snapcraft.rs:1
-- [ ] WEB-185 (P3) Sourcegraph search, repo metadata, file contents. crates/web/src/sites/sourcegraph.rs:1
-- [ ] WEB-186 (P3) SPDX license metadata and text. crates/web/src/sites/spdx.rs:1
-- [ ] WEB-187 (P3) Spotify oEmbed plus Open Graph. crates/web/src/sites/spotify.rs:1
-- [ ] WEB-188 (P3) Vimeo oEmbed and progressive qualities. crates/web/src/sites/vimeo.rs:1
-- [ ] WEB-189 (P3) W3C TR spec metadata, latest version, editors. crates/web/src/sites/w3c.rs:1
-- [ ] WEB-190 (P3) Wikidata entity labels, claims, sitelinks. crates/web/src/sites/wikidata.rs:1
+- [x] WEB-176 (P3) OpenCorporates company record. crates/web/src/sites/opencorporates.rs:1
+- [x] WEB-177 (P3) Open Library work, edition, ISBN with up to 5 authors. crates/web/src/sites/openlibrary.rs:1
+- [x] WEB-178 (P3) ORCID person record with up to 50 works. crates/web/src/sites/orcid.rs:1
+- [x] WEB-179 (P3) pub.dev metadata and README; subpages generic. crates/web/src/sites/pub_dev.rs:1
+- [x] WEB-180 (P3) RAWG game metadata. crates/web/src/sites/rawg.rs:1
+- [x] WEB-181 (P3) Repology packaging status. crates/web/src/sites/repology.rs:1
+- [x] WEB-182 (P3) searchcode snippet and search pages. crates/web/src/sites/searchcode.rs:1
+- [x] WEB-183 (P3) SEC EDGAR company submissions profile. crates/web/src/sites/sec_edgar.rs:1
+- [x] WEB-184 (P3) Snapcraft snap, publisher, channel map. crates/web/src/sites/snapcraft.rs:1
+- [x] WEB-185 (P3) Sourcegraph search, repo metadata, file contents. crates/web/src/sites/sourcegraph.rs:1
+- [x] WEB-186 (P3) SPDX license metadata and text. crates/web/src/sites/spdx.rs:1
+- [x] WEB-187 (P3) Spotify oEmbed plus Open Graph. crates/web/src/sites/spotify.rs:1
+- [x] WEB-188 (P3) Vimeo oEmbed and progressive qualities. crates/web/src/sites/vimeo.rs:1
+- [x] WEB-189 (P3) W3C TR spec metadata, latest version, editors. crates/web/src/sites/w3c.rs:1
+- [x] WEB-190 (P3) Wikidata entity labels, claims, sitelinks. crates/web/src/sites/wikidata.rs:1
 
 ### HTML to Markdown writer and selection
 
@@ -310,7 +310,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [ ] WEB-236 (P1) Native dialogs: `alert`/`beforeunload` auto-accept, `confirm`/`prompt` wait for `handleDialog`; `dialog`, `setDialogs`, `dialogs` open option. packages/coding-agent/src/tools/browser/dialogs.ts:1
 - [ ] WEB-237 (P1) Downloads: `waitForDownload({dir,filename,timeout})` returns state (`complete|interrupted|blocked`) and path, `downloads()`, attachment/PDF-viewer links auto-save; `browser.allowDownloads(origin)` in relay. packages/coding-agent/src/tools/browser/downloads.ts:97
 - [ ] WEB-238 (P1) `close()` on the handle and invalid calls report "browser received invalid arguments: <summary>". packages/coding-agent/src/tools/browser/tab-call.ts:1
-- [ ] WEB-239 (P1) URL reads fall back to a headless browser load when `browser.enabled` (blank scratch page, create timeout 5 min). packages/coding-agent/src/tools/browser/scratch-page.ts:31
+- [x] WEB-239 (P1) URL reads fall back to a headless browser load when `browser.enabled` (blank scratch page, create timeout 5 min). packages/coding-agent/src/tools/browser/scratch-page.ts:31
 - [ ] WEB-240 (P2) `mouseMove/Down/Up`, `clickAt`, `wheel`, `scroll(dx,dy)`, `drag(from,to)`, `highlight`, `scrollIntoView`; coordinates are latest-screenshot pixels unless `{css:true}`. packages/coding-agent/src/tools/browser/pointer-space.ts:1
 - [ ] WEB-241 (P2) `ifChanged` skips unchanged images; `diffScreenshot(baseline,{threshold,output})`; `annotate` labels elements. packages/coding-agent/src/tools/browser/screenshot.ts:150
 - [ ] WEB-242 (P2) `pdf({path,format,landscape,scale,printBackground,margin,pageRanges})` (Chromium). packages/coding-agent/src/tools/browser/actions.ts:1
@@ -416,8 +416,8 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [ ] WEB-330 (P2) Settings `tts.localVoice` (default `harper`), `tts.localSpeed` 1, `speech.enabled` false, `speech.cloud` false, `speech.mode` all|assistant|yield (`assistant`), `speech.enhanced` false, `speech.voice`, `speech.speed`. packages/coding-agent/src/tts/settings.ts:14
 - [ ] WEB-331 (P2) Local TTS is Phonon 31M (English, 12 voices), files fetched from pinned Hugging Face revisions and verified by sha256 on first use. packages/coding-agent/src/tts/models.ts:17
 - [ ] WEB-332 (P2) With `speech.enabled`, streamed assistant text is spoken as it arrives (`all` adds thinking; `yield` speaks only the final message); buffered text is spoken after 1 s of stall. packages/coding-agent/src/tts/vocalizer.ts:1
-- [ ] WEB-333 (P2) Speakable transform: code fences and tables dropped, heading/bullet markers stripped, links speak their label, bare URLs their host, deep paths their basename, markup removed; segments without letters or digits are silent. packages/coding-agent/src/tts/speakable.ts:1
-- [ ] WEB-334 (P2) Segmentation: emit at sentence end (abbreviations excluded); first segment ≥12 chars may cut at a clause after 40, forced at 140; later minimum 24, soft clause cut at 160, hard cap 280; queued segments are batched up to ~400 chars per synthesis. packages/coding-agent/src/tts/speakable.ts:12
+- [x] WEB-333 (P2) Speakable transform: code fences and tables dropped, heading/bullet markers stripped, links speak their label, bare URLs their host, deep paths their basename, markup removed; segments without letters or digits are silent. packages/coding-agent/src/tts/speakable.ts:1
+- [x] WEB-334 (P2) Segmentation: emit at sentence end (abbreviations excluded); first segment ≥12 chars may cut at a clause after 40, forced at 140; later minimum 24, soft clause cut at 160, hard cap 280; queued segments are batched up to ~400 chars per synthesis. packages/coding-agent/src/tts/speakable.ts:12
 - [ ] WEB-335 (P2) A new turn, a sent message or Esc/Ctrl+C stops playback and synthesis at once; dictation ducks volume to 0.25; utterances never overlap; synthesis errors never fail the turn. packages/coding-agent/src/tts/vocalizer.ts:108
 - [ ] WEB-336 (P2) The `ask` tool's questions are spoken when vocalization is on. packages/coding-agent/src/tools/ask.ts:666
 - [ ] WEB-337 (P2) The shell `say` builtin uses the session speech chain when set up (`-v` voice, `-r` words/min over 175, clamped), else falls back to the system `say`. packages/coding-agent/src/tts/shell-speech.ts:48
@@ -432,7 +432,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [ ] WEB-343 (P2) Warnings "Speech-to-text is disabled. Enable it in settings: stt.enabled", "End live mode before using push-to-talk speech input.", "Transcription in progress...", "No speech detected.". packages/coding-agent/src/modes/interactive-mode.ts:7967
 - [ ] WEB-344 (P2) While recording the caret becomes a hue-cycling mic glyph, grey while transcribing; assistant speech ducks. packages/coding-agent/src/stt/push-to-talk.ts:20
 - [ ] WEB-345 (P2) Text is inserted at the cursor; streaming models show a volatile partial preview replaced by committed phrases, joined with natural spacing. packages/coding-agent/src/stt/stt-controller.ts:331
-- [ ] WEB-346 (P2) Submit triggers: `release` (≥2 words), `release-complete` (ends in . ? ! … 。？！), `say-submit` (last word containing "submit", which is stripped). packages/coding-agent/src/stt/submit-trigger.ts:30
+- [x] WEB-346 (P2) Submit triggers: `release` (≥2 words), `release-complete` (ends in . ? ! … 。？！), `say-submit` (last word containing "submit", which is stripped). packages/coding-agent/src/stt/submit-trigger.ts:30
 - [ ] WEB-347 (P2) Default dictation model `fluid-speech-pro`; also whisper-base/small/large-v3-turbo, parakeet-tdt-0.6b-v2, gigaam-multilingual-v2, nemotron-streaming-en-0.6b; `modelRoles.dictation` selects; unknown → "Dictation model <m> not found; using the built-in local model". packages/coding-agent/src/stt/models.ts:1
 - [ ] WEB-348 (P2) First use downloads the model into the tiny-models cache with 0–100 progress; `.part` files mean not cached. packages/coding-agent/src/stt/downloader.ts:1
 - [ ] WEB-349 (P2) 16 kHz mono; Silero VAD endpointing: pre-roll 240 ms, tail 120 ms, onset lookback 500 ms, partials every 450 ms, forced cut window 20 s. packages/coding-agent/src/stt/endpointer.ts:1
@@ -471,9 +471,9 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 
 ### github tool
 
-- [ ] WEB-376 (P1) `gh` runs non-interactively (`GH_PROMPT_DISABLED=1`); errors "GitHub CLI (gh) is not installed. Install it from https://cli.github.com/.", "GitHub CLI is not authenticated. Run `gh auth login`.", "GitHub repository context is unavailable. Pass `repo` explicitly or run the tool inside a GitHub checkout.". packages/coding-agent/src/utils/github.ts:25
+- [x] WEB-376 (P1) `gh` runs non-interactively (`GH_PROMPT_DISABLED=1`); errors "GitHub CLI (gh) is not installed. Install it from https://cli.github.com/.", "GitHub CLI is not authenticated. Run `gh auth login`.", "GitHub repository context is unavailable. Pass `repo` explicitly or run the tool inside a GitHub checkout.". packages/coding-agent/src/utils/github.ts:25
 - [x] WEB-377 (P1) `read issue://<n>` / `pr://<n>` (also `owner/repo/n`, `host/…`) renders title, state, author, labels, body, comments, and for PRs files, reviews, review comments; `?comments=0` suppresses; hidden/minimized comments are counted. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:1
-- [ ] WEB-378 (P2) Tool `github` (discoverable) exists when `github.enabled` (default false) and `gh` is installed; ops repo_view, file_read, pr_create, pr_update, pr_checkout, pr_push, search_issues/prs/code/commits/repos, run_watch; read ops need `read`, mutations `exec`. packages/coding-agent/src/tools/gh.ts:64
+- [x] WEB-378 (P2) Tool `github` (discoverable) exists when `github.enabled` (default false) and `gh` is installed; ops repo_view, file_read, pr_create, pr_update, pr_checkout, pr_push, search_issues/prs/code/commits/repos, run_watch; read ops need `read`, mutations `exec`. packages/coding-agent/src/tools/gh.ts:64
 - [x] WEB-379 (P2) `repo` is `[host/]owner/repo` (GHE hosts); a full PR/issue URL wins over `repo` (a conflicting one errors). packages/coding-agent/src/tools/gh-common.ts:15
 - [x] WEB-380 (P2) `repo_view`: description, default branch, visibility, viewer permission, language, stars, forks, topics, state. packages/coding-agent/src/tools/gh-view.ts:235
 - [x] WEB-381 (P2) `file_read`: numbered `N|line`, path suffix `:a-b`, `:a-`, `:-N` ("Invalid line range …", "[Line N is beyond end of file (T lines total).]", "[Showing lines a-b of T]", "[File is empty.]"); images returned as images; binaries/oversize point to the web URL. packages/coding-agent/src/tools/gh.ts:61
@@ -490,12 +490,12 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-392 (P2) `pr://<n>/diff` lists files, `/diff/<i>` one file (1-indexed), `/diff/all` everything; >3000 files refused; "Diff revision changed while fetching; try again.". packages/coding-agent/src/tools/gh-pr-diff.ts:6
 - [x] WEB-393 (P2) SQLite view cache keyed by auth identity, repo, kind, number, comments; `github.cache.enabled` true, `softTtlSec` 300 (15 s for open items), `hardTtlSec` 604800; refresh failure serves "WARNING: showing cached content from …; live refresh failed", else "Cached: …"; DB failures mean no cache. packages/coding-agent/src/tools/github-cache.ts:1
 - [x] WEB-394 (P2) `gh`/`glab` issue/PR mutations in a bash command invalidate the rows before running; a successful `git push` drops that repo's PR rows. packages/coding-agent/src/tools/gh-cache-invalidation.ts:1
-- [ ] WEB-395 (P3) `?at=<generation>` reads a pinned diff snapshot (used by `/review`); expired or other-account → "… is not available: the pinned snapshot expired, …". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:275
+- [x] WEB-395 (P3) `?at=<generation>` reads a pinned diff snapshot (used by `/review`); expired or other-account → "… is not available: the pinned snapshot expired, …". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:275
 - [ ] WEB-396 (P3) Listed and viewed items feed an index used for `#123` autocomplete (200 newest per repo). packages/coding-agent/src/tools/github-cache.ts:322
 
 ### gitlab
 
-- [ ] WEB-397 (P2) Tool `gitlab` (discoverable) when `gitlab.enabled` (default false) and `glab` is installed (`GLAB_NO_PROMPT=1`, no update check); install and `glab auth login [--hostname h]` errors. packages/coding-agent/src/utils/gitlab.ts:15
+- [x] WEB-397 (P2) Tool `gitlab` (discoverable) when `gitlab.enabled` (default false) and `glab` is installed (`GLAB_NO_PROMPT=1`, no update check); install and `glab auth login [--hostname h]` errors. packages/coding-agent/src/utils/gitlab.ts:15
 - [x] WEB-398 (P2) Ops repo_view, file_read, issue_view, search_mrs/issues/code/commits/projects, mr_discussions, pipeline_list/view/watch, job_log are `read`; mr_create/update/checkout/push/note/discussion_resolve, job_retry, ci_lint are `exec`. packages/coding-agent/src/tools/gl.ts:61
 - [x] WEB-399 (P2) `repo` `[host/]group…/project` with nested groups; `group` for search scoping ("repo and group are mutually exclusive."); identifiers accept IID, `!IID`, `#IID`, URL or branch. packages/coding-agent/src/tools/gl-common.ts:45
 - [x] WEB-400 (P2) `repo_view` (README cut at 4000 chars), `file_read` (directory listing ≤1000), `issue_view`. packages/coding-agent/src/tools/gl-view.ts:22
