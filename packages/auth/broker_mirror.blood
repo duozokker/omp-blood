@@ -1,0 +1,176 @@
+/// What a client knows of its broker's logins. Everything here is without network; `broker_store.blood` keeps it current.
+namespace omp.auth
+
+/// One login of the broker, its blocks, and when the broker will have renewed it (0 is unknown).
+priv struct MirrorRow { login: Login, blocks: Vec<Block>, due_at: i64 = 0 }
+
+/// Requests counted for one client, until they are told to the broker.
+priv struct BurnLot { client: str, host: Option<str>, burns: Vec<Burn> }
+
+/// Limits the broker told, kept after they are due for those who only want to know what is known.
+priv struct FarLimits { reports: Vec<std.json.Value> = [], at: i64 = 0 }
+
+priv struct CacheRow { value: str, until_s: i64, used: u64 }
+
+priv struct Mirror {
+    rows: Vec<MirrorRow> = []
+    generation: i64 = 0
+    /// Grows with every change of a login or block.
+    revision: i64 = 1
+    looked_at: i64 = 0
+    whole_at: i64 = 0
+    is_looking: bool = false
+    /// After a failure nothing is asked until then; the pause doubles.
+    quiet_until: i64 = 0
+    pause_ms: i64 = 500
+    /// Blocks the broker has not confirmed, and ones it was told to end.
+    pending: Vec<Block> = []
+    ended: Vec<Block> = []
+    /// Providers whose logins stay on this machine.
+    local: Vec<str> = []
+    /// The revision of this machine's own store when `local` was read.
+    local_at: i64 = 0
+    limits: Map<str, FarLimits>
+    cache: Map<str, CacheRow>
+    uses: u64 = 0
+    burns: Vec<BurnLot> = []
+    burns_at: i64 = 0
+    takes_burns: bool = true
+    /// The snapshot the cache file should get, and what it got last.
+    unsaved: std.json.Value = .Null
+    saved: str = ""
+    saved_at: i64 = 0
+}
+
+priv fn same_block(a: Block, b: Block) -> bool { a.login == b.login && a.provider_key == b.provider_key && a.scope == b.scope }
+
+/// An entry of a snapshot or of an answer as a login, with the broker's name for its account.
+priv fn entry_login(e: std.json.Value) -> (Login, str) fails { AuthError } {
+    let c = omp.core.at(e, "credential") ?? .Null
+    let id = ms_at(e, "id") ?? 0
+    let provider = omp.core.text_or(e, "provider", "")
+    let kind = omp.core.text_or(c, "type", "")
+    let is_right = match kind { "oauth" => !omp.core.text_or(c, "access", "").is_empty() && ms_at(c, "expires") is .Some(_) && omp.core.text_or(c, "refresh", "") == REMOTE_REFRESH, "api_key" => !omp.core.text_or(c, "key", "").is_empty(), _ => false }
+    if id <= 0 || provider.is_empty() || !is_right { fail AuthError { message: "Auth broker response failed schema validation", code: "credentials" } }
+    let data = with_fields(c, [("type", .Null)])
+    let l = Login { id, provider, kind: if kind == "oauth" { .OAuth } else { .Key }, data }
+    let who = omp.core.text_or(e, "identityKey", "")
+    l.identity = if who.is_empty() { identity_key(l) } else { .Some(who.clone()) }
+    (l, who)
+}
+
+priv fn entry_blocks(e: std.json.Value) -> Vec<Block> {
+    let id = ms_at(e, "id") ?? 0
+    omp.core.items_at(e, "blocks").map({ b => Block { login: id, provider_key: omp.core.text_or(b, "providerKey", ""), scope: omp.core.text_or(b, "blockScope", ""), until_ms: ms_at(b, "blockedUntilMs") ?? 0, updated_ms: ms_at(b, "updatedAtMs") ?? 0 } })
+}
+
+/// What to keep of the told blocks: not the ones over or ended here, and our own longer ones until the broker has them.
+priv fn mirror_settled(mut m: Mirror, id: i64, told: Vec<Block>, now: i64) -> Vec<Block> {
+    m.pending = m.pending.filter({ p => p.until_ms > now && !told.any({ b => same_block(b, p) && b.until_ms >= p.until_ms }) })
+    m.ended = m.ended.filter({ x => x.until_ms > now })
+    let own = m.pending.filter({ p => p.login == id })
+    let out = told.filter({ b => b.until_ms > now && !own.any({ p => same_block(p, b) }) && !m.ended.any({ x => same_block(x, b) && x.until_ms == b.until_ms && x.updated_ms == b.updated_ms }) })
+    for p in own { out.push(p.clone()) }
+    out.sort_by({ a, b => in_order(a, b) })
+    out
+}
+
+priv fn row_mark(r: MirrorRow) -> str {
+    let marks = r.blocks.map({ b => "${b.provider_key} ${b.scope} ${b.until_ms}" })
+    "${r.login.id} ${r.login.provider} ${r.login.data.encode()} ${std.text.join(marks, ",")}"
+}
+
+/// Takes a whole snapshot. The broker's count begins anew when it restarts, so the contents tell whether something changed.
+priv fn mirror_take(mut m: Mirror, shot: std.json.Value, pool: Vec<PoolRule>, now: i64) fails { AuthError } {
+    let rows: Vec<MirrorRow> = []
+    for e in omp.core.items_at(shot, "credentials") {
+        let (l, who) = entry_login(e)?
+        if !in_pool(pool, l, who) { continue }
+        let due = match ms_at(e, "rotatesInMs") { .Some(left) => now + left, .None => 0 }
+        rows.push(MirrorRow { blocks: mirror_settled(mut m, l.id, entry_blocks(e), now), login: l.clone(), due_at: due })
+    }
+    let (old, new) = (std.text.join(m.rows.map({ r => row_mark(r) }), "\n"), std.text.join(rows.map({ r => row_mark(r) }), "\n"))
+    if old != new { m.revision += 1 }
+    m.rows = rows
+    m.generation = ms_at(shot, "generation") ?? 0
+}
+
+/// Puts one login in the place of the one with its id, or takes it in.
+priv fn mirror_put(mut m: Mirror, l: Login) {
+    m.revision += 1
+    for i in 0..m.rows.len() { if m.rows[i].login.id == l.id { m.rows[i].login = l.clone(); m.rows[i].due_at = 0; return } }
+    m.rows.push(MirrorRow { login: l.clone(), blocks: [] })
+}
+
+priv fn mirror_drop(mut m: Mirror, id: i64) {
+    m.revision += 1
+    m.rows = m.rows.filter({ r => r.login.id != id })
+}
+
+priv fn mirror_login(m: Mirror, id: i64) -> Option<Login> {
+    for r in m.rows { if r.login.id == id { return .Some(r.login.clone()) } }
+    .None
+}
+
+/// Blocks a login here at once, whether or not the broker can be told.
+priv fn mirror_hold(mut m: Mirror, b: Block) {
+    m.revision += 1
+    m.ended = m.ended.filter({ x => !same_block(x, b) })
+    if !m.pending.any({ p => same_block(p, b) && p.until_ms >= b.until_ms }) {
+        m.pending = m.pending.filter({ p => !same_block(p, b) })
+        m.pending.push(b.clone())
+    }
+    for i in 0..m.rows.len() {
+        if m.rows[i].login.id != b.login { continue }
+        let longest = b.clone()
+        for x in m.rows[i].blocks { if same_block(x, b) && x.until_ms > longest.until_ms { longest = x.clone() } }
+        let rest = m.rows[i].blocks.filter({ x => !same_block(x, b) })
+        rest.push(longest)
+        m.rows[i].blocks = rest
+    }
+}
+
+/// Ends a block here, or all of the login for the provider key `""`.
+priv fn mirror_free(mut m: Mirror, id: i64, key: str, scope: str) {
+    m.revision += 1
+    m.pending = m.pending.filter({ p => p.login != id || !key.is_empty() && (p.provider_key != key || p.scope != scope) })
+    for i in 0..m.rows.len() {
+        if m.rows[i].login.id != id { continue }
+        let rest: Vec<Block> = []
+        for b in m.rows[i].blocks { if key.is_empty() || b.provider_key == key && b.scope == scope { m.ended.push(b.clone()) } else { rest.push(b.clone()) } }
+        m.rows[i].blocks = rest
+    }
+}
+
+/// Keeps a text in memory. The least used ones go when there are more than 4096 of them or 4 million bytes.
+priv fn mirror_remember(mut m: Mirror, key: str, value: str, until_s: i64) {
+    m.uses += 1
+    if key.len() + value.len() > 4_194_304 { let _ = m.cache.remove(key); return }
+    m.cache.insert(key.clone(), CacheRow { value: value.clone(), until_s, used: m.uses })
+    loop {
+        let (bytes, oldest, oldest_key): (u64, u64, str) = (0, m.uses + 1, "")
+        for (k, row) in m.cache.entries() { bytes += k.len() + row.value.len(); if row.used < oldest { oldest = row.used; oldest_key = k.clone() } }
+        if m.cache.len() <= 4096 && bytes <= 4_194_304 { return }
+        let _ = m.cache.remove(oldest_key)
+    }
+}
+
+/// Adds up what one client used of one model.
+priv fn mirror_burns(mut m: Mirror, client: str, host: Option<str>, burns: Vec<Burn>) {
+    let at = m.burns.len()
+    for i in 0..m.burns.len() { if m.burns[i].client == client { at = i } }
+    if at == m.burns.len() { m.burns.push(BurnLot { client: client.clone(), host: host.clone(), burns: [] }) }
+    for b in burns {
+        let sum = b.clone()
+        for x in m.burns[at].burns {
+            if x.app != b.app || x.provider != b.provider || x.model != b.model { continue }
+            sum = Burn {
+                at: std.num.max(x.at, b.at), requests: x.requests + b.requests, input: x.input + b.input, output: x.output + b.output
+                cache_read: x.cache_read + b.cache_read, cache_write: x.cache_write + b.cache_write, cost: x.cost + b.cost, ..b.clone()
+            }
+        }
+        let rest = m.burns[at].burns.filter({ x => x.app != b.app || x.provider != b.provider || x.model != b.model })
+        rest.push(sum)
+        m.burns[at].burns = rest
+    }
+}

@@ -65,3 +65,8 @@ Ctrl+Z stops omp as upstream does: the terminal is handed back, then `SIGSTOP` g
 This is the one place that signals group 0. It is a function of its own without parameters, so that no id from elsewhere can reach it, its signal is always
 `SIGSTOP`, and it runs only from the key, while omp's group is the foreground group of its terminal (`tcgetpgrp` equals `getpgrp`). Otherwise it sends nothing
 and the chat goes on. It is tested only inside `box`, in a pty with a shell that has job control: stop, `fg`, redraw, and a launcher in the same group.
+
+## Restricted folders and `ast_edit`
+
+As in upstream, `tools.restrictedFolders` does not see the paths of `ast_edit`: only the working directory of the call counts.
+A rewrite of files in a restricted folder from a working directory outside it is therefore not asked about. This gap is known and kept on purpose.
