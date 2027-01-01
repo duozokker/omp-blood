@@ -1,0 +1,159 @@
+namespace omp.mcp
+
+priv fn context() -> omp.core.ToolContext { omp.core.ToolContext { session_id: "s", cwd: "/", interactive: true } }
+
+priv fn asked_for(name: str, args: str) -> omp.core.ToolCall {
+    omp.core.ToolCall { id: "c1", name: name.clone(), arguments: (try std.json.Value.parse(args)).ok() ?? .Null }
+}
+
+priv fn text_of(r: omp.core.ToolResult) -> str {
+    let out: Vec<str> = []
+    for b in r.content { out.push(match b { .Text { text, .. } => text.clone(), _ => "[image]" }) }
+    std.text.join(out, "|")
+}
+
+priv fn said(name: str, args: str) -> str needs { Mcp, omp.core.Front, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    text_of(call(asked_for(name, args), context()))
+}
+
+priv fn options(servers: Vec<Server>) -> Options { Options { servers: servers.clone(), around: Around { cwd: "/", env: [("PATH", "/usr/bin:/bin")] } } }
+
+priv fn names_of(list: Vec<omp.core.ToolSpec>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in list { out.push(s.name.clone()) }
+    out
+}
+
+test "tools of a local server are offered and called; a broken server does not disturb it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv
+        http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited, http.Client.Reactor(local_web()) } {
+        std.test.with_temp_dir("mcp-tools") { dir =>
+            let log = std.path.join(dir, "log")
+            let seen = std.sync.Shared.new_mutex(omp.core.Seen {})
+            let broken = Server { name: "broken", command: "/no/such/program" }
+            provide { omp.core.Front.Recorded(seen), Logins.None, Servers(options([broken, fake_server("My Fake", log, "stdio", [])])) } {
+                let list = specs(context())
+                assert names_of(list) == ["mcp__my_fake_ask", "mcp__my_fake_die", "mcp__my_fake_echo", "mcp__my_fake_fail", "mcp__my_fake_grow", "mcp__my_fake_mixed", "mcp__my_fake_scope", "mcp__my_fake_slow", "mcp__my_fake_steps"]
+                assert list[2].label == "My Fake/echo" && list[2].description == "Does echo" && list[2].discoverable && !list[2].strict
+                let slots = Mcp.slots()
+                assert slots[0].state == .Failed && !slots[0].error.is_empty() && slots[1].state == .Ready
+                let has_failed = false
+                for n in Mcp.news() { if n is .Failed { name, .. } && name == "broken" { has_failed = true } }
+                assert has_failed
+
+                assert said("mcp__my_fake_echo", r#"{"say":"hi","opt":"","i":"why"}"#) == r#"echo: {"say": "hi"}"#
+                assert said("mcp__My Fake__echo", r#"{"say":"hi"}"#) == r#"echo: {"say": "hi"}"#
+                assert said("mcp__my_fake_fail", r#"{"say":"x"}"#) == "Error: it broke"
+                assert said("mcp__my_fake_nothing", "{}") == "Tool mcp__my_fake_nothing not found"
+                assert specs(context(), .Some(["other"])).is_empty()
+                assert text_of(call(asked_for("mcp__my_fake_echo", "{}"), context(), .Some(["other"]))) == "MCP server \"My Fake\" is not available to this agent"
+
+                // The list changes while the server runs.
+                assert said("mcp__my_fake_grow", r#"{"say":"x"}"#) == "grown"
+                assert names_of(specs(context())).contains("mcp__my_fake_fresh")
+
+                // Progress reaches the screen, each text once.
+                assert said("mcp__my_fake_steps", r#"{"say":"x"}"#) == "stepped"
+                let updates = std.sync.Shared.with_mutex(seen) { mut s =>
+                    let out: Vec<str> = []
+                    for e in s.events { if e is .ToolUpdate { partial, .. } { out.push(text_of(partial)) } }
+                    out
+                }
+                assert updates == ["step (1/3)", "step (2/3)", "step (3/3)"]
+
+                // A call that killed the server is not repeated; the next one starts the server again.
+                assert said("mcp__my_fake_die", r#"{"say":"x"}"#).contains("exited with code 3 before responding")
+                assert said("mcp__my_fake_echo", r#"{"say":"back"}"#) == r#"echo: {"say": "back"}"#
+                assert read_log(log).split("\"tools/call\"").len() > 5 && read_log(log).split("start\n").len() == 3
+
+                Mcp.remove("My Fake")
+                assert specs(context()).is_empty()
+                assert (try Mcp.mount(fake_server("later", log, "stdio", []), { => true })) is .Ok(_)
+                assert said("mcp__later_echo", r#"{"say":"m"}"#) == r#"echo: {"say": "m"}"#
+                Mcp.apply([], false)
+                assert Mcp.slots().len() == 1 && Mcp.slots()[0].is_mount
+            }
+            std.sync.Shared.release_mutex(move seen)
+        }?
+    }
+}
+
+test "with a runner the first tools wait for the startup window only, later ones join; a stopped call ends at once" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv
+        http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited, http.Client.Reactor(local_web()) } {
+        std.test.with_temp_dir("mcp-run") { dir =>
+            let log = std.path.join(dir, "log")
+            let seen = std.sync.Shared.new_mutex(omp.core.Seen {})
+            // It starts once the file is there.
+            let go = std.path.join(dir, "go")
+            let late = Server { name: "late", command: "/bin/sh", args: ["-c", "while [ ! -e $go ]; do sleep 0.05; done; exec /usr/bin/python3 \"$$@\"", "x"] }
+            for a in fake_args(log, "stdio", []) { late.args.push(a.clone()) }
+            provide { omp.core.Front.Recorded(seen), Logins.None, Servers(options([late, fake_server("quick", log, "modern", [])])) } {
+                scope {
+                    let runner = fork { Mcp.run() }
+                    while Mcp.slots()[0].state is .Waiting { std.tasks.sleep(std.time.millis(1)) ?? () }
+                    let _ = specs(context())
+                    // The window is over while the slow one still connects.
+                    assert said("mcp__late_echo", "{}") == "MCP server \"late\" is still connecting; tool \"echo\" is not yet available. Retry after the MCP connection completes."
+                    std.sys.write_text(go, "") ?? ()
+                    Mcp.settle(.Tools, { => true })
+                    assert names_of(specs(context())).len() == 18
+                    std.sync.Shared.with_mutex(seen) { mut s => s.stop = true }
+                    let asked = now_ms()
+                    assert said("mcp__late_slow", r#"{"say":"5"}"#) == "Operation aborted"
+                    assert now_ms() - asked < 4_000
+                    Mcp.close()
+                    runner.join_ok()
+                }
+            }
+            assert read_log(log).contains("notifications/cancelled")
+            std.sync.Shared.release_mutex(move seen)
+        }?
+    }
+}
+
+/// A server that asks for a colour gets it from the form, resources and prompts are read, notifications subscribe.
+priv layer PicksRed: omp.core.Front {
+    fn emit(_event: omp.core.Event) {}
+    fn approve(_prompt: omp.core.ApprovalPrompt) -> omp.core.ApprovalAnswer { omp.core.ApprovalAnswer { approval: .Deny } }
+    fn form(html: str) -> Option<Vec<(str, std.json.Value)>> { if html.contains("Color?") { .Some([("color", .Str("red"))]) } else { .None } }
+}
+
+priv fn resource_text(address: str) -> str needs { Mcp, omp.core.Front } {
+    match (try read_resource(address, context())) {
+        .Ok(.Text { text, note }) => "$note|$text", .Ok(.Bytes { data, .. }) => data.clone(), .Ok(.Missing(text)) => text.clone(), .Err(f) => f.message.clone()
+    }
+}
+
+test "questions, resources, prompts, instructions and subscriptions" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv
+        http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited, http.Client.Reactor(local_web()) } {
+        std.test.with_temp_dir("mcp-ask") { dir =>
+            let log = std.path.join(dir, "log")
+            provide { PicksRed, Logins.None, Servers(options([fake_server("new", log, "modern", []), fake_server("old", log, "stdio", [])])) } {
+                let _ = specs(context())
+                assert said("mcp__new_ask", r#"{"say":"x"}"#) == r##"got {"q": {"action": "accept", "content": {"color": "red"}}, "r": {"roots": [{"name": "", "uri": "file:///"}]}} s1"##
+                let quiet = context()
+                quiet.interactive = false
+                assert text_of(call(asked_for("mcp__new_ask", r#"{"say":"x"}"#), quiet)).contains("MCP server \"new\" asked for unsupported input \"elicitation/create\" on tools/call")
+
+                assert resource_text("note://1") == "MCP server: new|text of note://1"
+                assert resource_text("note://77") == "MCP server: new|text of note://77"
+                assert resource_text("") == "|MCP resources (read one with mcp://<uri>; fill a template's {placeholders} first):\n  note://1 (new)\n  note://{id} (new, template)\n  note://1 (old)\n  note://{id} (old, template)"
+                assert resource_text("else://1").starts_with("No MCP server has resource \"else://1\".\n\nAvailable resources:\n  note://1 (new)")
+
+                let commands = prompt_commands()
+                assert commands.len() == 2 && commands[0].name == "new:greet" && commands[0].description == "Greets"
+                assert (try run_prompt(commands[0], ["Ann", "how=loud"], context())).ok() == .Some(r#"Hello {"how": "loud", "who": "Ann"}"#)
+                let refusal = match (try run_prompt(commands[1], [], context())) { .Err(f) => f.message.clone(), .Ok(_) => "" }
+                assert refusal == "Missing required argument(s) for /old:greet: who — usage: /old:greet <who> [how=value] (positional values or name=value; quote values containing spaces)"
+                assert instructions().ends_with("\n\n### new\nBe modern.\n\n### old\nBe nice.") && instructions(.Some([])).is_empty()
+
+                Mcp.set_notifications(true)
+                assert Mcp.slots()[1].watched == ["note://1"] && read_log(log).contains("resources/subscribe")
+                Mcp.set_notifications(false)
+                assert Mcp.slots()[1].watched.is_empty() && read_log(log).contains("resources/unsubscribe")
+            }
+        }?
+    }
+}

@@ -1,0 +1,398 @@
+/// Reads the chunks of a chat completions answer into a `Draft`.
+namespace omp.llm.wire
+
+pub struct ChatReading {
+    pub draft: omp.llm.Draft
+    priv model: omp.core.Model
+    /// The name the request asked for; a router answers with the one it picked.
+    priv asked: str
+    /// The block that spoke last. Calls stay open when text follows: their next piece may bring only an index.
+    priv current: Option<u64> = .None
+    priv calls: Vec<OpenCall> = []
+    priv thoughts: ThoughtMerge = ThoughtMerge {}
+    priv traces: TraceHold = TraceHold {}
+    /// The latest signed block from a LiteLLM proxy.
+    priv signed: Option<u64> = .None
+    priv details: Vec<omp.llm.Node> = []
+    priv opaque: str = ""
+    /// The field reasoning came in, even when its details were shown instead.
+    priv field: str = ""
+    /// Everything a field has said, for hosts that repeat it in every chunk.
+    priv said: Vec<(str, str)> = []
+    priv message_mark: Option<std.json.Value> = .None
+    /// The answer to the request came; from here on it is the stream that fails.
+    pub is_open: bool = false
+    pub is_finished: bool = false
+    /// `[DONE]` came.
+    pub is_done: bool = false
+    priv has_usage: bool = false
+    priv has_cache_count: bool = false
+    priv repetition: Option<str> = .None
+    priv failure: Option<str> = .None
+    /// It comes from the model's own finish; no later finish takes it back.
+    priv is_native_failure: bool = false
+    pub cached_header: str = ""
+}
+
+pub fn ChatReading.new(m: omp.core.Model, asked: str) -> ChatReading needs { std.sys.Clock } {
+    ChatReading { draft: omp.llm.Draft.new(m), model: m.clone(), asked: asked.clone() }
+}
+
+/// Whether a chunk is part of the answer; hosts also send empty ones to keep the line open.
+pub fn is_chat_progress(v: std.json.Value) -> bool {
+    if is_there(v, "usage") { return true }
+    let choice = first_choice(v) ?? return false
+    if omp.core.text_or(choice, "finish_reason", "") != "" || is_there(choice, "usage") { return true }
+    let d = omp.core.at(choice, "delta") ?? return false
+    for key in ["content", "reasoning", "reasoning_content", "reasoning_text", "reasoning_opaque", "refusal"] { if omp.core.text_or(d, key, "") != "" { return true } }
+    ["content", "tool_calls", "reasoning_details"].any({ key => !omp.core.items_at(d, key).is_empty() })
+}
+
+priv fn is_there(v: std.json.Value, key: str) -> bool { omp.core.at(v, key) is .Some(.Object { .. }) }
+
+priv fn first_choice(v: std.json.Value) -> Option<std.json.Value> {
+    let all = omp.core.items_at(v, "choices")
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Reads one chunk. `true` when the answer is complete and nothing more needs to come.
+pub fn ChatReading.take(mut r: ChatReading, v: std.json.Value, on: omp.core.StreamEvent -> bool) -> bool needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    if chunk_trouble(v) is .Some(t) { fail t }
+    r.note_origin(v)
+    if is_there(v, "usage") { r.count(omp.core.at(v, "usage") ?? .Null) }
+    let choice = match first_choice(v) { .Some(c) => c, .None => return r.is_finished && r.has_usage }
+    if !is_there(v, "usage") && is_there(choice, "usage") { r.count(omp.core.at(choice, "usage") ?? .Null) }
+    r.note_end(choice)
+    if omp.core.at(choice, "delta") is .Some(d) { if d is .Object { .. } { r.take_delta(d, on) } }
+    r.is_finished && r.has_usage && r.has_cache_count
+}
+
+priv fn ChatReading.note_origin(mut r: ChatReading, v: std.json.Value) {
+    for (from, to) in [("id", "responseId"), ("provider", "upstreamProvider")] {
+        let text = omp.core.text_or(v, from, "")
+        if !text.is_empty() && r.draft.message.extra(to) is .None { r.draft.message.put_extra(to, .Str(text)) }
+    }
+    let served = omp.core.text_or(v, "model", "")
+    if omp.llm.quirk(r.model, "modelRouter") && !served.is_empty() && served != r.asked { r.note_served(served) }
+}
+
+priv fn ChatReading.note_served(mut r: ChatReading, model: str) {
+    if !model.is_empty() && r.draft.message.extra("upstreamModel") is .None { r.draft.message.put_extra("upstreamModel", .Str(model.clone())) }
+}
+
+priv fn ChatReading.count(mut r: ChatReading, u: std.json.Value) {
+    r.draft.message.usage = chat_usage(u, r.cached_header)
+    r.draft.reported_cost = reported_cost(r.model, u)
+    r.has_usage = true
+    r.has_cache_count = tells_cache(u)
+}
+
+priv fn ChatReading.note_end(mut r: ChatReading, choice: std.json.Value) {
+    if r.repetition is .None { r.repetition = repetition_of(choice) }
+    if r.failure is .None && native_failure(choice) is .Some(why) {
+        r.failure = .Some(why)
+        r.is_native_failure = true
+    }
+    let reason = omp.core.text_or(choice, "finish_reason", "")
+    if !reason.is_empty() && !r.is_native_failure {
+        match chat_stop(reason) {
+            .Ok(stop) => {
+                r.draft.message.stop = stop
+                r.failure = .None
+            },
+            .Err(why) => r.failure = .Some(why.clone()),
+        }
+    }
+    if !reason.is_empty() || r.repetition is .Some(_) || r.failure is .Some(_) { r.is_finished = true }
+}
+
+priv fn ChatReading.take_delta(mut r: ChatReading, d: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let details: Vec<omp.llm.Node> = []
+    let detail_text = ""
+    for item in omp.core.items_at(d, "reasoning_details") {
+        if omp.llm.Node.of(item) is .Some(n) {
+            if n.text("type") == .Some("reasoning.text") { detail_text.push(n.text("text") ?? "") }
+            details.push(n.clone())
+        }
+    }
+    let content = omp.core.at(d, "content") ?? .Null
+    let typed: Vec<std.json.Value> = if omp.llm.quirk(r.model, "mistralReasoningContentParts") { omp.llm.list_of(content) ?? [] } else { [] }
+    let proxied = omp.core.items_at(d, "thinking_blocks")
+    if proxied.is_empty() { proxied = omp.core.items_at(omp.core.at(d, "provider_specific_fields") ?? .Null, "thinking_blocks") }
+    if !proxied.is_empty() { for b in proxied { r.take_proxied(b, on) } }
+    else if !typed.any({ p => !part_thinking(p).is_empty() }) { r.take_reasoning(d, detail_text, on) }
+    for p in typed {
+        if kind_of(p) == "thinking" { r.think(FROM_PARTS, part_thinking(p), on) } else { if kind_of(p) == "text" { r.say(omp.core.text_or(p, "text", ""), on) } }
+    }
+    if typed.is_empty() { r.say(plain_content(content), on) }
+    let calls = omp.core.items_at(d, "tool_calls")
+    if !calls.is_empty() { r.end_reasoning("", on) }
+    for i in 0..calls.len() { r.take_call(calls[i], call_piece(calls[i], i, calls.len()), on) }
+    for n in details { r.keep_detail(n) }
+    if omp.llm.quirk(r.model, "reasoningOpaqueReplay") {
+        let opaque = omp.core.text_or(d, "reasoning_opaque", "")
+        if !opaque.is_empty() { r.opaque = opaque }
+    }
+    r.sign_message(d)
+}
+
+/// The text of a content that is a string, a part or a list of parts.
+priv fn plain_content(v: std.json.Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .List { .. } => {
+            let out = ""
+            for p in (omp.llm.list_of(v) ?? []) { out.push(plain_content(p)) }
+            out
+        },
+        .Object { .. } => if omp.llm.is_one(omp.core.text_or(v, "type", "text"), ["text"]) { omp.core.text_or(v, "text", "") } else { "" },
+        _ => "",
+    }
+}
+
+priv fn part_thinking(p: std.json.Value) -> str {
+    let out = ""
+    if kind_of(p) == "thinking" { for inner in omp.core.items_at(p, "thinking") { if kind_of(inner) == "text" { out.push(omp.core.text_or(inner, "text", "")) } } }
+    out
+}
+
+/// Reasoning in plain fields and in `reasoning_details`; the same words in both count once.
+priv fn ChatReading.take_reasoning(mut r: ChatReading, d: std.json.Value, detail_text: str, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let fields = if omp.llm.quirk(r.model, "reasoningOpaqueReplay") { ["reasoning_text", "reasoning_content", "reasoning"] } else { REASONING_FIELDS }
+    let rest = detail_text.clone()
+    for field in fields {
+        let words = r.new_words(field, omp.core.text_or(d, field, ""))
+        if words.is_empty() { continue }
+        if r.field.is_empty() { r.field = field.clone() }
+        if words == rest {
+            if r.thoughts.source == FROM_DETAILS { continue }
+            rest = ""
+        }
+        if !omp.llm.quirk(r.model, "encryptedReasoningTrace") { r.think(field, words, on) } else { if r.traces.push(field, words) is .Some((from, text)) { r.think(from, text, on) } }
+    }
+    r.think(FROM_DETAILS, rest, on)
+}
+
+/// Some hosts send everything so far in every chunk.
+priv fn ChatReading.new_words(mut r: ChatReading, field: str, text: str) -> str {
+    if text.is_empty() || !omp.llm.quirk(r.model, "reasoningDeltasMayBeCumulative") { return text.clone() }
+    let before = ""
+    for row in r.said { if row.0 == field { before = row.1.clone() } }
+    r.said = r.said.filter({ row => row.0 != field })
+    r.said.push((field.clone(), text.clone()))
+    if text.starts_with(before) { text[before.len()..].clone() } else { text.clone() }
+}
+
+priv fn ChatReading.leave_current(mut r: ChatReading, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if r.current is .Some(i) { if !(r.draft.message.content[i] is .Call(_)) { r.draft.close(on, i) } }
+}
+
+priv fn ChatReading.open_thought(mut r: ChatReading, signature: str, on: omp.core.StreamEvent -> bool) -> u64 needs { std.sys.Clock } {
+    r.leave_current(on)
+    let i = r.draft.open_thinking(on)
+    if !signature.is_empty() { r.draft.sign(i, signature) }
+    r.draft.note(i, "summary", .Bool(false))
+    r.current = .Some(i)
+    i
+}
+
+priv fn ChatReading.think(mut r: ChatReading, source: str, text: str, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let prior = ""
+    if r.thoughts.block is .Some(i) { if r.draft.message.content[i] is .Thinking { text: old, .. } { prior = old.clone() } }
+    let words = match r.thoughts.push(source, text, prior) { .Some(w) => w, .None => return }
+    let at = if words.continues && r.thoughts.block == r.current { r.current ?? 0 } else { r.open_thought(if omp.llm.is_one(source, [FROM_DETAILS, FROM_TAGS]) { "" } else { source }, on) }
+    r.thoughts.block = .Some(at)
+    r.draft.add(on, at, words.text)
+}
+
+/// Lets go of held reasoning; ciphertext becomes a block of its own that nobody is shown.
+priv fn ChatReading.let_go(mut r: ChatReading, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    for (field, text) in r.traces.end() {
+        if !field.is_empty() {
+            r.think(field, text, on)
+            continue
+        }
+        r.thoughts.boundary("")
+        r.put_redacted(text, on)
+    }
+}
+
+priv fn ChatReading.put_redacted(mut r: ChatReading, data: str, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    r.leave_current(on)
+    r.current = .None
+    let o = omp.core.Obj.new()
+    o.text("type", "redactedThinking")
+    o.text("data", data)
+    let _ = r.draft.put(.Other(o.done()))
+}
+
+priv fn ChatReading.end_reasoning(mut r: ChatReading, text: str, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    r.let_go(on)
+    r.thoughts.boundary(text)
+}
+
+priv fn ChatReading.say(mut r: ChatReading, text: str, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if text.is_empty() { return }
+    r.end_reasoning(text, on)
+    let at: Option<u64> = .None
+    if r.current is .Some(i) { if r.draft.message.content[i] is .Text { .. } { at = .Some(i) } }
+    if at is .None {
+        r.leave_current(on)
+        at = .Some(r.draft.open_text(on))
+        r.current = at
+    }
+    r.draft.add(on, at ?? 0, text)
+}
+
+/// Anthropic thinking as a LiteLLM proxy passes it on: pieces of text, then pieces of the signature that seals the block.
+priv fn ChatReading.take_proxied(mut r: ChatReading, v: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if kind_of(v) == "redacted_thinking" {
+        let data = omp.core.text_or(v, "data", "")
+        if !data.is_empty() {
+            r.put_redacted(data, on)
+            r.signed = .None
+        }
+        return
+    }
+    let text = omp.core.text_or(v, "thinking", "")
+    let signature = omp.core.text_or(v, "signature", "")
+    if kind_of(v) != "thinking" || text.is_empty() && signature.is_empty() { return }
+    let old = ""
+    let at: Option<u64> = .None
+    if r.signed == r.current { at = r.signed }
+    if at is .Some(i) { if r.draft.message.content[i] is .Thinking { signature: .Some(s), .. } { old = s.clone() } }
+    if at is .None || !text.is_empty() && !old.is_empty() {
+        at = .Some(r.open_thought("", on))
+        old = ""
+    }
+    let i = at ?? 0
+    r.signed = at
+    r.draft.add(on, i, text)
+    if !signature.is_empty() { r.draft.sign(i, "$old$signature") }
+    r.thoughts.observe(i)
+}
+
+priv fn ChatReading.take_call(mut r: ChatReading, v: std.json.Value, p: CallPiece, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    r.leave_current(on)
+    let found = continued(r.calls, p, r.current)
+    let n = found ?? r.calls.len()
+    if found is .None { r.calls.push(OpenCall { place: r.draft.open_call(on, p.id, p.name), id: p.id.clone(), offset: p.offset }) }
+    let place = r.calls[n].place
+    r.current = .Some(place)
+    if p.index is .Some(_) {
+        // The index now belongs to the call that spoke last on it.
+        for i in 0..r.calls.len() { if i != n && r.calls[i].index == p.index { r.calls[i].index = .None } }
+        r.calls[n].index = p.index
+    }
+    if !p.id.is_empty() { r.calls[n].id = p.id.clone() }
+    r.draft.name_call(place, p.id, p.name)
+    sign_call(mut r.draft, place, piece_signatures(v))
+    match omp.core.at(omp.core.at(v, "function") ?? .Null, "arguments") ?? .Null {
+        .Str(text) => r.draft.add(on, place, text),
+        // An object is reported once, whole: joined pieces of JSON would be none.
+        .Object { keys, values } => {
+            let next: std.json.Value = .Object { keys, values }
+            r.calls[n].object = .Some(match r.calls[n].object.clone() { .Some(old) => merge_arguments(old, next), .None => next.clone() })
+        },
+        _ => {},
+    }
+}
+
+priv fn ChatReading.keep_detail(mut r: ChatReading, n: omp.llm.Node) {
+    if n.text("format") == .Some("anthropic-claude-v1") && n.text("signature") is .Some(s) {
+        let (served, _) = signature_facts(s)
+        r.note_served(served)
+    }
+    gather_detail(mut r.details, n)
+    // An encrypted entry also stays with the call it names, should the turn's thinking be rewritten later.
+    if n.text("type") != .Some("reasoning.encrypted") || !n.has("data") && !n.has("signature") { return }
+    let id = n.text("id") ?? return
+    for i in 0..r.draft.message.content.len() {
+        if r.draft.message.content[i].clone() is .Call(call) && call.id == id {
+            let mark = omp.llm.Node {}
+            mark.set("perCall", n.clone().done())
+            sign_call(mut r.draft, i, mark)
+            return
+        }
+    }
+}
+
+/// A signature for the whole message is kept with its first call.
+priv fn ChatReading.sign_message(mut r: ChatReading, d: std.json.Value) {
+    if message_signature(d) is .Some(s) { r.message_mark = .Some(s) }
+    let mark = omp.llm.Node {}
+    mark.set("message", r.message_mark.clone() ?? return)
+    for i in 0..r.draft.message.content.len() {
+        if r.draft.message.content[i] is .Call(_) {
+            sign_call(mut r.draft, i, mark)
+            r.message_mark = .None
+            return
+        }
+    }
+}
+
+priv const EMPTY_LENGTH: str = "Model returned no content: prompt filled the context window; raise Ollama num_ctx or shorten the prompt."
+
+/// Ends the answer after the last chunk, or says what it lacks.
+pub fn ChatReading.finish(mut r: ChatReading, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    if !r.is_finished && !r.is_done && (!r.draft.message.content.is_empty() || r.traces.is_holding()) {
+        r.let_go(on)
+        r.close_blocks(on)
+        fail omp.llm.cut_off("OpenAI completions stream closed before a finish_reason was received")
+    }
+    r.let_go(on)
+    r.keep_envelope(on)
+    r.close_blocks(on)
+    let has_calls = !r.draft.message.calls().is_empty()
+    if r.repetition is .Some(why) {
+        r.draft.message.content = []
+        fail omp.llm.Trouble { message: "Provider reported a repetition stop: $why", failure: omp.core.Failure { kind: .Malformed, code: "thinking_loop" } }
+    }
+    if r.failure is .Some(why) { fail omp.llm.text_trouble(why, "") }
+    if r.draft.message.stop == .Stop && has_calls { r.draft.message.stop = .ToolUse }
+    if r.draft.message.stop == .Length && omp.llm.quirk(r.model, "emptyLengthFinishIsContextError") && !has_calls && r.draft.message.text().trim().is_empty() { fail omp.llm.text_trouble(EMPTY_LENGTH, "") }
+}
+
+/// Closes what is open, so that whoever follows the events sees an end to every start.
+pub fn ChatReading.close_blocks(mut r: ChatReading, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    r.leave_current(on)
+    for c in r.calls {
+        if c.object is .Some(all) {
+            let text = all.encode()
+            if text != "{}" { r.draft.add(on, c.place, text) }
+        }
+        r.draft.close(on, c.place)
+    }
+    r.calls = []
+}
+
+/// Keeps what the host wants back next time in the signature of the first thinking block that has none of its own.
+priv fn ChatReading.keep_envelope(mut r: ChatReading, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let opaque = if r.failure is .Some(_) { "" } else { r.opaque.clone() }
+    if r.details.is_empty() && opaque.is_empty() { return }
+    let holder: Option<u64> = .None
+    let field = r.field.clone()
+    let is_bound = false
+    let is_seen = !r.draft.message.calls().is_empty()
+    for i in 0..r.draft.message.content.len() {
+        match r.draft.message.content[i] {
+            .Thinking { signature, .. } => {
+                let from = signature ?? ""
+                if !is_bound && omp.llm.is_one(from, REASONING_FIELDS) {
+                    holder = .Some(i)
+                    field = from.clone()
+                    is_bound = true
+                } else if from.is_empty() && holder is .None { holder = .Some(i) }
+            },
+            .Text { text, .. } => if !text.trim().is_empty() { is_seen = true },
+            _ => {},
+        }
+    }
+    let o = omp.core.Obj.new()
+    if !opaque.is_empty() { o.text("reasoningOpaque", opaque) }
+    if !r.details.is_empty() { o.list("reasoningDetails", r.details.map({ n => n.clone().done() })) }
+    if !field.is_empty() { o.text("field", field) }
+    let envelope = o.done().encode()
+    if holder is .Some(i) { r.draft.sign(i, envelope) }
+    else if if r.details.is_empty() { is_seen } else { !r.draft.message.content.is_empty() } { let _ = r.open_thought(envelope, on) }
+}
