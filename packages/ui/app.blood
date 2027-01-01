@@ -1,0 +1,491 @@
+/// The state of the interactive program, apart from the terminal: events and keys change it, `frame` shows it.
+namespace omp.ui
+
+/// What the program is started with.
+pub struct Job {
+    pub cwd: str
+    pub home: str = ""
+    pub theme: omp.tui.Theme
+    pub keys: omp.tui.Keymap
+    pub terminal: omp.tui.Terminal = omp.tui.Terminal {}
+    /// Sent before the person types anything (`omp "do this"`).
+    pub first: Vec<Order> = []
+    /// The conversation that is resumed.
+    pub messages: Vec<omp.core.Message> = []
+    /// Prompts of before, the newest last, and a draft that was not sent.
+    pub history: Vec<str> = []
+    pub draft: str = ""
+    /// `startup.quiet`: no welcome card.
+    pub quiet: bool = false
+    /// `hideThinkingBlock`
+    pub hide_thinking: bool = false
+    /// `input.bareExitOnEmptySession`
+    pub bare_exit: bool = true
+    /// `doubleEscapeAction`: `rewind`, `tree` or `none`.
+    pub double_escape: str = "rewind"
+}
+
+struct Retry { label: str, reason: str, until: i64 }
+
+/// What the running order is about.
+struct Work {
+    on: bool = false
+    since: i64 = 0
+    label: str = ""
+    retry: Option<Retry> = .None
+    /// A summary is being made: its row has a spinner of its own.
+    upkeep: str = ""
+    tokens: u64 = 0
+    kind: Kind = .Prompt
+}
+
+pub struct App {
+    look: Look
+    job: Job
+    facts: Facts = Facts {}
+    log: Transcript = Transcript {}
+    composer: Composer
+    commands: Vec<Slash> = []
+    files: Vec<str> = []
+    work: Work = Work {}
+    dialogs: Vec<Dialog> = []
+    overlay: bool = false
+    /// The error that ended the last turn, above the composer until the next one.
+    pinned: str = ""
+    failed: bool = false
+    /// A message that is on screen already; the agent reports it once more.
+    expected: Option<str> = .None
+    todo: std.json.Value = .Null
+    escape_at: i64 = 0
+    clear_at: i64 = 0
+    /// Commands other tasks may answer late are asked again.
+    stale: bool = true
+    /// The composer's text goes to an editor of the person when the loop leaves.
+    editing: bool = false
+}
+
+pub fn App.new(job: Job, tip: str, now: i64) -> App {
+    let look = Look { theme: job.theme.clone(), keys: job.keys.clone(), home: job.home.clone(), cwd: job.cwd.clone(), links: job.terminal.can.links, thinking: !job.hide_thinking }
+    let a = App { look, job: job.clone(), composer: Composer.new(job.history), facts: Facts { cwd: job.cwd.clone() } }
+    if !job.quiet && job.messages.is_empty() { a.log.add(.Welcome { tip: tip.clone(), since: now }, false) }
+    a.log.replay(job.messages)
+    if job.draft != "" { a.composer.field.set(omp.tui.Clip { text: job.draft.clone() }) }
+    a
+}
+
+/// Two presses within this time belong together.
+priv const TWICE_MS: i64 = 500
+
+// What the turn's task tells.
+
+/// Takes a message. `Same` when nothing on screen changed.
+fn App.on(mut a: App, link: Link, move m: Msg, now: i64) -> omp.tui.Step needs { Screens } {
+    match move m {
+        .Event { event } => a.event(event, now)
+        .Facts { facts } => {
+            if a.facts == facts { return .Same }
+            a.facts = facts.clone()
+        }
+        .Asked { id, question } => a.dialogs.push(Dialog.new(id, question, now))
+        .Began { order } => {
+            a.work = Work { on: true, since: now, kind: order.kind }
+            a.pinned = ""
+            a.failed = false
+        }
+        .Ended { why } => {
+            a.log.seal()
+            a.work = Work {}
+            a.dialogs.clear()
+            a.expected = .None
+            a.todo_done()
+            if why != "" { a.fail(why) }
+        }
+        .Acted { act } => return a.act(link, act, now)
+        .Files { paths } => {
+            a.files = paths.clone()
+            return .Same
+        }
+        .Printed { text } => a.log.run({ mut r => r.output.push(text) })
+    }
+    .Draw
+}
+
+priv fn App.fail(mut a: App, why: str) {
+    a.pinned = why.clone()
+    a.failed = true
+}
+
+/// The pinned error moves into the transcript when something new begins.
+priv fn App.unpin(mut a: App) {
+    if a.pinned != "" { a.log.add(.Failed { text: a.pinned.clone() }) }
+    a.pinned = ""
+}
+
+priv fn App.todo_done(mut a: App) {
+    let open = false
+    for p in omp.core.items_at(a.todo, "phases") { for t in omp.core.items_at(p, "tasks") { if is_open_task(t) { open = true } } }
+    if !open { a.todo = .Null }
+}
+
+fn is_open_task(t: std.json.Value) -> bool { match omp.core.text_or(t, "status", "") { "pending" | "in_progress" => true, _ => false } }
+
+priv fn App.event(mut a: App, e: omp.core.Event, now: i64) {
+    match e {
+        .MessageStart { message } => if message.role == .Assistant { a.work.retry = .None }
+        .MessageUpdate { partial, .. } => {
+            a.log.message(partial, now, false)
+            let title = headline_of(partial)
+            if title != "" { a.work.label = title.clone() }
+        }
+        .MessageEnd { message } => a.message(message, now)
+        .ToolStart { call } => {
+            a.log.tool_start(call, now)
+            let intent = carried(call, "intent")
+            if intent != "" { a.work.label = intent.clone() }
+        }
+        .ToolUpdate { call, partial } => a.log.tool_update(call.id, partial)
+        .ToolEnd { call, result } => {
+            a.log.tool_end(call, result, now)
+            if call.name == "todo" { if result.details is .Some(d) { if !omp.core.items_at(d, "phases").is_empty() { a.todo = d.clone() } } }
+        }
+        .Notice { level, text, .. } => match level {
+            .Info => a.log.status(text)
+            .Warning => a.log.note("warning", "Warning: $text")
+            .Error => a.log.note("error", "Error: $text")
+        }
+        .Other { kind, data } => a.other(kind, data, now)
+        _ => {}
+    }
+}
+
+/// The last bold headline of a thought that is being written.
+priv fn headline_of(m: omp.core.Message) -> str {
+    if m.content.is_empty() { return "" }
+    let .Thinking { text, .. } = m.content[m.content.len() - 1] else { return "" }
+    let out = ""
+    for l in text.split("\n") {
+        let t = l.trim()
+        if t.len() > 4 && t.starts_with("**") && t.ends_with("**") { out = omp.tui.part(t, 2, t.len() - 2).trim().clone() }
+    }
+    out
+}
+
+priv fn App.message(mut a: App, m: omp.core.Message, now: i64) {
+    match m.role {
+        .User => {
+            let known = if a.expected is .Some(text) { m.text().starts_with(text) } else { false }
+            a.expected = .None
+            if known { return }
+            a.log.add(.User { text: m.text(), images: images_in(m) })
+        }
+        .Assistant => {
+            a.log.message(m, now, true)
+            a.facts.tokens = .Some(m.usage.input + m.usage.output + m.usage.cache_read + m.usage.cache_write)
+            a.facts.cost += m.usage.cost.total
+            let spent = m.usage.input + m.usage.output
+            a.work.tokens += spent
+            if m.stop == .Stop { a.work.label = "" }
+            if m.stop == .Error { a.fail(m.error ?? "Unknown error") } else { a.log.finished(m) }
+            if m.stop == .Stop && m.calls().is_empty() {
+                a.log.usage(std.num.max(now - a.work.since, 0).to_u64(), a.work.tokens)
+                a.work.tokens = 0
+                a.work.since = now
+            }
+        }
+        .ToolResult => {}
+        .BashExecution | .PythonExecution => a.log.run({ mut r => r.finish(m) })
+        _ => a.log.other(m)
+    }
+}
+
+priv fn App.other(mut a: App, kind: str, data: std.json.Value, now: i64) {
+    match kind {
+        "auto_retry_start" => {
+            let n = omp.core.uint_at(data, "attempt") ?? 1
+            let most = omp.core.uint_at(data, "maxAttempts") ?? 1
+            let wait = omp.core.uint_at(data, "delayMs") ?? 0
+            a.pinned = ""
+            a.failed = false
+            a.log.drop_attempt()
+            a.work.retry = .Some(Retry { label: "Retrying ($n/$most)", reason: omp.util.truncate(omp.tui.one_line(omp.core.text_or(data, "errorMessage", "")), 120), until: now + wait.to_i64() })
+        }
+        "auto_retry_end" => {
+            a.work.retry = .None
+            if omp.core.flag_at(data, "success") == .Some(false) {
+                a.fail("Retry failed after ${count(omp.core.uint_at(data, "attempt") ?? 1, "attempt")}: ${omp.core.text_or(data, "finalError", "Unknown error")}")
+            }
+        }
+        "auto_compaction_start" | "manual_compaction_start" => {
+            let name = compaction_label(omp.core.text_or(data, "action", ""), 1)
+            let lead = match omp.core.text_or(data, "reason", "") { "overflow" => "Context overflow detected, ", "incomplete" => "Response incomplete, ", "idle" => "Idle: ", _ => "" }
+            a.work.upkeep = if lead == "" { "$name…" } else { "$lead${std.text.lower(name)}…" }
+        }
+        "auto_compaction_end" | "manual_compaction_end" => {
+            a.work.upkeep = ""
+            let name = compaction_label(omp.core.text_or(data, "action", ""), 0)
+            if omp.core.flag_at(data, "aborted") == .Some(true) { a.log.status("$name cancelled") } else if omp.core.text_or(data, "errorMessage", "") != "" {
+                a.log.note("warning", "Warning: $name failed; continuing without maintenance: ${omp.core.text_or(data, "errorMessage", "")}")
+            } else if omp.core.at(data, "result") is .Some(r) {
+                a.log.compacted(r, omp.core.text_or(data, "action", ""))
+                a.facts.tokens = omp.core.uint_at(r, "tokensAfter")
+                a.facts.compactions += 1
+            }
+        }
+        "todo_updated" => a.todo = data.clone()
+        _ => {}
+    }
+}
+
+// What the person does.
+
+/// Takes a key, a paste or a word of the terminal.
+fn App.hear(mut a: App, link: Link, input: omp.tui.Input, now: i64) -> omp.tui.Step needs { Screens } {
+    if a.overlay {
+        let act = Screens.hear(input, a.look.keys)
+        if !(act is .Open) { a.overlay = false }
+        return a.act(link, act, now)
+    }
+    if !a.dialogs.is_empty() {
+        match a.dialogs[0].hear(input, a.look.keys, now) {
+            .Stays => return .Draw
+            .Answered { answer } => {
+                link.answer(a.dialogs[0].id, answer)
+                let _ = try a.dialogs.remove(0)
+                return .Draw
+            }
+            .Ignored => {}
+        }
+        // The rest of the program still hears its own keys, the composer does not.
+        if input is .Key { key } { return a.shortcut(link, key, now) ?? .Same }
+        return .Same
+    }
+    match input {
+        .Paste { text } => {
+            a.composer.paste(text)
+            a.follow()
+            .Draw
+        }
+        .Key { key } => if key.release { .Same } else { a.key(link, key, now) }
+        _ => .Same
+    }
+}
+
+priv fn App.follow(mut a: App) needs { Screens } {
+    if a.stale {
+        a.commands = Screens.commands()
+        a.stale = false
+    }
+    a.composer.popup.follow(a.composer.field.text, a.composer.field.cursor, a.commands, a.files, a.look.theme.symbols)
+}
+
+priv fn App.key(mut a: App, link: Link, k: omp.tui.Key, now: i64) -> omp.tui.Step needs { Screens } {
+    let keys = a.look.keys.clone()
+    let empty = a.composer.field.is_empty()
+    if a.composer.popup.is_open() {
+        if keys.hits(k, "tui.select.up") || keys.hits(k, "tui.select.down") {
+            a.composer.popup.move_by(if keys.hits(k, "tui.select.up") { -1 } else { 1 })
+            return .Draw
+        }
+        if keys.hits(k, "tui.select.pageUp") || keys.hits(k, "tui.select.pageDown") {
+            a.composer.popup.move_by(if keys.hits(k, "tui.select.pageUp") { -10 } else { 10 })
+            return .Draw
+        }
+        if keys.hits(k, "app.interrupt") {
+            a.composer.popup.close(a.composer.field.text)
+            return .Draw
+        }
+        if keys.hits(k, "tui.input.tab") || keys.hits(k, "tui.input.submit") {
+            let runs = a.composer.accept()
+            if runs && keys.hits(k, "tui.input.submit") { return a.submit(link, false, now) }
+            a.follow()
+            return .Draw
+        }
+    }
+    if keys.hits(k, "app.interrupt") { return a.escape(link, now) }
+    if keys.hits(k, "app.clear") && a.composer.field.selection() is .None {
+        if !empty {
+            a.composer.done(false)
+            a.clear_at = 0
+            return .Draw
+        }
+        if a.clear_at > 0 && now - a.clear_at <= TWICE_MS { return .Quit { code: 0 } }
+        a.clear_at = now
+        return .Same
+    }
+    if keys.hits(k, "app.exit") && empty { return .Quit { code: 0 } }
+    if keys.hits(k, "app.message.followUp") { return a.submit(link, true, now) }
+    if keys.hits(k, "app.message.dequeue") { return a.dequeue(link) }
+    if a.shortcut(link, k, now) is .Some(step) { return step }
+    if omp.tui.is_new_line(k, keys) {
+        a.composer.field.insert("\n")
+        a.follow()
+        return .Draw
+    }
+    if keys.hits(k, "tui.input.submit") { return a.submit(link, false, now) }
+    if keys.hits(k, "tui.editor.cursorUp") && a.composer.field.at_top() {
+        if empty && a.composer.recall is .None && link.has_queue() { return a.dequeue(link) }
+        if a.composer.step_history(true) { return .Draw }
+    }
+    if keys.hits(k, "tui.editor.cursorDown") && a.composer.field.at_bottom() && a.composer.step_history(false) { return .Draw }
+    if !a.composer.field.key(k, keys) { return .Same }
+    if a.composer.field.is_empty() { a.composer.recall = .None }
+    a.follow()
+    .Draw
+}
+
+/// Escape stops what runs; twice on an empty editor opens the list of places to go back to.
+priv fn App.escape(mut a: App, link: Link, now: i64) -> omp.tui.Step needs { Screens } {
+    if link.is_busy() {
+        link.stop(true)
+        a.escape_at = 0
+        return .Draw
+    }
+    if a.pinned != "" {
+        a.unpin()
+        return .Draw
+    }
+    if !a.composer.field.is_empty() { return .Same }
+    if a.escape_at > 0 && now - a.escape_at <= TWICE_MS && a.job.double_escape != "none" {
+        a.escape_at = 0
+        return a.act(link, Screens.start(a.job.double_escape, ""), now)
+    }
+    a.escape_at = now
+    .Same
+}
+
+priv fn App.dequeue(mut a: App, link: Link) -> omp.tui.Step {
+    match link.unqueue() {
+        .Some(q) => {
+            a.composer.give_back(q)
+            a.log.status("Restored last queued message to editor")
+        }
+        .None => a.log.status("No queued messages to restore")
+    }
+    .Draw
+}
+
+/// Keys that work wherever the person is. What this file does not do itself goes to `Screens`.
+priv fn App.shortcut(mut a: App, link: Link, k: omp.tui.Key, now: i64) -> Option<omp.tui.Step> needs { Screens } {
+    let keys = a.look.keys.clone()
+    if keys.hits(k, "app.tools.expand") {
+        a.look.expanded = !a.look.expanded
+        a.log.redraw()
+        a.log.status("Tool output expansion: ${if a.look.expanded { "enabled" } else { "disabled" }}")
+        return .Some(.Draw)
+    }
+    if keys.hits(k, "app.thinking.toggle") {
+        a.look.thinking = !a.look.thinking
+        a.log.redraw()
+        a.log.status("Thinking blocks: ${if a.look.thinking { "visible" } else { "hidden" }}")
+        return .Some(.Draw)
+    }
+    if keys.hits(k, "app.display.reset") {
+        a.log.redraw()
+        return .Some(.Draw)
+    }
+    if keys.hits(k, "app.retry") {
+        if link.is_busy() || !a.failed { a.log.status("Nothing to retry") } else {
+            a.pinned = ""
+            link.order(Order { kind: .Retry, text: "" })
+        }
+        return .Some(.Draw)
+    }
+    if keys.hits(k, "app.editor.external") {
+        a.editing = true
+        return .Some(.Leave)
+    }
+    for action in [
+        "app.thinking.cycle", "app.model.cycleForward", "app.model.cycleBackward", "app.model.select", "app.model.selectTemporary", "app.tools.toggleVisibility"
+        "app.plan.toggle", "app.session.new", "app.session.tree", "app.session.fork", "app.session.resume", "app.agents.hub", "app.history.search"
+        "app.clipboard.pasteImage", "app.clipboard.pasteTextRaw", "app.clipboard.copyLine", "app.clipboard.copyPrompt", "app.live.toggle", "app.stt.toggle"
+    ] {
+        if keys.hits(k, action) {
+            let act = Screens.start(action, "")
+            // Nobody took it: the key stays free.
+            return if act is .Unknown { .Some(.Same) } else { .Some(a.act(link, act, now)) }
+        }
+    }
+    .None
+}
+
+/// Enter, or the key that queues for later.
+priv fn App.submit(mut a: App, link: Link, follow_up: bool, now: i64) -> omp.tui.Step needs { Screens } {
+    let q = a.composer.whole()
+    let text = q.text.trim()
+    if text == "" && q.images.is_empty() {
+        // The queue is delivered at once.
+        if link.is_busy() && link.has_queue() {
+            link.stop(false)
+            return .Draw
+        }
+        return .Same
+    }
+    let (kind, hidden, body) = if a.composer.opens_with_chip() { (Kind.Prompt, false, text.clone()) } else { mode_of(text) }
+    if kind != .Prompt {
+        if body == "" { return .Same }
+        if a.work.on && a.work.kind == kind {
+            let cancel = a.look.key("app.interrupt")
+            a.log.note("warning", "Warning: A ${if kind == .Shell { "bash command" } else { "Python execution" }} is already running. Press $cancel to cancel it first.")
+            return .Draw
+        }
+        a.composer.done(true)
+        a.unpin()
+        a.log.add(.Run { run: PersonRun { command: body.clone(), python: kind == .Python, hidden } }, false)
+        link.order(Order { kind, text: body.clone(), hidden })
+        return .Draw
+    }
+    if text.starts_with("/") && !a.composer.opens_with_chip() {
+        let cut = std.text.skip_bytes(text, 1, { b: u8 => b != ' ' && b != '\n' && b != '\t' })
+        let act = Screens.start(omp.tui.part(text, 1, cut), omp.tui.from(text, cut).trim())
+        if !(act is .Unknown) {
+            a.composer.done(true)
+            return a.act(link, act, now)
+        }
+    }
+    if a.job.bare_exit && a.log.has_no_talk() && (text == "exit" || text == "quit" || text == "q") { return .Quit { code: 0 } }
+    a.composer.done(true)
+    a.send(link, Order { text: text.clone(), images: q.images.clone() }, follow_up)
+    .Draw
+}
+
+/// Hands words to the model: now, into the running turn, or behind it.
+fn App.send(mut a: App, link: Link, order: Order, follow_up: bool) {
+    if link.is_busy() {
+        link.queue(Queued { text: order.text.clone(), images: order.images.clone() }, follow_up)
+        return
+    }
+    a.unpin()
+    if order.kind == .Prompt {
+        a.log.add(.User { text: order.text.clone(), images: order.images.len() })
+        a.expected = .Some(order.text.clone())
+    }
+    link.order(order)
+}
+
+/// Does what a command or an overlay asks for.
+priv fn App.act(mut a: App, link: Link, act: Act, now: i64) -> omp.tui.Step needs { Screens } {
+    match act {
+        .Unknown => return .Same
+        .Done => {}
+        .Say { text } => a.log.status(text)
+        .Warn { text } => a.log.note("warning", "Warning: $text")
+        .Fail { text } => a.log.note("error", "Error: $text")
+        .Show { lines } => a.log.add(.Rows { lines: lines.clone() })
+        .Open => { a.overlay = true }
+        .Work { what } => link.order(Order { kind: .Screen, text: what.clone() })
+        .Send { order } => a.send(link, order, false)
+        .Draft { text } => {
+            a.composer.field.set(omp.tui.Clip { text: text.clone() })
+            a.follow()
+        }
+        .Replay { messages } => {
+            a.log.clear()
+            a.pinned = ""
+            a.todo = .Null
+            a.log.replay(messages)
+        }
+        .Reload => a.stale = true
+        .Quit => return .Quit { code: 0 }
+    }
+    .Draw
+}
