@@ -1,0 +1,109 @@
+/// The server accepts a memory long before it has worked through it. The ids of that work are kept in `operations.json` beside the
+/// waiting files and asked about later, by this session or the next one, so that a failure is not silent.
+namespace omp.memory
+
+priv const TRACKED: u64 = 500
+
+priv fn tracked(dir: str) -> Vec<(str, i64)> needs { std.sys.Fs } {
+    let v = std.json.Value.parse(text_in(std.path.join(dir, "operations.json")) ?? return []) ?? .Null
+    if omp.core.uint_at(v, "version") != .Some(1) { return [] }
+    let out: Vec<(str, i64)> = []
+    for o in omp.core.items_at(v, "operations") {
+        let id = omp.core.text_or(o, "id", "")
+        if !id.is_empty() { out.push((id, (omp.core.at(o, "recordedAt") ?? .Null).as_i64() ?? 0)) }
+    }
+    out
+}
+
+priv fn write_tracked(dir: str, list: Vec<(str, i64)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let o = omp.core.Obj.new()
+    o.uint("version", 1)
+    o.list("operations", list.map({ x =>
+        let e = omp.core.Obj.new()
+        e.text("id", x.0)
+        e.int("recordedAt", x.1)
+        e.done()
+    }))
+    omp.util.write_file_atomically(std.path.join(dir, "operations.json"), omp.core.Obj.encode(move o))?
+}
+
+/// Remembers the work an accepted request started.
+priv fn note_operations(dir: str, answer: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let ids: Vec<str> = []
+    if omp.core.text_at(answer, "operation_id") is .Some(id) { if !id.is_empty() { ids.push(id.clone()) } }
+    for v in omp.core.items_at(answer, "operation_ids") { if v is .Str(id) { if !id.is_empty() { push_new(mut ids, id.clone()) } } }
+    if ids.is_empty() { return }
+    let now = std.sys.Clock.wall().ns / 1000000
+    let _done: Option<()> = try omp.util.with_file_lock(std.path.join(dir, "operations"), { =>
+        let list = tracked(dir)
+        for id in ids { if !list.any({ x => x.0 == id }) { list.push((id.clone(), now)) } }
+        // The newest ones stay.
+        let skip = if list.len() > TRACKED { list.len() - TRACKED } else { 0 }
+        write_tracked(dir, list.slice(skip, list.len()))?
+    })
+}
+
+/// What became of one piece of work.
+priv enum Fate { Working, Silent, Fine, Failed { why: str }, Unknown { why: str } }
+
+priv fn fate_of(s: Server, id: str, since: i64) -> Fate needs { omp.core.Settings, http.Client, std.sys.Clock } {
+    let late = too_old(since)
+    match (try ask_server(s, .Get, "/operations/${in_url(id)}", "getOperation", .None, short_wait())) {
+        .Err(e) => {
+            if e.status == 404 { return .Fine }
+            if e.status < 400 || e.status >= 500 || e.status == 408 || e.status == 429 { return .Silent }
+            if late { .Unknown { why: "operation status could not be confirmed within 7 days: ${e.message}" } } else { .Working }
+        },
+        .Ok(v) => {
+            let status = omp.core.text_or(v, "status", "")
+            let why = omp.core.text_or(v, "error_message", "").trim().clone()
+            match status {
+                "completed" | "not_found" => .Fine,
+                "failed" => .Failed { why: if why.is_empty() { "operation failed" } else { why } },
+                "cancelled" => .Failed { why: if why.is_empty() { "operation was cancelled" } else { why } },
+                _ => if late { .Unknown { why: "operation was still $status after 7 days" } } else { .Working },
+            }
+        },
+    }
+}
+
+/// Asks about everything once and answers a warning about what failed, or an empty text.
+priv fn check_operations(s: Server) -> str needs { omp.core.Settings, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = outbox_of(s)
+    let settled: Vec<str> = []
+    let failures: Vec<(str, str)> = []
+    let unknown: Vec<(str, str)> = []
+    let (asked, silent) = (0u64, 0u64)
+    for (id, since) in tracked(dir) {
+        // Eight without an answer: the server is not there.
+        if asked % 8 == 0 { if asked > 0 && silent == 8 { break }; silent = 0 }
+        asked += 1
+        match fate_of(s, id, since) {
+            .Working => continue,
+            .Silent => { silent += 1; continue },
+            .Fine => {},
+            .Failed { why } => failures.push((id.clone(), why.clone())),
+            .Unknown { why } => unknown.push((id.clone(), why.clone())),
+        }
+        settled.push(id.clone())
+    }
+    if settled.is_empty() { return "" }
+    // Whoever takes an entry out is the one who tells about it.
+    let gone: Vec<str> = []
+    let kept: Option<()> = try omp.util.with_file_lock(std.path.join(dir, "operations"), { =>
+        let now = tracked(dir)
+        for x in now { if settled.any({ i => i == x.0 }) { gone.push(x.0.clone()) } }
+        write_tracked(dir, now.filter({ x => !settled.any({ i => i == x.0 }) }))?
+    })
+    if kept is .None { return "" }
+    operations_warning(failures.filter({ f => gone.any({ g => g == f.0 }) }), unknown.filter({ f => gone.any({ g => g == f.0 }) }))
+}
+
+priv fn operations_warning(failures: Vec<(str, str)>, unknown: Vec<(str, str)>) -> str {
+    let list = if failures.is_empty() { unknown.clone() } else { failures.clone() }
+    if list.is_empty() { return "" }
+    let (id, reason) = (in_notice(list[0].0), in_notice(list[0].1))
+    let which = if list.len() == 1 { "operation $id" } else { "${list.len()} operations (first $id)" }
+    if failures.is_empty() { return "Hindsight memory retention status could not be confirmed for $which: $reason" }
+    "Hindsight memory retention failed for $which: $reason${if unknown.is_empty() { "" } else { " (${unknown.len()} more could not be confirmed)" }}"
+}
