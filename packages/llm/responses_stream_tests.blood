@@ -197,3 +197,145 @@ test "Codex gets its state back within a turn and not in the next" {
         assert sent[2].headers.get("x-models-etag") == .Some("e1") && sent[1].headers.get("thread-id") == sent[0].headers.get("thread-id")
     }
 }
+
+test "a Responses stream that fails on a broken function call is not sent again" {
+    let p = play_wire(responses_ask("{}"), [(200, sse_of([r#"{"type":"error","code":"server_error","message":"MALFORMED_FUNCTION_CALL: server error"}"#])), says_hello()])
+    assert p.requests.len() == 1 && p.reply.message.stop == .Error
+}
+
+priv const LOST_ANSWER: str = r#"{"error":{"code":"previous_response_not_found","message":"Previous response with id 'resp_1' not found."}}"#
+
+/// Plays the turns of one session against one list of answers and tells which requests built on an earlier answer.
+priv fn chained(config: LlmConfig, base: omp.core.ModelRequest, turns: u64, answers: Vec<(u16, str)>) -> Vec<bool> {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), Learned.Memory } {
+        let keys = FetchedKeys.none()
+        defer keys.release()
+        let req = base.clone()
+        provide { Scripted(answers) } {
+            for i in 0..turns {
+                let r = dispatch(config, keys, req) { _ => true }
+                assert r.message.text() == "hello"
+                req.messages.push(r.message)
+                req.messages.push(omp.core.Message.user("turn $i", 2))
+            }
+        }
+        http.ClientStubCtrl.requests().map({ r => match r.body { .Json { data } => data.contains("previous_response_id"), _ => false } })
+    }
+}
+
+test "only OpenAI's own endpoint chains without being told to" {
+    let other = responses_ask("{}")
+    assert chained(LlmConfig {}, other, 2, [says_hello()]) == [false, false]
+    let own = responses_ask(r#"{"officialEndpoint":true}"#)
+    assert chained(LlmConfig {}, own, 2, [says_hello()]) == [false, true]
+    assert chained(LlmConfig { stateful: .Some(false) }, own, 2, [says_hello()]) == [false, false]
+    own.options.push(("statefulResponses", .Bool(false)))
+    assert chained(LlmConfig { stateful: .Some(true) }, own, 2, [says_hello()]) == [false, false]
+}
+
+test "a session whose answers keep getting lost stops chaining" {
+    let config = LlmConfig { stateful: .Some(true) }
+    let lost: (u16, str) = (400, LOST_ANSWER.clone())
+    let three = chained(config, responses_ask("{}"), 6, [says_hello(), lost.clone(), says_hello(), lost.clone(), says_hello(), lost, says_hello()])
+    assert three == [false, true, false, true, false, true, false, false, false]
+    let never: (u16, str) = (400, r#"{"error":{"message":"Previous response cannot be used for this organization due to Zero Data Retention."}}"#)
+    assert chained(config, responses_ask("{}"), 3, [says_hello(), never, says_hello()]) == [false, true, false, false]
+}
+
+priv layer Silent(at: http.TimeoutPhase): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Timeout { phase: at } } }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+
+priv fn silence(req: omp.core.ModelRequest) -> str {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), Learned.Memory } {
+        let keys = FetchedKeys.none()
+        defer keys.release()
+        provide { Silent(.Header) } { dispatch(LlmConfig {}, keys, req) { _ => true }.message.error ?? "" }
+    }
+}
+
+priv fn azure_ask() -> omp.core.ModelRequest {
+    let req = responses_ask("{}")
+    req.model.api = "azure-openai-responses"
+    req.model.id = "gpt-5"
+    req
+}
+
+test "a server that says nothing is named" {
+    assert silence(responses_ask("{}")) == "OpenAI responses stream timed out while waiting for the first event"
+    assert silence(azure_ask()) == "Azure OpenAI responses stream timed out while waiting for the first event"
+}
+
+/// Address and body of the one request Azure got, or the error.
+priv fn azure_sent(azure: omp.llm.wire.AzureEnv, req: omp.core.ModelRequest) -> (str, str, str) {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), Learned.Memory } {
+        let keys = FetchedKeys.none()
+        defer keys.release()
+        let r = provide { Scripted([says_hello()]) } { dispatch(LlmConfig { azure: azure.clone() }, keys, req) { _ => true } }
+        let sent = http.ClientStubCtrl.requests()
+        if sent.is_empty() { return ("", "", r.message.error ?? "") }
+        let body = match sent[0].body { .Json { data } => std.json.Value.parse(data) ?? std.json.Value.Null, _ => std.json.Value.Null }
+        assert sent[0].headers.get("authorization") is .None
+        (sent[0].url.clone(), omp.core.text_or(body, "model", ""), sent[0].headers.get("api-key") ?? "")
+    }
+}
+
+test "Azure: address, deployment and key" {
+    let env = omp.llm.wire.AzureEnv { base_url: "https://env.example.com/openai/v1/", resource: "res", deployments: [("gpt-5", "my-gpt")] }
+    let req = azure_ask()
+    assert azure_sent(env, req) == ("https://env.example.com/openai/v1/responses?api-version=v1", "my-gpt", "test-key")
+    env.base_url = ""
+    env.version = "2026-01-01"
+    assert azure_sent(env, req).0 == "https://res.openai.azure.com/openai/v1/responses?api-version=2026-01-01"
+    req.options = [("azureBaseUrl", .Str("https://own.example.com/")), ("azureDeploymentName", .Str("own-gpt")), ("azureApiVersion", .Str("v2"))]
+    assert azure_sent(env, req) == ("https://own.example.com/responses?api-version=v2", "own-gpt", "test-key")
+    let bare = azure_ask()
+    assert azure_sent(omp.llm.wire.AzureEnv {}, bare) == ("https://llm.example.com/v1/responses?api-version=v1", "gpt-5", "test-key")
+    bare.model.base_url = ""
+    assert azure_sent(omp.llm.wire.AzureEnv {}, bare).2.starts_with("Azure OpenAI base URL is required. ")
+    bare.credential = .None
+    assert azure_sent(omp.llm.wire.AzureEnv {}, bare).2.starts_with("Azure OpenAI API key is required. ")
+    assert azure_sent(omp.llm.wire.AzureEnv { base_url: "https://a.example.com", key: "env-key" }, bare).2 == "env-key"
+}
+
+test "Codex: a stream without an end, and a limit that lasts too long" {
+    let cut = play_wire(codex_ask(), [(200, sse_of([RESPONSE_HELLO[0]])), says_hello()])
+    assert cut.requests.len() == 2 && cut.reply.message.text() == "hello"
+    let never = play_wire(codex_ask(), [(200, sse_of([RESPONSE_HELLO[0]]))])
+    assert never.requests.len() == 6 && never.reply.message.error == .Some("Codex stream ended before terminal completion event")
+    let short = play_wire(codex_ask(), [(200, sse_of([r#"{"type":"error","code":"server_error","message":"busy","headers":{"retry-after":"290"}}"#])), says_hello()])
+    assert short.requests.len() == 2
+    let long = play_wire(codex_ask(), [(200, sse_of([r#"{"type":"error","code":"server_error","message":"busy","headers":{"retry-after":"301"}}"#])), says_hello()])
+    assert long.requests.len() == 1 && long.reply.message.stop == .Error
+}
+
+test "a replayed call that never got its answer gets one" {
+    let req = responses_ask("{}")
+    let said = omp.core.Message { role: .Assistant, api: req.model.api.clone(), provider: req.model.provider.clone(), model: req.model.id.clone(), content: [omp.core.Block.text("so")] }
+    said.put_extra("providerPayload", std.json.Value.parse(r#"{"type":"openaiResponsesHistory","provider":"custom","dt":true,"items":[{"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}]}"#) ?? .Null)
+    req.messages.push(said)
+    req.messages.push(omp.core.Message.user("go on", 2))
+    let input = omp.core.items_at(play_wire(req, [says_hello()]).bodies[0], "input")
+    let at = input.find_index({ x => omp.core.text_or(x, "type", "") == "function_call_output" }) ?? 0
+    assert at > 0 && omp.core.text_or(input[at - 1], "call_id", "") == "call_1"
+    assert omp.core.text_or(input[at], "output", "") == "[No tool output recorded: the tool call was interrupted before it produced a result.]"
+}
+
+test "OpenRouter learns the parent session of a side session" {
+    let req = responses_ask(r#"{"isOpenRouterHost":true}"#)
+    assert omp.core.text_or(play_wire(req, [says_hello()]).bodies[0], "session_id", "") == "s"
+    req.options.push(("parentSessionId", .Str("parent")))
+    assert omp.core.text_or(play_wire(req, [says_hello()]).bodies[0], "session_id", "") == "parent"
+}
+
+test "Azure: an effort the deployment refuses is replaced" {
+    let req = azure_ask()
+    req.model.raw = std.json.Value.parse(r#"{"compat":{"supportsReasoningEffort":true},"thinking":{"mode":"effort","efforts":["low","medium","high","xhigh"]}}"#) ?? std.json.Value.Null
+    req.effort = .Some(.XHigh)
+    let p = play_wire(req, [(400, r#"{"error":{"code":"unsupported_value","param":"reasoning.effort","message":"Unsupported value: 'xhigh' is not supported with the 'gpt-5' model. Supported values are: 'low', 'medium', and 'high'."}}"#), says_hello()])
+    let sent = p.bodies.map({ b => omp.core.text_or(omp.core.at(b, "reasoning") ?? std.json.Value.Null, "effort", "") })
+    assert sent == ["xhigh", "high"] && p.reply.message.text() == "hello"
+}
