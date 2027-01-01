@@ -314,7 +314,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 ### Model selection and thinking
 
 - [ ] AGENT-225 (P1) Switching model (`/model`, setModel) needs credentials (`No API key for p/id`), records a model_change entry (optionally persists the role), clears fallback state, resets provider sessions and reapplies the thinking level (model default). packages/coding-agent/src/session/model-controls.ts:284
-- [ ] AGENT-226 (P1) Cycle model forward/backward: through `--models` scoped models when set, else available models; role cycling walks the configured role order. packages/coding-agent/src/session/model-controls.ts:430
+- [x] AGENT-226 (P1) Cycle model forward/backward: through `--models` scoped models when set, else available models; role cycling walks the configured role order. packages/coding-agent/src/session/model-controls.ts:430
 - [x] AGENT-227 (P1) Cycle thinking level through the model's supported levels (off, minimal, low, medium, high, xhigh, max, persistent, auto); emits `thinking_level_changed{thinkingLevel,configured}` and persists a thinking entry. packages/coding-agent/src/session/model-controls.ts:754
 - [ ] AGENT-228 (P1) Level selectors accept unique prefixes; unsupported levels are clamped to the model; `off` on a model that requires effort becomes its lowest; metadata labels min/low(~2k)/medium(~8k)/high(~16k)/xhigh(~32k). packages/coding-agent/src/thinking/levels.ts:1
 - [ ] AGENT-229 (P1) New session level: role's level, else `defaultThinkingLevel` (`high`) if auto/persistent, else the model default. packages/coding-agent/src/thinking/levels.ts:1
