@@ -76,4 +76,4 @@ Pick an open row in [docs/port](docs/port), port the behaviour, add a test that 
 
 ## License
 
-[MIT](LICENSE), like the original. Copyright of the original work: Mario Zechner, Can Bölük, Stencil Labs, Inc.
+[MIT](LICENSE), like the original. Copyright of the original work: Mario Zechner, Can Bölük, Stencil Labs, Inc. Code and data of others, with their licenses, are listed in [THIRD-PARTY.md](THIRD-PARTY.md).
