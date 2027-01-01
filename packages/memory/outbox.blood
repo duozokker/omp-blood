@@ -1,0 +1,338 @@
+/// What goes to the Hindsight server waits on disk until the server has accepted it: one file per memory in
+/// `<agent dir>/hindsight-outbox/<hash of server and bank>/`, in upstream's format, so that both programs can empty it. Files the
+/// server refuses, damaged ones and those older than a week move to `quarantine/` and stay there for a month.
+namespace omp.memory
+
+priv const WAITING_LIMIT: u64 = 1000
+priv const BATCH: u64 = 16
+priv const ONCE: omp.util.LockPatience = omp.util.LockPatience { tries: 1 }
+
+priv fn outbox_root() -> str needs { std.sys.Env } { std.path.join(omp.core.agent_dir(), "hindsight-outbox") }
+
+priv fn hash_32(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))[0..32].clone() }
+
+priv fn outbox_of(s: Server) -> str needs { std.sys.Env } {
+    std.path.join(outbox_root(), hash_32("${plain_address(s.url)}${std.text.from_scalar(0)}${s.bank}")[0..16].clone())
+}
+
+/// Scheme, host, port and path in lower case where case does not count; never a user name, a query or a default port.
+priv fn plain_address(url: str) -> str {
+    let g = groups_of(r"(?i)^(https?)://(?:[^/?#]*@)?([^/?#]*)([^?#]*)", url) ?? return url.clone()
+    let (scheme, host) = (std.text.lower(g[1]), std.text.lower(g[2]))
+    let port = if scheme == "https" { ":443" } else { ":80" }
+    if host.ends_with(port) { host = host[0..host.len() - port.len()].clone() }
+    "$scheme://$host${swap(g[3], "/+$$", "")}"
+}
+
+/// Takes the token, control characters and everything that looks like a credential out.
+priv fn cleaned(s: Server, text: str) -> str { redact(omp.util.sanitize_text(if s.token.is_empty() { text.clone() } else { text.replace(s.token, "[REDACTED]") })) }
+
+/// Keeps the items of one tool call, all or none. The same call again adds nothing.
+priv fn queue_items(s: Server, ctx: omp.core.ToolContext, call_id: str, items: Vec<std.json.Value>) needs { omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    if ctx.session_id.is_empty() || call_id.is_empty() { fail trouble("Hindsight retain requires a session and tool call id.") }
+    if items.any({ i => for_all(i) }) { check_global()? }
+    let events: Vec<(str, omp.core.Obj)> = []
+    let now = omp.session.now_iso()
+    for item in items {
+        let scope = if for_all(item) { "global" } else { "project" }
+        let context = cleaned(s, omp.core.text_at(item, "context") ?? omp.core.setting_text("hindsight.retainContext", "omp"))
+        let content = cleaned(s, omp.core.text_or(item, "content", ""))
+        let identity = omp.core.list([.Str(ctx.session_id.clone()), .Str(call_id.clone()), std.json.Value.from_u64(events.len()), .Str(scope.clone()), .Str(context.clone()), .Str(content.clone())])
+        let tags: Vec<str> = if scope == "global" { [] } else { s.tags.clone() }
+        let id = "omp-retain-${hash_32(identity.encode())}"
+        events.push((id.clone(), event_of(s, id, .None, scope, tags, now, content, context, ctx.session_id)))
+    }
+    publish(s, move events, false)?
+}
+
+/// Keeps a conversation as document `document`, in place of an older state of the same one that still waits.
+priv fn queue_transcript(s: Server, session: str, document: str, content: str, tags: Vec<str>, started: str) needs { omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    let id = "omp-retain-${hash_32(omp.core.list([.Str(session.clone()), .Str("transcript"), .Str(document.clone())]).encode())}"
+    let time = if started.trim().is_empty() { omp.session.now_iso() } else { started.trim().clone() }
+    let context = cleaned(s, omp.core.setting_text("hindsight.retainContext", "omp"))
+    let events: Vec<(str, omp.core.Obj)> = [(id.clone(), event_of(s, id, .Some(document.clone()), "project", tags, time, cleaned(s, content), context, session))]
+    publish(s, move events, true)?
+}
+
+priv fn event_of(s: Server, id: str, document: Option<str>, scope: str, tags: Vec<str>, time: str, content: str, context: str, session: str) -> omp.core.Obj {
+    let o = omp.core.Obj.new()
+    o.uint("version", 1)
+    o.text("id", id)
+    // As it is: the server must find the same document again.
+    o.text_opt("documentId", document)
+    o.text("scope", scope)
+    o.list("tags", tags.map({ t => std.json.Value.Str(cleaned(s, t)) }))
+    o.text("timestamp", time)
+    o.text("content", content)
+    o.text("context", context)
+    o.text("sessionId", cleaned(s, session))
+    o
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    std.sys.Fs.make_dir_all(folder_of(path))?
+    // Somebody else may have been faster.
+    if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) { if !std.sys.Fs.exists(path)? { fail e } }
+}
+
+priv fn publish(s: Server, move events: Vec<(str, omp.core.Obj)>, replace: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    let dir = outbox_of(s)
+    let count: Option<u64> = try {
+        private_dir(dir)?
+        .Some(omp.util.with_file_lock(std.path.join(dir, "queue"), { => write_events(dir, events, replace)? })?)
+    } catch {
+        omp.memory.Trouble { message } => fail trouble(message),
+        _ => .None,
+    }
+    if count is .None { fail trouble("Hindsight outbox write failed; memory NOT queued.") }
+}
+
+/// Runs under the queue's lock. Answers how many files are new.
+priv fn write_events(dir: str, events: Vec<(str, omp.core.Obj)>, replace: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let there = event_files(dir)?
+    let fresh: Vec<(str, omp.core.Obj)> = []
+    let added: u64 = 0
+    for (id, o) in events {
+        let known = there.any({ n => n == "$id.json" })
+        if known && !replace { continue }
+        if !known { added += 1 }
+        fresh.push((id.clone(), o.clone()))
+    }
+    if there.len() + added > WAITING_LIMIT { fail trouble("Hindsight outbox full (${there.len()} undelivered memories); memory NOT queued.") }
+    if fresh.is_empty() { return 0 }
+    let next = reserve(dir, there, fresh.map({ e => "${e.0}.json" }))?
+    let written: Vec<str> = []
+    for (id, o) in fresh {
+        let path = std.path.join(dir, "$id.json")
+        let line = o.clone()
+        line.uint("sequence", next)
+        next += 1
+        if (try omp.util.write_file_atomically(path, omp.core.Obj.encode(move line))) is .Err(e) {
+            for w in written { let _ = try std.sys.Fs.remove(w) }
+            fail e
+        }
+        if !there.any({ n => n == "$id.json" }) { written.push(path) }
+    }
+    added
+}
+
+/// The first of the numbers that order these files. The file `sequence` holds the next one and the files it has counted; an older
+/// program may have added some without a number there, so those are read.
+priv fn reserve(dir: str, there: Vec<str>, added: Vec<str>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "sequence")
+    let record = std.json.Value.parse(text_in(path) ?? "") ?? .Null
+    let next = omp.core.uint_at(record, "next") ?? 0
+    let counted = omp.core.items_at(record, "events")
+    for name in there {
+        if counted.any({ v => match v { .Str(s) => s == name, _ => false } }) { continue }
+        let v = std.json.Value.parse(text_in(std.path.join(dir, name)) ?? continue) ?? .Null
+        if omp.core.uint_at(v, "sequence") is .Some(n) { if n >= next { next = n + 1 } }
+    }
+    let names: Vec<std.json.Value> = there.map({ n => std.json.Value.Str(n.clone()) })
+    for a in added { if !there.any({ n => n == a }) { names.push(.Str(a.clone())) } }
+    let o = omp.core.Obj.new()
+    o.uint("next", next + added.len())
+    o.list("events", names)
+    omp.util.write_file_atomically(path, omp.core.Obj.encode(move o))?
+    next
+}
+
+priv fn event_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { if finds(r"^omp-retain-[a-f0-9]{32}\.json$$", e.name) { out.push(e.name.clone()) } }
+    out
+}
+
+priv fn text_in(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+/// A file that waits, as read.
+priv struct Waiting { path: str, body: str, event: std.json.Value, order: i64, since: i64 }
+
+/// What one round of sending did.
+priv struct Delivery {
+    /// Somebody else is sending or writing; the next round looks again.
+    busy: bool = false
+    delivered: u64 = 0
+    quarantined: u64 = 0
+    /// Why sending stopped, and how many files still wait then.
+    problem: str = ""
+    kept: u64 = 0
+}
+
+/// Sends what waits for this server in the order it was written, and puts what is too old aside, here and for other servers.
+priv fn deliver(s: Server) -> Delivery needs { omp.core.Settings, Desk, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let done = Delivery {}
+    let root = outbox_root()
+    if !std.sys.Fs.exists(root)? { return done }
+    let own = outbox_of(s)
+    for e in std.sys.Fs.list(root)? {
+        let dir = std.path.join(root, e.name)
+        if e.name == "." || e.name == ".." || e.name == "quarantine" { continue }
+        if match (try std.sys.Fs.stat(dir)) { .Ok(m) => m.kind != .Dir, .Err(_) => true } { continue }
+        let r = omp.util.with_file_lock(std.path.join(dir, "drain"), { => if dir == own { send_all(s, dir)? } else { Delivery { quarantined: put_aside(expired_in(dir)?)? } } }, ONCE) catch {
+            omp.util.LockBusy { .. } => Delivery { busy: dir == own },
+            e => fail e,
+        }
+        done.quarantined += r.quarantined
+        if dir == own {
+            done.busy = r.busy
+            done.delivered = r.delivered
+            done.problem = r.problem.clone()
+            done.kept = r.kept
+        }
+    }
+    let _ = try prune()
+    done
+}
+
+priv fn too_old(since: i64) -> bool needs { std.sys.Clock } { since < std.sys.Clock.wall().ns / 1000000 - 7 * DAY }
+
+priv fn expired_in(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    event_files(dir)?.map({ n => std.path.join(dir, n) }).filter({ p => match (try std.sys.Fs.stat(p)) { .Ok(m) => too_old(m.modified.ns / 1000000), .Err(_) => false } })
+}
+
+priv fn send_all(s: Server, dir: str) -> Delivery needs { omp.core.Settings, Desk, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let done = Delivery {}
+    let lost: Vec<str> = []
+    let all: Vec<Waiting> = []
+    // Only between two writers: a call that fails in the middle takes its files back, and what was sent could not be unsent.
+    let free: Option<bool> = try {
+        omp.util.with_file_lock(std.path.join(dir, "queue"), { =>
+            for name in event_files(dir)? {
+                let path = std.path.join(dir, name)
+                match read_waiting(path, name) { .Some(w) => all.push(w), .None => lost.push(path) }
+            }
+        }, ONCE)?
+        .Some(true)
+    } catch { omp.util.LockBusy { .. } => .Some(false), _ => .None }
+    if free != .Some(true) { return Delivery { busy: true } }
+    all.sort_by { a, b => if a.order != b.order { a.order.cmp(b.order) } else if a.since != b.since { a.since.cmp(b.since) } else { a.path.cmp(b.path) } }
+    done.quarantined += put_aside(lost)?
+    if all.is_empty() { return done }
+    ensure_bank(s)
+    // The server puts the tags of a request on all of its items, so every set of tags gets requests of its own.
+    let sets: Vec<str> = []
+    for w in all { push_new(mut sets, tag_set(w.event)) }
+    for set in sets {
+        let group = all.filter({ w => tag_set(w.event) == set })
+        let from: u64 = 0
+        while from < group.len() {
+            let to = if from + BATCH < group.len() { from + BATCH } else { group.len() }
+            if !send_batch(s, dir, group, from, to, mut done)? {
+                done.kept = event_files(dir)?.len()
+                return done
+            }
+            from = to
+        }
+    }
+    done
+}
+
+priv fn tag_set(event: std.json.Value) -> str {
+    let tags: Vec<str> = omp.core.items_at(event, "tags").map({ v => match v { .Str(s) => s.clone(), _ => "" } })
+    tags.sort_by { a, b => a.cmp(b) }
+    omp.core.list(tags.map({ t => std.json.Value.Str(t.clone()) })).encode()
+}
+
+priv fn read_waiting(path: str, name: str) -> Option<Waiting> needs { std.sys.Fs, std.sys.Clock } {
+    let since = (try std.sys.Fs.stat(path)).ok()?.modified.ns / 1000000
+    if too_old(since) { return .None }
+    let body = text_in(path)?
+    let v = (try std.json.Value.parse(body)).ok()?
+    let scope = omp.core.text_or(v, "scope", "")
+    let whole = omp.core.uint_at(v, "version") == .Some(1) && "${omp.core.text_or(v, "id", "")}.json" == name && (scope == "project" || scope == "global")
+        && omp.core.at(v, "tags") is .Some(.List { .. }) && !omp.core.items_at(v, "tags").any({ t => !(t is .Str(_)) }) && time_of(omp.core.text_or(v, "timestamp", "")) is .Some(_)
+        && omp.core.text_at(v, "content") is .Some(_) && omp.core.text_at(v, "context") is .Some(_) && omp.core.text_at(v, "sessionId") is .Some(_)
+    if !whole { return .None }
+    // Files of older programs have no number and go first.
+    let order = match omp.core.uint_at(v, "sequence") { .Some(n) => n.to_i64(), .None => -1 }
+    .Some(Waiting { path: path.clone(), body, event: v, order, since })
+}
+
+priv fn holds(w: Waiting) -> bool needs { std.sys.Fs } { text_in(w.path) == .Some(w.body.clone()) }
+
+/// Sends `group[from..to]`. `false` when the server could not take them now and the rest should wait.
+priv fn send_batch(s: Server, dir: str, group: Vec<Waiting>, from: u64, to: u64, mut done: Delivery) -> bool needs { omp.core.Settings, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let batch: Vec<Waiting> = []
+    // A newer state of a conversation may have taken the place of the one that was read.
+    for i in from..to { if holds(group[i]) { batch.push(group[i].clone()) } }
+    if batch.is_empty() { return true }
+    let b = omp.core.Obj.new()
+    b.list("items", batch.map({ w => as_item(w.event) }))
+    b.flag("async", true)
+    match (try ask_server(s, .Post, "/memories", "retainBatch", .Some(b.done()), omp.core.setting_uint("hindsight.retainTimeoutMs", 60000))) {
+        .Ok(answer) => {
+            note_operations(dir, answer)
+            for w in batch { if holds(w) { let _ = try std.sys.Fs.remove(w.path) } }
+            done.delivered += batch.len()
+            true
+        },
+        .Err(e) => {
+            if e.status != 400 && e.status != 413 && e.status != 422 { done.problem = e.message.clone(); return false }
+            if batch.len() == 1 { done.quarantined += put_aside([batch[0].path.clone()])?; return true }
+            // One bad item fails all of them; alone each shows whether it is the one.
+            for i in from..to { if !send_batch(s, dir, group, i, i + 1, mut done)? { return false } }
+            true
+        },
+    }
+}
+
+priv fn as_item(e: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let o = omp.core.Obj.new()
+    let at = omp.session.millis_of(omp.core.text_or(e, "timestamp", ""))
+    o.text("content", omp.core.text_or(e, "content", ""))
+    o.text("timestamp", local_time(at, offset_at(at)))
+    o.text("context", omp.core.text_or(e, "context", ""))
+    let m = omp.core.Obj.new()
+    m.text("session_id", omp.core.text_or(e, "sessionId", ""))
+    o.put("metadata", m.done())
+    o.text("document_id", omp.core.text_at(e, "documentId") ?? omp.core.text_or(e, "id", ""))
+    if !omp.core.items_at(e, "tags").is_empty() { o.list("tags", omp.core.items_at(e, "tags")) }
+    o.text("update_mode", "replace")
+    o.done()
+}
+
+/// `2026-04-01T14:00:00+02:00`, with milliseconds only when there are some. `offset` in seconds.
+priv fn local_time(ms: i64, offset: i64) -> str {
+    let plain = omp.session.iso(std.time.Timestamp { ns: (ms + offset * 1000) * 1000000 })
+    let part = plain[19..plain.len() - 1].clone()
+    let n = offset.unsigned_abs().to_i64() / 60
+    "${plain[0..19]}${if part == ".000" { "" } else { part }}${if offset < 0 { "-" } else { "+" }}${two_digits(n / 60)}:${two_digits(n % 60)}"
+}
+
+/// Seconds east of Greenwich at that moment, by `TZ` or the machine's zone.
+priv fn offset_at(ms: i64) -> i64 needs { std.sys.Fs, std.sys.Env } {
+    let name = std.sys.Env.var("TZ") ?? ""
+    if name.starts_with(":") { name = name[1..name.len()].clone() }
+    let zone = if name.is_empty() || name.starts_with("/") {
+        time.TimeZone.parse(std.sys.Fs.read(if name.is_empty() { "/etc/localtime" } else { name }) ?? []) ?? time.TimeZone.utc()
+    } else { time.load_system(name) ?? time.TimeZone.utc() }
+    zone.offset_at(ms / 1000).offset_secs.to_i64()
+}
+
+/// Moves files to `quarantine/`, where their month starts now.
+priv fn put_aside(files: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    if files.is_empty() { return 0 }
+    let dir = std.path.join(outbox_root(), "quarantine")
+    private_dir(dir)?
+    let now = std.sys.FileTime.At { value: std.sys.Clock.wall() }
+    for f in files {
+        let to = std.path.join(dir, std.path.file_name(f) ?? continue)
+        std.sys.Fs.rename(f, to)?
+        std.sys.Fs.set_times(to, now, now)?
+    }
+    files.len()
+}
+
+priv fn prune() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.path.join(outbox_root(), "quarantine")
+    if !std.sys.Fs.exists(dir)? { return }
+    for name in event_files(dir)? {
+        let path = std.path.join(dir, name)
+        if std.sys.Fs.stat(path)?.modified.ns / 1000000 < std.sys.Clock.wall().ns / 1000000 - 30 * DAY { std.sys.Fs.remove(path)? }
+    }
+}
