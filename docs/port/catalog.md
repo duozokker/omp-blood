@@ -113,7 +113,7 @@ Paths are below upstream `packages/catalog/src`.
 
 ### Path scoping and context promotion
 
-- [ ] CAT-051 (P2) Entries of `enabledModels` and `disabledProviders` may be scoped by `path`, `paths`, `pathPrefix` or `pathPrefixes` (with `models` / `providers`); plain strings apply everywhere, scoped ones only at or under that directory. packages/coding-agent/src/config/settings.ts:666
+- [x] CAT-051 (P2) Entries of `enabledModels` and `disabledProviders` may be scoped by `path`, `paths`, `pathPrefix` or `pathPrefixes` (with `models` / `providers`); plain strings apply everywhere, scoped ones only at or under that directory. packages/coding-agent/src/config/settings.ts:666
 - [ ] CAT-052 (P2) Context promotion switches only to the model's `contextPromotionTarget` (`provider/id`, or an id on the same provider) when it is available, different and has a strictly larger known window; the switch is temporary (`model_change`, role "fallback"). packages/coding-agent/src/session/role-models.ts:61
 
 ### Launch flags, slash commands and cycling
@@ -136,7 +136,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-068 (P2) `/fast [on|off]` and `/ultrafast` toggle the active family's service tier with `<Tier> mode enabled.`/`disabled.`, `<Tier> is unavailable for <model>.` (+ ` Use /fast on.` / ` Fast is already on.`), or `Ultrafast is unavailable on <id>; fell back to Fast.`; `/fast ultra` means ultrafast. packages/coding-agent/src/slash-commands/builtin-modes.ts:199
 - [ ] CAT-069 (P2) Service tier values per family: OpenAI `none auto default flex scale priority ultrafast`, Anthropic `none priority`, Google `none flex priority`, Devin `none priority`; `--service-tier` overrides the OpenAI tier; subagent values add `inherit` and broadcast `priority`/`flex` only to families that realize them. packages/coding-agent/src/config/service-tier.ts:23
 - [x] CAT-070 (P3) Fireworks and fireworks-nexus priority comes only from the Fireworks Tier setting, never for `-fast` ids. packages/coding-agent/src/session/model-controls.ts:118
-- [ ] CAT-071 (P3) An invalid `task.agentServiceTierOverrides` shape or value errors naming the expected values. packages/coding-agent/src/config/service-tier.ts:103
+- [x] CAT-071 (P3) An invalid `task.agentServiceTierOverrides` shape or value errors naming the expected values. packages/coding-agent/src/config/service-tier.ts:103
 
 ### Thinking level policy
 
@@ -154,9 +154,9 @@ Paths are below upstream `packages/catalog/src`.
 - [ ] CAT-080 (P2) Preset shape `modelPresets.<name>: {modelRoles:{role: selector|null}, defaultThinkingLevel?}`; names match `^[a-zA-Z][\w-]*$` else `Invalid preset name "<n>": use a letter, then letters, digits, - or _`; the highest config layer owning a name wins whole. packages/coding-agent/src/config/model-presets.ts:40
 - [ ] CAT-081 (P2) Save writes only that entry to global config (`Saved model preset "<n>"`, or a shadowed warning naming the layer); a session on a preset saves preset roles plus its own edits, `null` for cleared roles. packages/coding-agent/src/config/model-presets.ts:230
 - [ ] CAT-082 (P2) Switching checks the preset's default model first (nothing changes if unavailable: `Preset "<n>" not applied: <reason>`), clears `--model`/`--smol` overrides and session edits, sets `modelPreset` (unless session storage), switches model and level. packages/coding-agent/src/config/model-presets.ts:380
-- [ ] CAT-083 (P2) Result texts: `Switched to preset "<n>" (<p>/<id> · <level>)`, `Preset not found: <n>`, `Preset "<n>" is malformed: <reason>`, and the `clear` variants. packages/coding-agent/src/config/model-presets.ts:440
+- [x] CAT-083 (P2) Result texts: `Switched to preset "<n>" (<p>/<id> · <level>)`, `Preset not found: <n>`, `Preset "<n>" is malformed: <reason>`, and the `clear` variants. packages/coding-agent/src/config/model-presets.ts:440
 - [ ] CAT-084 (P2) `modelPreset` names the preset new sessions start on; the session file records `{preset?, roles?, defaultThinkingLevel?}` and resume restores it; edits stay session-local until saved, with the unsaved-edits warning on resume/fork/rewind. packages/coding-agent/src/config/model-presets.ts:100
-- [ ] CAT-085 (P2) Delete removes the global entry and clears `modelPreset` if it named it; a preset defined by project/overlay is reported as such. packages/coding-agent/src/config/model-presets.ts:290
+- [x] CAT-085 (P2) Delete removes the global entry and clears `modelPreset` if it named it; a preset defined by project/overlay is reported as such. packages/coding-agent/src/config/model-presets.ts:290
 
 ### `omp models`
 
@@ -179,7 +179,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-099 (P1) `api` is one of the listed wire apis (openai-completions, openai-responses, openai-codex-responses, azure-openai-responses, anthropic-messages, bedrock-converse-stream, google-generative-ai, google-vertex, the decisions/systemone/typesafe set); models may also name a runner api except web-search. packages/coding-agent/src/config/models-config-schema-bundle.ts:165
 - [x] CAT-100 (P1) Invalid entries are dropped individually (model, override, a provider's models, or the provider) with one message each plus ` The model was skipped.`/`override`/`provider entry`/`declared models`; everything else loads. packages/coding-agent/src/config/models-config.ts:388
 - [x] CAT-101 (P1) `discovery.type` is ollama|llama.cpp|lm-studio|openai-models-list|proxy|litellm|openrouter|apple-foundation-models, with `timeoutMs` > 0; `injectV1` only for openai-models-list, `advertisedReasoning` only for openai-models-list/lm-studio/proxy; non-proxy discovery needs `api` or `type`. packages/coding-agent/src/config/models-config-schema-bundle.ts:400
-- [ ] CAT-102 (P1) `apiKey` and header values: `!cmd` runs `/bin/sh -c` (10 s timeout, stdout trimmed, success cached, failure retried after 30 s, concurrent calls share one run); otherwise an env var of that exact name if non-empty, else the literal. packages/coding-agent/src/config/resolve-config-value.ts:55
+- [x] CAT-102 (P1) `apiKey` and header values: `!cmd` runs `/bin/sh -c` (10 s timeout, stdout trimmed, success cached, failure retried after 30 s, concurrent calls share one run); otherwise an env var of that exact name if non-empty, else the literal. packages/coding-agent/src/config/resolve-config-value.ts:55
 - [x] CAT-103 (P2) Schema or YAML errors fail the whole file with `Failed to load config file models, <Schema|stage> error: <path: problem>` (multiple as a `  - ` list); built-in models still work. packages/coding-agent/src/config/config-file.ts:75
 - [x] CAT-104 (P2) Unsupported `input` modalities are removed with a warning (key dropped if empty). packages/coding-agent/src/config/models-config.ts:65
 - [x] CAT-105 (P2) Unknown `type`/`compat.reasoningDisableMode` values map to the closest known (warning `… is not a known value — using "x"`) or are ignored with the allowed list. packages/coding-agent/src/config/models-config.ts:93
@@ -218,7 +218,7 @@ Paths are below upstream `packages/catalog/src`.
 
 - [x] CAT-133 (P1) Model lists default to chat models; other kinds (image, tts, stt, embedding, rerank, video, …) are listed only when that kind or "all" is asked for. packages/coding-agent/src/config/model-registry.ts:5357
 - [x] CAT-134 (P1) A model is "available" only if its provider is not disabled and is keyless, or has a key source, or keys say it is keyless; this check never runs a key command or an OAuth refresh. packages/coding-agent/src/config/model-registry.ts:5691
-- [ ] CAT-135 (P1) Ambient environment auth counts: env-var key aliases are honoured (xai-oauth may borrow XAI_API_KEY) and keyless markers count as configured. packages/coding-agent/src/config/model-registry.ts:5717
+- [x] CAT-135 (P1) Ambient environment auth counts: env-var key aliases are honoured (xai-oauth may borrow XAI_API_KEY) and keyless markers count as configured. packages/coding-agent/src/config/model-registry.ts:5717
 - [x] CAT-136 (P1) A disabled provider yields no API key and `find(provider, id)` returns nothing for it. packages/coding-agent/src/config/model-registry.ts:5838
 - [x] CAT-137 (P1) A keyless provider without a key source gets the sentinel key "N/A"; keyless login placeholders such as `lm-studio-local` are never sent as a bearer token. packages/coding-agent/src/config/model-provider-discovery.ts:45
 - [ ] CAT-138 (P2) "Concrete auth" excludes the ambient Bedrock and Vertex sentinel values and borrowed env aliases. packages/coding-agent/src/config/model-registry.ts:5736
@@ -292,7 +292,7 @@ Paths are below upstream `packages/catalog/src`.
 - [ ] CAT-194 (P2) Cache rows are keyed by provider and build policy (app version, builder version, compiled rules hash); at most 3 policies per provider are kept, so different versions do not evict each other. packages/catalog/src/model-cache.ts:114
 - [ ] CAT-195 (P2) Rows older than schema 11 (which could hold credential headers) are deleted with secure_delete on. packages/catalog/src/model-cache.ts:822
 - [ ] CAT-196 (P2) A busy, corrupt or unreadable cache database never breaks startup; the bundled list is used (a corrupt database is recovered). packages/catalog/src/model-cache.ts:470
-- [ ] CAT-197 (P3) Providers with keep-bundled-names keep the bundled display name after discovery. packages/catalog/src/model-manager.ts:108
+- [x] CAT-197 (P3) Providers with keep-bundled-names keep the bundled display name after discovery. packages/catalog/src/model-manager.ts:108
 - [ ] CAT-198 (P3) A large refresh yields to the event loop after about 8 ms of work so the UI stays responsive. packages/catalog/src/model-cache.ts:170
 
 ### Pricing
@@ -302,7 +302,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-201 (P1) Pricing status is "fixed" when any rate is non-zero, else the row's free, included, variable or unknown; a missing price is never shown as free. packages/catalog/src/models.ts:140
 - [x] CAT-202 (P2) With a TTL breakdown, 5-minute cache writes bill at the cacheWrite rate, 1-hour writes at twice the input rate and any unattributed remainder at the cacheWrite rate. packages/catalog/src/models.ts:276
 - [x] CAT-203 (P2) A time-based schedule bills off-peak (outside the UTC weekday/minute windows) at offPeakMultiplier; dated effectiveRates select the latest card at the request time. packages/catalog/src/models.ts:180
-- [x] CAT-204 (P2) Whether a row is peak or off-peak and the next transition within a week can be queried for display. packages/catalog/src/models.ts:203
+- [x] CAT-204 (P2) Whether a row is peak or off-peak and the next transition within a week can be queried for display. packages/catalog/src/models.ts:203 — built and tested in catalog, nothing calls it yet.
 - [x] CAT-205 (P2) Rule corrections apply to every upstream row: cost-patch overwrites, cost-fallback only fills an all-zero price, long-context tiers may be multipliers of the corrected base, cache-read-at-input-rate and cache-write-rate derive rates. packages/catalog/src/build.ts:178
 - [x] CAT-206 (P2) Rule limits apply likewise: limits-patch, max-tokens fallback and ceiling, context-window floor, input modalities. packages/catalog/src/build.ts:323
 - [ ] CAT-207 (P3) Invalid schedules are rejected with `Invalid time-based-cost …` errors (duplicate effective-from, bad weekdays, negative rates). packages/catalog/src/pricing.ts:55
@@ -369,11 +369,11 @@ Paths are below upstream `packages/catalog/src`.
 - [ ] CAT-259 (P2) kiro: management API with 10 s limit, per account; accounts tagged on rows; an undecodable credential keeps the last cache. packages/catalog/src/provider-models/special.ts:521
 - [ ] CAT-260 (P2) pi-native gateway providers: GET <base>/v1/pi/models with Bearer; 404 means no list; other errors read `auth-gateway answered <status> for <url>`; only rows of that provider are accepted; authoritative. packages/catalog/src/discovery/pi-native.ts:125
 - [ ] CAT-261 (P2) stencil: models from its own catalog service with account-aware pricing. packages/catalog/src/provider-models/stencil.ts:204
-- [ ] CAT-262 (P2) A reasoning model without a known ladder takes the published one from the shared catalog (same host first, then an unambiguous same-id entry). packages/catalog/src/provider-models/openai-compat.ts:373
+- [x] CAT-262 (P2) A reasoning model without a known ladder takes the published one from the shared catalog (same host first, then an unambiguous same-id entry). packages/catalog/src/provider-models/openai-compat.ts:373
 - [ ] CAT-263 (P2) Discovery caches are separate per credential or endpoint where rosters differ (Copilot, Cursor, OpenRouter, LiteLLM, Kiro, OpenCode, Kimi and others), per base URL for Ollama and Codex, and per client version for Codex; secrets enter the key only as hashes. packages/catalog/src/provider-models/cache-provider-id.ts:184
 - [x] CAT-264 (P2) Base URL defaults for discovery honour LITELLM_BASE_URL (http://localhost:4000/v1), OTARI_BASE_URL, BIFROST_BASE_URL (http://localhost:8080/v1), MODAL_BASE_URL; ollama 11434 and vllm 8000 are local. packages/catalog/src/provider-models/cache-provider-id.ts:118
 - [ ] CAT-265 (P2) Bedrock discovery (only with AWS auth) unions on-demand foundation models and system inference profiles that stream text only, non-legacy, minus excluded ids, borrowing limits and prices from bundled rows. packages/catalog/src/provider-models/amazon-bedrock.ts:199
-- [ ] CAT-266 (P2) When a bare id exists on several providers, the default provider order is openai-codex, anthropic, openai, google, google-vertex, …, openrouter, …, github-copilot, with modelProviderOrder placed first. packages/catalog/src/identity/priority.ts:1
+- [x] CAT-266 (P2) When a bare id exists on several providers, the default provider order is openai-codex, anthropic, openai, google, google-vertex, …, openrouter, …, github-copilot, with modelProviderOrder placed first. packages/catalog/src/identity/priority.ts:1
 - [ ] CAT-267 (P3) google-vertex has no discovery; cached gemini-3.7/3.8-flash rows are dropped when the bundled data changes. packages/catalog/src/provider-models/google.ts:44
 - [x] CAT-268 (P3) venice: api.venice.ai/api/v1 list. packages/catalog/src/provider-models/openai-compat.ts:3272
 - [x] CAT-269 (P3) baseten: inference.baseten.co/v1; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3294
@@ -428,8 +428,8 @@ Paths are below upstream `packages/catalog/src`.
 ### Runtime rules, endpoint detection and probes
 
 - [x] CAT-317 (P1) Rules, not code, exclude undrivable model ids and discovery modes per provider and drop retired providers. packages/catalog/src/compat/behavior.ts:144
-- [ ] CAT-318 (P2) Rules choose the api per model on multi-protocol hosts and default context and output limits where the host reports none. packages/catalog/src/compat/behavior.ts:99
-- [ ] CAT-319 (P2) Each role has a rule-owned default model chain used when the role is unconfigured. packages/catalog/src/compat/behavior.ts:198
+- [x] CAT-318 (P2) Rules choose the api per model on multi-protocol hosts and default context and output limits where the host reports none. packages/catalog/src/compat/behavior.ts:99
+- [x] CAT-319 (P2) Each role has a rule-owned default model chain used when the role is unconfigured. packages/catalog/src/compat/behavior.ts:198
 - [ ] CAT-320 (P2) Rules supply quota tier and its labels, plan requirements, pricing peers and the retry-reset timezone per provider. packages/catalog/src/compat/behavior.ts:48
 - [ ] CAT-321 (P2) Endpoint type (gateway kind) of a configured or extension provider is probed from /models and a few root URLs with a 3 s limit each, cached in models.db per provider and base URL, never for disabled providers, and applied to its models. packages/coding-agent/src/config/model-registry.ts:1349
 - [x] CAT-322 (P2) Each model gets a tokenizer by id and provider for token counting, unless its spec names one. packages/catalog/src/model-tokenizer.ts:89

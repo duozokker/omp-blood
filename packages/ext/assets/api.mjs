@@ -1,4 +1,5 @@
 // What an extension gets: `pi` (upstream's ExtensionAPI) and `ctx` (ExtensionContext, ExtensionCommandContext).
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import * as path from "node:path";
 import { createRunning } from "./running.mjs";
@@ -279,7 +280,12 @@ export function createContext({ signal, budget, agent, context, nativeTool } = {
 		shutdown: () => tell("act", { what: "shutdown" }),
 		compact,
 		getSystemPrompt: () => facts.systemPrompt ?? [],
-		getContextUsage: () => facts.contextUsage,
+		getContextUsage: () => {
+			if (facts.liveContext) {
+				try { return askNow("contextUsage"); } catch { /* The session may be closing. */ }
+			}
+			return facts.contextUsage;
+		},
 		getContextBreakdown: async () => ask("contextBreakdown"),
 		getApprovalMode: () => facts.approvalMode,
 		getAsyncJobSnapshot: () => askNow("jobs") ?? null,
@@ -478,6 +484,42 @@ export function createApi(extension) {
 	};
 }
 
+// The callbacks stay with their module, only a handle crosses the host boundary.
+const staging = new AsyncLocalStorage();
+const proposals = new Map();
+let serial = 0;
+
+export async function runStaged(session, execute) {
+	const slot = {};
+	const result = await staging.run(slot, execute);
+	if (!slot.action) return { result };
+	const id = `custom:${++serial}`;
+	const source = slot.action.sourceToolName ?? "custom_tool";
+	proposals.set(session, { id, source, action: slot.action });
+	return { result, pending: { id, source } };
+}
+
+export async function settleStaged({ session, pendingId, name, params }) {
+	const staged = proposals.get(session);
+	if (!staged || staged.id !== pendingId) throw new Error("No pending action remains.");
+	proposals.delete(session);
+	const reason = params.reason.trim();
+	const action = name === "resolve" ? "apply" : "discard";
+	const { label } = staged.action;
+	const details = { action, reason, sourceToolName: staged.source, label };
+	let result;
+	try {
+		result = action === "apply" ? await staged.action.apply(reason) : await staged.action.reject?.(reason);
+	} catch (error) {
+		if (action !== "apply") throw error;
+		if (!proposals.has(session)) proposals.set(session, staged);
+		return { retry: true, result: { isError: true, content: [{ type: "text", text: `Apply failed: ${textOf(error)}` }] } };
+	}
+	if (result == null) return { result: { content: [{ type: "text", text: `Discarded: ${label}. Reason: ${reason}` }], details } };
+	if (result.details != null) details.sourceResultDetails = result.details;
+	return { result: { ...result, details } };
+}
+
 /** The `pi` of custom tools and of commands in code. */
 export const createToolApi = () => ({
 	cwd: facts.cwd,
@@ -489,8 +531,10 @@ export const createToolApi = () => ({
 	arktype: arktype.type,
 	zod,
 	pi: sdk,
-	pushPendingAction: () => {
-		throw new Error("Pending action store unavailable for custom tools in this runtime.");
+	pushPendingAction: action => {
+		const slot = staging.getStore();
+		if (!slot) throw new Error("Pending action store unavailable for custom tools in this runtime.");
+		slot.action = action;
 	},
 });
 

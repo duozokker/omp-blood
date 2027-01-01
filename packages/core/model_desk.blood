@@ -1,0 +1,94 @@
+/// The model requests of a session over a desk (see desk.blood). Every event goes to the asker and waits for the word whether to go on,
+/// so that a stop takes effect at the same event as without the desk.
+namespace omp.core
+
+pub enum LlmAsk {
+    Prepare { messages: Vec<Message> },
+    Late { model: Model },
+    Stream { req: ModelRequest },
+}
+
+pub enum LlmSaid {
+    Messages(Vec<Message>),
+    Event(StreamEvent),
+    End(Reply),
+}
+
+pub linear struct LlmOrder {
+    priv ask: LlmAsk
+    priv to: std.sync.Sink<LlmSaid>
+    priv asker: std.sync.Receiver<LlmSaid>
+    /// Whether the stream goes on, once for each event.
+    priv goes_on: std.sync.Receiver<bool>
+}
+
+priv fn put_away_request(move order: LlmOrder) {
+    let LlmOrder { ask, to, asker, goes_on } = move order
+    std.sync.Receiver.release(move asker)
+    std.sync.Receiver.release(move goes_on)
+    std.sync.Sink.release(move to)
+}
+
+pub fn clear_llm_desk(move desk: std.sync.Channel<LlmOrder>) { std.sync.Channel.close_drain(move desk) { move order => put_away_request(move order) } }
+
+/// `.None` when nobody answers there any more, or the asker's own work was cancelled.
+priv fn ask_llm(desk: std.sync.Channel<LlmOrder>, ask: LlmAsk, on: StreamEvent -> bool) -> Option<LlmSaid> {
+    let reply = std.sync.Channel.new<LlmSaid>(1)
+    defer std.sync.Channel.release(move reply)
+    defer std.sync.Channel.close(reply)
+    let words = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move words)
+    defer std.sync.Channel.close(words)
+    let order = LlmOrder {
+        ask: ask.clone(), to: std.sync.Channel.sink(reply), asker: std.sync.Channel.with_receiver(reply) { r => r.share() }, goes_on: std.sync.Channel.with_receiver(words) { r => r.share() }
+    }
+    match desk.send(move order) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => { put_away_request(move item); return .None },
+    }
+    loop {
+        match try reply.recv() {
+            .Ok(.Event(e)) => { let _ = words.send(on(e)) },
+            .Ok(said) => return .Some(said.clone()),
+            .Err(_) => return .None,
+        }
+    }
+}
+
+pub layer Llm.AtDesk(desk: std.sync.Channel<LlmOrder>): Llm {
+    fn prepare(messages: Vec<Message>) -> Vec<Message> { match ask_llm(desk, .Prepare { messages: messages.clone() }, { _ => false }) { .Some(.Messages(all)) => all.clone(), _ => messages.clone() } }
+    fn late(model: Model) -> Vec<Message> { match ask_llm(desk, .Late { model: model.clone() }, { _ => false }) { .Some(.Messages(all)) => all.clone(), _ => [] } }
+    fn stream(req: ModelRequest, on: StreamEvent -> bool) -> Reply {
+        match ask_llm(desk, .Stream { req: req.clone() }, on) {
+            .Some(.End(r)) => r.clone(),
+            _ => Reply { message: failed(req.model, "Request was aborted"), failure: .Some(Failure { kind: .Aborted, final: true }) },
+        }
+    }
+}
+
+/// Sends the requests that are laid on the desk, until it is closed.
+pub fn attend_requests(desk: std.sync.Channel<LlmOrder>) needs { Llm, std.tasks.Tasks } {
+    keep_desk({ taken => take_request(desk, taken, { ask, on => match ask {
+        .Prepare { messages } => .Messages(Llm.prepare(messages)),
+        .Late { model } => .Messages(Llm.late(model)),
+        .Stream { req } => .End(Llm.stream(req, on)),
+    } }) })
+}
+
+priv fn take_request(desk: std.sync.Channel<LlmOrder>, taken: std.sync.Channel<bool>, answer: |LlmAsk, StreamEvent -> bool| -> LlmSaid) needs { std.tasks.Tasks } {
+    let order = desk.recv() catch { _ => { let _ = taken.send(false); return } }
+    let _ = taken.send(true)
+    let LlmOrder { ask, to, asker, goes_on } = move order
+    scope {
+        let work = fork { let _ = to.send(answer(ask, { e =>
+            if to.send(LlmSaid.Event(e.clone())) is .Err(_) { false } else { goes_on.recv() ?? false }
+        })) }
+        while !work.is_finished() && !asker.is_closed() {
+            if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { break }
+        }
+        if asker.is_closed() { work.cancel() } else { work.join_ok() }
+    }
+    std.sync.Receiver.release(move asker)
+    std.sync.Receiver.release(move goes_on)
+    std.sync.Sink.release(move to)
+}
