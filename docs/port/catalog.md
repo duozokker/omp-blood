@@ -168,7 +168,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-091 (P2) `find` without pattern: ``omp models find` requires a search substring, e.g. `omp models find minimax``` on stderr, exit 1. packages/coding-agent/src/cli/models-cli.ts:295
 - [x] CAT-092 (P2) `--json` prints `{"models":[{provider,kind,id,selector,name,contextWindow,maxTokens,reasoning,thinking,input,cost,pricingStatus,compat}]}`; `compat.extraBody` values (also under `whenThinking`) are `[redacted]`; current time-band prices. packages/coding-agent/src/cli/models-cli.ts:69
 - [ ] CAT-093 (P2) Listing warns on stderr for extension load errors, config warnings and `Warning: <provider> model discovery failed (<status>): <error>`; models.yml errors print `Warning: models.yml validation failed — custom providers disabled` (or `— the entries named below were skipped`) with the message. packages/coding-agent/src/cli/models-cli.ts:151
-- [ ] CAT-094 (P2) Extensions (`-e`, `extensions` setting) register providers before listing and their catalogs are discovered. packages/coding-agent/src/cli/models-cli.ts:240
+- [x] CAT-094 (P2) Extensions (`-e`, `extensions` setting) register providers before listing and their catalogs are discovered. packages/coding-agent/src/cli/models-cli.ts:240
 
 ### models.yml loading and validation
 
@@ -254,8 +254,8 @@ Paths are below upstream `packages/catalog/src`.
 
 - [x] CAT-163 (P1) Startup serves bundled and cached rows at once and refreshes discovery in the background after the first frame; callers can await that refresh. packages/coding-agent/src/config/model-registry.ts:1555
 - [x] CAT-164 (P1) Refresh strategies are online, online-if-uncached and offline; the registry's standard cache TTL is 24 h. packages/coding-agent/src/config/model-registry.ts:478
-- [ ] CAT-165 (P2) Extension-provider discovery results are reused for 2 h; failed or partial ones are retried after 5 min. packages/catalog/src/model-manager.ts:33
-- [ ] CAT-166 (P2) An extension's discovery is cut off after 15 s with `model discovery timed out after <n>ms`. packages/coding-agent/src/config/model-registry.ts:221
+- [x] CAT-165 (P2) Extension-provider discovery results are reused for 2 h; failed or partial ones are retried after 5 min. packages/catalog/src/model-manager.ts:33
+- [x] CAT-166 (P2) An extension's discovery is cut off after 15 s with `model discovery timed out after <n>ms`. packages/coding-agent/src/config/model-registry.ts:221
 - [ ] CAT-167 (P2) Opening a model view re-reads models.yml when its mtime changed, re-discovers after the TTL, and revalidates signed-in lists older than 5 min or failed, at most once per 60 s per provider; it never goes online if the session never did. packages/coding-agent/src/config/model-registry.ts:1643
 - [x] CAT-168 (P2) A cache written before the last models.yml change forces an online fetch. packages/coding-agent/src/config/model-registry.ts:4010
 - [ ] CAT-169 (P2) Discovery state per provider is one of idle, ok, empty, cached, unavailable, unauthenticated, with optional, stale, fetchedAt, source, models and error. packages/coding-agent/src/config/model-provider-discovery.ts:83
@@ -268,11 +268,11 @@ Paths are below upstream `packages/catalog/src`.
 ### Extension-registered providers
 
 - [ ] CAT-175 (P2) registerProvider with models replaces that provider's models; with only baseUrl or headers it overrides them. packages/coding-agent/src/config/model-registry.ts:6213
-- [ ] CAT-176 (P2) Defining models without credentials fails with `"apiKey" or "oauth" is required when defining models.` packages/coding-agent/src/config/model-registry.ts:6213
+- [x] CAT-176 (P2) Defining models without credentials fails with `"apiKey" or "oauth" is required when defining models.` packages/coding-agent/src/config/model-registry.ts:6213
 - [ ] CAT-177 (P2) An extension may add an OAuth login (with a modifyModels transform over the whole catalog), fetchDynamicModels, usage, credentials, streaming, image generation, model discovery and web search; its apiKey does not hide the OAuth login. packages/coding-agent/src/config/model-registry.ts:6213
 - [ ] CAT-178 (P2) Unregistering or reloading an extension restores the static models it had replaced. packages/coding-agent/src/config/model-registry.ts:6148
-- [ ] CAT-179 (P3) Registering streamSimple without api fails with `Provider <p>: "api" is required when registering streamSimple.` packages/coding-agent/src/config/model-registry.ts:6213
-- [ ] CAT-180 (P3) Unknown rule directives fail a registration; unknown ones in optionalRules are skipped. packages/coding-agent/src/config/model-registry.ts:6843
+- [x] CAT-179 (P3) Registering streamSimple without api fails with `Provider <p>: "api" is required when registering streamSimple.` packages/coding-agent/src/config/model-registry.ts:6213
+- [x] CAT-180 (P3) Unknown rule directives fail a registration; unknown ones in optionalRules are skipped. packages/coding-agent/src/config/model-registry.ts:6843
 
 ### Bundled catalog, merge and cache
 
