@@ -63,9 +63,32 @@ For everything that is not an unreaped child, the start time kept in omp's own s
 No record, no start time or a different one means no signal and a clear message. Ids 0, 1, the own process and its ancestors are refused, and a group is
 signalled only when its id is that proven process itself. Everywhere else the rule stays: signal only a process this code started and has not reaped.
 
-`o2ctl services add` takes any process of the user, as upstream does, except 0, omp itself and those above it. `list`, `status`, `logs` and `detach` work for all of
-them. `stop`, `proc://<name>/kill` and the end of the session signal only what this session's shell started, jobs and what they started included, after comparing
-the start time. For the others `stop` answers "not ported yet: stopping a process omp did not start", and they go on when the session ends.
+`o2ctl services add` is the model's word, not the user's, so it gives less. It takes any process of the user, as upstream does, except 0, 1, omp itself and those above it.
+What this session's shell started, jobs and what they started included, is then a service like any other. For the rest `list`, `status`, `logs` and `detach` work, while
+`stop`, `proc://<name>/kill`, `proc://<name>/mode` with `session` and a new service of the same name answer "not ported yet: stopping a process omp did not start". Such a
+process is held as `persist`, so it goes on when the session ends; the user ends it with `omp ps stop`.
+
+## Units of the daemon, for other packages
+
+One daemon per user hosts what several sessions share. `packages/daemon` knows nothing of its guests; there are two ways in.
+
+**A program that needs only starting, holding and ending** (a server, a browser) is a unit of kind `proc` and needs no change in `packages/daemon`:
+
+1. `Client.reach(Place.here(), caller)` connects and starts the daemon when none runs; `Client.probe` only looks. `app/` gives the caller (`daemon_caller()`),
+   because only the program knows its own build. A package that must not know the daemon asks through a service of its own, as
+   `omp.shell.Shells.daemon` does, and `app/services.blood` answers it.
+2. `c.open(Order { scope, key, program, policy, owner })` finds the unit that runs under this scope and key or starts it. Two callers with the same order get the same
+   unit. `waits` answers when it is ready.
+3. The lease of an open ends with the connection, so a holder keeps its `Client`. A connection that broke is opened again with the same order, and the answer
+   counts only when it names the same unit id. What lives on without holders says so in its policy (`hold: persist` or `detached`).
+4. `c.ask("subscribe", …)` with owners, then `c.take_events()`, tells how units ended. Events stay with the daemon until they are acknowledged.
+
+**Something that speaks with its clients itself** is a kind: one file in `packages/daemon` and one line in each `match` of `kinds.blood` (`disasm.blood` is the
+example). Clients reach it with `c.into_tunnel(kind, key)` for a raw line or `c.call(module, method, params, unit)` for one answer, and it keeps its files in
+`Place.module(kind)`. Its functions run in the daemon's loop and must not wait. What the kind needs from outside `packages/daemon`, like the worker programs of the
+disassemblers, comes in as a parameter of `run_daemon`.
+
+Nobody but the daemon signals a unit; clients ask it with `stop` and `send`, and the rules of the section above hold there.
 
 ## Ctrl+Z
 

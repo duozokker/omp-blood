@@ -32,7 +32,7 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - WebSocket: `needs { omp.net.Sockets }` (`packages/net`): `open`, `next(mut c, wait_ms)`, `send`, `close`. The app answers
   it with `Sockets.Live` over AWS-LC, tests with `Sockets.Live` over `tls.Unaudited`. Set `local: true` only for a server the user configured.
 - Keep to three `fork`s in one function. With a fourth, `bl check` and the package's tests pass and the build of the program
-  stops with "UseUninit: reading from an uninitialized or already-moved slot". Give one task two jobs, or split the function.
+  stops with "UseUninit: reading from an uninitialized or already-moved slot". Give one task two jobs, or split the function. The same words come for `f(g(x, f))` with a closure `f`: keep what `g` gives in a `let` first.
   It also comes from a `loop` that overwrites a captured argument and calls a function with a closure and services (`llm/wire/google.blood`):
   tests pass, the program does not build. Write it as a first call and a `while`.
   The same message comes from a `fork` in a loop that uses a closure parameter or a layer provided in that function. Put the loop in
@@ -77,3 +77,5 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - `std.os.host_cpu()` counts as FFI: nothing that a worker's layer reaches (an `http.WorkerHandler`, for one) may call it, however deep. Ask for it outside and pass the text in, as `MediaCall.arch` does.
 - `Task.cancel` cancels the whole `scope` the task was forked in, not the task alone: `scope_token().is_cancelled()` is true from then on, and
   reads and writes on sockets fail. Cancel as the last thing in a scope, and put what still has to work (requests, goodbyes) behind it.
+- `std.sys.Fs.stat` and `exists` do not follow links: a link to a folder is not a folder, and a link that leads nowhere exists. Use `omp.util.stat_of` and `omp.util.is_there`; keep `Fs.stat` only for what is deleted, renamed or hidden.
+- SQLite keeps its log beside the real file, `bsqlite` beside the path it was given: open a database through `omp.util.database_file(path)`, or two programs write a linked one with two logs and can destroy it.

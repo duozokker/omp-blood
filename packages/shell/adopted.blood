@@ -1,67 +1,11 @@
-/// Services that ran before they became services: `o2ctl services add <name> <pid|%job>`.
+/// Processes that ran before they became services: `o2ctl services add <name> <pid|%job>`.
 ///
-/// Any process of the user can be taken over, but only what this session's shell started is ever signalled. Its id alone is never
-/// trusted: the time it started is compared before every signal, as the id may belong to somebody else by then.
+/// Any process of the user can be taken over, but only what this session's shell started is ended from here. The others stay
+/// after the session, and only their user ends them, with `omp ps`.
 namespace omp.shell
 
-/// What its thread has to know.
-priv struct Adopted {
-    pid: u64
-    /// The start time as the system counts it.
-    start: str
-    /// The file it writes to; empty when its output goes elsewhere.
-    file: str
-    /// How much of the file was read.
-    at: u64
-    /// This session's shell started it, so it may be ended.
-    is_ours: bool
-}
-
-priv const ADOPTED_LOOK_MS: u64 = 50
-priv const PIECE_BYTES: u64 = 1_048_576
-
-/// `pid` and what it started. Empty when it is not the process that started at `start`, and for 0, 1, `me` and everyone above it.
-priv fn adopted_family(all: [Proc], me: u64, pid: u64, start: str) -> Vec<Proc> {
-    let none: Vec<Proc> = []
-    if me == 0 || pid <= 1 || start.is_empty() { return none }
-    let above = ancestors(all, me)
-    if above.contains(pid) || !all.any({ p => p.pid == pid && p.start == start && !p.ended }) { return none }
-    below(all, pid).filter({ p => p.pid > 1 && !above.contains(p.pid) })
-}
-
-priv fn end_adopted(a: Adopted) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { if a.is_ours { end_members(adopted_family(all_processes(), own_pid(), a.pid, a.start), SERVICE_GRACE_MS) } }
-
-priv fn Adopted.runs(a: Adopted) -> bool needs { std.sys.Fs } {
-    let text = std.sys.Fs.read("/proc/${a.pid}/stat") ?? return false
-    match parse_stat(a.pid, std.text.from_utf8_lossy(text.view_of())) { .Some(p) => p.start == a.start && !p.ended, .None => false }
-}
-
-/// What it wrote since the last time.
-priv fn Adopted.news(mut a: Adopted) -> std.bytes.Bytes needs { std.sys.Fs } {
-    let out = std.bytes.Bytes.new()
-    if a.file.is_empty() { return out }
-    let .Ok(fd) = (try std.sys.Fs.open(a.file, .Read)) else { return out }
-    a.at += std.sys.Fs.read_at(fd, a.at, PIECE_BYTES, mut out) ?? 0
-    std.sys.Fs.close(move fd) ?? ()
-    out
-}
-
-/// Nobody can wait for it, so its code stays unknown.
-priv fn attend_adopted(service: std.sync.Shared<std.sync.Mutex<Service>>, given: Adopted) -> Option<i64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let a = given.clone()
-    loop {
-        let is_there = a.runs()
-        let piece = a.news()
-        let more = !piece.is_empty()
-        heard(service, piece)
-        if !is_there { if more { continue } else { return .None } }
-        let (released, stop) = std.sync.Shared.with_mutex(service, { mut s => (s.released, s.stop) })
-        // The session ends; what it did not start goes on.
-        if released || stop && !a.is_ours { return .None }
-        if stop { end_adopted(a) }
-        if !more { std.sys.Clock.sleep(std.time.millis(ADOPTED_LOOK_MS.to_i64())) }
-    }
-}
+/// What ends a service answers so when its process is a stranger.
+priv const NOT_OURS: str = "not ported yet: stopping a process omp did not start"
 
 /// The file `pid` writes its output to, or its errors; empty when neither goes to a file.
 priv fn output_file(pid: u64) -> str needs { std.sys.Fs } {
@@ -70,15 +14,6 @@ priv fn output_file(pid: u64) -> str needs { std.sys.Fs } {
         if path.starts_with("/") && (try std.sys.Fs.stat(path)) is .Ok(st) { if st.kind is .File { return path.clone() } }
     }
     ""
-}
-
-/// When a process started, in unix milliseconds.
-priv fn started_ms(start: str) -> Option<u64> needs { std.sys.Fs } {
-    let ticks: u64 = std.text.parse_u64(start) ?? return .None
-    for line in std.text.from_utf8_lossy((std.sys.Fs.read("/proc/stat") ?? []).view_of()).split("\n") {
-        if line.starts_with("btime ") { return .Some((std.text.parse_u64(line[6..].trim()) ?? return .None) * 1000 + ticks * 10) }
-    }
-    .None
 }
 
 /// The command that started `pid`; `.None` when none did. `.Err` says why `owner` may not take it from there.
@@ -96,73 +31,62 @@ priv fn command_of(pid: u64, owner: str, all: [Proc]) -> Result<Option<u64>, str
     .Ok(.None)
 }
 
-/// Who runs `pid`, as the system counts users.
-priv fn user_of(pid: str) -> str needs { std.sys.Fs } {
-    for line in std.text.from_utf8_lossy((std.sys.Fs.read("/proc/$pid/status") ?? []).view_of()).split("\n") { if line.starts_with("Uid:") { return line.clone() } }
-    ""
-}
-
-/// Takes a running process over and answers the name of the background job it was until now; empty when it was none.
-priv fn adopt_service(name: str, pid: u64, owner: str) -> Result<str, str>
-    needs { Shells, omp.core.Settings, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads }
-{
+/// Takes a running process over. Answers the service and the name of the background job it was until now; empty when it was none.
+priv fn adopt_service(name: str, pid: u64, owner: str) -> Result<(Service, str), str> needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !services_enabled() { return .Err("Service launch is disabled in this session.") }
     if !is_service_name(name) { return .Err("Service name must be 1-48 letters, numbers, dots, underscores, or hyphens") }
     if pid == 0 { return .Err("Invalid pid 0") }
     if pid == own_pid() { return .Err("pid $pid is this omp process") }
-    for s in all_services() {
-        if s.state.is_over() { continue }
-        if s.name == name { return .Err("Service $name already exists") }
-        if s.pid == pid { return .Err("Process $pid already belongs to proc unit ${s.name}") }
-    }
     let all = all_processes()
-    let found = all.filter({ p => p.pid == pid && !p.ended })
-    if found.is_empty() { return .Err("No process with pid $pid") }
-    if user_of("$pid") != user_of("self") { return .Err("Process $pid belongs to another user") }
-    if ancestors(all, own_pid()).contains(pid) { return .Err("pid $pid is a process this omp runs under") }
-    let number = match command_of(pid, owner, all) { .Ok(n) => n, .Err(why) => return .Err(why.clone()) }
-    let file = output_file(pid)
-    let size = if file.is_empty() { 0 } else { match (try std.sys.Fs.stat(file)) { .Ok(st) => st.len, .Err(_) => 0 } }
-    let taken = Adopted { pid, start: found[0].start.clone(), file, at: size.saturating_sub(SERVICE_BYTES), is_ours: number is .Some(_) }
-    let output = taken.news()
-    let (cwd, command) = (std.sys.Fs.read_link("/proc/$pid/cwd") ?? "", command_line(pid))
-    let service = Service {
-        name: name.clone(), owner: owner.clone(), command, cwd, on_terminal: false, state: .Running, pid
-        started_ms: started_ms(taken.start) ?? wall_ms(), output, reader: LineReader.new(), port_open: true, is_adopted: true, is_ours: number is .Some(_)
-        told: !omp.core.setting_flag("launch.ownerNotifications", true)
+    if pid == 1 || ancestors(all, own_pid()).contains(pid) { return .Err("pid $pid is a process this omp runs under") }
+    let from = match command_of(pid, owner, all) { .Ok(n) => n, .Err(why) => return .Err(why.clone()) }
+    // Who holds a stranger must not end it by going, so nobody holds it.
+    let persists = from is .None || omp.core.setting_flag("launch.persist", false)
+    let policy = omp.core.Obj.new()
+    policy.text("hold", if persists { "persist" } else { "leases" })
+    if !persists {
+        policy.uint("idleMs", 0)
+        policy.text("onIdle", "stop")
     }
-    if number is .Some(n) { let _ = with_run(n, { mut r => r.handed.push(pid) }) }
-    if put_service(move service, .Adopted(taken)) is .Err(why) {
-        if number is .Some(n) { let _ = with_run(n, { mut r => r.handed.retain({ p => p != pid }) }) }
-        return .Err(why)
+    let held = omp.core.Obj.done(move policy)
+    // From here on its command does not end it any more.
+    if from is .Some(n) { let _ = with_run(n, { mut r => r.handed.push(pid) }) }
+    let opened = ask_daemon("open", owner) { mut o =>
+        o.text("kind", "proc")
+        o.text("key", name)
+        o.text("label", name)
+        o.uint("adopt", pid)
+        o.put("policy", held.clone())
+        if omp.core.setting_flag("launch.ownerNotifications", true) { o.text("owner", owner) }
+        o.flag("awaitReady", false)
+        o.flag("lease", !persists)
     }
-    let from = number ?? return .Ok("")
-    .Ok(at_desk { mut d =>
+    let answer = match opened {
+        .Ok(v) => v.clone(),
+        .Err(why) => {
+            if from is .Some(n) { let _ = with_run(n, { mut r => r.handed.retain({ p => p != pid }) }) }
+            return .Err(why.clone())
+        },
+    }
+    let service = match unit_of(answer) { .Ok(s) => s, .Err(why) => return .Err(why.clone()) }
+    if omp.core.setting_flag("launch.ownerNotifications", true) { await_unit(owner, name) }
+    let number = from ?? return .Ok((service, ""))
+    let unit = omp.core.text_or(omp.core.at(answer, "unit") ?? .Null, "id", "")
+    let was = at_desk { mut d =>
+        d.taken.push(unit.clone())
         let was = ""
-        for j in d.jobs { if j.number == from && j.pid == pid && j.state == .Running { was = j.id.clone() } }
+        for j in d.jobs { if j.number == number && j.pid == pid && j.state == .Running { was = j.id.clone() } }
         d.jobs.retain({ j => j.id != was })
         was
-    })
+    }
+    .Ok((service, was))
 }
 
-/// Takes an adopted service off the list and leaves its process alone.
-priv fn detach_service(s: Service) -> Option<str> needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !s.is_adopted { return .Some("Unit ${s.name} is not an adopted process") }
-    if s.stop && !s.state.is_over() { return .Some("Unit ${s.name} is already stopping") }
-    let _ = with_service(s.name, { mut r => r.released = true })
-    drop_service(s.name)
-    .None
-}
-
-test "only the process that was taken over is a family, never 0, 1, this process or those above it" {
-    let all: Vec<Proc> = [
-        made_up(1, 0, 1), made_up(10, 1, 10), made_up(50, 10, 50), made_up(60, 50, 50), made_up(61, 60, 50), made_up(70, 1, 70), made_up(71, 70, 70)
-    ]
-    assert adopted_family(all, 50, 60, "1").map({ p => p.pid }) == [60, 61]
-    // The shell that started it is gone.
-    assert adopted_family(all, 50, 70, "1").map({ p => p.pid }) == [70, 71]
-    for pid in [0u64, 1, 10, 50, 999] { assert adopted_family(all, 50, pid, "1").is_empty() }
-    // The id belongs to somebody else by now, or nobody knows when it started.
-    assert adopted_family(all, 50, 60, "2").is_empty() && adopted_family(all, 50, 60, "").is_empty()
-    assert adopted_family(all, 0, 60, "1").is_empty()
+/// Whether ending the service `name` from here would end a process that this session's shell did not start.
+priv fn is_stranger(name: str, owner: str) -> bool needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let answer = match ask_daemon("describe", owner, { mut o => o.put("unit", unit_named(name)) }) { .Ok(v) => v, .Err(_) => return false }
+    let unit = omp.core.at(answer, "unit") ?? return false
+    if omp.core.flag_at(unit, "adopted") != .Some(true) || state_named(omp.core.text_or(unit, "state", "")).is_over() { return false }
+    let id = omp.core.text_or(unit, "id", "")
+    !at_desk({ mut d => d.taken.contains(id) })
 }
