@@ -5,7 +5,7 @@ namespace omp.modes
 /// A client that sends each line once it has read as many lines as the recorded one had.
 priv struct Editor { steps: Vec<(u64, str)>, total: u64, read: Vec<str> = [], rest: str = "" }
 
-priv layer Editor.Stdio(e: std.sync.Shared<std.sync.Mutex<Editor>>): std.sys.Stdio needs { std.sys.Clock } {
+priv layer Editor.Stdio(e: std.sync.Shared<std.sync.Mutex<Editor>>): std.sys.Stdio needs { std.sys.Clock, std.sys.Fs } {
     fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
     fn read_in_max(mut into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } {
         for _i in 0..2500 {
@@ -15,7 +15,9 @@ priv layer Editor.Stdio(e: std.sync.Shared<std.sync.Mutex<Editor>>): std.sys.Std
                 let .Ok(step) = try s.steps.remove(0) else { return .Some("") }
                 .Some("${step.1}\n")
             }
-            if next is .Some(line) {
+            if next is .Some(said) {
+                // The proof that client and agent see the same disk: a file the agent just wrote.
+                let line = if said.contains("$$PROBE") { said.replace("$$PROBE", std.sys.Fs.read_text(probe_path(e)) ?? "no probe") } else { said }
                 into.push_str(line)
                 return line.len()
             }
@@ -36,6 +38,13 @@ priv layer Editor.Stdio(e: std.sync.Shared<std.sync.Mutex<Editor>>): std.sys.Std
     fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
     fn eprintln(_text: str) {}
     fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn probe_path(e: std.sync.Shared<std.sync.Mutex<Editor>>) -> str {
+    std.sync.Shared.with_mutex(e) { mut s =>
+        for line in s.read { if line.contains("/.omp-probe-") { return omp.core.text_or(omp.core.at(std.json.Value.parse(line) ?? .Null, "params") ?? .Null, "path", "") } }
+        ""
+    }
 }
 
 priv struct PlayedSession { id: str, cwd: str, messages: Vec<omp.core.Message> = [], usage: omp.core.Usage = omp.core.Usage {}, view: AcpView = AcpView {} }
@@ -120,7 +129,7 @@ priv layer AcpHost.Played(link: AcpLink, play: std.sync.Shared<std.sync.Mutex<Pl
         .Turn { messages: [m] }
     }
     fn run(id: str, messages: Vec<omp.core.Message>) {
-        provide { Front.Acp(link, id), omp.core.Settings.None } { play_turn(play, id, messages) }
+        provide { Front.Acp(link, id), omp.core.Settings.None } { play_turn(link, play, id, messages) }
     }
     fn call(method: str, _params: std.json.Value) -> std.json.Value fails { HostError } { fail refused("not played: $method") }
 }
@@ -189,37 +198,79 @@ priv fn play_reply(parts: Vec<std.json.Value>, failure: str) -> Option<omp.core.
     .Some(m)
 }
 
-priv fn play_call(play: std.sync.Shared<std.sync.Mutex<Play>>, id: str, call: omp.core.ToolCall) needs { omp.core.Front, std.sys.Fs } {
+/// What the recorded client answered to `ask` is in the recorded result; here it must come out of the form.
+priv fn play_ask(call: omp.core.ToolCall) -> Option<str> needs { omp.core.Front } {
+    let html = omp.tasks.ask_html(call.arguments)?
+    let said = omp.core.Front.form(html)?
+    let o = omp.core.Obj.new()
+    for (k, v) in said { o.put(k, v.clone()) }
+    .Some(o.encode())
+}
+
+priv fn play_plan(link: AcpLink, play: std.sync.Shared<std.sync.Mutex<Play>>, id: str, cwd: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let approved = link.approve_plan(id, "go", std.sys.Fs.read_text(std.path.join(cwd, ".local/go-plan.md")) ?? "")
+    if approved {
+        change_played(play, id) { mut v => v.planning = false }
+        link.changed(id)
+    }
+    link.plan_answer("go", "local://go-plan.md", approved, !approved)
+}
+
+priv fn play_write(link: AcpLink, id: str, cwd: str, args: std.json.Value) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let (path, text) = (omp.core.text_or(args, "path", ""), omp.core.text_or(args, "content", ""))
+    let file = std.path.join(cwd, path.replace("local://", ".local/"))
+    if link.shares_files(id, true) { let _ = try link.write_file(id, file, text) }
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(cwd, ".local"))
+    let _ = try std.sys.Fs.write(file, std.bytes.of_str(text))
+}
+
+priv fn play_call(link: AcpLink, play: std.sync.Shared<std.sync.Mutex<Play>>, id: str, call: omp.core.ToolCall) -> bool
+    needs { omp.core.Front, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
     omp.core.Front.emit(.ToolStart { call: call.clone() })
     let allowed = true
-    if acp_always_asks(call) {
+    // The one command of the recordings that only reads.
+    if acp_always_asks(call) || (call.name == "bash" && omp.core.text_or(call.arguments, "command", "") != "propose go") {
         let said = omp.core.Front.approve(omp.core.ApprovalPrompt { call: call.clone(), risk: omp.core.Risk { tier: .Exec }, lasting: [call.name.clone()] })
         allowed = said.approval != .Deny
         if !allowed {
-            if omp.core.Front.stopped() { return }
+            if omp.core.Front.stopped() { return false }
             // Upstream's tool ends with exactly these words.
             let r = omp.core.ToolResult.error(said.reason)
             omp.core.Front.emit(.ToolEnd { call: call.clone(), result: r.clone() })
-            return keep_played(play, id, r.to_message(call, 1))
+            keep_played(play, id, r.to_message(call, 1))
+            return true
         }
     }
     let (steps, cwd): (Vec<std.json.Value>, str) = std.sync.Shared.with_mutex(play) { mut p =>
         (omp.core.items_at(omp.core.at(p.script, "results") ?? .Null, call.id), match played_at(p, id) { .Some(i) => p.sessions[i].cwd.clone(), .None => "" })
     }
-    if call.name == "write" { let _ = try std.sys.Fs.write(std.path.join(cwd, omp.core.text_or(call.arguments, "path", "")), std.bytes.of_str(omp.core.text_or(call.arguments, "content", ""))) }
+    if call.name == "read" && link.shares_files(id, false) { let _ = try link.read_file(id, std.path.join(cwd, omp.core.text_or(call.arguments, "path", "")), .None, .None) }
+    let (answer, plan): (Option<str>, str) = (if call.name == "ask" { play_ask(call) } else { .None }, "")
     for s in steps {
+        if omp.core.text_at(s, "output") is .Some(text) { link.tool_output(id, call.id, text) }
+        if omp.core.at(s, "plan") is .Some(_) { plan = play_plan(link, play, id, cwd) }
         let status = omp.core.text_or(s, "status", "")
+        if status.is_empty() { continue }
         let r = played_result(s, status)
+        // What the model reads about its answers and its plan comes from here, not from the recording.
+        if answer is .Some(text) { assert r.content[0].to_json().encode().contains("User answers") && omp.core.text_or(r.content[0].to_json(), "text", "").replace("\n", "").replace(" ", "").ends_with(text) }
+        if !plan.is_empty() && status == "completed" { assert omp.core.text_or(r.content[0].to_json(), "text", "").starts_with(plan) }
         if status == "in_progress" {
             omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial: r.clone() })
         } else {
+            if call.name == "write" { play_write(link, id, cwd, call.arguments) }
             omp.core.Front.emit(.ToolEnd { call: call.clone(), result: r.clone() })
             keep_played(play, id, r.to_message(call, 1))
         }
     }
+    // A question nobody answered ends the turn.
+    call.name != "ask" || answer is .Some(_)
 }
 
-priv fn play_turn(play: std.sync.Shared<std.sync.Mutex<Play>>, id: str, messages: Vec<omp.core.Message>) needs { omp.core.Front, std.sys.Clock, std.sys.Fs } {
+priv fn play_turn(link: AcpLink, play: std.sync.Shared<std.sync.Mutex<Play>>, id: str, messages: Vec<omp.core.Message>)
+    needs { omp.core.Front, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
     omp.core.Front.emit(.AgentStart)
     let said: Vec<omp.core.Message> = []
     let next = messages.clone()
@@ -228,16 +279,22 @@ priv fn play_turn(play: std.sync.Shared<std.sync.Mutex<Play>>, id: str, messages
         let (parts, failure): (Vec<std.json.Value>, str) = std.sync.Shared.with_mutex(play) { mut p =>
             let all = omp.core.items_at(p.script, "turns")
             p.reply += 1
-            (if p.reply <= all.len() { omp.core.items_at(all[p.reply - 1], "parts") } else { [] }, omp.core.text_or(p.script, "failure", ""))
+            (if p.reply <= all.len() { omp.core.items_at(all[p.reply - 1], "parts") } else { [one_field("text", "done")] }, omp.core.text_or(p.script, "failure", ""))
         }
         let .Some(m) = play_reply(parts, failure) else { break }
         keep_played(play, id, m)
         said.push(m.clone())
         if m.stop == .Error { break }
-        for c in m.calls() { play_call(play, id, c) }
+        let goes_on = true
+        for c in m.calls() { if !play_call(link, play, id, c) { goes_on = false } }
         if omp.core.Front.stopped() { break }
+        if !goes_on {
+            said.push(omp.core.Message { role: .Assistant, stop: .Aborted })
+            break
+        }
         next = []
-        if !m.calls().is_empty() { continue }
+        // `more`: upstream's agent went on by itself here.
+        if !m.calls().is_empty() || parts.any({ p => omp.core.at(p, "more") is .Some(_) }) { continue }
         next = omp.core.Front.take_steering()
         if next.is_empty() { next = omp.core.Front.take_follow_up() }
         if next.is_empty() { break }
@@ -352,6 +409,11 @@ test "acp: steering and follow-up find the running turn" { provide { std.sys.Hos
 test "acp: refused, cancelled and remembered permissions" { provide { std.sys.Host, std.tasks.PoolTasks } { assert first_difference("deny")? == "" } }
 test "acp: a failing provider" { provide { std.sys.Host, std.tasks.PoolTasks } { assert first_difference("errors")? == "" } }
 test "acp: a long session with tools, a plan, load, resume, fork and lists" { provide { std.sys.Host, std.tasks.PoolTasks } { assert first_difference("turns")? == "" } }
+
+test "acp: questions become one form each" { provide { std.sys.Host, std.tasks.PoolTasks } { assert first_difference("forms")? == "" } }
+test "acp: a command draws in a live terminal" { provide { std.sys.Host, std.tasks.PoolTasks } { assert first_difference("term")? == "" } }
+test "acp: files go through an editor on the same disk" { provide { std.sys.Host, std.tasks.PoolTasks } { assert first_difference("fs")? == "" } }
+test "acp: a plan is refined, then approved" { provide { std.sys.Host, std.tasks.PoolTasks } { assert first_difference("propose")? == "" } }
 
 test "acp: a line that is no JSON-RPC message ends the conversation" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
