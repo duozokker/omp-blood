@@ -984,7 +984,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Secrets: paste detection, named secrets, CLI
 
-- [ ] EXT-801 (P2) A paste matching a credential pattern or URL password (≥8) asks a card `Secret detected` with field placeholder `ephemeral` (Enter blank = session only, name = save as `@s:<name>`), `Not a secret`, Esc pastes plain. packages/coding-agent/src/ui/overlays/panels/secret-paste-prompt.tsx:53
+- [x] EXT-801 (P2) A paste matching a credential pattern or URL password (≥8) asks a card `Secret detected` with field placeholder `ephemeral` (Enter blank = session only, name = save as `@s:<name>`), `Not a secret`, Esc pastes plain. packages/coding-agent/src/ui/overlays/panels/secret-paste-prompt.tsx:53
 - [ ] EXT-802 (P2) A single token of 20–512 printable ASCII chars with ≥3 character classes (or ≥32 with digits+letters), entropy ≥3.6 and <2.5 chars per cl100k token counts as secret; UUIDs, hex digests of 32/40/64, emails, paths, URLs, readable names and placeholders do not. packages/coding-agent/src/secrets/detect.ts:125
 - [x] EXT-803 (P2) A secret name that looks like a credential or embeds ≥8 chars of the value is refused. packages/coding-agent/src/secrets/detect.ts:183
 - [x] EXT-804 (P2) Secret ids: lowercased, other chars to `-`, trimmed, max 64, must match `^[a-z0-9][a-z0-9._-]{0,63}$`; session-only ids are `e-` + 6 base36. packages/coding-agent/src/secrets/id.ts:3
