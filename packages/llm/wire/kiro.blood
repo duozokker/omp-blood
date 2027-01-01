@@ -1,0 +1,382 @@
+/// Kiro (`kiro-api`): AWS's coding service, spoken to as its own command line does. The answer comes in AWS frames.
+///
+/// The credential is a `ksk_…` key, or the JSON text a login leaves: `{"kind":"oauth","token":…,"region":…,"loginId":…,"profileArn":…}`.
+/// `kiro_stream(config, zone, req, on)`: `zone` is `KIRO_API_REGION` for a key that names none, or an empty text.
+namespace omp.llm.wire
+
+priv const KIRO_ATTEMPTS: u64 = 2
+priv const KIRO_PAUSE_MS: u64 = 500
+priv const KIRO_NO_CAPACITY: str = "INSUFFICIENT_MODEL_CAPACITY"
+priv const KIRO_ZONE: str = r"\A[a-z]{2}(?:-[a-z0-9]+)+-\d+\z"
+priv const KIRO_PROFILE: str = r"\Aarn:aws(?:-us-gov)?:codewhisperer:[a-z]{2}(?:-[a-z0-9]+)+-\d+:\d+:profile/[A-Za-z0-9_-]+\z"
+
+pub struct KiroCredential { pub token: str, pub zone: str = "", pub profile: str = "" }
+
+priv fn kiro_fits(text: str, pattern: str) -> bool {
+    let .Ok(re) = try regex.compile_pcre_with(pattern, regex.PcreOptions {}) else { return false }
+    re.is_match(text)
+}
+
+priv fn kiro_auth(message: str) -> omp.llm.Trouble { omp.llm.Trouble.of(.Auth, message) }
+
+pub fn KiroCredential.parse(text: str, zone: str) -> KiroCredential fails { omp.llm.Trouble } {
+    let given = text.trim()
+    if given.is_empty() {
+        let t = kiro_auth("Kiro credential is missing")
+        t.failure.status = 401
+        fail t
+    }
+    let c = if given.starts_with("ksk_") { KiroCredential { token: given.clone() } }
+        else if given.starts_with("{") { kiro_login(given)? }
+        else { fail kiro_auth("Kiro API keys must use the ksk_… format") }
+    if c.zone.is_empty() && !zone.is_empty() {
+        if !kiro_fits(zone, KIRO_ZONE) { fail kiro_auth("KIRO_API_REGION is not a valid AWS region") }
+        c.zone = zone.clone()
+    }
+    c
+}
+
+priv fn kiro_login(text: str) -> KiroCredential fails { omp.llm.Trouble } {
+    let v = std.json.Value.parse(text) ?? fail kiro_auth("Kiro credential is not valid JSON")
+    let c = KiroCredential { token: omp.core.text_or(v, "token", ""), zone: omp.core.text_or(v, "region", "") }
+    if c.token.is_empty() { fail kiro_auth("Kiro credential has no token") }
+    if omp.core.at(v, "region") is .Some(_) && !kiro_fits(c.zone, KIRO_ZONE) { fail kiro_auth("Kiro credential has an invalid region") }
+    match omp.core.text_or(v, "kind", "") {
+        "api_key" => if !c.token.starts_with("ksk_") { fail kiro_auth("Kiro API keys must use the ksk_… format") },
+        "oauth" => {
+            if c.zone.is_empty() || omp.core.text_or(v, "loginId", "").is_empty() { fail kiro_auth("Kiro login is incomplete; run /login kiro again") }
+            c.profile = omp.core.text_or(v, "profileArn", "")
+            if omp.core.at(v, "profileArn") is .Some(_) && !kiro_fits(c.profile, KIRO_PROFILE) { fail kiro_auth("Kiro credential has an invalid profile ARN") }
+        },
+        _ => fail kiro_auth("Kiro credential has an unknown kind"),
+    }
+    c
+}
+
+/// Headers of Kiro's own command line, version 3.2.0. The opt-out from sharing content is the one thing that differs.
+priv fn kiro_headers(req: omp.core.ModelRequest, token: str, attempt: u64) -> Vec<(str, str)> needs { std.sys.Random } {
+    let os = match std.os.target() { .Linux => "linux", .MacOs => "macos", .Windows => "windows", _ => "other" }
+    let agent = "aws-sdk-rust/1.6.0 ua/2.1 api/codewhispererstreaming/0.1.19636 os/$os lang/rust/1.94.1"
+    let own: Vec<(str, str)> = [
+        ("x-amz-target", "AmazonCodeWhispererStreamingService.GenerateAssistantResponse"),
+        ("user-agent", "$agent md/appVersion-3.2.0 app/AmazonQ-For-CLI"),
+        ("x-amz-user-agent", "$agent m/F app/AmazonQ-For-CLI"),
+        ("x-amzn-codewhisperer-optout", "true"),
+        ("x-amzn-kiro-attempt", "$attempt;max=$KIRO_ATTEMPTS"),
+        // This wire never falls back to another model.
+        ("x-amzn-kiro-fallback", "0;max=0"),
+        ("authorization", "Bearer $token"),
+        ("amz-sdk-request", "attempt=$attempt; max=$KIRO_ATTEMPTS"),
+        ("amz-sdk-invocation-id", fresh_uuid()),
+        ("accept", "*/*"),
+        ("content-type", "application/x-amz-json-1.0"),
+    ]
+    // Without it Kiro takes the key for a login and asks for its profile.
+    if token.starts_with("ksk_") { own.push(("tokentype", "API_KEY")) }
+    let out: Vec<(str, str)> = []
+    for (name, value) in own_headers(req) {
+        let field = std.text.ascii_lower_str(name)
+        if !own.any({ h => h.0 == field }) { out.push((field, value.clone())) }
+    }
+    for h in own { out.push(h.clone()) }
+    out
+}
+
+/// `replays` says whether the same request is known to succeed a moment later.
+priv fn kiro_refusal(r: Refusal, mut replays: bool) -> omp.llm.Trouble {
+    let t = r.trouble.clone()
+    let status = t.failure.status
+    if status == 0 { return kiro_silence(t, false) }
+    let body = r.body
+    let v = std.json.Value.parse(body) ?? .Null
+    let reason = omp.core.text_or(v, "reason", "")
+    let named = first_of(omp.core.text_or(v, "__type", ""), omp.core.text_or(v, "code", "")).split("#")
+    let code = named[named.len() - 1].clone()
+    let detail = first_of(omp.core.text_or(v, "message", ""), reason)
+    t.message = "Kiro HTTP $status${if code.is_empty() { "" } else { " $code" }}${if detail.is_empty() { "" } else { ": $detail" }}"
+    t.failure.code = code.clone()
+    if status == 413 || reason == "CONTENT_LENGTH_EXCEEDS_THRESHOLD" || body.contains("Input is too long.") {
+        t.failure.kind = .ContextOverflow
+        t.failure.final = false
+        t.is_transient = false
+    }
+    replays = reason == KIRO_NO_CAPACITY || (status == 400 && code == "ValidationException" && omp.llm.says(t.message, r"invalid tool use format[.\s]*$"))
+    t
+}
+
+/// What an `exception` or `error` frame reports, or none for an event.
+priv fn kiro_exception(f: AwsFrame, mut replays: bool) -> Option<omp.llm.Trouble> {
+    let kind = f.header(":message-type")
+    if kind != "exception" && kind != "error" { return .None }
+    let v = std.json.Value.parse(f.payload) ?? .Null
+    let own = first_of(omp.core.text_or(v, "code", ""), omp.core.text_or(v, "__type", ""))
+    let code = first_of(first_of(f.header(":exception-type"), f.header(":error-code")), first_of(own, "KIRO_EVENTSTREAM_ERROR"))
+    let detail = first_of(omp.core.text_or(v, "message", ""), f.header(":error-message"))
+    let message = if detail.is_empty() { code.clone() } else { "$code: $detail" }
+    replays = omp.core.text_or(v, "reason", "") == KIRO_NO_CAPACITY
+    // The answer began with status 200, so only the name tells how bad it is.
+    let status: u64 = match std.text.ascii_lower_str(code) {
+        "accessdeniedexception" => 403,
+        "modeltimeoutexception" => 408,
+        "throttlingerror" | "throttlingexception" => 429,
+        "internalserverexception" | "internalservererror" => 500,
+        "serviceunavailableexception" => 503,
+        _ => if replays { 429 } else { 0 },
+    }
+    if status == 0 { return .Some(omp.llm.text_trouble(message, code)) }
+    let t = omp.llm.http_trouble(status, message, .None, .None)
+    t.message = message
+    t.failure.code = code
+    .Some(t)
+}
+
+/// A tool call that is arriving, at `at` in the message.
+priv struct KiroCall { id: str, at: u64, is_done: bool = false }
+
+pub struct KiroAnswer {
+    pub draft: omp.llm.Draft
+    priv text: Option<u64> = .None
+    priv thinking: Option<u64> = .None
+    priv calls: Vec<KiroCall> = []
+    /// The caller has seen something; the request may not go out again.
+    priv is_visible: bool = false
+    /// Kiro has charged for this answer; the request may not go out again.
+    priv is_billed: bool = false
+    priv credits: Option<f64> = .None
+    priv percentage: Option<f64> = .None
+    priv tokens: Option<std.json.Value> = .None
+    priv refusal: Option<std.json.Value> = .None
+    priv reason: str = ""
+}
+
+pub fn KiroAnswer.new(model: omp.core.Model) -> KiroAnswer needs { std.sys.Clock } { KiroAnswer { draft: omp.llm.Draft.new(model) } }
+
+priv fn kiro_bad(message: str) -> omp.llm.Trouble { omp.llm.Trouble.of(.Malformed, message) }
+
+priv fn KiroAnswer.show(mut a: KiroAnswer, on: omp.core.StreamEvent -> bool) {
+    if !a.is_visible { begin(mut a.draft, on) }
+    a.is_visible = true
+}
+
+priv fn KiroAnswer.end_thinking(mut a: KiroAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if a.thinking is .Some(at) { a.draft.close(on, at) }
+    a.thinking = .None
+}
+
+priv fn KiroAnswer.end_text(mut a: KiroAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if a.text is .Some(at) { a.draft.close(on, at) }
+    a.text = .None
+}
+
+priv fn KiroAnswer.say(mut a: KiroAnswer, text: str, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if text.is_empty() { return }
+    a.show(on)
+    a.end_thinking(on)
+    let at = match a.text { .Some(at) => at, .None => a.draft.open_text(on) }
+    a.text = .Some(at)
+    a.draft.add(on, at, text)
+}
+
+priv fn KiroAnswer.think(mut a: KiroAnswer, text: str, signature: str, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if !text.is_empty() {
+        a.show(on)
+        if a.thinking is .None { a.thinking = .Some(a.draft.open_thinking(on)) }
+    }
+    let .Some(at) = a.thinking else { return }
+    a.draft.add(on, at, text)
+    if !signature.is_empty() { a.draft.sign(at, signature) }
+}
+
+/// `input` is a piece of the arguments' JSON text, or all arguments so far as an object.
+priv fn KiroAnswer.call(mut a: KiroAnswer, v: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    let id = omp.core.text_or(v, "toolUseId", "")
+    if id.is_empty() { fail kiro_bad("Kiro tool event has no toolUseId") }
+    let n: u64 = 0
+    while n < a.calls.len() && a.calls[n].id != id { n += 1 }
+    if n == a.calls.len() {
+        let name = omp.core.text_or(v, "name", "")
+        if name.is_empty() { fail kiro_bad("Kiro tool $id started without a name") }
+        a.show(on)
+        a.end_thinking(on)
+        a.end_text(on)
+        let at = a.draft.open_call(on, id, name)
+        a.calls.push(KiroCall { id: id.clone(), at })
+    } else if a.calls[n].is_done { fail kiro_bad("Kiro tool $id received data after completion") }
+    let at = a.calls[n].at
+    match omp.core.at(v, "input") {
+        .Some(.Str(piece)) => a.draft.add(on, at, piece),
+        .Some(whole) => if whole.is_object() { a.draft.set_arguments(at, whole.encode()) },
+        .None => {},
+    }
+    if omp.core.flag_at(v, "stop") == .Some(true) { a.end_call(n, on)? }
+}
+
+priv fn KiroAnswer.end_call(mut a: KiroAnswer, n: u64, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    let at = a.calls[n].at
+    let raw = a.draft.raw_arguments(at).trim().clone()
+    let is_whole = raw.is_empty() || ((try std.json.Value.parse(raw)) is .Ok(v) && v.is_object())
+    if !is_whole { fail kiro_bad("Kiro tool ${a.calls[n].id} completed with malformed JSON input") }
+    a.calls[n].is_done = true
+    a.draft.close(on, at)
+}
+
+/// Whether the frame was part of the answer and not only a sign of life.
+pub fn KiroAnswer.push(mut a: KiroAnswer, f: AwsFrame, on: omp.core.StreamEvent -> bool) -> bool needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    let kind = f.header(":event-type")
+    if f.header(":message-type") != "event" { return false }
+    if !["initial-response", "metadataEvent", "reasoningContentEvent", "assistantResponseEvent", "toolUseEvent", "contextUsageEvent", "meteringEvent"].any({ k => k == kind }) { return false }
+    let v = std.json.Value.parse(f.payload) ?? .Null
+    if !v.is_object() { fail omp.llm.cut_off("Kiro sent a malformed $kind payload") }
+    match kind {
+        "reasoningContentEvent" => {
+            let text = omp.core.text_or(v, "text", "")
+            a.think(text, omp.core.text_or(v, "signature", ""), on)
+            return !text.is_empty()
+        },
+        "assistantResponseEvent" => {
+            let .Some(text) = omp.core.text_at(v, "content") else { fail omp.llm.cut_off("Kiro assistant event has no content") }
+            a.say(text, on)
+            return !text.trim().is_empty()
+        },
+        "toolUseEvent" => {
+            a.call(v, on)?
+            return true
+        },
+        "contextUsageEvent" => if omp.core.at(v, "contextUsagePercentage") is .Some(p) {
+            if p.as_f64() is .Some(x) { if x >= 0.0 && x <= 100.0 { a.percentage = .Some(x) } }
+        },
+        "meteringEvent" => {
+            a.is_billed = true
+            if omp.core.text_or(v, "unit", "") == "credit" && omp.core.at(v, "usage") is .Some(u) {
+                if u.as_f64() is .Some(x) { if x >= 0.0 { a.credits = .Some((a.credits ?? 0.0) + x) } }
+            }
+        },
+        _ => {
+            let id = omp.core.text_or(v, "requestId", "")
+            if !id.is_empty() { a.draft.message.put_extra("responseId", .Str(id)) }
+            a.reason = first_of(omp.core.text_or(v, "stopReason", ""), a.reason)
+            let refusal = omp.core.at(omp.core.at(v, "stopDetails") ?? .Null, "refusal")
+            if refusal is .Some(r) { if r.is_object() { a.refusal = refusal } }
+            let tokens = omp.core.at(v, "tokenUsage")
+            if tokens is .Some(t) { if t.is_object() { a.tokens = tokens } }
+        },
+    }
+    false
+}
+
+/// Call when the connection has ended.
+pub fn KiroAnswer.finish(mut a: KiroAnswer, accepts_empty: bool, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    a.end_thinking(on)
+    a.end_text(on)
+    let is_filtered = a.reason == "CONTENT_FILTERED" || a.refusal is .Some(_)
+    let is_cut = a.reason == "MAX_TOKENS" || a.reason == "LENGTH"
+    if is_filtered { fail a.refused() }
+    let cut: Vec<u64> = []
+    for n in 0..a.calls.len() {
+        if a.calls[n].is_done { continue }
+        if is_cut { cut.push(a.calls[n].at) } else { a.end_call(n, on)? }
+    }
+    if !a.is_visible { fail omp.llm.cut_off("Kiro stream ended without visible output") }
+    // A call that was cut off has half its arguments, so nobody may run it.
+    let kept: Vec<omp.core.Block> = []
+    for i in 0..a.draft.message.content.len() { if !cut.contains(i) { kept.push(a.draft.message.content[i].clone()) } }
+    a.draft.message.content = kept
+    let has_calls = a.draft.message.content.any({ b => b is .Call(_) })
+    let has_text = a.draft.message.content.any({ b => match b { .Text { text, .. } => !text.trim().is_empty(), _ => false } })
+    if !has_calls && !has_text && !accepts_empty { fail omp.llm.Trouble.of(.EmptyAnswer, "Kiro stream ended with reasoning but without final output") }
+    a.draft.message.stop = if is_cut { .Length } else if has_calls { .ToolUse } else { .Stop }
+}
+
+priv fn KiroAnswer.refused(mut a: KiroAnswer) -> omp.llm.Trouble {
+    let r = a.refusal ?? .Null
+    let category = omp.core.text_or(r, "category", "")
+    let why = omp.core.text_or(r, "explanation", "")
+    let o = omp.core.Obj.new()
+    o.text("type", "refusal")
+    o.put("category", if category.is_empty() { .Null } else { .Str(category.clone()) })
+    o.put("explanation", if why.is_empty() { .Null } else { .Str(why.clone()) })
+    a.draft.message.put_extra("stopDetails", omp.core.Obj.done(move o))
+    refused("Refusal${if category.is_empty() { "" } else { " ($category)" }}: ${first_of(why, "content was filtered by Kiro")}")
+}
+
+/// Tokens if Kiro tells them; how full the context is and the credits come on their own.
+priv fn KiroAnswer.count(mut a: KiroAnswer, model: omp.core.Model) {
+    let more: Vec<(str, std.json.Value)> = []
+    if a.percentage is .Some(p) { if model.context_window > 0 { more.push(("contextTokens", std.json.Value.from_u64((p / 100.0 * model.context_window.to_f64() + 0.5).to_u64()))) } }
+    if a.credits is .Some(c) { more.push(("credits", only("cost", std.json.Value.from_f64(c)))) }
+    match a.tokens {
+        .Some(t) => {
+            a.draft.message.usage = omp.core.Usage {
+                input: omp.core.uint_at(t, "uncachedInputTokens") ?? 0, output: omp.core.uint_at(t, "outputTokens") ?? 0
+                cache_read: omp.core.uint_at(t, "cacheReadInputTokens") ?? 0, cache_write: omp.core.uint_at(t, "cacheWriteInputTokens") ?? 0
+            }
+        },
+        .None => if a.is_visible || a.is_billed { more.push(("tokensMissing", .Bool(true))) },
+    }
+    a.draft.message.usage_carry = more
+}
+
+pub fn kiro_stream(config: omp.llm.LlmConfig, zone: str, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    let credential = match (try KiroCredential.parse(secret_of(req), zone)) { .Ok(c) => c, .Err(t) => return t.reply(req.model, omp.llm.now_ms()) }
+    let messages = omp.llm.replayable(req, { id => omp.llm.plain_call_id(id) })
+    let conversation = if req.session_id.is_empty() { fresh_uuid() } else { req.session_id.clone() }
+    let made = try kiro_body(req, messages, req.tools.map({ t => omp.llm.wire_schema(t.parameters) }), conversation)
+    let body = match (move made) { .Ok(b) => b, .Err(t) => return t.reply(req.model, omp.llm.now_ms()) }
+    if !credential.profile.is_empty() { body.text("profileArn", credential.profile) }
+    let text = omp.core.Obj.done(move body).encode()
+    // A key without a zone uses the address found when the models were listed.
+    let url = if credential.zone.is_empty() { req.model.base_url.clone() } else { "https://runtime.${credential.zone}.kiro.dev/" }
+    let accepts_empty = omp.llm.option_on(req, "acceptEmptyResponse")
+    loop (n: u64 = 1) {
+        let a = KiroAnswer.new(req.model)
+        let replays = false
+        let end = try a.read(config, url, kiro_headers(req, credential.token, n), text, on, mut replays)
+        if end is .Ok(_) { end = try a.finish(accepts_empty, on) }
+        a.count(req.model)
+        let .Err(t) = end else {
+            return whole_reply(a.draft.clone(), req.model, on)
+        }
+        if n < KIRO_ATTEMPTS && !a.is_visible && !a.is_billed && (replays || t.failure.code == AWS_CUT_FRAME) {
+            if omp.llm.pause(t, n, KIRO_PAUSE_MS, on) { continue(n + 1) }
+            return broken_reply(a.draft.clone(), omp.llm.aborted(), req.model, on)
+        }
+        return broken_reply(a.draft.clone(), t, req.model, on)
+    }
+}
+
+priv fn KiroAnswer.read(mut a: KiroAnswer, config: omp.llm.LlmConfig, url: str, headers: Vec<(str, str)>, body: str, on: omp.core.StreamEvent -> bool, mut replays: bool)
+    needs { http.Client, std.sys.Clock }
+    fails { omp.llm.Trouble }
+{
+    let patience = omp.llm.Patience { first_ms: config.first_event_ms, idle_ms: config.idle_ms }
+    let opened = try AwsStream.ask(omp.llm.json_post(url, headers, body)?, patience)
+    let s = match (move opened) { .Ok(s) => s, .Err(r) => fail kiro_refusal(r, mut replays) }
+    let id = s.header("x-amzn-requestid") ?? s.header("x-amz-request-id") ?? ""
+    if !id.is_empty() { a.draft.message.put_extra("responseId", .Str(id)) }
+    let has_progress = false
+    let done = try a.read_frames(mut s, on, mut replays, mut has_progress)
+    s.close()
+    if done is .Err(t) { fail kiro_silence(t, has_progress) }
+}
+
+priv fn kiro_silence(t: omp.llm.Trouble, has_progress: bool) -> omp.llm.Trouble {
+    let out = t.clone()
+    if t.failure.kind == .Timeout && t.failure.status == 0 { out.message = "Kiro stream timed out while waiting for the ${if has_progress { "next event" } else { "first visible output" }}" }
+    out
+}
+
+priv fn KiroAnswer.read_frames(mut a: KiroAnswer, mut s: AwsStream, on: omp.core.StreamEvent -> bool, mut replays: bool, mut has_progress: bool)
+    needs { http.Client, std.sys.Clock }
+    fails { omp.llm.Trouble }
+{
+    while s.next()? is .Some(frame) {
+        if kiro_exception(frame, mut replays) is .Some(t) { fail t.clone() }
+        if a.push(frame, on)? {
+            has_progress = true
+            s.progress()
+        }
+        if a.draft.is_stopped { fail omp.llm.aborted() }
+    }
+}
