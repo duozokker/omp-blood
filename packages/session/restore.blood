@@ -1,0 +1,135 @@
+/// `--restore`: the session goes on with the turn its last process was in when it ended.
+namespace omp.session
+
+/// The last batch of tool calls since the person's last prompt.
+priv struct ToolBatch { place: u64, calls: Vec<PendingCall> }
+
+priv fn last_batch(branch: Vec<omp.core.Entry>) -> Option<ToolBatch> {
+    let i = branch.len()
+    while i > 0 {
+        i -= 1
+        if branch[i].kind == "reset_boundary" || has_role(branch[i], "user") { return .None }
+        if !has_role(branch[i], "assistant") { continue }
+        let calls = tool_calls_in(message_of(branch[i]))
+        if !calls.is_empty() { return .Some(ToolBatch { place: i, calls }) }
+    }
+    .None
+}
+
+/// Whether a call of the last batch began to run. What it did may have happened although its result is missing, so the batch
+/// must not run again.
+priv fn last_batch_started(branch: Vec<omp.core.Entry>) -> bool {
+    let batch = last_batch(branch) ?? return false
+    for e in branch[batch.place + 1..branch.len()] {
+        let data = note_data(e, "tool_execution_start") ?? continue
+        let id = omp.core.text_or(data, "toolCallId", "")
+        if batch.calls.any({ c => c.id == id }) { return true }
+    }
+    false
+}
+
+/// The answer whose calls can all run again: each of them failed, and nothing but the record of the abort came after.
+priv fn replay_from(branch: Vec<omp.core.Entry>) -> Option<str> {
+    let batch = last_batch(branch) ?? return .None
+    let stop = omp.core.text_or(message_of(branch[batch.place]), "stopReason", "")
+    if stop != "toolUse" && stop != "stop" { return .None }
+    let (failed, closed): (u64, bool) = (0, false)
+    for e in branch[batch.place + 1..branch.len()] {
+        if (e.kind != "message" && e.kind != "custom_message") || is_eval_state(e) { continue }
+        let m = message_of(e)
+        let why = omp.core.text_or(m, "stopReason", "")
+        if !closed && has_role(e, "assistant") && (why == "aborted" || why == "error") {
+            closed = true
+            continue
+        }
+        let id = omp.core.text_or(m, "toolCallId", "")
+        let skipped = omp.core.text_or(omp.core.at(m, "details") ?? .Null, "source", "") == "assistant_stop_skipped"
+        if closed || skipped || !has_role(e, "toolResult") || omp.core.at(m, "isError") != .Some(.Bool(true)) || !batch.calls.any({ c => c.id == id }) { return .None }
+        failed += 1
+    }
+    if failed == batch.calls.len() { .Some(branch[batch.place].id.clone()) } else { .None }
+}
+
+/// Readies the turn that was cut off for another try: it is closed as an aborted one. When none of its last calls had begun, the
+/// leaf goes back to them, and the agent runs them again. `beside`: agents that go on by themselves, behind the calls that started
+/// them. A batch with such a call is not run again; the answer are the agents the model then has to hear of. `.None`: no turn
+/// was cut off.
+pub fn Log.restore_turn(mut l: Log, model: AnswerModel, beside: Vec<(str, str)>) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let branch = l.branch()
+    if !has_restorable_turn(branch) { return .None }
+    let _ = l.close_cut_turn(.Some(model.clone()), true)
+    let ids: Vec<str> = []
+    if last_batch(branch) is .Some(batch) { for c in batch.calls { for (call, id) in beside { if call == c.id { ids.push(id.clone()) } } } }
+    branch = l.branch()
+    if ids.is_empty() && !last_batch_started(branch) { if replay_from(branch) is .Some(id) { let _ = l.go_to(.Some(id)) } }
+    .Some(ids)
+}
+
+/// An agent whose turn was cut off with its parent's process. `call` is the tool call that started it, `parent` is empty for the
+/// main agent's own.
+pub struct CutAgent { pub id: str, pub parent: str, pub call: str }
+
+/// The calls of `parent` that started agents of the list, and those agents.
+pub fn started_by(all: Vec<CutAgent>, parent: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for a in all { if a.parent == parent && !a.call.is_empty() { out.push((a.call.clone(), a.id.clone())) } }
+    out
+}
+
+/// When the process before this one took the session up, and the agents it went on with. This one has noted its own start.
+priv struct Before { start: str, again: Vec<str> }
+
+priv fn process_before(entries: Vec<omp.core.Entry>) -> Option<Before> {
+    let again: Vec<str> = []
+    let ours = false
+    for i in 0..entries.len() {
+        let e = entries[entries.len() - 1 - i]
+        if e.kind != "custom" { continue }
+        match omp.core.text_or(e.body, "customType", "") {
+            "session_activation" => {
+                if ours { return .Some(Before { start: e.time.clone(), again }) }
+                ours = true
+            },
+            "subagent_reactivation" => if ours { again.push(omp.core.text_or(e.body, "data", "")) },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// The agents of a session that its last process was running when it ended, parents before their own. Work that an earlier process
+/// left is not taken up again.
+pub fn cut_agents(l: Log, agent_dir: str) -> Vec<CutAgent> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let out: Vec<CutAgent> = []
+    if !l.file.ends_with(".jsonl") { return out }
+    let before = process_before(l.entries) ?? return out
+    let level = [(l.file[0..l.file.len() - 6].clone(), "")].to_vec()
+    while !level.is_empty() {
+        let below: Vec<(str, str)> = []
+        for (dir, parent) in level {
+            let names: Vec<str> = []
+            for e in std.sys.Fs.list(dir) ?? [] { if e.name.ends_with(".jsonl") && !e.name.starts_with("__advisor") { names.push(e.name[0..e.name.len() - 6].clone()) } }
+            names.sort()
+            for id in names {
+                below.push((std.path.join(dir, id), id.clone()))
+                if cut_agent(std.path.join(dir, "$id.jsonl"), id, parent, before, l.cwd, agent_dir) is .Some(a) { out.push(a.clone()) }
+            }
+        }
+        level = below
+    }
+    out
+}
+
+priv fn cut_agent(file: str, id: str, parent: str, before: Before, cwd: str, agent_dir: str) -> Option<CutAgent> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if std.sys.Fs.exists("$file.tombstone") ?? false { return .None }
+    let l = open(file, cwd, agent_dir) catch { _ => return .None }
+    if !has_restorable_turn(l.branch()) { return .None }
+    let (said, init) = ("", std.json.Value.Null)
+    for e in l.entries {
+        if e.kind == "message" { said = e.time.clone() }
+        if e.kind == "session_init" { init = e.body.clone() }
+    }
+    if said.is_empty() || (said <= before.start && !before.again.contains(id)) { return .None }
+    if init.is_null() || omp.core.flag_at(init, "isolated") == .Some(true) || !(std.sys.Fs.exists(omp.core.text_or(l.header, "cwd", "")) ?? false) { return .None }
+    .Some(CutAgent { id: id.clone(), parent: parent.clone(), call: omp.core.text_or(init, "parentToolCallId", "") })
+}

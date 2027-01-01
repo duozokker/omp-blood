@@ -1,0 +1,116 @@
+/// Rules that ask: a judge is put a yes-or-no question about everything the model has finished, and a yes becomes a warning. It never
+/// interrupts, for what it is about has happened already.
+namespace omp.agent
+
+/// From this probability on a rule counts as broken.
+const JUDGED_YES: f64 = 0.7
+/// How long a run that is done waits for answers that are out.
+const JUDGED_WAIT_MS: i64 = 5_000
+/// As much of an output as is judged. Upstream cuts at 32,000 of the judge's own tokens; without its vocabulary this stays below.
+const JUDGED_BYTES: u64 = 96_000
+
+/// What came of questions that were put to the judge: how likely each is a yes, in their order. None at all when the judge failed.
+pub struct Verdict { pub yes: Vec<f64> = [], pub error: str = "" }
+
+/// Something the model has finished: a reply, its thoughts, or what one call writes into one file.
+priv struct Finished { out: Output, text: str, subject: str }
+
+/// Questions that are out.
+priv struct AtJudge { id: str, subject: str, rules: Vec<omp.prompt.Rule> }
+
+/// The parts of an answer as rules see them: each call, file by file, then the words, then the thoughts.
+priv fn finished_in(m: omp.core.Message, o: Options) -> Vec<Finished> needs { Sources } {
+    let out: Vec<Finished> = []
+    let (words, thoughts): (Vec<str>, Vec<str>) = ([], [])
+    for b in m.content {
+        match b {
+            .Text { text, .. } => words.push(text.clone()),
+            .Thinking { text, .. } => thoughts.push(text.clone()),
+            .Call(call) => {
+                let files = Sources.written(call, o.context)
+                for (path, text) in files {
+                    let x = Output { source: .Tool, tool: call.name.clone(), call: call.id.clone(), paths: path_names(path, o.context.cwd) }
+                    out.push(Finished { out: x, text: text.clone(), subject: "`${call.name}` call on `$path`" })
+                }
+                if files.is_empty() {
+                    let paths = argument_paths(call.arguments, o.context.cwd)
+                    let subject = if paths.is_empty() { "`${call.name}` call" } else { "`${call.name}` call on `${paths[0]}`" }
+                    out.push(Finished { out: Output { source: .Tool, tool: call.name.clone(), call: call.id.clone(), paths }, text: call.arguments.encode(), subject })
+                }
+            },
+            _ => {},
+        }
+    }
+    for (source, parts, subject) in [(Stream.Text, words, "reply"), (Stream.Thinking, thoughts, "reasoning")] {
+        let text = std.text.join(parts, "\n\n")
+        if !text.trim().is_empty() { out.push(Finished { out: Output { source }, text, subject: subject.clone() }) }
+    }
+    out
+}
+
+/// The rules whose question has to be asked about this. Patterns beside the question are a cheap look first.
+priv fn to_ask(rules: Vec<Watched>, x: Finished) -> Vec<Watched> {
+    let out: Vec<Watched> = []
+    for r in rules {
+        if r.question.is_empty() || !hears(r, x.out) { continue }
+        let is_bare = r.patterns.is_empty() && r.code.is_empty()
+        if is_bare || r.patterns.any({ p => p.is_match(x.text) }) || (x.out.source == .Tool && !r.code.is_empty() && has_code(x, r.code)) { out.push(r.clone()) }
+    }
+    out
+}
+
+priv fn put_to_judge(x: Finished, rules: Vec<Watched>, o: Options) -> str needs { Sources } {
+    let ctx = o.context.clone()
+    ctx.model = .Some(o.model.clone())
+    let text = x.text[0..std.text.floor_char_boundary(x.text, std.num.min(x.text.len(), JUDGED_BYTES))].clone()
+    Sources.weigh(x.subject, text, [r.question.clone() for r in rules], ctx)
+}
+
+/// Asks about everything in a finished answer, without waiting.
+priv fn judge_answer(mut l: Loop, m: omp.core.Message) needs { Sources, omp.core.Settings } {
+    if m.stop == .Error || m.stop == .Aborted || !omp.core.setting_flag("ttsr.enabled", true) { return }
+    let policy = rule_policy(l.memory)
+    let rules = l.watched.filter({ r => !r.question.is_empty() && may_speak(policy, r.rule) })
+    if rules.is_empty() { return }
+    for x in finished_in(m, l.o) {
+        let due = to_ask(rules, x)
+        if due.is_empty() { continue }
+        let id = put_to_judge(x, due, l.o)
+        if !id.is_empty() { l.asked.push(AtJudge { id, subject: x.subject.clone(), rules: [r.rule.clone() for r in due] }) }
+    }
+}
+
+/// The warnings that came of the questions, each rule once. With `waits` those still out get a while.
+priv fn warnings(mut l: Loop, waits: bool) -> Vec<omp.core.Message> needs { Sources, omp.core.Front, omp.core.Settings, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<omp.core.Message> = []
+    let until = now_ms() + JUDGED_WAIT_MS
+    loop {
+        let open: Vec<AtJudge> = []
+        for a in l.asked {
+            let .Some(v) = Sources.verdict(a.id) else {
+                open.push(a.clone())
+                continue
+            }
+            let policy = rule_policy(l.memory)
+            let found: Vec<Match> = []
+            for i in 0..std.num.min(a.rules.len(), v.yes.len()) { if v.yes[i] >= JUDGED_YES && may_speak(policy, a.rules[i]) { found.push(Match { rule: a.rules[i].clone(), excerpt: "" }) } }
+            if found.is_empty() { continue }
+            // Claimed at once, or an answer about another part would say the same again.
+            for x in found { note_told(mut l.memory, x.rule.name, l.memory.turns) }
+            announce(found)
+            out.push(warning_note(a.subject, l.o, found))
+        }
+        l.asked = open
+        if !waits || l.asked.is_empty() || now_ms() >= until || omp.core.Front.stopped() { return out }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+}
+
+priv fn warning_note(subject: str, o: Options, found: Vec<Match>) -> omp.core.Message needs { std.sys.Clock } {
+    let parts = [worded("system/ttsr-warning", [
+        ("name", .Str(x.rule.name.clone())), ("path", .Str(shown_path(o, x.rule.path))), ("subject", .Str(subject.clone())), ("content", .Str(x.rule.content.clone()))
+    ]) for x in found]
+    let m = hidden_note(RULE_NOTE, std.text.join(parts, "\n\n"), "agent")
+    m.details = .Some(json_of([("rules", omp.core.list([std.json.Value.Str(n.clone()) for n in names_of(found)]))]))
+    m
+}
