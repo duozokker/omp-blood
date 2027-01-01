@@ -427,7 +427,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-312 (P2) `agent_pause{messages,yielded,awaiting}` is emitted when a run stops but background jobs/subagents will wake it; `waitForRunEnd` covers the whole run including wakes. packages/coding-agent/src/session/agent-session.ts:7683
 - [ ] AGENT-313 (P2) Side turns (`/btw`, `/omfg`, IRC replies) run on a snapshot with tools restricted, without touching history; Esc cancels only the side turn; a finished /btw can be branched into a new session. packages/coding-agent/src/session/agent-session.ts:17995
 - [ ] AGENT-314 (P2) IRC messages and peer wakes are delivered as asides while busy and start an observed wake turn when idle. packages/coding-agent/src/session/agent-session.ts:2497
-- [ ] AGENT-315 (P2) A power assertion (prevent sleep) is held while a run is in flight and released on pause or end. packages/coding-agent/src/session/agent-session.ts:2075
+- [x] AGENT-315 (P2) A power assertion (prevent sleep) is held while a run is in flight and released on pause or end. packages/coding-agent/src/session/agent-session.ts:2075
 - [ ] AGENT-316 (P2) Titles are generated from the first prompt and refreshed on replan (`title.generator` fork, `refreshOnReplan` true); abort cancels generation. packages/coding-agent/src/session/agent-session.ts:15163
 - [ ] AGENT-317 (P2) Dispose/quit: stop retries and compaction, cancel own jobs, release browser/computer/MCP resources, flush the session. packages/coding-agent/src/session/agent-session.ts:9319
 
