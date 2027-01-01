@@ -424,7 +424,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-321 (P2) A candidate rejecting with 401/402/403/451 is skipped for the process; 404 or "model not served" 400 for 5 min; a timeout for 30 s per session; skipped reasons appear in the error. packages/coding-agent/src/judgment/index.ts:169
 - [ ] TASK-322 (P2) Image inputs require non-empty base64 and an image MIME type and only image-capable candidates are used; box questions need a candidate that answers boxes. packages/coding-agent/src/judgment/index.ts:633
 - [ ] TASK-323 (P2) Answers are cached in SQLite `~/.omp/cache/judgment-cache.db` (env `OMP_JUDGMENT_CACHE_DB`) keyed by sha256 of the canonical state (stored zstd), model and question; busy database never blocks. packages/coding-agent/src/judgment/cache.ts:58
-- [ ] TASK-324 (P2) Judge usage and compact answers are journaled into the session's model-usage ledger with the leaf id. packages/coding-agent/src/judgment/index.ts:149
+- [x] TASK-324 (P2) Judge usage and compact answers are journaled into the session's model-usage ledger with the leaf id. packages/coding-agent/src/judgment/index.ts:149
 - [ ] TASK-325 (P3) Cache pruning keeps at most 10,000 samples per question in batches of 512 and drops states whose answers aged out. packages/coding-agent/src/judgment/cache-prune.ts:8
 - [ ] TASK-326 (P3) `--no-judge` restricts judge calls to the active session model's provider. packages/coding-agent/src/commands/launch-help.ts:103
 
