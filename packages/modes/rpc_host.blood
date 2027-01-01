@@ -97,6 +97,10 @@ priv struct Ask {
     updates: Vec<std.json.Value> = []
 }
 
+/// The user's messages of both queues, those the agent has taken first, and how many of the steering ones it has.
+@derive(Eq)
+priv struct Chips { steering: Vec<str> = [], follow_up: Vec<str> = [], taken: u64 = 0 }
+
 /// Everything the tasks of RPC mode share.
 priv struct Desk {
     feed: EventFeed = EventFeed.new()
@@ -126,11 +130,23 @@ priv struct Desk {
     active: bool = false
     /// Session changes in progress.
     holds: u64 = 0
+    /// The turn a compaction cut off. Its prompts stay open until `go_on`; `resumes` is what takes it up.
+    cut: Option<u64> = .None
+    resumes: Option<Vec<omp.core.Message>> = .None
     /// Aborts without an answer yet.
     aborting: u64 = 0
 
     steering: Vec<Queued> = []
     follow_up: Vec<Queued> = []
+    /// What the agent took of both queues and the conversation does not have yet.
+    sent_steering: Vec<Queued> = []
+    sent_follow_up: Vec<Queued> = []
+    /// The client has the taken messages back, so the run must not return them.
+    withdrawn: bool = false
+    /// The client stopped the turn and took back what waited; nobody has asked yet what becomes of the rest.
+    broken_off: bool = false
+    /// The queues as the client was last told.
+    shown: Chips = Chips {}
     /// Words for the next request that neither stop anything nor show as queued.
     asides: Vec<Queued> = []
     keys: u64 = 0
@@ -210,33 +226,57 @@ priv fn enqueue(mut d: Desk, message: Queued, follow_up: bool) -> u64 {
     d.keys
 }
 
-priv fn chips(list: Vec<Queued>) -> Vec<str> {
+priv fn typed_chips(sent: Vec<Queued>, list: Vec<Queued>) -> Vec<str> {
     let out: Vec<str> = []
-    for q in list { out.push(chip(q)) }
+    for q in sent { if q.by_user { out.push(chip(q)) } }
+    for q in list { if q.by_user { out.push(chip(q)) } }
     out
 }
 
-/// The `queue_update` after a change.
+priv fn chips(d: Desk) -> Chips {
+    Chips { steering: typed_chips(d.sent_steering, d.steering), follow_up: typed_chips(d.sent_follow_up, d.follow_up), taken: d.sent_steering.filter({ q => q.by_user }).len() }
+}
+
+/// The `queue_update`, if the client has not seen the queues like this.
 priv fn queue_frames(mut d: Desk) -> Vec<std.json.Value> {
-    frames_of(mut d, .QueueUpdate { steering: chips(d.steering), follow_up: chips(d.follow_up) })
+    let now = chips(d)
+    if now == d.shown { return [] }
+    d.shown = now.clone()
+    frames_of(mut d, .QueueUpdate { steering: now.steering, follow_up: now.follow_up, live_steered: now.taken })
+}
+
+priv fn place_of(sent: Vec<Queued>, m: omp.core.Message) -> Option<u64> {
+    for i in 0..sent.len() { if !sent[i].messages.is_empty() && sent[i].messages[sent[i].messages.len() - 1].timestamp == m.timestamp { return .Some(i) } }
+    .None
+}
+
+/// The conversation has `m`: it waits no longer.
+priv fn arrived(mut d: Desk, m: omp.core.Message) -> Vec<std.json.Value> {
+    if place_of(d.sent_steering, m) is .Some(i) { let _ = try d.sent_steering.remove(i) } else if place_of(d.sent_follow_up, m) is .Some(i) { let _ = try d.sent_follow_up.remove(i) }
+    queue_frames(mut d)
 }
 
 /// The next messages of a queue: the first entry, or all of them.
 priv fn take(mut d: Desk, follow_up: bool, all: bool) -> Vec<omp.core.Message> {
     let out: Vec<omp.core.Message> = []
+    d.withdrawn = false
+    if follow_up { d.sent_follow_up = [] } else { d.sent_steering = [] }
     loop {
         let first = if follow_up { try d.follow_up.remove(0) } else { try d.steering.remove(0) }
         let .Ok(q) = first else { return out }
         for m in q.messages { out.push(m.clone()) }
+        if follow_up { d.sent_follow_up.push(q) } else { d.sent_steering.push(q) }
         if !all { return out }
     }
 }
 
 /// What a stopped run took and never used waits in front again, each of the user's messages with what came before it.
 priv fn put_back(mut d: Desk, messages: Vec<omp.core.Message>, follow_up: bool) {
-    let back: Vec<Queued> = []
+    if d.withdrawn { return }
+    let back = if follow_up { std.mem.take(mut d.sent_follow_up) } else { std.mem.take(mut d.sent_steering) }
     let group: Vec<omp.core.Message> = []
-    for i in 0..messages.len() {
+    // Messages that never were in the queue.
+    for i in 0..(if back.is_empty() { messages.len() } else { 0 }) {
         group.push(messages[i].clone())
         let by_user = messages[i].role == .User
         if !by_user && i + 1 < messages.len() { continue }
@@ -299,10 +339,15 @@ priv fn frames_of(mut d: Desk, event: omp.core.Event) -> Vec<std.json.Value> {
     if d.feed.frame(event) is .Some(f) { out.push(f) }
     match event {
         .AgentStart => d.active = true,
+        .MessageStart(m) => out.append_move(arrived(mut d, m)),
         .Notice { text, source, .. } if source == "cost-gate" => d.capped = text.clone(),
         .AgentEnd { messages } => {
             for m in messages { d.failed = if m.role == .Assistant && m.stop == .Error { .Some(m.clone()) } else { .None } }
             yielded(mut d, outcome(messages, d.capped))
+            // What the run left is back in the queue by now.
+            d.sent_steering = []
+            d.sent_follow_up = []
+            out.append_move(queue_frames(mut d))
         },
         .Other { kind, data } if kind == "agent_pause" && omp.core.flag_at(data, "yielded") == .Some(true) => {
             let messages: Vec<omp.core.Message> = []
@@ -383,7 +428,7 @@ priv fn abort_open(mut d: Desk, only_taken: bool) {
     }
 }
 
-priv fn is_busy(d: Desk) -> bool { d.running || d.next is .Some(_) || !d.steering.is_empty() || !d.follow_up.is_empty() || has_asides(d) || d.holds > 0 }
+priv fn is_busy(d: Desk) -> bool { d.running || d.next is .Some(_) || !d.steering.is_empty() || !d.follow_up.is_empty() || has_asides(d) || d.holds > 0 || d.cut is .Some(_) }
 
 /// The `prompt_result` frames that can go out now. `again`: asking again may help after what went wrong.
 priv fn results(mut d: Desk, settled: bool, again: bool) -> Vec<std.json.Value> {

@@ -98,6 +98,7 @@ async function toolCall(event, scope) {
 	let result;
 	let input;
 	let blocked;
+	const shown = JSON.stringify(event.input);
 	await everyHandler("tool_call", async (extension, handler) => {
 		const answer = await runHandler(extension, handler, event, { ...scope, limit: limits.toolCall, failed: reason => ({ block: true, reason }) });
 		if (!answer) return false;
@@ -114,8 +115,9 @@ async function toolCall(event, scope) {
 	if (blocked) return blocked;
 	if (scope.signal?.aborted) return { block: true, reason: "Tool execution was cancelled while an extension handler was pending" };
 	const additionalContext = joined(contexts);
-	if (input === undefined && additionalContext === undefined) return result;
-	return { ...result, ...(input !== undefined && { input }), ...(additionalContext !== undefined && { additionalContext }) };
+	const edited = JSON.stringify(event.input) === shown ? undefined : event.input;
+	if (input === undefined && edited === undefined && additionalContext === undefined) return result;
+	return { ...result, ...(input !== undefined && { input }), ...(edited !== undefined && { edited }), ...(additionalContext !== undefined && { additionalContext }) };
 }
 
 async function finalToolCall(event, scope) {
@@ -153,7 +155,29 @@ const hasContent = message => {
 	return typeof message.content === "string" || Array.isArray(message.content);
 };
 
+// Inline secret references are atoms in the editor. Only the surrounding text
+// belongs in the user text block. Keep the provider copy for context round trips.
+function showReferences(message) {
+	if (message?.role !== "user" || message.richText || !Array.isArray(message.content)) return;
+	const block = message.content.find(part => part.type === "text");
+	if (!block?.text?.includes("$$")) return;
+	const original = block.text;
+	const richText = [];
+	let from = 0;
+	for (const match of original.matchAll(/\$\$((?:[A-Z0-9]+_)?[A-Z0-9]{12}(?::[ULCM])?)\$\$/g)) {
+		if (from < match.index) richText.push(original.slice(from, match.index));
+		richText.push({ type: "secret", id: "", ref: match[1] });
+		from = match.index + match[0].length;
+	}
+	if (!from) return;
+	if (from < original.length) richText.push(original.slice(from));
+	message.richText = richText;
+	block.text = richText.filter(part => typeof part === "string").join("");
+	return { original, shown: block.text, richText: structuredClone(richText) };
+}
+
 async function context(event, scope) {
+	const references = event.messages.map(showReferences).filter(Boolean);
 	let messages = event.messages;
 	let changed = false;
 	await everyHandler("context", async (extension, handler) => {
@@ -170,7 +194,17 @@ async function context(event, scope) {
 		messages = sound;
 		changed = true;
 	});
-	return changed ? { messages } : undefined;
+	if (!changed) return;
+	for (const message of messages) {
+		if (message.role !== "user" || !message.richText || !Array.isArray(message.content)) continue;
+		const block = message.content.find(part => part.type === "text");
+		const saved = references.find(item => item.shown === block?.text && isDeepStrictEqual(item.richText, message.richText));
+		if (saved) {
+			block.text = saved.original;
+			delete message.richText;
+		}
+	}
+	return { messages };
 }
 
 async function beforeAgentStart(event, scope) {
@@ -386,6 +420,8 @@ export async function emit(event, scope = {}) {
 	// An abort signal cannot travel, so events that have one get it here.
 	if (scope.signal && (event.type === "session_stop" || event.type.startsWith("session_before_"))) event.signal = scope.signal;
 	if (event.type === "session_start") start = event;
+	if (event.type === "message_start" || event.type === "message_end") showReferences(event.message);
+	if (event.type === "agent_end") event.messages.forEach(showReferences);
 	const rule = event.type === "session_shutdown" ? ended => shutdown(ended) : (RULES[event.type] ?? plain);
 	const result = await rule(event, scope);
 	flushRegistry();
