@@ -1016,7 +1016,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-666 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
 - [x] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
 - [ ] FILE-668 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
-- [x] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
+- [x] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `Aborted: Cancelled` (recorded with 19.9.1). packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
 
 ## Gaps
 
