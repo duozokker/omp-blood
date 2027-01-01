@@ -1,0 +1,132 @@
+/// Embeddings against a server of fixed answers: what is sent, what is stored, and what a failure costs.
+namespace omp.memory
+
+priv const EMBED_URL: str = "http://u:pw@vectors.test/v1"
+priv const EMBED_AT: str = "/v1/embeddings"
+
+priv fn embedding_settings(more: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = [("memory.backend", .Str("mnemopi")), ("mnemopi.embeddingApiUrl", .Str("$EMBED_URL/")), ("mnemopi.embeddingApiKey", .Str("MY_KEY")), ("mnemopi.llmMode", .Str("none"))]
+    out.append_cloned(more)
+    out
+}
+
+priv fn vectors(rows: Vec<str>) -> str { "{\"data\":[${std.text.join(rows.map({ r => "{\"embedding\":$r}" }), ",")}]}" }
+
+priv fn on_disk(bank: Bank, sql: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_bank(bank, { mut db => std.text.join(rows(mut db, sql, [])?.map({ r => omp.session.text_col(r, 0) }), " ") })?
+}
+
+test "a memory is embedded beside the conversation, and a question finds it without sharing a word" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let held = std.sync.Shared.new_mutex(Held {})
+        defer std.sync.Shared.release_mutex(move held)
+        let set = embedding_settings([("mnemopi.embeddingModel", .Str("qwen3-embed")), ("mnemopi.embeddingInputType", .Bool(true)), ("mnemopi.embeddingQueryPrefix", .Str("query: "))])
+        provide {
+            std.sys.Clock.Test, omp.core.Settings.Of(set), Desk.Live(held), SideOf(""), http.Client.Stub(.empty())
+            std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [("HOME", t.path()), ("PI_CODING_AGENT_DIR", t.path()), ("MY_KEY", "secret")])?)
+        } {
+            let bank = scope_of(context().cwd).retain
+            assert use_tool("retain", "c1", r#"{"items":[{"content":"Likes green tea"},{"content":"Deploys with make"}]}"#) == "2 memories stored."
+            assert http.ClientStubCtrl.requests().is_empty()
+            http.ClientStubCtrl.on_post(EMBED_AT, 200, vectors(["[1, 0.1]", "[0,1]"]))
+            assert std.text.join(settle(context()), "|") == ""
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1 && body_of(sent[0]) == r#"{"model":"qwen3-embed","input":["Likes green tea","Deploys with make"],"input_type":"passage"}"#
+            assert sent[0].headers.get("Authorization") == .Some("Bearer secret")
+            assert on_disk(bank, "SELECT model || embedding_json FROM memory_embeddings ORDER BY rowid")? == "qwen3-embed[1,0.10000000149011612] qwen3-embed[0,1]"
+            // Nothing is missing any more.
+            http.ClientStubCtrl.clear_requests()
+            assert settle(context()).is_empty() && http.ClientStubCtrl.requests().is_empty()
+
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post(EMBED_AT, 200, vectors(["[1,0]"]))
+            let found = use_tool("recall", "c2", r#"{"query":"beverage?"}"#)
+            assert found.starts_with("Found 1 relevant memory") && found.contains("Likes green tea")
+            assert body_of(http.ClientStubCtrl.requests()[0]) == r#"{"model":"qwen3-embed","input":["query: beverage?"],"input_type":"query"}"#
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post(EMBED_AT, 401, "bad key sk-abcdefghijklmnop1234\n now")
+            assert use_tool("recall", "c3", r#"{"query":"beverage?"}"#) == "No relevant memories found."
+            assert use_tool("recall", "c4", r#"{"query":"tea?"}"#).contains("green tea")
+            assert settle(context()) == ["Memory embeddings failed (HTTP 401 from http://vectors.test/v1, model qwen3-embed); recall falls back to keyword search: bad key [REDACTED] now"]
+            assert use_tool("recall", "c5", r#"{"query":"beverage?"}"#) == "No relevant memories found." && settle(context()).is_empty()
+        }
+    }
+}
+
+test "a refused text stays alone without an embedding, and a new model replaces all vectors or none" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let held = std.sync.Shared.new_mutex(Held {})
+        defer std.sync.Shared.release_mutex(move held)
+        let bank = Bank { name: "b", path: std.path.join(t.path(), "m.db") }
+        let e = Embedder { url: EMBED_URL.clone(), key: "", model: "one", typed: false, floor: 0.65, longest: 8192, batch: 64 }
+        provide { std.sys.Clock.Test, Desk.Live(held), http.Client.Stub(.empty()) } {
+            let _ = remember(bank, Memory { content: "good" })?
+            let _ = remember(bank, Memory { content: "<img" })?
+            answer_with(422, "no images")
+            embed_bank(bank, e)?
+            // The whole batch is refused and the harmless text too: the server is wrong, not a memory.
+            assert http.ClientStubCtrl.requests().len() == 2 && http.ClientStubCtrl.requests().filter({ r => body_of(r).contains("\"input\":[\"$PROBE\"]}") }).len() == 1
+            assert Desk.held().warnings.len() == 1 && on_disk(bank, "SELECT memory_id FROM embedding_refusals")? == ""
+            assert only_refused(embed_fitted(e, ["<img"], true))
+            assert embed_fitted(Embedder { url: "http://gone.test", key: "", model: "one", typed: false, floor: 0.65, longest: 8192, batch: 64 }, ["x"], true) is .None
+
+            answer_with(200, vectors(["[1]", "[0]"]))
+            embed_bank(bank, e)?
+            assert on_disk(bank, "SELECT model || embedding_json FROM memory_embeddings ORDER BY rowid")? == "one[1] one[0]"
+            let other = e.clone()
+            other.model = "two"
+            embed_bank(bank, other)?
+            // The answer to one probe text had two rows: the old vectors stay.
+            assert on_disk(bank, "SELECT model FROM memory_embeddings")? == "one one"
+            let _ = remember(bank, Memory { content: "third" })?
+            save_vectors(bank, "two", [(unembedded_first(bank)?, Embedded.Vector([0.5]))], true)?
+            assert on_disk(bank, "SELECT model || embedding_json FROM memory_embeddings")? == "two[0.5]"
+            assert digest_of("hello world") == base36(omp.session.bun_hash("hello world"))
+        }
+    }
+}
+
+priv fn unembedded_first(bank: Bank) -> Unembedded needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } { with_bank(bank, { mut db => unembedded(mut db, "two", true)?[0].clone() })? }
+
+test "a text that is too long is cut until it fits" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, Desk.Empty, http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post(EMBED_AT, 500, "input (900 tokens) is too large to process")
+            let e = Embedder { url: EMBED_URL.clone(), key: "", model: "one", typed: false, floor: 0.65, longest: 0, batch: 64 }
+            assert only_refused(embed_all(e, ["a".repeat(1100)]))
+            let sizes = http.ClientStubCtrl.requests().map({ r => "${body_of(r).len() - r#"{"model":"one","input":[""]}"#.len()}" })
+            assert std.text.join(sizes, " ") == "1100 554 279"
+            assert http.ClientStubCtrl.requests()[0].headers.get("Authorization") == .Some("Basic dTpwdw==")
+        }
+    }
+}
+
+test "which model embeds, and which ones cannot" {
+    provide { std.sys.Host } {
+        for (set, env, want) in [
+            ("{}", "", "none"), (r#"{"mnemopi.embeddingModel":"openai/text-embedding-3-small"}"#, "", "none")
+            (r#"{"mnemopi.embeddingModel":"openai/text-embedding-3-small"}"#, "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1 k openai/text-embedding-3-small 0.65")
+            (r#"{"mnemopi.embeddingVariant":"multilingual"}"#, "MNEMOPI_EMBEDDING_API_URL", "k  intfloat/multilingual-e5-large 0.65")
+            (r#"{"mnemopi.embeddingApiUrl":"http://x/v1","mnemopi.embeddingModel":"Harrier"}"#, "", "http://x/v1  Harrier 0.5")
+            (r#"{"mnemopi.embeddingApiUrl":"http://x/v1","mnemopi.denseMinCosine":3}"#, "", "http://x/v1  BAAI/bge-base-en-v1.5 1")
+            (r#"{"mnemopi.embeddingApiUrl":"http://x/v1","mnemopi.noEmbeddings":true}"#, "", "none"), (r#"{"mnemopi.embeddingApiUrl":"http://x/v1","models.offline":true}"#, "", "none")
+        ] {
+            provide { omp.core.Settings.Of(settings_of(std.json.Value.parse(set) ?? .Null)), std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [(if env.is_empty() { "NONE" } else { env.clone() }, "k")])?) } {
+                let got = match embedder() { .Some(e) => "${e.url} ${e.key} ${e.model} ${omp.util.js_number(e.floor)}", .None => "none" }
+                assert got == want
+            }
+        }
+    }
+}
+
+priv fn only_refused(rows: Option<Vec<Embedded>>) -> bool { match rows { .Some(r) => r.len() == 1 && r[0] is .Refused, .None => false } }
+
+/// The stub does not look at bodies, so each step has its own answer.
+priv fn answer_with(status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post(EMBED_AT, status, body)
+}
