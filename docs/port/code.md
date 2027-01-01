@@ -410,7 +410,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-288 (P2) Each user message of minPromptLength graphemes (floor 2) not starting with "/" starts one extraction (none while one runs) with previous human text (400 chars) and assistant context (800), code fences replaced "[code omitted]". packages/coding-agent/src/sharpshooter/extract.ts:199
 - [ ] CODE-289 (P2) Extraction requires tool `record_deltas` (2048 tokens, low reasoning); a delta needs kind (architecture_decision, product_decision, style_decision, constraint, rejected_approach, correction), source, three friction booleans and evidence that is a verbatim substring of the prompt. packages/coding-agent/src/sharpshooter/extract.ts:49
 - [x] CODE-290 (P2) Non-empty memory files are injected into the system prompt under "Project decision memory (sharpshooter). These are friction-earned decisions; follow them unless the user overrides.", cut at the token limit. packages/coding-agent/src/sharpshooter/backend.ts:126
-- [ ] CODE-291 (P2) Offline mode only uses the active session's provider, otherwise skips. packages/coding-agent/src/sharpshooter/extract.ts:173
+- [x] CODE-291 (P2) Offline mode only uses the active session's provider, otherwise skips. packages/coding-agent/src/sharpshooter/extract.ts:173
 
 ### sharpshooter: consolidation
 
