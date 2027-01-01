@@ -99,7 +99,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-043 (P2) A `userinfo` URL is fetched with the access token to fill email/accountId; its failure is ignored. packages/ai/src/registry/engine/common.ts:351
 - [x] AUTH-044 (P2) `paste-key` rules accept a pasted API key instead of a code (openrouter `sk-or-`, fireworks-nexus `fw_`), validated against the rule URL and stored never-expiring. packages/ai/src/registry/engine/oauth-code.ts:116
 - [x] AUTH-045 (P2) OpenRouter result is stored as a plain API key (`result \"api-key\"`), authorize params `callback_url`, port 54549. packages/catalog/src/compat/rules/auth/openrouter.kdl:1
-- [ ] AUTH-046 (P2) Manual-only native-scheme redirect (zai-coding-plan `zcode://zai-auth/callback`) registers an OS scheme handler on a desktop, restores the previous one afterwards, checks protocol/host/path/state and accepts `code` or `authCode`; on failure warns `Native OAuth callback setup failed; paste the authorization code instead`. packages/ai/src/registry/oauth/callback-server.ts:141
+- [x] AUTH-046 (P2) Manual-only native-scheme redirect (zai-coding-plan `zcode://zai-auth/callback`) registers an OS scheme handler on a desktop, restores the previous one afterwards, checks protocol/host/path/state and accepts `code` or `authCode`; on failure warns `Native OAuth callback setup failed; paste the authorization code instead`. packages/ai/src/registry/oauth/callback-server.ts:141
 
 ### Device-code flow
 
