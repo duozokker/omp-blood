@@ -258,7 +258,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 
 - [ ] AGENT-186 (P1) A prompt starting with `/` runs extension commands, then custom commands (which may return replacement text; empty = handled), then file slash commands and prompt templates; locally handled prompts never reach the model. packages/coding-agent/src/session/agent-session.ts:11906
 - [ ] AGENT-187 (P1) A prompt while a run streams needs `streamingBehavior` steer/followUp/aside, else it fails with the agent-busy error; turns the agent started itself are waited out instead. packages/coding-agent/src/session/agent-session.ts:12034
-- [ ] AGENT-188 (P1) Without a model: error `No model selected.` + hint to use /login, set an API key or create the agent db, then /model. packages/coding-agent/src/session/agent-session.ts:12753
+- [x] AGENT-188 (P1) Without a model: error `No model selected.` + hint to use /login, set an API key or create the agent db, then /model. packages/coding-agent/src/session/agent-session.ts:12753
 - [ ] AGENT-189 (P1) Without a key (and no fallback): `No API key found for <provider>.` + same hint; the typed text is handed back. packages/coding-agent/src/session/agent-session.ts:12779
 - [ ] AGENT-190 (P1) A prompt dropped before dispatch (Esc, preflight refusal, cost cap, preparation error) is returned to the editor with its follow-ups and not persisted. packages/coding-agent/src/session/agent-session.ts:12220
 - [ ] AGENT-191 (P1) Per turn the message list is: plan reference, plan/goal/vibe mode messages, roster/tool/skill notices, preludes and keyword notices, the user message, pending next-turn messages, @file mention messages, extension `before_agent_start` messages. packages/coding-agent/src/session/agent-session.ts:12799
@@ -287,7 +287,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 ### Abort and session transitions
 
 - [ ] AGENT-210 (P1) Esc/abort cancels retry wait, compaction, bash/eval, setup, title generation and pending post-prompt tasks, persists finished tool results, then waits for idle. packages/coding-agent/src/session/agent-session.ts:15730
-- [ ] AGENT-211 (P1) A user interrupt suppresses advisor and background-job auto-resume until the next typed prompt, steer or follow-up. packages/coding-agent/src/session/agent-session.ts:15755
+- [x] AGENT-211 (P1) A user interrupt suppresses advisor and background-job auto-resume until the next typed prompt, steer or follow-up. packages/coding-agent/src/session/agent-session.ts:15755
 - [ ] AGENT-212 (P1) `/new` aborts the run, cancels own background jobs, clears queues, closes provider sessions, and starts a new session file (`/delete` removes the old one); extensions may cancel via `session_before_switch`. packages/coding-agent/src/session/agent-session.ts:15979
 - [ ] AGENT-213 (P2) Interrupt-with-queued-input lets running bash/eval move to background jobs instead of killing them. packages/coding-agent/src/session/agent-session.ts:15743
 
