@@ -169,7 +169,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [x] TASK-108 (P2) Job ids are the requested name, suffixed `-2`, … on collision (agent id stays unsuffixed); labels are collapsed to one line, max 120 chars. packages/coding-agent/src/async/job-manager.ts:30
 - [x] TASK-109 (P2) Delivery-wave members are held until siblings land or a hold time derived from the slowest run expires. packages/coding-agent/src/async/job-manager.ts:29
 - [ ] TASK-110 (P2) Print mode: `async.printWake` (true) lets job results start turns before exit; owner jobs are drained on shutdown and cancelled with reason "Async job manager shutdown". packages/coding-agent/src/tools/settings.ts:1367
-- [ ] TASK-111 (P2) `async.widgets` (true) shows live widgets for running jobs in the TUI. packages/coding-agent/src/tools/settings.ts:1380
+- [x] TASK-111 (P2) `async.widgets` (true) shows live widgets for running jobs in the TUI. packages/coding-agent/src/tools/settings.ts:1380
 - [ ] TASK-112 (P2) Switching, clearing or replacing a session cancels its owner's jobs and drops queued deliveries. packages/coding-agent/src/async/job-manager.ts:1208
 
 ### wait tool
