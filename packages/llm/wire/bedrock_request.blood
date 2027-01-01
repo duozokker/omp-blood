@@ -1,0 +1,380 @@
+/// The `ConverseStream` request of Amazon Bedrock.
+///
+/// `converse_body(req, messages, schemas, force_cache)` gets messages already fitted to the model and one schema per tool.
+namespace omp.llm.wire
+
+/// The tool offered in place of none: Bedrock refuses a history with calls when a request has no tools at all.
+priv const CONVERSE_NO_TOOLS: str = "__no_tools__"
+priv const CONVERSE_BINDING_BETA: str = "thinking-binding-controls-2026-08-01"
+priv const CONVERSE_INTERLEAVED_BETA: str = "interleaved-thinking-2025-05-14"
+priv const CONVERSE_OUTPUT_UNKNOWN: u64 = 64_000
+priv const CONVERSE_OUTPUT_LEAST: u64 = 1024
+
+pub struct ConverseBody {
+    pub body: std.json.Value
+    /// `CONVERSE_NO_TOOLS` was offered, so a call to it is no call.
+    pub has_placeholder: bool = false
+}
+
+/// The marks that tell Bedrock what to cache: as many as the model takes, the last user turn first and then the system prompt.
+@derive(Copy)
+priv struct ConverseCachePoints { left: u64 = 0, is_long: bool = false }
+
+priv fn ConverseCachePoints.of(req: omp.core.ModelRequest, is_forced: bool) -> ConverseCachePoints {
+    let mode = omp.llm.quirk_text(req.model, "promptCacheMode")
+    if req.cache == "none" || mode == "automatic" || (mode != "explicit" && !is_forced) { return ConverseCachePoints {} }
+    let most = if mode == "explicit" { match omp.llm.quirk_value(req.model, "promptCacheMaximumCheckpoints") { .Some(v) => v.as_u64() ?? 0, .None => 0 } } else { 2 }
+    ConverseCachePoints { left: std.num.min(most, 2), is_long: req.cache == "long" && omp.llm.quirk(req.model, "supportsLongPromptCacheRetention") }
+}
+
+priv fn ConverseCachePoints.take(mut c: ConverseCachePoints) -> Option<std.json.Value> {
+    if c.left == 0 { return .None }
+    c.left -= 1
+    let o = omp.core.Obj.new()
+    o.text("type", "default")
+    if c.is_long { o.text("ttl", "1h") }
+    .Some(only("cachePoint", omp.core.Obj.done(move o)))
+}
+
+priv fn converse_image(data: str, mime: str) -> std.json.Value fails { omp.llm.Trouble } {
+    let format = match mime {
+        "image/jpeg" | "image/jpg" => "jpeg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => fail bad_request("Unknown image type: $mime"),
+    }
+    let o = omp.core.Obj.new()
+    o.put("source", only("bytes", .Str(data.clone())))
+    o.text("format", format)
+    only("image", omp.core.Obj.done(move o))
+}
+
+/// Text and images of a user message or a result. Audio becomes a note, video its contact sheet.
+priv fn converse_media(content: Vec<omp.core.Block>) -> Vec<omp.core.Block> {
+    let out: Vec<omp.core.Block> = []
+    for b in content {
+        if b is .Other(v) {
+            match omp.core.text_or(v, "type", "") {
+                "audio" => out.push(omp.core.Block.text(omp.llm.NO_AUDIO)),
+                "video" => out.push(match omp.core.at(v, "preview") { .Some(p) => omp.core.Block.from_json(p), .None => omp.core.Block.text(omp.llm.NO_VIDEO) }),
+                _ => {},
+            }
+        } else { out.push(b.clone()) }
+    }
+    out
+}
+
+priv fn converse_user(m: omp.core.Message) -> Vec<std.json.Value> fails { omp.llm.Trouble } {
+    let out: Vec<std.json.Value> = []
+    for b in converse_media(m.content) {
+        match b {
+            .Text { text, .. } => if !text.trim().is_empty() { out.push(google_text(text)) },
+            .Image { data, mime, .. } => out.push(converse_image(data, mime)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn converse_assistant(model: omp.core.Model, m: omp.core.Message) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    // Encrypted reasoning is the form that replays; its summary beside it silences the model.
+    let has_sealed = m.content.any({ b => match b { .Other(v) => !omp.core.text_or(v, "data", "").is_empty(), _ => false } })
+    for b in m.content {
+        match b {
+            .Text { text, .. } => if !text.trim().is_empty() { out.push(google_text(text)) },
+            .Call(call) => {
+                let o = omp.core.Obj.new()
+                o.text("toolUseId", omp.llm.plain_call_id(call.id))
+                o.text("name", call.name)
+                o.put("input", call.arguments.clone())
+                out.push(only("toolUse", omp.core.Obj.done(move o)))
+            },
+            .Other(v) => if omp.core.text_or(v, "type", "") == "redactedThinking" {
+                out.push(only("reasoningContent", only("redactedContent", .Str(omp.core.text_or(v, "data", "")))))
+            },
+            .Thinking { text, signature, carry } => {
+                let seal = signature.clone() ?? ""
+                if has_sealed && (seal.is_empty() || omp.llm.has_mark(carry, "summary")) { continue }
+                if seal.is_empty() {
+                    // Some models stream unsigned reasoning and yet refuse to get it back, so it returns as text.
+                    if !text.trim().is_empty() { out.push(google_text(omp.llm.thinking_as_text(model, text))) }
+                    continue
+                }
+                let o = omp.core.Obj.new()
+                o.text("text", text)
+                o.text("signature", seal)
+                out.push(only("reasoningContent", only("reasoningText", omp.core.Obj.done(move o))))
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// One `toolResult`. Images that may not stay inside go to `outside`.
+priv fn converse_result(model: omp.core.Model, m: omp.core.Message, mut outside: Vec<std.json.Value>) -> std.json.Value fails { omp.llm.Trouble } {
+    // Claude refuses a failed result with anything but text in it.
+    let moves_images = m.is_error || (omp.core.flag_at(model.raw, "requiresToolResultImageHoisting") ?? false)
+    let content: Vec<std.json.Value> = []
+    for b in converse_media(m.content) {
+        match b {
+            .Text { text, .. } => content.push(google_text(text)),
+            .Image { data, mime, .. } => {
+                let image = converse_image(data, mime)?
+                if moves_images {
+                    content.push(google_text("(see attached image)"))
+                    outside.push(image)
+                } else { content.push(image) }
+            },
+            _ => {},
+        }
+    }
+    let o = omp.core.Obj.new()
+    o.text("toolUseId", omp.llm.plain_call_id(m.call_id))
+    o.list("content", content)
+    o.text("status", if m.is_error { "error" } else { "success" })
+    only("toolResult", omp.core.Obj.done(move o))
+}
+
+/// Role and content of each message. All results of a turn share one user message.
+priv fn converse_turns(model: omp.core.Model, messages: Vec<omp.core.Message>) -> Vec<(str, Vec<std.json.Value>)> fails { omp.llm.Trouble } {
+    let out: Vec<(str, Vec<std.json.Value>)> = []
+    let results: Vec<std.json.Value> = []
+    let outside: Vec<std.json.Value> = []
+    for i in 0..messages.len() {
+        let m = messages[i].clone()
+        if m.role == .ToolResult {
+            results.push(converse_result(model, m, mut outside)?)
+            if i + 1 < messages.len() && messages[i + 1].role == .ToolResult { continue }
+            for image in outside { results.push(image.clone()) }
+            out.push(("user", std.mem.take(mut results)))
+            outside = []
+            continue
+        }
+        let (role, content) = if m.role == .Assistant { ("assistant", converse_assistant(model, m)) } else { ("user", converse_user(m)?) }
+        if !content.is_empty() { out.push((role, content)) }
+    }
+    out
+}
+
+priv fn converse_has_calls(turns: Vec<(str, Vec<std.json.Value>)>) -> bool {
+    turns.any({ t => t.1.any({ b => omp.core.at(b, "toolUse") is .Some(_) || omp.core.at(b, "toolResult") is .Some(_) }) })
+}
+
+priv fn converse_tool(name: str, description: str, schema: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("name", name)
+    // Leaving it out is fine, an empty one is refused.
+    if !description.is_empty() { o.text("description", description) }
+    o.put("inputSchema", only("json", schema.clone()))
+    only("toolSpec", omp.core.Obj.done(move o))
+}
+
+/// The tools and the choice among them; `true` when only the placeholder is offered.
+priv fn converse_tools(req: omp.core.ModelRequest, schemas: Vec<std.json.Value>, has_history: bool) -> Option<(omp.core.Obj, bool)> {
+    let is_off = req.tool_choice == .None && req.force_tool is .None
+    if is_off && !has_history { return .None }
+    let config = omp.core.Obj.new()
+    if req.tools.is_empty() {
+        if !is_off { return .None }
+        let schema = std.json.Value.parse(r#"{"type":"object","properties":{}}"#) ?? .Null
+        config.list("tools", [converse_tool(CONVERSE_NO_TOOLS, "Placeholder required by Bedrock validation. Do not call; answer with text.", schema)])
+        config.put("toolChoice", only("auto", empty_object()))
+        return .Some((config, true))
+    }
+    let tools: Vec<std.json.Value> = []
+    for i in 0..req.tools.len() { tools.push(converse_tool(req.tools[i].name, req.tools[i].description, schemas[i])) }
+    config.list("tools", tools)
+    if req.force_tool is .Some(name) { config.put("toolChoice", only("tool", only("name", .Str(name.clone())))) } else if req.tool_choice == .Required { config.put("toolChoice", only("any", empty_object())) }
+    .Some((config, false))
+}
+
+/// Tokens Claude may think for at this effort.
+priv fn converse_budget(req: omp.core.ModelRequest, effort: omp.core.Effort, is_adaptive: bool) -> u64 {
+    if omp.llm.budget_for(req, effort) is .Some(n) { return if n > 0 { n.to_u64() } else { 0 } }
+    match effort { .Minimal => 1024, .Low => 2048, .Medium => 8192, .High => 16_384, .XHigh => if is_adaptive { 16_384 } else { 32_768 }, .Max | .Persistent => 32_768 }
+}
+
+/// What the request says about reasoning, and the output cap that leaves room for it.
+priv struct ConverseThinking { fields: Option<std.json.Value> = .None, max_tokens: Option<u64> = .None, is_off: bool = false }
+
+priv fn converse_thinking(req: omp.core.ModelRequest) -> ConverseThinking fails { omp.llm.Trouble } {
+    let model = req.model
+    let cap: Option<u64> = if req.max_tokens is .Some(n) { .Some(n) } else if model.max_tokens > 0 { .Some(model.max_tokens) } else { .None }
+    let plain = ConverseThinking { max_tokens: cap }
+    if !model.reasoning { return plain }
+    let .Some(effort) = req.effort else { return converse_without_thinking(model, plain) }
+    if req.no_reasoning { return converse_without_thinking(model, plain) }
+    let thinking = omp.core.at(model.raw, "thinking") ?? .Null
+    let efforts = omp.core.items_at(thinking, "efforts")
+    if !efforts.is_empty() && !has_text(efforts, effort.name()) {
+        let names = efforts.map({ e => match e { .Str(s) => s.clone(), _ => "" } })
+        fail bad_request("Thinking effort ${effort.name()} is not supported by ${model.provider}/${model.id}. Supported efforts: ${std.text.join(names, ", ")}")
+    }
+    let sent = omp.core.text_or(omp.core.at(thinking, "effortMap") ?? .Null, effort.name(), effort.name())
+    let is_hidden = omp.core.field(req.options, "hideThinkingSummary") is .Some(.Bool(true))
+    let mode = omp.core.text_or(thinking, "mode", "")
+    let budget = converse_budget(req, effort, mode == "anthropic-adaptive")
+    let fields = omp.core.Obj.new()
+    match mode {
+        "anthropic-adaptive" => {
+            let t = omp.core.Obj.new()
+            t.text("type", "adaptive")
+            // Newer Claude models hide their thinking unless asked, which looks like a stalled stream.
+            if omp.core.flag_at(thinking, "supportsDisplay") ?? false { t.text("display", if is_hidden { "omitted" } else { "summarized" }) }
+            fields.put("thinking", omp.core.Obj.done(move t))
+            fields.put("output_config", only("effort", .Str(if sent == "minimal" { "low" } else { sent })))
+            // Thinking and answer share the cap; the caller's number means the answer.
+            if cap is .Some(n) { if budget > 0 { plain.max_tokens = .Some(if model.max_tokens > 0 { std.num.min(n + budget, model.max_tokens) } else { n + budget }) } }
+        },
+        "effort" => {
+            let r = omp.core.Obj.new()
+            r.text("effort", sent)
+            if !is_hidden && omp.llm.quirk(model, "supportsReasoningSummary") { r.text("summary", "auto") }
+            fields.put("reasoning", omp.core.Obj.done(move r))
+        },
+        _ => {
+            let most = cap ?? CONVERSE_OUTPUT_UNKNOWN
+            if most <= budget { most = std.num.max(most, if model.max_tokens > 0 { std.num.min(model.max_tokens, budget + CONVERSE_OUTPUT_LEAST) } else { budget + CONVERSE_OUTPUT_LEAST }) }
+            if most <= budget { budget = if most > CONVERSE_OUTPUT_LEAST { most - CONVERSE_OUTPUT_LEAST } else { 0 } }
+            plain.max_tokens = .Some(most)
+            let t = omp.core.Obj.new()
+            t.text("type", "enabled")
+            t.uint("budget_tokens", budget)
+            t.text("display", if is_hidden { "omitted" } else { "summarized" })
+            fields.put("thinking", omp.core.Obj.done(move t))
+            if omp.core.field(req.options, "interleavedThinking") is .Some(.Bool(true)) { fields.list("anthropic_beta", [std.json.Value.Str(CONVERSE_INTERLEAVED_BETA.clone())]) }
+        },
+    }
+    plain.fields = .Some(omp.core.Obj.done(move fields))
+    plain
+}
+
+/// Some models think unless told otherwise.
+priv fn converse_without_thinking(model: omp.core.Model, plain: ConverseThinking) -> ConverseThinking {
+    let how = omp.llm.quirk_text(model, "disabledThinking")
+    if how != "disabled" && how != "low-effort" { return plain.clone() }
+    let fields = omp.core.Obj.new()
+    if how == "disabled" { fields.put("thinking", only("type", .Str("disabled"))) }
+    fields.put("output_config", only("effort", .Str("low")))
+    ConverseThinking { fields: .Some(omp.core.Obj.done(move fields)), max_tokens: plain.max_tokens, is_off: how == "disabled" }
+}
+
+/// Asks Claude to drop thinking whose prefix changed instead of refusing the request.
+priv fn converse_with_binding(fields: Option<std.json.Value>, behaviour: str) -> std.json.Value {
+    let out = omp.core.Obj.new()
+    let thinking = omp.core.Obj.new()
+    thinking.text("type", "adaptive")
+    let betas: Vec<std.json.Value> = []
+    if fields is .Some(f) {
+        omp.core.each_field(f) { k, v => out.put(k, v.clone()) }
+        if omp.core.at(f, "thinking") is .Some(t) { omp.core.each_field(t) { k, v => thinking.put(k, v.clone()) } }
+        betas = omp.core.items_at(f, "anthropic_beta")
+    }
+    thinking.put("block_binding", only("prefix_mismatch_behavior", .Str(behaviour.clone())))
+    out.put("thinking", omp.core.Obj.done(move thinking))
+    betas.push(.Str(CONVERSE_BINDING_BETA.clone()))
+    out.list("anthropic_beta", betas)
+    omp.core.Obj.done(move out)
+}
+
+/// Tags for Bedrock's invocation log. One that Bedrock would refuse is left out: a tag must not cost a turn.
+priv fn converse_tags(req: omp.core.ModelRequest) -> omp.core.Obj {
+    let all = omp.core.Obj.new()
+    omp.core.each_field(omp.core.at(req.model.raw, "requestMetadata") ?? .Null) { k, v => all.put(k, v.clone()) }
+    omp.core.each_field(omp.core.field(req.options, "requestMetadata") ?? .Null) { k, v => all.put(k, v.clone()) }
+    let out = omp.core.Obj.new()
+    let n: u64 = 0
+    omp.core.each_field(omp.core.Obj.done(move all)) { k, v =>
+        if v is .Str(text) { if n < 16 && !k.is_empty() && converse_is_tag(k) && converse_is_tag(text) {
+            out.text(k, text)
+            n += 1
+        } }
+    }
+    out
+}
+
+priv fn converse_is_tag(text: str) -> bool {
+    if text.len() > 256 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && !std.text.is_ascii_space(c) && !std.bytes.of_str(":_@$$#=/+,-.").contains(c) { return false }
+    }
+    true
+}
+
+/// A setting of the model's catalogue entry, else of the request.
+priv fn converse_setting(req: omp.core.ModelRequest, key: str) -> str { first_of(omp.core.text_or(req.model.raw, key, ""), omp.llm.option_text(req, key)) }
+
+pub fn converse_body(req: omp.core.ModelRequest, messages: Vec<omp.core.Message>, schemas: Vec<std.json.Value>, force_cache: bool) -> ConverseBody fails { omp.llm.Trouble } {
+    if req.effort == .Some(.Persistent) { fail bad_request("Persistent reasoning requires a supported Codex model") }
+    let model = req.model
+    let points = ConverseCachePoints.of(req, force_cache)
+    let turns = converse_turns(model, messages)?
+    if turns.len() > 0 && turns[turns.len() - 1].0 == "user" { if points.take() is .Some(p) { turns[turns.len() - 1].1.push(p) } }
+    let body = omp.core.Obj.new()
+    body.list("messages", turns.map({ t =>
+        let o = omp.core.Obj.new()
+        o.text("role", t.0)
+        o.list("content", t.1.clone())
+        omp.core.Obj.done(move o)
+    }))
+    let system: Vec<std.json.Value> = []
+    for s in req.system { if !s.trim().is_empty() { system.push(google_text(s)) } }
+    if !system.is_empty() {
+        if points.take() is .Some(p) { system.push(p) }
+        body.list("system", system)
+    }
+    let thinking = converse_thinking(req)?
+    let limits = omp.core.Obj.new()
+    if thinking.max_tokens is .Some(n) { limits.uint("maxTokens", n) }
+    if req.temperature is .Some(t) { if google_allows(model, "temperature") { limits.float("temperature", t) } }
+    if req.top_p is .Some(p) { if google_allows(model, "top_p") { limits.float("topP", p) } }
+    body.put("inferenceConfig", omp.core.Obj.done(move limits))
+
+    let is_bound = omp.core.flag_at(omp.core.at(model.raw, "thinking") ?? .Null, "prefixBinding") ?? false
+    let has_placeholder = false
+    if converse_tools(req, schemas, converse_has_calls(turns)) is .Some((config, is_placeholder)) {
+        has_placeholder = is_placeholder
+        let is_forced = !req.tools.is_empty() && (req.force_tool is .Some(_) || req.tool_choice == .Required)
+        // Thinking and a forced tool exclude each other: whichever this model can do without gives way.
+        if is_forced && (!omp.llm.quirk_unless_off(model, "supportsForcedToolChoice") || (!thinking.is_off && is_bound)) { config.put("toolChoice", only("auto", empty_object())) } else if is_forced && !thinking.is_off { thinking.fields = .None }
+        body.put("toolConfig", omp.core.Obj.done(config))
+    }
+    let guard_id = converse_setting(req, "guardrailIdentifier")
+    if !guard_id.is_empty() {
+        let g = omp.core.Obj.new()
+        g.text("guardrailIdentifier", guard_id)
+        g.text("guardrailVersion", first_of(converse_setting(req, "guardrailVersion"), "DRAFT"))
+        let trace = converse_setting(req, "guardrailTrace")
+        if !trace.is_empty() { g.text("trace", trace) }
+        body.put("guardrailConfig", omp.core.Obj.done(move g))
+    }
+    let is_binding = is_bound && !thinking.is_off && omp.llm.quirk(model, "supportsThinkingBindingControls")
+    if is_binding { thinking.fields = .Some(converse_with_binding(thinking.fields, first_of(omp.llm.option_text(req, "anthropicPrefixMismatchBehavior"), "drop_block"))) }
+    if thinking.fields is .Some(f) { body.put("additionalModelRequestFields", f) }
+    let tags = omp.core.Obj.done(converse_tags(req))
+    if tags.encode() != "{}" { body.put("requestMetadata", tags) }
+    if is_binding { body.list("additionalModelResponseFieldPaths", [std.json.Value.Str("/input_transformations")]) }
+    ConverseBody { body: omp.core.Obj.done(move body), has_placeholder }
+}
+
+/// The same request without any reasoning in its history, for a server that refuses that reasoning.
+priv fn converse_without_reasoning(body: std.json.Value) -> std.json.Value {
+    let kept: Vec<std.json.Value> = []
+    for m in omp.core.items_at(body, "messages") {
+        let content = omp.core.items_at(m, "content")
+        content.retain({ b => omp.core.at(b, "reasoningContent") is .None })
+        if content.is_empty() { continue }
+        let o = omp.core.Obj.new()
+        o.text("role", omp.core.text_or(m, "role", ""))
+        o.list("content", content)
+        kept.push(omp.core.Obj.done(move o))
+    }
+    let out = omp.core.Obj.new()
+    omp.core.each_field(body) { k, v => out.put(k, v.clone()) }
+    out.list("messages", kept)
+    omp.core.Obj.done(move out)
+}
