@@ -297,15 +297,15 @@ Copy verbatim (sizes in bytes):
 
 ### Maintenance (`omp gc`)
 
-- [ ] SESS-188 (P2) `omp gc` is a dry run unless `--apply`; flags `--blobs --archive --wal --stale --compress --strip` select actions, none selected uses `gc.*` (blobs, archive, wal on; stale, compress, strip off); `--json`, `--agent-dir`. packages/coding-agent/src/commands/gc.ts:14, packages/coding-agent/src/cli/gc-cli.ts:315
-- [ ] SESS-189 (P2) Only one gc runs: `<agent dir>/gc.lock` holds pid and time, a dead owner's lock is broken, else `GC already running: <path>`. packages/coding-agent/src/cli/gc-cli.ts:2416
-- [ ] SESS-190 (P2) Blob sweep deletes blobs older than 5 minutes that no transcript, archive, backup, registered or breadcrumbed session references, plus old staging files; a blob reused during the sweep is restored. packages/coding-agent/src/cli/gc-cli.ts:648, packages/coding-agent/src/cli/gc-cli.ts:602
+- [x] SESS-188 (P2) `omp gc` is a dry run unless `--apply`; flags `--blobs --archive --wal --stale --compress --strip` select actions, none selected uses `gc.*` (blobs, archive, wal on; stale, compress, strip off); `--json`, `--agent-dir`. packages/coding-agent/src/commands/gc.ts:14, packages/coding-agent/src/cli/gc-cli.ts:315
+- [x] SESS-189 (P2) Only one gc runs: `<agent dir>/gc.lock` holds pid and time, a dead owner's lock is broken, else `GC already running: <path>`. packages/coding-agent/src/cli/gc-cli.ts:2416
+- [x] SESS-190 (P2) Blob sweep deletes blobs older than 5 minutes that no transcript, archive, backup, registered or breadcrumbed session references, plus old staging files; a blob reused during the sweep is restored. packages/coding-agent/src/cli/gc-cli.ts:648, packages/coding-agent/src/cli/gc-cli.ts:602
 - [ ] SESS-191 (P2) Archive moves sessions older than 30 days (beyond newest 20 overall and 10 per directory, not active, not leased, no newer subagent) to `archive/sessions/<dir>/<file>.jsonl.gz` with artifacts, rolling back on failure. packages/coding-agent/src/cli/gc-cli.ts:1825, packages/coding-agent/src/cli/gc-cli.ts:1075
 - [ ] SESS-192 (P2) Archiving also removes the sessions' prompt-history and stats rows (rebuilding FTS) and old `.jsonl.*.tmp` staging files. packages/coding-agent/src/cli/gc-cli.ts:1123, packages/coding-agent/src/cli/gc-cli.ts:1698
-- [ ] SESS-193 (P2) WAL action runs `wal_checkpoint(TRUNCATE)` on history and model databases, failing if busy after 5 s. packages/coding-agent/src/cli/gc-cli.ts:2221
-- [ ] SESS-194 (P3) Stale sweep removes day-old dangling session markers and breadcrumbs, and debug reports and collab replicas beyond the newest 20 older than 30 days. packages/coding-agent/src/cli/gc-cli.ts:777
+- [x] SESS-193 (P2) WAL action runs `wal_checkpoint(TRUNCATE)` on history and model databases, failing if busy after 5 s. packages/coding-agent/src/cli/gc-cli.ts:2221
+- [x] SESS-194 (P3) Stale sweep removes day-old dangling session markers and breadcrumbs, and debug reports and collab replicas beyond the newest 20 older than 30 days. packages/coding-agent/src/cli/gc-cli.ts:777
 - [ ] SESS-195 (P3) Compress uses filesystem compression (APFS, NTFS only) on sessions idle 7 days; `gc.autoCompress` starts it in the background at most daily, logging to `gc-auto-compress.log`. packages/coding-agent/src/cli/gc-compress.ts:72, packages/coding-agent/src/cli/gc-auto-compress.ts:39
-- [ ] SESS-196 (P3) Strip removes signatures, encrypted reasoning and provider response caches from sessions idle 30 days, keeping the conversation replayable. packages/coding-agent/src/cli/gc-strip.ts:236
+- [x] SESS-196 (P3) Strip removes signatures, encrypted reasoning and provider response caches from sessions idle 30 days, keeping the conversation replayable. packages/coding-agent/src/cli/gc-strip.ts:236
 
 ### Usage stats (`omp stats`)
 

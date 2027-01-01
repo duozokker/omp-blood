@@ -1,0 +1,150 @@
+/// The part of `omp gc` that archives: sessions nobody touched for long move, compressed, to `archive/sessions`.
+namespace omp.session
+
+pub fn archive_root(agent: str) -> str { std.path.join(agent, "archive/sessions") }
+
+priv fn may_be_running(i: Info, limit: i64) -> bool { i.status is .Pending || i.status is .Interrupted || i.status is .Unknown || i.modified > limit }
+
+/// Whether a helper's transcript below the artifacts of a session may still be written.
+priv fn has_running_child(file: str, limit: i64) -> bool needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    // What cannot be read has an unknown owner, which counts as running.
+    if (try all_below(artifacts_dir(file), mut files)) is .Err(_) { return true }
+    for f in files { if f.ends_with(".jsonl") { if scan(f) is .Some(i) { if may_be_running(i, limit) { return true } } } }
+    false
+}
+
+priv fn archive_sessions(agent: str, c: Clean, marked: Vec<str>) -> Tally needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let r = report_of([
+        "scanned", "skippedActive", "keptNewestGlobal", "keptNewestPerCwd", "wouldArchive", "archived", "historyRowsDeleted", "statsRowsDeleted",
+    ])
+    r.set("ftsRebuilt", .Bool(false))
+    for k in ["wouldDeleteTemps", "deletedTemps", "tempBytes"] { r.add(k, 0) }
+    let root = sessions_root(agent)
+    let now = now_ms()
+    // File times are in nanoseconds.
+    let fresh = (now - WRITE_GRACE) * 1000000
+    let cutoff = (now - c.archive_days.to_i64() * CLEAN_DAY) * 1000000
+    let seen: Map<str, u64> = Map.new()
+    let idle: u64 = 0
+    let chosen: Vec<Info> = []
+    for i in list_all(root) {
+        r.add("scanned", 1)
+        if may_be_running(i, fresh) || has_running_child(i.path, fresh) {
+            r.add("skippedActive", 1)
+            continue
+        }
+        let folder = std.path.parent(i.path) ?? ""
+        let (newer, newer_here) = (idle, seen.lookup(folder) ?? 0)
+        idle += 1
+        seen.insert(folder, newer_here + 1)
+        if newer < c.keep_newest {
+            r.add("keptNewestGlobal", 1)
+        } else if newer_here < c.keep_per_folder {
+            r.add("keptNewestPerCwd", 1)
+        } else if (c.archive_days == 0 || i.modified <= cutoff) && below(root, i.path) is .Some(_) {
+            chosen.push(i.clone())
+        }
+    }
+    r.add("wouldArchive", chosen.len())
+    sweep_staged(agent, c, marked, mut r)?
+    if !c.apply { return r }
+    let gone: Vec<Info> = []
+    for i in chosen {
+        let to = std.path.join(archive_root(agent), "${below(root, i.path) ?? ""}.gz")
+        match (try shelve(i.path, to)) {
+            .Ok(_) => {
+                r.add("archived", 1)
+                gone.push(i.clone())
+            },
+            .Err(e) => r.errors.push("${i.path}: $e"),
+        }
+    }
+    forget_archived(agent, gone, mut r)
+    r
+}
+
+/// Moves one session and its artifacts. The original goes last, so a failure leaves it as it was.
+priv fn shelve(file: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plain = unzipped_name(to)
+    let (extra, extra_to) = (artifacts_dir(file), artifacts_dir(plain))
+    let has_extra = is_dir(extra)
+    for taken in [to.clone(), plain.clone()] { if std.sys.Fs.exists(taken)? { fail std.sys.io(.Exists, "archive destination exists: $taken") } }
+    if has_extra && std.sys.Fs.exists(extra_to)? { fail std.sys.io(.Exists, "archive artifacts destination exists: $extra_to") }
+    let before = std.sys.Fs.stat(file)?
+    let bytes = std.sys.Fs.read(file)?
+    let packed = std.compress.gzip.compress_level(bytes.view_of(), 9u8)
+    std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+    write_private_bytes(to, packed.view_of())?
+    errdefer std.sys.Fs.remove(to) ?? ()
+    if (std.compress.gzip.decompress(packed.view_of(), 4294967296) ?? []) != bytes { fail std.sys.io(.Invalid, "the compressed copy differs") }
+    if has_extra { std.sys.Fs.rename(extra, extra_to)? }
+    errdefer if has_extra { std.sys.Fs.rename(extra_to, extra) ?? () }
+    let after = std.sys.Fs.stat(file)?
+    if after.len != before.len || after.modified.ns != before.modified.ns { fail std.sys.io(.Invalid, "the session went on meanwhile") }
+    std.sys.Fs.remove(file)?
+}
+
+/// Takes away half-written transcripts that a killed process left behind.
+priv fn sweep_staged(agent: str, c: Clean, marked: Vec<str>, mut r: Tally) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    all_below(sessions_root(agent), mut found)?
+    let files = found.filter({ f => (staged_for(std.path.file_name(f) ?? "") ?? "").ends_with(".jsonl") })
+    let exact = marked.clone()
+    exact.append_move(crumb_files(agent)?)
+    for f in exact {
+        let dir = std.path.parent(f) ?? "/"
+        for e in std.sys.Fs.list(dir) ?? [] {
+            if staged_for(e.name) != .Some(std.path.file_name(f) ?? "") { continue }
+            let path = std.path.join(dir, e.name)
+            if !files.contains(path) { files.push(path) }
+        }
+    }
+    for f in files {
+        let .Ok(st) = try std.sys.Fs.lstat(f) else { continue }
+        if !(st.kind is .File) || st.modified.ns > (now_ms() - WRITE_GRACE) * 1000000 { continue }
+        r.add("wouldDeleteTemps", 1)
+        r.add("tempBytes", st.len)
+        if !c.apply { continue }
+        match (try std.sys.Fs.remove(f)) { .Ok(_) => r.add("deletedTemps", 1), .Err(e) => if !(e.kind is .NotFound) { r.errors.push("$f: $e") } }
+    }
+}
+
+/// The header of a transcript held in memory.
+priv fn header_in(bytes: Vec<u8>) -> std.json.Value {
+    // It is the first line, or the second one after the title.
+    let end: u64 = 0
+    for _ in 0..2 {
+        let start = end
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        let line = std.text.from_utf8_lossy(bytes[start..end])
+        end += 1
+        if start >= bytes.len() { break }
+        let v = std.json.Value.parse(line) ?? .Null
+        if omp.core.text_at(v, "type") == .Some("session") { return v }
+    }
+    .Null
+}
+
+/// Every archived session, also of earlier runs, loses its prompts, titles and recaps. An archive that is damaged
+/// keeps them until it can be read.
+priv fn forget_archived(agent: str, gone: Vec<Info>, mut r: Tally) needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(history_file(agent)) ?? false) { return }
+    let ids = gone.map({ i => i.id.clone() })
+    let files: Vec<str> = []
+    if (try all_below(archive_root(agent), mut files)) is .Err(e) { r.errors.push("history cleanup scan: $e") }
+    for f in files {
+        if !f.ends_with(".jsonl.gz") { continue }
+        match (try unzipped(f, std.sys.Fs.read(f) ?? [])) {
+            .Ok(bytes) => { if omp.core.text_at(header_in(bytes), "id") is .Some(id) { if !ids.contains(id) { ids.push(id.clone()) } } },
+            .Err(e) => r.errors.push("history cleanup scan: ${e.message}"),
+        }
+    }
+    match (try forget_sessions(agent, ids)) {
+        .Ok(n) => {
+            r.add("historyRowsDeleted", n)
+            r.set("ftsRebuilt", .Bool(n > 0))
+        },
+        .Err(e) => r.errors.push("history cleanup: $e"),
+    }
+}
