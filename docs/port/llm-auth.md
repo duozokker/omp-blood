@@ -159,7 +159,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Credential store (agent.db)
 
-- [x] AUTH-091 (P1) Credentials live in SQLite `~/.omp/agent/agent.db` (XDG-aware data path); dir created 0700, file chmod 0600, WAL, synchronous=NORMAL, busy_timeout from the DB setting. packages/ai/src/auth/sqlite-credential-store.ts:717
+- [ ] AUTH-091 (P1) Credentials live in SQLite `~/.omp/agent/agent.db` (XDG-aware data path); dir created 0700, file chmod 0600, WAL, synchronous=NORMAL, busy_timeout from the DB setting. packages/ai/src/auth/sqlite-credential-store.ts:717
 - [x] AUTH-092 (P1) Table auth_credentials(id, provider, credential_type api_key\|oauth, data JSON, salt, disabled_cause, identity_key, created_at, updated_at); api_key data `{\"key\"}` plus `\"source\":\"login\"` for /login keys; oauth data is every credential field except type. packages/ai/src/auth/sqlite-credential-store.ts:191
 - [x] AUTH-093 (P1) Schema version 9 in auth_schema_version(id=1); older stores (v0 with a `disabled` column onward) migrate in transactions without losing rows; a newer version only warns. packages/ai/src/auth/sqlite-credential-store.ts:155
 - [x] AUTH-094 (P1) Delete is soft: disabled_cause set (`deleted by user`, `deduplicated duplicate credential`, a refresh error …); empty cause becomes `disabled`; active queries skip disabled rows. packages/ai/src/auth/sqlite-credential-store.ts:251
@@ -246,7 +246,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [ ] AUTH-157 (P2) Callers wait at most 10 s (`OAuth token refresh timed out for provider: <p>`) but the exchange runs up to 60 s and is still persisted. packages/ai/src/auth/refresh.ts:77
 - [ ] AUTH-158 (P2) A recovery refresh within 5 min of this token's minting reuses it instead of exchanging. packages/ai/src/auth/refresh.ts:70
 - [ ] AUTH-159 (P2) Saving an exchanged token retries a busy store for up to 60 s; shutdown waits for refreshes in flight (up to 125 s). packages/ai/src/auth/refresh.ts:92
-- [x] AUTH-160 (P2) A rejected refresh token after taking over a stalled refresher's lease does not disable the login. packages/ai/src/auth/refresh.ts:812
+- [ ] AUTH-160 (P2) A rejected refresh token after taking over a stalled refresher's lease does not disable the login. packages/ai/src/auth/refresh.ts:812
 - [x] AUTH-161 (P2) After refresh the stored organization/residency fields carry over only while the organization is unchanged; a known grant end only moves earlier. packages/ai/src/auth/refresh.ts:543
 - [x] AUTH-162 (P2) 3, 2 and 1 days before an Anthropic grant ends (refreshExpires, else authorized+30 d), once per day: `<Provider> login for <account> expires in <duration>. Run /login <id> to renew it.` packages/coding-agent/src/session/login-expiry.ts:30
 
@@ -316,8 +316,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-218 (P2) Codex resets: GET wham/rate-limit-reset-credits and POST .../consume with Bearer and ChatGPT-Account-Id; outcome code `reset` is success, `already_redeemed` and `no_credit` are terminal packages/ai/src/usage/openai-codex-reset.ts:27
 - [x] AUTH-219 (P2) Claude resets come from the usage payload (cedar_ember and juniper_tide programs) with eligibility, cooldown, grant list, clears/blocking windows; any malformed grant invalidates the whole inventory packages/ai/src/usage/claude-reset.ts:205
 - [x] AUTH-220 (P2) Claude redeem refuses with codes unknown_program, unavailable (reason credit_not_usable), invalid_credit, invalid_request, invalid_base_url, network_error, malformed_response, auth_error, organization_unavailable packages/ai/src/usage/claude-reset.ts:585
-- [ ] AUTH-221 (P2) An unanswered or 5xx Claude consume keeps its idempotency key and is retried under it before any new claim; a definitive answer or a vanished credit settles the key packages/ai/src/auth/resets.ts:1
-- [ ] AUTH-222 (P2) A successful reset drops the spent credit and restored limits from cached reports (all limits if the restored ids are unknown) and lifts only the blocks for covered limits packages/ai/src/auth/usage-cache.ts:1
+- [x] AUTH-221 (P2) An unanswered or 5xx Claude consume keeps its idempotency key and is retried under it before any new claim; a definitive answer or a vanished credit settles the key packages/ai/src/auth/resets.ts:1
+- [x] AUTH-222 (P2) A successful reset drops the spent credit and restored limits from cached reports (all limits if the restored ids are unknown) and lifts only the blocks for covered limits packages/ai/src/auth/usage-cache.ts:1
 - [ ] AUTH-223 (P2) Auto-redeem runs on two triggers: a live usage-limit block (restore one account) and a salvage sweep driven by fresh usage snapshots (at most once per 60s) packages/coding-agent/src/session/agent-session.ts:19928
 - [ ] AUTH-224 (P2) Plans ignore reports older than 10 minutes, accounts outside the session pool, and accounts whose spendable count minus keepCredits is below 1 (imminent expiry within 5 min ignores the reserve for Claude) packages/coding-agent/src/session/codex-auto-reset.ts:75
 - [ ] AUTH-225 (P2) Restore requires an exhausted window (used >= 0.999 or live block) with a plausible reset time (5h window <= 6h, weekly <= 7d+1h for Codex, 8d for Claude) at least minBlockedMinutes away; spark models never restore packages/coding-agent/src/session/codex-auto-reset.ts:429
@@ -425,7 +425,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-309 (P2) `omp token` prints the resolved access token or key for a provider packages/coding-agent/src/commands/token.ts:1
 - [ ] AUTH-310 (P2) /session pin [account] pins a stored OAuth account for this session's provider, /session unpin returns to automatic selection packages/coding-agent/src/slash-commands/builtin-session.ts:485
 - [ ] AUTH-311 (P2) /usage reset [provider/credential-id\|provider/active][:credit-id] spends a saved reset; claude, codex, omp and pass are provider aliases; unknown provider errors `Use anthropic, openai-codex or stencil.` packages/coding-agent/src/slash-commands/helpers/reset-usage.ts:41
-- [ ] AUTH-312 (P2) Reset refusals end `so nothing was spent.`: no matching account, unavailable, unknown credit id, Claude offering a different credit first (suggests the exact command), credit not usable packages/coding-agent/src/slash-commands/helpers/reset-usage.ts:150
+- [x] AUTH-312 (P2) Reset refusals end `so nothing was spent.`: no matching account, unavailable, unknown credit id, Claude offering a different credit first (suggests the exact command), credit not usable packages/coding-agent/src/slash-commands/helpers/reset-usage.ts:150
 
 ### CLI: usage
 
@@ -439,7 +439,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-320 (P2) `--history [--days 7]` shows recorded snapshots as peak per bucket per account and window (`Usage history · last <t>`), JSON with --json packages/coding-agent/src/cli/usage-cli.ts:1155
 - [x] AUTH-321 (P2) `omp usage invalidate [--provider]` prints `Invalidated cached usage reports for provider "<p>".` or `… for all providers.` packages/coding-agent/src/cli/usage-cli.ts:1733
 - [x] AUTH-322 (P2) `omp usage accounts` lists OAuth accounts with their identity keys (for account pools and clients files) packages/coding-agent/src/cli/usage-cli.ts:1770
-- [ ] AUTH-323 (P2) `omp usage reset` lists `Saved rate-limit resets:` per account and spends a targeted one; other providers are refused with `Saved resets exist only for Codex, Claude and omp pass accounts.…` packages/coding-agent/src/cli/usage-cli.ts:1516
+- [x] AUTH-323 (P2) `omp usage reset` lists `Saved rate-limit resets:` per account and spends a targeted one; other providers are refused with `Saved resets exist only for Codex, Claude and omp pass accounts.…` packages/coding-agent/src/cli/usage-cli.ts:1516
 - [x] AUTH-324 (P3) `omp usage clients [--days]` prints per-client token burn or says how clients report it packages/coding-agent/src/cli/usage-cli.ts:1353
 
 ### CLI: auth-broker

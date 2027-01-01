@@ -1,0 +1,312 @@
+/// Saved resets of the stored accounts: listing them and spending one, which cannot be undone.
+namespace omp.auth
+
+/// The saved resets of one login as its provider tells them now. `resets` has the form of `UsageReport.reset_credits`, `report` are
+/// the limits that came with it.
+pub struct SavedAccount { pub login: Login, pub resets: std.json.Value = .Null, pub error: str = "", pub is_active: bool = false, pub report: Option<UsageReport> = .None }
+
+/// What came of spending a reset. `code` is `reset` when it worked, else the provider's or our word for why not.
+pub struct ResetOutcome { pub provider: str, pub code: str, pub credit: str = "", pub cleared: Option<Vec<str>> = .None, pub reason: str = "" }
+
+/// A request to spend a reset that nobody answered properly.
+pub struct Unsettled { pub credit: str, pub request_id: str, pub started_at: i64, pub program: str = "", pub left: i64 = 0 }
+
+pub fn reset_providers() -> Vec<str> { ["openai-codex", "anthropic", "stencil"] }
+
+/// Asks for the saved resets of every OAuth login of the provider, the one `session` uses first and one after the other.
+pub fn list_resets(provider: str, session: str, rules: UsageRules) -> Vec<SavedAccount>
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    if !reset_providers().contains(provider) { return [] }
+    let active = pinned_login(provider, session)
+    let logins = Book.logins(provider, false).filter({ l => l.kind == .OAuth })
+    let row = logins.filter({ l => active == .Some(l.id) })
+    for l in logins { if active != .Some(l.id) { row.push(l.clone()) } }
+    let out: Vec<SavedAccount> = []
+    for l in row {
+        let a = match try renew(l, "") {
+            .Ok(fresh) => saved_account(fresh, rules),
+            .Err(e) => SavedAccount { login: l.clone(), error: e.message.clone() },
+        }
+        a.is_active = active == .Some(l.id)
+        out.push(a)
+    }
+    out
+}
+
+priv fn saved_account(l: Login, rules: UsageRules) -> SavedAccount needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let out = SavedAccount { login: l.clone() }
+    let a = asking(l, rules)
+    match l.provider {
+        "anthropic" => if claude_resets(l, a.url) is .Some(c) {
+            out.resets = resets_json(c)
+            out.report = c.report.clone()
+        },
+        "stencil" => if stencil_usage(Probe { login: l.clone(), base_url: if a.url.is_empty() { a.usual.clone() } else { a.url.clone() } }).report is .Some(r) {
+            out.resets = if r.reset_credits is .Null { no_resets() } else { r.reset_credits.clone() }
+            out.report = .Some(r.clone())
+        },
+        _ => if codex_resets(codex_base(a.url), codex_headers(l.access(), trimmed(l.text("accountId")))) is .Some(list) { out.resets = codex_resets_json(list) },
+    }
+    if out.resets is .Null { out.error = "Failed to load saved resets" }
+    out
+}
+
+priv fn no_resets() -> std.json.Value { parsed_or_null(r#"{"availableCount":0,"redeemableCount":0,"credits":[]}"#) }
+priv fn parsed_or_null(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn codex_resets_json(list: CodexResets) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.int("availableCount", list.count)
+    let credits: Vec<std.json.Value> = []
+    for c in list.credits { credits.push(metadata_of([("id", c.id.clone()), ("title", c.title.clone()), ("status", c.status.clone()), ("grantedAt", c.granted_at.clone()), ("expiresAt", c.expires_at.clone())])) }
+    o.list("credits", move credits)
+    omp.core.Obj.done(move o)
+}
+
+/// Spends a saved reset of the login `id`: the reset `credit`, or for `""` the one that is next. Two tasks that want the same one
+/// spend it once. Other processes are kept away by `spend_fenced`, which is what commands call.
+pub fn redeem_reset(provider: str, id: i64, credit: str, rules: UsageRules) -> ResetOutcome
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let out = ResetOutcome { provider: provider.clone(), code: "" }
+    if !reset_providers().contains(provider) { out.code = "unsupported_provider"; return out }
+    let found = Book.logins(provider, false).filter({ l => l.id == id && l.kind == .OAuth })
+    if found.is_empty() { out.code = "no_account"; return out }
+    let .Ok(l) = try renew(found[0], "") else { out.code = "account_unavailable"; return out }
+    let key = "$provider|${url_for(provider, rules)}|$id"
+    let other: Option<str> = .None
+    Book.memory({ mut m =>
+        other = (try m.spending.get(key)).ok()
+        if other is .None { m.spending.insert(key.clone(), credit.clone()) }
+    })
+    if other is .Some(theirs) {
+        if theirs != credit { out.code = "reset_in_progress"; return out }
+        return outcome_of_other(key) ?? out
+    }
+    let done = match try redeem_now(l, key, credit, rules) { .Ok(r) => r, .Err(_) => ResetOutcome { code: "network_error", ..out.clone() } }
+    Book.memory({ mut m =>
+        let _ = m.spending.remove(key)
+        m.spent.insert(key.clone(), done.clone())
+    })
+    done
+}
+
+/// Waits for the task that spends already.
+priv fn outcome_of_other(key: str) -> Option<ResetOutcome> needs { Book, std.sys.Clock } {
+    loop {
+        std.sys.Clock.sleep(std.time.millis(20))
+        let is_busy = false
+        let got: Option<ResetOutcome> = .None
+        Book.memory({ mut m =>
+            is_busy = (try m.spending.get(key)) is .Ok(_)
+            if !is_busy { got = (try m.spent.get(key)).ok() }
+        })
+        if !is_busy { return got }
+    }
+}
+
+priv fn unsettled_of(key: str) -> Option<Unsettled> needs { Book } {
+    let out: Option<Unsettled> = .None
+    Book.memory({ mut m => out = (try m.unsettled.get(key)).ok() })
+    out
+}
+
+priv fn settle(key: str) needs { Book } { Book.memory({ mut m => let _ = m.unsettled.remove(key) }) }
+priv fn note_unsettled(key: str, u: Unsettled) needs { Book } { Book.memory({ mut m => m.unsettled.insert(key.clone(), u.clone()) }) }
+
+priv fn redeem_now(l: Login, key: str, credit: str, rules: UsageRules) -> ResetOutcome
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError }
+{
+    match l.provider {
+        "anthropic" => redeem_claude(l, key, credit, rules)?,
+        "stencil" => redeem_stencil(l, key, credit, rules)?,
+        _ => redeem_codex(l, credit, rules)?,
+    }
+}
+
+priv fn redeem_codex(l: Login, credit: str, rules: UsageRules) -> ResetOutcome
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError }
+{
+    let out = ResetOutcome { provider: l.provider.clone(), code: "", credit: credit.clone() }
+    let base = codex_base(url_for(l.provider, rules))
+    let account = trimmed(l.text("accountId"))
+    let headers = codex_headers(l.access(), account)
+    if credit.is_empty() {
+        let .Some(list) = codex_resets(base, headers) else { out.code = "credit_list_failed"; return out }
+        let .Some(c) = soonest_reset(list.credits) else { out.code = "no_credit"; return out }
+        out.credit = c.id.clone()
+    }
+    let r = spend_codex_reset(base, headers, out.credit, random_uuid()?, account)
+    out.code = r.code.clone()
+    if r.is_done() { after_spend(l, rules, .None, 0, .None) }
+    out
+}
+
+priv fn redeem_stencil(l: Login, key: str, credit: str, rules: UsageRules) -> ResetOutcome
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError }
+{
+    let out = ResetOutcome { provider: l.provider.clone(), code: "", credit: credit.clone() }
+    let before = unsettled_of(key)
+    if before is .Some(u) {
+        // The unanswered one is finished first: another pick would be a second one.
+        if !credit.is_empty() && u.credit != credit { out.code = "reset_unconfirmed"; out.credit = u.credit.clone(); return out }
+        out.credit = u.credit.clone()
+    } else if credit.is_empty() {
+        let a = saved_account(l, rules)
+        if !a.error.is_empty() { out.code = "credit_list_failed"; return out }
+        out.credit = omp.core.text_or(a.resets, "nextCreditId", "")
+        if out.credit.is_empty() || (real_at(a.resets, "redeemableCount") ?? 0.0) < 1.0 {
+            out.code = if !out.credit.is_empty() && (real_at(a.resets, "availableCount") ?? 0.0) > 0.0 { "ineligible" } else { "no_credit" }
+            out.reason = omp.core.text_or(a.resets, "reason", "")
+            out.credit = ""
+            return out
+        }
+    }
+    let u = before ?? Unsettled { credit: out.credit.clone(), request_id: random_uuid()?, started_at: now_ms().to_i64() }
+    note_unsettled(key, u)
+    let a = asking(l, rules)
+    let r = spend_stencil_reset(l, stencil_root(if a.url.is_empty() { a.usual } else { a.url }), u.credit, u.request_id)
+    if r.status != 0 && r.status < 500 { settle(key) }
+    out.code = r.code.clone()
+    out.cleared = r.cleared.clone()
+    if r.is_done() { after_spend(l, rules, r.cleared, 0, .None) }
+    out
+}
+
+/// Both windows of the plan start anew. The same `request_id` never spends a second reset.
+priv fn spend_stencil_reset(l: Login, root: str, credit: str, request_id: str) -> ResetResult needs { http.Client } {
+    let o = omp.core.Obj.new()
+    o.text("creditId", credit)
+    o.text("redeemRequestId", request_id)
+    let .Ok(a) = try call(.Post, "$root/v1/usage/resets/consume", stencil_headers(l), .Json { value: omp.core.Obj.done(move o) }, 25_000) else { return ResetResult { code: "network_error" } }
+    if !is_good(a) {
+        let said = omp.core.text_or(omp.core.at(a.body, "error") ?? .Null, "code", "")
+        return ResetResult { code: if said.is_empty() { "http_${a.status}" } else { said }, status: a.status }
+    }
+    let code = omp.core.text_or(a.body, "code", "")
+    if code.is_empty() { return ResetResult { code: "malformed_response", status: a.status } }
+    if code != "reset" { return ResetResult { code, status: a.status } }
+    let cleared = if omp.core.at(a.body, "cleared") is .Some(.List(_)) { texts_at(a.body, "cleared").filter({ w => w == "5h" || w == "7d" }) } else { ["5h", "7d"].to_vec() }
+    ResetResult { code, status: a.status, cleared: .Some(cleared.map({ w => "$STENCIL:$w" })) }
+}
+
+priv fn redeem_claude(l: Login, key: str, credit: str, rules: UsageRules) -> ResetOutcome
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError }
+{
+    let out = ResetOutcome { provider: l.provider.clone(), code: "", credit: credit.clone() }
+    let url = url_for(l.provider, rules)
+    let .Some(list) = claude_resets(l, url) else { out.code = "credit_list_failed"; return out }
+    if !credit.is_empty() && credit != list.next { out.code = "offer_changed"; return out }
+    let offered = list.credits.filter({ c => !list.next.is_empty() && c.id == list.next })
+    if !list.eligible || offered.is_empty() || !offered[0].usable || list.redeemable < 1 {
+        out.code = if list.available > 0 { "ineligible" } else { "no_credit" }
+        out.reason = list.reason.clone()
+        return out
+    }
+    // Resets that clear different limits are different things: which one goes is for the person to say.
+    if credit.is_empty() && reset_kinds(omp.core.items_at(resets_json(list), "credits"), now_ms().to_i64()) > 1 { out.code = "credit_choice_required"; return out }
+    let c = offered[0].clone()
+    out.credit = c.id.clone()
+    let before = unsettled_of(key)
+    // The reset of the lost answer is no longer on offer: it was taken or ran out, and this is a new one.
+    if before is .Some(u) && !list.credits.any({ x => x.id == u.credit }) { settle(key); before = .None }
+    if before is .Some(u) {
+        if u.credit != c.id { out.code = "reset_unconfirmed"; return out }
+        if c.left < u.left {
+            settle(key)
+            after_spend(l, rules, .Some(c.clears.clone()), u.started_at, .None)
+            out.code = "already_redeemed"
+            return out
+        }
+        // This program knows no request id, so asking again could spend again.
+        if u.program == JUNIPER { out.code = "reset_unconfirmed"; return out }
+    }
+    let is_first = before is .None
+    let u = before ?? Unsettled { credit: c.id.clone(), request_id: random_uuid()?, started_at: now_ms().to_i64(), program: c.program.clone(), left: c.left }
+    note_unsettled(key, u)
+    let owner = l.clone()
+    if !list.org.is_empty() { owner.data = with_fields(l.data, [("orgId", .Str(list.org.clone()))]) }
+    let r = spend_claude_reset(owner, if list.root.is_empty() { url } else { list.root }, c, u.request_id)
+    let is_final = ["reset", "already_redeemed", "nothing_to_reset", "ineligible"].to_vec().contains(r.code)
+    let is_first_no = is_first && (r.code == "cooldown" || r.status == 401 || r.status == 403 || r.status == 429)
+    if is_final || is_first_no { settle(key) }
+    out.code = r.code.clone()
+    out.reason = r.reason.clone()
+    out.cleared = r.cleared.clone()
+    if r.is_done() { after_spend(l, rules, r.cleared, u.started_at, list.report) }
+    out
+}
+
+/// How many kinds of reset can still be spent, a kind being the limits it clears.
+priv fn reset_kinds(credits: [std.json.Value], now: i64) -> u64 {
+    let kinds: Vec<str> = []
+    for c in credits {
+        if !is_spendable(c, now) { continue }
+        let kind = std.text.join(sorted_texts(texts_at(c, "clears")), ",")
+        if !kinds.contains(kind) { kinds.push(kind) }
+    }
+    kinds.len()
+}
+
+priv fn is_spendable(c: std.json.Value, now: i64) -> bool {
+    let state = omp.core.text_or(c, "status", "")
+    if state == "expired" || state == "redeemed" || real_at(c, "remainingCount") == .Some(0.0) { return false }
+    match iso_ms(omp.core.text_or(c, "expiresAt", "")) { .Some(at) => at > now, .None => true }
+}
+
+/// Forgets what the reset made untrue: the limits it restored and the blocks they caused. `cleared` unknown means all of them.
+priv fn after_spend(l: Login, rules: UsageRules, cleared: Option<Vec<str>>, spent_at: i64, report: Option<UsageReport>)
+    needs { Book, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let named = versioned(l.provider)
+    let rows = report_prefix(l.provider)
+    Book.uncache("${ROWS}failure:${rows[ROWS.len()..rows.len()]}$named:", [])
+    Book.uncache("${ROWS}usage-throttle:$named:", [])
+    let now = now_ms().to_i64()
+    for o in Book.logins(l.provider, false) {
+        if o.kind != .OAuth { continue }
+        let row = row_key(asking(o, rules))
+        let .Some(k) = kept(row, true) else { continue }
+        let value = k.value.clone()
+        // A report fetched after the reset stays: its limits may be used up again.
+        if o.id == l.id && usage_report(k.value) is .Some(r) && (spent_at == 0 || r.fetched_at <= spent_at) {
+            value = match cleared {
+                .None => .Null,
+                .Some(ids) => UsageReport { limits: r.limits.filter({ x => !ids.contains(x.id) }), reset_credits: .Null, ..r.clone() }.to_json(),
+            }
+        }
+        keep(row, value, now - 1, 0)
+    }
+    Book.memory({ mut m => m.fresh_asked.insert(l.provider.clone(), count_in(m.fresh_asked, l.provider) + 1) })
+    let key = block_key(l.provider, .OAuth)
+    if l.provider != "anthropic" {
+        for b in Book.blocks(key) { if b.login == l.id { Book.unblock(l.id, key, b.scope) } }
+        return
+    }
+    if cleared is .Some(ids) && report is .Some(r) { unblock_cleared(l, ids, r) }
+}
+
+/// A Claude reset restores some limits only, so only the blocks that no other limit holds up end.
+priv fn unblock_cleared(l: Login, ids: Vec<str>, r: UsageReport) needs { Book, std.sys.Clock } {
+    let now = now_ms().to_i64()
+    if ids.is_empty() || now - r.fetched_at > 300_000 || !has_both_windows(r) { return }
+    let key = block_key(l.provider, .OAuth)
+    let whole = r.limits.filter({ x =>
+        let tier = x.in_scope("tier")
+        is_shared(x) || !tier.is_empty() && (!is_scarce_tier(tier) || (resets_of(x) ?? 0) <= now)
+    })
+    let all = [Healing { scope: "", limits: whole }].to_vec()
+    for h in claude_healings(r) { if !h.scope.is_empty() { all.push(h.clone()) } }
+    for h in all {
+        if !h.limits.any({ x => ids.contains(x.id) }) || h.limits.any({ x => !ids.contains(x.id) && is_spent(x) }) { continue }
+        if h.scope.is_empty() {
+            // The block of everything may be the only trace of a full limit of one model family.
+            for x in r.limits {
+                let tier = x.in_scope("tier")
+                if is_scarce_tier(tier) && !ids.contains(x.id) && is_spent(x) && resets_of(x) is .Some(at) && at > now { Book.block(Block { login: l.id, provider_key: key.clone(), scope: "tier:$tier", until_ms: at }) }
+            }
+        }
+        Book.unblock(l.id, key, h.scope)
+    }
+}
