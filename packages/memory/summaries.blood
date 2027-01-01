@@ -2,17 +2,24 @@
 /// it together as `MEMORY.md`, `memory_summary.md` and `skills/` of the project.
 namespace omp.memory
 
+/// The models that read past sessions and put the memories together: those of the roles `default` and `smol`. None: no login for it.
+pub struct Readers { pub extractor: Option<omp.core.Model> = .None, pub merger: Option<omp.core.Model> = .None }
+
 /// Runs beside the conversation once a session has started; slow, with up to nine model calls. `folder` is where the project's
 /// session files are. `true` when there is a new summary and nothing has been said yet: the app then builds the system prompt again.
-pub fn sum_up_past(folder: str, ctx: omp.core.ToolContext) -> bool
-    needs { omp.core.Settings, omp.core.Session, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+/// It stops between two steps when its task is cancelled or the person takes another backend; what it had begun is due again later.
+pub fn sum_up_past(folder: str, ctx: omp.core.ToolContext, readers: Readers) -> bool
+    needs { omp.core.Settings, omp.core.Session, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     if backend() != "local" || ctx.depth > 0 || folder.is_empty() { return false }
-    let _ = (try extract_sessions(folder, ctx.session_id)).ok()
-    if !((try merge_project(ctx.cwd)).ok() ?? false) { return false }
+    if readers.extractor is .Some(m) { let _ = (try extract_sessions(folder, ctx.session_id, m)).ok() }
+    if !goes_on() || !((try merge_project(ctx.cwd, readers.merger)).ok() ?? false) || !goes_on() { return false }
     if omp.core.Session.branch().any({ e => e.kind == "message" }) { return false }
     adopt_summary(ctx.cwd)
 }
+
+/// Whether the work is still wanted.
+priv fn goes_on() -> bool needs { omp.core.Settings, std.tasks.Tasks } { backend() == "local" && (try std.tasks.sleep(std.time.millis(0))) is .Ok(_) }
 
 /// The session starts with the new summary and keeps the lessons it read. Nothing to do when its prompt was not built yet.
 priv fn adopt_summary(cwd: str) -> bool needs { omp.core.Session, std.sys.Fs, std.sys.Env } {
@@ -30,8 +37,10 @@ priv fn threads_in(folder: str, current: str) -> Vec<Thread> needs { std.sys.Fs 
     for path in omp.session.session_files(folder) {
         let .Some(at) = changed_at(path) else { continue }
         let head = omp.session.read_header(path)
-        let id = omp.core.text_or(head, "id", "")
-        if id.is_empty() || id == current { continue }
+        // A file without a header goes by its name.
+        let name = std.path.file_name(path) ?? continue
+        let id = omp.core.text_at(head, "id") ?? name[0..name.len() - ".jsonl".len()].clone()
+        if id == current { continue }
         out.push(Thread { id, updated: at, path: path.clone(), cwd: omp.core.text_or(head, "cwd", "") })
     }
     out
@@ -39,7 +48,7 @@ priv fn threads_in(folder: str, current: str) -> Vec<Thread> needs { std.sys.Fs 
 
 priv fn changed_at(path: str) -> Option<i64> needs { std.sys.Fs } { match (try omp.util.stat_of(path)) { .Ok(s) => .Some(s.modified.ns / 1000000000), .Err(_) => .None } }
 
-priv fn extract_sessions(folder: str, current: str) needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+priv fn extract_sessions(folder: str, current: str, reader: omp.core.Model) needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bsqlite.Error } {
     let scan = limit_of("threadScanLimit", 300)
     let here = threads_in(folder, current)
     let now = seconds_now()
@@ -60,23 +69,46 @@ priv fn extract_sessions(folder: str, current: str) needs { omp.core.Settings, o
             if out.len().to_i64() >= most || running + out.len().to_i64() >= together { break }
             if t.id == current || t.updated < oldest || t.updated > youngest { continue }
             if !rows(mut db, "SELECT 1 FROM stage1_outputs WHERE thread_id = ? AND source_updated_at >= ?", [text(t.id), int(t.updated)])?.is_empty() { continue }
-            // They are worked off one after the other, so the last one needs the time of all.
-            if take_job(mut db, EXTRACT, t.id, t.updated, lease * (out.len().to_i64() + 1), now)? is .Some(token) { out.push(Claim { key: t.id.clone(), token: token.clone(), thread: t.clone() }) }
+            if take_job(mut db, EXTRACT, t.id, t.updated, lease, now)? is .Some(token) { out.push(Claim { key: t.id.clone(), token: token.clone(), thread: t.clone() }) }
         }
         out
     })? })?
-    for c in claims {
-        match (try extract(c.thread)) {
+    if !goes_on() { return }
+    let ends = extract_all(claims, reader)
+    // Stopped: the jobs stay taken until their lease ends, as if the program had been killed.
+    if !goes_on() { return }
+    for i in 0..claims.len() {
+        let c = claims[i]
+        match ends[i] {
             .Ok(found) => in_jobs({ mut db => omp.session.in_write(mut db, { mut d => keep_extract(mut d, c, found, seconds_now())? })? })?,
             .Err(e) => in_jobs({ mut db => job_failed(mut db, EXTRACT, c.key, c.token, limit_of("stage1RetryDelaySeconds", 120), e.message, seconds_now())? })?,
         }
     }
 }
 
-/// Asks the `default` model what a session holds that is worth keeping. None: nothing.
-priv fn extract(t: Thread) -> Option<Extract> needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Clock } fails { Trouble } {
-    let items = session_items(t.path, omp.core.setting_uint("memories.phase1InputTokenLimit", 4000)) catch { e => fail trouble("$e") }
-    let v = ask_json("default", "stage_one_system.md", "stage_one_input.md", [("thread_id", t.id.clone()), ("response_items_json", items)], "stage1")?
+/// Asks about all of them at the same time.
+priv fn extract_all(claims: Vec<Claim>, reader: omp.core.Model) -> Vec<Result<Option<Extract>, Trouble>> needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<Result<Option<Extract>, Trouble>> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Result<Option<Extract>, Trouble>, std.tasks.NoError>>()
+        for i in 0..claims.len() { tasks.push_linear(fork { try extract(claims[i].thread, reader) }) }
+        for t in move tasks { out.push(std.tasks.Task.join_ok(move t)) }
+    }
+    out
+}
+
+/// What counts as the window of a model, in tokens.
+priv fn window_of(m: omp.core.Model) -> u64 needs { omp.core.Settings } {
+    std.num.max(2048, if m.context_window > 0 { m.context_window } else { omp.core.setting_uint("memories.fallbackTokenLimit", 16000) })
+}
+
+/// Asks the model what a session holds that is worth keeping. None: nothing.
+priv fn extract(t: Thread, reader: omp.core.Model) -> Option<Extract> needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let window = window_of(reader)
+    let part = match omp.core.Settings.value("memories.rolloutPayloadPercent") { .Some(v) => v.as_f64() ?? 0.7, .None => 0.7 }
+    let share = std.num.max(0.0, window.to_f64() * part).to_u64()
+    let items = session_items(t.path, std.num.min(omp.core.setting_uint("memories.phase1InputTokenLimit", 4000), share)) catch { e => fail trouble("$e") }
+    let v = ask_json(Errand { reader: reader.clone(), purpose: "memory:extract", most: std.num.max(1024, std.num.min(4096, window / 5)), effort: .Low, stage: "stage1" }, "stage_one_system.md", "stage_one_input.md", [("thread_id", t.id.clone()), ("response_items_json", items)])?
     let (.Some(raw), .Some(summary)) = (omp.core.text_at(v, "raw_memory"), omp.core.text_at(v, "rollout_summary")) else { fail trouble("stage1 JSON schema validation failure") }
     let slug = match omp.core.at(v, "rollout_slug") { .Some(.Str(s)) => redact(s).trim().clone(), .Some(.Null) => "", _ => fail trouble("stage1 JSON schema validation failure") }
     if !only_keys(v, ["rollout_summary", "rollout_slug", "raw_memory"]) { fail trouble("stage1 JSON schema validation failure") }
@@ -84,18 +116,20 @@ priv fn extract(t: Thread) -> Option<Extract> needs { omp.core.Settings, omp.cor
     if clean.is_empty() || short.is_empty() { .None } else { .Some(Extract { thread: t.id.clone(), updated: t.updated, raw: clean, summary: short, slug }) }
 }
 
-priv fn ask_json(role: str, system: str, input: str, values: Vec<(str, str)>, stage: str) -> std.json.Value needs { omp.core.Side, std.sys.Clock } fails { Trouble } {
+/// Who is asked and how; `stage` names the step in its errors.
+priv struct Errand { reader: omp.core.Model, purpose: str, most: u64, effort: omp.core.Effort, stage: str }
+
+/// One question from two prompt files, with a JSON object as its answer, which may stand in other text. Nothing reads the prompt a
+/// second time, so no provider shall cache it.
+priv fn ask_json(e: Errand, system: str, input: str, values: Vec<(str, str)>) -> std.json.Value needs { omp.core.Side } fails { Trouble } {
     let vars = omp.core.Obj.new()
     for (k, v) in values { vars.text(k, v) }
-    ask_model(role, system, omp.core.Obj.new().done(), "", input, vars.done(), stage)?
-}
-
-/// One question from two prompt files, with a JSON object as its answer, which may stand in other text. `more` ends the instructions.
-priv fn ask_model(role: str, system: str, rules: std.json.Value, more: str, input: str, vars: std.json.Value, stage: str) -> std.json.Value needs { omp.core.Side, std.sys.Clock } fails { Trouble } {
-    let question = omp.prompt.asset_text("memories/$input", vars) ?? fail trouble("the prompt memories/$input is missing")
-    let orders = omp.prompt.asset_text("memories/$system", rules) ?? fail trouble("the prompt memories/$system is missing")
-    let reply = omp.core.Side.ask(role, if more.is_empty() { orders } else { "${orders.trim()}\n\n$more" }, [omp.core.Message.user(question, std.sys.Clock.wall().ns / 1000000)])
-    if reply.failure is .Some(_) { fail trouble(if reply.message.error is .Some(e) { e.clone() } else { "$stage model error" }) }
+    let stage = e.stage
+    let question = omp.prompt.asset_text("memories/$input", vars.done()) ?? fail trouble("the prompt memories/$input is missing")
+    let orders = omp.prompt.asset_text("memories/$system", omp.core.Obj.new().done()) ?? fail trouble("the prompt memories/$system is missing")
+    let most = if e.reader.max_tokens > 0 { std.num.min(e.most, e.reader.max_tokens) } else { e.most }
+    let reply = omp.core.Side.put(omp.core.SideQuestion { role: e.reader.key(), purpose: e.purpose.clone(), system: orders, prompt: question, most_tokens: most, effort: .Some(e.effort), cache: "none" })
+    if reply.failure is .Some(_) || reply.message.stop is .Error { fail trouble(if reply.message.error is .Some(why) { why.clone() } else { "$stage model error" }) }
     let said = reply.message.text().trim().clone()
     if object_in(said) is .Some(v) { return v.clone() }
     let from = said.find("{") ?? fail trouble("$stage JSON parse failure")
@@ -195,7 +229,7 @@ priv fn without_thinking(m: std.json.Value) -> std.json.Value {
 }
 
 /// Puts together what the sessions of a project gave, when that has changed. `true` when it was done.
-priv fn merge_project(cwd: str) -> bool needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+priv fn merge_project(cwd: str, merger: Option<omp.core.Model>) -> bool needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bsqlite.Error } {
     let key = "global:$cwd"
     let now = seconds_now()
     let lease = limit_of("phase2LeaseSeconds", 180)
@@ -210,7 +244,18 @@ priv fn merge_project(cwd: str) -> bool needs { omp.core.Settings, omp.core.Side
     })? })?
     let .Some((token, mark, found)) = claimed else { return false }
     let root = project_root(cwd)
-    let done = try write_project(root, found)
+    let (beat, agent) = (limit_of("phase2HeartbeatSeconds", 30), omp.core.agent_dir())
+    let next = seconds_now() + beat
+    let done = omp.core.beside<Result<(), Trouble>>({ => try write_project(root, found, merger) }, { =>
+        // Cancelled: the work stops with its scope, and what it says then is not written down.
+        if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { return .Some(.Err(trouble("stopped"))) }
+        if seconds_now() >= next {
+            next = seconds_now() + beat
+            let _ = try omp.session.with_agent_db(agent, { mut db => renew_lease(mut db, MERGE, key, token, lease, seconds_now())? })
+        }
+        .None
+    })
+    if !goes_on() { return false }
     in_jobs({ mut file => omp.session.in_write(mut file, { mut db =>
         match done {
             .Err(e) => job_failed(mut db, MERGE, key, token, limit_of("phase2RetryDelaySeconds", 180), "Error: ${e.message}", seconds_now())?,
@@ -224,13 +269,14 @@ priv fn merge_project(cwd: str) -> bool needs { omp.core.Settings, omp.core.Side
     done is .Ok(_)
 }
 
-priv fn write_project(root: str, found: Vec<Extract>) needs { omp.core.Side, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+priv fn write_project(root: str, found: Vec<Extract>, merger: Option<omp.core.Model>) needs { omp.core.Side, std.sys.Fs } fails { Trouble } {
     write_extracts(root, found) catch { e => fail trouble("$e") }
     if found.is_empty() {
         for name in ["MEMORY.md", "memory_summary.md", "skills"] { remove_any(std.path.join(root, name)) }
         return
     }
-    let v = ask_json("smol", "consolidation_system.md", "consolidation.md", [("raw_memories", raw_memories(found, 80000)), ("rollout_summaries", middle_cut(summaries_of(root), 12000))], "phase2")?
+    let reader = merger ?? fail trouble("No API key available for phase2")
+    let v = ask_json(Errand { reader: reader.clone(), purpose: "memory:consolidate", most: 8192, effort: .Medium, stage: "phase2" }, "consolidation_system.md", "consolidation.md", [("raw_memories", raw_memories(found, 80000)), ("rollout_summaries", middle_cut(summaries_of(root), 12000))])?
     let skills = skills_in(v) ?? fail trouble("phase2 JSON schema validation failure")
     let (.Some(memory), .Some(summary)) = (omp.core.text_at(v, "memory_md"), omp.core.text_at(v, "memory_summary")) else { fail trouble("phase2 JSON schema validation failure") }
     let (long, short) = (redact(memory).trim().clone(), redact(summary).trim().clone())
