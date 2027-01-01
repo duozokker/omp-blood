@@ -1,0 +1,173 @@
+/// Ways to copy a checkout for a subagent: sharing its blocks where the file system can, an overlay, or git.
+namespace omp.git
+
+/// Numbered as upstream's record of a kept workspace has them.
+@derive(Copy, Eq, Show)
+pub enum Backend { Apfs, Btrfs, Zfs, Reflink, Overlayfs, BlockClone, Projfs, Rcopy }
+
+/// The names in the `isolation.backend` setting, in the order of `Backend`.
+priv const BACKEND_NAMES: [str; 8] = ["apfs", "btrfs", "zfs", "reflink", "overlayfs", "block-clone", "projfs", "rcopy"]
+priv const BACKENDS: [Backend; 8] = [.Apfs, .Btrfs, .Zfs, .Reflink, .Overlayfs, .BlockClone, .Projfs, .Rcopy]
+
+pub fn Backend.name(b: Backend) -> str { BACKEND_NAMES[b.number()].clone() }
+
+pub fn Backend.number(b: Backend) -> u64 { for i in 0..BACKENDS.len() { if BACKENDS[i] == b { return i } }; 7 }
+
+/// None for `auto` and for names nobody knows.
+pub fn backend_named(name: str) -> Option<Backend> { for i in 0..BACKEND_NAMES.len() { if BACKEND_NAMES[i] == name { return .Some(BACKENDS[i]) } }; .None }
+
+/// What to try, in this order. One that cannot take the folder answers so, and the next one gets its turn.
+pub fn backend_order(wanted: Option<Backend>) -> Vec<Backend> {
+    let all: Vec<Backend> = if std.os.target() is .Linux { [.Btrfs, .Zfs, .Reflink, .Overlayfs, .Rcopy] } else { [.Apfs, .Zfs, .Rcopy] }
+    let .Some(first) = wanted else { return all }
+    let out: Vec<Backend> = [first]
+    for b in all { if b != first { out.push(b) } }
+    out
+}
+
+/// Whether the folder must be taken down by its backend before it can be removed: removing files through a mount empties
+/// what lies behind it.
+pub fn Backend.is_mount(b: Backend) -> bool { b == .Overlayfs || b == .Projfs || b == .Btrfs }
+
+priv fn unavailable(why: str) -> Trouble { Trouble { kind: .Unavailable, err: why.clone() } }
+
+/// Runs a program of the system. `.None` when it is not installed.
+priv fn run_tool(program: str, args: Vec<str>) -> Option<Ran> needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    match (try std.sys.run_bytes(cmd, 0)) {
+        .Ok(done) => .Some(Ran { code: match done.status { .Code { code } => code.to_i32(), _ => -1 }, out: done.stdout.clone(), err: std.text.from_utf8_lossy(done.stderr.view_of()) }),
+        .Err(e) => if e.kind is .NotFound { .None } else { fail io_trouble(e) },
+    }
+}
+
+priv fn tool_trouble(what: str, ran: Ran) -> Trouble { Trouble { kind: .Command, command: what.clone(), code: ran.code, err: "$what (exit ${ran.code}): ${ran.err.trim()}" } }
+
+/// Makes `to` a copy of the checkout `home`, edits and untracked files included. Fails with `.Unavailable` when this way
+/// does not work here.
+pub fn Backend.fill(b: Backend, home: Repo, to: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    match b {
+        .Reflink => reflink(home, to)?,
+        .Overlayfs => overlay(home, to)?,
+        .Rcopy => rcopy(home, to)?,
+        .Btrfs | .Zfs => fail unavailable("not ported yet: ${b.name()} isolation"),
+        .Apfs => fail unavailable("APFS clonefile isolation is only available on macOS"),
+        .BlockClone | .Projfs => fail unavailable("${b.name()} isolation is only available on Windows"),
+    }
+}
+
+/// Copies every file by sharing its blocks. One small file tells first whether the file system can.
+priv fn reflink(home: Repo, to: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if !(std.os.target() is .Linux) { fail unavailable("Linux FICLONE reflink isolation is only available on Linux") }
+    let probe = "$to.probe"
+    let tried = run_tool("cp", ["--reflink=always", "--", home.head_file(), probe.clone()])? ?? fail unavailable("`cp` not on PATH")
+    std.sys.Fs.remove(probe) ?? ()
+    if tried.code != 0 { fail unavailable("FICLONE unsupported for ${home.root} -> $to: ${tried.err.trim()}") }
+    let ran = run_tool("cp", ["-a", "--reflink=always", "--", home.root.clone(), to.clone()])? ?? fail unavailable("`cp` not on PATH")
+    if ran.code != 0 { fail tool_trouble("reflink clone", ran) }
+}
+
+/// Shows `home` at `to` with all writes going to a folder beside it, through the kernel or, without the right to mount,
+/// `fuse-overlayfs`.
+priv fn overlay(home: Repo, to: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if !(std.os.target() is .Linux) { fail unavailable("overlayfs isolation is only available on Linux") }
+    let base = std.path.parent(to) ?? "/"
+    for name in ["upper", "work"] { make_dir(std.path.join(base, name))? }
+    make_dir(to)?
+    let layers = "lowerdir=${home.root},upperdir=$base/upper,workdir=$base/work"
+    if run_tool("mount", ["-t", "overlay", "overlay", "-o", layers.clone(), to.clone()])? is .Some(ran) { if ran.code == 0 { return } }
+    let ran = run_tool("fuse-overlayfs", ["-o", layers, to.clone()])? ?? fail unavailable("fuse-overlayfs not found on PATH; install it to enable overlay isolation")
+    if ran.code != 0 { fail tool_trouble("fuse-overlayfs mount failed", ran) }
+}
+
+/// A linked worktree at HEAD that gets what is staged, edited and untracked. Ignored files stay behind.
+priv fn rcopy(home: Repo, to: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    home.worktree_add(to, "HEAD", NewTree { detach: true })?
+    let there = require(to)?
+    let staged = home.patch(Diff { cached: true, binary: true })?
+    there.apply(staged, Apply { cached: true })?
+    there.apply(staged)?
+    there.apply(home.patch(Diff { binary: true })?)?
+    for path in home.files(true)? {
+        let (from, at) = (std.path.join(home.root, path), std.path.join(to, path))
+        make_dir(std.path.parent(at) ?? to)?
+        copy_tree(from, at)?
+    }
+}
+
+/// Copies a file, link or folder with modes and times.
+pub fn copy_tree(from: str, to: str) needs { std.sys.Process } fails { Trouble } {
+    let clean = if from.ends_with("/") { from[0..from.len() - 1].clone() } else { from.clone() }
+    let at = if to.ends_with("/") { to[0..to.len() - 1].clone() } else { to.clone() }
+    let ran = run_tool("cp", ["-RPp", "--", clean, at])? ?? fail unavailable("`cp` not on PATH")
+    if ran.code != 0 { fail tool_trouble("copy $from", ran) }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { Trouble } { if (try std.sys.Fs.make_dir_all(path)) is .Err(e) { fail io_trouble(e) } }
+pub fn remove_dir(path: str) needs { std.sys.Fs } fails { Trouble } { if (try std.sys.Fs.remove_tree(path)) is .Err(e) { if !(e.kind is .NotFound) { fail io_trouble(e) } } }
+
+/// Takes the copy at `at` down and removes it. Nothing is removed while something is still mounted there.
+pub fn Backend.take_down(b: Backend, at: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if b.is_mount() { unmount(at)? }
+    if b == .Rcopy { if find(at) is .Some(r) { if r.root == at && r.is_linked() { let _ = r.worktree_remove(at, true)? } } }
+    if b == .Overlayfs { let base = std.path.parent(at) ?? return; for name in ["upper", "work"] { remove_dir(std.path.join(base, name))? } }
+    remove_dir(at)?
+}
+
+/// The `\NNN` the kernel writes for spaces and such in `mountinfo`.
+priv fn unescaped(field: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < field.len() {
+        let b = field.byte(i)
+        if b == '\\' && i + 3 < field.len() + 0 {
+            out.push((((field.byte(i + 1) - '0').to_u64() * 64 + (field.byte(i + 2) - '0').to_u64() * 8 + (field.byte(i + 3) - '0').to_u64()) % 256).to_u8())
+            i += 4
+            continue
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The file system mounted exactly at `point`, as `/proc/self/mountinfo` names it.
+priv fn mounted_in(table: str, point: str) -> Option<str> {
+    for line in table.lines() {
+        let fields = line.split(" ")
+        if fields.len() < 5 || unescaped(fields[4]) != point { continue }
+        let after = (line.split_once(" - ") ?? return .Some("")).after
+        return .Some(after.split(" ")[0].clone())
+    }
+    .None
+}
+
+priv fn unmount(at: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    // Only the parent is resolved: a mount whose daemon died cannot be looked at.
+    let parent = std.sys.Fs.resolve(std.path.parent(at) ?? "/") ?? return
+    let table = text_of("/proc/self/mountinfo") ?? return
+    let kind = mounted_in(table, std.path.join(parent, std.path.file_name(at) ?? "")) ?? return
+    let tries: Vec<(str, Vec<str>)> = [("fusermount3", ["-u"]), ("fusermount3", ["-u", "-z"]), ("fusermount", ["-u"]), ("fusermount", ["-u", "-z"])]
+    if !kind.starts_with("fuse") { tries = [("umount", ["-l"])] }
+    let last = unavailable("no program to unmount $at")
+    for (program, args) in tries {
+        let words = args.clone()
+        words.push(at.clone())
+        let ran = run_tool(program, words)? ?? continue
+        if ran.code == 0 { return }
+        last = tool_trouble("$program ${std.text.join(args, " ")}", ran)
+    }
+    fail last
+}
+
+test "mounts: the whole path counts, spaces are written as numbers" {
+    let table = "22 1 0:21 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n61 22 0:52 / /u/wt/t1/m/sub rw - fuse.fuse-overlayfs fuse-overlayfs rw\n62 22 0:53 / /u/wt/t\\0402/m rw shared:3 - overlay overlay rw\n"
+    assert mounted_in(table, "/") == .Some("ext4") && mounted_in(table, "/u/wt/t1/m/sub") == .Some("fuse.fuse-overlayfs") && mounted_in(table, "/u/wt/t 2/m") == .Some("overlay")
+    for other in ["/u/wt/t1/m", "/u/wt/t1/m/su", "/u/wt/t1/m/sub/x", "/u/wt/t\\0402/m"] { assert mounted_in(table, other) is .None }
+}
+
+test "backends: names, numbers and the order they are tried in" {
+    for i in 0..BACKEND_NAMES.len() { let b = backend_named(BACKEND_NAMES[i]) ?? Backend.Apfs; assert b.number() == i && b.name() == BACKEND_NAMES[i] }
+    assert backend_named("auto") is .None
+    if std.os.target() is .Linux { assert backend_order(.Some(.Overlayfs)) == [.Overlayfs, .Btrfs, .Zfs, .Reflink, .Rcopy] && backend_order(.None).len() == 5 }
+}
