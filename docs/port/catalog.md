@@ -100,7 +100,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-041 (P2) `task.agentAdvisor` `off`/`on`/pattern overrides frontmatter `advisor`; a returned pattern is expanded against the parent's roles before becoming the child's `advisor` role. packages/coding-agent/src/config/model-resolver.ts:1634
 - [x] CAT-042 (P2) Custom roles appear after built-ins in this order: `cycleOrder` entries, `modelRoles` keys, `modelTags` keys; `modelTags.<role>` overrides `name`, `color` (theme foreground key only) and `hidden`. packages/coding-agent/src/config/model-roles.ts:126
 - [x] CAT-043 (P2) Role pickers offer only models of the role's kind: chat roles chat (tiny/memory also tiny), `image`, `speech`=tts, `dictation`=stt, `web`=search kind or chat with `webSearch`, `judge`=judge/tiny/chat. packages/coding-agent/src/config/model-roles.ts:37
-- [ ] CAT-044 (P2) `modelRoleStorage` `global` (default) writes role edits to the profile config, `project` lets the user choose project or global, `session` keeps them in the session only. packages/coding-agent/src/config/model-settings.ts:182
+- [x] CAT-044 (P2) `modelRoleStorage` `global` (default) writes role edits to the profile config, `project` lets the user choose project or global, `session` keeps them in the session only. packages/coding-agent/src/config/model-settings.ts:182
 
 ### Scope (`--models`, `enabledModels`) and cycling lists
 
@@ -118,8 +118,8 @@ Paths are below upstream `packages/catalog/src`.
 
 ### Launch flags, slash commands and cycling
 
-- [ ] CAT-053 (P1) `--model <pattern>` picks the session model and overrides the `default` role for the run with that selector and thinking level (`--thinking` wins over a `:level`). packages/coding-agent/src/main.ts:1626
-- [ ] CAT-054 (P1) `--thinking` accepts `off minimal low medium high xhigh max persistent auto` (not `inherit`). packages/coding-agent/src/thinking/levels.ts:299
+- [x] CAT-053 (P1) `--model <pattern>` picks the session model and overrides the `default` role for the run with that selector and thinking level (`--thinking` wins over a `:level`). packages/coding-agent/src/main.ts:1626
+- [x] CAT-054 (P1) `--thinking` accepts `off minimal low medium high xhigh max persistent auto` (not `inherit`). packages/coding-agent/src/thinking/levels.ts:299
 - [ ] CAT-055 (P1) `/model` (alias `/models`) without argument opens the picker (non-TUI: prints the current model); with a selector switches and persists: `Model set to <provider>/<id>.`; unknown: `Unknown model: <sel>. Use ACP `session/setModel` for picker-driven selection or list available models with /model.` packages/coding-agent/src/slash-commands/builtin-modes.ts:556
 - [x] CAT-056 (P1) `/switch` changes the model for this session only (`Session-only model: <provider>/<id>.`), accepting fuzzy id, `provider/id`, `@role`, `:level`, `:speed`; alt+p opens the temporary picker. packages/coding-agent/src/slash-commands/builtin-modes.ts:596
 - [ ] CAT-057 (P1) Setting a model needs configured auth (`No API key for <provider>/<id>`), appends a `model_change` session entry (role, or `temporary`), records model usage and, if persisting, writes the role keeping its existing `:level`. packages/coding-agent/src/session/model-controls.ts:280
@@ -127,15 +127,15 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-059 (P1) Ctrl+P / shift variant cycles the `cycleOrder` roles forward/backward; roles without an available model are skipped; with fewer than two: `Unset cycle roles: <list>.` or `Need at least two role models to cycle.` followed by ` Open /model → Roles.`; a chip track shows the active role. packages/coding-agent/src/modes/controllers/input-controller.ts:4410
 - [x] CAT-060 (P1) Shift+Tab cycles thinking: `off` (only if the model can turn thinking off), `auto`, then the model's efforts; nothing for non-reasoning models. packages/coding-agent/src/session/model-controls.ts:640
 - [ ] CAT-061 (P2) An unresolved `--model` with no `--provider`, or with a known provider, is retried after extensions register; unknown `--provider` exits with the resolver error; a disabled-provider pin exits immediately. packages/coding-agent/src/main.ts:1626
-- [ ] CAT-062 (P2) `--smol`, `--slow`, `--plan` (env `PI_SMOL_MODEL`, `PI_SLOW_MODEL`, `PI_PLAN_MODEL`) override those roles for this run only. packages/coding-agent/src/main.ts:1971
+- [x] CAT-062 (P2) `--smol`, `--slow`, `--plan` (env `PI_SMOL_MODEL`, `PI_SLOW_MODEL`, `PI_PLAN_MODEL`) override those roles for this run only. packages/coding-agent/src/main.ts:1971
 - [ ] CAT-063 (P2) Without `--model` and not resuming, a non-empty scope starts on the remembered `default` role when it is inside the scope, else the first scoped model; a settings-derived scope with an unresolved default defers to after extensions load. packages/coding-agent/src/main.ts:1451
-- [ ] CAT-064 (P2) `--preset <name>` starts on that preset; missing: `Model preset not found: <name>`; bad: `Model preset "<name>" is malformed: <reason>`. packages/coding-agent/src/main.ts:1950
+- [x] CAT-064 (P2) `--preset <name>` starts on that preset; missing: `Model preset not found: <name>`; bad: `Model preset "<name>" is malformed: <reason>`. packages/coding-agent/src/main.ts:1950
 - [ ] CAT-065 (P2) `--prewalk`/`--prewalk-into` (default target `@smol`, setting `prewalk.into`) with `--no-prewalk` fails `--no-prewalk cannot be combined with --prewalk or --prewalk-into`; `--plan-yolo-into` needs `--plan-yolo`. packages/coding-agent/src/main.ts:1665
 - [ ] CAT-066 (P2) The current cycle slot is the last recorded role only if it still resolves to the active model, else the first slot with the active model, else slot 0; a role's explicit `:level` is applied on switch. packages/coding-agent/src/session/model-controls.ts:78
-- [ ] CAT-067 (P2) Flat model cycling uses the `--models` scope (only entries with a key, applying each scoped `:level` unless `auto`) else all available models (`No API key for …` if the next has none). packages/coding-agent/src/session/model-controls.ts:430
-- [ ] CAT-068 (P2) `/fast [on|off]` and `/ultrafast` toggle the active family's service tier with `<Tier> mode enabled.`/`disabled.`, `<Tier> is unavailable for <model>.` (+ ` Use /fast on.` / ` Fast is already on.`), or `Ultrafast is unavailable on <id>; fell back to Fast.`; `/fast ultra` means ultrafast. packages/coding-agent/src/slash-commands/builtin-modes.ts:199
+- [x] CAT-067 (P2) Flat model cycling uses the `--models` scope (only entries with a key, applying each scoped `:level` unless `auto`) else all available models (`No API key for …` if the next has none). packages/coding-agent/src/session/model-controls.ts:430
+- [x] CAT-068 (P2) `/fast [on|off]` and `/ultrafast` toggle the active family's service tier with `<Tier> mode enabled.`/`disabled.`, `<Tier> is unavailable for <model>.` (+ ` Use /fast on.` / ` Fast is already on.`), or `Ultrafast is unavailable on <id>; fell back to Fast.`; `/fast ultra` means ultrafast. packages/coding-agent/src/slash-commands/builtin-modes.ts:199
 - [ ] CAT-069 (P2) Service tier values per family: OpenAI `none auto default flex scale priority ultrafast`, Anthropic `none priority`, Google `none flex priority`, Devin `none priority`; `--service-tier` overrides the OpenAI tier; subagent values add `inherit` and broadcast `priority`/`flex` only to families that realize them. packages/coding-agent/src/config/service-tier.ts:23
-- [ ] CAT-070 (P3) Fireworks and fireworks-nexus priority comes only from the Fireworks Tier setting, never for `-fast` ids. packages/coding-agent/src/session/model-controls.ts:118
+- [x] CAT-070 (P3) Fireworks and fireworks-nexus priority comes only from the Fireworks Tier setting, never for `-fast` ids. packages/coding-agent/src/session/model-controls.ts:118
 - [ ] CAT-071 (P3) An invalid `task.agentServiceTierOverrides` shape or value errors naming the expected values. packages/coding-agent/src/config/service-tier.ts:103
 
 ### Thinking level policy
@@ -146,7 +146,7 @@ Paths are below upstream `packages/catalog/src`.
 - [ ] CAT-075 (P2) `auto` classifies each user turn (4 s timeout) into an effort never below `low` (unless the model has nothing higher), clamped to the model and ceiling; on failure the last or provisional level stays; `ultrathink` forces the highest. packages/coding-agent/src/session/model-controls.ts:780
 - [ ] CAT-076 (P2) `task.maxEffort`/`task.maxEffortByModel` cap automatic and agent-chosen levels (not explicit user choices); unsatisfiable: `<provider>/<id> has no supported thinking effort at or below task.maxEffort=<e>`. packages/coding-agent/src/thinking/levels.ts:497
 - [x] CAT-077 (P2) Task `effort` `lo`/`med`/`hi` maps to the lowest, lower-middle, highest non-persistent effort; models without an effort surface keep the default. packages/coding-agent/src/thinking/levels.ts:362
-- [ ] CAT-078 (P3) `chillax` in a prompt lowers effort to the model floor only on per-message-effort models. packages/coding-agent/src/session/model-controls.ts:850
+- [x] CAT-078 (P3) `chillax` in a prompt lowers effort to the model floor only on per-message-effort models. packages/coding-agent/src/session/model-controls.ts:850
 
 ### Model presets
 
@@ -287,7 +287,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-189 (P2) For providers marked dynamic-models-authoritative a successful fetch removes bundled ids it did not return. packages/catalog/src/model-manager.ts:426
 - [x] CAT-190 (P2) A discovered price of 0 keeps the bundled price unless the provider declares its prices authoritative; live input modalities and reasoning flags replace bundled ones only for providers that declare that. packages/catalog/src/model-manager.ts:94
 - [ ] CAT-191 (P2) With no cache for the current credential, the newest list from another credential on the same origin is served as stale; rows for another origin are never used. packages/catalog/src/model-manager.ts:587
-- [ ] CAT-192 (P2) Request headers are never written to the cache; they are restored from bundled or configured sources, and rows that cannot be rebuilt are omitted until refetched. packages/catalog/src/model-manager.ts:223
+- [x] CAT-192 (P2) Request headers are never written to the cache; they are restored from bundled or configured sources, and rows that cannot be rebuilt are omitted until refetched. packages/catalog/src/model-manager.ts:223
 - [ ] CAT-193 (P2) The result says where it came from (bundled, cache, models.dev, provider), whether it is stale, updatedAt and the fetch error text. packages/catalog/src/model-manager.ts:149
 - [ ] CAT-194 (P2) Cache rows are keyed by provider and build policy (app version, builder version, compiled rules hash); at most 3 policies per provider are kept, so different versions do not evict each other. packages/catalog/src/model-cache.ts:114
 - [ ] CAT-195 (P2) Rows older than schema 11 (which could hold credential headers) are deleted with secure_delete on. packages/catalog/src/model-cache.ts:822
@@ -434,13 +434,13 @@ Paths are below upstream `packages/catalog/src`.
 - [ ] CAT-321 (P2) Endpoint type (gateway kind) of a configured or extension provider is probed from /models and a few root URLs with a 3 s limit each, cached in models.db per provider and base URL, never for disabled providers, and applied to its models. packages/coding-agent/src/config/model-registry.ts:1349
 - [x] CAT-322 (P2) Each model gets a tokenizer by id and provider for token counting, unless its spec names one. packages/catalog/src/model-tokenizer.ts:89
 - [ ] CAT-323 (P2) Image limits and token costs (count budget, decoder, request size) are rule-owned per model and host. packages/catalog/src/compat/image-tokenization.ts:1
-- [ ] CAT-324 (P2) A detected endpoint type is remembered for 7 days and "no match" for 1 day; an unreachable host is not cached. packages/catalog/src/compat/endpoint-detection.ts:57
+- [x] CAT-324 (P2) A detected endpoint type is remembered for 7 days and "no match" for 1 day; an unreachable host is not cached. packages/catalog/src/compat/endpoint-detection.ts:57
 - [ ] CAT-325 (P2) Endpoint types are vllm, sglang, dynamo, lmdeploy, mlx-lm, tabbyapi, localai, tensorrt-llm, mistral.rs, koboldcpp, xinference, llama.cpp, lm-studio, ollama, litellm and openrouter, each with its own thinking wire shape; aliases such as aphrodite, nim or llamafile map to the closest with a warning. docs/models.md:189
 - [ ] CAT-326 (P2) Precedence for the serving engine is `type`, then discovery.type, then provider name, then detection, then probed thinking controls, then generic OpenAI defaults. docs/models.md:198
-- [ ] CAT-327 (P2) A reasoning model with an unverified ladder is probed on first use with a fixed arithmetic prompt (never conversation data); found controls are kept 30 days, "no controls" 1 day, partial results are retried, and auth, rate-limit or timeout failures are not saved as lack of support. packages/catalog/src/thinking-capability.ts:98
+- [x] CAT-327 (P2) A reasoning model with an unverified ladder is probed on first use with a fixed arithmetic prompt (never conversation data); found controls are kept 30 days, "no controls" 1 day, partial results are retried, and auth, rate-limit or timeout failures are not saved as lack of support. packages/catalog/src/thinking-capability.ts:98
 - [ ] CAT-328 (P2) Prompt-cache lifetimes per tier (`promptCache.short/long`, seconds) come from the catalog or models.yml, where an explicit value replaces (not merges) the catalog one; an undeclared tier counts as 5 min. docs/models.md:685
 - [ ] CAT-329 (P2) A model without maxTokens gets a total output cap of 64000 on the request. packages/ai/src/stream.ts:1310
-- [ ] CAT-330 (P3) Thinking enable and disable capability probe results are cached per provider, api, endpoint and wire model. packages/catalog/src/thinking-capability.ts:1
+- [x] CAT-330 (P3) Thinking enable and disable capability probe results are cached per provider, api, endpoint and wire model. packages/catalog/src/thinking-capability.ts:1
 - [ ] CAT-331 (P3) The catalog and compiled rules are regenerated by developer scripts (gen:models, gen:compat); a drift test fails when rules.json differs from the KDL. packages/catalog/scripts/compile-compat.ts:1
 
 ## Gaps
