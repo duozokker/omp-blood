@@ -1,0 +1,271 @@
+/// The broker's answers, after upstream's `auth-broker-wire`, `-adopt`, `-refresher` and `-disabled-credentials` tests.
+namespace omp.auth
+
+priv fn ask_of(line: str, body: str = "") -> BrokerAsk {
+    let words = line.split(" ")
+    let parts = words[1].split("?")
+    BrokerAsk { method: words[0].clone(), path: parts[0].clone(), query: if parts.len() > 1 { parts[1].clone() } else { "" }, body: body.clone() }
+}
+
+/// The answer to one request, as `<status> <body>`.
+priv fn told_broker(site: BrokerSite, desk: BrokerDesk, a: BrokerAsk) -> str
+    needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let r = broker_answer(site, desk, a)
+    "${r.status} ${std.text.from_utf8_lossy(r.body.as_bytes())}"
+}
+
+/// The value at a path such as `entries.0.id`, or `""`.
+priv fn lent(answer: str, key: str) -> str {
+    let v = parsed(answer[4..answer.len()])
+    for part in key.split(".") {
+        v = match v {
+            .List(items) => { let i = std.text.parse_u64(part) ?? 0; if i < items.len() { items.get(i).clone() } else { .Null } },
+            other => omp.core.at(other, part) ?? .Null,
+        }
+    }
+    match v { .Str(s) => s.clone(), .Null => "", x => x.encode() }
+}
+
+test "clients get logins without what renews them, and hear of a change while they wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let desk = BrokerDesk.new()
+        defer desk.release()
+        let site = BrokerSite { sweeps: false }
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let id = seed("anthropic", OLD_ANTHROPIC)?
+            let first = told_broker(site, desk, ask_of("GET /v1/snapshot"))
+            assert first.starts_with("200 ") && !first.contains("\"r1\"") && lent(first, "credentials.0.credential.refresh") == "__remote__"
+            assert lent(first, "generation") == "1" && lent(first, "credentials.0.identityKey") != "" && first.contains("\"rotatesInMs\":null")
+            assert first.contains(r#""refresher":{"enabled":false,"intervalMs":0,"skewMs":0,"nextSweepInMs":9007199254740991}"#)
+            let waits = BrokerAsk { etag: "W/\"1\"", ..ask_of("GET /v1/snapshot?wait=120") }
+            assert told_broker(site, desk, waits) == "304 "
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"new","refresh_token":"r2","expires_in":3600}"#)
+            let fresh = told_broker(site, desk, ask_of("POST /v1/credential/$id/refresh"))
+            assert fresh.starts_with("200 {\"entry\":{") && lent(fresh, "entry.credential.access") == "new" && !fresh.contains("r2") && !fresh.contains("rotatesInMs")
+            assert Book.logins("anthropic", false)[0].refresh() == "r2"
+            // A client that was refused takes the token that has just come; anybody else gets a newer one.
+            let _ = told_broker(site, desk, ask_of("POST /v1/credential/$id/refresh?reason=auth-recovery"))
+            assert spent() == 1
+            let _ = told_broker(site, desk, ask_of("POST /v1/credential/$id/refresh"))
+            assert spent() == 2
+            let next = told_broker(site, desk, waits)
+            assert next.starts_with("200 ") && lent(next, "generation") == "2"
+            assert told_broker(site, desk, ask_of("POST /v1/credential/99/refresh")) == r#"404 {"error":"No credential with id=99"}"#
+            let key = Book.save(Login.of_key("groq", "k", false))?
+            assert told_broker(site, desk, ask_of("POST /v1/credential/$key/refresh")) == "500 {\"error\":\"Credential $key is not OAuth (provider=groq, type=api_key)\"}"
+            assert told_broker(site, desk, ask_of("GET /v1/nothing")) == r#"404 {"error":"No route: GET /v1/nothing"}"#
+            assert told_path("/v1/secret-token") == "<unrouted>" && told_path("/v1/credential/7/refresh") == "/v1/credential/7/refresh"
+        }
+    }
+}
+
+test "logins are ended, blocked and sent, and a client that looks only does not end one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let desk = BrokerDesk.new()
+        defer desk.release()
+        let site = BrokerSite { sweeps: false }
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let id = seed("anthropic", OLD_ANTHROPIC)?
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 400, r#"{"error":"invalid_grant"}"#)
+            assert told_broker(site, desk, ask_of("POST /v1/credential/$id/refresh?reason=usage-probe")).starts_with("500 ") && Book.logins("anthropic", false).len() == 1
+            assert told_broker(site, desk, ask_of("POST /v1/credential/$id/disable-if-matches", r#"{"expectedData":"{\"access\":\"other\"}"}"#)) == "409 {\"error\":\"Credential id=$id no longer matches\"}"
+            let data = with_fields(wire_login(Book.logins("anthropic", false)[0]), [("type", .Null)]).encode()
+            let o = omp.core.Obj.new()
+            o.text("expectedData", data)
+            o.text("cause", "why")
+            assert told_broker(site, desk, ask_of("POST /v1/credential/$id/disable-if-matches", omp.core.Obj.encode(move o))) == r#"200 {"ok":true}"#
+            assert told_broker(site, desk, ask_of("POST /v1/credential/$id/disable")) == "404 {\"error\":\"No credential with id=$id\"}"
+            let gone = told_broker(site, desk, ask_of("GET /v1/credentials/disabled?provider=anthropic"))
+            assert lent(gone, "disabled.0.cause") == "why" && lent(gone, "disabled.0.email") == "a@example.test" && lent(gone, "disabled.0.orgName") == "Org" && !gone.contains("r1") && !gone.contains("old")
+            let sent = told_broker(site, desk, ask_of("POST /v1/credential", r#"{"provider":"groq","credential":{"type":"api_key","key":"k"}}"#))
+            assert lent(sent, "entries.0.provider") == "groq" && lent(sent, "entries.0.credential.key") == "k"
+            let key = lent(sent, "entries.0.id")
+            let until = now_ms().to_i64() + 60_000
+            assert told_broker(site, desk, ask_of("POST /v1/credential/$key/block", "{\"providerKey\":\"groq:api_key\",\"blockScope\":\"x\",\"blockedUntilMs\":$until}")) == r#"200 {"ok":true}"#
+            assert lent(told_broker(site, desk, ask_of("GET /v1/snapshot")), "credentials.0.blocks.0.blockedUntilMs") == "$until"
+            assert told_broker(site, desk, ask_of("DELETE /v1/credential/$key/blocks")) == r#"200 {"ok":true}"# && Book.blocks("").is_empty()
+            assert told_broker(site, desk, ask_of("DELETE /v1/credential/77/blocks")) == r#"404 {"error":"No credential with id=77"}"#
+            assert told_broker(site, desk, ask_of("POST /v1/credential/$key/block")) == r#"400 {"error":"Request body required"}"#
+            assert told_broker(site, desk, ask_of("POST /v1/credential", "{")).starts_with(r#"400 {"error":"Invalid JSON body: "#)
+        }
+    }
+}
+
+test "an older client sees one block for all Codex meters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let desk = BrokerDesk.new()
+        defer desk.release()
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let id = seed("openai-codex", r#"{"access":"a","refresh":"r","expires":9999999999999}"#)?
+            let now = now_ms().to_i64()
+            for (scope, more) in [("chat", 50_000i64), ("spark", 90_000i64)] { Book.block(Block { login: id, provider_key: CODEX_KEY, scope: scope.clone(), until_ms: now + more }) }
+            let old = told_broker(BrokerSite {}, desk, ask_of("GET /v1/snapshot"))
+            assert lent(old, "credentials.0.blocks.0.blockScope") == "shared" && lent(old, "credentials.0.blocks.0.blockedUntilMs") == "${now + 90_000}" && lent(old, "credentials.0.blocks.1.blockScope") == ""
+            let new = told_broker(BrokerSite {}, desk, BrokerAsk { knows_meters: true, ..ask_of("GET /v1/snapshot") })
+            assert lent(new, "credentials.0.blocks.0.blockScope") == "chat" && lent(new, "credentials.0.blocks.1.blockScope") == "spark"
+        }
+    }
+}
+
+test "what clients used is kept with their version, and history is served" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let desk = BrokerDesk.new()
+        defer desk.release()
+        let site = BrokerSite { sweeps: false }
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let now = now_ms().to_i64()
+            let body = "{\"installId\":\"i1\",\"hostname\":\"h\",\"app\":\"omp\",\"entries\":[{\"at\":$now,\"provider\":\"groq\",\"model\":\"m\",\"requests\":2,\"inputTokens\":10,\"outputTokens\":3,\"cacheReadTokens\":1,\"cacheWriteTokens\":0,\"costUsd\":0.5}]}"
+            assert told_broker(site, desk, BrokerAsk { version: "1.2.3", ..ask_of("POST /v1/usage/observed", body) }) == r#"200 {"ok":true}"#
+            let all = told_broker(site, desk, ask_of("GET /v1/usage/clients"))
+            assert lent(all, "clients.0.installId") == "i1" && lent(all, "clients.0.providers.0.requests") == "2" && lent(all, "clients.0.providers.0.costUsd") == "0.5"
+            for (at, provider) in [(now - 7_200_000, "groq"), (now, "zai")] { Book.add_history([UsageEntry { at, provider: provider.clone(), account: "a", limit: "l", label: "L", used: .Some(0.5) }]) }
+            let late = told_broker(site, desk, ask_of("GET /v1/usage/history?sinceMs=${now - 1000}"))
+            assert lent(late, "entries.0.provider") == "zai" && lent(late, "entries.1.provider") == ""
+            assert lent(told_broker(site, desk, ask_of("GET /v1/usage/history?provider=groq")), "entries.0.usedFraction") == "0.5"
+            assert told_broker(site, desk, ask_of("POST /v1/usage/stale")) == r#"200 {"ok":true}"#
+            let none = told_broker(site, desk, ask_of("GET /v1/usage?provider=groq"))
+            assert none.starts_with("200 ") && none.ends_with("\"reports\":[]}")
+        }
+    }
+}
+
+test "a login is taken over once, whatever happens to the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let desk = BrokerDesk.new()
+        defer desk.release()
+        let site = BrokerSite { sweeps: false }
+        let ask = ask_of("POST /v1/credential/adopt", "{\"provider\":\"anthropic\",\"credential\":{\"type\":\"oauth\",\"access\":\"a0\",\"refresh\":\"r0\",\"expires\":9999999999999},\"sourceLease\":{\"credentialId\":1,\"owner\":\"source\"}}")
+        let path = std.path.join(dir.path(), "agent.db")
+        provide { Book.File(path, .None, false) } {
+            // The provider is down: nothing stays here, and the source may go on with its login.
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 503, "down")
+            let failed = told_broker(site, desk, ask)
+            assert lent(failed, "outcome") == "failed" && lent(failed, "reason") != "" && Book.logins("anthropic", false).is_empty()
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a1","refresh_token":"r1","expires_in":3600}"#)
+            assert told_broker(site, desk, ask) == r#"200 {"outcome":"adopted"}"#
+        }
+        // After a restart the same question gets the same answer without another exchange.
+        provide { Book.File(path, .None, false) } {
+            assert told_broker(site, desk, ask) == r#"200 {"outcome":"adopted"}"# && spent() == 1 && Book.logins("anthropic", false)[0].refresh() == "r1"
+            // Signed out here: the dead login does not come back.
+            let _ = Book.disable(Book.logins("anthropic", false)[0].id, "logged out by user", .Null, "")
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 400, r#"{"error":"invalid_grant"}"#)
+            assert told_broker(site, desk, ask) == r#"200 {"outcome":"rejected"}"# && Book.logins("anthropic", false).is_empty()
+            let _ = Book.save(Login.of_key("anthropic", "k", false))?
+            assert told_broker(site, desk, ask) == r#"200 {"outcome":"held","reason":"an API key for anthropic"}"#
+            let _ = Book.lease(1, "source", now_ms().to_i64() + 10_000)
+            assert told_broker(site, desk, ask) == r#"200 {"outcome":"same-store"}"#
+        }
+    }
+}
+
+test "an unrenewed copy is taken up, but not while another process may still save its token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Empty, Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let id = seed("anthropic", r#"{"access":"a0","refresh":"r0","expires":9999999999999}"#)?
+            let l = Book.logins("anthropic", false)[0].clone()
+            let _ = Book.lease(id, "earlier", now_ms().to_i64() - 1_000)
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 400, r#"{"error":"invalid_grant"}"#)
+            assert (try adopt_login(l, 77, "source")) is .Err(_) && Book.logins("anthropic", false)[0].refresh() == "r0"
+            // It saves after all, and the next question hears of it.
+            assert Book.swap(id, l.data, parsed(r#"{"access":"late","refresh":"late","expires":9999999999999}"#), "")
+            assert adopt_login(l, 77, "source")?.outcome == "adopted"
+        }
+    }
+}
+
+test "a round renews what runs out within five minutes and nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let soon = now_ms().to_i64() + 200_000
+            let _ = seed("anthropic", "{\"access\":\"s\",\"refresh\":\"rs\",\"expires\":$soon,\"email\":\"s@example.test\"}")?
+            let _ = seed("anthropic", "{\"access\":\"l\",\"refresh\":\"rl\",\"expires\":${soon + 400_000},\"email\":\"l@example.test\"}")?
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"new","refresh_token":"r2","expires_in":3600}"#)
+            sweep(BrokerSite {})
+            assert spent() == 1 && Book.logins("anthropic", false).map({ l => l.access() }) == ["new", "l"].to_vec()
+        }
+    }
+    let l = Login.of_oauth("anthropic", parsed(r#"{"expires":1000000}"#))
+    // Due at 700 s; the rounds are at 130 s, 190 s, …
+    assert rotates_in(l, BrokerSite {}, 130_000, 100_000) == .Some(630_000) && rotates_in(l, BrokerSite {}, 760_000, 750_000) == .Some(10_000) && rotates_in(l, BrokerSite {}, 740_000, 750_000) == .Some(0)
+    assert rotates_in(Login.of_key("groq", "k", false), BrokerSite {}, 0, 0) is .None
+}
+
+priv fn bind_said(raw: str) -> str { match (try parse_bind(raw)) { .Ok(x) => "${x.0} ${x.1}", .Err(e) => e.message } }
+
+test "where to listen is read as upstream reads it" {
+    for (raw, said) in [("4000", "127.0.0.1 4000"), ("0.0.0.0:4000", "0.0.0.0 4000"), ("[::1]:4000", "[::1] 4000"), (" ", "Invalid bind; expected 'host:port' or 'port'."), (":4000", "Invalid bind ':4000'; host must not be empty."), ("host", "Invalid bind 'host'; expected 'host:port' or 'port'."), ("h:x", "Invalid bind 'h:x'; port must be an integer."), ("70000", "Invalid bind '70000'; port out of range.")] {
+        assert bind_said(raw) == said
+    }
+    assert may_ask("", "") && may_ask("t", "bearer  t ") && !may_ask("t", "Bearer x") && !may_ask("t", "") && !may_ask("t", "Basic t")
+}
+
+/// Sends one request and reads until `end` was seen or the other side hangs up.
+priv fn wire(port: u16, head: str, end: str) -> str needs { std.sys.Net } {
+    let fd = match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) { .Ok(f) => move f, .Err(_) => return "no connection" }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("$head\r\nHost: localhost\r\n\r\n").view_of()) ?? ()
+    let got = std.bytes.Bytes.new()
+    while !(got.to_str() ?? "").contains(end) && (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
+    got.to_str() ?? ""
+}
+
+priv fn bound_port(port: std.sync.Shared<std.sync.Mutex<u16>>) -> u16 { std.sync.Shared.with_mutex(port) { mut x => x } }
+
+test "the broker on the network asks for the token and streams changes until it is stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let desk = BrokerDesk.new()
+        defer desk.release()
+        let port = std.sync.Shared.new_mutex<u16>(0)
+        defer std.sync.Shared.release_mutex(move port)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let id = seed("anthropic", r#"{"access":"a0","refresh":"r0","expires":9999999999999}"#)?
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a1","refresh_token":"r1","expires_in":3600}"#)
+            let site = BrokerSite { bind: "127.0.0.1:0", token: "t", version: "9.9.9", sweeps: false, keepalive_ms: 300 }
+            scope {
+                let server = fork { provide { std.sys.Env.Empty } {
+                    try serve_broker(site, desk, { url => let p = std.text.parse_u64(url.split(":")[2]) ?? 0; std.sync.Shared.with_mutex(port) { mut x => x = p.to_u16() } })
+                } }
+                let until = std.sys.Clock.now() + 10_000_000_000
+                while bound_port(port) == 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+                let at = bound_port(port)
+                let health = wire(at, "GET /v1/healthz HTTP/1.1", "}")
+                assert health.contains("omp-auth-broker-version: 9.9.9") || health.contains("OMP-Auth-Broker-Version: 9.9.9")
+                assert health.ends_with(r#"{"ok":true,"version":"9.9.9"}"#)
+                let refused = wire(at, "GET /v1/snapshot HTTP/1.1", "}")
+                assert refused.starts_with("HTTP/1.1 401 ") && refused.ends_with(r#"{"error":"unauthorized"}"#)
+                assert wire(at, "GET /elsewhere HTTP/1.1\r\nAuthorization: Bearer t", "}").ends_with(r#"{"error":"No route: GET /elsewhere"}"#)
+                let listener = fork { wire(at, "GET /v1/snapshot/stream HTTP/1.1\r\nAuthorization: Bearer t", "event: entry") }
+                let quiet = wire(at, "GET /v1/snapshot/stream HTTP/1.1\r\nAuthorization: Bearer t", ": keepalive\n\n")
+                let first = quiet.find("event: snapshot\ndata: {\"kind\":\"snapshot\",\"generation\":1,") ?? 0
+                assert first > 0 && quiet.contains("text/event-stream; charset=utf-8") && !quiet.contains("r0")
+                let fresh = wire(at, "POST /v1/credential/$id/refresh HTTP/1.1\r\nContent-Length: 0\r\nAuthorization: Bearer t", "\"identityKey\"")
+                assert fresh.starts_with("HTTP/1.1 200 ") && fresh.contains("\"access\":\"a1\"")
+                let heard = listener.join_ok()
+                assert heard.contains("event: entry")
+                desk.stop()
+                assert server.join_ok() is .Ok(_)
+            }
+        }
+    }
+}
