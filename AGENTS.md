@@ -25,7 +25,9 @@ settle "what does upstream do" instead of guessing. A fake server and a program 
 Scripted conversations: `$S/bin/duel --old-only case.json` runs one against upstream with a fake provider (chat completions, Anthropic
 messages or OpenAI responses) and keeps stdout, stderr, every request, changed files and session files in
 `/tmp/omp-box/duel/<case>.old.json`; `$S/bin/duel --port BINARY case.json` runs the port too and prints the differences. The case format is
-in its first lines, examples in `$S/duels/`. Use it for what a tool returns to the model instead of writing a server of your own.
+in its first lines, examples in `$S/duels/`. A case with `"screen"` drives both programs in a
+real terminal (type, keys, paste, resize, wait for text) and compares the pictures: that is the proof for everything in the terminal interface.
+ Use it for what a tool returns to the model instead of writing a server of your own.
 
 ## Signals
 
