@@ -167,7 +167,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-105 (P1) The viewport is clipped to the screen height from the top; the hardware cursor follows the frame's cursor row/column, clamped to the width, and is hidden when the frame has none. packages/tui/src/driver/output/writer.ts:784
 - [x] TUI-106 (P1) On start the frame begins at the current cursor row (after a newline if the column is not 0), so the shell's output above is kept. packages/tui/src/driver/output/writer.ts:414
 - [x] TUI-107 (P1) On stop the last pending frame is flushed, the alternate screen left, the cursor moved below the last content line, autowrap and cursor restored. packages/tui/src/driver/output/writer.ts:631
-- [ ] TUI-108 (P1) Display reset (`alt+l`) clears the screen and scrollback and replays the whole transcript. packages/tui/src/driver/output/writer.ts:517
+- [x] TUI-108 (P1) Display reset (`alt+l`) clears the screen and scrollback and replays the whole transcript. packages/tui/src/driver/output/writer.ts:517
 - [ ] TUI-109 (P2) Under tmux a synchronized update larger than 16 KiB renews the sync begin at line breaks. packages/tui/src/driver/output/writer.ts:1639
 - [ ] TUI-110 (P2) A replayed history larger than one screen and one budget (4–64 KiB, adapted to measured speed, 8 ms slices) is painted newest screen first, then older rows are streamed into scrollback in chunks between frames; an image is never split across chunks. packages/tui/src/driver/output/writer.ts:1077
 
@@ -354,7 +354,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Welcome banner
 
-- [ ] TUI-244 (P1) Startup shows the `omp` logo (5-row block art with a pink→violet→cyan gradient; 7-step 256 ramp at lower depth), wordmark, `v<version>` and one tip line. packages/coding-agent/src/ui/welcome/logo.ts:1
+- [x] TUI-244 (P1) Startup shows the `omp` logo (5-row block art with a pink→violet→cyan gradient; 7-step 256 ramp at lower depth), wordmark, `v<version>` and one tip line. packages/coding-agent/src/ui/welcome/logo.ts:1
 - [ ] TUI-245 (P2) First-run intro animates the logo for 3000 ms (2.5 gradient sweeps, 3 shine passes, cubic ease-out); it is skipped on native surfaces and when the start suppresses it. packages/coding-agent/src/ui/welcome/logo.ts:91
 - [ ] TUI-246 (P2) One random tip from tips.txt; `[NEW]` tips weigh 4× and show a shimmering `New`; `[NO-TERN]` prefix is stripped outside Tern; with the unicode preset 10% of starts show `Please use nerdfont 😭.`. packages/coding-agent/src/ui/welcome/tips.ts:1
 - [ ] TUI-247 (P2) Tip placeholders `{key:…}`, `{keys:a,b}`, `{tap:left}`, `{action:…}` render as key labels and `[text](url)` as hyperlinks. packages/coding-agent/src/ui/welcome/tips.ts:65
@@ -362,7 +362,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Status line: segments
 
-- [ ] TUI-249 (P1) `statusLine.preset` `default` = left pi, vim, model, mode, collab, stream, path, git, pr, context_pct, cost; right session_name; separator powerline-thin. packages/coding-agent/src/modes/view-model/status-line/presets.ts:1
+- [x] TUI-249 (P1) `statusLine.preset` `default` = left pi, vim, model, mode, collab, stream, path, git, pr, context_pct, cost; right session_name; separator powerline-thin. packages/coding-agent/src/modes/view-model/status-line/presets.ts:1
 - [ ] TUI-250 (P1) `model` segment: model name without leading `Claude `, `no-model` when none, optional `id`/`full` display, provider prefix and maxLength, then thinking level (` · high`, `auto`, `off`; compact mode leads with the level glyph), advisor glyph by status, fast/ultrafast mark and slow-mode label. packages/coding-agent/src/ui/status/segments.ts:225
 - [ ] TUI-251 (P1) `path` segment: cwd with scratch roots (tmp, ~/tmp, /var/tmp) and ~/Projects, ~/repos, /work prefixes stripped, home shortened, cut from the start with `…` at maxLength 40; worktrees show `project/worktree`; `↳ <repo>` for an active nested repo; it is a file hyperlink. packages/coding-agent/src/ui/status/segments.ts:407
 - [ ] TUI-252 (P1) `git` segment: branch, `*unstaged`, `+staged`, `?untracked` (dirty colour), each switchable; `pr` shows `#N` as a link; hidden outside a repo. packages/coding-agent/src/ui/status/segments.ts:444
