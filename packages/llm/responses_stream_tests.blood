@@ -14,7 +14,7 @@ priv fn told_events(name: str, lines: Vec<str>) -> str {
 priv fn responses_case_told(data: std.json.Value, c: std.json.Value) -> Vec<str> {
     let name = omp.core.text_or(c, "name", "")
     let raw = omp.core.at(omp.core.at(data, "models") ?? .Null, omp.core.text_or(c, "model", "")) ?? .Null
-    let req = omp.core.ModelRequest { model: model_of(raw), messages: [omp.core.Message.user("hi", 1)], tools: tools_of(omp.core.items_at(data, "tools")) }
+    let req = omp.core.ModelRequest { model: model_of(raw), messages: [omp.core.Message.user("hi", 1)], tools: tools_of(omp.core.items_at(data, "tools")), credential: .Some(omp.core.Credential { token: std.Redacted.new("test-key") }) }
     req.service_tier = omp.core.text_at(omp.core.at(c, "options") ?? .Null, "serviceTier")
     let p = play_wire(req, [(200, omp.core.text_or(c, "body", ""))])
     let m = p.reply.message
@@ -57,9 +57,14 @@ priv fn in_order(b: std.json.Value) -> std.json.Value {
     out.done()
 }
 
+/// Where upstream's second reader, which only Codex has, drops what its first one understands, or puts an item that was never
+/// opened last. Here one reader serves both.
+priv const ONLY_RESPONSES: [str; 6] = ["web search", "summary done alone", "calls by alias", "prefixed name", "item never added", "text corrected"]
+
 priv fn misread(data: std.json.Value) -> u64 needs { std.sys.Stdio } {
     let wrong: u64 = 0
     for c in omp.core.items_at(data, "cases") {
+        if is_one(omp.core.text_or(c, "name", ""), ONLY_RESPONSES) && model_of(omp.core.at(omp.core.at(data, "models") ?? .Null, "plain") ?? .Null).provider == "openai-codex" { continue }
         let bad = responses_case_told(data, c)
         if bad.is_empty() { continue }
         wrong += 1
@@ -116,14 +121,16 @@ test "reasoning the server cannot open any more is left out" {
 }
 
 test "the next turn builds on the last answer" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), Learned.Memory } {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), Learned.Memory } {
+        let keys = FetchedKeys.none()
+        defer keys.release()
         let config = LlmConfig { stateful: .Some(true) }
         let req = responses_ask("{}")
         provide { Scripted([says_hello(), (400, r#"{"error":{"code":"previous_response_not_found","message":"Previous response with id 'resp_1' not found."}}"#), says_hello()]) } {
-            let first = dispatch(config, FetchedKeys.none(), req) { _ => true }
+            let first = dispatch(config, keys, req) { _ => true }
             req.messages.push(first.message)
             req.messages.push(omp.core.Message.user("more", 2))
-            let second = dispatch(config, FetchedKeys.none(), req) { _ => true }
+            let second = dispatch(config, keys, req) { _ => true }
             assert second.message.text() == "hello"
         }
         let bodies = http.ClientStubCtrl.requests().map({ r => match r.body { .Json { data } => data.clone(), _ => "" } })
@@ -131,5 +138,62 @@ test "the next turn builds on the last answer" {
         assert !bodies[0].contains("previous_response_id")
         assert bodies[1].contains(r#""previous_response_id":"resp_1""#) && !bodies[1].contains(r#""hi""#)
         assert !bodies[2].contains("previous_response_id") && bodies[2].contains(r#""hi""#)
+    }
+}
+
+test "every API has its wire" {
+    let apis: [str; 13] = [
+        "anthropic-messages", "openai-completions", "openai-responses", "azure-openai-responses", "openai-codex-responses", "openrouter", "google-generative-ai", "google-vertex"
+        "google-interactions", "bedrock-converse-stream", "ollama-chat", "kiro-api", "devin-agent"
+    ]
+    for api in apis {
+        let told = play_wire(bare_request(api, "{}"), [(400, r#"{"error":{"message":"no"}}"#)]).reply.message.error ?? ""
+        assert !told.is_empty() && !told.contains("Unhandled") && !told.contains("not ported")
+    }
+    assert play_wire(bare_request("cursor-agent", "{}"), [(400, "")]).reply.message.error == .Some("not ported yet: cursor-agent")
+    assert play_wire(bare_request("nonsense", "{}"), [(400, "")]).reply.message.error == .Some("Unhandled API: nonsense")
+}
+
+priv fn codex_ask() -> omp.core.ModelRequest {
+    let req = bare_request("openai-codex-responses", "{}")
+    req.model.provider = "openai-codex"
+    req.model.base_url = "https://chat.example.com/backend-api"
+    req
+}
+
+test "a Codex request is sent again when that can help" {
+    let busy = play_wire(codex_ask(), [(503, r#"{"error":{"message":"busy"}}"#), says_hello()])
+    assert busy.reply.message.text() == "hello" && busy.requests.len() == 2
+    let down = play_wire(codex_ask(), [(500, r#"{"error":{"message":"down"}}"#)])
+    assert down.requests.len() == 6 && down.reply.message.stop == .Error
+    let spent = play_wire(codex_ask(), [(429, r#"{"error":{"type":"usage_limit_reached","plan_type":"Plus","message":"no"}}"#)])
+    assert spent.requests.len() == 1 && spent.reply.message.error == .Some("You have hit your ChatGPT usage limit (plus plan).")
+    let early = play_wire(codex_ask(), [(200, sse_of([RESPONSE_HELLO[0], r#"{"type":"error","code":"server_error","message":"oops"}"#])), says_hello()])
+    assert early.requests.len() == 2 && early.reply.message.text() == "hello"
+    let shown = play_wire(codex_ask(), [(200, sse_of([RESPONSE_HELLO[0], r#"{"type":"response.output_text.delta","output_index":0,"delta":"he"}"#, r#"{"type":"error","code":"server_error","message":"oops"}"#])), says_hello()])
+    assert shown.requests.len() == 1 && shown.reply.message.text() == "he"
+    let keyless = codex_ask()
+    keyless.credential = .None
+    assert play_wire(keyless, [says_hello()]).reply.message.error == .Some("No API key for provider: openai-codex")
+}
+
+test "Codex gets its state back within a turn and not in the next" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), Learned.Memory } {
+        let keys = FetchedKeys.none()
+        defer keys.release()
+        let req = codex_ask()
+        let told: (u16, str) = (200, sse_of([r#"{"type":"codex.response.metadata","headers":{"x-codex-turn-state":"lane-7","x-models-etag":"e1"}}"#, RESPONSE_HELLO[0], RESPONSE_HELLO[1], RESPONSE_HELLO[2]]))
+        provide { Scripted([told, says_hello()]) } {
+            let first = dispatch(LlmConfig {}, keys, req) { _ => true }
+            let next = req.clone()
+            next.messages.push(first.message)
+            let _ = dispatch(LlmConfig {}, keys, next) { _ => true }
+            next.messages.push(omp.core.Message.user("more", 2))
+            let _ = dispatch(LlmConfig {}, keys, next) { _ => true }
+        }
+        let sent = http.ClientStubCtrl.requests()
+        let state = sent.map({ r => r.headers.get("x-codex-turn-state") ?? "" })
+        assert sent.len() == 3 && state[0] == "" && state[1] == "lane-7" && state[2] == ""
+        assert sent[2].headers.get("x-models-etag") == .Some("e1") && sent[1].headers.get("thread-id") == sent[0].headers.get("thread-id")
     }
 }
