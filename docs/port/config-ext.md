@@ -1163,7 +1163,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Extension dispatch
 
-- [ ] EXT-948 (P2) Most handlers get 30s (`EXTENSION_HANDLER_TIMEOUT_MS`), `session_shutdown` runs concurrently with 2s; time in UI dialogs does not count for gate events; timeouts are logged `Extension handler timed out`. packages/coding-agent/src/extensibility/extensions/runner.ts:173
+- [x] EXT-948 (P2) Most handlers get 30s (`EXTENSION_HANDLER_TIMEOUT_MS`), `session_shutdown` runs concurrently with 2s; time in UI dialogs does not count for gate events; timeouts are logged `Extension handler timed out`. packages/coding-agent/src/extensibility/extensions/runner.ts:173 Proof: ext58-timers.mjs against the bundled host in box, with a delayed UI reply and short test limits.
 - [x] EXT-949 (P2) `tool_call` uses `extensionHandlers.toolCallTimeoutMs` (30000) and fails closed: the tool is blocked with `Extension failed, blocking execution: <error>`. packages/coding-agent/src/extensibility/extensions/wrapper.ts:429
 - [x] EXT-950 (P2) Handler exceptions on other events are reported as extension errors with path and event, without stopping other handlers. packages/coding-agent/src/extensibility/extensions/runner.ts:2153
 - [ ] EXT-951 (P2) A `tool_call` revision of input is what gets approved and run; a preflight veto throws its reason; if session or cwd changed meanwhile the call fails `Session or working directory changed before the tool could run`. packages/coding-agent/src/extensibility/extensions/wrapper.ts:506
