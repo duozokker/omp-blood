@@ -5,8 +5,6 @@ namespace omp.mcp
 priv const STDERR_TAIL: u64 = 4_096
 /// The longest line a server may send.
 priv const LINE_MAX: u64 = 268_435_456
-/// How long a server that stops reading its input may block one message.
-priv const WRITE_MS: u64 = 10_000
 
 /// How long a server that closed its output gets until its exit status is known.
 priv const EXIT_NS: u64 = 5_000_000_000
@@ -17,6 +15,9 @@ pub struct Child {
     /// How far `unread` is known to hold no line end.
     priv scanned: u64
     priv stderr: std.bytes.Bytes
+    /// Messages the pipe has not taken yet, and how much of them it has.
+    priv unsent: std.bytes.Bytes
+    priv written: u64
 }
 
 /// Starts the server in a process group of its own. `env` is its whole environment.
@@ -28,7 +29,7 @@ pub fn Child.start(command: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str)
     for e in env { vars.push("${e.0}=${e.1}") }
     cmd.env = .Some(vars)
     match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
-        .Ok(io) => Child { io: move io, unread: std.bytes.Bytes.new(), scanned: 0, stderr: std.bytes.Bytes.new() },
+        .Ok(io) => Child { io: move io, unread: std.bytes.Bytes.new(), scanned: 0, stderr: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), written: 0 },
         .Err(e) => {
             let why = if e.kind is .NotFound { "Executable not found in $$PATH: \"$command\"" } else { "Could not start \"$command\": ${e.kind.message()}" }
             fail Fault { transport: "stdio", stage: .Connect, failure: .Unknown, message: why }
@@ -41,25 +42,30 @@ pub fn Child.pid(c: Child) -> u32 { c.io.pid() }
 
 pub fn Child.last_words(c: Child) -> str { c.stderr.clone().into_str_lossy().trim().clone() }
 
-/// Writes one message. What the server prints meanwhile is kept, because it may be what blocks it.
+/// Queues one message and writes what the pipe takes at once; [[omp.mcp.Child.flush]] writes the rest. Nobody waits for a
+/// server that does not read: whoever sent the message has a limit of their own.
+pub fn Child.send(mut c: Child, frame: str) {
+    c.unsent.push_str(frame)
+    c.unsent.push_str("\n")
+    c.flush()
+}
+
+/// Writes what the pipe takes of the queued messages, without waiting.
 /// A server that no longer reads is no fault here: it may have answered or be about to exit, and only reading tells.
-pub fn Child.send(mut c: Child, frame: str) needs { std.sys.Clock } fails { Fault } {
-    let line = std.bytes.Bytes.new()
-    line.push_str(frame)
-    line.push_str("\n")
-    let deadline = now_ms() + WRITE_MS
-    let sent: u64 = 0
-    while sent < line.len() {
-        match (try c.io.write_some(line.view_of()[sent..line.len()])) {
-            .Ok(n) => { sent += n },
-            .Err(e) if e.kind is .WouldBlock => {
-                if now_ms() >= deadline { fail Fault { transport: "stdio", stage: .Send, failure: .Timeout, message: "The server stopped reading its input" } }
-                let _ = c.fill(20_000_000)?
-            },
-            .Err(_) => return,
+pub fn Child.flush(mut c: Child) {
+    while c.written < c.unsent.len() {
+        match (try c.io.write_some(c.unsent.view_of()[c.written..c.unsent.len()])) {
+            .Ok(n) => { c.written += n },
+            .Err(e) if e.kind is .WouldBlock => return,
+            .Err(_) => break,
         }
     }
+    c.unsent = std.bytes.Bytes.new()
+    c.written = 0
 }
+
+/// How many bytes are still to be written.
+pub fn Child.backlog(c: Child) -> u64 { c.unsent.len() - c.written }
 
 /// Reads what arrives within the time. Answers `false` once the server closed its output.
 pub fn Child.fill(mut c: Child, ns: u64) -> bool fails { Fault } {
@@ -146,29 +152,37 @@ pub fn output_of(script: str, env: Vec<(str, str)>, cwd: str, ms: u64) -> Option
     if exit is .Some(.Code(0)) && !text.is_empty() { .Some(text) } else { .None }
 }
 
-/// Closes the server's input, asks it to end after `step_ms`, and kills what is left of its process group after the same time again.
+/// Closes the server's input, asks its process group to end after `step_ms`, and kills what is left of it after the same time again.
 pub fn Child.stop(move c: Child, step_ms: u64) needs { std.sys.Process } {
+    c.flush()
     c.io.close_stdin()
     if ((try c.io.wait_within(step_ms * 1_000_000)).ok() ?? .None) is .None {
-        if ask_to_end(c.io.pid()) { let _ = try c.io.wait_within(step_ms * 1_000_000) }
+        if ask_group_to_end(c.io.pid()) { let _ = try c.io.wait_within(step_ms * 1_000_000) }
     }
     let Child { io, .. } = move c
     std.sys.IoChild.abort(move io)
 }
 
-/// Sends SIGTERM to a process this package started. 0 and 1 stand for far more than one process, so nothing is sent.
-priv fn ask_to_end(pid: u32) -> bool needs { std.sys.Process } {
-    if pid <= 1 || pid == std.sys.Process.pid() { return false }
-    (try std.sys.Process.kill(pid.to_u64(), 15)) is .Ok(_)
+/// Sends SIGTERM to the process group of a server. `leader` is the `pid()` of a child [[omp.mcp.Child.start]] made the leader of a
+/// group of its own: while it is not reaped nobody else can have that id, and once it is reaped it is 0. For 0, 1 and omp itself,
+/// whose groups hold far more than a server, nothing is sent.
+priv fn ask_group_to_end(leader: u32) -> bool needs { std.sys.Process } {
+    if leader <= 1 || leader == std.sys.Process.pid() { return false }
+    // The library signals single processes only; the `kill` built into every shell takes a group, in this spelling.
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "kill -15 \"-$$1\"", "sh", "$leader"] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 1_000_000_000
+    let sent: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    sent is .Some(_) || (try std.sys.Process.kill(leader.to_u64(), 15)) is .Ok(_)
 }
 
 pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 test "no signal goes to process 0, to process 1 or to omp itself" {
     provide { std.sys.Process.Test } {
-        assert !ask_to_end(0)
-        assert !ask_to_end(1)
-        assert !ask_to_end(std.sys.Process.pid())
+        assert !ask_group_to_end(0)
+        assert !ask_group_to_end(1)
+        assert !ask_group_to_end(std.sys.Process.pid())
     }
 }
 
@@ -198,5 +212,20 @@ test "a server that ends says how" {
             .Ok(odd) => { Child.stop(move odd, 0); assert false },
             .Err(f) => assert f.message == "Executable not found in $$PATH: \"no-such-program\"",
         }
+    }
+}
+
+test "the whole group of a server is asked to end, and a worker may finish what it does" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("mcp") { dir =>
+            // The leader only waits for its worker, which takes a moment to put things in order.
+            let script = "trap : TERM; (trap 'sleep 0.3; echo clean > done; exit' TERM; echo up; while :; do sleep 0.05; done) & wait; wait"
+            let c = Child.start("/bin/sh", ["-c", script], [("PATH", "/usr/bin:/bin")], dir)?
+            while c.lines().is_empty() && ((try c.fill(5_000_000_000)).ok() ?? false) {}
+            let before = now_ms()
+            Child.stop(move c, 3_000)
+            assert (std.sys.Fs.read_text(std.path.join(dir, "done")) ?? "") == "clean\n"
+            assert now_ms() - before < 6_000
+        }?
     }
 }
