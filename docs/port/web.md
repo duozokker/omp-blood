@@ -68,7 +68,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-024 (P2) X-only queries (`from:handle` or all `site:` on X hosts) that are not pinned try xAI candidates first, adding the xAI chain if the role has none; `modelProviderOrder` ranks `xai` against `xai-oauth`. packages/coding-agent/src/web/search/index.ts:308
 - [x] WEB-025 (P2) Unpinned queries whose every `site:` host is `news.ycombinator.com` try `web/hackernews` first. packages/coding-agent/src/web/search/index.ts:391
 - [ ] WEB-026 (P2) `omp q` (aliases `web-search`) searches once: positional query words joined, `--model <selector>`, `--recency day|week|month|year`, `-l/--limit`, `--compact`; a non-numeric limit prints "Error: --limit must be a number". packages/coding-agent/src/commands/web-search.ts:1
-- [ ] WEB-027 (P3) Snippet passages (Spotlight experiment only, agent's own call): snippets over 240 chars show up to 2 best passages (≤236 chars each, `…` marks), ranked by the judge or by rarer-query-word weight; plain result over the short size or over 64,000 ranked chars is left alone. packages/coding-agent/src/web/search/passages.ts:150
+- [x] WEB-027 (P3) Snippet passages (Spotlight experiment only, agent's own call): snippets over 240 chars show up to 2 best passages (≤236 chars each, `…` marks), ranked by the judge or by rarer-query-word weight; plain result over the short size or over 64,000 ranked chars is left alone. packages/coding-agent/src/web/search/passages.ts:150
 
 ### web_search query directives
 
