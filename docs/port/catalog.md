@@ -331,7 +331,7 @@ Paths are below upstream `packages/catalog/src`.
 
 - [x] CAT-225 (P1) OpenAI-compatible discovery sends GET <base>/models (one trailing slash trimmed) with Bearer key if present, 10 s timeout; accepts an array or data/models/result/items; drops entries without id, dedupes and sorts by id. packages/catalog/src/discovery/openai-compatible.ts:147
 - [ ] CAT-226 (P2) Its errors read `<host>: GET /models returned HTTP <n>`, `GET /models timed out`, `returned invalid JSON`, `returned no model list` or `Could not reach /models`. packages/catalog/src/discovery/openai-compatible.ts:151
-- [ ] CAT-227 (P2) Ollama Cloud discovery uses /api/tags then /api/show per model for capabilities and context length; base URL defaults to https://ollama.com; DeepSeek V4 output is capped at 65536; decision-capable models become judge rows. packages/catalog/src/provider-models/ollama.ts:135
+- [x] CAT-227 (P2) Ollama Cloud discovery uses /api/tags then /api/show per model for capabilities and context length; base URL defaults to https://ollama.com; DeepSeek V4 output is capped at 65536; decision-capable models become judge rows. packages/catalog/src/provider-models/ollama.ts:135
 - [x] CAT-228 (P3) Where a catalog is public, a 401 with a key is retried without the key. packages/catalog/src/discovery/openai-compatible.ts:187
 
 ### Built-in provider discovery
@@ -356,7 +356,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-246 (P2) zai: coding-plan list, each model routed to the Anthropic (api.z.ai/api/anthropic) or OpenAI (api.z.ai/api/coding/paas/v4) endpoint. packages/catalog/src/provider-models/openai-compat.ts:5468
 - [x] CAT-247 (P2) kimi-code and kimi-code-global: list with per-family output caps (default 32000); a successful list replaces the bundled rows; cache per key. packages/catalog/src/provider-models/openai-compat.ts:2967
 - [x] CAT-248 (P2) moonshot: api.moonshot.ai/v1 or MOONSHOT_BASE_URL. packages/catalog/src/provider-models/openai-compat.ts:3540
-- [ ] CAT-249 (P2) opencode-zen and opencode-go: models.dev-backed list at opencode.ai/inference[/go], each id routed to its api (Anthropic, Responses, Google, completions, judge), with seeded judge rows; authoritative and cached per key. packages/catalog/src/provider-models/openai-compat.ts:2318
+- [x] CAT-249 (P2) opencode-zen and opencode-go: models.dev-backed list at opencode.ai/inference[/go], each id routed to its api (Anthropic, Responses, Google, completions, judge), with seeded judge rows; authoritative and cached per key. packages/catalog/src/provider-models/openai-compat.ts:2318
 - [x] CAT-250 (P2) vercel-ai-gateway: only models tagged tool-use, over anthropic-messages. packages/catalog/src/provider-models/openai-compat.ts:2900
 - [x] CAT-251 (P2) kilo: api.kilo.ai/api/gateway list. packages/catalog/src/provider-models/openai-compat.ts:2816
 - [x] CAT-252 (P2) together: api.together.xyz/v1 list. packages/catalog/src/provider-models/openai-compat.ts:3333
@@ -399,11 +399,11 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-289 (P3) deepinfra: api.deepinfra.com/v1/openai with metadata tags; live input modalities authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1292
 - [x] CAT-290 (P3) coralbricks and coralbricks-subscription: inference.coralbricks.ai/v1; live reasoning, input and prices authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1388
 - [x] CAT-291 (P3) aimlapi: api.aimlapi.com/v1 chat-like ids only; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1552
-- [ ] CAT-292 (P3) siliconflow and siliconflow-cn (.com/.cn /v1), filtered to chat models; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1569
+- [x] CAT-292 (P3) siliconflow and siliconflow-cn (.com/.cn /v1), filtered to chat models; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1569
 - [x] CAT-293 (P3) zhipu-coding-plan: open.bigmodel.cn/api/coding/paas/v4; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1621
-- [ ] CAT-294 (P3) fireworks: account model list with fast-lane seeds; firepass is bundled rows only. packages/catalog/src/provider-models/openai-compat.ts:1805
+- [x] CAT-294 (P3) fireworks: account model list with fast-lane seeds; firepass is bundled rows only. packages/catalog/src/provider-models/openai-compat.ts:1805
 - [x] CAT-295 (P3) fireworks-nexus: /v1/serverless listing, cache per key; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1922
-- [ ] CAT-296 (P3) cline-pass: limits and prices borrowed from openrouter.ai listing, else 128000/8192; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:2164
+- [x] CAT-296 (P3) cline-pass: limits and prices borrowed from openrouter.ai listing, else 128000/8192; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:2164
 - [x] CAT-297 (P3) wafer-serverless: pass.wafer.ai/v1. packages/catalog/src/provider-models/openai-compat.ts:2192
 - [x] CAT-298 (P3) alibaba-coding-plan (coding-intl.dashscope…/v1) and alibaba-token-plan (filtered, authoritative). packages/catalog/src/provider-models/openai-compat.ts:2852
 - [x] CAT-299 (P3) zenmux: models routed to zenmux.ai/api/v1 or /api/anthropic. packages/catalog/src/provider-models/openai-compat.ts:2771
