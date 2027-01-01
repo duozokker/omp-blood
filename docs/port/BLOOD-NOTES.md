@@ -77,3 +77,5 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - `std.os.host_cpu()` counts as FFI: nothing that a worker's layer reaches (an `http.WorkerHandler`, for one) may call it, however deep. Ask for it outside and pass the text in, as `MediaCall.arch` does.
 - `Task.cancel` cancels the whole `scope` the task was forked in, not the task alone: `scope_token().is_cancelled()` is true from then on, and
   reads and writes on sockets fail. Cancel as the last thing in a scope, and put what still has to work (requests, goodbyes) behind it.
+- `std.sys.Fs.stat` and `exists` do not follow links: a link to a folder is not a folder, and a link that leads nowhere exists. Use `omp.util.stat_of` and `omp.util.is_there`; keep `Fs.stat` only for what is deleted, renamed or hidden.
+- SQLite keeps its log beside the real file, `bsqlite` beside the path it was given: open a database through `omp.util.database_file(path)`, or two programs write a linked one with two logs and can destroy it.
