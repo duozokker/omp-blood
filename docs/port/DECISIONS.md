@@ -63,10 +63,9 @@ For everything that is not an unreaped child, the start time kept in omp's own s
 No record, no start time or a different one means no signal and a clear message. Ids 0, 1, the own process and its ancestors are refused, and a group is
 signalled only when its id is that proven process itself. Everywhere else the rule stays: signal only a process this code started and has not reaped.
 
-`o2ctl services add` is the model's word, not the user's, so it gives less. It takes any process of the user, as upstream does, except 0, 1, omp itself and those above it.
-What this session's shell started, jobs and what they started included, is then a service like any other. For the rest `list`, `status`, `logs` and `detach` work, while
-`stop`, `proc://<name>/kill`, `proc://<name>/mode` with `session` and a new service of the same name answer "not ported yet: stopping a process omp did not start". Such a
-process is held as `persist`, so it goes on when the session ends; the user ends it with `omp ps stop`.
+`o2ctl services` only asks the daemon, so the same holds there: `add` hands a process over, and `stop` ends it after that comparison. `add` also refuses 0, 1, omp itself and
+those above it. At the end of a session its services end, and so does what its own shell had started; a process that was only handed over is let go and runs on
+(`onIdle: detach`, a word that only this daemon knows).
 
 ## Units of the daemon, for other packages
 
