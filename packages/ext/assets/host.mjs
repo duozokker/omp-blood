@@ -188,7 +188,11 @@ async function render({ name, part, args, result, options, width }) {
 async function renderMessage({ message, expanded, width }) {
 	const draw = await api.loadDrawing();
 	const renderer = last("messageRenderers", message.customType)?.messageRenderers.get(message.customType);
-	return rowsIn(draw, renderer?.(message, { expanded }, draw.themeNow()), width, message.customType);
+	const output = renderer?.(message, { expanded }, draw.themeNow());
+	// An object with rows of its own owns every column; what omp lays out stands one column in.
+	if (draw.hasOwnRows(output)) return rowsIn(draw, output, width, message.customType);
+	const drawn = rowsIn(draw, output, Math.max(1, width - 2), message.customType);
+	return { ...drawn, rows: drawn.rows?.map(row => (row === "" ? row : ` ${row}`)) };
 }
 
 /** What extensions draw under a thinking block, one below the other. */
