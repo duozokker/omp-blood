@@ -1,0 +1,341 @@
+/// Hears when a model goes round in circles: the same text back to back, paragraphs that say the same again, or a long run of
+/// paragraphs without a new word. Positions count UTF-16 units, as upstream does.
+namespace omp.agent
+
+const TAIL_UNITS: u64 = 4_096
+const MAX_CYCLE: u64 = 1_024
+const SHORT_CYCLE: u64 = 60
+const LISTEN_EVERY: u64 = 128
+const SEGMENT_UNITS: u64 = 700
+const SEGMENT_LEAST: u64 = 60
+const SEGMENTS_KEPT: u64 = 16
+const WORDS_KEPT: u64 = 8
+const ALIKE: f64 = 0.8
+const SEGMENTS_BEFORE: u64 = 8
+
+priv const TITLES: str = r"(?m)^[ \t]*#{1,6}[ \t].*$|^[ \t]*\*{2,3}.+?\*{2,3}[ \t]*$"
+/// Fences, indented lines that are no list items, and lines that end on code punctuation.
+priv const CODE_LINES: str = r"(?m)^(?:[ \t]*```.*|(?: {2,}|\t)(?![ \t]*(?:[-*+]|\d+[.)])[ \t]).*|.*[{}\[\](;,>][ \t]*)$"
+/// Something a text can be about: code spans, file names, paths, identifiers.
+priv const ANCHORS: str = r"`[^`]+`|\b\w{2,}\.[a-zA-Z]\w{0,4}\b|[\w-]+(?:\/[\w-]+){2,}|\b\w+_\w+\b|\b[a-z]+[A-Z]\w*\b|\b[A-Z][a-z]+[A-Z]\w*\b"
+/// Scripts that set no spaces between words.
+priv const UNSPACED: str = r"\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}\x{30FC}"
+priv const JSON_TAIL: str = r#"\A[^"\n]*"(?=\s*[,}\]:])"#
+priv const JSON_LEAD: str = r#"\A\s*"(?:\\.|[^"\\\n])*"?(?=\s*[,}\]:]|$)"#
+priv const JSON_TEXT: str = r#"([{\[,:]\s*)"(?:\\.|[^"\\\n])*"?"#
+priv const JSON_FIELD: str = r#"(?m)(?:^|[{,])\s*""\s*:\s*(?:(?:""|-?\d[\d.eE+-]*|true|false|null)|\[\s*(?:(?:""|-?\d[\d.eE+-]*|true|false|null)(?:\s*,\s*(?:""|-?\d[\d.eE+-]*|true|false|null))*)?\s*\])|^\s*""(?=\s*[,}\]])"#
+
+priv struct Segment { print: Set<str>, words: Set<str>, anchors: Set<str>, at: u64 }
+
+priv struct LoopEar {
+    /// Near-duplicates and stalled wording too, not only exact cycles.
+    semantic: bool
+    tail: Vec<u32> = []
+    unheard: u64 = 0
+    pending: str = ""
+    fed: u64 = 0
+    segments: Vec<Segment> = []
+    count: u64 = 0
+    stalled: u64 = 0
+    stalled_at: u64 = 0
+    title_at: Option<u64> = .None
+    /// Where the reported loop began.
+    start: u64 = 0
+}
+
+priv fn in_units(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let n: u32 = c
+        if n < 0x10000 { out.push(n) } else {
+            out.push(0xD800 + (n - 0x10000) / 0x400)
+            out.push(0xDC00 + (n - 0x10000) % 0x400)
+        }
+    }
+    out
+}
+
+/// Takes in more text. Answers what is wrong with it.
+priv fn listen_to(mut e: LoopEar, more: str) -> Option<str> {
+    if more.is_empty() { return .None }
+    let units = in_units(more)
+    let n = units.len()
+    e.fed += n
+    e.tail.append_move(units)
+    if e.tail.len() > TAIL_UNITS { e.tail = e.tail[e.tail.len() - TAIL_UNITS..e.tail.len()].to_vec() }
+    e.unheard += n
+    if e.unheard >= LISTEN_EVERY {
+        e.unheard = 0
+        if cycle(mut e) is .Some(why) { return .Some(why.clone()) }
+    }
+    if !e.semantic { return .None }
+    e.pending.push(more)
+    loop {
+        let size = omp.util.utf16_len(e.pending)
+        let at = e.fed - size
+        let raw = ""
+        if blank_line(e.pending) is .Some(gap) {
+            let (lo, hi) = gap
+            raw = e.pending[0..lo].clone()
+            e.pending = e.pending[hi..e.pending.len()].clone()
+        } else if size > SEGMENT_UNITS {
+            raw = omp.util.utf16_prefix(e.pending, SEGMENT_UNITS)
+            e.pending = e.pending[raw.len()..e.pending.len()].clone()
+        } else { return .None }
+        if segments(mut e, raw, at) is .Some(why) { return .Some(why.clone()) }
+    }
+}
+
+/// The text is complete.
+priv fn listen_out(mut e: LoopEar) -> Option<str> {
+    if cycle(mut e) is .Some(why) { return .Some(why.clone()) }
+    if !e.semantic || e.pending.is_empty() { return .None }
+    let raw = e.pending.clone()
+    e.pending = ""
+    segments(mut e, raw, e.fed - omp.util.utf16_len(raw))
+}
+
+/// The first line break followed by nothing but space up to another one, and where that space ends its last line.
+priv fn blank_line(text: str) -> Option<(u64, u64)> {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] != '\n' { continue }
+        let end: u64 = 0
+        let k = i + 1
+        while k < b.len() && (b[k] == '\n' || b[k] == ' ' || b[k] == '\t' || b[k] == '\r') {
+            if b[k] == '\n' { end = k + 1 }
+            k += 1
+        }
+        if end > 0 { return .Some((i, end)) }
+    }
+    .None
+}
+
+/// Whether the tail is one unit again and again.
+priv fn cycle(mut e: LoopEar) -> Option<str> {
+    let n = e.tail.len()
+    if n < 180 { return .None }
+    let most = std.num.min(MAX_CYCLE, n / 3)
+    let t = e.tail
+    // For every shift, how far the text read backwards agrees with itself (the Z function).
+    let z: Vec<u64> = [0]
+    let left: u64 = 0
+    let right: u64 = 0
+    for i in 1..most + 1 {
+        let k: u64 = if i <= right { std.num.min(right - i + 1, z[i - left]) } else { 0 }
+        while i + k < n && t[n - 1 - k] == t[n - 1 - i - k] { k += 1 }
+        z.push(k)
+        if k > 0 && i + k - 1 > right {
+            left = i
+            right = i + k - 1
+        }
+    }
+    for len in 2..most + 1 {
+        let times = 1 + z[len] / len
+        if times < (if len <= SHORT_CYCLE { 4 } else { 3 }) { continue }
+        let (words, blank, lines) = nature(t[n - len..n])
+        if !words && blank { continue }
+        let least: u64 = if words && len <= SHORT_CYCLE && !lines { 180 } else { 1_024 }
+        if len * times < least { continue }
+        e.start = e.fed - (len + z[len])
+        return .Some("repeated an exact $len-character cycle ${times}× back-to-back")
+    }
+    .None
+}
+
+/// Whether a unit holds a letter or a picture, whether it is digits and space only, and whether it breaks lines.
+priv fn nature(unit: [u32]) -> (bool, bool, bool) {
+    let words = false
+    let blank = true
+    let lines = false
+    for i in 0..unit.len() {
+        let n = unit[i]
+        if n >= 0xDC00 && n < 0xE000 { continue }
+        if n >= 0xD800 && n < 0xDC00 {
+            if i + 1 == unit.len() { blank = false; continue }
+            n = 0x10000 + (n - 0xD800) * 0x400 + (unit[i + 1].saturating_sub(0xDC00))
+        }
+        let c = std.text.Char(n)
+        if c == '\n' { lines = true }
+        if std.text.is_alphabetic(c) || is_picture(n) { words = true }
+        if !std.text.is_whitespace(c) && !(std.text.is_alphanumeric(c) && !std.text.is_alphabetic(c)) { blank = false }
+    }
+    (words, blank, lines)
+}
+
+/// The pictographs of Unicode, in coarse blocks. Check marks and dingbats below U+2600 that are plain signs are left out.
+priv fn is_picture(n: u32) -> bool {
+    (n >= 0x1F000 && n <= 0x1FAFF) || (n >= 0x2600 && n <= 0x2605) || (n >= 0x2607 && n <= 0x2612) || (n >= 0x2614 && n <= 0x2685)
+        || [0xA9u32, 0xAE, 0x203C, 0x2049, 0x2122, 0x2139, 0x231A, 0x231B, 0x2328, 0x23CF, 0x24C2, 0x2702, 0x2705, 0x2714, 0x2716, 0x271D, 0x2721, 0x2728, 0x2744, 0x2747, 0x274C, 0x274E, 0x27A1, 0x27B0, 0x27BF, 0x2B50, 0x2B55, 0x3030, 0x303D, 0x3297, 0x3299].any({ x => x == n })
+        || (n >= 0x2690 && n <= 0x26FF) || (n >= 0x2753 && n <= 0x2757) || (n >= 0x2763 && n <= 0x2767) || (n >= 0x2795 && n <= 0x2797)
+}
+
+priv fn segments(mut e: LoopEar, raw: str, at: u64) -> Option<str> {
+    let rest = raw.clone()
+    let from = at
+    while !rest.is_empty() {
+        let piece = omp.util.utf16_prefix(rest, SEGMENT_UNITS)
+        if piece.is_empty() { break }
+        if segment(mut e, piece, from) is .Some(why) { return .Some(why.clone()) }
+        from += SEGMENT_UNITS
+        rest = rest[piece.len()..rest.len()].clone()
+    }
+    .None
+}
+
+/// Every match of `pattern` in order; letter case counts.
+priv fn matches(pattern: str, text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Some(re) = compiled(pattern, false) else { return out }
+    let at: u64 = 0
+    while at <= text.len() {
+        let .Some(s) = re.find_at(text, at) else { break }
+        if s.hi > s.lo {
+            out.push((s.lo, s.hi))
+            at = s.hi
+        } else { at = std.text.floor_char_boundary(text, s.hi) + 1; while at < text.len() && !std.text.is_char_boundary(text, at) { at += 1 } }
+    }
+    out
+}
+
+priv fn without(pattern: str, text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    for (lo, hi) in matches(pattern, text) {
+        out.push(text[at..lo])
+        at = hi
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// The words of a text in lower case without numbers and signs; where a script sets no spaces, its pairs of letters.
+priv fn plain_words(text: str) -> Vec<str> {
+    let low = std.text.lower(text)
+    let out: Vec<str> = []
+    for (lo, hi) in matches("([$UNSPACED]+)|(?:(?![$UNSPACED])[\\p{L}\\p{M}\\p{N}])+", low) {
+        let word = low[lo..hi].clone()
+        if matches("\\A[$UNSPACED]", word).is_empty() {
+            let letters = false
+            for c in word.chars() { if std.text.is_alphabetic(c) { letters = true } }
+            if letters { out.push(word) }
+            continue
+        }
+        let before = ""
+        let n: u64 = 0
+        for c in word.chars() {
+            let now = ""
+            std.text.push_char(mut now, c)
+            if n > 0 { out.push("$before$now") }
+            before = now
+            n += 1
+        }
+        if n == 1 { out.push(word) }
+    }
+    out
+}
+
+priv fn alike(a: Set<str>, b: Set<str>) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    let both: u64 = 0
+    for x in a.items_view() { if b.contains(x) { both += 1 } }
+    both.to_f64() / (a.len() + b.len() - both).to_f64() >= ALIKE
+}
+
+/// Tables and JSON records repeat their shape by nature.
+priv fn is_data(text: str) -> bool {
+    let masked = text.clone()
+    for pattern in [JSON_TAIL, JSON_LEAD] {
+        let found = matches(pattern, masked)
+        if !found.is_empty() {
+            let (lo, hi) = found[0]
+            masked = "${masked[0..lo]}\"\"${masked[hi..masked.len()]}"
+        }
+    }
+    if compiled(JSON_TEXT, false) is .Some(re) {
+        let out = ""
+        let at: u64 = 0
+        while re.captures_at(masked, at) is .Some(groups) {
+            let .Some(all) = groups[0] else { break }
+            let .Some(lead) = groups[1] else { break }
+            out.push(masked[at..lead.hi])
+            out.push("\"\"")
+            at = all.hi
+        }
+        out.push(masked[at..masked.len()])
+        masked = out
+    }
+    let fields = matches(JSON_FIELD, masked)
+    let size: u64 = 0
+    for (lo, hi) in fields { size += omp.util.utf16_len(masked[lo..hi].clone()) }
+    if fields.len() >= 2 && size * 2 >= omp.util.utf16_len(masked.trim().clone()) { return true }
+    let lines: u64 = 0
+    let rows: u64 = 0
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        lines += 1
+        if t.starts_with("|") && t.split("|").len() > 2 { rows += 1 }
+    }
+    lines >= 2 && rows * 10 >= lines * 6
+}
+
+priv fn segment(mut e: LoopEar, raw: str, at: u64) -> Option<str> {
+    let untitled = without(TITLES, raw)
+    if untitled.trim().is_empty() {
+        if e.title_at is .None { e.title_at = .Some(at) }
+        return .None
+    }
+    let start = e.title_at ?? at
+    e.title_at = .None
+    let text = without(CODE_LINES, untitled)
+    let list = plain_words(text)
+    if omp.util.utf16_len(std.text.join(list, " ")) < SEGMENT_LEAST || is_data(text) { return .None }
+
+    let print: Set<str> = Set.new()
+    if list.len() < 3 { print.insert(std.text.join(list, " ")) }
+    for i in 2..list.len() { print.insert("${list[i - 2]} ${list[i - 1]} ${list[i]}") }
+    let same: u64 = 1
+    let same_at = start
+    for s in e.segments {
+        if !alike(print, s.print) { continue }
+        if same == 1 { same_at = s.at }
+        same += 1
+    }
+
+    let words: Set<str> = Set.new()
+    for w in list { words.insert(w.clone()) }
+    let recent = e.segments.len().saturating_sub(WORDS_KEPT)
+    let new_words: u64 = 0
+    for w in words.items_view() {
+        let known = false
+        for i in recent..e.segments.len() { if e.segments[i].words.contains(w) { known = true } }
+        if !known { new_words += 1 }
+    }
+    let anchors: Set<str> = Set.new()
+    for (lo, hi) in matches(ANCHORS, text) { anchors.insert(std.text.lower(text[lo..hi].clone().replace("`", ""))) }
+    let new_anchor = false
+    for a in anchors.items_view() {
+        let known = false
+        for i in recent..e.segments.len() { if e.segments[i].anchors.contains(a) { known = true } }
+        if !known { new_anchor = true }
+    }
+    if !e.segments.is_empty() && new_words * 5 <= words.len() && !new_anchor {
+        if e.stalled == 0 { e.stalled_at = start }
+        e.stalled += 1
+    } else { e.stalled = 0 }
+
+    e.segments.push(Segment { print, words, anchors, at: start })
+    if e.segments.len() > SEGMENTS_KEPT { let _ = try e.segments.remove(0) }
+    e.count += 1
+    if e.count < SEGMENTS_BEFORE { return .None }
+    if same >= 4 {
+        e.start = same_at
+        return .Some("$same near-identical segments within the last $SEGMENTS_KEPT")
+    }
+    if e.stalled >= 8 {
+        e.start = e.stalled_at
+        return .Some("${e.stalled} low-information segments recycling recent wording")
+    }
+    .None
+}
