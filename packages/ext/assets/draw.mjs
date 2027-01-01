@@ -97,6 +97,9 @@ function nodesOf(output, options) {
 	throw new TypeError("Extension UI returned neither pi-tui nodes nor a { render(width) } rows object");
 }
 
+/** Whether an output is one object that renders itself. */
+export const hasOwnRows = output => typeof output === "object" && output !== null && !Array.isArray(output) && !tui.isUiNode(output) && isRows(output);
+
 const single = nodes => (tui.isUiNode(nodes) ? nodes : tui.jsx("col", { children: nodes }));
 
 /** The rows of a renderer's output, once; nothing when it draws nothing. */
