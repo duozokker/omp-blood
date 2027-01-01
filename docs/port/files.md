@@ -180,7 +180,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-040 (P1) `a.ts;b.ts` (also comma lists when at least one part exists, blank-separated lists when all exist) reads every part; the text starts with "Note: interpreted as 2 paths: a.ts, b.ts" and parts are separated by a blank line. packages/coding-agent/src/tools/read.ts:1738, packages/coding-agent/src/tools/path-utils.ts:825
 - [x] FILE-041 (P1) A part that fails becomes "[Could not read <part>: <message>]" and the others are still returned. packages/coding-agent/src/tools/read.ts:1778
 - [x] FILE-042 (P2) An existing literal path containing the delimiter is never split; quotes around the whole entry are stripped. packages/coding-agent/src/tools/path-utils.ts:751
-- [ ] FILE-043 (P2) URL and file parts mix with `;` only when every non-URL part exists; paths with a `?query` split only at `;` outside quotes and brackets. packages/coding-agent/src/tools/path-utils.ts:842, packages/coding-agent/src/tools/read.ts:1381
+- [x] FILE-043 (P2) URL and file parts mix with `;` only when every non-URL part exists; paths with a `?query` split only at `;` outside quotes and brackets. packages/coding-agent/src/tools/path-utils.ts:842, packages/coding-agent/src/tools/read.ts:1381
 - [x] FILE-044 (P2) Images and other non-text parts keep their place between the text parts. packages/coding-agent/src/tools/read.ts:1421
 - [x] FILE-045 (P3) Blank-separated entries with a bare glob inside a word are not split. packages/coding-agent/src/tools/path-utils.ts:688
 
@@ -292,7 +292,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-128 (P2) Links inside archives are followed; `..` in a path fails with `Archive path cannot contain '..'`, and a link that leaves the archive with `Archive symlink '<m>' cannot be materialized from target '<t>'`. packages/utils/src/ar/reader.ts:14, packages/utils/src/ar/reader.ts:76
 - [ ] FILE-129 (P2) Encrypted and multi-volume archives fail by name, e.g. `Encrypted ZIP member '<m>' is not supported`, `Multi-volume ZIP archives are not supported`, `Encrypted RAR5 headers are not supported`; damaged members fail on CRC or SHA256. packages/utils/src/ar/zip.ts:142, packages/utils/src/ar/zip.ts:399, packages/utils/src/ar/rar.ts:339, packages/utils/src/ar/asar.ts:94
 - [ ] FILE-130 (P3) Unsupported variants keep their texts: unknown ZIP method, LZH `-lh1-`, UDF-only ISO, High Sierra, RPM payload compressor or format, 7z property ids, GNU multi-volume tar. packages/utils/src/ar/zip.ts:361, packages/utils/src/ar/lzh.ts:420, packages/utils/src/ar/iso.ts:300, packages/utils/src/ar/rpm.ts:241, packages/utils/src/ar/tar.ts:673
-- [ ] FILE-131 (P3) ASAR archives with unpacked files read them from the `.unpacked` folder next to the archive and check their size and hash. packages/utils/src/ar/asar.ts:150, packages/utils/src/ar/asar.ts:154
+- [x] FILE-131 (P3) ASAR archives with unpacked files read them from the `.unpacked` folder next to the archive and check their size and hash. packages/utils/src/ar/asar.ts:150, packages/utils/src/ar/asar.ts:154
 
 ### read: documents, notebooks, PDF pages and binaries
 
@@ -993,7 +993,7 @@ Copy verbatim. Sizes in bytes.
 ### approval: restricted folders
 
 - [x] FILE-651 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
-- [ ] FILE-652 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
+- [x] FILE-652 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
 - [ ] FILE-653 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
 - [x] FILE-654 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
 
