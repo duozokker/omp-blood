@@ -313,14 +313,14 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-239 (P1) URL reads fall back to a headless browser load when `browser.enabled` (blank scratch page, create timeout 5 min). packages/coding-agent/src/tools/browser/scratch-page.ts:31
 - [ ] WEB-240 (P2) `mouseMove/Down/Up`, `clickAt`, `wheel`, `scroll(dx,dy)`, `drag(from,to)`, `highlight`, `scrollIntoView`; coordinates are latest-screenshot pixels unless `{css:true}`. packages/coding-agent/src/tools/browser/pointer-space.ts:1
 - [ ] WEB-241 (P2) `ifChanged` skips unchanged images; `diffScreenshot(baseline,{threshold,output})`; `annotate` labels elements. packages/coding-agent/src/tools/browser/screenshot.ts:150
-- [ ] WEB-242 (P2) `pdf({path,format,landscape,scale,printBackground,margin,pageRanges})` (Chromium). packages/coding-agent/src/tools/browser/actions.ts:1
+- [x] WEB-242 (P2) `pdf({path,format,landscape,scale,printBackground,margin,pageRanges})` (Chromium). packages/coding-agent/src/tools/browser/actions.ts:1
 - [ ] WEB-243 (P2) `tab.run(fnOrCode,{args,timeout})` runs in a separate JS runtime with Puppeteer `page`/`browser`, `{tab,wait,assert}`, args incl. functions and RegExp; not sandboxed; Python passes a code string; prints and screenshots reach the outer cell; thrown values are described with code and data. packages/coding-agent/src/tools/browser/tab-worker.ts:1
 - [ ] WEB-244 (P2) `frames()`, `frame(selector|name|url|glob)` with click/fill/type/press/text/html/value/attr/count/isVisible/ariaSnapshot/evaluate/waitFor/screenshot. packages/coding-agent/src/tools/browser/frames.ts:1
-- [ ] WEB-245 (P2) `pageDialogs()` lists in-page modals; `tab.onDialog(fn)` ("tab.onDialog() takes a function"). packages/coding-agent/src/tools/browser/page-dialogs.ts:1
+- [x] WEB-245 (P2) `pageDialogs()` lists in-page modals; `tab.onDialog(fn)` ("tab.onDialog() takes a function"). packages/coding-agent/src/tools/browser/page-dialogs.ts:1
 - [ ] WEB-246 (P2) `emulate` (device, viewport `{width,height,scale|deviceScaleFactor,isMobile,hasTouch}` rejecting unknown keys, geo, network/offline, media, headers/auth, UA, timezone/locale, CPU) and `devices()`. packages/coding-agent/src/tools/browser/emulation.ts:1
-- [ ] WEB-247 (P2) Clipboard read/write/copy/paste. packages/coding-agent/src/tools/browser/actions.ts:1
+- [x] WEB-247 (P2) Clipboard read/write/copy/paste. packages/coding-agent/src/tools/browser/actions.ts:1
 - [ ] WEB-248 (P2) `cookies/setCookies/clearCookies` (objects, `Cookie:` header, cURL dump, JSON), `storage/setStorage/clearStorage`, `saveState/loadState`. packages/coding-agent/src/tools/browser/storage-state.ts:1
-- [ ] WEB-249 (P2) `addInitScript/removeInitScript/initScripts` and `init_scripts` open option (file path relative to cwd, else inline source). packages/coding-agent/src/tools/browser/open-options.ts:6
+- [x] WEB-249 (P2) `addInitScript/removeInitScript/initScripts` and `init_scripts` open option (file path relative to cwd, else inline source). packages/coding-agent/src/tools/browser/open-options.ts:6
 - [ ] WEB-250 (P2) `fetchFile(url,{dir,filename})` downloads with page cookies in 2 MiB chunks (same-site/CORS, Chromium). packages/coding-agent/src/tools/browser/downloads.ts:760
 - [ ] WEB-251 (P2) `console({level,since,limit,clear})`/`errors` return `{entries,nextSeq,dropped}` (buffer 500, args 8 KiB, text 16 KiB, stack 32 KiB); local/private/`file:`/`data:` pages capture from load, public sites from first use. packages/coding-agent/src/tools/browser/console-capture.ts:104
 - [ ] WEB-252 (P2) `requests({filter,type,method,status,since,limit})` keeps 200, `request(id)` adds bodies ≤1 MiB; cookie/authorization headers read `[redacted]`. packages/coding-agent/src/tools/browser/network.ts:10

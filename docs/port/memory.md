@@ -143,7 +143,7 @@ Paths below `packages/coding-agent/src/` unless they start with `packages/` or `
 - [x] MEM-077 (P2) `/memory clear` deletes this project's thread, output and job rows from the agent database and removes its memory root; other projects stay. packages/coding-agent/src/memories/storage.ts:138
 - [x] MEM-078 (P2) `/memory enqueue` marks the project's consolidation job dirty so the next startup runs phase 2. packages/coding-agent/src/memories/storage.ts:300
 - [ ] MEM-079 (P2) Offline mode uses only models of the session's provider and fails jobs with `Memory model provider differs from the active session provider`; every memory completion is journaled to the session as `memory:extract` / `memory:consolidate`. packages/coding-agent/src/memories/index.ts:1388, packages/coding-agent/src/memories/index.ts:1650
-- [ ] MEM-080 (P3) `memories.enabled` is only a migration input for old configs; `memory.backend` is the sole selector. packages/coding-agent/src/memories/settings.ts:8
+- [x] MEM-080 (P3) `memories.enabled` is only a migration input for old configs; `memory.backend` is the sole selector. packages/coding-agent/src/memories/settings.ts:8
 
 ### Mnemopi in the session
 
