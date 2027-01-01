@@ -58,7 +58,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-001 (P1) `streamSimple`/`completeSimple` accept `apiKey` as a string or a resolver; with neither a stored nor an environment key (and the provider not `allowsMissingApiKey`, Vertex or Bedrock) they fail with a MissingApiKey error naming the provider. packages/ai/src/stream.ts:623
 - [ ] WIRE-002 (P1) Dispatch order: `transport: "pi-native"` first, then a provider stream hook, then an extension-registered custom API, then Vertex/Bedrock, then keyless providers, then `gitlab-duo`, `gitlab-duo-agent`, Kimi Code endpoint, `synthetic`, else the `model.api` switch. packages/ai/src/stream.ts:1157
 - [x] WIRE-003 (P1) An unknown `model.api` fails with `Unhandled API: <api>` (`Unhandled API in mapOptionsForApi: <api>` from the option mapper). packages/ai/src/stream.ts:750
-- [ ] WIRE-004 (P1) A provider disabled by its auth rules is never called, even with an explicit key. packages/ai/src/stream.ts:596
+- [x] WIRE-004 (P1) A provider disabled by its auth rules is never called, even with an explicit key. packages/ai/src/stream.ts:596
 - [ ] WIRE-005 (P1) Without a `sessionId`, `streamSimple` generates a random UUID for the request. packages/ai/src/stream.ts:840
 - [ ] WIRE-006 (P1) The default `maxTokens` is `options.maxTokens ?? model.maxTokens`; with `cacheReplay` on a Responses surface it is 16. packages/ai/src/stream.ts:1664
 - [x] WIRE-007 (P1) Sampling options are dropped when `compat.supportsSamplingParams === false` (all seven), and `temperature`/`top_p`/`top_k` individually when the route's allowed list omits them. packages/ai/src/stream.ts:854
@@ -111,7 +111,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 - [x] WIRE-046 (P1) A provider stop with no text/tool call/image, `usage.output <= 1`, no error and not `pause_turn`/`compaction` is retried up to 2 times with 500 ms, 1000 ms backoff, unless `acceptEmptyResponse`. packages/ai/src/utils/empty-completion-retry.ts:29
 - [x] WIRE-047 (P1) A replay-safe retry only happens while nothing meaningful (non-empty delta/end or image) was forwarded; earlier events are buffered and dropped with the failed attempt. packages/ai/src/utils/empty-completion-retry.ts:49
-- [ ] WIRE-048 (P1) Discarded attempts that billed tokens are reported through `onDiscardedAttempt(message, "empty-completion"|"provider-error")`. packages/ai/src/utils/empty-completion-retry.ts:234
+- [x] WIRE-048 (P1) Discarded attempts that billed tokens are reported through `onDiscardedAttempt(message, "empty-completion"|"provider-error")`. packages/ai/src/utils/empty-completion-retry.ts:234
 - [x] WIRE-049 (P1) Provider-retryable = not a usage limit/policy refusal/retries-exhausted/blocked/payload error; `x-should-retry: true|false` decides; other 4xx except 408/429 are final (except the Aliyun multimodal 400); else transient transport, stream-parse, socket-drop, envelope and errno patterns retry. packages/ai/src/error/retryable.ts:55
 - [x] WIRE-050 (P1) Retry delay hints: the largest of `retry-after-ms`, `retry-after` (seconds or HTTP date), `x-ratelimit-reset-ms`, `x-ratelimit-reset` (epoch or delta) is used, and appended to the message as ` retry-after-ms=N`. packages/ai/src/utils/retry-after.ts:45
 - [x] WIRE-051 (P1) A server delay above `maxRetryDelayMs` (default 60000, 0 = no cap) fails at once with the delay in the error so the caller handles it. packages/ai/src/types.ts:794
@@ -177,7 +177,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-099 (P1) OpenAI strict mode: every object gets `additionalProperties:false` and all keys required; optional ones become nullable (`anyOf` with `{type:"null"}`); validation keywords are stripped and `default` is appended to the description as ` (default: X)`; `const` becomes `enum`. packages/ai/src/utils/schema/normalize.ts:1649
 - [ ] WIRE-100 (P1) A schema that cannot be made strict is sent unchanged with `strict:false`; `strict:true` only when enforcement succeeded; an explicit `tool.strict:false` stays on the wire where the provider allows the key. packages/ai/src/utils/schema/normalize.ts:2073
 - [x] WIRE-101 (P1) `PI_NO_STRICT` disables strict mode everywhere and keeps the `strict` key off the wire. packages/ai/src/utils/schema/adapt.ts:14
-- [ ] WIRE-102 (P1) OpenAI Responses schemas: `oneOf`, unsupported regex lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`) and `unevaluatedItems` are rewritten or removed; unsupported `patternProperties` patterns fall back to `.*`; bare open objects are kept valid. packages/ai/src/utils/schema/normalize.ts:1188
+- [x] WIRE-102 (P1) OpenAI Responses schemas: `oneOf`, unsupported regex lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`) and `unevaluatedItems` are rewritten or removed; unsupported `patternProperties` patterns fall back to `.*`; bare open objects are kept valid. packages/ai/src/utils/schema/normalize.ts:1188
 - [x] WIRE-103 (P1) Google schemas drop the unsupported keyword set, turn `type:["T","null"]` into `nullable`, multi-types into `anyOf`, `const` into `enum`, add `properties:{}` to bare objects, and append dropped constraints to the description as `{key: value}`. packages/ai/src/utils/schema/normalize.ts:858
 - [x] WIRE-104 (P1) `$ref`/`$defs` are inlined locally (cycles kept safe) where a provider needs it. packages/ai/src/utils/schema/dereference.ts:123
 - [ ] WIRE-105 (P1) Tool schemas that fail the strict meta-check report the first violation instead of being sent broken. packages/ai/src/utils/schema/strict-tool-validation.ts:85
@@ -189,7 +189,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Loop guards
 
-- [ ] WIRE-111 (P1) The loop guard is on unless `PI_NO_THINKING_LOOP_GUARD=1` or `loopGuard.enabled:false`; it cuts a streaming reply with `Thinking loop detected: the model repeated near-identical content (<detail>). Treating as a stream stall and retrying.` and the ThinkingLoop flag. packages/ai/src/utils/thinking-loop.ts:216
+- [x] WIRE-111 (P1) The loop guard is on unless `PI_NO_THINKING_LOOP_GUARD=1` or `loopGuard.enabled:false`; it cuts a streaming reply with `Thinking loop detected: the model repeated near-identical content (<detail>). Treating as a stream stall and retrying.` and the ThinkingLoop flag. packages/ai/src/utils/thinking-loop.ts:216
 - [x] WIRE-112 (P1) Exact-cycle detection: 4096-char tail, checked every 128 chars, units <=60 need >=180 repeated chars, longer (<=1024) need >=1024. packages/ai/src/utils/thinking-loop.ts:97
 - [x] WIRE-113 (P1) Semantic detection: >=4 near-identical segments (trigram Jaccard 0.8) among the last 16, or a run of 8 low-novelty segments; code, tables and JSON are excluded; `exactOnly` disables this. packages/ai/src/utils/thinking-loop.ts:117
 - [x] WIRE-114 (P1) 16 identical tool calls in a row within one reply are cut as a loop. packages/ai/src/utils/thinking-loop.ts:506
@@ -214,7 +214,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 - [ ] WIRE-128 (P1) Proxy per provider from `PI_PROXY_<PROVIDER>` (uppercased, non-alphanumerics `_`) or `PI_PROXY`, else `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lowercase). packages/ai/src/utils/proxy.ts:134
 - [ ] WIRE-129 (P1) Loopback, private, link-local, `*.localhost` and metadata hosts never use a proxy; `NO_PROXY` supports `*`, `.suffix`, `host:port`. packages/ai/src/utils/proxy.ts:63
-- [ ] WIRE-130 (P1) OpenAI-style streaming POST makes up to 6 attempts, honoring `x-should-retry:false`, zero-allowance 429, `max_parallel_requests` admission rejections and policy refusals as final. packages/ai/src/utils/openai-http.ts:40
+- [x] WIRE-130 (P1) OpenAI-style streaming POST makes up to 6 attempts, honoring `x-should-retry:false`, zero-allowance 429, `max_parallel_requests` admission rejections and policy refusals as final. packages/ai/src/utils/openai-http.ts:40
 - [x] WIRE-131 (P1) Non-2xx becomes `<status> <detail>` (detail <=4096 chars) or `<status> status code (no body)`; non-JSON non-HTML frames in the stream are checked for in-band errors. packages/ai/src/utils/openai-http.ts:238
 - [ ] WIRE-132 (P2) Request bodies >=1024 bytes are zstd/gzip compressed for hosts whose catalog rule allows it; a 400/403/415 refusal retries plain and remembers the rejected encoding per origin. packages/ai/src/utils/request-compression.ts:143
 - [ ] WIRE-133 (P2) `PI_REQ_DEBUG=1` writes each request and raw response to numbered files with secret headers (`key|token|secret|auth|credential|cookie`) redacted. packages/ai/src/utils/request-debug.ts:6
