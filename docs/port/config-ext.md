@@ -898,7 +898,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-737 (P3) `gc.compressAfterDays` (number; default 7): idle days before compression. packages/coding-agent/src/cli/gc-settings.ts:31
 - [x] EXT-738 (P3) `gc.strip` (boolean; default false): rewrite idle transcripts without provider replay data (opt-in). packages/coding-agent/src/cli/gc-settings.ts:35
 - [x] EXT-739 (P3) `gc.stripAfterDays` (number; default 30): idle days before stripping. packages/coding-agent/src/cli/gc-settings.ts:37
-- [ ] EXT-740 (P3) `gc.autoCompress` (boolean; default false): an interactive launch starts detached `omp gc --compress --apply` at most once a day. packages/coding-agent/src/cli/gc-settings.ts:41
+- [x] EXT-740 (P3) `gc.autoCompress` (boolean; default false): an interactive launch starts detached `omp gc --compress --apply` at most once a day. packages/coding-agent/src/cli/gc-settings.ts:41
 
 ### Settings keys: spotlight
 
