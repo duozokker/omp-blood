@@ -10,3 +10,91 @@ test "WIRE-053 only a zero plan limit on a throttle adds the no-allowance explan
     assert with_zero_allowance(h, 403, body) == body
     assert with_zero_allowance(h, 429, body) == "No room (x-ratelimit-limit-tokens: 0 — this plan grants no allowance for the model; switch models or upgrade the plan)"
 }
+
+test "WIRE-052 the HTTP attempt cap includes the first try on all three streaming APIs" {
+    for api in ["openai-completions", "openai-responses", "anthropic-messages"] {
+        let req = bare_request(api, "{}")
+        req.options = [("maxHttpAttempts", std.json.Value.from_u64(2))]
+        let p = play_wire(req, [(503, refusal("api_error", "busy"))])
+        assert p.requests.len() == 2 && p.reply.failure is .Some(f) && f.status == 503
+    }
+}
+
+test "WIRE-213 only the refused betas disappear on retry" {
+    let req = claude()
+    req.options = [("betas", std.json.Value.parse(r#"["old-a","keep-b","old-c"]"#)?)]
+    let p = play_wire(req, [(400, refusal("invalid_request_error", "Unexpected value(s) `old-a`, `old-c` for the `anthropic-beta` header")), (200, whole())])
+    assert p.requests.len() == 2 && p.reply.message.text() == "hello"
+    let before = p.requests[0].headers.get("anthropic-beta") ?? ""
+    let after = p.requests[1].headers.get("anthropic-beta") ?? ""
+    assert before.contains("old-a") && before.contains("old-c") && before.contains("keep-b")
+    assert !after.contains("old-a") && !after.contains("old-c") && after.contains("keep-b")
+}
+
+test "WIRE-252 only an opted-in endpoint retries an oversized grammar without strict tools" {
+    for allow in [true, false] {
+        let req = bare_request("openai-completions", "{\"supportsStrictMode\":true,\"toolStrictMode\":\"mixed\",\"retryWithoutStrictOnGrammarError\":$allow}")
+        req.model.provider = "custom"
+        req.model.base_url = "https://example.test/v1"
+        req.tools = [omp.core.ToolSpec { name: "read", description: "Read", parameters: std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)? }]
+        let done = sse_of([r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#, "[DONE]"])
+        let p = play_wire(req, [(400, refusal("invalid_request_error", "compiled grammar is too large")), (200, done)])
+        assert p.bodies[0].encode().contains(r#""strict":true"#)
+        if allow {
+            assert p.bodies.len() == 2 && !p.bodies[1].encode().contains("strict") && p.reply.message.text() == "hi"
+        } else { assert p.bodies.len() == 1 && p.reply.failure is .Some(_) }
+    }
+}
+
+test "WIRE-431 hosted drawing needs a carrier and streams its tool output" {
+    let events = sse_of([
+        r#"{"type":"response.output_item.done","item":{"type":"image_generation_call","result":"AAEC"}}"#
+        r#"{"type":"response.completed","response":{"output":[]}}"#, "[DONE]"
+    ])
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, Scripted([(200, events)]) } {
+        for api in ["openai-responses", "openai-codex-responses"] {
+            let req = bare_request(api, "{}")
+            let call = omp.llm.wire.MediaCall { model: req.model.clone(), arch: "x64", credential: req.credential.clone() }
+            let ask = omp.llm.wire.ImageAsk { prompt: "a tree" }
+            assert (try call.draw(ask)) is .Err(t) && t.message == "Hosted image generation requires an explicit carrier model"
+            call.carrier = .Some(req.model.clone())
+            assert (try call.draw(ask)) is .Ok(p) && p.images.len() == 1 && p.images[0].data == "AAEC"
+        }
+        assert http.ClientStubCtrl.request_count() == 2 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "WIRE-219 changing the thinking text invalidates its signature, untouched narration keeps attribution" {
+    let events = sse_of([
+        r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":1}}}"#
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"<thinking>first</thinking>","signature":"old"}}"#
+        r#"{"type":"content_block_stop","index":0}"#
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"second","signature":"EhkKFzIKY2xhdWRlLXgtMUIJbmFycmF0aW9u"}}"#
+        r#"{"type":"content_block_stop","index":1}"#
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#
+        r#"{"type":"message_stop"}"#
+    ])
+    let p = play_wire(claude(), [(200, events)])
+    let m = p.reply.message
+    assert m.content[0] is .Thinking { text, signature: .None, .. } && text == "first"
+    assert m.content[1] is .Thinking { carry, .. } && omp.core.field(carry, "narration") == .Some(.Bool(true))
+    assert m.extra("upstreamModel") == .Some(.Str("claude-x-1"))
+}
+
+test "WIRE-125 WIRE-409 Harmony escapes only the outgoing copy of user and tool text" {
+    let source = "<|start|><|end|><|message|><|channel|><|constrain|><|return|><|call|><|other|>"
+    let escaped = r#"<\|start\|><\|end\|><\|message\|><\|channel\|><\|constrain\|><\|return\|><\|call\|><|other|>"#
+    let history: Vec<omp.core.Message> = [
+        omp.core.Message.user(source, 1)
+        omp.core.Message { role: .ToolResult, content: [omp.core.Block.text(source)], call_id: "call_1", tool: "read" }
+    ]
+    for harmony in [true, false] {
+        let model = bare_request("openai-responses", "{}").model
+        model.id = if harmony { "gpt-oss-20b" } else { "gpt-4o" }
+        let items = omp.llm.wire.responses_input(model, [], history, omp.llm.wire.InputPlan { is_codex: true })
+        let want = if harmony { escaped } else { source }
+        assert items.len() == 2 && items[0].encode().contains(std.json.Value.Str(want.clone()).encode())
+        assert omp.core.text_or(items[1], "output", "") == want
+        assert history[0].text() == source && history[1].text() == source
+    }
+}
