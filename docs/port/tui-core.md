@@ -405,7 +405,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Shell and overlays
 
-- [ ] TUI-283 (P1) One surface holds transcript, dock and an overlay stack; an opened overlay takes focus and closing returns it (to the composer by default); focus requests under a modal wait for it to close. packages/coding-agent/src/ui/shell/overlays.ts:1
+- [x] TUI-283 (P1) One surface holds transcript, dock and an overlay stack; an opened overlay takes focus and closing returns it (to the composer by default); focus requests under a modal wait for it to close. packages/coding-agent/src/ui/shell/overlays.ts:1
 
 ### Renderer: frames, history and layout
 
@@ -416,8 +416,8 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-288 (P1) A settled block with work in flight (figure raster) stays live until it lands, so history gets final rows. packages/coding-agent/src/ui/shell/transcript.tsx:1
 - [x] TUI-289 (P1) On quit a final flush writes every live block to history and leaves the dock as the last viewport. packages/tui/src/term/backend.ts:661
 - [x] TUI-290 (P1) Repaints are coalesced: at most one frame per 16 ms (or `tui.maxFps`), painted only for changed nodes; animation ticks run at the spinner interval (0 = still spinners) and `reduceMotion` draws still frames. packages/tui/src/term/backend.ts:822
-- [ ] TUI-291 (P1) Keys go to `onKey` handlers from the focused node upward, then the focused widget, then global shortcuts; clicks resolve against hit regions of the last frame, and reports queued before a modal opened cannot click through it. packages/tui/src/term/backend.ts:1
-- [ ] TUI-292 (P1) Each painted block is never wider than its width; a painter reports cursor position (the editor caret places the hardware cursor) and clickable regions. packages/tui/src/term/paint.ts:1
+- [ ] TUI-291 (P1) Keys go to `onKey` handlers from the focused node upward, then the focused widget, then global shortcuts; clicks resolve against hit regions of the last frame, and reports queued before a modal opened cannot click through it. packages/tui/src/term/backend.ts:1 — The app tests cover modal focus and queued clicks. Generic bubbling through parent onKey handlers is still unproven.
+- [x] TUI-292 (P1) Each painted block is never wider than its width; a painter reports cursor position (the editor caret places the hardware cursor) and clickable regions. packages/tui/src/term/paint.ts:1
 - [x] TUI-293 (P2) Columns and rows lay out with gap, justify start/between/end, grow shares; rows that do not fit shrink from the right; text wraps by word, char or not at all with `…` truncation. packages/tui/src/term/painters/layout.ts:1
 - [x] TUI-294 (P2) Overlays take a fraction of the screen or `full`/cell width, anchor top, bottom or centre, and are a rounded frame with the title in the top border and one column inset. packages/tui/src/term/backend.ts:309
 
