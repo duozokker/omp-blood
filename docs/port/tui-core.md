@@ -423,13 +423,13 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Fullscreen screen mode
 
-- [ ] TUI-295 (P2) `tui.screen=fullscreen`: every frame is alternate-screen, dock pinned at the bottom, transcript scrolls above it following the tail or anchored to a block; nothing reaches history until exit (`tui.exitTranscript`, default true). packages/tui/src/term/backend.ts:84
-- [ ] TUI-296 (P2) Page scroll is window−1 rows, half-page and line steps, start/end, previous/next user prompt; reaching the end re-follows; a `▼` indicator row (when no scrollbar) jumps to the tail on click. packages/tui/src/term/backend.ts:706
-- [ ] TUI-297 (P2) `tui.scrollbar` (default true) reserves a column with a `│` track and `┃`/`█` thumb; click or drag scrolls. packages/tui/src/term/transcript-pointer.ts:118
-- [ ] TUI-298 (P2) Mouse wheel: `tui.wheelLines` fixed rows, else velocity-based (1 per slow notch up to 6; accumulating ramp on local macOS); Alt+wheel ×5; `tui.fullscreenMouse` false leaves the mouse to the terminal. packages/tui/src/term/transcript-wheel.ts:1
-- [ ] TUI-299 (P2) Drag selects cells, double-click word (path/URL joiners `/-+\~_.` included), triple-click row (500 ms); edge drags autoscroll; copy on release (`tui.copyOnSelect`) as plain text without ANSI or images; keyboard adjusts the active end (arrows, line start/end). packages/tui/src/term/transcript-pointer.ts:1
-- [ ] TUI-300 (P2) Selection survives streaming and reflow by entry-relative rows and never copies unrelated text if a block disappears. packages/tui/src/term/transcript-pointer.ts:103
-- [ ] TUI-301 (P2) Transcript search opens a bar without touching the draft: case-insensitive, any run of spaces matches, only transcript rows; Enter/↓/Ctrl+G next, Shift+Enter/↑/Ctrl+Shift+G previous, Ctrl+Enter accept (stay), Esc/Ctrl+C cancel; match count and highlights. packages/tui/src/term/transcript-search.ts:1
+- [x] TUI-295 (P2) `tui.screen=fullscreen`: every frame is alternate-screen, dock pinned at the bottom, transcript scrolls above it following the tail or anchored to a block; nothing reaches history until exit (`tui.exitTranscript`, default true). packages/tui/src/term/backend.ts:84
+- [x] TUI-296 (P2) Page scroll is window−1 rows, half-page and line steps, start/end, previous/next user prompt; reaching the end re-follows; a `▼` indicator row (when no scrollbar) jumps to the tail on click. packages/tui/src/term/backend.ts:706
+- [x] TUI-297 (P2) `tui.scrollbar` (default true) reserves a column with a `│` track and `┃`/`█` thumb; click or drag scrolls. packages/tui/src/term/transcript-pointer.ts:118
+- [x] TUI-298 (P2) Mouse wheel: `tui.wheelLines` fixed rows, else velocity-based (1 per slow notch up to 6; accumulating ramp on local macOS); Alt+wheel ×5; `tui.fullscreenMouse` false leaves the mouse to the terminal. packages/tui/src/term/transcript-wheel.ts:1
+- [x] TUI-299 (P2) Drag selects cells, double-click word (path/URL joiners `/-+\~_.` included), triple-click row (500 ms); edge drags autoscroll; copy on release (`tui.copyOnSelect`) as plain text without ANSI or images; keyboard adjusts the active end (arrows, line start/end). packages/tui/src/term/transcript-pointer.ts:1
+- [x] TUI-300 (P2) Selection survives streaming and reflow by entry-relative rows and never copies unrelated text if a block disappears. packages/tui/src/term/transcript-pointer.ts:103
+- [x] TUI-301 (P2) Transcript search opens a bar without touching the draft: case-insensitive, any run of spaces matches, only transcript rows; Enter/↓/Ctrl+G next, Shift+Enter/↑/Ctrl+Shift+G previous, Ctrl+Enter accept (stay), Esc/Ctrl+C cancel; match count and highlights. packages/tui/src/term/transcript-search.ts:1
 
 ### Widgets: menus, pickers, settings, buttons
 
