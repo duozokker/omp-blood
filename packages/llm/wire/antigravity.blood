@@ -52,19 +52,17 @@ priv fn agy_stage(key: str, root: str, agent: str) -> str needs { std.sys.Fs, st
         std.sys.Fs.create_dir_mode(dir, 0o700) ?? ()
         std.sys.Fs.create_dir_mode("$dir/antigravity-cli", 0o700) ?? ()
         std.sys.Fs.make_dir_all("$dir/config/agents")?
-        omp.util.write_file_atomically("$dir/antigravity-cli/antigravity-oauth-token", omp.core.Obj.encode(move data))?
         omp.util.write_file_atomically("$dir/config/agents/$agent.md", if agent == "bridge" { AGY_BRIDGE } else { AGY_IMAGE })?
     }
     if wrote is .Err(e) { fail bad_request("Could not stage Antigravity CLI credentials: ${e.kind.message()}") }
+    let grant = omp.core.Obj.encode(move data)
+    let path = "$dir/antigravity-cli/antigravity-oauth-token"
+    let staged = omp.util.with_file_lock(dir,{ =>
+        omp.util.write_file_atomically(path,grant)?
+        (std.sys.Fs.read_text(path) ?? "") == grant
+    }) ?? false
+    if !staged { fail bad_request("Could not stage the isolated Antigravity CLI account credentials") }
     dir
-}
-
-priv fn agy_binary(root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { omp.llm.Trouble } {
-    if std.sys.Env.var("PI_AGY_PATH") is .Some(path) { if !path.trim().is_empty() { return path.clone() } }
-    let v = std.json.Value.parse(std.sys.Fs.read_text("$root/bin/install.json") ?? "") ?? .Null
-    let version = omp.core.text_or(v, "version", "")
-    if !omp.llm.says(version, r"\A[0-9][a-z0-9._-]*\z") { fail bad_request("not ported yet: Antigravity CLI download outside /login antigravity-cli") }
-    "$root/bin/$version/agy"
 }
 
 priv fn agy_error(message: str) -> omp.llm.Trouble {
@@ -85,6 +83,12 @@ priv fn agy_notice(text: str) -> Option<omp.llm.Trouble> {
 }
 
 pub struct Agy {
+    route: str = ""
+    digest: str = ""
+    count: u64 = 0
+    held: i64 = 0
+    detached: bool = false
+    turn_id: u64 = 4
     bridge: AgyBridge
     call: Option<omp.core.ToolCall> = .None
     io: std.sys.IoChild
@@ -180,7 +184,7 @@ priv fn agy_replay(messages: Vec<omp.core.Message>) -> Vec<std.json.Value> fails
             match b {
                 .Text { text, .. } => blocks.push(agy_text(text)),
                 .Thinking { text, .. } => blocks.push(agy_text("<thinking>$text</thinking>")),
-                .Call(c) => blocks.push(agy_text("<tool_call id=${std.json.encode(c.id)} name=${std.json.encode(c.name)}>${c.arguments.encode()}</tool_call>")),
+                .Call(c) => blocks.push(agy_text("<tool_call id=${std.json.encode(c.id)} name=${std.json.encode(c.name)}>${omp.util.stable_json(c.arguments)}</tool_call>")),
                 .Image { data, mime, .. } => {
                     let image = omp.core.Obj.new()
                     image.text("type", "image")
@@ -204,15 +208,23 @@ priv fn agy_replay(messages: Vec<omp.core.Message>) -> Vec<std.json.Value> fails
 }
 
 priv fn Agy.rpc(mut a: Agy, id: u64, method: str, params: std.json.Value) -> std.json.Value needs { AgyPorts, std.sys.Clock } fails { omp.llm.Trouble } {
+    a.request(id,method,params)?
+    a.receive(id,if method == "session/prompt" { 900000 } else { 60000 })?
+}
+
+priv fn Agy.request(mut a: Agy,id: u64,method: str,params: std.json.Value) fails { omp.llm.Trouble } {
     let out = omp.core.Obj.new()
     out.text("jsonrpc", "2.0")
     out.uint("id", id)
     out.text("method", method)
     out.put("params", params.clone())
     a.send(omp.core.Obj.done(move out))?
+}
+
+priv fn Agy.receive(mut a: Agy,id: u64,timeout: u64) -> std.json.Value needs { AgyPorts, std.sys.Clock } fails { omp.llm.Trouble } {
     let timer = std.time.Timer.start()
     loop {
-        let v = a.line(timer, if method == "session/prompt" { 900000 } else { 60000 })?
+        let v = a.line(timer,timeout)?
         if a.call.is_some() { return .Null }
         let name = omp.core.text_or(v, "method", "")
         if name == "session/request_permission" {
@@ -244,7 +256,7 @@ priv fn Agy.rpc(mut a: Agy, id: u64, method: str, params: std.json.Value) -> std
     }
 }
 
-pub fn Agy.turn(mut a: Agy, agent: str, cwd: str, model: str, system: str, blocks: Vec<std.json.Value>) needs { AgyPorts, std.sys.Clock } fails { omp.llm.Trouble } {
+pub fn Agy.turn(mut a: Agy, agent: str, cwd: str, model: str, system: str, blocks: Vec<std.json.Value>, restore: str = "") needs { AgyPorts, std.sys.Clock } fails { omp.llm.Trouble } {
     let init = r#"{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bridge","title":"Host tool bridge","version":"1"}}"#
     let settings = if agent == "bridge" { init.clone() } else { init.replace("Host tool bridge", "Host image generation").replace("bridge", "omp-image") }
     let _ = a.rpc(1, "initialize", std.json.Value.parse(settings) ?? .Null)?
@@ -252,8 +264,14 @@ pub fn Agy.turn(mut a: Agy, agent: str, cwd: str, model: str, system: str, block
     new.text("cwd", cwd)
     new.list("mcpServers", [])
     if agent == "bridge" { new.put("_meta", only("antigravity", only("systemPrompt", only("append", .Str(system.clone()))))) }
-    let created = a.rpc(2, "session/new", omp.core.Obj.done(move new))?
-    a.session = omp.core.text_or(created, "sessionId", "")
+    if restore.is_empty() {
+        let created = a.rpc(2, "session/new", omp.core.Obj.done(move new))?
+        a.session = omp.core.text_or(created, "sessionId", "")
+    } else {
+        new.text("sessionId",restore)
+        let _ = a.rpc(2, "session/load", omp.core.Obj.done(move new))?
+        a.session = restore.clone()
+    }
     if !omp.llm.says(a.session, AGY_UUID) { fail bad_answer("Invalid Antigravity CLI conversation id") }
     if agent == "bridge" {
         let option = omp.core.Obj.new()
@@ -269,22 +287,30 @@ pub fn Agy.turn(mut a: Agy, agent: str, cwd: str, model: str, system: str, block
     if agy_notice(a.text) is .Some(t) { fail t.clone() }
 }
 
-priv fn agy_chat(req: omp.core.ModelRequest, mut draft: omp.llm.Draft, on: omp.core.StreamEvent -> bool)
-    needs { AgyPorts, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } fails { omp.llm.Trouble }
+priv fn agy_chat(arch: str, book: std.sync.Mutex<AgyBook>, req: omp.core.ModelRequest, mut draft: omp.llm.Draft, on: omp.core.StreamEvent -> bool)
+    needs { AgyPorts, http.Client, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } fails { omp.llm.Trouble }
 {
     let root = std.path.join(omp.core.config_root(), "antigravity-cli")
     let dir = agy_stage(secret_of(req), root, "bridge")?
-    agy_sweep("$root/gemini")
+    agy_sweep_for(req,"$root/gemini")
     let tools: Vec<omp.core.ToolSpec> = if req.tool_choice is .None { [] } else { req.tools.clone() }
     let cwd = first_of(omp.llm.option_text(req, "cwd"), std.sys.Env.var("PWD") ?? ".")
-    let blocks = agy_replay(req.messages)?
-    let a = Agy.open(agy_binary(root)?, dir, cwd, "bridge", tools)?
-    let result = try a.turn("bridge", cwd, req.model.id, std.text.join(req.system, "\n\n"), blocks)
+    let route = agy_route(req,cwd,dir,tools)
+    let program = agy_binary(root, arch)?
+    let held = book.with { mut b => agy_take(mut b,route,req.messages) }
+    let fits = held.is_some()
+    let a = match move held {
+        .Some(previous) => move previous,
+        .None => Agy.open(program, dir, cwd, "bridge", tools)?,
+    }
+    let result = try a.advance(req,cwd,dir,fits)
+    if result is .Err(e) {
+        Agy.stop(move a)
+        fail e.clone()
+    }
     let text = a.text.clone()
     let thought = a.thought.clone()
     let pending = a.call.clone()
-    Agy.stop(move a)
-    result?
     if !thought.is_empty() {
         let at = draft.open_thinking(on)
         draft.add(on, at, thought)
@@ -300,14 +326,30 @@ priv fn agy_chat(req: omp.core.ModelRequest, mut draft: omp.llm.Draft, on: omp.c
         draft.end_call(on, at, call.arguments)
         draft.message.stop = .ToolUse
     }
+    if draft.is_stopped { Agy.stop(move a); return }
+    let history = req.messages.clone()
+    history.push(draft.message.clone())
+    a.count = history.len()
+    a.digest = agy_digest(history,a.count)
+    let payload = omp.core.Obj.new()
+    payload.text("type","antigravityCli")
+    payload.text("conversationId",a.session)
+    payload.text("digest",a.digest)
+    if pending.is_none() {
+        if agy_record(dir,a.session,a.digest,req.session_id) is .Some(marks) { payload.put("checkpoint",marks.clone()) }
+    }
+    draft.message.put_extra("providerPayload",omp.core.Obj.done(move payload))
+    a.route = route.clone()
+    a.held = agy_clock()
+    book.with { mut b => b.idle.push(move a) }
 }
 
-priv fn agy_stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
-    needs { AgyPorts, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env }
+priv fn agy_stream(arch: str, book: std.sync.Mutex<AgyBook>, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { AgyPorts, http.Client, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env }
 {
     let d = omp.llm.Draft.new(req.model)
     begin(mut d, on)
-    if (try agy_chat(req, mut d, on)) is .Err(t) { return broken_reply(move d, t, req.model, on) }
+    if (try agy_chat(arch, book, req, mut d, on)) is .Err(t) { return broken_reply(move d, t, req.model, on) }
     whole_reply(move d, req.model, on)
 }
 
@@ -325,7 +367,8 @@ priv fn agy_modified(path: str) -> i64 needs { std.sys.Fs } {
     match (try std.sys.Fs.stat(path)) { .Ok(s) => s.modified.ns / 1000000, _ => 0 }
 }
 
-priv fn agy_sweep(root: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn agy_sweep_for(req: omp.core.ModelRequest,root: str) needs { std.sys.Fs, std.sys.Clock } {
+    if omp.llm.option(req, "conversationSweep") is .Some(.Bool(false)) { return }
     let now = omp.llm.now_ms()
     let marker = "$root/conversations-swept"
     if agy_modified(marker) > now - 86400000 { return }
@@ -346,18 +389,18 @@ priv fn agy_sweep(root: str) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 pub fn antigravity_stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
-    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random }
+    needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random }
 {
-    provide { LocalAgyPorts } { agy_stream(req, on) }
+    provide { LocalAgyPorts } { agy_single(this_arch(), req, on) }
 }
 
 pub fn agy_one_off(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
-    needs { std.sys.Clock, std.sys.Process, std.sys.Fs }
+    needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Fs }
 {
     let base = std.path.parent(std.path.parent(config.rejected_dir) ?? "") ?? ""
     if base.is_empty() { return refuse(req.model, .Auth, AGY_LOGIN) }
     let env = std.sys.EnvMap.from_in(.Exact, [("PI_CONFIG_DIR", base.clone()), ("HOME", std.path.parent(base) ?? ""), ("PATH", "/usr/local/bin:/usr/bin:/bin")]) ?? std.sys.EnvMap.empty()
-    provide { std.sys.Env.Fixed(move env), NoAgyPorts } { agy_stream(req, on) }
+    provide { std.sys.Env.Fixed(move env), NoAgyPorts } { agy_single(config.agy_arch, req, on) }
 }
 
 test "Antigravity reaped handle has id zero and stop sends nothing" {
@@ -372,16 +415,107 @@ test "Antigravity reaped handle has id zero and stop sends nothing" {
 
 /// Place over LiveOverLines where the host also has loopback sockets. Env is
 /// not shareable, so the session supplies its snapshot when building the layer.
-pub layer AgentWires(vars: Vec<(str, str)>): omp.core.Llm
-    needs { omp.core.Llm, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, omp.llm.Lines, omp.llm.Learned }
+pub layer AgentWires(vars: Vec<(str, str)>, cwd: str): omp.core.Llm
+    needs { AgyHosts, omp.core.Llm, omp.core.Settings, std.sys.Fs, std.sys.Clock, http.Client, omp.llm.Lines, omp.llm.Learned }
 {
     fn prepare(messages: Vec<omp.core.Message>) -> Vec<omp.core.Message> { omp.core.Llm.prepare(messages) }
     fn late(model: omp.core.Model) -> Vec<omp.core.Message> { omp.core.Llm.late(model) }
     fn stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply {
         if req.model.api != "gitlab-duo-agent" && req.model.api != "antigravity-acp" { return omp.core.Llm.stream(req, on) }
+        let sent = req.clone()
+        if omp.llm.option_text(req, "cwd").is_empty() { sent.options.push(("cwd", .Str(cwd.clone()))) }
+        if req.model.api == "antigravity-acp" { sent.options.push(("conversationSweep", .Bool(omp.core.setting_flag("providers.antigravity-cli.conversationSweep", true)))) }
         let env = std.sys.EnvMap.from_in(.Exact, vars.view_of()) ?? std.sys.EnvMap.empty()
-        provide { std.sys.Env.Fixed(move env) } {
-            if req.model.api == "gitlab-duo-agent" { duo_stream(req, on) } else { antigravity_stream(req, on) }
-        }
+        if req.model.api == "antigravity-acp" { return AgyHosts.run(sent,env,on) }
+        provide { std.sys.Env.Fixed(move env) } { duo_stream(sent, on) }
+    }
+}
+priv fn Agy.advance(mut a: Agy,req: omp.core.ModelRequest,cwd: str,dir: str,fits: bool) needs { AgyPorts, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { omp.llm.Trouble } {
+    if !fits {
+        let (restore,start) = agy_restore(dir,req)
+        a.turn("bridge", cwd, req.model.id, std.text.join(req.system, "\n\n"), agy_replay(req.messages.slice(start,req.messages.len()))?,restore)?
+        return
+    }
+    a.text = ""
+    a.thought = ""
+    let parked = a.call.is_some()
+    if parked && !a.detached && agy_clock() - a.held >= 165000 { a.detach()? }
+    let late = a.detached
+    a.detached = false
+    a.call = .None
+    let start = a.count
+    let answer = std.json.Value.Null
+    let blocks: Vec<std.json.Value> = []
+    if parked {
+        let (reply,prompt) = agy_delivery(req.messages[start],late)
+        answer = reply.clone()
+        blocks = prompt.clone()
+        start += 1
+    }
+    if start < req.messages.len() {
+        for b in agy_replay(req.messages.slice(start,req.messages.len()))? { blocks.push(b.clone()) }
+    }
+    let old = a.turn_id
+    if !blocks.is_empty() {
+        let prompt = omp.core.Obj.new()
+        prompt.text("sessionId",a.session)
+        prompt.list("prompt",move blocks)
+        a.turn_id += 1
+        let next = a.turn_id
+        a.request(next,"session/prompt",omp.core.Obj.done(move prompt))?
+        if parked && !late { let _ = a.receive(old,120000)? }
+    }
+    if parked && !late { AgyPorts.answer(a.bridge,answer)? }
+    let id = a.turn_id
+    let _ = a.receive(id,900000)?
+    if agy_notice(a.text) is .Some(t) { fail t.clone() }
+}
+
+priv fn Agy.detach(mut a: Agy) needs { std.sys.Clock,AgyPorts } fails { omp.llm.Trouble } {
+    let cancel = omp.core.Obj.new()
+    cancel.text("jsonrpc","2.0")
+    cancel.text("method","session/cancel")
+    cancel.put("params",only("sessionId",.Str(a.session.clone())))
+    a.send(omp.core.Obj.done(move cancel))?
+    let call = a.call.clone()
+    a.call = .None
+    let old = a.turn_id
+    let response = a.receive(old,5000)?
+    if omp.core.text_or(response,"stopReason","") != "cancelled" { fail bad_answer("Antigravity CLI cancellation was not acknowledged") }
+    let error = omp.core.Obj.new()
+    error.flag("isError",true)
+    error.list("content",[agy_text("Tool transport cancelled while the host continues execution; the actual result will follow in a new turn.")])
+    AgyPorts.answer(a.bridge,omp.core.Obj.done(move error))?
+    a.call = call.clone()
+    a.detached = true
+}
+
+priv fn agy_tend(mut b: AgyBook) needs { std.sys.Clock, std.sys.Process, AgyPorts } {
+    let i: u64 = 0
+    while i < b.idle.len() {
+        let age = agy_clock() - b.idle[i].held
+        let detach = b.idle[i].call.is_some() && !b.idle[i].detached && age >= 165000
+        if age < 600000 && !detach { i += 1; continue }
+        let .Ok(a) = move (try b.idle.swap_remove(i)) else { break }
+        if age >= 600000 || (try a.detach()) is .Err(_) { Agy.stop(move a) }
+        else { b.idle.push(move a) }
+    }
+}
+
+/// The host's existing maintenance loop tends parked tools even while the
+/// agent is away running them. Only idle children are in the book.
+pub shareable service AgyHosts {
+    fn run(req: omp.core.ModelRequest, env: std.sys.EnvMap, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    fn tend()
+}
+
+pub layer AgyHosts.Live(arch: str): AgyHosts needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let book: std.sync.Mutex<AgyBook> = std.sync.Mutex.new(AgyBook { idle: [] })
+    defer agy_release(move book)
+    fn run(req: omp.core.ModelRequest,env: std.sys.EnvMap,on: omp.core.StreamEvent -> bool) -> omp.core.Reply {
+        provide { std.sys.Env.Fixed(env.clone()), LocalAgyPorts } { agy_stream(arch,book,req,on) }
+    }
+    fn tend() {
+        provide { LocalAgyPorts } { book.with { mut b => agy_tend(mut b) } }
     }
 }
