@@ -1,0 +1,216 @@
+/// Reading transcripts: what was said, called and answered in a session file, and searches through many of them, the newest first.
+namespace omp.archive
+
+/// Characters a long result keeps at each end.
+priv const RESULT_EDGE: u64 = 500
+/// The same for a text in the arguments of a call.
+priv const ARGUMENT_EDGE: u64 = 2000
+/// Characters of the thoughts before a call, counted from its side.
+priv const REASONING_CHARS: u64 = 4000
+/// Characters around a match.
+priv const AROUND: u64 = 100
+
+/// One thing in a transcript. A message's thoughts come before its answer, and that before its calls.
+struct Passage {
+    /// `user`, `assistant`, `thinking`, `call` or `result`.
+    kind: str
+    /// Unix milliseconds; 0 for no time.
+    at: i64
+    entry: Option<str> = .None
+    text: str = ""
+    tool: Option<str> = .None
+    call_id: Option<str> = .None
+    args: std.json.Value = .Null
+    failed: bool = false
+    model: Option<str> = .None
+    version: Option<str> = .None
+}
+
+priv fn is_said(p: Passage) -> bool { p.kind == "user" || p.kind == "assistant" || p.kind == "thinking" }
+
+priv fn texts_of(content: std.json.Value, kind: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in listed(content) { if omp.core.text_at(b, "type") == .Some(kind.clone()) { if omp.core.text_at(b, key) is .Some(t) { out.push(t.clone()) } } }
+    out
+}
+
+/// The text of a message or a result.
+priv fn plain_text(content: std.json.Value) -> str { if content is .Str(t) { t.clone() } else { std.text.join(texts_of(content, "text", "text"), "\n") } }
+
+/// The role in the head of a line, which spares reading long ones nobody asked for.
+priv fn role_in_head(line: str) -> Option<str> {
+    let head = line[0..line.floor_char_boundary(1024)]
+    let key = "\"message\":{\"role\":\""
+    let from = (head.find(key) ?? return .None) + key.len()
+    let end = head[from..head.len()].find("\"") ?? return .None
+    .Some(head[from..from + end].clone())
+}
+
+/// What one line of a transcript holds, as far as its role is among `roles`.
+priv fn add_passages(mut out: Vec<Passage>, line: str, roles: Vec<str>) {
+    if role_in_head(line) is .Some(role) { if !roles.contains(role) { return } }
+    let entry = omp.session.json_line(line) ?? return
+    let m = omp.core.at(entry, "message") ?? return
+    let role = omp.core.text_or(m, "role", "")
+    if !roles.contains(role) { return }
+    let content = omp.core.at(m, "content") ?? .Null
+    let base = Passage { kind: role.clone(), at: omp.session.millis_of(omp.core.text_or(entry, "timestamp", "")), entry: omp.core.text_at(entry, "id") }
+    match role {
+        "user" => {
+            let text = plain_text(content).trim().clone()
+            if !text.is_empty() { out.push(Passage { text, ..base }) }
+        },
+        "assistant" => {
+            let thought = std.text.join(texts_of(content, "thinking", "thinking"), "\n\n").trim().clone()
+            if !thought.is_empty() { out.push(Passage { kind: "thinking", text: thought, ..base.clone() }) }
+            let text = plain_text(content).trim().clone()
+            if !text.is_empty() { out.push(Passage { text, ..base.clone() }) }
+            let version = omp.core.text_at(omp.core.at(entry, "runtime") ?? .Null, "version")
+            for b in listed(content) {
+                if omp.core.text_at(b, "type") != .Some("toolCall") { continue }
+                let id = omp.core.text_at(b, "id") ?? continue
+                let tool = omp.core.text_at(b, "name") ?? continue
+                out.push(Passage { kind: "call", tool: .Some(tool), call_id: .Some(id), args: omp.core.at(b, "arguments") ?? .Null, model: omp.core.text_at(m, "model"), version: version.clone(), ..base.clone() })
+            }
+        },
+        "toolResult" => if omp.core.text_at(m, "toolCallId") is .Some(id) {
+            out.push(Passage { kind: "result", entry: .None, text: plain_text(content), tool: omp.core.text_at(m, "toolName"), call_id: .Some(id), failed: omp.core.flag_at(m, "isError") ?? false, ..base })
+        },
+        _ => {},
+    }
+}
+
+priv const ALL_ROLES: [str; 3] = ["user", "assistant", "toolResult"]
+
+/// The passages of these roles. A line that is none, such as one still being written, is passed over.
+priv fn passages(file: str, roles: Vec<str>) -> Vec<Passage> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Passage> = []
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read(file)?).split("\n") { if omp.session.head_type(line) == "message" { add_passages(mut out, line, roles) } }
+    out
+}
+
+/// A call among the passages of its file: where it is, where its result is, and where the last thought or answer before it is.
+priv struct CallPlace { call: u64, outcome: Option<u64> = .None, thought: Option<u64> = .None }
+
+priv fn call_places(all: Vec<Passage>) -> Vec<CallPlace> {
+    let out: Vec<CallPlace> = []
+    let by_id: Map<str, u64> = Map.new()
+    let thought: Option<u64> = .None
+    for i in 0..all.len() {
+        let p = all[i].clone()
+        if p.kind == "call" {
+            by_id.insert(p.call_id.clone() ?? "", out.len())
+            out.push(CallPlace { call: i, thought })
+        } else if p.kind == "result" {
+            if by_id.lookup(p.call_id.clone() ?? "") is .Some(at) { out[at].outcome = .Some(i) }
+        } else { thought = if p.kind == "user" { .None } else { .Some(i) } }
+    }
+    out
+}
+
+/// The thoughts and the answer of the message whose text stands at `place`, its end when it is long.
+priv fn reasoning_at(all: Vec<Passage>, place: u64) -> str {
+    let first = place
+    while first > 0 && all[place].entry is .Some(_) && is_said(all[first - 1]) && all[first - 1].kind != "user" && all[first - 1].entry == all[place].entry { first -= 1 }
+    let text = std.text.join(all[first..place + 1].to_vec().map({ p => p.text.clone() }), "\n\n")
+    let from = back_from(text, text.len(), REASONING_CHARS)
+    if from > 0 { "…${text[from..text.len()]}" } else { text }
+}
+
+/// The place `chars` characters before `at`, at most the start.
+priv fn back_from(text: str, at: u64, chars: u64) -> u64 {
+    let i = at
+    for _ in 0..chars {
+        if i == 0 { break }
+        i -= 1
+        while i > 0 && (text.byte(i) & 0xC0) == 0x80 { i -= 1 }
+    }
+    i
+}
+
+/// The place `chars` characters after `at`, at most the end.
+priv fn on_from(text: str, at: u64, chars: u64) -> u64 {
+    let i = at
+    for _ in 0..chars {
+        if i >= text.len() { break }
+        i += 1
+        while i < text.len() && (text.byte(i) & 0xC0) == 0x80 { i += 1 }
+    }
+    i
+}
+
+/// A text without its middle, when that is longer than the mark that stands for it.
+priv fn ends_of(text: str, edge: u64) -> str {
+    let mark = "\n…\n"
+    if text.len() <= edge * 2 + 3 { return text.clone() }
+    let head = on_from(text, 0, edge)
+    let tail = back_from(text, text.len(), edge)
+    if tail <= head || on_from(text, head, 3) >= tail { return text.clone() }
+    "${text[0..head]}$mark${text[tail..text.len()]}"
+}
+
+/// A value with every long text in it shortened.
+priv fn with_short_texts(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str(t) => .Str(ends_of(t, ARGUMENT_EDGE)),
+        .List { items } => omp.core.list(copied(items).map({ x => with_short_texts(x) })),
+        .Object { .. } => {
+            let o = omp.core.Obj.new()
+            for key in keys_of(v) { o.put(key, with_short_texts(omp.core.at(v, key) ?? .Null)) }
+            omp.core.Obj.done(move o)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// A pattern. Without the flag `s` a match ends with its line.
+struct Pattern { regex: omp.files.LineRegex, whole: bool }
+
+fn Pattern.compile(pattern: str, flags: (bool, bool)) -> Pattern fails { Fault } {
+    let (any_case, whole) = flags
+    match (try omp.files.LineRegex.compile(if whole { "(?s)$pattern" } else { pattern.clone() }, any_case)) {
+        .Ok(regex) => Pattern { regex: move regex, whole }
+        .Err(e) => fail Fault { message: e.message.clone() }
+    }
+}
+
+/// Start and end of the first match.
+fn Pattern.find(p: Pattern, text: str) -> Option<(u64, u64)> {
+    if p.whole { return p.regex.find(text, 0) }
+    let from: u64 = 0
+    for line in text.split("\n") {
+        if p.regex.find(line, 0) is .Some((a, z)) { return .Some((from + a, from + z)) }
+        from += line.len() + 1
+    }
+    .None
+}
+
+/// The first text inside a value that has a match, and where.
+fn Pattern.find_in(p: Pattern, v: std.json.Value) -> Option<(str, u64, u64)> {
+    match v {
+        .Str(t) => match p.find(t) { .Some((a, z)) => .Some((t.clone(), a, z)), .None => .None },
+        .List { items } => first_in(p, copied(items)),
+        .Object { values, .. } => first_in(p, copied(values)),
+        _ => .None,
+    }
+}
+
+priv fn first_in(p: Pattern, all: Vec<std.json.Value>) -> Option<(str, u64, u64)> {
+    for x in all { if p.find_in(x) is .Some(found) { return .Some(found.clone()) } }
+    .None
+}
+
+/// The surroundings of a match on one line, `…` where they are cut.
+priv fn around(text: str, from: u64, to: u64) -> str {
+    let (a, z) = (back_from(text, from, AROUND), on_from(text, to, AROUND))
+    let body = std.text.join(text[a..z].split_whitespace(), " ")
+    "${if a > 0 { "…" } else { "" }}$body${if z < text.len() { "…" } else { "" }}"
+}
+
+test "long texts keep their ends" {
+    let text = "${std.text.repeat("ä", 600)}${std.text.repeat("b", 600)}"
+    assert ends_of(text, 500) == "${std.text.repeat("ä", 500)}\n…\n${std.text.repeat("b", 500)}"
+    assert ends_of(std.text.repeat("x", 1003), 500).len() == 1003 && ends_of(std.text.repeat("x", 1004), 500).len() == 1005
+    assert around("one\n  two three", 6, 9) == "one two three"
+    assert around("${std.text.repeat("a", 150)}X${std.text.repeat("b", 150)}", 150, 151) == "…${std.text.repeat("a", 100)}X${std.text.repeat("b", 100)}…"
+}
