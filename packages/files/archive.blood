@@ -1,0 +1,310 @@
+/// What an archive holds, whatever its kind: an index of members, links followed, and the bytes of one member at a time.
+/// Upstream: `packages/utils/src/ar/`. One file reads each family: `archive_zip`, `archive_tar` (with what packs a tar), `archive_ar` (ar, deb), `archive_asar`.
+namespace omp.files
+
+const MEMBERS_AT_MOST: u64 = 1000000
+const IN_MEMORY: u64 = 268435456
+const INDEX_BYTES: u64 = 67108864
+const MEMBER_BYTES: u64 = 67108864
+const ARCHIVE_PATH_BYTES: u64 = 4096
+const LINK_STEPS: u64 = 40
+
+/// Kinds by ending. The longest ending wins.
+const ARCHIVE_ENDINGS: [(str, str); 44] = [
+    ("tar.bz2", "tar.bz2"), ("tar.zst", "tar.zst"), ("tar.gz", "tar.gz"), ("tar.xz", "tar.xz"), ("tar.z", "tar.Z"), ("nupkg", "zip")
+    ("vsix", "zip"), ("tbz2", "tar.bz2"), ("tzst", "tar.zst"), ("asar", "asar"), ("cpio", "cpio"), ("lzma", "lzma"), ("zip", "zip"), ("jar", "zip"), ("war", "zip")
+    ("ear", "zip"), ("apk", "zip"), ("whl", "zip"), ("ipa", "zip"), ("xpi", "zip"), ("cbz", "zip"), ("tar", "tar"), ("tgz", "tar.gz"), ("tbz", "tar.bz2")
+    ("txz", "tar.xz"), ("rar", "rar"), ("cbr", "rar"), ("iso", "iso"), ("cab", "cab"), ("rpm", "rpm"), ("lib", "ar"), ("deb", "deb"), ("lzh", "lzh"), ("lha", "lzh")
+    ("arj", "arj"), ("bz2", "bz2"), ("zst", "zst"), ("7z", "7z"), ("ar", "ar"), ("gz", "gz"), ("xz", "xz"), ("a", "ar"), ("z", "Z"), ("", "")
+]
+
+/// Where bytes lie: in a file, or already unpacked.
+pub struct Source { pub path: str = "", pub kept: Vec<u8> = [], pub size: u64 }
+
+pub enum MemberData {
+    /// A folder.
+    Nothing,
+    /// As they are, from `at` in source number `source`.
+    Plain { source: u64, at: u64 },
+    /// One member of a zip file, its local header at `at`.
+    Zipped { at: u64, packed: u64, method: u16, crc: u32 },
+    /// Another member. `follow`: also when nothing tells that it is a folder.
+    Link { target: str, follow: bool },
+    /// A tar file with holes, which is not read.
+    Sparse,
+    /// A file beside the archive.
+    Beside { path: str },
+}
+
+pub struct Member {
+    pub path: str
+    pub folder: bool = false
+    pub size: u64 = 0
+    pub data: MemberData = .Nothing
+    /// SHA-256 as hex, when the archive names it.
+    pub sha256: str = ""
+}
+
+pub struct Archive {
+    pub kind: str
+    pub sources: Vec<Source> = []
+    pub members: Vec<Member> = []
+    priv at: Map<str, u64> = Map.new()
+}
+
+/// A row of a folder in an archive.
+pub struct ArchiveRow { pub name: str, pub folder: bool, pub size: u64 }
+
+/// The kind an ending names.
+pub fn archive_kind(path: str) -> Option<str> {
+    let low = path.lower()
+    for (ending, kind) in ARCHIVE_ENDINGS { if !ending.is_empty() && low.ends_with(".$ending") { return .Some(kind.clone()) } }
+    .None
+}
+
+/// Every split of `x.zip:dir/file` behind an ending of an archive; the longest path first.
+pub fn archive_paths(text: str) -> Vec<(str, str)> {
+    let low = text.lower()
+    let out: Vec<(str, str)> = []
+    if low.len() != text.len() { return out }
+    for i in 0..low.len() {
+        if low.byte(i) != '.' { continue }
+        for (ending, _) in ARCHIVE_ENDINGS {
+            let end = i + 1 + ending.len()
+            if ending.is_empty() || !low[i + 1..low.len()].starts_with(ending) || (end < low.len() && low.byte(end) != ':') { continue }
+            if !out.any({ p => p.0.len() == end }) { out.push((text[0..end].clone(), without_colons(text[end..text.len()].clone().replace("\\", "/")))) }
+            break
+        }
+    }
+    out.sort_by({ a, b => b.0.len().cmp(a.0.len()) })
+    out
+}
+
+pub fn Source.read(s: Source, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { ToolFault } {
+    if at + len > s.size { fail fault("Invalid archive: truncated data") }
+    if s.path.is_empty() { return s.kept[at..at + len].to_vec() }
+    let fd = match (try std.sys.Fs.open(s.path, .Read)) { .Ok(f) => f, .Err(e) => return fail fault(os_words(e.kind, "open", s.path)) }
+    let out = std.bytes.Bytes.new()
+    let done = try std.sys.Fs.read_at(fd, at, len, mut out)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail fault(os_words(e.kind, "read", s.path)) }
+    if out.len() != len { fail fault("Invalid archive: truncated data") }
+    out.view_of().to_vec()
+}
+
+/// Everything of a source, when it is not too much.
+pub fn Source.all(s: Source) -> Vec<u8> needs { std.sys.Fs } fails { ToolFault } {
+    in_memory(s.size)?
+    s.read(0, s.size)?
+}
+
+pub fn in_memory(size: u64) fails { ToolFault } {
+    if size > IN_MEMORY { fail fault("Archive is too large to read in memory (${format_bytes(size)} > ${format_bytes(IN_MEMORY)} limit)") }
+}
+
+pub fn index_size(size: u64, what: str) fails { ToolFault } {
+    if size > INDEX_BYTES { fail fault("Archive $what is too large (${format_bytes(size)} > ${format_bytes(INDEX_BYTES)} limit)") }
+}
+
+pub fn path_size(size: u64, field: str) fails { ToolFault } { if size > ARCHIVE_PATH_BYTES { fail fault("Archive $field exceeds $ARCHIVE_PATH_BYTES bytes") } }
+
+/// The parts of a path without empty ones and dots. `.None` when it leaves the archive.
+pub fn inner_path(text: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for p in text.replace("\\", "/").split("/") {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." { return .None }
+        parts.push(p.clone())
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// Where a link beside the member `from` leads. `.None` when that is outside.
+pub fn link_target(from: str, to: str) -> Option<str> {
+    if to.starts_with("/") { return .None }
+    let parts = from.split("/")
+    parts.truncate(parts.len() - 1)
+    for p in to.split("/") {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            if parts.is_empty() { return .None }
+            parts.truncate(parts.len() - 1)
+        } else { parts.push(p.clone()) }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// A path cut for an error.
+pub fn short_path(path: str) -> str {
+    if path.len() <= 256 { return path.clone() }
+    let end: u64 = 253
+    while end > 0 && (path.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    "${path[0..end]}..."
+}
+
+/// Adds a member. A later file replaces an earlier member of the same path, a folder never replaces a file.
+pub fn Archive.add(mut a: Archive, move m: Member) fails { ToolFault } {
+    if (try a.at.get(m.path)) is .Ok(i) {
+        if m.folder && !a.members[i].folder { return }
+        if a.members[i].folder && !m.folder || !m.folder { a.members[i] = move m }
+        return
+    }
+    if a.members.len() >= MEMBERS_AT_MOST { fail fault("Archive has too many entries (> $MEMBERS_AT_MOST limit)") }
+    a.at.insert(m.path.clone(), a.members.len())
+    a.members.push(move m)
+}
+
+/// Adds the folders that the archive only names in the paths of its members.
+pub fn Archive.add_folders(mut a: Archive) fails { ToolFault } {
+    for i in 0..a.members.len() {
+        let path = a.members[i].path.clone()
+        for at in 1..path.len() { if path.byte(at) == '/' && a.find(path[0..at]) is .None { a.add(Member { path: path[0..at].clone(), folder: true })? } }
+    }
+}
+
+pub fn Archive.find(a: Archive, path: str) -> Option<u64> { (try a.at.get(path)).ok() }
+
+/// The path after every link on the way is followed.
+pub fn Archive.follow(a: Archive, path: str) -> str fails { ToolFault } {
+    let now = path.clone()
+    for _ in 0..LINK_STEPS + 1 {
+        let next: Option<str> = .None
+        let end = now.len()
+        while end > 0 && next is .None {
+            if a.find(now[0..end]) is .Some(i) && a.members[i].data is .Link { target, follow } && (a.members[i].folder || follow) {
+                let rest = if end < now.len() { now[end + 1..now.len()].clone() } else { "" }
+                next = .Some(if rest.is_empty() { target.clone() } else { if target.is_empty() { rest } else { "$target/$rest" } })
+            }
+            end = std.bytes.rfind_byte(now[0..end], '/') ?? 0
+        }
+        now = next ?? return now
+    }
+    fail fault("Archive path '$path' crosses a cyclic symlink")
+}
+
+/// Whether a path names a folder (`true`) or a file (`false`). `.None` when there is nothing.
+pub fn Archive.kind_of(a: Archive, path: str) -> Option<bool> fails { ToolFault } {
+    let wanted = inner_path(path) ?? return .None
+    if wanted.is_empty() { return .Some(true) }
+    let real = a.follow(wanted)?
+    if real.is_empty() { return .Some(true) }
+    match a.find(real) { .Some(i) => .Some(a.members[i].folder), .None => .None }
+}
+
+/// The rows of a folder by name, without regard to case.
+pub fn Archive.rows(a: Archive, path: str) -> Vec<ArchiveRow> fails { ToolFault } {
+    let folder = a.follow(inner_path(path) ?? return fail fault("Archive path cannot contain '..'"))?
+    let prefix = if folder.is_empty() { "" } else { "$folder/" }
+    let rows: Vec<(str, ArchiveRow)> = []
+    let seen: Map<str, bool> = Map.new()
+    for m in a.members {
+        if !m.path.starts_with(prefix) || m.path.len() == prefix.len() { continue }
+        let end = std.bytes.find_byte(m.path, prefix.len(), m.path.len(), '/')
+        let name = m.path[prefix.len()..end].clone()
+        if seen.contains(name) { continue }
+        seen.insert(name.clone(), true)
+        let real = a.follow("$prefix$name")?
+        let found = a.find(real)
+        let is_folder = real.is_empty() || end < m.path.len() || (found is .Some(i) && a.members[i].folder)
+        rows.push((sort_key(name), ArchiveRow { name, folder: is_folder, size: if is_folder { 0 } else { match found { .Some(i) => a.members[i].size, .None => m.size } } }))
+    }
+    rows.sort_by({ x, y => std.text.cmp(x.0, y.0) })
+    let out: Vec<ArchiveRow> = []
+    for (_, r) in rows { out.push(r.clone()) }
+    out
+}
+
+/// A text that orders names as `localeCompare` does: signs, then digits, then letters.
+priv fn sort_key(name: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(name.lower()) {
+        let at = std.bytes.find_byte(SIGN_ORDER, 0, SIGN_ORDER.len(), b)
+        out.push(if at < SIGN_ORDER.len() { at.to_u8() + 1 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+const SIGN_ORDER: str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+
+/// The bytes of the file at `path`.
+pub fn Archive.file(a: Archive, path: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolFault } {
+    let wanted = inner_path(path) ?? ""
+    if wanted.is_empty() { fail fault("Archive file path is required") }
+    let real = a.follow(wanted)?
+    if real.is_empty() { fail fault("Archive path '$wanted' is a directory") }
+    let i = a.find(real) ?? return fail fault("Archive file '$wanted' not found")
+    if a.members[i].folder { fail fault("Archive path '$wanted' is a directory") }
+    a.bytes_of(i, wanted)?
+}
+
+pub fn Archive.bytes_of(a: Archive, i: u64, shown: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolFault } {
+    let m = a.members[i].clone()
+    let name = short_path(shown)
+    member_size(m.size, shown)?
+    let out = match m.data {
+        .Nothing => fail fault("Archive file '$shown' has no readable storage"),
+        .Link { target, .. } => fail fault("Archive symlink '$name' cannot be materialized from target '${short_path(target)}'"),
+        .Sparse => fail fault("Archive member '$name' is a sparse file and cannot be read"),
+        .Plain { source, at } => match (try a.sources[source].read(at, m.size)) { .Ok(b) => b, .Err(_) => fail fault(if a.kind == "asar" { "ASAR member '$name' is truncated" } else { "Archive member '$name' is truncated" }) },
+        .Zipped { at, packed, method, crc } => zip_member(a.sources[0], at, packed, method, crc, m.size, shown)?,
+        .Beside { path } => beside_member(path, m.size, name)?,
+    }
+    if !m.sha256.is_empty() && std.enc.hex_32(std.crypto.sha256(out)) != m.sha256 { fail fault("ASAR member '$name' failed SHA256 integrity verification") }
+    out
+}
+
+pub fn member_size(size: u64, path: str) fails { ToolFault } {
+    if size > MEMBER_BYTES { fail fault("Archive member '${short_path(path)}' is too large to extract in memory (${format_bytes(size)} > ${format_bytes(MEMBER_BYTES)} limit)") }
+}
+
+/// Opens the archive at `path`; `kind` when its name does not tell.
+pub fn open_archive(path: str, kind: Option<str>) -> Archive needs { std.sys.Fs } fails { ToolFault } {
+    let kind = kind ?? archive_kind(path) ?? return fail fault("Unsupported archive format: $path")
+    let size = match (try info_at(path)) { .Ok(i) => i.len, .Err(e) => return fail fault(os_words(e.kind, "open", path)) }
+    let source = Source { path: path.clone(), size }
+    match kind {
+        "zip" => read_zip(move source)?,
+        "tar" => read_tar(move source, "tar")?,
+        "asar" => read_asar(move source)?,
+        "ar" => read_ar(move source)?,
+        "deb" => read_deb(move source)?,
+        _ => {
+            let plain = Source { kept: unpacked(source, kind)?, size: 0 }
+            plain.size = plain.kept.len()
+            if looks_like_tar(plain.kept) { return read_tar(move plain, kind)? }
+            let a = Archive { kind: kind.clone(), sources: [move plain] }
+            a.add(Member { path: unpacked_name(path), size: a.sources[0].size, data: .Plain { source: 0, at: 0 } })?
+            a
+        },
+    }
+}
+
+/// Unpacks a stream: gz, zst or xz, also around a tar.
+pub fn unpacked(s: Source, kind: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolFault } {
+    let codec = if kind.starts_with("tar.") { kind[4..kind.len()].clone() } else { kind.clone() }
+    if !["gz", "zst", "xz"].any({ k => k == codec }) { fail fault("not ported yet: $kind archives") }
+    let packed = s.all()?
+    let got: Option<Vec<u8>> = match codec {
+        "gz" => { let r: Option<Vec<u8>> = try std.compress.gzip.decompress(packed, IN_MEMORY); r },
+        "zst" => { let r: Option<Vec<u8>> = try std.compress.zstd.decompress(packed, IN_MEMORY); r },
+        _ => { let r: Option<Vec<u8>> = try xz.decompress(packed, IN_MEMORY); r },
+    }
+    got ?? return fail fault("Invalid $codec data, or more than ${format_bytes(IN_MEMORY)} of it")
+}
+
+/// The name of the one file in `notes.txt.gz`.
+priv fn unpacked_name(path: str) -> str {
+    let base = std.path.file_name(path) ?? "data"
+    let low = base.lower()
+    for (ending, _) in ARCHIVE_ENDINGS { if !ending.is_empty() && low.len() > ending.len() + 1 && low.ends_with(".$ending") { return base[0..base.len() - ending.len() - 1].clone() } }
+    base
+}
+
+/// The kind that the first bytes name.
+pub fn sniffed_kind(head: [u8]) -> Option<str> {
+    if starts_with_bytes(head, "PK\x03\x04") || starts_with_bytes(head, "PK\x05\x06") || starts_with_bytes(head, "PK\x07\x08") { return .Some("zip") }
+    if starts_with_bytes(head, "!<arch>\n") { return .Some("ar") }
+    .None
+}
+
+priv fn starts_with_bytes(head: [u8], text: str) -> bool { head.len() >= text.len() && std.bytes.eq(head[0..text.len()], text) }

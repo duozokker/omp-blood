@@ -1,0 +1,231 @@
+/// Zip files: read from the list at their end, one member at a time, and written whole.
+/// The index reads like upstream's: one member that cannot be unpacked does not hide the others.
+namespace omp.files
+
+const ZIP_END: u64 = 22
+
+priv fn u16_at(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+pub fn u32_at(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+priv fn u64_at(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+priv struct ZipDirectory { count: u64, size: u64, at: u64, until: u64 }
+
+priv fn zip_fault(why: str) -> ToolFault { fault("Invalid ZIP archive: $why") }
+
+const MANY_VOLUMES: str = "Multi-volume ZIP archives are not supported"
+
+/// Finds the list of members; the numbers of a large file stand in a second end record.
+priv fn zip_directory(s: Source) -> (ZipDirectory, u64) needs { std.sys.Fs } fails { ToolFault } {
+    if s.size < ZIP_END { return fail zip_fault("missing end of central directory") }
+    let len = std.num.min(s.size, ZIP_END + 65535)
+    let tail = s.read(s.size - len, len)?
+    let end: Option<u64> = .None
+    let i = len - ZIP_END + 1
+    while i > 0 && end is .None {
+        i -= 1
+        if u32_at(tail, i) == 0x06054b50 && i + ZIP_END + u16_at(tail, i + 20) == len { end = .Some(i) }
+    }
+    let at = end ?? return fail zip_fault("missing end of central directory")
+    let here = u16_at(tail, at + 8)
+    let d = ZipDirectory { count: u16_at(tail, at + 10), size: u32_at(tail, at + 12), at: u32_at(tail, at + 16), until: s.size - len + at }
+    if u16_at(tail, at + 4) != 0 || u16_at(tail, at + 6) != 0 || (here != 65535 && d.count != 65535 && here != d.count) { fail fault(MANY_VOLUMES) }
+    let large = here == 65535 || d.count == 65535 || d.size == 4294967295 || d.at == 4294967295
+    if at >= 20 && u32_at(tail, at - 20) == 0x07064b50 {
+        if u32_at(tail, at - 16) != 0 || u32_at(tail, at - 4) != 1 { fail fault(MANY_VOLUMES) }
+        let locator = d.until - 20
+        let found = false
+        for from in [u64_at(tail, at - 12), if locator >= 56 { locator - 56 } else { 0 }] {
+            if found || from + 56 > s.size { continue }
+            let r = s.read(from, 56)?
+            let own = u64_at(r, 4)
+            if u32_at(r, 0) != 0x06064b50 || own < 44 || own > s.size || from + 12 + own != locator { continue }
+            if u32_at(r, 16) != 0 || u32_at(r, 20) != 0 || u64_at(r, 24) != u64_at(r, 32) { fail fault(MANY_VOLUMES) }
+            d = ZipDirectory { count: u64_at(r, 32), size: u64_at(r, 40), at: u64_at(r, 48), until: from }
+            found = true
+        }
+        if !found { return fail zip_fault("missing ZIP64 end of central directory") }
+    } else if large { return fail zip_fault("missing ZIP64 central-directory metadata") }
+    if d.count > MEMBERS_AT_MOST { fail fault("Archive has too many entries (> $MEMBERS_AT_MOST limit)") }
+    index_size(d.size, "ZIP central directory")?
+    if d.count > d.size / 46 { return fail zip_fault("truncated central directory") }
+    if d.count == 0 { return (d, 0) }
+    // Bytes in front of the archive, as of a program that unpacks itself, move everything.
+    for from in [d.at, if d.until >= d.size { d.until - d.size } else { d.at }] {
+        if from + 4 > s.size || from + d.size > s.size || u32_at(s.read(from, 4)?, 0) != 0x02014b50 { continue }
+        let shift = if from >= d.at { from - d.at } else { return fail zip_fault("central directory is out of bounds or malformed") }
+        d.at = from
+        return (d, shift)
+    }
+    fail zip_fault("central directory is out of bounds or malformed")
+}
+
+pub fn read_zip(move s: Source) -> Archive needs { std.sys.Fs } fails { ToolFault } {
+    let (d, shift) = zip_directory(s)?
+    let a = Archive { kind: "zip", sources: [s.clone()] }
+    if d.count == 0 { return a }
+    let list = s.read(d.at, d.size)?
+    let links: Vec<Member> = []
+    let all: Vec<Member> = []
+    let at: u64 = 0
+    for _ in 0..d.count {
+        if at + 46 > list.len() { return fail zip_fault("truncated central directory") }
+        if u32_at(list, at) != 0x02014b50 { return fail zip_fault("malformed central directory") }
+        let flags = u16_at(list, at + 8)
+        let method = u16_at(list, at + 10)
+        let names = at + 46
+        let extras = names + u16_at(list, at + 28)
+        let notes = extras + u16_at(list, at + 30)
+        let end = notes + u16_at(list, at + 32)
+        if end > list.len() { return fail zip_fault("truncated central-directory entry") }
+        path_size(extras - names, "member path")?
+        let raw: [u8] = list[names..extras]
+        let extra = zip_extra(list[extras..notes], raw)?
+        let sizes: Vec<u64> = [u32_at(list, at + 24), u32_at(list, at + 20), u32_at(list, at + 42)]
+        let used: u64 = 0
+        for i in 0..3 {
+            if sizes[i] != 4294967295 { continue }
+            let large = extra.0 ?? return fail zip_fault("missing ZIP64 extra field")
+            if used + 8 > large.len() { return fail zip_fault("malformed ZIP64 extra field") }
+            sizes[i] = u64_at(large, used)
+            used += 8
+        }
+        if u16_at(list, at + 34) != 0 && u16_at(list, at + 34) != 65535 { fail fault(MANY_VOLUMES) }
+        let name = extra.1 ?? (if flags & 0x800 != 0 { std.text.from_utf8_lossy(raw) } else { from_windows(raw) })
+        if flags & 0x41 != 0 || method == 99 { fail fault("Encrypted ZIP member '$name' is not supported") }
+        let host = u16_at(list, at + 4) >> 8
+        let outside = u32_at(list, at + 38)
+        let mode = if host == 3 || host == 19 { outside >> 16 } else { 0 }
+        let crc = std.bytes.load_u32_le(list, at + 16)
+        at = end
+        let path = inner_path(name) ?? continue
+        if path.is_empty() { continue }
+        if sizes[2] + shift + 30 > s.size { return fail zip_fault("local header for '$path' exceeds archive size") }
+        let folder = name.ends_with("/") || name.ends_with("\\") || mode & 0xf000 == 0x4000 || outside & 0x10 != 0
+        let data: MemberData = if folder { .Nothing } else { .Zipped { at: sizes[2] + shift, packed: sizes[1], method: method.to_u16(), crc } }
+        let m = Member { path: path.clone(), folder, size: if folder { 0 } else { sizes[0] }, data }
+        if !folder && mode & 0xf000 == 0xa000 {
+            path_size(m.size, "symlink target")?
+            let text = std.text.from_utf8_lossy(zip_member(s, sizes[2] + shift, sizes[1], method.to_u16(), crc, m.size, path)?).replace("\\", "/")
+            let inside: Option<str> = if text.len() > 1 && text.byte(1) == ':' { .None } else { link_target(path, text) }
+            m.size = 0
+            m.data = match inside { .Some(t) => .Link { target: t, follow: true }, .None => .Link { target: text, follow: false } }
+        }
+        a.add(move m)?
+    }
+    a.add_folders()?
+    a
+}
+
+/// The large sizes and the UTF-8 name from the extra fields.
+priv fn zip_extra(b: [u8], raw: [u8]) -> (Option<Vec<u8>>, Option<str>) fails { ToolFault } {
+    let large: Option<Vec<u8>> = .None
+    let name: Option<str> = .None
+    let at: u64 = 0
+    while at < b.len() {
+        if at + 4 > b.len() { return fail zip_fault("truncated extra-field header") }
+        let end = at + 4 + u16_at(b, at + 2)
+        if end > b.len() { return fail zip_fault("malformed extra field") }
+        let data: [u8] = b[at + 4..end]
+        match u16_at(b, at) {
+            1 => large = .Some(data.to_vec()),
+            0x7075 => {
+                if data.len() < 5 { return fail zip_fault("Unicode path extra field is too small") }
+                if data[0] == 1 && std.bytes.load_u32_le(data, 1) == std.hash.crc32(raw) { name = .Some(std.text.from_utf8_lossy(data[5..data.len()])) }
+            },
+            _ => (),
+        }
+        at = end
+    }
+    (move large, name)
+}
+
+/// Text in Windows' western encoding.
+priv fn from_windows(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in raw { let _ = out.push_scalar(if b >= 0x80 && b < 0xa0 { WINDOWS_HIGH[(b - 0x80).to_u64()] } else { b.to_u32() }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What 0x80 to 0x9f mean in Windows' western encoding.
+const WINDOWS_HIGH: [u32; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178
+]
+
+/// Unpacks the member whose local header stands at `at`.
+pub fn zip_member(s: Source, at: u64, packed: u64, method: u16, crc: u32, size: u64, path: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolFault } {
+    member_size(std.num.max(size, packed), path)?
+    if method != 0 && method != 8 {
+        if [12u16, 14u16, 20u16, 93u16, 95u16].any({ m => m == method }) && method != 93 && method != 95 && method != 20 { fail fault("not ported yet: ZIP compression method $method") }
+        if method != 93 && method != 95 && method != 20 { fail fault("Unsupported ZIP compression method $method for '$path'") }
+    }
+    let head = s.read(at, 30)?
+    if u32_at(head, 0) != 0x04034b50 { return fail zip_fault("malformed local header for '$path'") }
+    if u16_at(head, 6) & 0x41 != 0 { fail fault("Encrypted ZIP member '$path' is not supported") }
+    if u16_at(head, 8) != method.to_u64() { return fail zip_fault("local and central compression methods disagree for '$path'") }
+    let from = at + 30 + u16_at(head, 26) + u16_at(head, 28)
+    if from + packed > s.size { return fail zip_fault("data for '$path' exceeds archive size") }
+    if method == 0 && packed != size { return fail zip_fault("size mismatch for '$path' (expected $size, got $packed)") }
+    let data = s.read(from, packed)?
+    let out: Option<Vec<u8>> = match method {
+        0 => .Some(move data),
+        8 => { let r: Option<Vec<u8>> = try std.compress.deflate.inflate_raw(data, std.num.max(size, 1)); r },
+        95 => { let r: Option<Vec<u8>> = try xz.decompress(data, size); r },
+        _ => { let r: Option<Vec<u8>> = try std.compress.zstd.decompress(data, size); r },
+    }
+    let whole = out ?? return fail fault("Failed to decompress ZIP member '$path'")
+    if whole.len() != size { return fail zip_fault("size mismatch for '$path' (expected $size, got ${whole.len()})") }
+    if std.hash.crc32(whole) != crc { return fail zip_fault("CRC mismatch for '$path'") }
+    whole
+}
+
+/// The bytes of a zip file with these files.
+pub fn pack_zip(files: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { ToolFault } {
+    let out = std.bytes.Bytes.new()
+    let list = std.bytes.Bytes.new()
+    for (path, data) in files {
+        if path.len() > 65535 { fail fault("ZIP member path '$path' is too long to write") }
+        let small = std.compress.deflate.deflate(data)
+        let plain = small.len() >= data.len()
+        let size = if plain { data.len() } else { small.len() }
+        if out.len() + size >= 4294967295 { fail fault("ZIP archive is too large to write member offsets safely") }
+        let from = out.len()
+        out.push_u32_le(0x04034b50)
+        list.push_u32_le(0x02014b50)
+        list.push_u16_le(0x0314)
+        for b in 0..2 {
+            // The same fields stand in front of the data and in the list.
+            let put = std.bytes.Bytes.new()
+            put.push_u16_le(20)
+            put.push_u16_le(0x800)
+            put.push_u16_le(if plain { 0 } else { 8 })
+            put.push_u16_le(0)
+            put.push_u16_le(0x21)
+            put.push_u32_le(std.hash.crc32(data))
+            put.push_u32_le(size.to_u32())
+            put.push_u32_le(data.len().to_u32())
+            put.push_u16_le(path.len().to_u16())
+            put.push_u16_le(0)
+            if b == 0 { out.push_bytes(put.view_of()) } else { list.push_bytes(put.view_of()) }
+        }
+        out.push_bytes(path)
+        out.push_bytes(if plain { data.view_of() } else { small.view_of() })
+        list.push_u16_le(0)
+        list.push_u16_le(0)
+        list.push_u16_le(0)
+        list.push_u32_le(0o100644 << 16)
+        list.push_u32_le(from.to_u32())
+        list.push_bytes(path)
+    }
+    if files.len() >= 65535 { fail fault("not ported yet: writing ZIP archives with 65535 or more entries") }
+    let at = out.len()
+    out.push_bytes(list.view_of())
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(files.len().to_u16())
+    out.push_u16_le(files.len().to_u16())
+    out.push_u32_le(list.len().to_u32())
+    out.push_u32_le(at.to_u32())
+    out.push_u16_le(0)
+    out.view_of().to_vec()
+}
