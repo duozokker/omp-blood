@@ -1,0 +1,403 @@
+/// The clerks of a session: they answer what extensions ask (`extension_desk.blood`), tell them how the session stands, and have them
+/// draw what is theirs.
+namespace omp
+
+/// How many questions are worked on at once. A command that waits for one answer may cause events whose handlers ask again.
+priv const CLERKS: u64 = 3
+
+priv fn model_named(c: Chat, text: str) -> Option<omp.core.Model> needs { omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys } {
+    match (try text.split_once("/")) {
+        .Ok(p) => usable_model(p.before, p.after),
+        .Err(_) => {
+            for m in omp.catalog.usable() { if m.id == text { return .Some(m.clone()) } }
+            .None
+        },
+    }
+}
+
+/// The screen as the clerks need it, which may be missing.
+shareable service Glass {
+    fn is_there() -> bool
+    fn acted(what: omp.ui.Act)
+    fn titled(title: str)
+    fn window() -> omp.ui.Window
+    /// Typed commands of extensions.
+    fn take_calls() -> Vec<str>
+    fn take_leave() -> bool
+    fn next_wish() -> Option<omp.ui.Wish>
+    fn tell(news: omp.ui.GuestNews)
+}
+
+layer Glass.Screen(link: omp.ui.Link): Glass needs { terminal.TermWakeSys } {
+    fn is_there() -> bool { true }
+    fn acted(what: omp.ui.Act) { link.acted(what) }
+    fn titled(title: str) { link.titled(title) }
+    fn window() -> omp.ui.Window { link.window() }
+    fn take_calls() -> Vec<str> { link.take_calls() }
+    fn take_leave() -> bool { link.take_leave() }
+    fn next_wish() -> Option<omp.ui.Wish> { link.next_wish() }
+    fn tell(news: omp.ui.GuestNews) { link.tell_guest(news) }
+}
+
+layer Glass.None(): Glass {
+    fn is_there() -> bool { false }
+    fn acted(_what: omp.ui.Act) {}
+    fn titled(_title: str) {}
+    fn window() -> omp.ui.Window { omp.ui.Window {} }
+    fn take_calls() -> Vec<str> { [] }
+    fn take_leave() -> bool { false }
+    fn next_wish() -> Option<omp.ui.Wish> { .None }
+    fn tell(_news: omp.ui.GuestNews) {}
+}
+
+/// `pi.getCommands()`: omp's own, skills, files, and those of extensions.
+priv fn all_commands(c: Chat) -> std.json.Value needs { omp.ext.Host, omp.memory.Desk,
+    omp.mcp.Mcp, omp.config.Secrets, std.sys.Fs, std.sys.Clock, std.sys.Env, omp.core.Tools, omp.core.Session, omp.core.Settings, omp.session.Desk,
+} fails { omp.modes.HostError } {
+    let rows = omp.core.items_at(offered_commands(c)?, "commands")
+    let (own, _) = omp.ext.commands([])
+    for x in own {
+        let o = omp.core.Obj.new()
+        o.text("name", x.name)
+        o.text("description", x.description)
+        o.text("source", if x.source == "extension" { "extension" } else { "custom" })
+        o.text("path", x.path)
+        rows.push(o.done())
+    }
+    omp.core.list(rows)
+}
+
+/// `complete(model, context)`: one request beside the conversation, signed in by omp.
+priv fn complete_for(c: Chat, args: std.json.Value) -> std.json.Value needs { omp.core.Llm, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys } fails { omp.modes.HostError } {
+    let name = omp.core.text_or(args, "model", "")
+    let model = model_named(c, name) ?? fail omp.modes.refused("Model not found: $name")
+    let context = omp.core.at(args, "context") ?? .Null
+    let options = omp.core.at(args, "options") ?? .Null
+    let messages: Vec<omp.core.Message> = []
+    for v in omp.core.items_at(context, "messages") { if omp.core.Message.from_json(v) is .Some(m) { messages.push(m.clone()) } }
+    let system: Vec<str> = []
+    match omp.core.at(context, "systemPrompt") {
+        .Some(.Str(s)) => system.push(s.clone()),
+        .Some(.List { .. }) => for v in omp.core.items_at(context, "systemPrompt") { if v is .Str(s) { system.push(s.clone()) } },
+        _ => {},
+    }
+    let tools: Vec<omp.core.ToolSpec> = []
+    for v in omp.core.items_at(context, "tools") { tools.push(omp.core.ToolSpec { name: omp.core.text_or(v, "name", ""), description: omp.core.text_or(v, "description", ""), parameters: omp.core.at(v, "parameters") ?? .Null }) }
+    let req = omp.core.ModelRequest { model, messages, system, tools, max_tokens: omp.core.uint_at(options, "maxTokens"), no_reasoning: true }
+    if omp.core.at(options, "temperature") is .Some(v) { req.temperature = v.as_f64() }
+    omp.core.Llm.stream(req, { _ => true }).message.to_json()
+}
+
+/// Reads all extensions again. Their folders and settings are looked at anew. Returns what did not load.
+priv fn reread_extensions(c: Chat) -> Vec<omp.ext.LoadError> needs { omp.ext.Host, omp.ext.App, omp.core.Front, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let (wanted, warnings) = extensions_wanted(c.stage)
+    for w in warnings { omp.core.Front.emit(.Notice { level: .Warning, text: w.clone(), source: "extensions" }) }
+    let failed = omp.ext.reload(wanted, extension_facts(c.stage))
+    c.edit({ mut h => h.ready = .None })
+    failed
+}
+
+/// The same for an extension that asks for it: what failed stands in the transcript.
+priv fn reload_extensions(c: Chat) needs { omp.ext.Host, omp.ext.App, omp.core.Front, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    for e in reread_extensions(c) { omp.core.Front.emit(.Notice { level: .Error, text: e.message.clone(), source: e.path.clone() }) }
+}
+
+/// Another session stands on the screen, and every extension hears of it.
+priv fn moved(answer: std.json.Value) -> std.json.Value needs { omp.core.Session, Glass } {
+    Glass.acted(.Replay { messages: omp.core.Session.messages() })
+    answer.clone()
+}
+
+priv fn asked_text(args: std.json.Value, key: str) -> str { omp.core.text_or(args, key, "") }
+
+/// One question of an extension. `line` only ends turns here; nobody listens to it.
+priv fn attend(c: Chat, d: ExtDesk, line: omp.modes.RpcLink, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, what: str, args: std.json.Value) -> std.json.Value needs {
+    omp.ext.App, omp.ext.Host, omp.memory.Desk, Glass,
+    omp.mcp.Mcp, omp.config.Secrets, omp.session.Desk, omp.shell.Shells, omp.tasks.Crew, omp.judge.Desk, omp.auth.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, http.Client,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Threads, std.tasks.Tasks, std.os.Libc, pty.PtySys,
+    omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, omp.config.Config, omp.agent.Purse, omp.agent.Routes,
+} fails { omp.modes.HostError } {
+    match what {
+        "tools" => {
+            let specs = omp.core.Tools.specs(ready_or_refused(c)?.options.context)
+            let all = specs.filter({ t => !is_quiet(t) })
+            all.append_cloned(specs.filter({ t => is_quiet(t) }))
+            omp.core.list(tool_rows(all, all.map({ t => t.name.clone() })))
+        },
+        "commands" => all_commands(c)?,
+        "leave" => {
+            let said = (try omp.ext.ask_event("session_before_shutdown", .Null)).ok() ?? .Null
+            if omp.core.flag_at(said, "cancel") == .Some(true) { Glass.tell(.Stay) } else { Glass.acted(.Quit) }
+            .Null
+        },
+        // A command of an extension that the person typed.
+        "typed" => {
+            d.await_start()
+            remember(c.stage, asked_text(args, "text"))
+            if typed_in(omp.modes.Prompt { text: asked_text(args, "text") }, "interactive", extension_here(c.stage)) is .Some(p) {
+                d.edit({ mut b => b.prompts.push(omp.core.Message.user(p.text, omp.agent.now_ms())) })
+            }
+            .Null
+        },
+        "models" => omp.core.list([m.raw.clone() for m in omp.catalog.usable()]),
+        "model" => match model_named(c, asked_text(args, "spec")) { .Some(m) => m.raw.clone(), .None => .Null },
+        "setModel" => match model_named(c, asked_text(args, "model")) {
+            .Some(m) => {
+                put_model(c, m, "default")
+                .Bool(true)
+            },
+            .None => .Bool(false),
+        },
+        "setActiveTools" => {
+            let names: Vec<str> = []
+            for v in omp.core.items_at(args, "names") { if v is .Str(s) { names.push(s.clone()) } }
+            c.edit({ mut h => h.chosen = .Some(names.clone()) })
+            d.edit({ mut b => b.is_stale = true })
+            .Null
+        },
+        "setThinkingLevel" => {
+            if omp.catalog.Level.parse(asked_text(args, "level")) is .Some(l) { put_level(c, l) }
+            .Null
+        },
+        "apiKey" => {
+            let m = model_named(c, asked_text(args, "model")) ?? return .Null
+            match (try omp.auth.credential_for(m.provider, omp.core.Session.id(), m.id)) { .Ok(.Some(k)) => .Str(k.token.expose().to_owned()), .Ok(.None) => .Null, .Err(e) => fail omp.modes.refused(e.message) }
+        },
+        "complete" => complete_for(c, args)?,
+        "invokeTool" => {
+            let r = ready_or_refused(c)?
+            let id = "$NATIVE${d.edit({ mut b => b.ids += 1; b.ids })}"
+            omp.core.Tools.call(omp.core.ToolCall { id, name: asked_text(args, "name"), arguments: omp.core.at(args, "params") ?? .Null }, r.options.context).to_json()
+        },
+        "setSessionName" => {
+            let done = answer_call(c, line, log, "set_session_name", args)?
+            Glass.titled(omp.session.Desk.card().title)
+            done
+        },
+        "newSession" => moved(answer_call(c, line, log, "new_session", args)?),
+        "switchSession" => moved(answer_call(c, line, log, "switch_session", one_field("sessionPath", .Str(asked_text(args, "path"))))?),
+        "branch" => moved(answer_call(c, line, log, "branch", args)?),
+        "navigateTree" => {
+            let o = omp.core.Obj.new()
+            omp.core.each_field(args) { k, v => o.put(if k == "targetId" { "entryId" } else { k.clone() }, v.clone()) }
+            moved(answer_call(c, line, log, "navigate_tree", o.done())?)
+        },
+        "compact" => compact_now(c, line, "", omp.core.text_or(args, "instructions", asked_text(args, "customInstructions")))?,
+        "reload" => {
+            reload_extensions(c)
+            .Null
+        },
+        "shutdown" => {
+            // What runs still comes to its end.
+            while d.edit({ mut b => b.busy && !b.is_over }) { std.sys.Clock.sleep(std.time.millis(20)) }
+            if Glass.is_there() { Glass.acted(.Quit) } else { d.missing("shutdown without a terminal") }
+            .Null
+        },
+        _ => fail omp.modes.refused("not ported yet: $what for extensions"),
+    }
+}
+
+/// The id of a call that an extension passes on to the built-in tool whose name it took.
+const NATIVE: str = "native:"
+
+/// A tool that is there for a moment of its own. Extensions see it, but not as one that is switched on.
+priv fn is_quiet(t: omp.core.ToolSpec) -> bool { t.hidden || is_unlisted(t.name) || t.name == omp.extras.qa.TOOL }
+
+/// What the contexts of extensions show about this moment.
+priv fn facts_now(c: Chat, d: ExtDesk, usage: std.json.Value) -> std.json.Value needs { Glass } {
+    let seat = c.room.seat()
+    let m = seat.model ?? c.stage.model.clone()
+    let (busy, waits) = d.edit({ mut b => (b.busy, !b.steering.is_empty() || !b.follow_up.is_empty()) })
+    let o = omp.core.Obj.new()
+    o.flag("idle", !busy)
+    o.flag("pendingMessages", waits)
+    o.put("model", m.raw.clone())
+    o.text("thinkingLevel", level_now(m, seat.level))
+    if c.edit({ mut h => h.ready.clone() }) is .Some(r) {
+        let active = if r.options.tools == ["none"] { Vec<str>.new() } else { r.options.tools.clone() }
+        active.append_cloned(r.options.mounted)
+        active.retain({ name => !is_unlisted(name) && name != omp.extras.qa.TOOL })
+        o.list("activeTools", omp.core.texts(active))
+        o.list("systemPrompt", omp.core.texts(r.options.system))
+        o.text("cwd", r.stage.launch.cwd)
+    }
+    if !(usage is .Null) { o.put("contextUsage", usage.clone()) }
+    if Glass.is_there() {
+        let w = Glass.window()
+        o.uint("columns", w.cols)
+        o.uint("rows", w.rows)
+        o.flag("toolsExpanded", w.unfolded)
+        let t = omp.core.Obj.new()
+        t.text("name", c.theme.name)
+        t.text("depth", match c.theme.depth { .True => "truecolor", .C256 => "256", .C16 => "16" })
+        o.put("theme", t.done())
+    }
+    o.done()
+}
+
+/// Tells extensions how the session stands, when that changed.
+priv fn tell_facts(c: Chat, d: ExtDesk, told: str, usage: std.json.Value) -> str needs { omp.ext.Host, Glass } {
+    let facts = facts_now(c, d, usage)
+    let text = facts.encode()
+    if text != told { omp.ext.know(facts) }
+    text
+}
+
+priv fn tools_of_extensions() -> Vec<str> needs { omp.ext.Host } { omp.ext.host_tools().map({ t => t.spec.name.clone() }) }
+
+/// Who draws what, for the screen.
+priv fn guests_now() -> omp.ui.Guests needs { omp.ext.Host } {
+    let g = omp.ui.Guests {}
+    for t in omp.ext.host_tools() {
+        if t.draws_call || t.draws_result { g.tools.push(t.spec.name.clone()) }
+        if t.spec.label != t.spec.name { g.labels.push((t.spec.name.clone(), t.spec.label.clone())) }
+    }
+    let (messages, thoughts) = omp.ext.drawn_kinds()
+    g.messages = messages.clone()
+    g.thoughts = thoughts
+    let (commands, _) = omp.ext.commands(omp.ui.screens.reserved_names())
+    for own in [true, false] { for x in commands {
+        if (x.source == "extension") != own { continue }
+        if own { g.commands.push(x.name.clone()) }
+        g.offers.push(omp.ui.Slash {
+            name: x.name.clone(), about: if own { x.description.clone() } else { "${x.description} (${x.source})" }
+            icon: if own { "extension" } else if x.path.starts_with("mcp:") { "mcp" } else { "prompt" }
+        })
+    } }
+    g.holds_door = omp.ext.listens("session_before_shutdown")
+    g
+}
+
+/// Has extensions draw what the transcript wants of them.
+priv fn paint(d: ExtDesk) needs { omp.ext.Host, omp.ext.App, omp.core.Front, omp.core.Session, std.sys.Clock, Glass } {
+    if !Glass.is_there() { return }
+    while !d.edit({ mut b => b.is_over }) {
+        let .Some(w) = Glass.next_wish() else {
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
+        let rows: Option<Vec<str>> = match w.what {
+            .Tool { name, args, result, is_partial } => {
+                let o = omp.core.Obj.new()
+                o.flag("expanded", w.expanded)
+                o.flag("isPartial", is_partial)
+                let options = o.done()
+                let draws_call = false
+                let draws_result = false
+                for t in omp.ext.host_tools() { if t.spec.name == name {
+                    draws_call = t.draws_call
+                    draws_result = t.draws_result
+                } }
+                let call: Option<Vec<str>> = if draws_call { omp.ext.draw_call(name, args, w.width, options) } else { .None }
+                let after: Option<Vec<str>> = match result { .Some(r) if draws_result => omp.ext.draw_result(name, args, r, w.width, options), _ => .None }
+                if call is .None && after is .None { .None } else {
+                    let all = (call ?? []).clone()
+                    all.append_cloned(after ?? [])
+                    .Some(all)
+                }
+            },
+            .Message { message } => omp.ext.draw_message(message, w.expanded, w.width),
+            .Thought { text, index, thinking } => {
+                let rows = omp.ext.draw_thinking(text, index, thinking, w.width)
+                if rows.is_empty() { .None } else { .Some(rows) }
+            },
+        }
+        Glass.tell(.Painted { stamp: w.stamp.clone(), rows })
+    }
+}
+
+/// How often a clerk looks around when nobody asks.
+priv const CLERK_MS: i64 = 5
+
+/// Works until the session is over. The first clerk also keeps the extensions and the screen informed.
+priv fn clerk(c: Chat, d: ExtDesk, line: omp.modes.RpcLink, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, is_first: bool) needs { omp.config.Config,
+    omp.ext.App, omp.ext.Host, omp.memory.Desk, Glass,
+    omp.mcp.Mcp, omp.config.Secrets, omp.session.Desk, omp.shell.Shells, omp.tasks.Crew, omp.judge.Desk, omp.auth.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, http.Client,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Threads, std.tasks.Tasks, std.os.Libc, pty.PtySys,
+    omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, omp.agent.Purse, omp.agent.Routes,
+} {
+    provide { std.sys.Env.Fixed(env_of(c.own)) } {
+        let told = ""
+        let usage: std.json.Value = .Null
+        let guests = omp.ui.Guests {}
+        let tools = tools_of_extensions()
+        let looks: u64 = 0
+        while !d.edit({ mut b => b.is_over }) {
+            let ask: Option<DeskAsk> = d.edit({ mut b => (try b.asks.remove(0)).ok() })
+            if ask is .Some(a) {
+                let said: Result<std.json.Value, str> = match (try attend(c, d, line, log, a.what, a.args)) { .Ok(v) => .Ok(v.clone()), .Err(e) => .Err(e.message.clone()) }
+                d.edit({ mut b => b.answers.push((a.id, said.clone())) })
+                continue
+            }
+            if is_first {
+                if Glass.take_leave() { let _ = d.put("leave", .Null) }
+                let calls = Glass.take_calls()
+                for text in calls { let _ = d.put("typed", one_field("text", .Str(text.clone()))) }
+                if looks % 20 == 0 {
+                    let offered = tools_of_extensions()
+                    if offered != tools {
+                        tools = offered
+                        c.edit({ mut h => h.ready = .None })
+                        d.edit({ mut b => b.is_stale = true })
+                    }
+                }
+                let stale = d.edit({ mut b => std.mem.replace(mut b.is_stale, false) })
+                if stale { if (try c.ready()) is .Ok(r) { usage = usage_now(r) } }
+                if stale || looks % 20 == 0 { told = tell_facts(c, d, told, usage) }
+                if looks % 20 == 0 && Glass.is_there() {
+                    let now = guests_now()
+                    if now != guests { Glass.tell(.Who { guests: now.clone() }) }
+                    guests = now
+                }
+                looks += 1
+            }
+            std.sys.Clock.sleep(std.time.millis(CLERK_MS))
+        }
+    }
+}
+
+/// Tells extensions that the session has begun and attends to them until `ExtDesk.close`. It is a task beside the session.
+priv fn attend_extensions(c: Chat, d: ExtDesk, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>) needs {
+    omp.ext.App, omp.ext.Host, omp.memory.Desk, Glass,
+    omp.mcp.Mcp, omp.config.Secrets, omp.session.Desk, omp.shell.Shells, omp.tasks.Crew, omp.judge.Desk, omp.auth.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, http.Client,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Threads, std.tasks.Tasks, std.os.Libc, pty.PtySys,
+    omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, omp.config.Config, omp.agent.Purse, omp.agent.Routes,
+} {
+    provide { std.sys.Env.Fixed(env_of(c.own)) } { late_extensions(c.stage) }
+    if !omp.ext.is_running() {
+        d.edit({ mut b => b.has_begun = true })
+        return
+    }
+    let line = omp.modes.RpcLink.new()
+    defer { omp.modes.RpcLink.release(move line) }
+    d.edit({ mut b => b.has_clerk = true })
+    scope {
+        let painter = fork { paint(d) }
+        let opener = fork {
+            omp.ext.start()
+            let _ = tell_facts(c, d, "", .Null)
+            let _ = try omp.ext.ask_event("session_start", .Null)
+            // The first request is to offer what came since the session was opened.
+            c.edit({ mut h => h.ready = .None })
+            d.edit({ mut b => b.has_begun = true })
+        }
+        let clerks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..CLERKS { clerks.push_linear(fork { clerk(c, d, line, log, i == 0) }) }
+        for k in move clerks { std.tasks.Task.join_ok(move k) }
+        opener.cancel()
+        painter.join_ok()
+    }
+}
+
+/// Ends the work of the clerks.
+fn ExtDesk.close(d: ExtDesk) {
+    d.edit({ mut b =>
+        b.is_over = true
+        b.has_clerk = false
+    })
+}
+
+/// Waits until the extensions know that the session has begun.
+fn ExtDesk.await_start(d: ExtDesk) needs { omp.core.Front, std.sys.Clock } {
+    while !d.edit({ mut b => b.has_begun || b.is_over }) && !omp.core.Front.stopped() { std.sys.Clock.sleep(std.time.millis(2)) }
+}
