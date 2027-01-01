@@ -345,6 +345,7 @@ const RULES = {
 /** Folds a handler's answer into what earlier ones said; `done` ends the round. */
 function fold(type, prior, answer) {
 	if (type.startsWith("session_before_")) return { result: answer, done: Boolean(answer.cancel) };
+	if (type === "cache_warming_decision") return { result: answer.action === undefined ? prior : { action: answer.action } };
 	if (type === "session.compacting") {
 		const context = prior?.context || answer.context ? [...(prior?.context ?? []), ...(answer.context ?? [])] : undefined;
 		const preserveData = prior?.preserveData || answer.preserveData ? { ...prior?.preserveData, ...answer.preserveData } : undefined;
