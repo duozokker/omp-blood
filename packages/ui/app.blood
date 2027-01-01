@@ -51,6 +51,12 @@ struct Work {
     upkeep: str = ""
     tokens: u64 = 0
     kind: Kind = .Prompt
+    /// The message the model answers now, until its first word. Escape gives it back.
+    unanswered: Option<Queued> = .None
+    /// It was given back: what its turn still tells is of no interest.
+    withdrawn: bool = false
+    /// The turn has made the person's message part of the conversation.
+    taken: bool = false
     /// How the model's last answer ended.
     stop: Option<omp.core.StopReason> = .None
 }
@@ -61,6 +67,7 @@ pub struct App {
     facts: Facts = Facts {}
     log: Transcript = Transcript {}
     composer: omp.tui.Composer
+    word: WordGhost = WordGhost {}
     /// The list under the composer shows files behind an `@`.
     mentions: bool = false
     /// The pictures behind the composer's chips.
@@ -72,9 +79,13 @@ pub struct App {
     work: Work = Work {}
     dialogs: Vec<Dialog> = []
     overlay: bool = false
+    /// The roles a key steps through, and until when they are shown.
+    track: Option<(omp.tui.Line, i64)> = .None
     /// The error that ended the last turn, above the composer until the next one.
     pinned: str = ""
     failed: bool = false
+    /// The last turn ended in the middle of its tools.
+    halted: bool = false
     /// A message that is on screen already; the agent reports it once more.
     expected: Option<str> = .None
     todo: std.json.Value = .Null
@@ -86,6 +97,8 @@ pub struct App {
     editor: str = ""
     /// It is about to open: the page makes room.
     leaving: bool = false
+    /// A file to edit in place of the draft: its path, and its name for the person.
+    edits: Option<(str, str)> = .None
     /// Why the provider had to be asked again for the answer that is coming.
     retried: Vec<str> = []
     /// Goes to the terminal with the next frame.
@@ -95,6 +108,10 @@ pub struct App {
     /// The clipboard is being read: what is typed meanwhile waits in `held`, so that it lands behind it.
     clipping: bool = false
     held: Vec<omp.tui.Input> = []
+    /// The size of the last frame, and of a cell in pixels.
+    window: omp.tui.Window = omp.tui.Window { cols: 80, rows: 24 }
+    cell_width: u64 = 9
+    cell_height: u64 = 18
     /// The theme and the name the accent was found for.
     tinted: str = ""
 }
@@ -106,8 +123,12 @@ pub fn App.new(job: Job, tip: str, now: i64) -> App {
     a.log.replay(job.messages)
     for m in job.messages { if m.role == .ToolResult && m.tool == "todo" && !m.is_error { a.plan_from(m.details) } }
     a.todo_done()
+    for m in job.messages { if m.role == .Assistant { a.halted = a.log.ends_in_tools(.Some(m.stop)) } }
     a
 }
+
+/// How long the row of roles stays.
+priv const TRACK_MS: i64 = 4000
 
 /// Two presses within this time belong together.
 priv const TWICE_MS: i64 = 500
@@ -117,7 +138,17 @@ priv const TWICE_MS: i64 = 500
 /// Takes a message. `Same` when nothing on screen changed.
 fn App.on(mut a: App, link: Link, move m: Msg, now: i64) -> omp.tui.Step needs { Screens, std.sys.Fs } {
     match move m {
-        .Event { event } => a.event(event, now)
+        .Event { event } => {
+            if a.work.withdrawn { return .Same }
+            a.event(event, now)
+            let act: Act = match event {
+                .ToolEnd { call, result } if omp.core.did_run("propose", call.name, result.is_error, result.details) => Screens.start("app.plan.review", "")
+                .Other { kind, .. } if kind == "goal_updated" => Screens.start("app.mode", "")
+                .Notice { source, .. } if source == "prewalk" => Screens.start("app.mode", "")
+                _ => .Unknown
+            }
+            if !(act is .Unknown | .Done) { return a.act(link, act, now) }
+        }
         .Facts { facts } => {
             // Who shares the session is told by `.Shared` alone.
             let new = Facts { collab: a.facts.collab.clone(), ..facts.clone() }
@@ -133,16 +164,33 @@ fn App.on(mut a: App, link: Link, move m: Msg, now: i64) -> omp.tui.Step needs {
         }
         .Withdrawn { id } => a.dialogs = [d.clone() for d in a.dialogs if d.id != id]
         .Began { order } => {
-            a.work = Work { on: true, since: now, asked: now, kind: order.kind }
+            // Nobody waited for a turn that no words of the person began.
+            let unasked = order.kind is .Retry | .Wake || (order.kind == .Prompt && order.hidden)
+            a.work = Work { on: !order.hidden || order.kind != .Screen, since: now, asked: if unasked { 0 } else { now }, kind: order.kind, withdrawn: order.kind == .Withdraw }
+            if order.kind == .Prompt && !order.hidden && order.from == "" { a.work.unanswered = .Some(Queued { text: order.text.clone(), images: order.images.clone() }) }
             a.pinned = ""
             a.failed = false
+            a.halted = false
             a.composer.predictions.clear()
         }
         .Ended { why } => {
             if a.notice_at_end(why) is .Some(n) { let _ = link.errands.send(.Notice { notice: n.clone() }) }
+            a.halted = a.log.ends_in_tools(a.work.stop)
+            a.log.usage(if a.work.asked == 0 { 0 } else { std.num.max(now - a.work.asked, 0).to_u64() }, a.work.tokens)
             a.log.seal()
+            if why != "" && a.work.kind is .Shell | .Python { a.log.run({ mut r => r.over = true }) }
+            // A message that could not be sent goes back in front of what was typed since.
+            if why != "" && !a.work.taken && a.work.unanswered is .Some(q) {
+                if a.expected is .Some(_) { a.log.withdraw() }
+                a.give_back(q)
+                a.log.note("error", "Error: $why")
+                a.work = Work {}
+                a.dialogs.retain({ d => d.then != "" })
+                a.expected = .None
+                return .Draw
+            }
             a.work = Work {}
-            a.dialogs.clear()
+            a.dialogs.retain({ d => d.then != "" })
             a.expected = .None
             a.todo_done()
             if why != "" { a.fail(why) }
@@ -156,10 +204,19 @@ fn App.on(mut a: App, link: Link, move m: Msg, now: i64) -> omp.tui.Step needs {
         // Guesses that come too late are about another moment.
         .Guessed { texts } => if !a.work.on { a.composer.predictions = texts.clone() }
         .Pictured { id, path, result } => return a.pictured(link, id, path, result, now)
+        .Word { ask, start, rest } => return a.show_word(ask, start, rest)
         .Clipped { what } => return a.clipped(link, what, now)
         .Shared { label } => { a.facts.collab = label.clone() }
         .Ring { text } => { a.ring = "${a.ring}$text" }
         .Printed { text } => a.log.run({ mut r => r.output.push(text) })
+        .Nudge { what } => {
+            let act = Screens.start(what, if a.composer.field.text.trim() == "" { "" } else { "draft" })
+            return if act is .Unknown { .Same } else { a.act(link, act, now) }
+        }
+        .Moded { mode } => {
+            if a.facts.mode == mode { return .Same }
+            a.facts.mode = mode.clone()
+        }
     }
     .Draw
 }
@@ -192,6 +249,7 @@ priv fn App.event(mut a: App, e: omp.core.Event, now: i64) {
         .MessageUpdate { partial, event } => {
             if event is .Retry { reason, .. } { a.retried.push(reason.clone()) }
             a.log.message(partial, now, false)
+            if !partial.calls().is_empty() || partial.content.any({ b => match b { .Text { text, .. } | .Thinking { text, .. } => text.trim() != "", _ => false } }) { a.work.unanswered = .None }
             let title = headline_of(partial)
             if title != "" { a.work.label = title.clone() }
         }
@@ -199,7 +257,7 @@ priv fn App.event(mut a: App, e: omp.core.Event, now: i64) {
         .ToolStart { call } => {
             a.log.tool_start(call, now)
             let intent = carried(call, "intent")
-            if intent != "" { a.work.label = intent.clone() }
+            if intent != "" { a.work.label = intent_label(intent) }
         }
         .ToolUpdate { call, partial } => a.log.tool_update(call.id, partial)
         .ToolEnd { call, result } => {
@@ -210,6 +268,7 @@ priv fn App.event(mut a: App, e: omp.core.Event, now: i64) {
             // Upstream names every source; the ones of the port are not known there.
             let text = if source == "collab" { "$source: $words" } else { words.clone() }
             match level {
+                .Info if source == "prewalk" => a.log.progress(source, "$source: $text")
             .Info => a.log.status(text)
             .Warning => a.log.note("warning", "Warning: $text")
             .Error => a.log.note("error", "Error: $text")
@@ -232,6 +291,7 @@ priv fn headline_of(m: omp.core.Message) -> str {
 }
 
 priv fn App.message(mut a: App, m: omp.core.Message, now: i64) {
+    a.work.taken = true
     match m.role {
         .User => {
             let known = if a.expected is .Some(text) { m.text().starts_with(text) } else { false }
@@ -239,9 +299,11 @@ priv fn App.message(mut a: App, m: omp.core.Message, now: i64) {
             a.work.tokens = 0
             a.work.asked = now
             if known { return }
+            a.work.unanswered = .Some(Queued { text: m.text(), images: m.content.filter({ b => b is .Image { .. } }) })
             a.log.add(.User { text: m.text(), images: images_in(m) })
         }
         .Assistant => {
+            a.work.unanswered = .None
             a.log.message(m, now, true)
             a.work.stop = .Some(m.stop)
             a.facts.tokens = .Some(m.usage.input + m.usage.output + m.usage.cache_read + m.usage.cache_write)
@@ -253,14 +315,22 @@ priv fn App.message(mut a: App, m: omp.core.Message, now: i64) {
             a.log.request_note(m, a.retried)
             a.retried.clear()
             if m.stop == .Stop && m.calls().is_empty() {
-                a.log.usage(std.num.max(now - a.work.asked, 0).to_u64(), a.work.tokens)
+                a.log.usage(if a.work.asked == 0 { 0 } else { std.num.max(now - a.work.asked, 0).to_u64() }, a.work.tokens)
                 a.work.tokens = 0
                 a.work.asked = now
             }
         }
         .ToolResult => {}
         .BashExecution | .PythonExecution => a.log.run({ mut r => r.finish(m) })
-        _ => a.log.other(m)
+        _ => {
+            a.log.other(m)
+            // A skill is a message of the person too, and goes back as it was typed.
+            if omp.core.text_at(m.to_json(), "customType") == .Some("skill-prompt") {
+                a.work.tokens = 0
+                a.work.asked = now
+                a.work.unanswered = .Some(Queued { text: omp.core.text_or(m.details ?? .Null, "prompt", ""), images: m.content.filter({ b => b is .Image { .. } }) })
+            }
+        }
     }
 }
 
@@ -308,6 +378,10 @@ priv fn App.other(mut a: App, kind: str, data: std.json.Value, now: i64) {
 
 /// Takes a key, a paste or a word of the terminal.
 fn App.hear(mut a: App, link: Link, input: omp.tui.Input, now: i64) -> omp.tui.Step needs { Screens, std.sys.Fs } {
+    if input is .Cell { width, height } {
+        a.cell_width = width
+        a.cell_height = height
+    }
     if a.holds(link, input) { return .Draw }
     if a.overlay {
         let act = Screens.hear(input, a.look.keys)
@@ -322,6 +396,11 @@ fn App.hear(mut a: App, link: Link, input: omp.tui.Input, now: i64) -> omp.tui.S
             match a.dialogs[0].hear(input, a.look.keys, now) {
                 .Stays => return .Draw
                 .Answered { answer } => {
+                    let then = a.dialogs[0].then.clone()
+                    if then != "" {
+                        let _ = try a.dialogs.remove(0)
+                        return if answer is .None { .Draw } else { a.act(link, Screens.start(then, word_of(answer)), now) }
+                    }
                     a.answer(link, answer)
                     return .Draw
                 }
@@ -381,6 +460,9 @@ priv fn App.hear_form(mut a: App, link: Link, input: omp.tui.Input) -> Option<om
     }
 }
 
+/// An answer as a command hears it.
+priv fn word_of(answer: Answer) -> str { match answer { .Index { index } => "$index", .Yes => "yes", .Text { text } => text.clone(), _ => "" } }
+
 /// Answers the question on screen.
 priv fn App.answer(mut a: App, link: Link, answer: Answer) {
     link.answer(a.dialogs[0].id, answer)
@@ -390,7 +472,8 @@ priv fn App.answer(mut a: App, link: Link, answer: Answer) {
 /// Offers what the draft may go on with.
 fn App.follow(mut a: App) needs { Screens, std.sys.Fs } {
     let .Some(ask) = a.composer.take_ask() else { return }
-    if a.stale {
+    // The list tells the state of things, so it is made anew whenever it opens.
+    if a.stale || (ask.text.trim_start().starts_with("/") && a.composer.popup is .None) {
         a.commands = Screens.commands()
         a.stale = false
     }
@@ -418,6 +501,7 @@ priv fn App.edit(mut a: App, link: Link, k: omp.tui.Key, now: i64) -> Option<omp
         .Nothing => .None
         .Changed => {
             a.follow()
+            a.follow_word(link)
             .Some(.Draw)
         }
         .Send(sent) => .Some(a.submit(link, sent, pasted, false, now))
@@ -435,14 +519,12 @@ priv fn App.key(mut a: App, link: Link, k: omp.tui.Key, now: i64) -> omp.tui.Ste
     let keys = a.look.keys.clone()
     let empty = a.composer.field.is_empty()
     if keys.hits(k, "app.clear") && a.composer.field.selection() is .None {
-        if !empty {
-            a.composer.clear(!keeps_secret(a.composer.field.text))
-            a.clear_at = 0
-            return .Draw
-        }
-        if a.clear_at > 0 && now - a.clear_at <= TWICE_MS { return .Quit { code: 0 } }
+        // The second of two quick ones leaves, whatever was typed in between.
+        if a.clear_at > 0 && now - a.clear_at < TWICE_MS { return .Quit { code: 0 } }
         a.clear_at = now
-        return .Same
+        if empty { return .Same }
+        a.composer.clear(!keeps_secret(a.composer.field.text))
+        return .Draw
     }
     let listed = a.composer.popup is .Some(_)
     if listed { if a.edit(link, k, now) is .Some(step) { return step } }
@@ -451,7 +533,6 @@ priv fn App.key(mut a: App, link: Link, k: omp.tui.Key, now: i64) -> omp.tui.Ste
     if keys.hits(k, "app.message.followUp") { return a.enter(link, true, now) }
     if keys.hits(k, "app.message.dequeue") { return a.dequeue(link) }
     if a.shortcut(link, k, now) is .Some(step) { return step }
-    if keys.hits(k, "tui.editor.cursorUp") && empty && link.has_queue() { return a.dequeue(link) }
     if listed { return .Same }
     a.edit(link, k, now) ?? .Same
 }
@@ -462,6 +543,7 @@ priv fn App.escape(mut a: App, link: Link, now: i64) -> omp.tui.Step needs { Scr
         if link.host_is_busy() { if read_only { a.log.status("This collab link is read-only") } else { link.tell_host(.Stop) } }
         return .Draw
     }
+    let own = Screens.start("app.escape", "")
     if link.is_busy() {
         link.stop(true)
         // What waited for the turn goes back to whoever wrote it, before what is typed now.
@@ -469,9 +551,19 @@ priv fn App.escape(mut a: App, link: Link, now: i64) -> omp.tui.Step needs { Scr
             let waiting = link.withdraw()
             for i in 0..waiting.len() { a.give_back(waiting[waiting.len() - 1 - i]) }
         }
+        // Nothing came back yet: the message itself goes back too, instead of leaving an empty answer.
+        if a.work.unanswered is .Some(q) && !a.work.withdrawn {
+            a.give_back(q)
+            a.log.withdraw()
+            a.expected = .None
+            a.work.withdrawn = true
+            a.work.on = false
+            link.order(Order { kind: .Withdraw, text: "" })
+        }
         a.escape_at = 0
         return .Draw
     }
+    if !(own is .Unknown) { return a.act(link, own, now) }
     if a.pinned != "" {
         a.unpin()
         return .Draw
@@ -569,13 +661,18 @@ priv fn App.shortcut(mut a: App, link: Link, k: omp.tui.Key, now: i64) -> Option
         a.log.status("Thinking blocks: ${if a.look.thinking { "visible" } else { "hidden" }}")
         return .Some(.Draw)
     }
+    if keys.hits(k, "app.suspend") {
+        a.log.status("Not ported yet: suspend")
+        return .Some(.Draw)
+    }
     if keys.hits(k, "app.display.reset") {
         a.log.redraw()
         return .Some(.Draw)
     }
     if keys.hits(k, "app.retry") {
-        if link.is_busy() || !a.failed { a.log.status("Nothing to retry") } else {
-            a.pinned = ""
+        if link.restart() { return .Some(.Draw) }
+        if link.is_busy() || !(a.failed || a.halted) { a.log.status("Nothing to retry") } else {
+            a.unpin()
             link.order(Order { kind: .Retry, text: "" })
         }
         return .Some(.Draw)
@@ -591,7 +688,7 @@ priv fn App.shortcut(mut a: App, link: Link, k: omp.tui.Key, now: i64) -> Option
     for action in [
         "app.thinking.cycle", "app.model.cycleForward", "app.model.cycleBackward", "app.model.select", "app.model.selectTemporary"
         "app.plan.toggle", "app.session.new", "app.session.tree", "app.session.fork", "app.session.resume", "app.agents.hub", "app.history.search"
-        "app.clipboard.copyLine", "app.clipboard.copyPrompt", "app.live.toggle", "app.stt.toggle"
+        "app.clipboard.copyLine", "app.clipboard.copyPrompt", "app.local.open", "app.live.toggle", "app.stt.toggle"
     ] {
         if keys.hits(k, action) {
             let act = Screens.start(action, "")
@@ -615,6 +712,7 @@ fn App.submit(mut a: App, link: Link, sent: omp.tui.Sent, pasted: bool, follow_u
         }
         return .Same
     }
+    a.word.sent = true
     // Words typed under an approval are a no to it.
     if !a.dialogs.is_empty() && !a.holds_form() { a.answer(link, allowed(.Deny)) }
     let (kind, hidden, body) = if pasted { (Kind.Prompt, false, text.clone()) } else { mode_of(text) }
@@ -635,7 +733,13 @@ fn App.submit(mut a: App, link: Link, sent: omp.tui.Sent, pasted: bool, follow_u
         link.order(Order { kind, text: body.clone(), hidden })
         return .Draw
     }
+    if (text.starts_with("->") || text.starts_with("=>")) && !pasted { text = "/queue ${omp.tui.from(text, 2).trim()}" }
     if text.starts_with("?") && !pasted && text.len() > 1 { text = "/btw ${omp.tui.from(text, 1).trim()}" }
+    if text.starts_with("/") && !pasted && follow_up && a.work.upkeep != "" {
+        // What goes out after a summary goes out in its order, commands too.
+        link.queue(Queued { text: text.clone(), images, command: true }, true)
+        return .Draw
+    }
     if text.starts_with("/") && !pasted {
         let cut = std.text.skip_bytes(text, 1, { b: u8 => b != ' ' && b != '\n' && b != '\t' })
         let act = Screens.start(omp.tui.part(text, 1, cut), omp.tui.from(text, cut).trim())
@@ -651,12 +755,14 @@ fn App.submit(mut a: App, link: Link, sent: omp.tui.Sent, pasted: bool, follow_u
     text = opened
     // Words skip the questions that stand over them.
     if a.holds_form() { a.answer(link, .None) }
+    if !link.is_busy() { let _ = Screens.start("app.sent", text) }
     a.send(link, Order { text: text.clone(), images }, follow_up)
     .Draw
 }
 
-/// Hands words to the model: now, into the running turn, or behind it.
+/// Hands words to the model: now, into the running turn, or behind it. What is no word of the person waits for the end of the turn.
 fn App.send(mut a: App, link: Link, order: Order, follow_up: bool) {
+    if order.note != "" { a.log.status(order.note) }
     if link.visits() is .Some(read_only) {
         // The words come back from the host, with the name of who wrote them.
         if order.text.starts_with("/") { a.log.status("${omp.tui.part(order.text, 0, omp.tui.seek(order.text, " ") ?? order.text.len())} is host-only during a collab session") } else if read_only {
@@ -665,12 +771,14 @@ fn App.send(mut a: App, link: Link, order: Order, follow_up: bool) {
         } else { link.tell_host(.Prompt { text: order.text.clone(), images: order.images.clone() }) }
         return
     }
-    if link.is_busy() {
+    if link.is_busy() && order.kind == .Prompt && !order.hidden {
         link.queue(Queued { text: order.text.clone(), images: order.images.clone() }, follow_up)
         return
     }
     a.unpin()
-    if order.kind == .Prompt {
+    // A skill comes back with what it holds, so its card waits for that.
+    let calls_skill = if skill_in(order.text) is .Some((name, _, _)) { a.commands.any({ c => c.name == "skill:$name" }) } else { false }
+    if order.kind == .Prompt && !order.hidden && !calls_skill {
         a.log.add(.User { text: order.text.clone(), images: order.images.len() })
         a.expected = .Some(order.text.clone())
     }
@@ -686,14 +794,34 @@ priv fn App.act(mut a: App, link: Link, act: Act, now: i64) -> omp.tui.Step need
         .Warn { text } => a.log.note("warning", "Warning: $text")
         .Fail { text } => a.log.note("error", "Error: $text")
         .Show { lines } => a.log.add(.Rows { lines: lines.clone() })
-        .Tell { lines } => a.log.tell(lines)
+        .Told { lines } => a.log.tell(lines)
         .Code { lines, url, rows } => {
             a.log.add(.Said { lines: lines.clone() })
             a.log.add(.Code { url: url.clone(), rows: rows.clone() })
         }
+        .Track { line } => a.track = .Some((line.clone(), now + TRACK_MS))
+        .Tell { text } => a.told(text)
+        .Framed { text } => a.framed(text)
+        .Inspect { what, env } => a.inspect(link, what, env, now)
         .Open => { a.overlay = true }
         .Work { what } => link.order(Order { kind: .Screen, text: what.clone() })
+        .Instead { what } => {
+            link.stop(false)
+            link.order(Order { kind: .Screen, text: what.clone(), hidden: true })
+        }
+        .Ask { question, then } => a.dialogs.push(Dialog { then: then.clone(), ..Dialog.new(0, question, now) })
         .Send { order } => a.send(link, order, false)
+        .Queue { texts, told } => {
+            let waiting = if link.is_busy() { texts.len() } else { texts.len() - 1 }
+            for t in texts { a.send(link, Order { text: t.clone() }, true) }
+            if told && waiting > 0 {
+                a.log.status(if waiting < texts.len() { "Sent first message; queued $waiting for later yields" } else if waiting == 1 { "Queued message for when the agent yields" } else { "Queued $waiting messages for when the agent yields" })
+            }
+        }
+        .Back { text, why } => {
+            a.composer.set_draft(text)
+            a.log.note("warning", "Warning: $why")
+        }
         .Draft { text } => {
             a.composer.set_draft(text)
         }
@@ -716,6 +844,11 @@ priv fn App.act(mut a: App, link: Link, act: Act, now: i64) -> omp.tui.Step need
             a.log.replay(messages)
         }
         .Reload => a.stale = true
+        .Edit { path, name } => {
+            a.edits = .Some((path.clone(), name.clone()))
+            a.leaving = true
+            return .Leave
+        }
         .Quit => return .Quit { code: 0 }
     }
     // The command may have changed the model, the level or the session.

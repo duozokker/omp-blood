@@ -24,11 +24,14 @@ pub struct Options {
     pub temperature: Option<f64> = .None
     pub top_p: Option<f64> = .None
     pub max_tokens: Option<u64> = .None
-    pub service_tier: Option<str> = .None
+    /// Service tiers by family of models; a request takes the one of its model.
+    pub tiers: omp.llm.Tiers = omp.llm.Tiers {}
     pub cache: str = "short"
     pub tool_choice: omp.core.ToolChoice = .Auto
     /// A tool the first request must call.
     pub force_tool: Option<str> = .None
+    /// The first request must call some tool.
+    pub must_call: bool = false
     /// Names of the tools on offer; empty means all that are neither hidden nor discoverable.
     pub tools: Vec<str> = []
     /// Asks the model for the reason of each call (`tools.intentTracing`).
@@ -40,10 +43,9 @@ pub struct Options {
     pub max_turns: Option<u64> = .None
     /// Unix milliseconds (`--max-time`).
     pub deadline_ms: Option<i64> = .None
-    /// The program ends with this run, so nothing is compacted behind the last answer.
+    /// The program ends with this run (`-p`, `--mode json`), so open todos start no further turn.
     pub single: bool = false
-    /// Nobody sees text before the run ends (`-p`), so an answer that broke off may be asked again whole.
-    pub buffered: bool = false
+    pub sink: Sink = .Committed
     /// No answer is an answer: an advisor that has nothing to say is not asked again.
     pub silence: bool = false
     /// Stream rules, from `omp.prompt.load_rules(..).stream`.
@@ -52,8 +54,25 @@ pub struct Options {
     pub home: str = ""
 }
 
+/// Where the words of an answer go while they stream. It decides what an answer that broke off may do.
 @derive(Copy, Eq, Show)
-pub enum End { Done, Aborted, Failed, OutOfTurns, Deadline }
+pub enum Sink {
+    /// Somebody reads and keeps them, so the model goes on where it stopped.
+    Committed,
+    /// Nobody sees them before the run ends (`-p`, a sub-agent): the whole answer is asked again.
+    Buffered,
+    /// The reader drops an attempt that failed (`--mode json`), so asking again is safe too.
+    Discardable,
+}
+
+@derive(Copy, Eq, Show)
+pub enum End {
+    Done, Aborted, Failed, OutOfTurns,
+    /// The time was up in the middle of a turn, which ended there.
+    Deadline,
+    /// The time was up while the run waited: for another try, or for what it had started.
+    Expired,
+}
 
 pub struct Outcome {
     pub end: End
@@ -117,9 +136,6 @@ priv struct Loop {
     answer_id: str = ""
     repeats: Repeats = Repeats {}
     todos: TodoWatch = TodoWatch {}
-    /// The goal being worked on and until when its time is booked.
-    goal: str = ""
-    goal_at: i64 = 0
     /// What the loop itself has to say before the next request.
     steer: Vec<omp.core.Message> = []
     /// Stream rules, what they said so far, and what the last answer owes them.
@@ -127,6 +143,8 @@ priv struct Loop {
     memory: RuleMemory = RuleMemory {}
     stopped_by: Vec<Match> = []
     stopped_call: str = ""
+    /// A plan was handed in; the person has the word.
+    reviewed: bool = false
     reminders: Vec<(str, Match)> = []
     followers: Vec<Follower> = []
 }
@@ -196,12 +214,12 @@ pub fn run(prompt: Vec<omp.core.Message>, options: Options) -> Outcome
         let ruled = end == .Aborted && !l.stopped_by.is_empty()
         let again = !ruled && recover(mut l, mut r, end)
         if !again && end == .Done { drop_stale(mut l) }
-        let kept = if !again && end == .Done && !l.o.single { maintain(mut l, 0) } else { Upkeep.Fine }
+        let kept = if !again && end == .Done && !l.reviewed { maintain(mut l, 0) } else { Upkeep.Fine }
         if kept == .Shrunk {
             inputs = after_compaction(mut l)
             again = !inputs.is_empty()
         }
-        if !again && kept != .Blocked && end == .Done && r.given_up is .None { again = remind_of_todos(mut l) }
+        if !again && kept != .Blocked && end == .Done && !l.reviewed && r.given_up is .None { again = remind_of_todos(mut l) }
         if end == .Aborted && omp.core.Front.stopped() { pause_goal() }
         added.append_cloned(l.fresh)
         if again || ruled {
@@ -215,7 +233,7 @@ pub fn run(prompt: Vec<omp.core.Message>, options: Options) -> Outcome
         let error: Option<str> = .None
         for m in added { if m.role == .Assistant { error = m.error.clone() } }
         if r.given_up is .Some(why) { error = .Some(why.clone()) }
-        return Outcome { end: if r.given_up is .Some(_) { .Failed } else { end }, messages: added, usage: l.usage, turns: l.turns, error, failure: l.failure.clone() }
+        return Outcome { end: if r.is_expired { .Expired } else if r.given_up is .Some(_) { .Failed } else { end }, messages: added, usage: l.usage, turns: l.turns, error, failure: l.failure.clone() }
     }
 }
 
@@ -231,7 +249,7 @@ priv fn adopt(mut l: Loop) needs { omp.core.Tools, Memo } {
     l.o.effort = w.effort
     l.o.no_reasoning = w.no_reasoning
     l.o.auto_effort = w.auto_effort
-    l.o.service_tier = w.service_tier.clone()
+    l.o.tiers = w.tiers.clone()
     l.chosen = selector_text(selector_of(l.o))
     // Some tools are only there for some models.
     l.specs = offered(l.o)
@@ -288,7 +306,9 @@ priv fn Loop.go(mut l: Loop, prompt: Vec<omp.core.Message>) -> End
             return if answer.stop == .Error { .Failed } else if why == TIME_UP { .Deadline } else { .Aborted }
         }
         let go_on = l.settle(answer)
+        if l.reviewed { return .Done }
         if is_late(l.o) { return .Deadline }
+        if go_on && omp.core.Tools.is_over(l.o.context) { return .Done }
         inputs = if omp.core.Front.stopped() { [] } else { l.steered() }
         if go_on && !omp.core.Front.stopped() { inputs.append_cloned(from(.Own, omp.core.Front.take_asides(false))) }
         inputs.append_cloned(from(.Own, l.steer))
@@ -381,6 +401,7 @@ priv fn Loop.settle(mut l: Loop, answer: omp.core.Message) -> bool
         }
     }
     for r in results { keep(mut l, r) }
+    l.reviewed = l.o.context.reviews && results.any({ r => omp.core.did_run("propose", r.tool, r.is_error, r.details) })
     todo_results(mut l.todos, results)
     if go_on && answer.stop != .Length { remind_of_rules(mut l, results) } else { l.reminders = [] }
     l.end_turn(answer, results)
@@ -389,16 +410,16 @@ priv fn Loop.settle(mut l: Loop, answer: omp.core.Message) -> bool
     go_on
 }
 
-priv fn request_of(l: Loop) -> omp.core.ModelRequest needs { omp.core.Settings } {
+priv fn request_of(l: Loop) -> omp.core.ModelRequest needs { omp.core.Settings, omp.core.Session } {
     let tools: Vec<omp.core.ToolSpec> = []
     for s in l.specs { tools.push(omp.core.ToolSpec { parameters: parameters_shown(s, l.o.intent), ..s.clone() }) }
-    let rows = replayable(for_model(l.rows))
+    let rows = replayable(for_model(in_force(l.rows)))
     if image_note(l.o.model) is .Some(note) { rows = without_images(rows, note) }
     omp.core.ModelRequest {
-        model: l.o.model.clone(), system: l.o.system.clone(), messages: rows, tools, tool_choice: l.o.tool_choice
+        model: l.o.model.clone(), system: l.o.system.clone(), messages: rows, tools, tool_choice: if l.turns == 0 && l.o.must_call { .Required } else { l.o.tool_choice }
         force_tool: if l.turns == 0 { l.o.force_tool.clone() } else { .None }
         effort: l.o.effort, no_reasoning: l.o.no_reasoning, temperature: l.o.temperature, top_p: l.o.top_p, max_tokens: l.o.max_tokens
-        service_tier: l.o.service_tier.clone(), cache: l.o.cache.clone(), session_id: l.o.context.session_id.clone()
+        service_tier: omp.llm.tier_for(l.o.tiers, l.o.model), cache: l.o.cache.clone(), session_id: l.o.context.session_id.clone()
     }
 }
 

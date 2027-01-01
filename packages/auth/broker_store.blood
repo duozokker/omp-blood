@@ -1,0 +1,476 @@
+/// The logins of an auth broker as this machine's `Book`. What renews a login never comes here: the broker renews, this client asks.
+namespace omp.auth
+
+/// Everything a client starts with; `broker_start` brings it.
+pub struct BrokerStart {
+    pub link: BrokerLink
+    pub shot: std.json.Value
+    pub pool: Vec<PoolRule> = []
+    pub cache_path: str = ""
+    /// 0 keeps no snapshot on disk.
+    pub cache_ttl_ms: i64 = 0
+    /// This installation, whose own use is counted under its name.
+    pub install: str = ""
+}
+
+/// How often the logins are looked at while they are in use, and how often in full.
+priv const MIRROR_MS: i64 = 5_000
+priv const WHOLE_MS: i64 = 60_000
+/// A broker that does not answer is not told of blocks for this long.
+priv const DEAF_MS: i64 = 30_000
+priv const FAR_LIMITS_MS: i64 = 15_000
+priv const BURNS_MS: i64 = 10_000
+priv const START_BUDGET_MS: i64 = 30_000
+priv const SHOT_SHAPE: str = "generation:number generatedAt:number serverNowMs:number refresher:object credentials:list"
+
+priv fn warned(text: str, e: AuthError, key: str = "", value: str = "") needs { std.Log } {
+    if key.is_empty() { std.Log.log(.Warn, "", text, [.Str("error", e.message)]) } else { std.Log.log(.Warn, "", text, [.Str(key, value), .Str("error", e.message)]) }
+}
+
+/// Opens the connection: the cached snapshot if there is a young one, else the broker's. `waits` keeps trying for 30 seconds while
+/// the broker cannot be reached, and `notice` hears of it once. A refused token fails at once.
+pub fn broker_start(link: BrokerLink, waits: bool, notice: |str| -> ()) -> BrokerStart
+    needs { http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError }
+{
+    let out = BrokerStart { link: link.clone(), shot: .Null, pool: broker_pool()?, cache_path: broker_cache_path(), cache_ttl_ms: broker_cache_ttl(), install: install_id() }
+    if read_shot(out.cache_path, link, out.cache_ttl_ms) is .Some(v) { out.shot = v; return out }
+    let until = now_ms().to_i64() + START_BUDGET_MS
+    let pause: i64 = 500
+    let is_told = false
+    loop {
+        let e = match move (try ask_broker(link, BrokerCall { method: .Get, path: "/v1/snapshot", shape: SHOT_SHAPE })) {
+            .Ok(a) => { out.shot = a.body.clone(); break },
+            .Err(x) => move x,
+        }
+        let is_passing = e.status == 0 || e.status >= 500 || e.status == 408 || e.status == 429
+        if !waits || !is_passing { fail e }
+        if now_ms().to_i64() + pause >= until { fail AuthError { message: "Auth broker gave no initial snapshot after retrying for 30s: ${e.message}", ..e.clone() } }
+        warned("auth-broker initial snapshot failed; retrying", e, "delayMs", "$pause")
+        if !is_told { notice("Waiting for auth broker at ${link.url} (${e.message}); retrying for up to 30s...") }
+        is_told = true
+        std.sys.Clock.sleep(std.time.millis(pause))
+        pause = std.num.min(pause * 2, 8_000)
+    }
+    if out.cache_ttl_ms > 0 { let _ = write_shot(out.cache_path, link, out.shot) }
+    out
+}
+
+priv fn bound_here() -> Vec<str> { policy_ids().filter({ id => match policy(id) { .Some(p) => p.flag("deviceBound"), .None => false } }) }
+
+priv fn is_here(m: std.sync.Mutex<Mirror>, provider: str) -> bool { m.with { mut x => x.local.contains(provider) } }
+
+/// Brings the mirror up to date when that is due, or now when `is_forced`. `wait_ms` lets the broker hold its answer until
+/// something changes. Nobody waits for a look that somebody else has begun.
+priv fn look_far(m: std.sync.Mutex<Mirror>, s: BrokerStart, is_forced: bool, wait_ms: i64 = 0) -> bool needs { http.Client, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = now_ms().to_i64()
+    let goes = false
+    let tag: Option<i64> = .None
+    m.with { mut x =>
+        let is_due = now - x.looked_at >= MIRROR_MS || x.rows.any({ r => r.due_at > x.looked_at && r.due_at <= now })
+        goes = is_forced || is_due && !x.is_looking && now >= x.quiet_until
+        if goes { x.is_looking = true }
+        if wait_ms > 0 || !is_forced && now - x.whole_at < WHOLE_MS { tag = .Some(x.generation) }
+    }
+    if !goes { return false }
+    let path = if wait_ms > 0 { "/v1/snapshot?wait=$wait_ms" } else { "/v1/snapshot" }
+    let got = try ask_broker(s.link, BrokerCall { method: .Get, path, shape: SHOT_SHAPE, tag, wait_ms: if is_forced { 10_000 } else { 2_000 } })
+    let trouble: Option<AuthError> = .None
+    m.with { mut x =>
+        x.is_looking = false
+        match got {
+            .Ok(a) => {
+                x.looked_at = now_ms().to_i64()
+                x.pause_ms = 500
+                x.quiet_until = 0
+                if a.status != 304 {
+                    x.whole_at = x.looked_at
+                    if (try mirror_take(mut x, a.body, s.pool, x.looked_at)) is .Err(e) { trouble = .Some(e.clone()) } else { x.unsaved = a.body.clone() }
+                }
+            },
+            .Err(e) => {
+                x.quiet_until = now_ms().to_i64() + x.pause_ms
+                x.pause_ms = std.num.min(x.pause_ms * 2, DEAF_MS)
+                trouble = .Some(e.clone())
+            },
+        }
+    }
+    save_mirror(m, s, false)
+    if trouble is .Some(e) { std.Log.log(.Debug, "", "auth-broker background snapshot sync failed", [.Str("error", e.message)]) }
+    trouble is .None
+}
+
+/// Writes the newest snapshot to disk: at most every two seconds, and an unchanged one once a minute.
+priv fn save_mirror(m: std.sync.Mutex<Mirror>, s: BrokerStart, is_last: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if s.cache_ttl_ms <= 0 { return }
+    let now = now_ms().to_i64()
+    let shot: std.json.Value = .Null
+    m.with { mut x =>
+        if x.unsaved is .Null || !is_last && now - x.saved_at < SHOT_PAUSE_MS { return }
+        // The time and the countdowns differ in every snapshot.
+        let rows = omp.core.items_at(x.unsaved, "credentials").map({ e => with_fields(e, [("rotatesInMs", .Null)]).encode() })
+        let text = std.text.join(rows, "\n")
+        if text == x.saved && now - x.saved_at < SHOT_AGAIN_MS { x.unsaved = .Null; return }
+        x.saved = text
+        x.saved_at = now
+        shot = x.unsaved.clone()
+        x.unsaved = .Null
+    }
+    if !(shot is .Null) { let _ = write_shot(s.cache_path, s.link, shot) }
+}
+
+/// Tells the broker something it can miss. A broker that did not answer is left alone for a while.
+priv fn tell_broker(m: std.sync.Mutex<Mirror>, s: BrokerStart, c: BrokerCall, trouble: str, id: i64) -> bool needs { http.Client, std.Log, std.sys.Clock } {
+    let is_deaf = m.with { mut x => now_ms().to_i64() < x.quiet_until && x.pause_ms >= DEAF_MS }
+    if is_deaf { return false }
+    let .Err(e) = try ask_broker(s.link, c) else { return true }
+    if e.status == 0 { m.with { mut x => x.quiet_until = now_ms().to_i64() + DEAF_MS; x.pause_ms = DEAF_MS } }
+    warned(trouble, e, "id", "$id")
+    false
+}
+
+priv fn cause_json(cause: str, expected: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("cause", cause)
+    if !(expected is .Null) { o.text("expectedData", expected.encode()) }
+    omp.core.Obj.done(move o)
+}
+
+/// Takes a login out of use at the broker; with `expected` only if it still is that one.
+priv fn end_far(m: std.sync.Mutex<Mirror>, s: BrokerStart, id: i64, cause: str, expected: std.json.Value) -> bool needs { http.Client, std.Log } {
+    let plain = BrokerCall { method: .Post, path: "/v1/credential/$id/disable", shape: "ok:boolean", body: cause_json(cause, .Null) }
+    let done = if expected is .Null { try ask_broker(s.link, plain) } else {
+        let first = try ask_broker(s.link, BrokerCall { path: "/v1/credential/$id/disable-if-matches", body: cause_json(cause, expected), ..plain.clone() })
+        // A broker older than this route can only do it without looking.
+        if first is .Err(e) && has_no_route(e) { try ask_broker(s.link, plain) } else { move first }
+    }
+    if done is .Err(e) {
+        if e.status != 409 { warned("auth-broker disable failed", e, "id", "$id") }
+        return false
+    }
+    m.with { mut x => mirror_drop(mut x, id) }
+    true
+}
+
+/// Gives a login to the broker and answers its id there, or nothing when the broker keeps it without ever handing it out.
+priv fn save_far(m: std.sync.Mutex<Mirror>, s: BrokerStart, l: Login) -> Option<i64> needs { http.Client, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let stored: Vec<Login> = []
+    for e in omp.core.items_at(upload_login(s.link, l)?, "entries") { stored.push(entry_login(e)?.0.clone()) }
+    let mine = stored.filter({ x => x.kind == l.kind && (if l.kind == .Key { x.key() == l.key() } else { x.access() == l.access() }) })
+    let id = if !mine.is_empty() { mine[0].id } else if !stored.is_empty() { stored[stored.len() - 1].id } else { 0 }
+    if !look_far(m, s, true) { for x in stored { m.with { mut y => mirror_put(mut y, x) } }; return .Some(id) }
+    // The pool may hide it from us; whether it is handed out the whole snapshot tells.
+    let served = match try ask_broker(s.link, BrokerCall { method: .Get, path: "/v1/snapshot", shape: SHOT_SHAPE }) { .Ok(a) => omp.core.items_at(a.body, "credentials").map({ e => ms_at(e, "id") ?? 0 }), .Err(_) => stored.map({ x => x.id }) }
+    if stored.is_empty() || stored.any({ x => served.contains(x.id) }) { .Some(id) } else { .None }
+}
+
+priv fn access_in(l: Option<Login>) -> str { match l { .Some(x) => x.access(), .None => "" } }
+
+/// A new token for a login from the broker. If the login changed here meanwhile, what the broker has now counts: who signed out stays so.
+priv fn renew_far(m: std.sync.Mutex<Mirror>, s: BrokerStart, l: Login, reason: str) -> Login needs { http.Client, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let id = l.id
+    // The broker renews ahead of time, so the next token is most likely there.
+    if reason.is_empty() && l.expires() <= now_ms().to_i64() + 1_000 && look_far(m, s, true, 5_000) {
+        if m.with({ mut x => mirror_login(x, id) }) is .Some(now) && now.access() != l.access() { return now }
+    }
+    let before = m.with { mut x => mirror_login(x, id) }
+    let path = if reason.is_empty() { "/v1/credential/$id/refresh" } else { "/v1/credential/$id/refresh?reason=$reason" }
+    let removed = AuthError { message: "Credential id=$id was removed during refresh", code: "renewal-removed", definitive: .Some(true) }
+    let a = match move (try ask_broker(s.link, BrokerCall { method: .Post, path, shape: "entry:object" })) {
+        .Ok(a) => move a,
+        .Err(e) => {
+            // The broker takes a dead login out of use itself.
+            if e.status > 0 && look_far(m, s, true) && m.with({ mut x => mirror_login(x, id) }) is .None { fail removed }
+            fail AuthError { definitive: .Some(false), ..e.clone() }
+        },
+    }
+    let (next, who) = entry_login(omp.core.at(a.body, "entry") ?? .Null)?
+    if next.kind != .OAuth { fail AuthError.of("Broker returned non-OAuth credential for id=$id") }
+    if !in_pool(s.pool, next, who) { fail AuthError.of("Broker refreshed credential id=$id outside the configured account pool") }
+    let now = m.with { mut x => mirror_login(x, id) }
+    let (had, has) = (access_in(before), access_in(now))
+    if has != had && has != next.access() {
+        let _ = look_far(m, s, true)
+        return m.with({ mut x => mirror_login(x, id) }) ?? fail removed
+    }
+    m.with { mut x => mirror_put(mut x, next) }
+    next.clone()
+}
+
+/// Limits from the broker, which asks each provider once for all its clients. Of every provider for `""`.
+priv fn limits_far(m: std.sync.Mutex<Mirror>, s: BrokerStart, provider: str, asks: bool) -> Vec<std.json.Value> needs { http.Client, std.Log, std.sys.Clock } {
+    let now = now_ms().to_i64()
+    let known = m.with { mut x =>
+        let own = x.limits.get(provider) ?? FarLimits {}
+        let all = x.limits.get("") ?? FarLimits {}
+        if all.at > own.at { FarLimits { at: all.at, reports: all.reports.filter({ r => provider.is_empty() || omp.core.text_or(r, "provider", "") == provider }) } } else { own }
+    }
+    if !asks || now - known.at < FAR_LIMITS_MS { return known.reports }
+    let most = m.with { mut x =>
+        let n: u64 = 1
+        for r in x.rows { n = std.num.max(n, x.rows.filter({ y => y.login.provider == r.login.provider && (provider.is_empty() || provider == y.login.provider) }).len()) }
+        n
+    }
+    let path = if provider.is_empty() { "/v1/usage" } else { "/v1/usage?provider=${encoded(provider)}" }
+    let next = match move (try ask_broker(s.link, BrokerCall { method: .Get, path, shape: "generatedAt:number reports:list", wait_ms: 10_000 * (most + 1) })) {
+        .Ok(a) => omp.core.items_at(a.body, "reports").filter({ r => provider.is_empty() || omp.core.text_or(r, "provider", "") == provider }),
+        .Err(e) => { warned("auth-broker usage fetch failed", e); known.reports.clone() },
+    }
+    m.with { mut x => x.limits.insert(provider.clone(), FarLimits { reports: next.clone(), at: now_ms().to_i64() }) }
+    next
+}
+
+/// Sends what was counted. What did not arrive is sent next time; a broker that has no place for it is not asked again.
+priv fn send_burns(m: std.sync.Mutex<Mirror>, s: BrokerStart, is_last: bool) needs { http.Client, std.Log, std.sys.Clock } {
+    let now = now_ms().to_i64()
+    let lots = m.with { mut x =>
+        if x.burns.is_empty() || !is_last && now - x.burns_at < BURNS_MS { Vec.new<BurnLot>() } else {
+            let all = x.burns.clone()
+            x.burns = []
+            x.burns_at = now
+            all
+        }
+    }
+    for lot in lots {
+        let apps: Vec<str> = []
+        for b in lot.burns { if !apps.contains(b.app) { apps.push(b.app.clone()) } }
+        for app in apps {
+            let mine = lot.burns.filter({ b => b.app == app })
+            let o = omp.core.Obj.new()
+            o.text("installId", lot.client)
+            o.text_opt("hostname", lot.host)
+            if !app.is_empty() { o.text("app", app) }
+            o.list("entries", mine.map({ b =>
+                let x = omp.core.Obj.new()
+                x.int("at", b.at)
+                x.text("provider", b.provider)
+                x.text("model", b.model)
+                burn_counts(mut x, b)
+                omp.core.Obj.done(move x)
+            }))
+            let c = BrokerCall { method: .Post, path: "/v1/usage/observed", shape: "ok:boolean", body: omp.core.Obj.done(move o), is_relayed: lot.client != s.install, wait_ms: if is_last { 1_000 } else { 10_000 } }
+            let .Err(e) = try ask_broker(s.link, c) else { continue }
+            std.Log.log(.Debug, "", "auth-broker observed usage flush failed", [.Str("error", e.message)])
+            m.with { mut x => if e.status == 400 || e.status == 501 || has_no_route(e) { x.takes_burns = false } else { mirror_burns(mut x, lot.client, lot.host, mine) } }
+        }
+    }
+}
+
+priv fn turned(l: Login) -> Login { Login { id: -l.id, ..l.clone() } }
+
+/// The providers whose logins stay here: bound to the device, or once refused by the broker.
+priv fn local_now() -> Vec<str> needs { Book } {
+    let out = Book.kept_here()
+    for id in bound_here() { if !out.contains(id) { out.push(id.clone()) } }
+    out
+}
+
+/// Takes up what another process on this machine keeps here since the last look.
+priv fn meet_peers(m: std.sync.Mutex<Mirror>) -> i64 needs { Book } {
+    let now = Book.revision()
+    if m.with({ mut x => x.local_at }) != now {
+        let local = local_now()
+        m.with { mut x => x.local = local.clone(); x.local_at = now }
+    }
+    now
+}
+
+priv fn first_mirror(s: BrokerStart) -> std.sync.Mutex<Mirror> needs { Book, std.sys.Clock } fails { AuthError } {
+    let x = Mirror { limits: Map.new(), cache: Map.new(), local: local_now(), local_at: Book.revision() }
+    mirror_take(mut x, s.shot, s.pool, now_ms().to_i64())?
+    std.sync.Mutex.new<Mirror>(move x)
+}
+
+/// What was counted and the newest snapshot are not lost with the process.
+priv fn end_mirror(move m: std.sync.Mutex<Mirror>, s: BrokerStart) needs { http.Client, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    send_burns(m, s, true)
+    save_mirror(m, s, true)
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+/// The broker's logins over this machine's own `Book`, which keeps the ones the broker would never hand out. Those have ids below 0.
+pub layer Book.Broker(s: BrokerStart): Book needs { Book, http.Client, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let m: std.sync.Mutex<Mirror> = first_mirror(s)?
+    defer end_mirror(move m, s)
+
+    fn logins(provider: str, is_disabled: bool) -> Vec<Login> {
+        let _ = meet_peers(m)
+        let local = m.with { mut x => x.local.clone() }
+        let here = Book.logins(provider, is_disabled).filter({ l => local.contains(l.provider) }).map({ l => turned(l) })
+        if !provider.is_empty() && local.contains(provider) { return here }
+        let out: Vec<Login> = []
+        if is_disabled {
+            let path = if provider.is_empty() { "/v1/credentials/disabled" } else { "/v1/credentials/disabled?provider=${encoded(provider)}" }
+            match move (try ask_broker(s.link, BrokerCall { method: .Get, path, shape: "disabled:list" })) {
+                .Ok(a) => for d in omp.core.items_at(a.body, "disabled") { out.push(ended_login(d)) },
+                .Err(e) => if e.status != 404 { warned("auth-broker disabled credentials fetch failed", e) },
+            }
+        } else {
+            let _ = look_far(m, s, false)
+            out = m.with { mut x => x.rows.map({ r => r.login.clone() }) }
+        }
+        let far = out.filter({ l => !local.contains(l.provider) && (provider.is_empty() || l.provider == provider) })
+        for l in here { far.push(l.clone()) }
+        far
+    }
+    fn is_sealed(provider: str) -> bool { is_here(m, provider) && Book.is_sealed(provider) }
+    fn save(login: Login) -> i64 fails { AuthError } {
+        if !is_here(m, login.provider) {
+            if save_far(m, s, login)? is .Some(id) { return id }
+            std.Log.log(.Warn, "", "Auth broker does not serve this provider's logins; keeping them in the local agent.db", [.Str("provider", login.provider)])
+            Book.keep_here(login.provider, true)
+            m.with { mut x => x.local.push(login.provider.clone()) }
+        }
+        -Book.save(login)?
+    }
+    fn replace_all(provider: str, logins: Vec<Login>) fails { AuthError } {
+        if is_here(m, provider) { return Book.replace_all(provider, logins)? }
+        for l in m.with({ mut x => x.rows.map({ r => r.login.clone() }) }) { if l.provider == provider { let _ = end_far(m, s, l.id, "replaced by newer credential", .Null) } }
+        for l in logins {
+            if save_far(m, s, l)? is .Some(_) { continue }
+            std.Log.log(.Warn, "", "Auth broker does not serve this provider's logins; keeping them in the local agent.db", [.Str("provider", provider)])
+            Book.keep_here(provider, true)
+            m.with { mut x => x.local.push(provider.clone()) }
+            return Book.replace_all(provider, logins)?
+        }
+    }
+    fn swap(id: i64, expected: std.json.Value, data: std.json.Value, owner: str) -> bool {
+        if id < 0 { return Book.swap(-id, expected, data, owner) }
+        // The broker keeps what it renews; here only the copy changes.
+        m.with { mut x => match mirror_login(x, id) { .Some(l) => { mirror_put(mut x, Login { data: data.clone(), ..l.clone() }); true }, .None => false } }
+    }
+    fn disable(id: i64, cause: str, expected: std.json.Value, owner: str) -> bool {
+        if id > 0 { return end_far(m, s, id, cause, expected) }
+        let provider = ""
+        for l in Book.logins("", false) { if l.id == -id { provider = l.provider.clone() } }
+        if !Book.disable(-id, cause, expected, owner) { return false }
+        // After the last sign-out the next login goes to the broker again.
+        if Book.logins(provider, false).is_empty() && !bound_here().contains(provider) {
+            Book.keep_here(provider, false)
+            m.with { mut x => x.local = x.local.filter({ p => p != provider }) }
+        }
+        true
+    }
+    fn reseal(current: Option<MasterKey>, next: MasterKey, only_looks: bool) -> u64 fails { AuthError } { Book.reseal(current, next, only_looks)? }
+    fn blocks(provider_key: str) -> Vec<Block> {
+        let _ = look_far(m, s, false)
+        let now = now_ms().to_i64()
+        let (local, far) = m.with { mut x =>
+            let all: Vec<Block> = []
+            for r in x.rows { if !x.local.contains(r.login.provider) { for b in r.blocks { if b.until_ms > now && (provider_key.is_empty() || b.provider_key == provider_key) { all.push(b.clone()) } } } }
+            (x.local.clone(), all)
+        }
+        for b in Book.blocks(provider_key) { if local.any({ p => b.provider_key == p || b.provider_key.starts_with("$p:") }) { far.push(Block { login: -b.login, ..b.clone() }) } }
+        far
+    }
+    fn block(b: Block) {
+        if b.login < 0 { return Book.block(Block { login: -b.login, ..b.clone() }) }
+        // The broker has two meters for Codex; its store makes them of `shared` itself, so this does too.
+        let scopes = if b.provider_key == CODEX_KEY && b.scope == "shared" { ["chat", "spark"].to_vec() } else { [b.scope.clone()].to_vec() }
+        for scope in scopes {
+            let one = Block { scope: scope.clone(), ..b.clone() }
+            m.with { mut x => mirror_hold(mut x, one) }
+            let _ = tell_broker(m, s, BrokerCall { method: .Post, path: "/v1/credential/${b.login}/block", shape: "ok:boolean", body: with_fields(block_json(one), [("updatedAtMs", .Null)]) }, "auth-broker credential block propagation failed", b.login)
+        }
+    }
+    fn unblock(login: i64, provider_key: str, scope: str) {
+        if login < 0 { return Book.unblock(-login, provider_key, scope) }
+        let held = m.with { mut x =>
+            let any = x.rows.any({ r => r.login.id == login && r.blocks.any({ b => provider_key.is_empty() || b.provider_key == provider_key && b.scope == scope }) })
+            mirror_free(mut x, login, provider_key, scope)
+            any
+        }
+        if !held { return }
+        let o = omp.core.Obj.new()
+        o.text("providerKey", provider_key)
+        o.text("blockScope", scope)
+        let one = BrokerCall { method: .Delete, path: "/v1/credential/$login/block", shape: "ok:boolean", body: omp.core.Obj.done(move o) }
+        if provider_key.is_empty() { one = BrokerCall { path: "/v1/credential/$login/blocks", body: .Null, ..one.clone() } }
+        if !tell_broker(m, s, one, "auth-broker credential block delete propagation failed", login) { m.with { mut x => x.ended = x.ended.filter({ b => b.login != login }) } }
+    }
+    fn revision() -> i64 { let _ = look_far(m, s, false); meet_peers(m) + m.with({ mut x => x.revision }) }
+    fn lease(id: i64, owner: str, until_ms: i64) -> Lease { if id < 0 { Book.lease(-id, owner, until_ms) } else { .Taken { stalled: false } } }
+    fn release(id: i64, owner: str) { if id < 0 { Book.release(-id, owner) } }
+    fn holder(id: i64) -> str { if id < 0 { Book.holder(-id) } else { "" } }
+    fn cached(key: str, is_stale_ok: bool) -> Option<str> {
+        let now = epoch()
+        m.with { mut x =>
+            let .Some(row) = x.cache.lookup(key) else { return .None }
+            if !is_stale_ok && row.until_s <= now { return .None }
+            x.uses += 1
+            x.cache.insert(key.clone(), CacheRow { value: row.value.clone(), until_s: row.until_s, used: x.uses })
+            .Some(row.value.clone())
+        }
+    }
+    fn cache(key: str, value: str, until_s: i64) { m.with { mut x => mirror_remember(mut x, key, value, until_s) } }
+    fn cached_under(prefix: str) -> Vec<str> {
+        let now = epoch()
+        m.with { mut x =>
+            let out: Vec<str> = []
+            for (k, row) in x.cache.entries() { if k.starts_with(prefix) && row.until_s > now { out.push(k.clone()) } }
+            out
+        }
+    }
+    fn uncache(prefix: str, spared: Vec<str>) {
+        m.with { mut x =>
+            let gone: Vec<str> = []
+            for (k, _) in x.cache.entries() { if k.starts_with(prefix) && !spared.any({ p => k.starts_with(p) }) { gone.push(k.clone()) } }
+            for k in gone { let _ = x.cache.remove(k) }
+        }
+    }
+    fn add_history(entries: Vec<UsageEntry>) { Book.add_history(entries) }
+    fn history(provider: str, since_ms: i64) -> Vec<UsageEntry> {
+        let more = if provider.is_empty() { "" } else { "&provider=${encoded(provider)}" }
+        match move (try ask_broker(s.link, BrokerCall { method: .Get, path: "/v1/usage/history?sinceMs=$since_ms$more", shape: "entries:list" })) {
+            .Ok(a) => omp.core.items_at(a.body, "entries").map({ e => told_entry(e) }),
+            .Err(e) => { warned("auth-broker usage history fetch failed", e); [] },
+        }
+    }
+    fn burn(client: str, host: Option<str>, version: Option<str>, burns: Vec<Burn>) {
+        let now = now_ms().to_i64()
+        m.with { mut x => if x.takes_burns { if x.burns.is_empty() { x.burns_at = now }; mirror_burns(mut x, client, host, burns) } }
+        send_burns(m, s, false)
+    }
+    fn clients(since_ms: i64) -> Vec<ClientUsage> {
+        match move (try ask_broker(s.link, BrokerCall { method: .Get, path: "/v1/usage/clients?sinceMs=$since_ms", shape: "clients:list" })) {
+            .Ok(a) => omp.core.items_at(a.body, "clients").map({ c => told_client(c) }),
+            .Err(e) => { warned("auth-broker client usage fetch failed", e); [] },
+        }
+    }
+    fn memory(edit: |mut Memory| -> ()) { Book.memory({ mut x => edit(mut x) }) }
+    fn keeper() -> str { s.link.url.clone() }
+    fn kept_here() -> Vec<str> { m.with { mut x => x.local.clone() } }
+    fn keep_here(provider: str, is_kept: bool) { Book.keep_here(provider, is_kept) }
+    fn renewed_far(l: Login, reason: str) -> Option<Login> fails { AuthError } { if l.id > 0 { .Some(renew_far(m, s, l, reason)?) } else { .None } }
+    fn far_limits(provider: str, asks: bool) -> Option<Vec<std.json.Value>> {
+        send_burns(m, s, false)
+        if !provider.is_empty() && is_here(m, provider) { .None } else { .Some(limits_far(m, s, provider, asks)) }
+    }
+    fn limits_stale(provider: str) {
+        m.with { mut x => if provider.is_empty() { x.limits = Map.new() } else { let _ = x.limits.remove(provider); let _ = x.limits.remove("") } }
+        let path = if provider.is_empty() { "/v1/usage/stale" } else { "/v1/usage/stale?provider=${encoded(provider)}" }
+        if (try ask_broker(s.link, BrokerCall { method: .Post, path, shape: "ok:boolean" })) is .Err(e) { warned("auth-broker notification of stale usage failed", e) }
+    }
+}
+
+priv fn ended_login(d: std.json.Value) -> Login {
+    Login {
+        id: ms_at(d, "id") ?? 0, provider: omp.core.text_or(d, "provider", ""), kind: if omp.core.text_or(d, "type", "") == "api_key" { .Key } else { .OAuth }
+        data: with_fields(d, ["id", "provider", "type", "cause", "disabledAtMs"].to_vec().map({ k => (k.clone(), std.json.Value.Null) }))
+        disabled: .Some(omp.core.text_or(d, "cause", "disabled")), updated_at: (ms_at(d, "disabledAtMs") ?? 0) / 1000
+    }
+}
+
+priv fn told_entry(e: std.json.Value) -> UsageEntry {
+    UsageEntry {
+        at: ms_at(e, "recordedAt") ?? 0, provider: omp.core.text_or(e, "provider", ""), account: omp.core.text_or(e, "accountKey", "")
+        email: omp.core.text_at(e, "email"), account_id: omp.core.text_at(e, "accountId"), limit: omp.core.text_or(e, "limitId", ""), label: omp.core.text_or(e, "label", "")
+        window: omp.core.text_at(e, "windowLabel"), used: real_at(e, "usedFraction"), status: omp.core.text_at(e, "status"), resets_at: ms_at(e, "resetsAt")
+    }
+}
+
+priv fn told_client(c: std.json.Value) -> ClientUsage {
+    ClientUsage {
+        id: omp.core.text_or(c, "installId", ""), host: omp.core.text_at(c, "hostname"), first_seen: ms_at(c, "firstSeen") ?? 0, last_seen: ms_at(c, "lastSeen") ?? 0
+        burns: omp.core.items_at(c, "providers").map({ b => burn_from(b, omp.core.text_or(b, "app", "")) })
+    }
+}
