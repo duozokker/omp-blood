@@ -1,0 +1,454 @@
+/// One running language server: who waits for which answer, what is open, what it reported. Nothing here waits or needs a service.
+namespace omp.code.lsp
+
+/// Why a request has no answer.
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    Timeout,
+    Cancelled,
+    /// The server answered with an error; `code` is its number.
+    Refused,
+    Other,
+}
+
+pub struct Fault { pub kind: FaultKind = .Other, pub message: str, pub code: i64 = 0, pub data: std.json.Value = .Null }
+
+pub const CONTENT_MODIFIED: i64 = -32801
+pub const SERVER_CANCELLED: i64 = -32802
+pub const METHOD_NOT_FOUND: i64 = -32601
+
+/// What a server reported for one file. `serial` tells one report from another.
+pub struct Report { pub items: Vec<Diagnostic>, pub version: Option<u64> = .None, pub serial: u64 = 0 }
+
+/// A document the server holds open.
+pub struct Doc {
+    pub path: str
+    pub uri: str
+    pub version: u64
+    pub language: str
+    /// Of the text last sent.
+    pub hash: u64
+    /// What the file's entry looked like when its text was last read and found equal to `stamp_hash`.
+    pub stamp: str = ""
+    pub stamp_hash: u64 = 0
+    pub used_at: u64
+    /// When it was opened again after a close of omp's own.
+    pub reopened_at: Option<u64> = .None
+}
+
+pub struct Progress { pub title: str, pub message: str = "", pub percent: Option<u64> = .None }
+
+/// Something a server asks that touches files: whoever waits carries it out without the lock.
+pub struct Ask { pub id: std.json.Value, pub params: std.json.Value }
+
+priv const LOAD_MAX_MS: u64 = 15_000
+/// A load has ended when no progress was reported for this long.
+priv const LOAD_QUIET_MS: u64 = 500
+/// A server that reports no progress at all counts as loaded this long after its first document.
+priv const LOAD_SILENT_MS: u64 = 2_000
+/// Documents nobody used for this long are closed before the next one opens.
+priv const DOC_IDLE_MS: u64 = 300_000
+
+pub linear struct Client {
+    pub id: u64
+    pub key: str
+    pub server: Server
+    pub cwd: str
+    /// The program that runs.
+    pub command: str
+    priv link: omp.code.Link
+    /// The handshake is done.
+    pub is_ready: bool = false
+    pub capabilities: std.json.Value = .Null
+    priv registered: Map<str, str> = Map.new()
+    priv last_id: u64 = 0
+    priv waiting: Vec<u64> = []
+    priv answers: Vec<(u64, Result<std.json.Value, Fault>)> = []
+    pub asks: Vec<Ask> = []
+    /// By path.
+    pub docs: Map<str, Doc> = Map.new()
+    /// The last version of documents omp closed itself.
+    pub closed: Map<str, u64> = Map.new()
+    /// What counts for a file, what was pushed, and what was asked for.
+    pub reports: Map<str, Report> = Map.new()
+    pub pushed: Map<str, Report> = Map.new()
+    pub pulled: Map<str, Report> = Map.new()
+    /// Grows with every report.
+    pub serial: u64 = 0
+    /// It says which version of a document a report is about.
+    pub names_versions: bool = false
+    priv progress: Vec<(str, Progress)> = []
+    priv has_progressed: bool = false
+    priv quiet_since: Option<u64> = .None
+    priv silent_since: Option<u64> = .None
+    priv load_until: u64 = 0
+    pub is_loaded: bool = false
+    /// Checkouts added to the workspace after the start.
+    pub folders: Vec<str> = []
+    priv folder_loads: u64 = 0
+    /// rust-analyzer said that it knows its crates.
+    pub knows_crates: bool = false
+    /// clangd: when a document's build last went busy and idle, on one count.
+    pub builds: Map<str, (u64, u64)> = Map.new()
+    pub build_serial: u64 = 0
+    /// Why nothing will be answered any more.
+    pub ended: Option<str> = .None
+    pub started_at: u64 = 0
+    pub used_at: u64 = 0
+    /// The crate manifests at the start, to see whether a reload needs a new process.
+    pub manifests: str = ""
+}
+
+pub fn Client.of(id: u64, key: str, server: Server, cwd: str, command: str, move link: omp.code.Link, now: u64) -> Client {
+    Client {
+        id, key: key.clone(), server: server.clone(), cwd: cwd.clone(), command: command.clone(), link: move link, started_at: now, used_at: now
+        load_until: now + LOAD_MAX_MS
+    }
+}
+
+/// Ends the process.
+pub fn Client.stop(move c: Client) needs { std.sys.Process } {
+    let Client { link, .. } = move c
+    omp.code.Link.stop(move link)
+}
+
+priv fn message(fields: Vec<(str, std.json.Value)>) -> str {
+    let all: Vec<(str, std.json.Value)> = [("jsonrpc", text("2.0"))]
+    for (k, v) in fields { all.push((k.clone(), v.clone())) }
+    object(all).encode()
+}
+
+priv fn Client.write(mut c: Client, body: str) { c.link.queue(body) }
+
+pub fn Client.notify(mut c: Client, method: str, params: std.json.Value, now: u64) {
+    c.used_at = now
+    c.write(message([("method", text(method)), ("params", params.clone())]))
+}
+
+/// Sends a request and answers its number, or why there is no use in sending it.
+pub fn Client.begin(mut c: Client, method: str, params: std.json.Value, now: u64) -> Result<u64, Fault> {
+    if c.ended is .Some(why) { return .Err(Fault { message: why.clone() }) }
+    c.last_id += 1
+    c.used_at = now
+    c.waiting.push(c.last_id)
+    c.write(message([("id", number(c.last_id)), ("method", text(method)), ("params", params.clone())]))
+    .Ok(c.last_id)
+}
+
+/// The answer to request `id` once it is there.
+pub fn Client.take_answer(mut c: Client, id: u64) -> Option<Result<std.json.Value, Fault>> {
+    for i in 0..c.answers.len() {
+        if c.answers[i].0 == id { return (try c.answers.remove(i)).ok().map({ move a => a.1 }) }
+    }
+    if c.ended is .Some(why) { return .Some(.Err(Fault { message: why.clone() })) }
+    .None
+}
+
+/// Whether somebody waits for an answer.
+pub fn Client.is_busy(c: Client) -> bool { !c.waiting.is_empty() }
+
+/// `exit` has no parameters.
+pub fn Client.farewell(mut c: Client) { c.write(message([("method", text("exit"))])) }
+
+/// Nobody waits for the request any more; the server hears of it.
+pub fn Client.give_up(mut c: Client, id: u64) {
+    c.waiting = c.waiting.filter { x => x != id }
+    c.answers = c.answers.filter { a => a.0 != id }
+    c.write(message([("method", text("$/cancelRequest")), ("params", object([("id", number(id))]))]))
+}
+
+pub fn Client.reply(mut c: Client, id: std.json.Value, result: std.json.Value) { c.write(message([("id", id.clone()), ("result", result.clone())])) }
+
+/// Moves what the pipes give and take, and sorts what arrived.
+pub fn Client.pump(mut c: Client, now: u64) {
+    let is_open = c.link.pump()
+    let bodies = c.link.messages()
+    let farewell: Option<str> = if !is_open && c.ended is .None { .Some(exit_words(c.link.exit_code(100), c.link.stderr_text())) } else { .None }
+    for body in bodies { if (try std.json.Value.parse(body)) is .Ok(m) { c.receive(m, now) } }
+    if farewell is .Some(why) { c.end(why) }
+    c.look_at_load(now)
+}
+
+/// Whether the process has not taken all that was sent to it.
+pub fn Client.is_behind(c: Client) -> bool { c.link.is_behind() }
+
+/// Fails everybody who waits, now and later.
+pub fn Client.end(mut c: Client, why: str) {
+    if c.ended is .None { c.ended = .Some(why.clone()) }
+    c.is_loaded = true
+}
+
+/// Log lines such as `[12:00:00 INF] …` say nothing about a failure.
+priv fn exit_words(code: Option<i64>, stderr: str) -> str {
+    let kept: Vec<str> = []
+    for line in stderr.trim().split("\n") { if !is_log_line(line) { kept.push(line.clone()) } }
+    let words = std.text.join(kept, "\n").trim().clone()
+    let shown = match code { .Some(n) => "$n", .None => "null" }
+    if words.is_empty() { "LSP server exited unexpectedly (code $shown)" } else { "LSP server exited (code $shown): $words" }
+}
+
+priv fn is_log_line(line: str) -> bool {
+    if line.len() < 14 || line.byte(0) != '[' || line.byte(3) != ':' || line.byte(6) != ':' || line.byte(9) != ' ' { return false }
+    for i in [1u64, 2, 4, 5, 7, 8] { if line.byte(i) < '0' || line.byte(i) > '9' { return false } }
+    if !line.is_char_boundary(10) || !line.is_char_boundary(14) { return false }
+    let level = line[10..14].clone()
+    level == "INF]" || level == "DBG]" || level == "VRB]"
+}
+
+priv fn Client.receive(mut c: Client, m: std.json.Value, now: u64) {
+    let id = field(m, "id")
+    // A message with a method comes from the server, even when its number is one that omp waits for.
+    if omp.core.text_at(m, "method") is .Some(method) {
+        if id is .Null { c.hear(method, field(m, "params"), now) } else { c.serve(id, method, field(m, "params")) }
+        return
+    }
+    let .Some(n) = id.as_u64() else { return }
+    if !c.waiting.contains(n) { return }
+    c.waiting = c.waiting.filter { x => x != n }
+    c.used_at = now
+    let e = field(m, "error")
+    if e is .Null { c.answers.push((n, .Ok(field(m, "result")))); return }
+    let code = field(e, "code").as_i64()
+    let words = omp.core.text_or(e, "message", "undefined")
+    let shown = match code { .Some(k) => "LSP error $k: $words", .None => "LSP error: $words" }
+    c.answers.push((n, .Err(Fault { kind: .Refused, message: shown, code: code ?? 0, data: field(e, "data") })))
+}
+
+/// Answers what a server wants to know.
+priv fn Client.serve(mut c: Client, id: std.json.Value, method: str, params: std.json.Value) {
+    match method {
+        "workspace/configuration" => {
+            let out: Vec<std.json.Value> = []
+            for item in omp.core.items_at(params, "items") { out.push(field(c.server.settings, omp.core.text_or(item, "section", ""))) }
+            c.reply(id, omp.core.list(move out))
+        },
+        "workspace/workspaceFolders" => c.reply(id, c.folder_list()),
+        "workspace/applyEdit" => {
+            if field(params, "edit") is .Null { c.reply(id, object([("applied", .Bool(false)), ("failureReason", text("No edit provided"))])) } else { c.asks.push(Ask { id: id.clone(), params: params.clone() }) }
+        },
+        "client/registerCapability" => {
+            for r in omp.core.items_at(params, "registrations") {
+                if omp.core.text_at(r, "id") is .Some(name) { if omp.core.text_at(r, "method") is .Some(what) { c.registered.insert(name.clone(), what.clone()) } }
+            }
+            c.reply(id, .Null)
+        },
+        "client/unregisterCapability" => {
+            // The protocol itself spells it `unregisterations`.
+            for key in ["unregisterations", "unregistrations"] {
+                for r in omp.core.items_at(params, key) { if omp.core.text_at(r, "id") is .Some(name) { let _ = c.registered.remove(name) } }
+            }
+            c.reply(id, .Null)
+        },
+        "window/showDocument" => c.reply(id, object([("success", .Bool(false))])),
+        "window/workDoneProgress/create" | "window/showMessageRequest" | "workspace/semanticTokens/refresh" | "workspace/inlayHint/refresh" | "workspace/codeLens/refresh"
+            | "workspace/codeAction/refresh" | "workspace/inlineValue/refresh" | "workspace/foldingRange/refresh" | "workspace/diagnostic/refresh" => c.reply(id, .Null),
+        _ => c.write(message([("id", id.clone()), ("error", object([("code", std.json.Value.from_i64(METHOD_NOT_FOUND)), ("message", text("Method not found: $method"))]))])),
+    }
+}
+
+/// The folders of the workspace as the protocol lists them.
+pub fn Client.folder_list(c: Client) -> std.json.Value {
+    let out: Vec<std.json.Value> = [folder_entry(c.cwd)]
+    for f in c.folders { out.push(folder_entry(f)) }
+    omp.core.list(move out)
+}
+
+pub fn folder_entry(dir: str) -> std.json.Value {
+    let name = name_of(dir)
+    object([("uri", text(to_uri(dir))), ("name", text(if name.is_empty() { "workspace" } else { name }))])
+}
+
+priv fn Client.hear(mut c: Client, method: str, params: std.json.Value, now: u64) {
+    match method {
+        "textDocument/publishDiagnostics" => {
+            let key = uri_key(omp.core.text_or(params, "uri", ""))
+            c.serial += 1
+            let r = Report { items: diagnostics_of(field(params, "diagnostics")), version: omp.core.uint_at(params, "version"), serial: c.serial }
+            c.pushed.insert(key.clone(), r.clone())
+            if c.can_pull() { if c.pulled.lookup(key) is .Some(p) { r.items = merged(p.items, r.items) } }
+            if r.version is .Some(_) { c.names_versions = true }
+            c.reports.insert(key, r)
+        },
+        "$/progress" => c.hear_progress(field(params, "token").encode(), field(params, "value"), now),
+        "textDocument/clangd.fileStatus" => {
+            let key = uri_key(omp.core.text_or(params, "uri", ""))
+            let (busy, idle) = c.builds.lookup(key) ?? (0, 0)
+            c.build_serial += 1
+            c.builds.insert(key, if omp.core.text_at(params, "state") == .Some("idle") { (busy, c.build_serial) } else { (c.build_serial, idle) })
+        },
+        "window/logMessage" => {
+            // typescript-language-server lives on without its tsserver and answers everything with nothing.
+            let words = omp.core.text_or(params, "message", "")
+            if c.is_typescript() && omp.core.uint_at(params, "type") == .Some(1) && (words.starts_with("[tsclient] [tsserver] Exited. Code: ") || words.starts_with("[tsclient] [tsserver] Exited with error. ")) {
+                c.end("$words Run lsp reload to restart TypeScript analysis.")
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn Client.hear_progress(mut c: Client, token: str, value: std.json.Value, now: u64) {
+    let at: Option<u64> = .None
+    for i in 0..c.progress.len() { if c.progress[i].0 == token { at = .Some(i) } }
+    let kind = omp.core.text_or(value, "kind", "")
+    if kind == "begin" {
+        c.has_progressed = true
+        c.quiet_since = .None
+        if c.folder_loads > 0 { c.folder_loads -= 1 }
+        if at is .Some(i) { let _ = try c.progress.remove(i) }
+        let p = Progress { title: omp.core.text_or(value, "title", "") }
+        p.take(value)
+        c.progress.push((token.clone(), p))
+    } else if at is .Some(i) {
+        if kind == "report" { c.progress[i].1.take(value) }
+        if kind == "end" {
+            let _ = try c.progress.remove(i)
+            if c.progress.is_empty() { c.quiet_since = .Some(now) }
+        }
+    }
+}
+
+priv fn Progress.take(mut p: Progress, value: std.json.Value) {
+    if omp.core.text_at(value, "message") is .Some(m) { p.message = m.clone() }
+    if field(value, "percentage").as_f64() is .Some(n) { p.percent = .Some(std.num.max(n + 0.5, 0.0).to_u64()) }
+}
+
+/// What the server is busy with, such as `indexing: 3/7 (45%)`.
+pub fn Client.busy_with(c: Client) -> Option<str> {
+    if c.progress.is_empty() { return .None }
+    let parts: Vec<str> = []
+    for (_, p) in c.progress {
+        let words = if p.title.is_empty() { p.message.clone() } else if p.message.is_empty() { p.title.clone() } else { "${p.title}: ${p.message}" }
+        if words.is_empty() { words = "working" }
+        if p.percent is .Some(n) { words.push(" ($n%)") }
+        parts.push(words)
+    }
+    .Some(std.text.join(parts, "; "))
+}
+
+priv fn Client.look_at_load(mut c: Client, now: u64) {
+    if c.is_loaded { return }
+    let is_quiet = match c.quiet_since { .Some(t) => c.progress.is_empty() && c.folder_loads == 0 && now >= t + LOAD_QUIET_MS, .None => false }
+    let is_silent = match c.silent_since { .Some(t) => !c.has_progressed && now >= t + LOAD_SILENT_MS, .None => false }
+    if is_quiet || is_silent || now >= c.load_until {
+        c.is_loaded = true
+        c.folder_loads = 0
+    }
+}
+
+/// Adds a checkout to the workspace; the server loads once more.
+pub fn Client.add_folder(mut c: Client, dir: str, now: u64) {
+    if c.folders.contains(dir) { return }
+    c.folders.push(dir.clone())
+    c.is_loaded = false
+    c.knows_crates = false
+    c.load_until = now + LOAD_MAX_MS
+    c.silent_since = .Some(now)
+    c.folder_loads += 1
+    let added: Vec<std.json.Value> = [folder_entry(dir)]
+    c.notify("workspace/didChangeWorkspaceFolders", object([("event", object([("added", omp.core.list(move added)), ("removed", omp.core.list([]))]))]), now)
+}
+
+/// Whether the server offers a method from the start or has registered it since.
+pub fn Client.can(c: Client, provider: str, method: str) -> bool { is_set(c.capabilities, provider) || c.registered.values().contains(method) }
+pub fn Client.can_pull(c: Client) -> bool { c.can("diagnosticProvider", "textDocument/diagnostic") }
+pub fn Client.takes_folders(c: Client) -> bool { is_set(field(field(c.capabilities, "workspace"), "workspaceFolders"), "changeNotifications") }
+
+priv fn Client.runs(c: Client, program: str) -> bool {
+    bare_name(c.server.command) == program || bare_name(c.server.program) == program
+}
+priv fn bare_name(command: str) -> str {
+    let low = std.text.ascii_lower_str(name_of(command))
+    for end in [".exe", ".cmd"] { if low.ends_with(end) { return low[0..low.len() - end.len()].clone() } }
+    low
+}
+pub fn Client.is_rust(c: Client) -> bool { c.runs("rust-analyzer") }
+pub fn Client.is_typescript(c: Client) -> bool { c.runs("typescript-language-server") }
+
+/// `clangd` or `clangd-18`.
+pub fn Server.is_clangd(s: Server) -> bool { names_clangd(bare_name(s.command)) || names_clangd(bare_name(s.program)) }
+priv fn names_clangd(name: str) -> bool { name == "clangd" || (name.starts_with("clangd-") && is_number(name[7..name.len()].clone())) }
+priv fn is_number(s: str) -> bool { let n: Option<u64> = try std.num.parse_u64(s); n is .Some(_) }
+
+/// A server that knows the whole project, not one file at a time.
+pub fn Server.knows_project(s: Server) -> bool { s.cli is .None && !s.is_linter }
+
+pub fn text_hash(t: str) -> u64 { std.hash.wyhash(std.bytes.of_str(t), 0) }
+
+/// Opens the document with this text, its version after the one of an earlier close.
+pub fn Client.open(mut c: Client, path: str, body: str, now: u64) {
+    c.close_idle(now)
+    let before = c.closed.remove(path)
+    let language = if c.server.language.is_empty() { language_of(path) } else { c.server.language.clone() }
+    c.open_at(path, language, (before ?? 0) + 1, body, now, before is .Some(_))
+}
+
+priv fn Client.open_at(mut c: Client, path: str, language: str, version: u64, body: str, now: u64, again: bool) {
+    let uri = to_uri(path)
+    c.docs.insert(path.clone(), Doc { path: path.clone(), uri: uri.clone(), version, language: language.clone(), hash: text_hash(body), used_at: now, reopened_at: if again { .Some(now) } else { .None } })
+    c.notify("textDocument/didOpen", object([("textDocument", object([("uri", text(uri)), ("languageId", text(language)), ("version", number(version)), ("text", text(body))]))]), now)
+    if c.silent_since is .None { c.silent_since = .Some(now) }
+}
+
+/// Sends the whole new text of an open document.
+pub fn Client.change(mut c: Client, path: str, body: str, now: u64, wants_report: bool = false) {
+    let .Some(d) = c.docs.lookup(path) else { return }
+    let doc = d.clone()
+    doc.version += 1
+    doc.hash = text_hash(body)
+    let changes: Vec<std.json.Value> = [object([("text", text(body))])]
+    let params: Vec<(str, std.json.Value)> = [("textDocument", object([("uri", text(doc.uri)), ("version", number(doc.version))])), ("contentChanges", omp.core.list(move changes))]
+    if wants_report { params.push(("wantDiagnostics", .Bool(true))) }
+    c.docs.insert(path.clone(), doc)
+    c.notify("textDocument/didChange", object(params), now)
+}
+
+/// Tells of a save, with the text for servers that asked for it.
+pub fn Client.save(mut c: Client, path: str, body: str, now: u64) {
+    let .Some(d) = c.docs.lookup(path) else { return }
+    let params: Vec<(str, std.json.Value)> = [("textDocument", object([("uri", text(d.uri))]))]
+    if c.saves_text() { params.push(("text", text(body))) }
+    c.notify("textDocument/didSave", object(params), now)
+}
+
+pub fn Client.saves_text(c: Client) -> bool { omp.core.flag_at(field(field(c.capabilities, "textDocumentSync"), "save"), "includeText") ?? false }
+
+pub fn Client.close(mut c: Client, path: str, now: u64) {
+    let .Some(d) = c.docs.remove(path) else { return }
+    c.forget_reports(path)
+    let _ = c.pushed.remove(path)
+    c.notify("textDocument/didClose", object([("textDocument", object([("uri", text(d.uri))]))]), now)
+}
+
+/// What was reported is about an older state.
+pub fn Client.forget_reports(mut c: Client, path: str) {
+    let _ = c.reports.remove(path)
+    let _ = c.pulled.remove(path)
+}
+
+/// Closes the document and opens it again: some servers compute anew only then.
+pub fn Client.reopen(mut c: Client, path: str, body: str, now: u64) {
+    let .Some(d) = c.docs.lookup(path) else { return }
+    c.close(path, now)
+    c.open_at(path, d.language, d.version + 1, body, now, true)
+    c.save(path, body, now)
+}
+
+/// A server keeps the project of every open document loaded.
+priv fn Client.close_idle(mut c: Client, now: u64) {
+    for d in c.docs.values() {
+        if now < d.used_at + DOC_IDLE_MS { continue }
+        c.close(d.path, now)
+        c.closed.insert(d.path.clone(), d.version)
+    }
+}
+
+pub fn Client.touch(mut c: Client, path: str, now: u64) {
+    if c.docs.lookup(path) is .Some(d) { let doc = d.clone(); doc.used_at = now; c.docs.insert(path.clone(), doc) }
+}
+
+test "log lines are no reason for an exit" {
+    assert exit_words(.Some(1), "[12:00:01 INF] hi\nbad thing\n") == "LSP server exited (code 1): bad thing"
+    assert exit_words(.Some(0), "[12:00:01 DBG] hi\n") == "LSP server exited unexpectedly (code 0)"
+    assert !is_log_line("[12:00:01 ERR] hi") && !is_log_line("[")
+}

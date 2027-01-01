@@ -1,0 +1,447 @@
+/// All language servers of the program: who runs, who failed, and how to ask them something.
+///
+/// The record is behind one lock that is never held while something waits. A caller who waits moves the pipes himself
+/// (`Client.pump`), looks for what he wants and sleeps a little.
+namespace omp.code.lsp
+
+pub linear struct Hub {
+    pub clients: Vec<Client>
+    priv last_id: u64
+    /// Servers that could not be started, by key: when and why.
+    priv failures: Map<str, (u64, str)>
+    /// Files whose new text the servers have before the disk has it, with the number of writes under way.
+    pub writes: Map<str, u64>
+    /// By working directory.
+    pub tables: Map<str, Table>
+    pub seen: Seen
+}
+
+/// The one place that keeps the servers. `f` must be short and call no service.
+pub shareable service Servers {
+    fn with(f: (mut Hub) -> ());
+}
+
+pub struct Keep { priv hub: std.sync.Shared<std.sync.Mutex<Hub>> }
+
+priv fn Keep.new() -> Keep {
+    Keep { hub: std.sync.Shared.new_mutex(Hub { clients: Vec.new_linear<Client>(), last_id: 0, failures: Map.new(), writes: Map.new(), tables: Map.new(), seen: Seen.new() }) }
+}
+
+priv fn Keep.release(move k: Keep) needs { std.sys.Process } {
+    let Keep { hub } = move k
+    std.sync.Shared.release_mutex_with(move hub) { move h =>
+        let Hub { clients, .. } = move h
+        clients.drain_with({ move c => Client.stop(move c) })
+    }
+}
+
+/// Leaving the layer ends every server. `close_all` before that says goodbye to them.
+pub layer Servers.Live: Servers needs { std.sys.Process } {
+    let keep: Keep = Keep.new()
+    defer Keep.release(move keep)
+    fn with(f: (mut Hub) -> ()) { std.sync.Shared.with_mutex(keep.hub) { mut h => f(mut h) } }
+}
+
+/// How long a server that failed to start is not tried again.
+priv const FAILURE_MS: u64 = 180_000
+pub const REQUEST_MS: u64 = 30_000
+pub const STARTUP_MAX_MS: u64 = 300_000
+priv const SHUTDOWN_MS: u64 = 5_000
+priv const EXIT_MS: u64 = 1_000
+/// Pauses before a request is sent again that the server dropped because its state had changed.
+priv const RETRY_MS: [u64; 6] = [0, 50, 100, 200, 400, 800]
+
+pub fn fault(message: str) -> Fault { Fault { message: message.clone() } }
+pub fn cancelled() -> Fault { Fault { kind: .Cancelled, message: "Operation aborted" } }
+
+/// Everything that makes two servers unfit to stand in for each other.
+pub fn key_of(s: Server, cwd: str) -> str {
+    let args: Vec<std.json.Value> = []
+    for a in s.args { args.push(text(a)) }
+    let parts: Vec<std.json.Value> = [omp.core.list(move args), s.options.clone(), s.settings.clone(), if s.language.is_empty() { .Null } else { text(s.language) }]
+    "${s.started()}:$cwd:${omp.util.stable_json(omp.core.list(move parts))}"
+}
+
+/// The program to start.
+pub fn Server.started(s: Server) -> str { if s.program.is_empty() { s.command.clone() } else { s.program.clone() } }
+
+priv fn Hub.at(h: Hub, id: u64) -> Option<u64> {
+    for i in 0..h.clients.len() { if h.clients[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Moves a server off the list into `gone`.
+priv fn Hub.take(mut h: Hub, i: u64, mut gone: Vec<Client>) { match move (try h.clients.remove(i)) { .Ok(c) => gone.push_linear(move c), .Err(_) => {} } }
+
+/// Runs `f` on a server's record after moving its pipes. `false`: it is gone.
+pub fn with_client(id: u64, f: (mut Client, u64) -> ()) -> bool needs { Servers, std.sys.Clock } {
+    let now = omp.code.now_ms()
+    let is_there = false
+    Servers.with { mut h =>
+        if h.at(id) is .Some(i) {
+            is_there = true
+            h.clients[i].pump(now)
+            f(mut h.clients[i], now)
+            h.clients[i].pump(now)
+        }
+    }
+    is_there
+}
+
+/// Sleeps a little. The task's end is the caller's wish to stop.
+pub fn nap(ms: u64) needs { std.tasks.Tasks } fails { Fault } { if (try std.tasks.sleep(std.time.millis(ms.to_i64()))) is .Err(_) { fail cancelled() } }
+
+/// Takes a server off the list and ends its process without a word.
+pub fn drop_client(id: u64) needs { Servers, std.sys.Process } {
+    let gone = Vec.new_linear<Client>()
+    Servers.with { mut h => if h.at(id) is .Some(i) { h.take(i, mut gone) } }
+    gone.drain_with({ move c => Client.stop(move c) })
+}
+
+/// One attempt at a request. `until` is a time of `now_ms`.
+priv fn ask_once(id: u64, method: str, params: std.json.Value, until: u64) -> std.json.Value
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { Fault }
+{
+    let sent: Result<u64, Fault> = .Err(fault("LSP client shutdown"))
+    let _ = with_client(id) { mut c, now => sent = c.begin(method, params, now) }
+    let n = sent?
+    let pause: u64 = 1
+    let began = omp.code.now_ms()
+    loop {
+        let answer: Option<Result<std.json.Value, Fault>> = .None
+        let is_behind = false
+        let is_there = with_client(id) { mut c, _now => answer = c.take_answer(n); is_behind = c.is_behind() }
+        if !is_there { fail fault("LSP client shutdown") }
+        if answer is .Some(a) { return a.clone()? }
+        answer_asks(id)
+        let is_late = omp.code.now_ms() >= until
+        let has_slept = if is_late { true } else { (try nap(pause)) is .Ok(_) }
+        if is_late || !has_slept {
+            let _ = with_client(id) { mut c, _now => c.give_up(n) }
+            // A server that no longer reads is stuck for everybody.
+            if is_behind { drop_client(id) }
+            fail if has_slept { Fault { kind: .Timeout, message: "LSP request $method timed out after ${until - std.num.min(began, until)}ms" } } else { cancelled() }
+        }
+        pause = std.num.min(pause * 2, 10)
+    }
+}
+
+/// Asks a server and waits for the answer.
+pub fn request(id: u64, method: str, params: std.json.Value, until: u64) -> std.json.Value
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { Fault }
+{
+    for i in 0..RETRY_MS.len() {
+        match (try ask_once(id, method, params, until)) {
+            .Ok(v) => return v,
+            // A command may have had its effect already.
+            .Err(f) => if f.code != CONTENT_MODIFIED || method == "workspace/executeCommand" { fail f } else {
+                nap(RETRY_MS[i])?
+                wait_loaded(id, until)?
+                if omp.code.now_ms() >= until { fail f }
+            },
+        }
+    }
+    ask_once(id, method, params, until)?
+}
+
+/// Waits until the server has read its project, at most until `until`.
+pub fn wait_loaded(id: u64, until: u64) needs { Servers, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+    loop {
+        let is_loaded = true
+        let _ = with_client(id) { mut c, _now => is_loaded = c.is_loaded }
+        if is_loaded || omp.code.now_ms() >= until { return }
+        nap(10)?
+    }
+}
+
+priv const CRATES_MS: u64 = 5_000
+priv const CRATES_SETTLE_MS: u64 = 2_000
+
+/// Waits for the project; rust-analyzer says so only when it is asked.
+pub fn wait_indexed(id: u64, until: u64) needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { Fault } {
+    wait_loaded(id, until)?
+    let is_waiting = false
+    let _ = with_client(id) { mut c, _now => is_waiting = c.is_rust() && !c.knows_crates }
+    let began = omp.code.now_ms()
+    let end = std.num.min(until, began + CRATES_MS)
+    while is_waiting {
+        match (try request(id, "rust-analyzer/analyzerStatus", empty_object(), std.num.min(until, omp.code.now_ms() + 1_000))) {
+            .Ok(.Str(words)) => if !words.starts_with("No workspaces") && omp.code.now_ms() >= began + CRATES_SETTLE_MS {
+                let _ = with_client(id) { mut c, _now => c.knows_crates = true }
+                return
+            },
+            .Ok(_) => {},
+            .Err(f) => if f.kind == .Cancelled { fail f } else if f.kind != .Timeout { return },
+        }
+        if omp.code.now_ms() >= end { return }
+        nap(100)?
+    }
+}
+
+enum Claim { Ready(u64), Starting(u64), Failed(str), Free }
+
+/// The running server for `s` in `cwd`, started when there is none. `patience` shortens the wait for a start that nobody asked
+/// for; `until` is the caller's own end.
+pub fn acquire(s: Server, cwd: str, until: u64, patience: Option<u64> = .None) -> u64
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { Fault }
+{
+    let key = key_of(s, cwd)
+    loop {
+        match claim(key) {
+            .Ready(id) => return id,
+            .Failed(why) => fail fault("LSP server ${s.command} failed to initialize recently: $why"),
+            .Free => break,
+            .Starting(_) => {
+                if omp.code.now_ms() >= until { fail Fault { kind: .Timeout, message: "Failed to initialize LSP server ${s.command}: LSP request initialize timed out" } }
+                nap(10)?
+            },
+        }
+    }
+    let command = behind_rustup(s.started(), cwd)
+    let link = match (try omp.code.Link.start(command, s.args, environment(cwd), cwd)) {
+        .Ok(l) => move l,
+        .Err(e) => {
+            let why = "Failed to initialize LSP server $command: ${omp.files.os_words(e.kind, "spawn", command)}"
+            note_failure(key, why)
+            fail fault(why)
+        },
+    }
+    let now = omp.code.now_ms()
+    let id: u64 = 0
+    let fresh: Option<omp.code.Link> = .Some(move link)
+    Servers.with { mut h =>
+        // Somebody else was faster: his server is taken, and this one ends below.
+        if h.find(key) is .None {
+            match move std.mem.replace<Option<omp.code.Link>>(mut fresh, .None) {
+                .Some(l) => {
+                    h.last_id += 1
+                    id = h.last_id
+                    h.clients.push_linear(Client.of(id, key, s, cwd, command, move l, now))
+                },
+                .None => {},
+            }
+        }
+    }
+    match move fresh { .Some(l) => omp.code.Link.stop(move l), .None => {} }
+    if id == 0 { return acquire(s, cwd, until, patience)? }
+    let limit = std.num.min(patience ?? STARTUP_MAX_MS, STARTUP_MAX_MS)
+    match (try greet(id, s, cwd, std.num.min(until, now + limit))) {
+        .Ok(_) => id,
+        .Err(f) => {
+            drop_client(id)
+            if f.kind == .Cancelled { fail f }
+            let why = "Failed to initialize LSP server $command: ${f.message}"
+            // A short wait proves nothing about the server.
+            let is_proof = f.kind != .Timeout || (patience is .None && now + STARTUP_MAX_MS <= until)
+            if is_proof { note_failure(key, why) }
+            fail Fault { kind: f.kind, message: why }
+        },
+    }
+}
+
+priv fn Hub.find(h: Hub, key: str) -> Option<u64> {
+    for i in 0..h.clients.len() { if h.clients[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Looks for a server of this key. One that has ended is taken off the list.
+priv fn claim(key: str) -> Claim needs { Servers, std.sys.Clock, std.sys.Process } {
+    let now = omp.code.now_ms()
+    let found: Claim = .Free
+    let gone = Vec.new_linear<Client>()
+    Servers.with { mut h =>
+        if h.find(key) is .Some(i) {
+            h.clients[i].pump(now)
+            if h.clients[i].is_ready && h.clients[i].ended is .Some(_) {
+                h.take(i, mut gone)
+            } else if h.clients[i].is_ready {
+                h.clients[i].used_at = now
+                found = .Ready(h.clients[i].id)
+            } else { found = .Starting(h.clients[i].id) }
+        }
+        if found is .Free {
+            if h.failures.lookup(key) is .Some((at, why)) {
+                if now < at + FAILURE_MS { found = .Failed(why.clone()) } else { let _ = h.failures.remove(key) }
+            }
+        }
+    }
+    gone.drain_with({ move c => Client.stop(move c) })
+    found
+}
+
+priv fn note_failure(key: str, why: str) needs { Servers, std.sys.Clock } {
+    let now = omp.code.now_ms()
+    Servers.with { mut h => h.failures.insert(key.clone(), (now, why.clone())) }
+}
+
+/// The user wants the server tried again at once.
+pub fn forget_failure(s: Server, cwd: str) needs { Servers } {
+    let key = key_of(s, cwd)
+    Servers.with { mut h => let _ = h.failures.remove(key) }
+}
+
+/// The handshake.
+priv fn greet(id: u64, s: Server, cwd: str, until: u64) needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { Fault } {
+    let options = if s.options is .Null { empty_object() } else { s.options.clone() }
+    // clangd tells of its builds only when asked; the wait for diagnostics uses it.
+    if s.is_clangd() && field(options, "clangdFileStatus") is .Null { options = with_field(options, "clangdFileStatus", .Bool(true)) }
+    let folders: Vec<std.json.Value> = [folder_entry(cwd)]
+    let capabilities = (try std.json.Value.parse(CAPABILITIES)).ok() ?? empty_object()
+    let params = object([
+        ("processId", number(std.sys.Process.pid().to_u64())), ("rootUri", text(to_uri(cwd))), ("rootPath", text(cwd)), ("capabilities", capabilities)
+        ("initializationOptions", options), ("workspaceFolders", omp.core.list(move folders)),
+    ])
+    let hello = request(id, "initialize", params, until)?
+    if hello is .Null { fail fault("Failed to initialize LSP: no response") }
+    let manifests = if s.command.ends_with("rust-analyzer") || s.program.ends_with("rust-analyzer") { crate_manifests(cwd) } else { "" }
+    let _ = with_client(id) { mut c, now =>
+        c.capabilities = field(hello, "capabilities")
+        c.notify("initialized", empty_object(), now)
+        c.notify("workspace/didChangeConfiguration", object([("settings", if s.settings is .Null { empty_object() } else { s.settings.clone() })]), now)
+        c.manifests = manifests.clone()
+        c.is_ready = true
+    }
+}
+
+/// Every crate manifest below `root`, to see whether a reload needs a new process. Build output and packages are passed over.
+pub fn crate_manifests(root: str) -> str needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let todo: Vec<str> = [root.clone()]
+    let looked: u64 = 0
+    while !todo.is_empty() && looked < 20_000 {
+        let dir = todo.pop() ?? break
+        looked += 1
+        for e in std.sys.Fs.list(dir) ?? [] {
+            let full = std.path.join(dir, e.name)
+            if e.kind == .Dir && !e.name.starts_with(".") && e.name != "target" && e.name != "node_modules" { todo.push(full) } else if e.name == "Cargo.toml" { found.push(full) }
+        }
+    }
+    found.sort()
+    std.text.join(found, "\n")
+}
+
+/// rustup's `rust-analyzer` ties every Cargo to the toolchain of `cwd`; the program behind it leaves each checkout its own.
+priv fn behind_rustup(command: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !command.starts_with("/") { return command.clone() }
+    let rustup = std.path.join(parent_of(command), "rustup")
+    let real: Option<str> = (try std.sys.Fs.resolve(command)).ok()
+    let other: Option<str> = if is_there(rustup) { (try std.sys.Fs.resolve(rustup)).ok() } else { .None }
+    if real is .None || real != other { return command.clone() }
+    let env = environment(cwd)
+    env.push(("RUSTUP_AUTO_INSTALL", "0"))
+    let r = omp.code.run_program(rustup, ["which", name_of(command)], cwd, env, 10_000)
+    if r.code == .Some(0) && !r.out.trim().is_empty() { r.out.trim().clone() } else { command.clone() }
+}
+
+/// The environment of this program, with a Python environment of the folder switched on as `activate` does it.
+pub fn environment(cwd: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let venv: Option<str> = .None
+    for name in ["venv", ".venv"] { let dir = std.path.join(cwd, name); if is_there(std.path.join(dir, "pyvenv.cfg")) { venv = .Some(dir) } }
+    let out: Vec<(str, str)> = []
+    let path = std.sys.Env.var("PATH") ?? ""
+    for (k, v) in std.sys.Env.vars() { if venv is .None || (k != "PATH" && k != "VIRTUAL_ENV") { out.push((k.clone(), v.clone())) } }
+    if venv is .Some(dir) {
+        out.push(("VIRTUAL_ENV", dir.clone()))
+        out.push(("PATH", if path.is_empty() { "$dir/bin" } else { "$dir/bin:$path" }))
+    }
+    out
+}
+
+/// Says goodbye and ends the process. Nobody finds the server any more from the first moment on.
+pub fn shutdown(id: u64) needs { Servers, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let gone = Vec.new_linear<Client>()
+    Servers.with { mut h => if h.at(id) is .Some(i) { h.take(i, mut gone) } }
+    gone.drain_with({ move c => part(move c) })
+}
+
+priv fn part(move c: Client) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let now = omp.code.now_ms()
+    if c.is_ready {
+        if c.begin("shutdown", .Null, now) is .Ok(n) {
+            let until = now + SHUTDOWN_MS
+            let is_answered = false
+            while !is_answered && omp.code.now_ms() < until {
+                c.pump(omp.code.now_ms())
+                is_answered = c.take_answer(n) is .Some(_)
+                if !is_answered && (try nap(5)) is .Err(_) { break }
+            }
+            if is_answered && c.ended is .None {
+                c.farewell()
+                let end = omp.code.now_ms() + EXIT_MS
+                while c.ended is .None && omp.code.now_ms() < end {
+                    c.pump(omp.code.now_ms())
+                    if (try nap(5)) is .Err(_) { break }
+                }
+            }
+        }
+    }
+    Client.stop(move c)
+}
+
+pub fn client_ids() -> Vec<u64> needs { Servers } {
+    let out: Vec<u64> = []
+    Servers.with { mut h => for i in 0..h.clients.len() { out.push(h.clients[i].id) } }
+    out
+}
+
+/// Ends every server with a goodbye: the last thing a program does with them.
+pub fn close_all() needs { Servers, std.sys.Clock, std.sys.Process, std.tasks.Tasks } { for id in client_ids() { shutdown(id) } }
+
+/// Ends the servers of `cwd` that the configuration no longer has in this form, and names their commands.
+pub fn shutdown_stale(cwd: str, servers: Vec<Server>) -> Vec<str> needs { Servers, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let fresh: Set<str> = Set.new()
+    for s in servers { let _ = fresh.insert(key_of(s, cwd)) }
+    let stale: Vec<(u64, str)> = []
+    Servers.with { mut h => for i in 0..h.clients.len() { if h.clients[i].cwd == cwd && !fresh.contains(h.clients[i].key) { stale.push((h.clients[i].id, h.clients[i].server.command.clone())) } } }
+    let out: Vec<str> = []
+    for (id, command) in stale { shutdown(id); out.push(command.clone()) }
+    out
+}
+
+pub struct Status { pub command: str, pub is_ready: bool, pub file_types: Vec<str>, pub progress: Option<str>, pub ended: Option<str> }
+
+/// Every server that runs.
+pub fn running() -> Vec<Status> needs { Servers } {
+    let out: Vec<Status> = []
+    Servers.with { mut h =>
+        for i in 0..h.clients.len() {
+            out.push(Status {
+                command: h.clients[i].server.command.clone(), is_ready: h.clients[i].is_ready, file_types: h.clients[i].server.file_types.clone()
+                progress: h.clients[i].busy_with(), ended: h.clients[i].ended.clone()
+            })
+        }
+    }
+    out
+}
+
+/// The servers of a folder as its configuration names them, read once.
+pub fn table_of(cwd: str, policy: Policy) -> Table needs { Servers, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let known: Option<Table> = .None
+    Servers.with { mut h => known = h.tables.lookup(cwd).map({ move t => t.clone() }) }
+    if known is .Some(t) { return t.clone() }
+    let fresh = load_table(cwd, policy)
+    keep_table(cwd, fresh)
+    fresh
+}
+
+/// Nested projects found on the way belong to the table.
+pub fn keep_table(cwd: str, t: Table) needs { Servers } { Servers.with { mut h => h.tables.insert(cwd.clone(), t.clone()) } }
+
+/// What the servers need while nobody asks them anything: moving their pipes, answering them, and ending idle ones.
+/// `app/` calls it about ten times a second from a task of its own.
+pub fn tend() needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    let now = omp.code.now_ms()
+    let idle: Vec<u64> = []
+    let asking: Vec<u64> = []
+    Servers.with { mut h =>
+        for i in 0..h.clients.len() {
+            h.clients[i].pump(now)
+            if !h.clients[i].asks.is_empty() { asking.push(h.clients[i].id) }
+            let limit: Option<u64> = h.tables.lookup(h.clients[i].cwd).map({ move t => t.idle_ms })
+            if limit is .Some(ms) && ms > 0 && h.clients[i].is_ready && !h.clients[i].is_busy() && now > h.clients[i].used_at + ms { idle.push(h.clients[i].id) }
+            if h.clients[i].is_ready && h.clients[i].ended is .Some(_) { idle.push(h.clients[i].id) }
+        }
+    }
+    for id in asking { answer_asks(id) }
+    for id in idle { shutdown(id) }
+}
