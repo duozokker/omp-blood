@@ -1,0 +1,71 @@
+/// Taking a login over from another store, so that only this one renews it from then on.
+namespace omp.auth
+
+/// How long it is remembered which login was taken over, for a source that missed the answer.
+priv const RECEIPT_S: i64 = 31_536_000
+/// Longer than any exchange that may still be running.
+priv const ADOPT_WAIT_MS: i64 = 135_000
+priv const KEPT_BY_SOURCE: str = "replaced by the copy its source kept"
+
+/// How it ended: `adopted` (this store keeps it, the source's token is spent), `held` (there is one already), `same-store`,
+/// `rejected` (the login is dead), `unserved` (the provider is switched off) or `failed` (the source may go on with it).
+pub struct Adoption { pub outcome: str, pub reason: str = "" }
+
+priv fn has_tokens_of(a: Login, b: Login) -> bool { a.refresh() == b.refresh() && a.access() == b.access() }
+
+/// Renews `l` here and keeps it. `lease` and `owner` are the source's lease on it, which tells when both stores are one.
+/// To ask again is safe, also after a restart. Fails only when nobody knows how it ended; then the source asks again.
+pub fn adopt_login(l: Login, lease: i64, owner: str) -> Adoption needs { Book, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { AuthError } {
+    let id = omp.core.list([std.json.Value.Str(l.provider.clone()), .Str(l.refresh()), .Str(l.access())])
+    let receipt = "oauth-adopted:${std.enc.hex_str(std.crypto.sha256(id.encode()))}"
+    loop {
+        let is_mine = false
+        Book.memory({ mut m =>
+            is_mine = m.adopting.lookup(receipt) is .None
+            m.adopting.insert(receipt.clone(), true)
+        })
+        if is_mine { break }
+        std.tasks.sleep(std.time.millis(50)) ?? fail AuthError.of("credential refresh aborted")
+    }
+    defer Book.memory({ mut m => let _ = m.adopting.remove(receipt) })
+    if Book.holder(lease) == owner { return Adoption { outcome: "same-store" } }
+    if disabled_reason(l.provider) is .Some(why) { return Adoption { outcome: "unserved", reason: why } }
+
+    let rows = Book.logins(l.provider, false)
+    let noted = Book.cached(receipt, false) ?? ""
+    let received = rows.filter({ r => r.kind == .OAuth && noted.starts_with("${r.id}:") })
+    if !received.is_empty() && !has_tokens_of(received[0], l) { return Adoption { outcome: "adopted" } }
+    // A copy that was stored but never renewed: this was cut short once, or an older omp sent it.
+    let copies = if received.is_empty() { rows.filter({ r => r.kind == .OAuth && has_tokens_of(r, l) }) } else { received.clone() }
+    let is_new = copies.is_empty() || !received.is_empty() && noted.ends_with(":created")
+    if copies.is_empty() {
+        // Saving a login ends the provider's keys, and a failure could not bring them back.
+        if rows.any({ r => r.kind == .Key }) { return Adoption { outcome: "held", reason: "an API key for ${l.provider}" } }
+        if rows.any({ r => replaces(r, l) || same_account(r, l) }) { return Adoption { outcome: "held" } }
+        let _ = Book.save(l)?
+        copies = Book.logins(l.provider, false).filter({ r => r.kind == .OAuth && has_tokens_of(r, l) })
+        if copies.is_empty() { fail AuthError.of("Adopted login for ${l.provider} was not stored") }
+    }
+    let row = copies[0].clone()
+    // Written before the exchange: once the token is spent, only this leads to the one that came after it.
+    let note = "${row.id}:${if is_new { "created" } else { "found" }}"
+    Book.cache(receipt, note, epoch() + RECEIPT_S)
+    if Book.cached(receipt, false) != .Some(note.clone()) {
+        if is_new { let _ = Book.disable(row.id, KEPT_BY_SOURCE, row.data, "") }
+        fail AuthError.of("Adoption of the ${l.provider} login could not be recorded")
+    }
+    match (try renew_as(row, Wish { refused: row.access(), wait_ms: ADOPT_WAIT_MS })) {
+        .Ok(now) => {
+            if has_tokens_of(now, l) { fail AuthError.of("Adopted login for ${l.provider} changed while it was refreshed") }
+            Adoption { outcome: "adopted" }
+        },
+        .Err(e) => {
+            if e.code == "renewal-removed" { fail AuthError.of("Adopted login for ${l.provider} changed while it was refreshed") }
+            if e.definitive == .Some(true) && find_login(l.provider, row.id) is .None { return Adoption { outcome: "rejected" } }
+            // Another one may hold the token's successor and still be saving it, which needs the row.
+            if e.code.starts_with("renewal-") || is_over(e) { fail e }
+            if is_new && !Book.disable(row.id, KEPT_BY_SOURCE, row.data, "") { fail e }
+            Adoption { outcome: "failed", reason: e.message.clone() }
+        },
+    }
+}
