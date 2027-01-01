@@ -396,16 +396,16 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-283 (P3) Upstream auth and usage-limit failures before the first byte rotate credentials by the local retry policy and retry on the same sticky session packages/ai/src/auth-gateway/dispatch.ts:185
 - [x] AUTH-284 (P3) Unsupported options (parallelToolCalls, previousResponseId, seed, logitBias, user) are dropped with a debug log packages/ai/src/auth-gateway/server.ts:295
 - [x] AUTH-285 (P3) Stencil speed header selects fast/ultrafast service tier only for unscoped callers: 403 `This client cannot select a Stencil speed`, 400 `Unsupported Stencil speed for this model` packages/ai/src/auth-gateway/server.ts:542
-- [ ] AUTH-286 (P3) POST /v1/pi/stream carries omp's native request and event stream; GET /v1/pi/models returns the served catalog as specs packages/ai/src/auth-gateway/server.ts:1015
+- [x] AUTH-286 (P3) POST /v1/pi/stream carries omp's native request and event stream; GET /v1/pi/models returns the served catalog as specs packages/ai/src/auth-gateway/server.ts:1015
 - [x] AUTH-287 (P3) GET /v1/models lists each served model once as provider/id with owned_by, api, display_name, context_length, max_output_tokens, input_modalities (no video), supports_tools only when false, kind when not chat packages/ai/src/auth-gateway/server.ts:838
 - [x] AUTH-288 (P3) GET /v1/usage and /v1/credentials/check expose usage reports and per-credential health packages/ai/src/auth-gateway/server.ts:994
 - [ ] AUTH-289 (P3) Media routes: images generations/edits, audio speech/transcriptions, embeddings, rerank, videos and systemone (/v1/systemone and /alpha/decisions), each with 400/404 model errors packages/ai/src/auth-gateway/server.ts:1022
 - [ ] AUTH-290 (P3) /v1/spotlight proxies to Stencil Cloud: 415 for encodings other than identity/gzip/zstd, 413 oversize, 504 after 120s, 502 unreachable packages/ai/src/auth-gateway/routes/spotlight.ts:24
 - [ ] AUTH-291 (P3) GET /v1/tunnel upgrades to a WebSocket delta tunnel (426 without the subprotocol) that routes each REQ like a POST, re-checking client admission per turn packages/ai/src/auth-gateway/server.ts:1146
 - [ ] AUTH-292 (P3) Provider session state is kept server-side per conversation in an LRU with a 1024 MB budget (--session-memory), never shared across scoped clients, closing providers on eviction packages/ai/src/auth-gateway/session-state.ts:36
-- [ ] AUTH-293 (P3) `omp auth-gateway stdio` takes one JSON {id,path,body} per line and replies by id; payloads over 32 MiB get 413 `Request payload exceeds the 32 MiB limit` packages/ai/src/auth-gateway/stdio.ts:1
+- [x] AUTH-293 (P3) `omp auth-gateway stdio` takes one JSON {id,path,body} per line and replies by id; payloads over 32 MiB get 413 `Request payload exceeds the 32 MiB limit` packages/ai/src/auth-gateway/stdio.ts:1
 - [ ] AUTH-294 (P3) Unknown routes 404 `No route: M /path`, handler crashes 500 `internal error` packages/ai/src/auth-gateway/server.ts:1083
-- [ ] AUTH-295 (P3) `auth-gateway status` prints token and broker readiness and hints `Run \`omp auth-gateway token\` or \`omp auth-gateway serve\` to create a bearer token.`; `check [--strict]` probes every broker credential (strict also calls chat) and prints per-provider rows and a summary packages/coding-agent/src/cli/auth-gateway-cli.ts:623
+- [x] AUTH-295 (P3) `auth-gateway status` prints token and broker readiness and hints `Run \`omp auth-gateway token\` or \`omp auth-gateway serve\` to create a bearer token.`; `check [--strict]` probes every broker credential (strict also calls chat) and prints per-provider rows and a summary packages/coding-agent/src/cli/auth-gateway-cli.ts:623
 
 ### CLI: login and auth
 
