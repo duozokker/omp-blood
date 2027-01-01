@@ -154,8 +154,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-086 (P3) Snowflake: prompt for account identifier or URL (normalised to https://<host>.snowflakecomputing.com; rejects non-https, .cn, legacy Snowsight links), OAuth client LOCAL_APPLICATION on 127.0.0.1:54551 path /, scope refresh_token. packages/ai/src/registry/oauth/snowflake.ts:137
 - [x] AUTH-087 (P3) Snowflake refresh without a refresh token keeps a still-valid credential, else tells to /login snowflake or set SNOWFLAKE_ACCOUNT and SNOWFLAKE_PAT. packages/ai/src/registry/oauth/snowflake.ts:149
 - [x] AUTH-088 (P3) If Google grants no plan scope or no refresh token, `google-ai-ultra-reconsent.json` is written in the agent dir and the next login sends prompt=consent and login_hint. packages/ai/src/registry/oauth/google-ai-ultra-consent.ts:22
-- [ ] AUTH-089 (P3) Antigravity CLI: resolves/installs `agy`, runs `agy acp --login --gemini-dir <dir>`, takes the accounts.google.com URL (client id checked, 64 KiB cap), feeds the pasted code or callback URL to stdin, exports credentials; 60 s to URL, 10 min overall. packages/ai/src/registry/oauth/antigravity-cli.ts:153
-- [ ] AUTH-090 (P3) Antigravity login directories without a token older than 24 h are removed at next login; a signed-in but unexported one is kept. packages/ai/src/registry/oauth/antigravity-cli.ts:113
+- [x] AUTH-089 (P3) Antigravity CLI: resolves/installs `agy`, runs `agy acp --login --gemini-dir <dir>`, takes the accounts.google.com URL (client id checked, 64 KiB cap), feeds the pasted code or callback URL to stdin, exports credentials; 60 s to URL, 10 min overall. packages/ai/src/registry/oauth/antigravity-cli.ts:153
+- [x] AUTH-090 (P3) Antigravity login directories without a token older than 24 h are removed at next login; a signed-in but unexported one is kept. packages/ai/src/registry/oauth/antigravity-cli.ts:113
 
 ### Credential store (agent.db)
 
