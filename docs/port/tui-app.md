@@ -168,7 +168,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Slash command completion and hints
 
 - [x] APP-107 (P1) Typing a subcommand prefix lists matching subcommands; the selected one shows its remaining letters plus usage as ghost text, and accepting inserts the name and a space. packages/coding-agent/src/slash-commands/builtin-completions.ts:36, packages/coding-agent/src/slash-commands/builtin-completions.ts:27
-- [ ] APP-108 (P1) A command whose bare form is complete (`/fork`, `/schedule`, `/secrets`, `/sampling`) offers no completion until a letter is typed, so Enter runs it; its ghost text lists `[a|b|c]`. packages/coding-agent/src/slash-commands/builtin-completions.ts:41, packages/coding-agent/src/slash-commands/builtin-completions.ts:239
+- [x] APP-108 (P1) A command whose bare form is complete (`/fork`, `/schedule`, `/secrets`, `/sampling`) offers no completion until a letter is typed, so Enter runs it; its ghost text lists `[a|b|c]`. packages/coding-agent/src/slash-commands/builtin-completions.ts:41, packages/coding-agent/src/slash-commands/builtin-completions.ts:239
 - [x] APP-109 (P1) Usage ghost text shrinks word by word as arguments are typed. packages/coding-agent/src/slash-commands/builtin-completions.ts:256
 - [x] APP-110 (P1) `/effort` completes only the levels of the current model and marks the active one with `(current)`. packages/coding-agent/src/slash-commands/builtin-completions.ts:60
 - [ ] APP-111 (P2) `/model @…` completes configured role aliases, roles of the cycle order first, and keeps a typed `:suffix`. packages/coding-agent/src/slash-commands/builtin-completions.ts:278
