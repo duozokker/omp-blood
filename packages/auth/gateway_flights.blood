@@ -1,0 +1,140 @@
+/// Answers of the gateway on their way to clients. A worker begins one, a task of its own writes it, and the listener sends what is
+/// there and is woken when there is more.
+namespace omp.auth
+
+priv struct GatewayFlight {
+    number: u64
+    /// The request at the listener, which tells when its client has gone.
+    request: u64
+    /// What is to be run. Nothing for an answer that goes out in one piece.
+    turn: Option<GatewayTurn> = .None
+    is_running: bool = false
+    out: str = ""
+    sent_ns: u64 = 0
+    is_over: bool = false
+    has_left: bool = false
+}
+
+priv struct FlightBoard { all: Vec<GatewayFlight> = [], count: u64 = 0, is_closing: bool = false }
+
+priv struct Flights { board: std.sync.Shared<std.sync.Mutex<FlightBoard>>, work: std.sync.Shared<std.sync.Semaphore>, listener: http.ServerHandle }
+
+priv const COMMENT_NS: u64 = 15_000_000_000
+
+priv fn flights_new(move listener: http.ServerHandle) -> Flights { Flights { board: std.sync.Shared.new_mutex(FlightBoard {}), work: std.sync.Shared.new(std.sync.Semaphore.new(0)), listener } }
+priv fn flights_release(move f: Flights) {
+    let Flights { board, work, listener } = move f
+    std.sync.Shared.release_mutex(move board)
+    std.sync.Shared.release(move work)
+    listener.release()
+}
+priv fn Flights.ring(f: Flights) { std.sync.Shared.with(f.work) { w => w.release(1) } }
+
+priv fn flights_close(f: Flights) {
+    std.sync.Shared.with_mutex(f.board) { mut b => b.is_closing = true; for i in 0..b.all.len() { b.all[i].has_left = true } }
+    f.ring()
+}
+
+/// Takes an answer up. With a `turn` it is run and sent piece by piece.
+priv fn flights_begin(f: Flights, request: u64, turn: Option<GatewayTurn>) -> u64 {
+    let number = std.sync.Shared.with_mutex(f.board) { mut b =>
+        b.count += 1
+        b.all.push(GatewayFlight { number: b.count, request, turn: turn.clone(), has_left: b.is_closing })
+        b.count
+    }
+    if turn is .Some(_) { f.ring() }
+    number
+}
+
+priv fn flights_has_left(f: Flights, number: u64) -> bool {
+    std.sync.Shared.with_mutex(f.board) { mut b => match b.all.find_index({ x => x.number == number }) { .Some(i) => b.all[i].has_left, .None => true } }
+}
+
+priv fn flights_forget(f: Flights, number: u64) { std.sync.Shared.with_mutex(f.board) { mut b => b.all = b.all.filter({ x => x.number != number }) } }
+
+/// The client of this request has gone, or has everything.
+priv fn flights_leave(f: Flights, request: u64) {
+    std.sync.Shared.with_mutex(f.board) { mut b =>
+        b.all = b.all.filter({ x => x.request != request || !x.is_over })
+        for i in 0..b.all.len() { if b.all[i].request == request { b.all[i].has_left = true } }
+    }
+}
+
+priv fn Flights.write(f: Flights, number: u64, text: str) -> bool {
+    let goes_on = std.sync.Shared.with_mutex(f.board) { mut b =>
+        match b.all.find_index({ x => x.number == number }) { .Some(i) => { if !b.all[i].has_left { b.all[i].out.push(text) }; !b.all[i].has_left }, .None => false }
+    }
+    if goes_on && !text.is_empty() { f.listener.wake() }
+    goes_on
+}
+
+priv fn flights_is_behind(f: Flights, number: u64) -> bool {
+    std.sync.Shared.with_mutex(f.board) { mut b => match b.all.find_index({ x => x.number == number }) { .Some(i) => !b.all[i].out.is_empty(), .None => false } }
+}
+
+/// Moves what is ready into `out`, or a comment after a long silence, so that nobody takes the connection for dead.
+priv fn flights_pull(f: Flights, number: u64, now_ns: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    std.sync.Shared.with_mutex(f.board) { mut b =>
+        let .Some(i) = b.all.find_index({ x => x.number == number }) else { return .Abort }
+        if b.all[i].out.is_empty() {
+            if b.all[i].is_over { return .Done }
+            if b.all[i].sent_ns == 0 { b.all[i].sent_ns = now_ns }
+            if now_ns - b.all[i].sent_ns < COMMENT_NS { return .Wait }
+            out.push_str(match b.all[i].turn { .Some(t) if t.wire == .Messages => "event: ping\ndata: {\"type\":\"ping\"}\n\n", _ => ": keepalive\n\n" })
+        } else {
+            out.push_str(b.all[i].out)
+            b.all[i].out = ""
+        }
+        b.all[i].sent_ns = now_ns
+        .More
+    }
+}
+
+priv fn Flights.take(f: Flights) -> (Vec<u64>, bool) {
+    std.sync.Shared.with_mutex(f.board) { mut b =>
+        let ready: Vec<u64> = []
+        for i in 0..b.all.len() { if b.all[i].turn is .Some(_) && !b.all[i].is_running { b.all[i].is_running = true; ready.push(b.all[i].number) } }
+        (ready, b.is_closing)
+    }
+}
+
+priv fn flights_run_one(f: Flights, desk: GatewayDesk, number: u64)
+    needs { omp.core.Llm, Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let found: Option<GatewayTurn> = std.sync.Shared.with_mutex(f.board) { mut b => match b.all.find_index({ x => x.number == number }) { .Some(i) => b.all[i].turn.clone(), .None => .None } }
+    let .Some(turn) = found else { return }
+    streamed_answer(turn, { => flights_is_behind(f, number) }) { text => f.write(number, text) }
+    finish_turn(turn, desk)
+    std.sync.Shared.with_mutex(f.board) { mut b =>
+        for i in 0..b.all.len() { if b.all[i].number == number { b.all[i].is_over = true } }
+        b.all = b.all.filter({ x => x.number != number || !x.has_left })
+    }
+    f.listener.wake()
+}
+
+/// Runs streamed turns until `close`, and then those that are under way to their end.
+priv fn flights_serve(f: Flights, desk: GatewayDesk)
+    needs { omp.core.Llm, Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            std.sync.Shared.with(f.work) { w => w.acquire(1) }
+            let (ready, closes) = f.take()
+            for number in ready { running.push_linear(fork { flights_run_one(f, desk, number) }) }
+            running = still_running(move running)
+            if closes { break }
+        }
+        Vec.drain_with(move running) { move t => t.join_ok() }
+    }
+}
+
+priv fn still_running(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let still = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    loop {
+        let .Ok(t) = try all.pop_linear() else { break () }
+        if t.is_finished() { t.join_ok() } else { still.push_linear(move t) }
+    }
+    Vec.drain_with(move all) { move t => t.join_ok() }
+    still
+}
