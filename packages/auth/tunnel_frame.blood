@@ -1,0 +1,149 @@
+/// The wire format of `omp-tunnel.v1`, upstream's WebSocket tunnel to the gateway.
+///
+/// One binary message is one frame: `type | lane | seq | body`, the numbers as LEB128. A request body travels as what changed since the
+/// anchor, the body before it on the same socket: its first `keep` bytes are reused, and the rest is one zstd frame whose dictionary is
+/// what is left of the anchor plus the end of the answer to it. `rebuilt_body` undoes that and checks length and XXH64.
+namespace omp.auth
+
+priv const TUNNEL_NAME: str = "omp-tunnel.v1"
+/// How much of an answer the next request may refer to.
+priv const TUNNEL_TAIL: u64 = 262_144
+/// The largest whole number JavaScript keeps exact.
+priv const MOST_UINT: u64 = 9_007_199_254_740_991
+
+priv struct TunnelHead { path: str, headers: Vec<(str, str)>, base: u64, keep: u64, len: u64, sum: str, payload: u64 }
+
+/// What a client may send.
+priv enum TunnelFrame { Ask { seq: u64, head: TunnelHead, chunk: Vec<u8> }, More { seq: u64, chunk: Vec<u8> }, Cancel { seq: u64 }, Stray }
+
+/// The request before, and the end of its answer when that came whole.
+priv struct TunnelAnchor { seq: u64, body: Vec<u8>, answer: Vec<u8> = [] }
+
+priv fn push_uint(mut out: Vec<u8>, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        out.push((rest % 128 + 128).to_u8())
+        rest /= 128
+    }
+    out.push(rest.to_u8())
+}
+
+/// The number at `at`, which moves behind it.
+priv fn take_uint(data: Vec<u8>, mut at: u64) -> Option<u64> {
+    let n: u64 = 0
+    let scale: u64 = 1
+    for _ in 0..8 {
+        if at >= data.len() { return .None }
+        let b = data[at].to_u64()
+        at += 1
+        n += b % 128 * scale
+        if b < 128 { return if n > MOST_UINT { .None } else { .Some(n) } }
+        scale *= 128
+    }
+    .None
+}
+
+priv fn uint_field(v: std.json.Value, key: str) -> Option<u64> {
+    let n = omp.core.at(v, key)?.as_i64()?
+    if n < 0 || n.to_u64() > MOST_UINT { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn tunnel_head(bytes: [u8]) -> Option<TunnelHead> {
+    let text = (try std.text.from_utf8(bytes.to_vec())).ok()?
+    let v = (try std.json.Value.parse(text)).ok()?
+    let path = omp.core.text_at(v, "path")?
+    let sum = omp.core.text_at(v, "sum")?
+    if !path.starts_with("/") || sum.len() != 16 { return .None }
+    for i in 0..16 { if !(sum.byte(i) >= '0' && sum.byte(i) <= '9' || sum.byte(i) >= 'a' && sum.byte(i) <= 'f') { return .None } }
+    let headers: Vec<(str, str)> = []
+    if omp.core.at(v, "h") is .Some(h) {
+        if !h.is_object() { return .None }
+        for (name, value) in fields_in(h) { headers.push((std.text.ascii_lower_str(name), value.as_str()?.clone())) }
+    }
+    .Some(TunnelHead { path, headers, base: uint_field(v, "base")?, keep: uint_field(v, "keep")?, len: uint_field(v, "len")?, sum, payload: uint_field(v, "plen")? })
+}
+
+/// A message of the client; nothing when it is no frame of this protocol.
+priv fn tunnel_frame(data: Vec<u8>) -> Option<TunnelFrame> {
+    if data.is_empty() { return .None }
+    let at: u64 = 1
+    if take_uint(data, mut at)? != 0 { return .None }
+    let seq = take_uint(data, mut at)?
+    .Some(match data[0] {
+        1 => {
+            let size = take_uint(data, mut at)?
+            if size > data.len() - at { return .None }
+            .Ask { seq, head: tunnel_head(data[at..at + size])?, chunk: data[at + size..data.len()].to_vec() }
+        },
+        2 => .More { seq, chunk: data[at..data.len()].to_vec() },
+        3 => .Cancel { seq },
+        0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x20 | 0x21 => .Stray,
+        _ => return .None,
+    })
+}
+
+priv fn framed(kind: u8, seq: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind, 0]
+    push_uint(mut out, seq)
+    out.push_bytes(body)
+    out
+}
+
+pub struct TunnelLimits {
+    /// A socket that asks nothing for so long is closed, and so is one this old.
+    pub idle_ms: u64 = 300_000
+    pub lifetime_ms: u64 = 3_600_000
+    pub max_body: u64 = 16_777_216
+    /// The largest message, both ways.
+    pub max_frame: u64 = 262_144
+}
+
+priv fn hello_frame(l: TunnelLimits) -> Vec<u8> {
+    framed(0x10, 0, std.bytes.of_str("{\"v\":1,\"max_body\":${l.max_body},\"max_frame\":${l.max_frame},\"idle_ms\":${l.idle_ms},\"lifetime_ms\":${l.lifetime_ms},\"anchors\":true,\"lanes\":1}"))
+}
+
+priv fn head_frame(seq: u64, status: u64, headers: Vec<(str, str)>) -> Vec<u8> {
+    let h = omp.core.Obj.new()
+    for (k, v) in headers { h.text(k, v) }
+    let o = omp.core.Obj.new()
+    o.uint("status", status)
+    o.put("h", omp.core.Obj.done(move h))
+    framed(0x11, seq, std.bytes.of_str(omp.core.Obj.encode(move o)))
+}
+
+priv fn data_frame(seq: u64, chunk: [u8]) -> Vec<u8> { framed(0x12, seq, chunk) }
+priv fn end_frame(seq: u64, is_complete: bool, bytes: u64) -> Vec<u8> { framed(0x13, seq, std.bytes.of_str("{\"complete\":$is_complete,\"bytes\":$bytes}")) }
+/// Nothing was asked of a model yet: the client may send the request another way.
+priv fn refused_frame(seq: u64, code: str) -> Vec<u8> { framed(0x14, seq, std.bytes.of_str("{\"code\":\"$code\",\"started\":false}")) }
+priv fn goaway_frame(reason: str) -> Vec<u8> { framed(0x20, 0, std.bytes.of_str("{\"reason\":\"$reason\"}")) }
+
+/// The body a request stands for, or the code that says why there is none.
+priv fn rebuilt_body(head: TunnelHead, payload: Vec<u8>, anchor: Option<TunnelAnchor>) -> Result<Vec<u8>, str> {
+    let bad: Result<Vec<u8>, str> = .Err("bad_delta")
+    let body: Vec<u8> = []
+    let dictionary: Vec<u8> = []
+    if head.base == 0 {
+        if head.keep != 0 { return bad }
+    } else {
+        let .Some(a) = anchor else { return .Err("base_unknown") }
+        if a.seq != head.base { return .Err("base_unknown") }
+        if head.keep > a.body.len() { return bad }
+        body.push_bytes(a.body[0..head.keep])
+        dictionary.push_bytes(a.body[head.keep..a.body.len()])
+        dictionary.push_bytes(a.answer.view_of())
+    }
+    if head.keep > head.len { return bad }
+    // One byte more tells a payload that is too long from one that fits.
+    let most = head.len - head.keep + 1
+    let rest = match try { if dictionary.is_empty() { std.compress.zstd.decompress(payload.view_of(), most)? } else { std.compress.zstd.decompress_with_dict(payload.view_of(), std.compress.zstd.Dict.raw_content(dictionary.view_of()), most)? } } { .Ok(r) => r, .Err(_) => return bad }
+    if rest.len() != head.len - head.keep { return bad }
+    body.push_bytes(rest.view_of())
+    let sum = std.hash.xxh64(body.view_of(), 0)
+    let bytes: Vec<u8> = []
+    for i in 0..8 { bytes.push((sum >> (56 - 8 * i) & 0xff).to_u8()) }
+    if std.enc.hex_str(bytes.view_of()) != head.sum { return bad }
+    .Ok(body)
+}
+
+/// The last bytes of `answer` that the next request may refer to.
+priv fn answer_tail(answer: [u8]) -> Vec<u8> { answer[(if answer.len() > TUNNEL_TAIL { answer.len() - TUNNEL_TAIL } else { 0 })..answer.len()].to_vec() }
