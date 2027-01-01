@@ -159,37 +159,16 @@ const plainTheme = new Proxy(
 	{ name: "dark", fg: (_color, text) => String(text), bg: (_color, text) => String(text) },
 	{ get: (target, key) => target[key] ?? (typeof key === "string" ? text => String(text ?? "") : undefined) },
 );
-export const themeNow = () => {
-	const colors = facts.theme?.colors;
-	if (!colors) return plainTheme;
-	const wrap = (open, close) => text => `\u001b[${open}m${text}\u001b[${close}m`;
-	return Object.assign(Object.create(plainTheme), {
-		name: facts.theme.name,
-		fg: (color, text) => (colors[color] ? `${colors[color]}${text}\u001b[39m` : String(text)),
-		bg: (color, text) => (colors[color] ? `${colors[color]}${text}\u001b[49m` : String(text)),
-		bold: wrap(1, 22),
-		italic: wrap(3, 23),
-		underline: wrap(4, 24),
-		inverse: wrap(7, 27),
-		strikethrough: wrap(9, 29),
-	});
-};
+/** `draw.mjs`, once something draws: it brings a whole user interface library along. */
+let drawing;
+export const loadDrawing = async () => (drawing ??= await import("./draw.mjs"));
+export const drawn = () => drawing;
+export const themeNow = () => drawing?.themeNow() ?? plainTheme;
 
 const labelOf = option => (typeof option === "string" ? option : option.label);
 
-/** Widgets, headers and footers as rows: a list of lines, or an object that renders itself. */
-export function rowsOf(content, width) {
-	const made = typeof content === "function" ? content(undefined, themeNow()) : content;
-	if (made === undefined || made === null) return undefined;
-	if (typeof made === "string") return made.split("\n");
-	if (Array.isArray(made)) return made.map(String);
-	if (typeof made.render === "function") return made.render(width).map(String);
-	throw unported("@oh-my-pi/pi-tui nodes from extensions");
-}
-
-const width = () => facts.columns ?? 80;
 const show = (slot, key, content, options) => {
-	if (facts.hasUI) tell("ui", { slot, key, rows: rowsOf(content, width()) ?? null, options });
+	if (facts.hasUI) void loadDrawing().then(draw => draw.place(slot, key, content, options));
 };
 
 /** `signal` closes an open dialog, `budget` stands still while a person decides. */
@@ -216,9 +195,15 @@ export function createUi(signal, budget) {
 		input: (title, placeholder, more) => dialog("input", { title, placeholder }, more),
 		editor: (title, prefill, more, editor) => dialog("editor", { title, prefill, editor }, more),
 		...(facts.hasUI ? { formDialog: (html, more) => dialog("form", { html }, more) } : {}),
-		custom: async () => {
-			if (facts.mode === "tui") throw unported("ctx.ui.custom");
-			return undefined;
+		custom: async (factory, options) => {
+			if (facts.mode !== "tui") return undefined;
+			const draw = await loadDrawing();
+			budget?.pause();
+			try {
+				return await draw.custom(factory, { ...options, signal: options?.signal ?? signal });
+			} finally {
+				budget?.resume();
+			}
 		},
 		notify: (message, type = "info") => tell("notify", { message: String(message), type }),
 		setStatus: (key, text) => tell("ui", { slot: "status", key, text: text ?? null }),
@@ -239,7 +224,7 @@ export function createUi(signal, budget) {
 			return themeNow();
 		},
 		getAllThemes: async () => (facts.hasUI ? ((await ask("themes")) ?? []) : []),
-		getTheme: async () => undefined,
+		getTheme: async name => (await loadDrawing()).namedTheme(name),
 		setTheme: async theme => (facts.hasUI ? ask("setTheme", { theme: typeof theme === "string" ? theme : theme?.name }) : { success: false, error: "UI not available" }),
 		getToolsExpanded: () => facts.toolsExpanded ?? false,
 		setToolsExpanded: expanded => tell("ui", { slot: "expanded", on: expanded }),
@@ -281,7 +266,7 @@ export function createContext({ signal, budget, agent, context } = {}) {
 			getAll: models.list,
 			getAvailable: models.list,
 			find: (provider, id) => models.resolve(`${provider}/${id}`),
-			getApiKey: async () => undefined,
+			getApiKey: model => ask("apiKey", { model: `${model.provider}/${model.id}` }),
 		},
 		get model() {
 			return facts.model;
@@ -356,7 +341,7 @@ const TIERS = {
 
 export function createExtension(given, resolved) {
 	const maps = ["handlers", "tools", "commands", "flags", "shortcuts", "messageRenderers", "todoBackends", "providers"];
-	return { path: given, resolvedPath: resolved, linkSchemes: [], ...Object.fromEntries(maps.map(name => [name, new Map()])) };
+	return { path: given, resolvedPath: resolved, linkSchemes: [], thinkingRenderers: [], textRenderers: [], ...Object.fromEntries(maps.map(name => [name, new Map()])) };
 }
 
 /** Functions only, no `this`: extensions take `pi.on` and its siblings off the object. */
@@ -394,8 +379,14 @@ export function createApi(extension) {
 			changed();
 		},
 		registerMessageRenderer: (type, renderer) => put(extension.messageRenderers, type, renderer),
-		registerAssistantThinkingRenderer: later("registerAssistantThinkingRenderer"),
-		registerAssistantTextRenderer: later("registerAssistantTextRenderer"),
+		registerAssistantThinkingRenderer: renderer => {
+			extension.thinkingRenderers.push(renderer);
+			changed();
+		},
+		registerAssistantTextRenderer: renderer => {
+			extension.textRenderers.push(renderer);
+			changed();
+		},
 		registerTranscriptPresenter: later("registerTranscriptPresenter"),
 		registerComposerShape: later("registerComposerShape"),
 		registerFileWriteFallback: later("registerFileWriteFallback"),
