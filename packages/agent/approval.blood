@@ -6,7 +6,14 @@ namespace omp.agent
 pub enum Source { Tool, User, Mode, Restriction }
 
 @derive(Copy, Eq, Show)
-pub struct Decision { pub policy: omp.core.Policy, pub source: Source }
+pub struct Decision {
+    pub policy: omp.core.Policy
+    pub source: Source
+    /// Asked for what the call touches (`always-ask-cached`): a yes is remembered for that and not for the tool.
+    pub by_target: bool = false
+    /// The rule stands under the tool's old name.
+    pub old_rule: bool = false
+}
 
 priv fn rank(t: omp.core.Tier) -> u64 { match t { .Read => 0, .Write => 1, .Exec => 2 } }
 
@@ -31,11 +38,19 @@ priv fn by_mode(risk: omp.core.Risk, mode: str, user: Option<omp.core.Policy>) -
     if risk.override { return Decision { policy: if risk.policy == .Some(.Allow) { .Allow } else { .Prompt }, source: .Tool } }
     if risk.policy is .Some(p) { return Decision { policy: p, source: .Tool } }
     if user is .Some(p) { return Decision { policy: p, source: .User } }
+    if mode == "always-ask-cached" && !risk.targets.is_empty() { return Decision { policy: .Prompt, source: .Mode, by_target: true } }
     Decision { policy: if rank(risk.tier) <= highest(mode) { .Allow } else { .Prompt }, source: .Mode }
 }
 
-priv fn user_policy(tool: str) -> Option<omp.core.Policy> needs { omp.core.Settings } {
-    let rules = omp.core.Settings.value("tools.approval") ?? return .None
+/// The person's rule for a tool, and whether it stands under the old name of it. There a `deny` and a `prompt` still count, an `allow` does not.
+pub fn user_policy(tool: str, old_name: Option<str>) -> (Option<omp.core.Policy>, bool) needs { omp.core.Settings } {
+    let rules = omp.core.Settings.value("tools.approval") ?? return (.None, false)
+    let own = rule_in(rules, tool)
+    if own is .Some(_) { return (own, false) }
+    match old_name { .Some(old) => match rule_in(rules, old) { .None | .Some(.Allow) => (.None, false), p => (p, true) }, .None => (.None, false) }
+}
+
+priv fn rule_in(rules: std.json.Value, tool: str) -> Option<omp.core.Policy> {
     match std.text.ascii_lower_str(omp.core.text_or(rules, tool, "").trim()) {
         "allow" => .Some(.Allow),
         "deny" => .Some(.Deny),
@@ -44,24 +59,26 @@ priv fn user_policy(tool: str) -> Option<omp.core.Policy> needs { omp.core.Setti
     }
 }
 
-/// `yolo` forces the mode of `--auto-approve`; the person's own rules stay in force.
-priv fn decision_for(call: omp.core.ToolCall, risk: omp.core.Risk, yolo: bool) -> Decision needs { omp.core.Settings, Memo } {
+/// `yolo` forces the mode of `--auto-approve`; the person's own rules stay in force. What was allowed counts in `session` only.
+priv fn decision_for(call: omp.core.ToolCall, risk: omp.core.Risk, yolo: bool, session: str) -> Decision needs { omp.core.Settings, Memo } {
     let mode = if yolo { "yolo" } else { omp.core.setting_text("tools.approvalMode", "yolo") }
-    let d = decide(risk, mode, user_policy(call.name))
-    if d.policy == .Prompt && d.source == .Mode && Memo.granted(grant_key(call, risk)) { return Decision { policy: .Allow, source: .Mode } }
+    let (own, old_rule) = user_policy(call.name, risk.old_name)
+    let d = decide(risk, mode, own)
+    d.old_rule = old_rule && d.source == .User
+    if d.policy == .Prompt && d.source == .Mode && (if d.by_target { covers(risk, session) } else { Memo.granted(grant_key(call, risk, session)) }) { return Decision { policy: .Allow, source: .Mode } }
     d
 }
 
-priv fn grant_key(call: omp.core.ToolCall, risk: omp.core.Risk) -> str { "${call.name}/${tier_name(risk.tier)}" }
+priv fn grant_key(call: omp.core.ToolCall, risk: omp.core.Risk, session: str) -> str { "$session\0${call.name}/${tier_name(risk.tier)}" }
 
 /// Lets the call pass or says why not, in the words the model reads.
 /// `hosted`: a program in front of the agent answers, and words a refusal itself.
-priv fn refusal(call: omp.core.ToolCall, risk: omp.core.Risk, d: Decision, interactive: bool, hosted: bool) -> Option<str> needs { omp.core.Front, Memo } {
+priv fn refusal(call: omp.core.ToolCall, risk: omp.core.Risk, d: Decision, session: str, interactive: bool, hosted: bool) -> Option<str> needs { omp.core.Front, Memo } {
     let name = call.name
     match d.policy {
         .Allow => return .None,
         .Deny if d.source == .Tool => return .Some("Tool \"$name\" is blocked by tool policy.${reason_line(risk.reason ?? "")}"),
-        .Deny => return .Some("Tool \"$name\" is blocked by user policy.\nTo allow: remove \"tools.approval.$name: deny\" from config."),
+        .Deny => return .Some(denied_by_rule(name, risk, d)),
         .Prompt => {},
     }
     let why = (risk.restricted ?? "").clone()
@@ -71,22 +88,31 @@ priv fn refusal(call: omp.core.ToolCall, risk: omp.core.Risk, d: Decision, inter
     if !interactive && !hosted {
         return .Some("Tool \"$name\" requires approval but no interactive UI available.\nOptions:\n  1. Set tools.approvalMode: yolo in /settings\n  2. Add tools.approval.$name: allow to config\n  3. Use an interactive UI to approve the tool call")
     }
-    let lasting: Vec<str> = if d.source == .Mode { [name.clone()] } else { [] }
     let shown = risk.clone()
     if d.source == .Restriction {
         shown.reason = .Some(why)
         shown.override = true
     }
-    let answer = omp.core.Front.approve(omp.core.ApprovalPrompt { call: call.clone(), risk: shown, lasting })
+    if d.by_target && shown.reason is .None { shown.reason = .Some("target not yet approved") }
+    let (grants, folder) = if d.by_target { Memo.offer(risk.targets) } else { ([], .None) }
+    let answer = omp.core.Front.approve(omp.core.ApprovalPrompt { call: call.clone(), risk: shown, session: d.source == .Mode && !d.by_target, grants, folder })
     match answer.approval {
         .Deny if hosted && !answer.reason.is_empty() => .Some(answer.reason.clone()),
         .Deny => .Some("Tool call denied by user: $name${reason_line(answer.reason)}"),
         .Once => .None,
         .Session | .Always => {
-            if d.source == .Mode { Memo.grant(grant_key(call, risk)) }
+            if d.by_target {
+                if answer.grant is .Some(i) && i < grants.len() { Memo.remember(grants[i].keys.map({ k => target_key(risk.tier, k) }), name, if answer.approval == .Always { .None } else { .Some(session) }) }
+            } else if d.source == .Mode { Memo.grant(grant_key(call, risk, session)) }
             .None
         },
     }
+}
+
+/// Why a tool is off, in the words the model reads.
+pub fn denied_by_rule(name: str, risk: omp.core.Risk, d: Decision) -> str {
+    let key = if d.old_rule { (risk.old_name ?? name).clone() } else { name.clone() }
+    "Tool \"$key\" is blocked by user policy.\nTo allow: remove \"tools.approval.$key: deny\" from config."
 }
 
 priv fn reason_line(reason: str) -> str { if reason.is_empty() { "" } else { "\nReason: $reason" } }
@@ -98,6 +124,7 @@ pub fn approval_text(prompt: omp.core.ApprovalPrompt) -> str {
     if prompt.risk.lines.is_empty() {
         if prompt.call.arguments.is_object() && prompt.call.arguments.len() > 0 { lines.push("Arguments:\n${elided(pretty(prompt.call.arguments), 2_000)}") }
     } else { for l in prompt.risk.lines { if !l.is_empty() { lines.push(l.clone()) } } }
+    if prompt.folder is .Some(f) { lines.append_move(f.lines(omp.core.FOLDER_LINES)) }
     std.text.join(lines, "\n")
 }
 
