@@ -1,0 +1,303 @@
+/// Low priority for Claude subscriptions, which `/slow on` allows. Past the limit of a session Anthropic may go on serving an
+/// account: first on a small wrap-up allowance, then, where it offers so, on spare capacity. A request asks for that with
+/// `anthropic-usage-limit: slow`; the server answers with its state in `anthropic-ratelimit-unified-*` headers and, while nothing is
+/// free, with 429 or 529, after which the same request goes out again when the server says so.
+namespace omp.llm
+
+priv const MIN_RETRY_MS: i64 = 5_000
+priv const MAX_RETRY_MS: i64 = 600_000
+priv const MIN_MAX_WAIT_MS: i64 = 60_000
+priv const MAX_MAX_WAIT_MS: i64 = 21_600_000
+/// How long the lane stays closed after waiting for too long.
+priv const COOL_OFF_MS: i64 = 600_000
+/// The limit of the session must reset this much later to count as the next one.
+priv const RESET_GRACE_S: i64 = 60
+/// The longest time a used-up allowance closes the lane, whatever the server says: 8 days.
+priv const MAX_BLOCK_S: i64 = 691_200
+/// A reset farther away than this is told with its weekday.
+priv const SAME_DAY_MS: i64 = 72_000_000
+priv const UNIFIED: str = "anthropic-ratelimit-unified-"
+
+/// What the headers of one answer say about the limits. Times are seconds since 1970.
+pub struct SlowSignal {
+    /// `treatment` offers the lane.
+    offer: str = ""
+    /// `active`, `not_needed`, `slot_busy`, `weekly_limit`, `budget_exhausted`, `ineligible`, `off` or something newer.
+    status: str = ""
+    retry_ms: Option<i64> = .None
+    max_wait_ms: Option<i64> = .None
+    /// The part of the week's allowance for the lane that is used, 0 to 1.
+    used: Option<f64> = .None
+    budget_reset: Option<i64> = .None
+    reset: Option<i64> = .None
+    session_reset: Option<i64> = .None
+    week_reset: Option<i64> = .None
+    /// The answer names a limit that was hit.
+    names_limit: bool = false
+    /// Paid extra usage serves the account.
+    extra_in_use: bool = false
+    extra_allowed: bool = false
+    /// How much of the wrap-up allowance of the session and of the week is used.
+    wrap_up: Option<(f64, f64)> = .None
+}
+
+/// Work past a limit on the wrap-up allowance.
+struct WrapUp { is_weekly: bool, reset: Option<i64>, extra: bool, number: u64 }
+
+/// A failure that came before any content.
+pub struct SlowFailure {
+    pub status: u64
+    /// 529, or an error of that kind.
+    pub overloaded: bool
+    pub signal: SlowSignal
+    /// The request asked for the lane.
+    pub sent_slow: bool
+    pub waited_ms: i64
+    pub waits: u64
+}
+
+/// One account's state.
+pub struct SlowLane {
+    /// Until when requests go out at low priority.
+    until: Option<i64> = .None
+    offered: Option<i64> = .None
+    /// The window a person left; `/slow on` takes it up again.
+    stopped: Option<i64> = .None
+    cooling_ms: i64 = 0
+    blocked: i64 = 0
+    /// The lane's own allowance is used up, not the week's limit.
+    is_spent: bool = false
+    used: Option<f64> = .None
+    retry_ms: i64 = 20_000
+    max_wait_ms: i64 = 1_200_000
+    wrap: Option<WrapUp> = .None
+    wraps: u64 = 0
+    /// What the person should read, with its level: `info` or `warning`. Whoever asked takes it out.
+    pub said: Vec<(str, str)> = []
+}
+
+pub fn SlowSignal.of(headers: Vec<(str, str)>) -> SlowSignal {
+    let extra = unified(headers, "overage-status")
+    SlowSignal {
+        offer: unified(headers, "slow-offer"), status: unified(headers, "slow-status")
+        retry_ms: in_ms(number_in(headers, "slow-retry-after")), max_wait_ms: in_ms(number_in(headers, "slow-max-wait"))
+        used: match number_in(headers, "slow-budget-utilization") { .Some(x) => .Some(std.num.min(1.0, x)), .None => .None }
+        budget_reset: seconds_in(headers, "slow-budget-reset"), reset: seconds_in(headers, "reset")
+        session_reset: seconds_in(headers, "5h-reset"), week_reset: seconds_in(headers, "7d-reset")
+        names_limit: unified(headers, "representative-claim") != "" || extra != "", extra_in_use: unified(headers, "overage-in-use") == "true"
+        extra_allowed: extra == "allowed" || extra == "allowed_warning"
+        wrap_up: if unified(headers, "status") == "" { .None } else { .Some((number_in(headers, "grace-5h-utilization") ?? 0.0, number_in(headers, "grace-7d-utilization") ?? 0.0)) }
+    }
+}
+
+priv fn unified(headers: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in headers { if std.text.ascii_lower_str(k) == "$UNIFIED$name" { return v.trim().clone() } }
+    ""
+}
+
+priv fn number_in(headers: Vec<(str, str)>, name: str) -> Option<f64> { not_negative(unified(headers, name)) }
+
+priv fn seconds_in(headers: Vec<(str, str)>, name: str) -> Option<i64> { match number_in(headers, name) { .Some(x) => .Some(x.to_i64()), .None => .None } }
+
+priv fn not_negative(text: str) -> Option<f64> {
+    if text == "" { return .None }
+    match (try std.num.parse_f64(text)) { .Ok(x) if x >= 0.0 && x < 1.0e15 => .Some(x), _ => .None }
+}
+
+priv fn in_ms(seconds: Option<f64>) -> Option<i64> { match seconds { .Some(x) => .Some((x * 1000.0).round().to_i64()), .None => .None } }
+
+/// The time of day of a reset for people, `zone` seconds east of Greenwich: `05:00 AM`, with the weekday when it is not today.
+pub fn reset_clock(at: i64, now_ms: i64, zone: i64) -> str {
+    let civil = std.time.at_offset(std.time.Timestamp { ns: at * 1_000_000_000 }, zone)
+    let day = if at * 1000 - now_ms > SAME_DAY_MS { std.time.format_civil(civil, "%a ") } else { "" }
+    let hour = civil.time.hour.to_i64()
+    let shown = if hour % 12 == 0 { 12 } else { hour % 12 }
+    "$day${if shown < 10 { "0" } else { "" }}$shown${std.time.format_civil(civil, ":%M")} ${if hour < 12 { "AM" } else { "PM" }}"
+}
+
+/// Until when requests ask for low priority. The window ends by itself once the limit has reset.
+pub fn SlowLane.active_until(mut l: SlowLane, now: i64) -> Option<i64> {
+    let until = l.until?
+    if now >= (until + RESET_GRACE_S) * 1000 {
+        l.leave(false)
+        return .None
+    }
+    .Some(until)
+}
+
+/// Ends the window. Only what a person stopped can be taken up again without a new offer.
+priv fn SlowLane.leave(mut l: SlowLane, by_person: bool) {
+    l.stopped = if by_person { l.until } else { .None }
+    if !by_person { l.offered = .None }
+    l.until = .None
+}
+
+/// `/slow off`. Answers whether the lane was in use.
+pub fn SlowLane.stop(mut l: SlowLane) -> bool {
+    if l.until is .None { return false }
+    l.leave(true)
+    true
+}
+
+/// `/slow on`: enters the lane if the server offered it. Answers until when, or why not.
+pub fn SlowLane.enter(mut l: SlowLane, now: i64, zone: i64) -> Result<i64, str> {
+    if l.active_until(now) is .Some(_) { return .Err("Low priority is already on.") }
+    if now < l.blocked * 1000 {
+        return .Err(if l.is_spent { "This week's low-priority allowance is used up. It is offered again after your weekly limit resets." }
+            else { "Your weekly Claude limit is reached; low priority is unavailable until it resets at ${reset_clock(l.blocked, now, zone)}." })
+    }
+    if now < l.cooling_ms { return .Err("Low priority is taking a break until ${reset_clock((l.cooling_ms + 999) / 1000, now, zone)} after waiting too long for spare capacity.") }
+    for window in [l.stopped, l.offered] {
+        if window is .Some(until) && until * 1000 > now {
+            l.until = .Some(until)
+            l.stopped = .None
+            return .Ok(until)
+        }
+    }
+    .Err("Low priority isn't available right now. Anthropic offers it after a Claude subscription reaches its session limit.")
+}
+
+priv fn SlowLane.tell(mut l: SlowLane, level: str, text: str) { l.said.push((level.clone(), text.clone())) }
+
+priv fn SlowLane.end(mut l: SlowLane, level: str, why: str) {
+    if l.until is .None { return }
+    l.leave(false)
+    l.tell(level, why)
+}
+
+/// Takes over how fast the server wants to be asked, and how much is used.
+priv fn SlowLane.pace(mut l: SlowLane, s: SlowSignal) {
+    if s.retry_ms is .Some(ms) { l.retry_ms = std.num.min(MAX_RETRY_MS, std.num.max(MIN_RETRY_MS, ms)) }
+    if s.max_wait_ms is .Some(ms) { l.max_wait_ms = std.num.min(MAX_MAX_WAIT_MS, std.num.max(MIN_MAX_WAIT_MS, ms)) }
+    if s.used is .Some(x) { l.used = .Some(x) }
+}
+
+/// The wrap-up in progress. It ends by itself when the limit resets.
+priv fn SlowLane.wrapping(mut l: SlowLane, now: i64) -> Option<WrapUp> {
+    if l.wrap is .Some(w) && w.reset is .Some(at) && now >= at * 1000 { l.wrap = .None }
+    l.wrap.clone()
+}
+
+/// Whether the lane may take over once the wrap-up allowance is gone.
+priv fn SlowLane.can_follow(l: SlowLane, w: WrapUp, now: i64) -> bool {
+    !w.is_weekly && now >= l.blocked * 1000 && now >= l.cooling_ms && (match l.stopped { .Some(at) => at * 1000 <= now, .None => true })
+}
+
+/// Hears a good answer. `may_slow`: the session allows the lane.
+pub fn SlowLane.hear(mut l: SlowLane, s: SlowSignal, may_slow: bool, now: i64, zone: i64) {
+    if s.wrap_up is .Some(part) { l.hear_wrap_up(s, part, may_slow, now, zone) }
+    let .Some(until) = l.until else { return }
+    if s.session_reset is .Some(at) && at >= until + RESET_GRACE_S {
+        l.end("info", "Claude session limit reset — low priority ended.")
+        return
+    }
+    if s.status == "active" || s.status == "not_needed" { l.pace(s) }
+    if s.status == "ineligible" && s.extra_in_use { l.end("info", EXTRA_SERVES) }
+}
+
+priv const EXTRA_SERVES: str = "Low priority ended: extra usage is now serving requests."
+
+priv fn SlowLane.hear_wrap_up(mut l: SlowLane, s: SlowSignal, part: (f64, f64), may_slow: bool, now: i64, zone: i64) {
+    let (session, week) = part
+    if session <= 0.0 && week <= 0.0 {
+        l.wrap = .None
+        return
+    }
+    let session_end = ahead(s.session_reset, now)
+    let week_end = ahead(s.week_reset, now)
+    // The week counts, unless the session's allowance is in use and outlasts it.
+    let outlasts = session > 0.0 && (match (session_end, week_end) { (.Some(a), .Some(b)) => a > b, (.Some(_), .None) => true, _ => false })
+    let is_weekly = week > 0.0 && !outlasts
+    let before = l.wrapping(now)
+    if before is .None { l.wraps += 1 }
+    let w = WrapUp { is_weekly, reset: if is_weekly { week_end } else { session_end }, extra: s.extra_in_use || s.extra_allowed, number: l.wraps }
+    l.wrap = .Some(w.clone())
+    if before is .Some(_) { return }
+    let resets = match w.reset { .Some(at) => " (resets ${reset_clock(at, now, zone)})", .None => "" }
+    let rest = if w.extra { "a short wrap-up allowance runs first, then extra usage." }
+        else if may_slow && l.can_follow(w, now) { "finishing on a short wrap-up allowance from your weekly limit; low priority takes over if Anthropic offers it." }
+        else { "finishing on a short wrap-up allowance from your weekly limit; the agent will wrap up its current step." }
+    l.tell("info", "Claude usage limit reached$resets — $rest")
+}
+
+priv fn one_of(a: Option<i64>, b: Option<i64>) -> Option<i64> { if a is .Some(_) { a } else { b } }
+
+priv fn ahead(at: Option<i64>, now: i64) -> Option<i64> { match at { .Some(t) if t * 1000 > now => .Some(t), _ => .None } }
+
+/// Whether the same request goes out again, and after how many milliseconds; `true` beside them is a wait for capacity.
+/// `may_enter`: no other account of the person could go on at full speed. `luck` is 0 to 1 and keeps several waits apart.
+pub fn SlowLane.fail_over(mut l: SlowLane, f: SlowFailure, may_slow: bool, may_enter: bool, now: i64, zone: i64, luck: f64) -> Option<(i64, bool)> {
+    let s = f.signal.clone()
+    if !f.sent_slow { return if f.status == 429 { l.at_the_wall(s, may_slow, may_enter, now, zone) } else { .None } }
+    let _ = l.active_until(now)?
+    if f.status == 429 && s.status != "slot_busy" {
+        let week_used_up = s.status == "weekly_limit"
+        if week_used_up || s.status == "budget_exhausted" {
+            let reset = if week_used_up { one_of(s.week_reset, s.reset) } else { one_of(s.budget_reset, s.week_reset) }
+            let latest = now / 1000 + MAX_BLOCK_S
+            l.blocked = match reset { .Some(at) if at > 0 => std.num.min(at, latest), _ => latest }
+            l.is_spent = !week_used_up
+        }
+        let why = match s.status {
+            "weekly_limit" => "Low priority ended: the weekly Claude limit is reached.",
+            "budget_exhausted" => "Low priority ended: this week's low-priority allowance is used up.",
+            "off" => "Low priority ended: Anthropic turned it off for this account.",
+            "ineligible" => if s.extra_in_use { EXTRA_SERVES.clone() } else { "Low priority ended: this account is no longer eligible." },
+            _ => if s.names_limit { "Low priority ended: Anthropic stopped serving the slow lane." } else { "" },
+        }
+        if why != "" {
+            l.end(if why == EXTRA_SERVES { "info" } else { "warning" }, why)
+            return .None
+        }
+    }
+    l.pace(s)
+    let is_busy = (f.status == 429 && s.status == "slot_busy") || (f.overloaded && (s.status == "" || s.status == "active"))
+    if !is_busy { return .None }
+    let left = l.max_wait_ms - f.waited_ms
+    if left <= 0 {
+        // The offer stays good for when the pause is over.
+        let offered = l.offered
+        l.end("warning", "Low priority paused for 10 minutes after waiting too long for spare capacity.")
+        l.offered = offered
+        l.cooling_ms = now + COOL_OFF_MS
+        return .None
+    }
+    let delay = std.num.min(left, (l.retry_ms.to_f64() * (0.7 + 0.6 * luck)).round().to_i64())
+    if f.waits == 0 { l.tell("info", "Working at low priority — waiting for spare capacity (next try in ${std.num.max(1i64, (delay + 500) / 1000)}s).") }
+    .Some((delay, true))
+}
+
+/// The limit of the session was hit by a request at normal priority.
+priv fn SlowLane.at_the_wall(mut l: SlowLane, s: SlowSignal, may_slow: bool, may_enter: bool, now: i64, zone: i64) -> Option<(i64, bool)> {
+    let wrapped_up = l.wrapping(now) is .Some(_)
+    if s.names_limit || s.offer == "treatment" || s.offer == "control" { l.wrap = .None }
+    // Another request entered the lane in the meantime.
+    if l.active_until(now) is .Some(_) { return if may_slow { .Some((0, false)) } else { .None } }
+    if s.offer != "treatment" { return .None }
+    let reset = ahead(s.reset, now)?
+    // Kept even while `/slow` is off, so that turning it on works at once.
+    l.offered = .Some(reset)
+    if !may_slow || !may_enter || l.stopped == .Some(reset) || l.enter(now, zone) is .Err(_) { return .None }
+    l.pace(s)
+    l.tell("info", "${if wrapped_up { "Wrap-up allowance used" } else { "Claude session limit reached" }} — continuing at low priority until ${reset_clock(reset, now, zone)}. Your weekly limit still applies and responses may pause while waiting for spare capacity. Run /slow off to stop.")
+    .Some((0, false))
+}
+
+/// What the status line says, or nothing.
+pub fn SlowLane.label(mut l: SlowLane, may_slow: bool, now: i64, zone: i64) -> str {
+    let until: Option<i64> = if may_slow { l.active_until(now) } else { .None }
+    if until is .Some(at) {
+        let left = match l.used { .Some(x) => " · ${std.num.max(0i64, 100 - (x * 100.0).round().to_i64())}% left", .None => "" }
+        return "low priority until ${reset_clock(at, now, zone)}$left"
+    }
+    let .Some(w) = l.wrapping(now) else { return "" }
+    if w.extra { return "limit reached · wrap-up, then extra usage" }
+    "limit reached · wrapping up${match w.reset { .Some(at) => " · resets ${reset_clock(at, now, zone)}", .None => "" }}"
+}
+
+/// The number of the wrap-up the model should be told of, once for each: nothing will go on with the work after it.
+pub fn SlowLane.wrap_up_number(mut l: SlowLane, may_slow: bool, now: i64) -> Option<u64> {
+    let w = l.wrapping(now)?
+    if w.extra || (may_slow && (l.active_until(now) is .Some(_) || l.can_follow(w, now))) { return .None }
+    .Some(w.number)
+}
