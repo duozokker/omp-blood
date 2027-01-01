@@ -32,7 +32,7 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - WebSocket: `needs { omp.net.Sockets }` (`packages/net`): `open`, `next(mut c, wait_ms)`, `send`, `close`. The app answers
   it with `Sockets.Live` over AWS-LC, tests with `Sockets.Live` over `tls.Unaudited`. Set `local: true` only for a server the user configured.
 - Keep to three `fork`s in one function. With a fourth, `bl check` and the package's tests pass and the build of the program
-  stops with "UseUninit: reading from an uninitialized or already-moved slot". Give one task two jobs, or split the function.
+  stops with "UseUninit: reading from an uninitialized or already-moved slot". Give one task two jobs, or split the function. The same words come for `f(g(x, f))` with a closure `f`: keep what `g` gives in a `let` first.
   It also comes from a `loop` that overwrites a captured argument and calls a function with a closure and services (`llm/wire/google.blood`):
   tests pass, the program does not build. Write it as a first call and a `while`.
   The same message comes from a `fork` in a loop that uses a closure parameter or a layer provided in that function. Put the loop in
