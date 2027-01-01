@@ -150,5 +150,7 @@ export async function importModule(file, fresh) {
 		}
 	}
 	const url = pathToFileURL(file).href;
-	return import(fresh ? `${url}?omp=${fresh}` : url);
+	if (!fresh) return import(url);
+	// bun 1.4 answers a file URL with another query from its cache, but not a path with one.
+	return import(`${process.versions.bun ? file : url}?omp=${fresh}`);
 }
