@@ -63,6 +63,28 @@ For everything that is not an unreaped child, the start time kept in omp's own s
 No record, no start time or a different one means no signal and a clear message. Ids 0, 1, the own process and its ancestors are refused, and a group is
 signalled only when its id is that proven process itself. Everywhere else the rule stays: signal only a process this code started and has not reaped.
 
+## Units of the daemon, for other packages
+
+One daemon per user hosts what several sessions share. `packages/daemon` knows nothing of its guests; there are two ways in.
+
+**A program that needs only starting, holding and ending** (a server, a browser) is a unit of kind `proc` and needs no change in `packages/daemon`:
+
+1. `Client.reach(Place.here(), caller)` connects and starts the daemon when none runs; `Client.probe` only looks. `app/` gives the caller (`daemon_caller()`),
+   because only the program knows its own build. A package that must not know the daemon asks through a service of its own, as
+   `omp.shell.Shells.daemon` does, and `app/services.blood` answers it.
+2. `c.open(Order { scope, key, program, policy, owner })` finds the unit that runs under this scope and key or starts it. Two callers with the same order get the same
+   unit. `waits` answers when it is ready.
+3. The lease of an open ends with the connection, so a holder keeps its `Client`. A connection that broke is opened again with the same order, and the answer
+   counts only when it names the same unit id. What lives on without holders says so in its policy (`hold: persist` or `detached`).
+4. `c.ask("subscribe", …)` with owners, then `c.take_events()`, tells how units ended. Events stay with the daemon until they are acknowledged.
+
+**Something that speaks with its clients itself** is a kind: one file in `packages/daemon` and one line in each `match` of `kinds.blood` (`disasm.blood` is the
+example). Clients reach it with `c.into_tunnel(kind, key)` for a raw line or `c.call(module, method, params, unit)` for one answer, and it keeps its files in
+`Place.module(kind)`. Its functions run in the daemon's loop and must not wait. What the kind needs from outside `packages/daemon`, like the worker programs of the
+disassemblers, comes in as a parameter of `run_daemon`.
+
+Nobody but the daemon signals a unit; clients ask it with `stop` and `send`, and the rules of the section above hold there.
+
 ## Ctrl+Z
 
 Ctrl+Z stops omp as upstream does: the terminal is handed back, then `SIGSTOP` goes to omp's own process group, and after `fg` the screen is drawn again.
@@ -90,6 +112,14 @@ Upstream draws a remembered composer (`cache/composer.db`) to bridge the 3.3 to 
 
 `styles` takes a list of properties. Upstream fails with `t.map is not a function` when it gets a single word, as in
 `tab.styles("#a", "display")`. Here that counts as no list, and the usual properties come back.
+
+## Where new versions come from
+
+omp-blood looks for its own versions only: the GitHub releases of its repository, never upstream's releases or npm, because both number theirs in the same
+line. `stable` is the newest release, `canary` the newest prerelease. A release carries the bare programs under upstream's names (`omp-linux-x64`), its build
+sets `VERSION` to its tag and `IS_RELEASE`. A build without `IS_RELEASE` is a source build and never asks. A file counts only with the size and SHA-256 that
+GitHub names for it. `omp update` replaces the program that runs, not the first `omp` on the PATH, which may be upstream's. bun, npm, Homebrew and mise do not
+have omp-blood, so their routes are left out. Upstream's patches between builds and its signed manifest belong to its own build service and are left out too.
 
 ## A trusted extension that does not load
 

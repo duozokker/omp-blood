@@ -1,0 +1,377 @@
+/// Moving a whole project, for `omp mv`: nobody may write its sessions meanwhile. Whoever moves asks the unit `session-leases` to
+/// stop the writers, says where everything went, and lets them go on. Every writer confirms each of these steps over its own
+/// connection; without that the move fails, or its writers stay stopped when nobody knows which paths hold.
+///
+/// `beginMove`, `freeze` as often as needed, `publishing`, `moved`, `endMove`; after a failure only `endMove`.
+namespace omp.daemon
+
+/// A writer gets this long to confirm.
+const ACK_MS: u64 = 30_000
+
+/// A writer that was stopped.
+struct Participant {
+    conn: u64
+    ids: Vec<str> = []
+    adopted: bool = false
+}
+
+enum Phase { Preparing, Aborted, Publishing, Committed }
+
+fn Phase.name(p: Phase) -> str { match p { .Preparing => "preparing", .Aborted => "aborted", .Publishing => "publishing", .Committed => "committed" } }
+
+enum MoveStep {
+    Freezing,
+    Adopting,
+    /// The writers go on. With a reason the stop failed, and the call hears it.
+    Thawing { why: str },
+    /// The writers go on, and the move is over.
+    Ending,
+}
+
+/// What the writers are asked at the moment.
+struct MoveWork {
+    /// The call that waits for it; 0 when the one who moved is gone.
+    call: u64
+    step: MoveStep
+    /// The notices that are not confirmed, whose they are, and until when they have to be.
+    open: Vec<(str, u64, u64)> = []
+    done: Vec<u64> = []
+    trouble: str = ""
+}
+
+pub struct ProjectMove {
+    token: str
+    profile: str
+    /// The connection of the one who moves.
+    conn: u64
+    phase: Phase = .Preparing
+    participants: Vec<Participant> = []
+    reserved: Vec<str> = []
+    paths: std.json.Value = .Null
+    work: Option<MoveWork> = .None
+    /// Its connection is gone.
+    orphan: bool = false
+    failure: str = ""
+}
+
+priv fn ProjectMove.phase_trouble(m: ProjectMove) -> str { if m.failure.is_empty() { "Move is already ${m.phase.name()}" } else { m.failure.clone() } }
+
+/// Why others have to wait.
+fn ProjectMove.fence_trouble(m: ProjectMove) -> str {
+    if m.orphan && m.phase is .Publishing | .Committed { return "Project move is indeterminate: inspect the incomplete move and paused writers for ${m.profile}" }
+    "Another project move is in progress for ${m.profile}; retry after its writers thaw"
+}
+
+priv fn ProjectMove.seat(m: ProjectMove, conn: u64) -> Option<u64> {
+    for i in 0..m.participants.len() { if m.participants[i].conn == conn { return .Some(i) } }
+    .None
+}
+
+/// The move that keeps new writers out of `profile`.
+fn Leasing.fence(l: Leasing, profile: str) -> Option<ProjectMove> { l.moves.find({ m => m.profile == profile }).map({ move m => m.clone() }) }
+
+/// The move that has taken `key` for itself.
+fn Leasing.reservation(l: Leasing, key: str) -> Option<ProjectMove> { l.moves.find({ m => m.reserved.contains(key) }).map({ move m => m.clone() }) }
+
+/// Two tellings of a writer that mean the same place.
+fn same_place(a: std.json.Value, b: std.json.Value) -> bool {
+    !a.is_null() && ["file", "cwd"].all({ k => omp.core.text_at(a, k) == omp.core.text_at(b, k) })
+        && omp.core.list(omp.core.items_at(a, "directories")).encode() == omp.core.list(omp.core.items_at(b, "directories")).encode()
+}
+
+priv fn are_moved_paths(v: Option<std.json.Value>) -> bool {
+    let .Some(all) = items_of(v ?? .Null) else { return false }
+    all.all({ p => ["from", "to"].all({ k => omp.core.text_or(p, k, "").starts_with("/") }) })
+}
+
+/// Where `path` is after a move. Of several folders that hold it the innermost counts.
+pub fn moved_path(path: str, paths: std.json.Value) -> str {
+    if !path.starts_with("/") { return path.clone() }
+    let (from, to) = ("", "")
+    for p in items_of(paths) ?? [] {
+        let f = omp.core.text_or(p, "from", "")
+        if f.len() <= from.len() || !(path == f || path.starts_with(if f.ends_with("/") { f } else { "$f/" })) { continue }
+        from = f
+        to = omp.core.text_or(p, "to", "")
+    }
+    if from.is_empty() { return path.clone() }
+    let rest = path[from.len()..path.len()]
+    std.path.normalize("$to/$rest")
+}
+
+fn Table.begin_move(mut t: Table, conn: u64, profile: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DaemonError } {
+    if t.leasing.fence(profile) is .Some(m) { refuse(m.fence_trouble())? }
+    let owners: Vec<std.json.Value> = []
+    for key in t.leasing.claims.map({ c => c.key.clone() }) {
+        let n = t.lease_on(key) ?? continue
+        if !t.leasing.claims[n].session.is_null() { owners.push(t.leasing.claims[n].session.clone()) }
+    }
+    let token = new_id()
+    t.leasing.moves.push(ProjectMove { token: token.clone(), profile: profile.clone(), conn })
+    let o = omp.core.Obj.new()
+    o.text("token", token)
+    o.put("owners", omp.core.list(owners))
+    omp.core.Obj.done(move o)
+}
+
+fn Table.move_at(t: Table, token: str) -> Option<u64> {
+    for i in 0..t.leasing.moves.len() { if t.leasing.moves[i].token == token { return .Some(i) } }
+    .None
+}
+
+/// A step of a move. Nothing when the writers have to confirm it first: then the call hears of it in [[Table.go_on_moving]].
+fn Table.move_call(mut t: Table, number: u64, conn: u64, method: str, p: std.json.Value, now: u64) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DaemonError }
+{
+    let token = omp.core.text_or(p, "token", "")
+    let at = t.move_at(token) ?? { fail DaemonError { message: "No such move on this connection" } }
+    let m = t.leasing.moves[at].clone()
+    if m.conn != conn || m.orphan { refuse("No such move on this connection")? }
+    if m.work is .Some(_) { refuse("Another move operation is awaiting writer ACKs")? }
+    match method {
+        "freeze" => {
+            let ids = names_at(p, "ids")
+            if !(omp.core.at(p, "ids") is .Some(.List(all)) && all.len() == ids.len()) { refuse("Invalid session ids")? }
+            if !(m.phase is .Preparing) { refuse(m.phase_trouble())? }
+            t.freeze_writers(at, number, ids, now)
+        },
+        "publishing" => {
+            if !(m.phase is .Preparing) { refuse(m.phase_trouble())? }
+            t.leasing.moves[at].phase = .Publishing
+            return .Some(.Null)
+        },
+        "moved" => {
+            if !(m.phase is .Publishing) { refuse(m.phase_trouble())? }
+            if !are_moved_paths(omp.core.at(p, "paths")) { refuse("Invalid committed move paths")? }
+            t.leasing.moves[at].phase = .Committed
+            t.leasing.moves[at].paths = omp.core.at(p, "paths") ?? .Null
+            t.start_step(at, number, .Adopting, now)
+        },
+        "endMove" => {
+            if m.phase is .Committed {
+                if !m.failure.is_empty() { refuse(m.failure)? }
+                if m.participants.any({ x => !x.adopted }) { refuse("Cannot thaw: committed move paths have not been adopted by every writer")? }
+            } else {
+                // Nothing was moved, or it is all back.
+                t.leasing.moves[at].phase = .Aborted
+            }
+            t.start_step(at, number, .Ending, now)
+        },
+        _ => refuse("Unknown session-leases method: $method")?,
+    }
+    t.go_on_moving(now)
+    .None
+}
+
+/// Takes the sessions for the move and tells their writers to stop.
+priv fn Table.freeze_writers(mut t: Table, at: u64, number: u64, ids: Vec<str>, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let w = MoveWork { call: number, step: .Freezing }
+    let batches: Vec<(u64, Vec<str>)> = []
+    for id in ids {
+        let key = "session:$id"
+        let claim: Option<Lease> = match t.lease_on(key) { .Some(n) => .Some(t.leasing.claims[n].clone()), .None => .None }
+        let m = t.leasing.moves[at].clone()
+        if claim is .Some(c) && c.profile != m.profile {
+            w.trouble = "Cannot freeze session $id: it is owned by profile ${c.profile}"
+            break
+        }
+        let taken = t.leasing.reservation(key)
+        if taken is .Some(other) && other.token != m.token {
+            w.trouble = other.fence_trouble()
+            break
+        }
+        if taken is .None { t.leasing.moves[at].reserved.push(key) }
+        // The one who moves may hold sessions itself.
+        let .Some(c) = claim else { continue }
+        if c.conn == m.conn && c.session.is_null() { continue }
+        if c.session.is_null() || c.conn == 0 || t.leasing.listener_of(c.conn) == 0 {
+            w.trouble = "Cannot freeze session $id: writer has no move listener"
+            break
+        }
+        if m.participants.any({ x => x.conn == c.conn && x.ids.contains(id) }) { continue }
+        let known = false
+        for i in 0..batches.len() { if batches[i].0 == c.conn {
+            known = true
+            if !batches[i].1.contains(id) { batches[i].1.push(id.clone()) }
+        } }
+        if !known { batches.push((c.conn, [id.clone()])) }
+    }
+    if w.trouble.is_empty() {
+        for (conn, batch) in batches {
+            if t.leasing.moves[at].seat(conn) is .None { t.leasing.moves[at].participants.push(Participant { conn }) }
+            let i = t.leasing.moves[at].seat(conn) ?? continue
+            t.leasing.moves[at].participants[i].ids.append_cloned(batch)
+            let o = omp.core.Obj.new()
+            o.text("phase", "freeze")
+            o.text("token", t.leasing.moves[at].token)
+            o.list("ids", omp.core.texts(batch))
+            t.send_notice(mut w, conn, omp.core.Obj.done(move o), now)
+        }
+    }
+    t.leasing.moves[at].work = .Some(w)
+}
+
+/// Tells all stopped writers the same, and waits for them.
+priv fn Table.start_step(mut t: Table, at: u64, number: u64, step: MoveStep, now: u64) needs { std.sys.Random } {
+    let w = MoveWork { call: number, step: step.clone() }
+    let is_moved = step is .Adopting
+    for p in t.leasing.moves[at].participants.clone() {
+        if is_moved && p.adopted { continue }
+        let o = omp.core.Obj.new()
+        o.text("phase", if is_moved { "moved" } else { "thaw" })
+        o.text("token", t.leasing.moves[at].token)
+        if is_moved { o.put("paths", t.leasing.moves[at].paths.clone()) }
+        t.send_notice(mut w, p.conn, omp.core.Obj.done(move o), now)
+    }
+    t.leasing.moves[at].work = .Some(w)
+}
+
+priv fn Table.send_notice(mut t: Table, mut w: MoveWork, conn: u64, control: std.json.Value, now: u64) needs { std.sys.Random } {
+    let tunnel = t.leasing.listener_of(conn)
+    if tunnel == 0 {
+        w.trouble = "No live listener for writer $conn to ACK ${omp.core.text_or(control, "phase", "")}"
+        return
+    }
+    let id = new_id()
+    w.open.push((id.clone(), conn, now + ACK_MS))
+    let o = omp.core.Obj.new()
+    o.text("id", id)
+    o.put("control", control.clone())
+    t.letters.push((tunnel, omp.core.Obj.encode(move o)))
+}
+
+priv fn MoveStep.word(s: MoveStep) -> str { match s { .Freezing => "freeze", .Adopting => "moved", .Thawing { .. } | .Ending => "thaw" } }
+
+/// A writer confirmed a notice, or said why it cannot.
+fn Table.take_ack(mut t: Table, conn: u64, p: std.json.Value, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DaemonError } {
+    let id = omp.core.text_or(p, "id", "")
+    let error = omp.core.at(p, "error")
+    if id.is_empty() || (error is .Some(e) && !(e is .Str(_))) { refuse("Invalid move ACK")? }
+    for at in 0..t.leasing.moves.len() {
+        let .Some(w) = t.leasing.moves[at].work.clone() else { continue }
+        if !w.open.any({ o => o.0 == id && o.1 == conn }) { continue }
+        t.settle_notice(at, conn, omp.core.text_or(p, "error", ""))
+        t.go_on_moving(now)
+        return
+    }
+    refuse("Unknown or expired ACK for this connection")?
+}
+
+priv fn Table.settle_notice(mut t: Table, at: u64, conn: u64, error: str) {
+    let .Some(w) = t.leasing.moves[at].work.clone() else { return }
+    if !w.open.any({ o => o.1 == conn }) { return }
+    w.open = w.open.filter({ o => o.1 != conn })
+    if error.is_empty() { w.done.push(conn) } else if w.trouble.is_empty() { w.trouble = "Writer ${t.clients.lookup(conn) ?? 0} did not ACK ${w.step.word()}: $error" }
+    t.leasing.moves[at].work = .Some(w)
+}
+
+/// Goes on with every move whose writers have all answered, or had their time.
+fn Table.go_on_moving(mut t: Table, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for token in t.leasing.moves.map({ m => m.token.clone() }) {
+        loop {
+            let at = t.move_at(token) ?? break
+            let .Some(w) = t.leasing.moves[at].work.clone() else { break }
+            for o in w.open { if now >= o.2 { t.settle_notice(at, o.1, "ACK timed out after $ACK_MS ms; inspect the writer") } }
+            let .Some(ready) = t.leasing.moves[at].work.clone() else { break }
+            if !ready.open.is_empty() { break }
+            t.end_step(at, ready, now)
+        }
+    }
+}
+
+priv fn Table.answer_move(mut t: Table, number: u64, why: str) { if number != 0 { t.answer_call(number, if why.is_empty() { .Ok(.Null) } else { .Err(why.clone()) }) } }
+
+/// All writers have answered: what comes next?
+priv fn Table.end_step(mut t: Table, at: u64, w: MoveWork, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (orphan, failure) = (t.leasing.moves[at].orphan, t.leasing.moves[at].failure.clone())
+    t.leasing.moves[at].work = .None
+    match w.step {
+        .Freezing => {
+            let why = if w.trouble.is_empty() { failure } else { w.trouble.clone() }
+            if why.is_empty() {
+                t.answer_move(w.call, "")
+                if orphan { t.recover_move(at, now) }
+                return
+            }
+            t.leasing.moves[at].phase = .Aborted
+            t.leasing.moves[at].failure = why.clone()
+            t.start_step(at, w.call, .Thawing { why }, now)
+        },
+        .Adopting => {
+            for conn in w.done { t.note_adopted(at, conn) }
+            let why = if !w.trouble.is_empty() { w.trouble.clone() } else { failure }
+            t.answer_move(w.call, why)
+            // Once more for an orphan, unless this already was the repetition.
+            if orphan && (w.call != 0 || why.is_empty()) { t.recover_move(at, now) }
+        },
+        .Thawing { .. } | .Ending => {
+            t.leasing.moves[at].participants = t.leasing.moves[at].participants.filter({ p => !w.done.contains(p.conn) })
+            if w.step is .Thawing { why } {
+                t.answer_move(w.call, if w.trouble.is_empty() { why } else { "$why; could not undo freeze: ${w.trouble}" })
+                if orphan { t.recover_move(at, now) }
+                return
+            }
+            if w.trouble.is_empty() { let _ = try t.leasing.moves.remove(at) }
+            t.answer_move(w.call, w.trouble)
+            if !w.trouble.is_empty() && orphan && w.call != 0 { t.recover_move(at, now) }
+        },
+    }
+}
+
+/// A writer works with the new paths.
+priv fn Table.note_adopted(mut t: Table, at: u64, conn: u64) {
+    let i = t.leasing.moves[at].seat(conn) ?? return
+    t.leasing.moves[at].participants[i].adopted = true
+    let paths = t.leasing.moves[at].paths.clone()
+    let ids = t.leasing.moves[at].participants[i].ids.clone()
+    for n in 0..t.leasing.claims.len() {
+        let c = t.leasing.claims[n]
+        if c.conn != conn || c.session.is_null() || !ids.any({ id => c.key == "session:$id" }) { continue }
+        let o = omp.core.Obj.new()
+        omp.core.each_field(c.session) { k, v => match v {
+            .Str(s) if k != "id" => o.text(k, moved_path(s, paths)),
+            .List(_) => o.list(k, omp.core.texts((items_of(v) ?? []).map({ d => moved_path(d.as_str() ?? "", paths) }))),
+            _ => o.put(k, v.clone()),
+        } }
+        t.leasing.claims[n].session = omp.core.Obj.done(move o)
+    }
+}
+
+/// The one who moved is gone. Only when it is known which paths hold, its writers go on.
+priv fn Table.recover_move(mut t: Table, at: u64, now: u64) needs { std.sys.Random } {
+    let m = t.leasing.moves[at]
+    if m.work is .Some(_) || m.phase is .Publishing { return }
+    let step: MoveStep = if m.phase is .Committed && m.participants.any({ p => !p.adopted }) { .Adopting } else { .Ending }
+    t.start_step(at, 0, step, now)
+}
+
+/// A writer cannot be asked any more: only its tunnel is gone, or the whole connection.
+fn Table.lose_writer(mut t: Table, conn: u64, whole: bool, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let pid = t.clients.lookup(conn) ?? 0
+    for at in 0..t.leasing.moves.len() {
+        t.settle_notice(at, conn, "writer disconnected")
+        let (phase, orphan) = (t.leasing.moves[at].phase.clone(), t.leasing.moves[at].orphan)
+        let i = t.leasing.moves[at].seat(conn) ?? continue
+        let adopted = t.leasing.moves[at].participants[i].adopted
+        if whole { let _ = try t.leasing.moves[at].participants.remove(i) }
+        if phase is .Preparing {
+            t.leasing.moves[at].failure = "Cannot publish: frozen writer $pid disconnected"
+            t.leasing.moves[at].phase = .Aborted
+            if t.leasing.moves[at].work is .None { t.start_step(at, 0, .Thawing { why: "" }, now) }
+        } else if whole && phase is .Publishing | .Committed && !adopted { t.leasing.moves[at].failure = "Writer $pid disconnected before confirming its committed paths" }
+        if whole && orphan { t.recover_move(at, now) }
+    }
+    if whole {
+        for at in 0..t.leasing.moves.len() { if t.leasing.moves[at].conn == conn {
+            t.leasing.moves[at].orphan = true
+            t.recover_move(at, now)
+        } }
+    }
+    t.go_on_moving(now)
+}
+
+/// A writer listens again: a move whose end it did not confirm tries once more.
+fn Table.meet_writer(mut t: Table, conn: u64, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for at in 0..t.leasing.moves.len() { if t.leasing.moves[at].orphan && t.leasing.moves[at].seat(conn) is .Some(_) { t.recover_move(at, now) } }
+    t.go_on_moving(now)
+}
