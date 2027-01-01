@@ -38,8 +38,40 @@ pub struct ChildEnd {
     pub fallback: bool = false
 }
 
+/// Agents at work at the same time when `task.maxConcurrency` sets no bound.
+priv const MOST_WORKERS: u64 = 64
+
+/// Runs started agents until [[omp.tasks.close_agents]]. The program calls it once, in a task beside its main turn; `run` does one
+/// turn with the agent loop, with the layer `omp.core.Front.Child(r.id)` as its front.
+pub fn run_agents(run: (ChildRun) -> ChildEnd) needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let most = omp.core.setting_uint("task.maxConcurrency", 32)
+    let count = if most == 0 || most > MOST_WORKERS { MOST_WORKERS } else { most }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..count { tasks.push_linear(fork { run_one_by_one(run) }) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn run_one_by_one(run: (ChildRun) -> ChildEnd) needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while !at_table({ mut t => t.closing }) {
+        if next_child() is .Some(a) { work(a, run) } else if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) { return }
+    }
+}
+
+/// Ends every agent and lets [[omp.tasks.run_agents]] return once they are gone.
+pub fn close_agents() needs { Crew, std.sys.Clock } {
+    let ids = at_table { mut t =>
+        t.closing = true
+        let out: Vec<str> = []
+        for m in t.members { if m.standing == .Running { out.push(m.id.clone()) } }
+        out
+    }
+    for id in ids { stop_agent(id, "The session ended") }
+}
+
 /// The next agent that may start now, marked as running. `.None` when nobody waits or `task.maxConcurrency` are at work.
-pub fn next_child() -> Option<Assignment> needs { Crew, omp.core.Settings, std.sys.Clock } {
+priv fn next_child() -> Option<Assignment> needs { Crew, omp.core.Settings, std.sys.Clock } {
     let most = omp.core.setting_uint("task.maxConcurrency", 32)
     let now = wall()
     at_table { mut t =>
@@ -63,9 +95,8 @@ pub fn next_child() -> Option<Assignment> needs { Crew, omp.core.Settings, std.s
     }
 }
 
-/// Runs an assignment to its end. `run` does one turn with the agent loop; give it the layer [[omp.tasks.Front.Child]], through which
-/// the agent is watched, steered and stopped.
-pub fn work(a: Assignment, run: (ChildRun) -> ChildEnd) needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+/// Runs an assignment to its end.
+priv fn work(a: Assignment, run: (ChildRun) -> ChildEnd) needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Clock } {
     let m = find_member(a.agent) ?? return
     let turn = ChildRun {
         id: m.id.clone(), depth: m.depth, agent: m.agent.clone(), cwd: m.cwd.clone(), file: m.file.clone(), models: m.models.clone(), role: m.role.clone()
@@ -74,7 +105,7 @@ pub fn work(a: Assignment, run: (ChildRun) -> ChildEnd) needs { Crew, omp.core.S
     }
     let end = run(turn)
     let after = find_member(a.agent) ?? m
-    if over_budget(after) && end.kind == .Aborted {
+    if over_budget(after) && end.kind == .Aborted && after.stop.is_empty() {
         // One more answer without tools, so that the work done so far is not lost.
         change_member(m.id) { mut x =>
             x.stop = ""
@@ -156,9 +187,6 @@ priv fn stop_agent(id: str, reason: str) needs { Crew, std.sys.Clock } {
     }
 }
 
-priv const MAX_OUTPUT_BYTES: u64 = 500_000
-priv const MAX_OUTPUT_LINES: u64 = 5000
-
 /// The end of a text that is too long.
 priv fn tail_of(text: str, bytes: u64, lines: u64) -> str {
     let from = text.len().saturating_sub(bytes)
@@ -176,7 +204,7 @@ priv fn tail_of(text: str, bytes: u64, lines: u64) -> str {
 }
 
 /// Writes the result down and closes the job.
-priv fn settle(a: Assignment, m: Member, end: ChildEnd) needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn settle(a: Assignment, m: Member, end: ChildEnd) needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Clock } {
     let now = wall()
     let p = m.progress
     let max_ms = omp.core.setting_uint("task.maxRuntimeMs", 0)
@@ -210,13 +238,12 @@ priv fn settle(a: Assignment, m: Member, end: ChildEnd) needs { Crew, omp.core.S
     if a.first || (r.exit == 0 && a.sender == m.parent) {
         if (try std.sys.Fs.write_atomic(m.output, r.output)) is .Ok(_) { r.path = m.output.clone() }
     }
-    let most = std.text.parse_u64(std.sys.Env.var("PI_TASK_MAX_OUTPUT_BYTES") ?? "") ?? MAX_OUTPUT_BYTES
-    let lines = std.text.parse_u64(std.sys.Env.var("PI_TASK_MAX_OUTPUT_LINES") ?? "") ?? MAX_OUTPUT_LINES
+    let (most, lines) = at_table { mut t => (t.max_bytes, t.max_lines) }
     r.output = tail_of(r.output, most, lines)
     let blocking = a.first && (m.agent.blocking ?? false)
-    let text = if blocking { r.envelope() } else { "${r.envelope()}\n\n${follow_up(r, may_message(m.depth - 1))}" }
+    let text = if !a.first { woken_text(r, end, wrote_since(m.id, a.sender, m.started_ms)) } else if blocking { r.envelope() } else { "${r.envelope()}\n\n${follow_up(r, may_message(m.depth - 1))}" }
     change_member(m.id) { mut x =>
-        x.standing = .Idle
+        if x.standing != .Aborted { x.standing = .Idle }
         x.stop = ""
         x.seen_ms = now
         x.progress.tool = ""
@@ -227,6 +254,39 @@ priv fn settle(a: Assignment, m: Member, end: ChildEnd) needs { Crew, omp.core.S
         j.text = text.clone()
         j.result = .Some(r.to_json(0))
     }
+    if !a.first && a.job.is_empty() {
+        let failed = r.aborted || end.kind == .Failed
+        // An answer goes to whoever asked, unless it has one; that the turn broke is news for the parent too.
+        let readers: Vec<str> = if a.sender.is_empty() { [] } else { [a.sender.clone()].to_vec() }
+        if failed && !readers.contains(m.parent) { readers.push(m.parent.clone()) }
+        for to in readers {
+            let wrote = wrote_since(m.id, to, m.started_ms)
+            if wrote && !failed { continue }
+            let _ = deliver(Letter { from: m.id.clone(), to: to.clone(), text: woken_text(r, end, wrote), relay: true, at_ms: now })
+        }
+    }
+    // Letters that came too late for this run start the next one.
+    at_table { mut t =>
+        for k in 0..t.members.len() { if t.members[k].id == m.id && t.members[k].standing == .Aborted { return } }
+        for i in 0..t.letters.len() { if t.letters[i].to == m.id {
+            let l = t.letters.remove(i) ?? return
+            wake(mut t, l, now)
+            return
+        } }
+    }
+}
+
+/// What somebody who woke an agent is told at the end of that turn.
+priv fn woken_text(r: RunResult, end: ChildEnd, wrote: bool) -> str {
+    let more = "See history://${r.id} for details."
+    let head = if end.kind == .Failed { "Wake turn failed: ${if end.error.is_empty() { "Subagent failed" } else { end.error.clone() }}." }
+        else if r.aborted { "Wake turn was cancelled: ${r.abort_reason}." } else { "" }
+    if !head.is_empty() {
+        return "$head ${if wrote { "You received a message earlier in this turn, but that was not the answer and nothing further was sent." } else { "No answer was produced." }} $more"
+    }
+    let answer = end.answer.trim()
+    if !answer.is_empty() { return answer.clone() }
+    if wrote { "Wake turn completed; ${r.id} sent a message during this turn. $more" } else { "Wake turn produced no output. $more" }
 }
 
 /// What the agent loop of a started agent talks to: counts what it does, hands it messages and ends it when asked.
