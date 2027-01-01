@@ -1,0 +1,303 @@
+/// Session events and stored messages as `session/update`s.
+namespace omp.modes
+
+/// What an ACP client was told about the running answer and its calls.
+priv struct Teller {
+    site: Site
+    /// The id of the message being written, empty between messages.
+    message: str = ""
+    /// Something of it was shown as text.
+    told: bool = false
+    /// The failure of the last answer was shown.
+    told_error: bool = false
+    /// Arguments of the calls that began, by id. Results come without them.
+    calls: Vec<omp.core.ToolCall> = []
+    /// Cards still without an end.
+    open: Vec<str> = []
+}
+
+/// Dots and space are a filler some wires send.
+priv fn visible(text: str) -> str { if text.replace(".", "").replace("…", "").trim().is_empty() { "" } else { text.trim().clone() } }
+
+priv fn duration(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    if ms < 60_000 {
+        let tenths = (ms + 50) / 100
+        return if tenths < 600 { "${tenths / 10}.${tenths % 10}s" } else { "1m" }
+    }
+    let (big, small, a, b): (u64, u64, str, str) = if ms < 3_600_000 { (60_000, 1000, "m", "s") } else { if ms < 86_400_000 { (3_600_000, 60_000, "h", "m") } else { (86_400_000, 3_600_000, "d", "h") } }
+    let rest = ms % big / small
+    if rest > 0 { "${ms / big}$a$rest$b" } else { "${ms / big}$a" }
+}
+
+/// One line per background job that ended.
+priv fn job_lines(details: std.json.Value) -> str {
+    let lines: Vec<str> = []
+    for job in omp.core.items_at(details, "jobs") {
+        let line = "Background job ${omp.core.text_or(job, "jobId", "")} "
+        match omp.core.text_or(job, "status", "") {
+            "failed" => {
+                line.push("failed")
+                if omp.core.uint_at(job, "exitCode") is .Some(code) { line.push(" (exit code $code)") }
+            },
+            "cancelled" => line.push("was cancelled"),
+            _ => line.push("finished"),
+        }
+        if omp.core.at(job, "durationMs") is .Some(ms) { line.push(" after ${duration((ms.as_f64() ?? 0.0).to_u64())}") }
+        if filled(job, "label") is .Some(label) { line.push(": $label") }
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}
+
+/// A note without the tags it wears for the model.
+priv fn without_wrapper(text: str) -> str {
+    let t = text.trim().clone()
+    for tag in ["system-notice", "system-reminder"] {
+        let (head, tail) = ("<$tag>", "</$tag>")
+        if t.starts_with(head) && t.ends_with(tail) && t.len() >= head.len() + tail.len() { return t[head.len()..t.len() - tail.len()].trim().clone() }
+    }
+    text.clone()
+}
+
+/// A message on the user's side, one chunk per block. A finished job is one line, not the note written for the model.
+priv fn user_chunks(m: omp.core.Message, id: str) -> Vec<std.json.Value> {
+    let custom = m.role == .Custom || m.role == .HookMessage
+    let jobs = if custom && m.extra("customType") == .Some(.Str("async-result")) { job_lines(m.details ?? .Null) } else { "" }
+    let out: Vec<std.json.Value> = []
+    if !jobs.is_empty() { out.push(acp_chunk("user_message_chunk", acp_text(jobs), id)) }
+    for b in m.content {
+        match b {
+            .Text { text, .. } => {
+                let shown = if custom && m.plain { without_wrapper(text) } else { text.clone() }
+                if jobs.is_empty() && !shown.is_empty() { out.push(acp_chunk("user_message_chunk", acp_text(shown), id)) }
+            },
+            .Image { data, mime, .. } => out.push(acp_chunk("user_message_chunk", acp_image(data, mime), id)),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn answer_text(m: omp.core.Message) -> str {
+    let parts: Vec<str> = []
+    for b in m.content { if b is .Text { text, .. } { if !text.is_empty() { parts.push(card_text(text)) } } }
+    std.text.join(parts, "\n")
+}
+
+priv fn is_narration(carry: Vec<(str, std.json.Value)>) -> bool { omp.core.field(carry, "narration") is .Some(.Bool(true)) }
+
+/// A piece of the answer.
+priv fn tell_piece(mut t: Teller, partial: omp.core.Message, e: omp.core.StreamEvent) -> Option<std.json.Value> {
+    match e {
+        .TextDelta { delta, .. } if !delta.is_empty() => {
+            t.told = true
+            .Some(acp_chunk("agent_message_chunk", acp_text(delta), t.message))
+        },
+        .ThinkingDelta { index, delta } if !delta.is_empty() => {
+            if index < partial.content.len() { if partial.content[index] is .Thinking { text, .. } { if visible(text).is_empty() { return .None } } }
+            .Some(acp_chunk("agent_thought_chunk", acp_text(delta), t.message))
+        },
+        // Narration streams as thinking and turns out to be the reply.
+        .ThinkingEnd(index) if index < partial.content.len() => match partial.content[index] {
+            .Thinking { text, carry, .. } if is_narration(carry) && !visible(text).is_empty() => {
+                t.told = true
+                .Some(acp_chunk("agent_message_chunk", acp_text(visible(text)), t.message))
+            },
+            _ => .None,
+        },
+        .ImageEnd(index) if index < partial.content.len() => match partial.content[index] {
+            .Image { data, mime, .. } => .Some(acp_chunk("agent_message_chunk", acp_image(data, mime), t.message)),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// What is left to say when an answer is complete: the failure, or the text when no piece of it came.
+priv fn tell_rest(mut t: Teller, m: omp.core.Message) -> Option<std.json.Value> {
+    let failure = if m.stop == .Error { m.error ?? "Unknown error" } else { "" }
+    if !failure.is_empty() {
+        if t.told_error { return .None }
+        t.told_error = true
+        t.told = true
+        return .Some(acp_chunk("agent_message_chunk", acp_text(failure), t.message))
+    }
+    let text = answer_text(m)
+    if t.told || text.is_empty() { return .None }
+    t.told = true
+    .Some(acp_chunk("agent_message_chunk", acp_text(text), t.message))
+}
+
+/// The updates of an event; `fresh` is a new id for a message that begins with it.
+priv fn tell(mut t: Teller, e: omp.core.Event, fresh: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    match e {
+        .AgentStart => t.told_error = false,
+        .MessageStart { message } if message.role == .Assistant => {
+            t.message = fresh.clone()
+            t.told = false
+            t.told_error = false
+        },
+        .MessageUpdate { partial, event } => {
+            if t.message.is_empty() { t.message = fresh.clone() }
+            if tell_piece(mut t, partial, event) is .Some(u) { out.push(u) }
+        },
+        .MessageEnd { message } if message.role == .Assistant => {
+            if t.message.is_empty() {
+                t.message = fresh.clone()
+                t.told = false
+            }
+            if tell_rest(mut t, message) is .Some(u) { out.push(u) }
+            t.message = ""
+        },
+        .MessageEnd { message } if message.role == .Custom || message.role == .HookMessage => {
+            if message.extra("display") == .Some(.Bool(true)) { out.append_move(user_chunks(message, fresh)) }
+        },
+        // A request that failed before its first word leaves no message behind.
+        .AgentEnd { messages } => {
+            if last_answer(messages) is .Some(m) {
+                if m.stop == .Error && !t.told_error {
+                    if t.message.is_empty() { t.message = fresh.clone() }
+                    if tell_rest(mut t, m) is .Some(u) { out.push(u) }
+                }
+            }
+            t.message = ""
+        },
+        .ToolStart { call } if !is_between_agents(call.name, call.arguments) => {
+            remember(mut t, call)
+            t.open.push(call.id.clone())
+            out.push(card_start(call, t.site))
+        },
+        .ToolUpdate { call, partial } if !is_between_agents(call.name, call.arguments) => {
+            let u = card_progress(call, partial, t.site)
+            if omp.core.text_or(u, "status", "") != "in_progress" { close_card(mut t, call.id) }
+            out.push(u)
+        },
+        .ToolEnd { call, result } if !is_between_agents(call.name, call.arguments) => {
+            close_card(mut t, call.id)
+            out.push(card_end(call, result, t.site))
+            let phases = omp.core.at(result.details ?? .Null, "phases") ?? .Null
+            if call.name == "todo" && !result.is_error && phases.is_array() { out.push(plan_update(tasks_in(omp.core.items_at(result.details ?? .Null, "phases")))) }
+        },
+        .Other { kind, data } => match kind {
+            "todo_reminder" => out.push(plan_update(omp.core.items_at(data, "todos"))),
+            "todo_auto_clear" => out.push(plan_update([])),
+            "todo_updated" => out.push(plan_update(tasks_in(omp.core.items_at(data, "phases")))),
+            _ => {},
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn last_answer(messages: Vec<omp.core.Message>) -> Option<omp.core.Message> {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if messages[i].role == .Assistant { return .Some(messages[i].clone()) }
+    }
+    .None
+}
+
+priv fn remember(mut t: Teller, call: omp.core.ToolCall) {
+    for i in 0..t.calls.len() {
+        if t.calls[i].id == call.id {
+            t.calls[i] = call.clone()
+            return
+        }
+    }
+    t.calls.push(call.clone())
+}
+
+priv fn close_card(mut t: Teller, id: str) {
+    let left: Vec<str> = []
+    for o in t.open { if o != id { left.push(o.clone()) } }
+    t.open = left
+}
+
+/// Ends the cards of a turn that was stopped.
+priv fn fail_cards(mut t: Teller) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for id in t.open {
+        let o = acp_update("tool_call_update")
+        o.text("toolCallId", id)
+        o.text("status", "failed")
+        out.push(omp.core.Obj.done(move o))
+    }
+    t.open = []
+    t.calls = []
+    t.message = ""
+    out
+}
+
+/// The updates that show a stored message to a client that loads the session.
+priv fn replay(mut t: Teller, m: omp.core.Message, id: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    match m.role {
+        .User | .BashExecution | .PythonExecution | .CompactionSummary => user_chunks(m, id),
+        .Custom | .HookMessage => if m.extra("display") == .Some(.Bool(true)) { user_chunks(m, id) } else { [] },
+        .Assistant => replay_answer(mut t, m, id),
+        .ToolResult => {
+            let out: Vec<std.json.Value> = []
+            let result = omp.core.ToolResult { content: m.content.clone(), details: m.details.clone(), is_error: m.is_error }
+            for c in t.calls { if c.id == m.call_id { return [card_end(c, result, t.site)] } }
+            // Its call is gone, with a compaction for instance.
+            let args = picked(m.details ?? .Null, ["path"])
+            let bare = omp.core.ToolCall { id: m.call_id.clone(), name: m.tool.clone(), arguments: omp.core.Obj.done(move args) }
+            out.push(card_start(bare, t.site))
+            out.push(card_end(omp.core.ToolCall { arguments: .Null, ..bare.clone() }, result, t.site))
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn replay_answer(mut t: Teller, m: omp.core.Message, id: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for b in m.content {
+        match b {
+            .Text { text, .. } => if !text.is_empty() { out.push(acp_chunk("agent_message_chunk", acp_text(text), id)) },
+            .Image { data, mime, .. } => out.push(acp_chunk("agent_message_chunk", acp_image(data, mime), id)),
+            .Thinking { text, carry, .. } => if !visible(text).is_empty() {
+                out.push(acp_chunk(if is_narration(carry) { "agent_message_chunk" } else { "agent_thought_chunk" }, acp_text(visible(text)), id))
+            },
+            .Call { call } => if !is_between_agents(call.name, call.arguments) {
+                remember(mut t, call)
+                out.push(card_start(call, t.site))
+            },
+            _ => {},
+        }
+    }
+    if out.is_empty() && m.error is .Some(why) { out.push(acp_chunk("agent_message_chunk", acp_text(why), id)) }
+    out
+}
+
+/// Notifications of upstream's own about compactions and retries, for the clients that know them.
+priv fn omp_notice(session: str, e: omp.core.Event) -> Option<std.json.Value> {
+    let .Other { kind, data } = e else { return .None }
+    let (method, keys): (str, Vec<str>) = match kind {
+        "auto_compaction_start" => ("_omp/compaction/start", ["reason", "action"]),
+        "auto_compaction_end" => ("_omp/compaction/end", ["action", "aborted", "willRetry", "skipped", "errorMessage"]),
+        "auto_retry_start" => ("_omp/retry/start", ["attempt", "maxAttempts", "delayMs", "errorMessage"]),
+        "auto_retry_end" => ("_omp/retry/end", ["attempt", "success", "finalError"]),
+        _ => return .None,
+    }
+    let o = omp.core.Obj.new()
+    o.text("sessionId", session)
+    for k in keys {
+        match omp.core.at(data, k) {
+            .Some(.Str(text)) => o.text(k, without_dump(text)),
+            .Some(v) => o.put(k, v.clone()),
+            .None => {},
+        }
+    }
+    if omp.core.at(omp.core.at(data, "result") ?? .Null, "tokensBefore") is .Some(n) { o.put("tokensBefore", n.clone()) }
+    .Some(acp_notice(method, omp.core.Obj.done(move o)))
+}
+
+/// An error text without the lines that name a saved copy of the request.
+priv fn without_dump(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") { if !line.starts_with("raw-http-request=") && !line.starts_with("raw-http-request-save-failed=") { lines.push(line.clone()) } }
+    std.text.join(lines, "\n")
+}

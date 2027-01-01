@@ -1,0 +1,225 @@
+/// Ends an answer that goes round in circles and lets the model go on once from what it had before (`model.loopGuard.*`).
+/// When it does so again, the answer fails and is asked anew, of the same model.
+namespace omp.agent
+
+const LOOPED: str = "thinking_loop"
+const SAME_CALLS: u64 = 16
+const MAX_TITLES: u64 = 64
+
+/// prompts/thinking-loop-continuation.md
+priv const LOOP_NOTE: str = r#"<system-interrupt reason="thinking_loop_detected">
+Your response was cut off: it began repeating near-identical content without progress.{% if progress %} Everything before the repetition is above.{% endif %}
+
+Stop deliberating; respond now:
+- Next step needs a tool → call it.
+- Otherwise → give your complete final answer, in the requested format.
+
+NEVER repeat or resume the repeated content.
+</system-interrupt>"#
+
+/// prompts/thinking-planning-continuation.md
+priv const PLANNING_NOTE: str = r#"<system-interrupt reason="reasoning_without_tool_calls">
+Your reasoning was cut off after {{count}} consecutive planning headers with no tool call.{% if progress %} Your reasoning so far is above.{% endif %} Planning alone changes nothing; no tool has run.
+
+Act now; stop planning:
+- Next step needs a tool → call it in the normal tool-calling format. NEVER describe the call in prose or reasoning.
+- Pick the smallest concrete next step.
+- No tool needed, or tools forbidden → give the answer now.
+</system-interrupt>"#
+
+/// What was wrong, and what came before it.
+priv struct LoopCut { detail: str, progress: str, in_thinking: bool, note: str }
+
+/// The same call in a row.
+priv struct CallRun { key: str = "", count: u64 = 0 }
+
+priv struct LoopGuard {
+    on: bool
+    check_text: bool
+    count_titles: bool
+    thoughts: LoopEar
+    words: LoopEar
+    thinking: str = ""
+    text: str = ""
+    /// Titles of a reasoning summary since the block began, and the line that is being read.
+    titles: u64 = 0
+    line: str = ""
+    calling: bool = false
+    /// The call that streams now: its block, name and argument text.
+    open: Option<u64> = .None
+    name: str = ""
+    args: str = ""
+    mixed: bool = false
+    streamed: CallRun = CallRun {}
+    ended: CallRun = CallRun {}
+    cut: Option<LoopCut> = .None
+}
+
+/// Which model lines loop in which way, from the classes of upstream's catalogue.
+priv fn loop_level(m: omp.core.Model) -> str {
+    let id = std.text.lower(m.id)
+    match family(m) {
+        "anthropic" => "off",
+        "deepseek" | "gemini" | "xai" => "semantic",
+        "minimax" => if ["minimax", "minimax-cn", "minimax-code", "minimax-code-cn"].any({ p => p == m.provider }) { "semantic" } else { "exact" },
+        "meta" => if id.contains("muse-ember-1.1") { "semantic" } else { "exact" },
+        _ => "exact",
+    }
+}
+
+priv fn loop_guard(m: omp.core.Model) -> LoopGuard needs { omp.core.Settings } {
+    let level = loop_level(m)
+    let semantic = level == "semantic"
+    LoopGuard {
+        on: level != "off" && omp.core.setting_flag("model.loopGuard.enabled", true), check_text: omp.core.setting_flag("model.loopGuard.checkAssistantContent", true)
+        count_titles: family(m) == "gemini" && omp.core.setting_flag("model.loopGuard.toolCallReminder", true)
+        thoughts: LoopEar { semantic }, words: LoopEar { semantic }
+    }
+}
+
+/// A title of a reasoning summary: `## Title` or `**Title**`.
+priv fn is_title(line: str) -> bool {
+    let marks: u64 = 0
+    while marks < line.len() && line.byte(marks) == '#' { marks += 1 }
+    if marks >= 1 && marks <= 6 && marks < line.len() && (line.byte(marks) == ' ' || line.byte(marks) == '\t') && !line[marks..line.len()].trim().is_empty() { return true }
+    line.starts_with("**") && line.ends_with("**") && line.len() > 4
+}
+
+/// How many titles the thoughts hold when `more` has been read.
+priv fn count_titles(mut g: LoopGuard, more: str) {
+    g.line.push(more)
+    let parts = g.line.split("\n")
+    for i in 0..parts.len() - 1 { if g.titles < MAX_TITLES && is_title(parts[i].trim()) { g.titles += 1 } }
+    g.line = parts[parts.len() - 1].clone()
+}
+
+priv fn again_called(mut r: CallRun, key: str) -> Option<str> {
+    r.count = if !key.is_empty() && key == r.key { r.count + 1 } else { 1 }
+    r.key = key.clone()
+    if r.count < SAME_CALLS { .None } else { .Some("${r.count} identical tool calls in a row") }
+}
+
+/// Keeps what came before the loop. `from` is where it began, in the units of `LoopEar`.
+priv fn cut_at_loop(mut g: LoopGuard, detail: str, in_thinking: bool, from: Option<u64>) -> bool {
+    let whole = if in_thinking { g.thinking.clone() } else { g.text.clone() }
+    let progress = (match from { .Some(n) => omp.util.utf16_prefix(whole, n), .None => whole }).trim_end().clone()
+    g.cut = .Some(LoopCut { detail: detail.clone(), note: noted_loop(LOOP_NOTE, !progress.is_empty(), 0), progress, in_thinking })
+    true
+}
+
+priv fn noted_loop(source: str, progress: bool, count: u64) -> str {
+    (try omp.util.render(source, json_of([("progress", .Bool(progress)), ("count", number(count))]))).ok() ?? ""
+}
+
+/// Reads one event. `true` when the answer must end before it.
+priv fn hears_loop(mut g: LoopGuard, e: omp.core.StreamEvent) -> bool {
+    if !g.on || g.cut is .Some(_) { return g.cut is .Some(_) }
+    match e {
+        .Start => {
+            // The wire asks again and nothing of the first try counts.
+            let fresh = LoopEar { semantic: g.thoughts.semantic }
+            g.thoughts = fresh.clone()
+            g.words = fresh
+            g.thinking = ""
+            g.text = ""
+            g.titles = 0
+            g.line = ""
+            g.calling = false
+            g.open = .None
+            g.streamed = CallRun {}
+            g.ended = CallRun {}
+        },
+        .ThinkingStart(_) | .TextStart(_) => {
+            g.titles = 0
+            g.line = ""
+        },
+        .ThinkingDelta { delta, .. } => {
+            if !g.text.is_empty() { return false }
+            g.thinking.push(delta)
+            if g.count_titles {
+                count_titles(mut g, delta)
+                if g.titles >= MAX_TITLES {
+                    let progress = g.thinking.trim_end().clone()
+                    g.cut = .Some(LoopCut {
+                        detail: "${g.titles} consecutive planning headers without a tool call", note: noted_loop(PLANNING_NOTE, !progress.is_empty(), g.titles), progress, in_thinking: true
+                    })
+                    return true
+                }
+            }
+            if listen_to(mut g.thoughts, delta) is .Some(why) { return cut_at_loop(mut g, why, true, .Some(g.thoughts.start)) }
+        },
+        .ThinkingEnd(_) => if g.text.is_empty() { if listen_out(mut g.thoughts) is .Some(why) { return cut_at_loop(mut g, why, true, .Some(g.thoughts.start)) } },
+        .TextDelta { delta, .. } => {
+            g.text.push(delta)
+            if g.check_text && !g.calling { if listen_to(mut g.words, delta) is .Some(why) { return cut_at_loop(mut g, why, false, .Some(g.words.start)) } }
+        },
+        .CallStart { index, name, .. } => {
+            g.calling = true
+            g.titles = 0
+            g.line = ""
+            let key = if g.open is .Some(_) && !g.args.is_empty() && !g.mixed { "${g.name} ${g.args}" } else { "" }
+            g.open = .Some(index)
+            g.name = name.clone()
+            g.args = ""
+            if again_called(mut g.streamed, key) is .Some(why) { return cut_at_loop(mut g, why, g.text.trim().is_empty(), .None) }
+        },
+        .CallDelta { index, delta } => if g.open == .Some(index) { g.args.push(delta) } else { g.mixed = true },
+        .CallEnd { call, .. } => {
+            g.calling = true
+            if again_called(mut g.ended, "${call.name} ${call.arguments.encode()}") is .Some(why) { return cut_at_loop(mut g, why, g.text.trim().is_empty(), .None) }
+        },
+        _ => {},
+    }
+    false
+}
+
+/// The answer is complete: what is still unheard.
+priv fn hears_end(mut g: LoopGuard) {
+    if !g.on || g.cut is .Some(_) { return }
+    if g.text.is_empty() {
+        if listen_out(mut g.thoughts) is .Some(why) { let _ = cut_at_loop(mut g, why, true, .Some(g.thoughts.start)) }
+    } else if g.check_text && !g.calling {
+        if listen_out(mut g.words) is .Some(why) { let _ = cut_at_loop(mut g, why, false, .Some(g.words.start)) }
+    }
+}
+
+/// One answer, with a second attempt behind the progress of the first when that ran into a loop.
+priv fn listen_guarded(req: omp.core.ModelRequest, sofar: std.sync.Shared<std.sync.Mutex<Partial>>, ears: std.sync.Shared<std.sync.Mutex<Heard>>, o: Options) -> omp.core.Reply
+    needs { omp.core.Llm, omp.core.Front, omp.core.Settings, Sources, std.sys.Clock, std.tasks.Tasks }
+{
+    let guard = std.sync.Shared.new_mutex<LoopGuard>(loop_guard(o.model))
+    defer guard.release_mutex()
+    let first = listen(req, sofar, ears, guard, o)
+    let .Some(cut) = loop_found(guard, first) else { return first }
+    let next = req.clone()
+    if !cut.progress.is_empty() { next.messages.push(omp.core.Message { content: [omp.core.Block.text(cut.progress)], stop: .Stop, error: .None, timestamp: now_ms(), ..omp.core.failed(req.model, "") }) }
+    next.messages.push(omp.core.Message { role: .User, content: [omp.core.Block.text(cut.note)], timestamp: now_ms(), carry: [("attribution", .Str("agent"))] })
+    let lead: Vec<omp.core.Block> = if cut.in_thinking && !cut.progress.is_empty() { [.Thinking { text: cut.progress.clone(), signature: .None, carry: [] }] } else { [] }
+    std.sync.Shared.with_mutex(sofar) { mut p => p.restart(lead) }
+    let fresh = loop_guard(o.model)
+    // Titles were counted once; now it is told.
+    fresh.count_titles = false
+    std.sync.Shared.with_mutex(guard) { mut g => g = fresh }
+    let second = listen(next, sofar, ears, guard, o)
+    let m = second.message.clone()
+    m.usage = first.message.usage.plus(m.usage)
+    if loop_found(guard, second) is .Some(again) {
+        let why = "Thinking loop detected: the model repeated near-identical content (${again.detail}). Treating as a stream stall and retrying."
+        return omp.core.Reply { message: omp.core.Message { usage: m.usage, ..omp.core.failed(req.model, why) }, failure: .Some(omp.core.Failure { kind: .Server, code: LOOPED }) }
+    }
+    if m.stop != .Error {
+        let content = lead.clone()
+        content.append_cloned(m.content)
+        m.content = content
+    }
+    omp.core.Reply { message: m, failure: second.failure.clone() }
+}
+
+/// What the guard found in an answer that nobody stopped and that did not fail.
+priv fn loop_found(guard: std.sync.Shared<std.sync.Mutex<LoopGuard>>, r: omp.core.Reply) -> Option<LoopCut> needs { omp.core.Front } {
+    if omp.core.Front.stopped() { return .None }
+    std.sync.Shared.with_mutex(guard) { mut g =>
+        if r.message.stop != .Error && r.message.stop != .Aborted { hears_end(mut g) }
+        g.cut.clone()
+    }
+}
