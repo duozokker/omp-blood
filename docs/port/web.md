@@ -152,7 +152,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [ ] WEB-093 (P2) Audio and video responses are only downloaded when the model takes that media kind; otherwise the body is skipped and a binary notice returned. packages/coding-agent/src/tools/fetch.ts:250
 - [x] WEB-094 (P2) Content with a NUL or >1% replacement chars (3+) in the first 4096 is treated as binary. packages/coding-agent/src/tools/fetch.ts:270
 - [x] WEB-095 (P2) Searching (`grep`) a URL fetches it into `<artifacts>/url-search` (or temp) and searches that; failures say "Cannot search <redacted url>: <notes>". packages/coding-agent/src/tools/fetch.ts:716
-- [ ] WEB-096 (P2) `omp read <url>` prints the same result from the CLI. packages/coding-agent/src/commands/read.ts:1
+- [x] WEB-096 (P2) `omp read <url>` prints the same result from the CLI. packages/coding-agent/src/commands/read.ts:1
 
 ### Reader ladder
 
@@ -327,8 +327,8 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [ ] WEB-253 (P2) `route(glob,{abort,status,headers,contentType,body,delay,resourceType})`, `unroute`, `routes`; unknown option is rejected naming that list. packages/coding-agent/src/tools/browser/network.ts:581
 - [ ] WEB-254 (P2) `allowed_domains` (exact or `*.example.com` incl. apex) aborts all other requests; unsupported on cmux. packages/coding-agent/src/tools/browser/tab-supervisor.ts:1087
 - [ ] WEB-255 (P2) `recordStart(path,{…})/Stop/Restart` writes .mp4/.webm at 30 fps, quality 80, with contact sheet (≤12 tiles, change 0.02). packages/coding-agent/src/tools/browser/recording.ts:16
-- [ ] WEB-256 (P2) `tab.act(intent,{fill,select,threshold,dryRun})` and `tab.expect(condition)` use the judge model when enabled ("tab.act() needs an intent"); unsure → throws with candidate refs. packages/coding-agent/src/tools/act/decide.ts:1
-- [ ] WEB-257 (P2) Local HTML files opened in the browser get their charset detected. packages/coding-agent/src/tools/browser/local-html-charset.ts:1
+- [x] WEB-256 (P2) `tab.act(intent,{fill,select,threshold,dryRun})` and `tab.expect(condition)` use the judge model when enabled ("tab.act() needs an intent"); unsure → throws with candidate refs. packages/coding-agent/src/tools/act/decide.ts:1
+- [x] WEB-257 (P2) Local HTML files opened in the browser get their charset detected. packages/coding-agent/src/tools/browser/local-html-charset.ts:1
 - [ ] WEB-258 (P3) `browser.chromeDialogs()`/`answerChromeDialog(id,button|"Escape")` for Chrome popups outside the page (macOS). packages/coding-agent/src/tools/browser/chrome-dialogs.ts:1
 - [ ] WEB-259 (P3) `harStart`/`harStop`, `traceStart/Stop`, `profileStart/Stop`, `metrics`. packages/coding-agent/src/tools/browser/tracing.ts:1
 - [ ] WEB-260 (P3) `vitals`, `reactEnable` (reloads), `reactTree/Inspect/Renders/Suspense`. packages/coding-agent/src/tools/browser/react/tree.ts:1
