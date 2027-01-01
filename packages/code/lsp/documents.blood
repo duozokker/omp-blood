@@ -1,0 +1,263 @@
+/// Keeps the servers' copies of files equal to what is on the disk, or ahead of it while a write is under way.
+///
+/// Files are read without the lock. The comparison and the message that follows are one locked step, so two callers never send the
+/// same change twice.
+namespace omp.code.lsp
+
+/// The text of a file, without a mark at its start. `None`: there is no such file.
+pub fn read_disk(path: str) -> Option<str> needs { std.sys.Fs } fails { Fault } {
+    let real = match (try std.sys.Fs.resolve(path)) { .Ok(r) => r, .Err(_) => path.clone() }
+    let there = match (try std.sys.Fs.stat(real)) { .Ok(x) => x, .Err(e) => return if omp.files.is_missing(e) { .None } else { fail fault(omp.files.os_words(e.kind, "open", path)) } }
+    if omp.files.special_kind(there.mode) is .Some(kind) { fail fault("Cannot open '$path': it is a $kind, not a regular file or directory.") }
+    match (try std.sys.Fs.read(real)) {
+        .Ok(bytes) => {
+            let body = std.text.from_utf8_lossy(bytes)
+            .Some(if body.starts_with("\u{feff}") { body[3..body.len()].clone() } else { body })
+        },
+        .Err(e) => if omp.files.is_missing(e) { .None } else { fail fault(omp.files.os_words(e.kind, "read", path)) },
+    }
+}
+
+/// What tells whether a file is the same as before without reading it; empty when it cannot be looked at.
+priv fn stamp_of(path: str) -> str needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? return ""
+    match (try std.sys.Fs.stat(real)) { .Ok(s) => "${s.changed.ns}:${s.modified.ns}:${s.len}", .Err(_) => "" }
+}
+
+/// Notes that the servers get a file's new text before the disk does. Every call is undone by `end_write`.
+pub fn begin_write(path: str) needs { Servers } { Servers.with { mut h => h.writes.insert(path.clone(), (h.writes.lookup(path) ?? 0) + 1) } }
+pub fn end_write(path: str) needs { Servers } {
+    Servers.with { mut h =>
+        let n = h.writes.lookup(path) ?? 0
+        if n > 1 { h.writes.insert(path.clone(), n - 1) } else { let _ = h.writes.remove(path) }
+    }
+}
+pub fn is_writing(path: str) -> bool needs { Servers } {
+    let found = false
+    Servers.with { mut h => found = h.writes.lookup(path) is .Some(_) }
+    found
+}
+
+/// Tells the server of the checkout a file is in, unless it is the server's own or the server takes no more folders.
+priv fn add_checkout(id: u64, path: str) needs { Servers, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let cwd = ""
+    let _ = with_client(id) { mut c, _now => if c.takes_folders() { cwd = c.cwd.clone() } }
+    if cwd.is_empty() { return }
+    if foreign_checkout(cwd, path) is .Some(dir) { let _ = with_client(id) { mut c, now => c.add_folder(dir, now) } }
+}
+
+/// Opens a file the server does not have yet. `true`: it was opened now.
+pub fn open_file(id: u64, path: str) -> bool needs { Servers, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { Fault } {
+    let is_open = false
+    let _ = with_client(id) { mut c, now => if c.docs.lookup(path) is .Some(_) { c.touch(path, now); is_open = true } }
+    if is_open { return false }
+    let body = read_disk(path)? ?? return false
+    add_checkout(id, path)
+    let _ = with_client(id) { mut c, now => if c.docs.lookup(path) is .None { c.open(path, body, now) } }
+    true
+}
+
+/// Brings the server's copy up to date before it is asked about the file. `true`: what it reported before counts no more.
+pub fn sync_file(id: u64, path: str) -> bool needs { Servers, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { Fault } {
+    let (is_open, was_open) = (false, false)
+    let _ = with_client(id) { mut c, now =>
+        is_open = c.docs.lookup(path) is .Some(_)
+        was_open = c.closed.lookup(path) is .Some(_)
+        if is_open { c.touch(path, now) }
+    }
+    if !is_open { return open_file(id, path)? && was_open }
+    sync_open(id, path, false)?
+}
+
+/// `is_lenient` closes a document whose file cannot be read instead of failing.
+priv fn sync_open(id: u64, path: str, is_lenient: bool) -> bool needs { Servers, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    // The disk is the older side until the write is done.
+    if is_writing(path) { return false }
+    let stamp = stamp_of(path)
+    let is_same = false
+    let _ = with_client(id) { mut c, _now => if c.docs.lookup(path) is .Some(d) { is_same = !stamp.is_empty() && d.stamp == stamp && d.stamp_hash == d.hash } }
+    if is_same { return false }
+    let read = try read_disk(path)
+    if read is .Err(f) && !is_lenient { fail f.clone() }
+    let body: Option<str> = match read { .Ok(b) => b, .Err(_) => .None }
+    if is_writing(path) { return false }
+    let has_changed = false
+    let _ = with_client(id) { mut c, now =>
+        if c.docs.lookup(path) is .Some(d) {
+            match body {
+                .None => c.close(path, now),
+                .Some(new) => {
+                    let hash = text_hash(new)
+                    let doc = d.clone()
+                    doc.stamp = stamp.clone()
+                    doc.stamp_hash = hash
+                    c.docs.insert(path.clone(), doc)
+                    if hash != d.hash {
+                        c.forget_reports(path)
+                        c.change(path, new, now)
+                        has_changed = true
+                    }
+                },
+            }
+        }
+    }
+    has_changed
+}
+
+pub fn open_paths(id: u64) -> Vec<str> needs { Servers, std.sys.Clock } {
+    let out: Vec<str> = []
+    let _ = with_client(id) { mut c, _now => out = c.docs.keys() }
+    out
+}
+
+/// Brings every open document up to date: an answer about the project has places in all of them.
+pub fn sync_all(id: u64, is_lenient: bool) needs { Servers, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    for path in open_paths(id) { if path.starts_with("/") { let _ = sync_open(id, path, is_lenient)? } }
+}
+
+/// Gives the server a text that is not on the disk yet.
+pub fn sync_text(id: u64, path: str, body: str) needs { Servers, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let is_open = false
+    let _ = with_client(id) { mut c, _now => is_open = c.docs.lookup(path) is .Some(_) }
+    if !is_open { add_checkout(id, path) }
+    let _ = with_client(id) { mut c, now =>
+        c.forget_reports(path)
+        if c.docs.lookup(path) is .Some(_) { c.touch(path, now); c.change(path, body, now) } else { c.open(path, body, now) }
+    }
+}
+
+/// Tells of a save. The text on the disk is the one the server has.
+pub fn saved(id: u64, path: str) needs { Servers, std.sys.Clock, std.sys.Fs } {
+    let wants_text = false
+    let _ = with_client(id) { mut c, _now => wants_text = c.saves_text() }
+    let body = if wants_text { ((try read_disk(path)).ok() ?? .None) ?? "" } else { "" }
+    let _ = with_client(id) { mut c, now => c.touch(path, now); c.save(path, body, now) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refresh {
+    /// Sends the text and a save again.
+    Use,
+    /// The same without counting as a use.
+    Again,
+    /// Closes the document and opens it: servers that report only then.
+    Reopen,
+    /// Makes clangd build the file anew.
+    Rebuild,
+}
+
+/// Makes the server look at a file again. `true` after a rebuild was asked for.
+pub fn refresh(id: u64, path: str, how: Refresh) -> bool needs { Servers, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { Fault } {
+    let is_fresh = how == .Reopen || how == .Rebuild
+    if is_fresh && is_writing(path) { return false }
+    let is_open = false
+    let _ = with_client(id) { mut c, _now => c.forget_reports(path); is_open = c.docs.lookup(path) is .Some(_) }
+    if !is_open {
+        if how != .Again { let _ = open_file(id, path)? }
+        return false
+    }
+    let body = read_disk(path)?
+    let is_ahead = is_writing(path)
+    if is_fresh && is_ahead { return false }
+    let _ = with_client(id) { mut c, now =>
+        if how != .Again { c.touch(path, now) }
+        match body {
+            .None => if !is_ahead { c.close(path, now) },
+            .Some(new) => match how {
+                .Reopen => c.reopen(path, new, now),
+                .Rebuild => {
+                    // clangd does nothing for a text it has. One more line end and back makes it build and report; both steps must ask
+                    // for a report, or the first is dropped.
+                    c.change(path, "$new\n", now, true)
+                    c.change(path, new, now, true)
+                },
+                _ => { c.change(path, new, now); c.save(path, new, now) },
+            },
+        }
+    }
+    how == .Rebuild && body is .Some(_)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Change { Created, Changed, Deleted }
+priv fn Change.number(c: Change) -> u64 { match c { .Created => 1, .Changed => 2, .Deleted => 3 } }
+
+/// Tells every server of `cwd` about files that changed. New and deleted files can change what open documents mean, so those
+/// are sent again.
+pub fn announce(cwd: str, changes: Vec<(str, Change)>) needs { Servers, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if changes.is_empty() { return }
+    let has_moved = changes.any({ x => x.1 != .Changed })
+    for id in clients_of(cwd) {
+        let is_told = false
+        let _ = with_client(id) { mut c, now =>
+            let list: Vec<std.json.Value> = []
+            for (path, kind) in changes {
+                if !is_inside(path, c.cwd) && !c.folders.any({ f => is_inside(path, f) }) { continue }
+                c.note_change(path, kind)
+                list.push(object([("uri", text(to_uri(path))), ("type", number(kind.number()))]))
+            }
+            if !list.is_empty() {
+                is_told = true
+                c.notify("workspace/didChangeWatchedFiles", object([("changes", omp.core.list(move list))]), now)
+            }
+        }
+        if is_told && has_moved { for path in open_paths(id) { let _ = try refresh(id, path, .Again) } }
+    }
+}
+
+/// A report that already answers the new text stays, when it names the version.
+priv fn Client.note_change(mut c: Client, path: str, kind: Change) {
+    if kind == .Changed && c.reports.lookup(path) is .Some(r) && r.version is .Some(v) && c.docs.lookup(path) is .Some(d) && d.version == v { return }
+    c.forget_reports(path)
+}
+
+pub fn clients_of(cwd: str) -> Vec<u64> needs { Servers } {
+    let out: Vec<u64> = []
+    Servers.with { mut h => for i in 0..h.clients.len() { if h.clients[i].is_ready && h.clients[i].cwd == cwd { out.push(h.clients[i].id) } } }
+    out
+}
+
+pub fn real_path(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? std.path.normalize(path) }
+
+/// The checkout a file is in when it is not the one of `cwd`. One that holds the home directory does not count: the server
+/// would read everything in it.
+pub fn foreign_checkout(cwd: str, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let found = omp.files.edit.Checkout.of(parent_of(real_path(path))) ?? return .None
+    if omp.files.edit.Checkout.of(real_path(cwd)) is .Some(own) && own.root == found.root { return .None }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() && is_inside(real_path(home), found.root) { return .None }
+    .Some(found.root)
+}
+
+/// Where git keeps the objects of a checkout. Worktrees of one repository, and copies that borrow its objects, share the place.
+priv fn object_store(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let c = omp.files.edit.Checkout.of(dir) ?? return .None
+    let objects = std.path.join(c.common_dir, "objects")
+    let borrowed: Option<str> = try std.sys.Fs.read_text(std.path.join(objects, "info/alternates"))
+    for line in (borrowed ?? "").split("\n") {
+        let at = line.trim()
+        if at.is_empty() || at.starts_with("#") { continue }
+        return .Some(real_path(if at.starts_with("/") { at.clone() } else { std.path.join(objects, at) }))
+    }
+    .Some(real_path(objects))
+}
+
+/// The folder to run a server in for a file of a sister checkout that the server of `cwd` cannot be told about.
+pub fn sister_root(cwd: str, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let checkout = foreign_checkout(cwd, path) ?? return .None
+    let here = real_path(cwd)
+    let store = object_store(here)
+    if store is .None || store != object_store(checkout) { return .None }
+    let own = omp.files.edit.Checkout.of(here) ?? return .Some(checkout)
+    if own.root == here { return .Some(checkout) }
+    let same = std.path.join(checkout, here[own.root.len() + 1..here.len()].clone())
+    .Some(if is_inside(real_path(path), same) { same } else { checkout })
+}
+
+/// The name a server of `cwd` is to know a file by: the real one for files of other checkouts.
+pub fn document_path(cwd: str, path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let real = real_path(path)
+    if real == path { return real }
+    if !is_inside(path, cwd) && is_inside(real, cwd) { return real }
+    if foreign_checkout(cwd, real) is .Some(_) { real } else { path.clone() }
+}
