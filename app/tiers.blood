@@ -1,0 +1,175 @@
+/// Service tiers: how fast and how dear a request is served. Each family of models has a tier of its own, kept in the session.
+/// `/fast`, `/ultrafast` and `/slow` change the one of the model in use.
+namespace omp
+
+/// The family whose tier counts for a model, "" when its provider offers no choice.
+fn tier_family(m: omp.core.Model) -> str {
+    let class = omp.llm.lineage(m)
+    if m.api == "devin-agent" {
+        let has_lane = omp.core.at(m.raw, "priorityLane") is .Some(_) || offers_tier(m, "priority")
+        return if has_lane { "devin" } else { "" }
+    }
+    match m.provider {
+        "openrouter" | "stencil" => match class { "anthropic" => "anthropic", "gemini" => "google", "openai" => "openai", _ => "" },
+        "openai" | "openai-codex" => "openai",
+        _ => {
+            if m.api == "anthropic-messages" { return "anthropic" }
+            match m.provider {
+                "google" | "google-vertex" => "google",
+                "fireworks" | "fireworks-nexus" | "github-copilot" => "",
+                _ => if class == "openai" && ["openai-completions", "openai-responses", "openai-codex-responses"].any({ a => a == m.api }) { "openai" } else { "" },
+            }
+        },
+    }
+}
+
+priv fn offers_tier(m: omp.core.Model, tier: str) -> bool { omp.core.items_at(m.raw, "serviceTiers").contains(.Str(tier.clone())) }
+
+/// Whether the provider gets to see the tier as a field of the request.
+priv fn sends_tier(m: omp.core.Model, tier: str) -> bool {
+    if m.provider == "stencil" { return (tier == "priority" || tier == "ultrafast") && offers_tier(m, tier) }
+    // A list that Codex gave counts; none at all means that it did not tell.
+    if m.api == "openai-codex-responses" && ["priority", "scale", "ultrafast"].any({ t => t == tier }) && !omp.core.items_at(m.raw, "serviceTiers").is_empty() { return offers_tier(m, tier) }
+    omp.llm.wire.takes_service_tier(m, tier)
+}
+
+/// Whether `priority` makes the requests of this model faster.
+fn can_go_fast(m: omp.core.Model) -> bool {
+    if m.provider == "stencil" { return sends_tier(m, "priority") }
+    if m.api == "anthropic-messages" { return omp.llm.quirk(m, "firstPartyProvider") && !omp.llm.quirk(m, "fastMode") }
+    if m.api == "devin-agent" { return tier_family(m) == "devin" }
+    if m.provider == "openrouter" { return ["openai", "google"].any({ f => f == tier_family(m) }) }
+    sends_tier(m, "priority")
+}
+
+fn can_go_ultrafast(m: omp.core.Model) -> bool { tier_family(m) == "openai" && (sends_tier(m, "ultrafast") || m.provider != "stencil" && can_go_fast(m)) }
+
+/// The tier of a request. Ultrafast becomes Fast where the model has only that.
+fn tier_for(m: omp.core.Model, tiers: std.json.Value) -> Option<str> needs { omp.core.Settings } {
+    if m.provider == "fireworks" || m.provider == "fireworks-nexus" {
+        let wants = omp.core.setting_text("providers.fireworksTier", "standard") == "priority" && !m.id.ends_with("-fast")
+        return if wants && sends_tier(m, "priority") { .Some("priority") } else { .None }
+    }
+    let tier = omp.core.text_at(tiers, tier_family(m)) ?? return .None
+    if m.provider == "stencil" { return if sends_tier(m, tier) { .Some(tier) } else { .None } }
+    if tier == "ultrafast" && !sends_tier(m, tier) && can_go_fast(m) { .Some("priority") } else { .Some(tier) }
+}
+
+/// The tiers a session goes on with: its own, else the ones of the settings.
+fn session_tiers(branch: Vec<omp.core.Entry>) -> std.json.Value needs { omp.core.Settings } {
+    if branch.any({ e => e.kind == "service_tier_change" }) { return omp.session.setup_of(branch).service_tier }
+    let all = omp.core.Obj.new()
+    for family in ["openai", "anthropic", "google", "devin"] {
+        let tier = omp.core.setting_text("tier.$family", "none")
+        if tier != "none" && tier != "" { all.text(family, tier) }
+    }
+    with_tier((move all).done(), "", "")
+}
+
+/// Whether requests go out on a faster tier than the usual one.
+fn is_fast(m: omp.core.Model, tier: Option<str>) -> bool {
+    match tier { .Some("priority") => can_go_fast(m), .Some("ultrafast") => sends_tier(m, "ultrafast"), _ => m.api == "anthropic-messages" && m.provider != "stencil" && omp.llm.quirk(m, "fastMode") }
+}
+
+/// The same tiers with another one for `family`; "" takes it away. Nothing left is `null`, as the session file has it.
+fn with_tier(tiers: std.json.Value, family: str, tier: str) -> std.json.Value {
+    let all = omp.core.Obj.new()
+    let count: u64 = 0
+    for f in ["openai", "anthropic", "google", "devin"] {
+        let t = if f == family { tier.clone() } else { omp.core.text_or(tiers, f, "") }
+        if t == "" { continue }
+        all.text(f, t)
+        count += 1
+    }
+    if count == 0 { .Null } else { (move all).done() }
+}
+
+priv fn keep_tiers(tiers: std.json.Value) needs { omp.core.Session } { let _ = omp.core.Session.append("service_tier_change", [("serviceTier", tiers.clone())]) }
+
+/// The tiers in force. `--service-tier` is written down once, and a new session takes over what the last one had.
+fn Chat.tiers(c: Chat) -> std.json.Value needs { omp.core.Settings, omp.core.Session } {
+    let (id, branch) = (omp.core.Session.id(), omp.core.Session.branch())
+    let (asked, old, old_id) = c.edit({ mut h =>
+        let wish: Option<str> = if h.told_tier { .None } else { c.stage.launch.args.service_tier.clone() }
+        h.told_tier = true
+        (wish, h.tiers.clone(), h.tiers_for.clone())
+    })
+    let now = session_tiers(branch)
+    let is_new = old_id != "" && old_id != id && !branch.any({ e => e.kind == "message" || e.kind == "service_tier_change" })
+    if asked is .Some(tier) {
+        now = with_tier(now, "openai", if tier == "none" { "" } else { tier })
+        keep_tiers(now)
+    } else if is_new && old != now {
+        now = old
+        keep_tiers(now)
+    }
+    c.edit({ mut h =>
+        h.tiers = now.clone()
+        h.tiers_for = id.clone()
+    })
+    now
+}
+
+priv fn Chat.set_tier(c: Chat, family: str, tier: str) needs { omp.core.Settings, omp.core.Session } {
+    let now = c.tiers()
+    if omp.core.text_or(now, family, "") != tier { keep_tiers(with_tier(now, family, tier)) }
+}
+
+/// What `on`, `off` or nothing asks for.
+priv fn wanted_state(arg: str, now: bool) -> Option<bool> { match arg { "" => .Some(!now), "on" => .Some(true), "off" => .Some(false), _ => .None } }
+
+/// `/fast [on|off]` and `/ultrafast [on|off]`; the older `/fast ultra` switches Ultrafast on.
+fn speed_act(c: Chat, name: str, args: str) -> omp.ui.Act needs { omp.core.Settings, omp.core.Session } {
+    let arg = std.text.lower(args.trim())
+    let old_ultra = name == "fast" && arg == "ultra"
+    let ultra = name == "ultrafast" || old_ultra
+    let m = c.room.seat().model ?? c.stage.model.clone()
+    let family = tier_family(m)
+    let now = omp.core.text_or(c.tiers(), family, "")
+    if m.provider == "stencil" && !sends_tier(m, now) { now = "" }
+    let on = wanted_state(if old_ultra { "on" } else { arg }, now == (if ultra { "ultrafast" } else { "priority" })) ?? return .Warn { text: "Usage: /$name [on|off]\nCheck status with /session info." }
+    let word = if ultra { "Ultrafast" } else { "Fast" }
+    let can = if ultra { !on || can_go_ultrafast(m) } else { family != "" && (!on || can_go_fast(m)) }
+    if !can {
+        let more = if !ultra || !can_go_fast(m) { "" } else if now == "priority" { " Fast is already on." } else { " Use /fast on." }
+        return .Warn { text: "$word is unavailable for ${m.id}.$more" }
+    }
+    if on { c.set_tier(family, if ultra { "ultrafast" } else { "priority" }) } else if now == "ultrafast" || now == "priority" && !ultra { c.set_tier(family, "") }
+    if ultra && on && tier_for(m, c.tiers()) == .Some("priority") { return .Say { text: "Ultrafast is unavailable on ${m.id}; fell back to Fast." } }
+    .Say { text: "$word mode ${if on { "enabled" } else { "disabled" }}." }
+}
+
+/// `/slow [on|off]`: the cheaper tier of OpenAI's and Google's models.
+fn slow_act(c: Chat, args: str) -> omp.ui.Act needs { omp.core.Settings, omp.core.Session } {
+    let m = c.room.seat().model ?? c.stage.model.clone()
+    let family = if m.provider == "stencil" { "" } else { tier_family(m) }
+    let has_flex = family == "openai" || family == "google"
+    let now = has_flex && omp.core.text_or(c.tiers(), family, "") == "flex"
+    let on = wanted_state(std.text.lower(args.trim()), now) ?? return .Warn { text: "Usage: /slow [on|off]\nCheck status with /session info." }
+    if m.provider == "anthropic" { return failed_act("not ported yet: /slow on Anthropic") }
+    if !has_flex { return .Say { text: "The current model has no slow mode: /slow uses the flex tier on OpenAI/Google models and low priority on Anthropic subscriptions." } }
+    if on != now { c.set_tier(family, if on { "flex" } else { "" }) }
+    .Say { text: if on { "Slow mode on: requests use the flex tier (lower cost, higher latency)." } else { "Slow mode off." } }
+}
+
+priv fn test_model(provider: str, api: str, id: str, raw: str) -> omp.core.Model {
+    omp.core.Model { id: id.clone(), name: id.clone(), api: api.clone(), provider: provider.clone(), raw: std.json.Value.parse(raw) ?? .Null }
+}
+
+test "a family has its own tier, and a model takes only what it can" {
+    provide { omp.core.Settings.Of([("providers.fireworksTier", .Str("priority"))]) } {
+        let gpt = test_model("openai", "openai-responses", "gpt-6", "{}")
+        let codex = test_model("openai-codex", "openai-codex-responses", "gpt-6", r#"{"serviceTiers":["priority"]}"#)
+        let claude = test_model("anthropic", "anthropic-messages", "claude-x", r#"{"compat":{"firstPartyProvider":true}}"#)
+        let bedrock = test_model("amazon-bedrock", "anthropic-messages", "claude-x", r#"{"compat":{"firstPartyProvider":false}}"#)
+        let copilot = test_model("github-copilot", "openai-responses", "gpt-6", "{}")
+        let fire = test_model("fireworks", "openai-completions", "kimi", "{}")
+        assert tier_family(gpt) == "openai" && tier_family(claude) == "anthropic" && tier_family(bedrock) == "anthropic" && tier_family(copilot) == "" && tier_family(fire) == ""
+        assert can_go_fast(gpt) && can_go_fast(claude) && !can_go_fast(bedrock) && !can_go_fast(copilot)
+        assert can_go_ultrafast(gpt) && can_go_ultrafast(codex) && !can_go_ultrafast(claude)
+        let all = std.json.Value.parse(r#"{"openai":"ultrafast","anthropic":"priority"}"#)?
+        assert tier_for(gpt, all) == .Some("ultrafast") && tier_for(codex, all) == .Some("priority") && tier_for(claude, all) == .Some("priority")
+        assert tier_for(fire, .Null) == .Some("priority") && tier_for(copilot, all) is .None
+        assert with_tier(all, "openai", "").encode() == r#"{"anthropic":"priority"}"# && with_tier(.Null, "google", "") is .Null
+    }
+}
