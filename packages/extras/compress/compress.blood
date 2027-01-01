@@ -1,0 +1,255 @@
+/// `omp compress`: an agent rewrites a text into few words, says what it dropped, sees its draft again and accepts it or not
+/// (`compress/index.ts`). Only an accepted draft is ever written.
+namespace omp.extras.compress
+
+/// A dropped piece of the source and why the text is right without it.
+pub struct Loss { pub content: str, pub reason: str }
+
+pub struct Draft { pub round: u64, pub text: str, pub losses: Vec<Loss> = [] }
+
+/// How large a draft is beside the source.
+pub struct Sizes { pub source_words: u64, pub words: u64, pub source_tokens: u64, pub tokens: u64 }
+
+/// How much smaller, as `82.8`.
+pub fn Sizes.percent(s: Sizes) -> str {
+    let less = if s.source_tokens == 0 { 0.0 } else { (s.source_tokens.to_f64() - s.tokens.to_f64()) / s.source_tokens.to_f64() * 100.0 }
+    std.text.fmt_f64_fixed(less, 1)
+}
+
+/// The drafts of one file.
+pub struct Ledger { source: str, drafts: Vec<Draft> = [], reviewed: u64 = 0, is_approved: bool = false }
+
+pub fn Ledger.of(source: str) -> Ledger { Ledger { source: source.clone() } }
+
+priv fn word_count(text: str) -> u64 { text.split_whitespace().len() }
+priv fn token_count(text: str) -> u64 { match omp.util.tokens.Tokenizer.named("o200k") { .Some(t) => t.count(text), .None => omp.core.token_estimate(text) } }
+
+fn Ledger.latest(l: Ledger) -> Option<Draft> { if l.drafts.is_empty() { .None } else { .Some(l.drafts[l.drafts.len() - 1].clone()) } }
+
+fn Ledger.sizes(l: Ledger, text: str) -> Sizes { Sizes { source_words: word_count(l.source), words: word_count(text), source_tokens: token_count(l.source), tokens: token_count(text) } }
+
+/// A new draft; what was accepted before no longer counts.
+fn Ledger.submit(mut l: Ledger, text: str, losses: Vec<Loss>) -> Draft {
+    let d = Draft { round: l.drafts.len() + 1, text: text.clone(), losses: losses.clone() }
+    l.drafts.push(d.clone())
+    l.is_approved = false
+    d
+}
+
+/// Accepts the newest draft, once the agent has seen it again.
+fn Ledger.accept(mut l: Ledger) -> Draft fails { omp.extras.Trouble } {
+    let d = l.latest() ?? fail omp.extras.Trouble { message: "Call rewrite before approve: there is no draft to accept" }
+    if d.round > l.reviewed { fail omp.extras.Trouble { message: "Draft ${d.round} has not been reviewed yet. End this turn; the review turn arrives next, and you approve there." } }
+    l.is_approved = true
+    d
+}
+
+priv fn tool_spec(name: str, label: str) -> omp.core.ToolSpec {
+    omp.core.ToolSpec {
+        name: name.clone(), label: label.clone(), strict: true, description: omp.extras.asset("compress/$name.md").trim().clone()
+        parameters: std.json.Value.parse(omp.extras.asset("compress/$name.json")) ?? .Null
+    }
+}
+
+priv fn answer(mut l: Ledger, call: omp.core.ToolCall) -> omp.core.ToolResult fails { omp.extras.Trouble } {
+    if call.name == "approve" {
+        let round = l.accept()?.round
+        return with_facts("Draft $round approved. The run ends here.", [("round", round)])
+    }
+    let losses = omp.core.items_at(call.arguments, "losses").map({ x => Loss { content: omp.core.text_or(x, "content", ""), reason: omp.core.text_or(x, "reason", "") } })
+    let d = l.submit(omp.core.text_or(call.arguments, "text", ""), losses)
+    let s = l.sizes(d.text)
+    with_facts("Draft ${d.round} recorded: ${s.source_tokens} → ${s.tokens} tokens (${s.percent()}% smaller), ${d.losses.len()} declared loss(es). A review turn follows."
+        [("round", d.round), ("draftTokens", s.tokens), ("losses", d.losses.len())])
+}
+
+priv fn with_facts(text: str, facts: [(str, u64)]) -> omp.core.ToolResult {
+    let o = omp.core.Obj.new()
+    for (k, n) in facts { o.uint(k, n) }
+    let r = omp.core.ToolResult.text(text)
+    r.details = .Some(o.done())
+    r
+}
+
+/// The two tools of the agent, over the drafts of its file.
+pub layer Tools.Compress(ledger: std.sync.Shared<std.sync.Mutex<Ledger>>): omp.core.Tools {
+    fn specs(_ctx: omp.core.ToolContext) -> Vec<omp.core.ToolSpec> { [tool_spec("approve", "Approve"), tool_spec("rewrite", "Rewrite")] }
+    fn risk(_call: omp.core.ToolCall, _ctx: omp.core.ToolContext) -> omp.core.Risk { omp.core.Risk.of(.Read) }
+    fn call(call: omp.core.ToolCall, _ctx: omp.core.ToolContext) -> omp.core.ToolResult {
+        let now = std.sync.Shared.with_mutex(ledger) { mut l => l.clone() }
+        let r = answer(mut now, call) catch { e => return omp.core.ToolResult.error(e.message) }
+        std.sync.Shared.with_mutex(ledger) { mut l => l = now.clone() }
+        r
+    }
+}
+
+pub struct CompressCall {
+    /// Files and patterns as typed.
+    pub files: Vec<str>
+    pub model: str = ""
+    /// Drafts per file before it is given up.
+    pub rounds: i64 = 3
+    /// Files at work at once.
+    pub agents: i64 = 4
+    /// Where the text goes; empty means stdout.
+    pub out: str = ""
+    pub in_place: bool = false
+}
+
+/// What came of one file.
+pub struct Ended {
+    pub path: str
+    /// `approved`, `unapproved`, `stalled` or `cancelled`.
+    pub status: str
+    pub rounds: u64 = 0
+    pub draft: Option<Draft> = .None
+    pub sizes: Option<Sizes> = .None
+    pub written: str = ""
+    pub error: str = ""
+}
+
+pub fn Ended.failed(path: str, why: str) -> Ended { Ended { path: path.clone(), status: "cancelled", error: why.clone() } }
+
+priv fn is_pattern(text: str) -> bool { ["*", "?", "[", "]", "{", "}"].any({ c => text.contains(c) }) }
+
+/// The files meant, each once and in order. A pattern also finds what is hidden.
+pub fn find_sources(given: Vec<str>, cwd: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { omp.extras.Trouble } {
+    let out: Vec<str> = []
+    for text in given {
+        if !is_pattern(text) {
+            let path = omp.core.resolve_path(cwd, text)
+            let is_file = match (try std.sys.Fs.stat(path)) { .Ok(m) => m.kind == .File, .Err(_) => false }
+            if !is_file { fail omp.extras.Trouble { message: "Not a file: ${omp.util.shorten_home(path, std.sys.Env.var("HOME") ?? "")}" } }
+            out.push(path)
+            continue
+        }
+        // The part before the first special name is a plain folder.
+        let (root, rest) = (if text.starts_with("/") { "/" } else { cwd.clone() }, text.split("/").filter({ p => !p.is_empty() && p != "." }))
+        let plain: u64 = 0
+        while plain + 1 < rest.len() && !is_pattern(rest[plain]) { plain += 1 }
+        for i in 0..plain { root = std.path.join(root, rest[i]) }
+        let (pattern, top) = (std.text.join(rest.slice(plain, rest.len()), "/"), omp.core.resolve_path(cwd, root))
+        let found: Vec<str> = []
+        let _ = provide { omp.core.Front.Silent } { try omp.files.walk_tree(top, omp.files.WalkOptions { hidden: true, gitignore: false, git: true, node_modules: true }, { f =>
+            if f.kind == .File && omp.util.glob_matches(pattern, f.path) { found.push(std.path.join(top, f.path)) }
+            omp.files.Step.Enter
+        }) }
+        if found.is_empty() { fail omp.extras.Trouble { message: "No files matched \"$text\"" } }
+        out.append_cloned(found)
+    }
+    out.sort()
+    let once: Vec<str> = []
+    for p in out { if once.is_empty() || once[once.len() - 1] != p { once.push(p.clone()) } }
+    once
+}
+
+/// Whether the call makes sense, before anything is read.
+pub fn CompressCall.check(c: CompressCall) fails { omp.extras.Trouble } {
+    if c.files.is_empty() { fail omp.extras.Trouble { message: "compress requires at least one file or glob pattern" } }
+    if c.rounds <= 0 { fail omp.extras.Trouble { message: "--rounds must be a positive integer" } }
+    if c.agents <= 0 { fail omp.extras.Trouble { message: "--agents must be a positive integer" } }
+    if c.in_place && !c.out.is_empty() { fail omp.extras.Trouble { message: "--in-place and --out are mutually exclusive" } }
+}
+
+priv fn page(name: str, pairs: Vec<(str, str)>) -> str {
+    let o = omp.core.Obj.new()
+    for (k, v) in pairs { o.text(k, v) }
+    omp.util.render(omp.extras.asset("compress/$name.md"), o.done()) ?? ""
+}
+
+fn Ledger.request(l: Ledger, path: str, nonce: str) -> str {
+    page("request", [("path", path.clone()), ("source_size", "Source: ${word_count(l.source)} words, ${token_count(l.source)} tokens."), ("source", l.source.clone()), ("nonce", nonce.clone())])
+}
+
+/// The draft as it goes back to the agent, with its size and its losses.
+fn Ledger.review(l: Ledger, d: Draft, nonce: str, rounds: u64) -> str {
+    let s = l.sizes(d.text)
+    let losses = if d.losses.is_empty() { "You declared no losses. If that is wrong, the next draft must say so." } else {
+        std.text.join(d.losses.map({ x => "- ${x.content}\n  Accepted because: ${x.reason}" }), "\n")
+    }
+    let closing = if d.round >= rounds {
+        "This is the final round (budget $rounds). Call `approve` to accept this draft, or call `rewrite` once more only if it is genuinely unshippable — an unapproved run writes nothing."
+    } else { "Is this acceptable? Every loss above must be one you would defend to a reader who never saw the source, and the draft must stand alone. Call `approve` to accept it, or `rewrite` to replace it." }
+    page("review", [
+        ("round", "${d.round}"), ("metrics", "${s.source_words} → ${s.words} words, ${s.source_tokens} → ${s.tokens} tokens (${s.percent()}% smaller).")
+        ("losses", losses), ("draft", d.text.clone()), ("nonce", nonce.clone()), ("closing", closing)
+    ])
+}
+
+/// What the agent is from the first word on.
+pub fn system_text() -> str { omp.extras.asset("compress/system.md").trim().clone() }
+
+priv fn say(text: str) -> omp.core.Message needs { std.sys.Clock } {
+    omp.core.Message { role: .Developer, content: [omp.core.Block.text(text)], timestamp: omp.agent.now_ms(), carry: [("attribution", .Str("agent")), ("synthetic", .Bool(true))] }
+}
+
+/// Takes one file through drafts and reviews. `options` names the model; its tools and instructions are set here.
+pub fn compress_file(c: CompressCall, path: str, cwd: str, options: omp.agent.Options) -> Ended
+    needs { omp.util.tokens.TokenCount, std.Log,
+        omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, omp.agent.Memo, omp.agent.Purse, omp.agent.Routes, omp.agent.Sources,
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    let bytes = std.sys.Fs.read(path) catch { e => return Ended.failed(path, omp.files.os_words(e.kind, "open", path)) }
+    let source = std.text.from_utf8_lossy(bytes.view_of())
+    if source.trim().is_empty() { return Ended { path: path.clone(), status: "stalled", error: "no text to compress" } }
+    let ledger = std.sync.Shared.new_mutex<Ledger>(Ledger.of(source))
+    defer std.sync.Shared.release_mutex(move ledger)
+    let nonce = match (try std.Uuid.v7()) { .Ok(u) => u.text()[u.text().len() - 8..u.text().len()].clone(), .Err(_) => "00000000" }
+    let with = omp.agent.Options { system: [system_text()], tools: ["approve", "rewrite"], ..options.clone() }
+    with.context.auto_approve = true
+    let text = std.sync.Shared.with_mutex(ledger) { mut l => l.request(omp.util.shorten_home(path, std.sys.Env.var("HOME") ?? ""), nonce) }
+    let trouble = ""
+    loop {
+        let o = provide { Tools.Compress(ledger) } { omp.agent.run([say(text)], with) }
+        if o.error is .Some(why) { trouble = why.clone() }
+        let now = std.sync.Shared.with_mutex(ledger) { mut l => l.clone() }
+        if now.is_approved { break }
+        // Nothing new after a review, or too much of it, ends the run.
+        let d = now.latest() ?? { break }
+        if d.round == now.reviewed || d.round > c.rounds.to_u64() { break }
+        text = std.sync.Shared.with_mutex(ledger) { mut l =>
+            l.reviewed = d.round
+            l.review(d, nonce, c.rounds.to_u64())
+        }
+    }
+    let end = std.sync.Shared.with_mutex(ledger) { mut l => l.clone() }
+    let out = Ended { path: path.clone(), status: if end.is_approved { "approved" } else if end.drafts.is_empty() { "stalled" } else { "unapproved" }, rounds: end.drafts.len(), draft: end.latest() }
+    if out.draft is .Some(d) { out.sizes = .Some(end.sizes(d.text)) }
+    let to = if c.in_place { path.clone() } else if c.out.is_empty() { "" } else { omp.core.resolve_path(cwd, c.out) }
+    if end.is_approved && !to.is_empty() { if out.draft is .Some(d) {
+        std.sys.write_text(to, if d.text.ends_with("\n") { d.text.clone() } else { "${d.text}\n" }) catch { e => return Ended.failed(path, omp.files.os_words(e.kind, "open", to)) }
+        out.written = to
+    } }
+    out
+}
+
+priv const LOSS_SHOWN: u64 = 200
+
+/// The lines about one file, for stderr.
+pub fn Ended.report(e: Ended, home: str) -> str {
+    let label = omp.util.shorten_home(e.path, home)
+    if !e.error.is_empty() { return "  $label: ${e.status} — ${omp.util.sanitize_text(e.error)}\n" }
+    let size = match e.sizes { .Some(s) => "${s.source_tokens} → ${s.tokens} tok (${s.percent()}%)", .None => "no draft" }
+    let losses: Vec<Loss> = match e.draft { .Some(d) => d.losses.clone(), .None => [] }
+    let out = "  $label: ${e.status}, $size, ${e.rounds} draft(s), ${losses.len()} loss(es)\n"
+    for x in losses {
+        let what = if omp.util.utf16_len(x.content) > LOSS_SHOWN { "${omp.util.utf16_prefix(x.content, LOSS_SHOWN)}…" } else { x.content.clone() }
+        out.push("    - ${omp.util.sanitize_text(what)}\n      ${omp.util.sanitize_text(x.reason)}\n")
+    }
+    if e.status != "approved" { out.push("      nothing written\n") } else if !e.written.is_empty() { out.push("      wrote ${omp.util.shorten_home(e.written, home)}\n") }
+    out
+}
+
+/// What is said of all files at the end, and the exit code.
+pub fn sum_up(all: Vec<Ended>, to_stdout: bool) -> (str, u8) {
+    let (before, after, good) = (0u64, 0u64, 0u64)
+    for e in all { if e.status == "approved" {
+        good += 1
+        if e.sizes is .Some(s) { before += s.source_tokens; after += s.tokens }
+    } }
+    let out = ""
+    if all.len() > 1 { out.push("Approved $good/${all.len()}: $before → $after tokens (${Sizes { source_words: 0, words: 0, source_tokens: before, tokens: after }.percent()}% smaller)\n") }
+    if !to_stdout && good == 0 { out.push("Nothing written\n") }
+    (out, if good == all.len() { 0 } else { 1 })
+}
