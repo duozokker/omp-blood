@@ -1158,7 +1158,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-943 (P2) A custom/extension tool's `approval` and render hooks take part in the approval dialog and the transcript; a throwing renderer falls back to the generic card. packages/coding-agent/src/extensibility/extensions/wrapper.ts:101
 - [ ] EXT-944 (P3) `ctx.startLive` runs a `/live` voice session on an extension-owned WebRTC peer. docs/extensions.md:595
 - [ ] EXT-945 (P3) `registerFileWriteFallback`/`registerFileDeleteFallback`: tried in order when a write or delete is denied; a throwing handler is skipped. packages/coding-agent/src/extensibility/extensions/runner.ts:1349 — built and tested in ext, nothing calls it yet.
-- [ ] EXT-946 (P3) `registerLinkScheme` (two or more characters, not a standard or omp scheme) and `registerComposerShape` (not a built-in id). packages/coding-agent/src/extensibility/extensions/loader.ts:405 — built and tested in ext, nothing calls it yet.
+- [x] EXT-946 (P3) `registerLinkScheme` (two or more characters, not a standard or omp scheme) and `registerComposerShape` (not a built-in id). packages/coding-agent/src/extensibility/extensions/loader.ts:405. The tests in packages/ext/around_tests.blood, packages/ui/extension_frame_tests.blood and packages/ui/screens/extension_views_tests.blood cover registration, stale frames and link selection. The ext58-links.mjs host check covers reserved names and first-owner delivery.
 - [x] EXT-947 (P3) `ctx.invokeTool` delegates to a native built-in; unknown name fails, depth over 8 fails. packages/coding-agent/src/extensibility/extensions/runner.ts:2235
 
 ### Extension dispatch
