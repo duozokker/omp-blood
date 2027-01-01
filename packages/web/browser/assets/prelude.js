@@ -38,8 +38,27 @@
 		return trimmed.map(value => encodeArg(label, value));
 	};
 	// `quiet`: the caller returns the structured value, so its listing (page URLs with tokens) is not printed.
+	// The host serves a cell's calls one after another, so a second call on a tab is refused here, where both are known.
+	const callsOnTabs = new Map();
+	const busyText = (name, running) =>
+		`Tab ${JSON.stringify(name)} is busy: ${
+			running === "waitForDownload"
+				? `tab.waitForDownload() holds the tab until a download finishes, so the step that starts the download cannot run beside it. Start the wait and that step in one run: await tab.run("const download = tab.waitForDownload(); await tab.click('#export'); return await download;")`
+				: "another call on this tab is still running. Await each call before starting the next instead of running them together (Promise.all, asyncio.gather), or group the steps in one tab.run(...)"
+		}`;
+	const ask = async (action, options) => {
+		if (action !== "call" && action !== "run") return await globalThis.__omp_prelude__("browser", { ...options, action });
+		const running = callsOnTabs.get(options.name);
+		if (running !== undefined) throw new Error(busyText(options.name, running));
+		callsOnTabs.set(options.name, options.chain?.[0]?.method ?? action);
+		try {
+			return await globalThis.__omp_prelude__("browser", { ...options, action });
+		} finally {
+			callsOnTabs.delete(options.name);
+		}
+	};
 	const invoke = async (action, options, quiet = false) => {
-		const response = await globalThis.__omp_prelude__("browser", { ...options, action });
+		const response = await ask(action, options);
 		if (!quiet && response && typeof response.text === "string" && response.text.length > 0) {
 			globalThis.__omp_log__("log", response.text);
 		}

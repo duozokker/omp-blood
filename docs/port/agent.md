@@ -54,7 +54,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-014 (P2) A deadline (`--max-time`) aborts the run with a `TimeoutError` "Deadline exceeded" signal; past the deadline no new model call or tool batch starts and pending tool calls get `Tool execution was aborted: Deadline exceeded`. Deadlines beyond 2147483647 ms must not fire early. packages/agent/src/agent-loop.ts:1442
 - [x] AGENT-015 (P2) A process-wide pause gate (`/pause`) parks the loop at the turn boundary, before the provider call and before each not-yet-started tool; running tools are never aborted by it; abort releases the park. packages/agent/src/agent-loop.ts:1585
 - [ ] AGENT-016 (P2) `beforeModelCall` returning `stop` ends the run without calling the provider; if the turn was already open an empty assistant message with `stopReason:"aborted"` and `errorMessage` = reason or `Stopped before model call` is appended. packages/agent/src/agent-loop.ts:1676
-- [ ] AGENT-017 (P2) Abort before the first request: queued messages never delivered are removed from context (stay queued), and an empty assistant message with `stopReason:"aborted"` is emitted. packages/agent/src/agent-loop.ts:1471
+- [x] AGENT-017 (P2) Abort before the first request: queued messages never delivered are removed from context (stay queued), and an empty assistant message with `stopReason:"aborted"` is emitted. packages/agent/src/agent-loop.ts:1471
 - [x] AGENT-018 (P2) A dropped partial tool call on error/abort sets `stopDetails.type:"stream_interrupted_after_content"` (category = previous type, explanation = previous explanation or error message). packages/agent/src/agent-loop.ts:3088
 - [x] AGENT-019 (P2) A reply with `stopReason:"error"` whose complete tool calls all name available tools, and whose error is a transient stream read/envelope/parse error (not refusal/sensitive), is turned into `toolUse` and the calls run. packages/agent/src/agent-loop.ts:3115
 - [x] AGENT-020 (P2) Soft tool requirement: reminder messages are appended once per requirement id; a reply calling anything else has every call answered `Not executed: call the `<tool>` tool to resolve the pending action before using other tools.` and the next call forces `tool_choice` to that tool. packages/agent/src/agent-loop.ts:1941
@@ -95,7 +95,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-049 (P2) `interruptMode` `immediate` (default) or `wait`: `wait` leaves side-effecting tools unsignalled by steering but still cuts interruptible waits; peer IRC escalates in both. packages/agent/src/agent-loop.ts:3705
 - [ ] AGENT-050 (P2) Peer IRC, queued asides and finished background jobs cut interruptible waits (polled every 250 ms); only IRC raises the cooperative detach signal. packages/agent/src/agent-loop.ts:3813
 - [ ] AGENT-051 (P2) Extra context returned by hooks or reported by tools is appended once after the batch as one context message; hook context is dropped when that call errored or was skipped. packages/agent/src/agent-loop.ts:4338
-- [ ] AGENT-052 (P2) A tool that completed before an interrupt landed keeps its real result. packages/agent/src/agent-loop.ts:4170
+- [x] AGENT-052 (P2) A tool that completed before an interrupt landed keeps its real result. packages/agent/src/agent-loop.ts:4170
 - [ ] AGENT-053 (P3) Detached tools keep reporting progress through a separate callback after the run's stream has ended. packages/agent/src/agent-loop.ts:4103
 
 ### Agent object, queues, pause, tool arguments
@@ -105,7 +105,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-056 (P1) Queued messages can be popped back last-in-first-out per queue (edit/dequeue key) and cleared per queue or all; clearing all also drops pending tool-choice directives. packages/agent/src/agent.ts:1972
 - [ ] AGENT-057 (P1) A queued batch dequeued but not yet in the transcript is restored to the front of its queue when the run aborts, and stays listed as pending until the request opens. packages/agent/src/agent.ts:1400
 - [x] AGENT-058 (P1) Tool arguments are validated against the tool schema (coercions from the validator); validation errors become the tool's error result. packages/agent/src/tool-arguments.ts:24
-- [ ] AGENT-059 (P2) In `one-at-a-time` mode adjacent records that belong together (grouping predicate) are delivered as one unit. packages/agent/src/agent.ts:1906
+- [x] AGENT-059 (P2) In `one-at-a-time` mode adjacent records that belong together (grouping predicate) are delivered as one unit. packages/agent/src/agent.ts:1906
 - [ ] AGENT-060 (P2) Esc can withdraw undelivered queued input (live-steered first, then per-batch, oldest first) so the aborted run neither records nor requeues it. packages/agent/src/agent.ts:1469
 - [ ] AGENT-061 (P2) Promoting queued follow-ups to steering / prioritising steering keeps relative order within both groups. packages/agent/src/agent.ts:1785
 - [ ] AGENT-062 (P2) `abort(reason, {detachTools:true})` first raises the cooperative signal so backgroundable tools detach into jobs, then aborts the run. packages/agent/src/agent.ts:2031
@@ -125,7 +125,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-073 (P1) Local token counts use the model's catalog tokenizer family (`claude-v3/v47/v5/v5-sonnet`, `qwen2/3`, `deepseek-v3`, `kimi-k2`, `glm5`, `minimax`, `llama4`, `gemma3/4`, `gemini4`, `cl100k`, `o200k`), else `o200k_base`; unknown encoding falls back to bytes (strict) or bytes/4 (approximate). packages/agent/src/tokenizer.ts:40
 - [ ] AGENT-074 (P2) Images are priced by the model's image rule from header dimensions (unknown size = most expensive); snapcompact frames by frame price; audio 32 tokens/s, video 263 tokens/s on top. packages/agent/src/image-tokens.ts:50
 - [ ] AGENT-075 (P2) Replayed reasoning is counted only when the reader replays it (signed thinking, Responses history, demoted thinking text); compaction floor excludes encrypted reasoning bytes. packages/agent/src/tokenizer.ts:204
-- [ ] AGENT-076 (P2) `max_tokens` is lowered to fit `contextWindow - prompt - headway(64)` (floor 1024) for providers that reject prompt+output overflow; prompt = last provider usage + local tail × 1.1 + 16 tokens per message. packages/agent/src/output-budget.ts:100
+- [x] AGENT-076 (P2) `max_tokens` is lowered to fit `contextWindow - prompt - headway(64)` (floor 1024) for providers that reject prompt+output overflow; prompt = last provider usage + local tail × 1.1 + 16 tokens per message. packages/agent/src/output-budget.ts:100
 - [ ] AGENT-077 (P3) A request whose local count alone leaves no room for 1024 output tokens in the window is refused before sending with the estimate. packages/agent/src/output-budget.ts:180
 
 ### Run collector and telemetry
@@ -156,7 +156,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-098 (P2) `contextPromotion.enabled` (default false): before compacting, switch temporarily to the model's configured promotion target if it has a strictly larger window and credentials. packages/coding-agent/src/session/session-maintenance.ts:5057
 - [ ] AGENT-099 (P2) Automatic maintenance emits `auto_compaction_start{reason: overflow|threshold|idle|incomplete, action: context-full|handoff|snapcompact|remote…}` and `auto_compaction_end{result,aborted,willRetry,errorMessage?,skipped?}`. packages/coding-agent/src/session/session-maintenance.ts:7085
 - [x] AGENT-100 (P2) After a successful automatic pass, an agent-authored auto-continue prompt resumes work (`compaction.autoContinue` default true), not when the last turn was a terminal text answer with nothing queued. packages/coding-agent/src/session/session-maintenance.ts:8375
-- [ ] AGENT-101 (P2) A user prompt submitted while compaction runs waits for it; Esc aborts the automatic pass (`aborted:true`, no commit). packages/coding-agent/src/session/session-maintenance.ts:2921
+- [x] AGENT-101 (P2) A user prompt submitted while compaction runs waits for it; Esc aborts the automatic pass (`aborted:true`, no commit). packages/coding-agent/src/session/session-maintenance.ts:2921
 - [ ] AGENT-102 (P3) Provider error flagged "requires compaction" recovers at most 2 times, then `Stopped automatic compaction recovery after N attempts: the provider still requires a shorter history. Run /compact, /shake, or /new, …` packages/coding-agent/src/session/session-maintenance.ts:4594
 
 ### Compaction: method chain
@@ -167,12 +167,12 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-106 (P1) Summary request: system = summarization system prompt, user = `<conversation>…</conversation>` + `<previous-summary>` (update prompt when present) + extra context + prompt + `Additional focus: <instructions>`. packages/agent/src/compaction/compaction.ts:1134
 - [x] AGENT-107 (P2) Legacy `compaction.strategy` (+`remoteEnabled`) is migrated to `methodOrder`: context-full→[remote,soft], handoff→[handoff,remote,soft], shake/shake-summary→[shake,…], snapcompact→[snapcompact,…], off→[]. packages/coding-agent/src/config/settings.ts:3625
 - [ ] AGENT-108 (P2) `handoff` is skipped when the request would miss the prompt cache and a later method can run; `remote` is skipped when stored history exceeds the window. packages/coding-agent/src/session/session-maintenance.ts:7260
-- [ ] AGENT-109 (P2) The kept tail is shrunk to land within 0.8×threshold, and scaled down when real prompt tokens exceed local estimates. packages/agent/src/compaction/compaction.ts:1680
+- [x] AGENT-109 (P2) The kept tail is shrunk to land within 0.8×threshold, and scaled down when real prompt tokens exceed local estimates. packages/agent/src/compaction/compaction.ts:1680
 - [x] AGENT-110 (P2) Conversation serialisation: `[User]:`, `[Think]:`, `[Assistant]:`, `[Tool Call]: name(k=json, …); …`, `[Tool Result]:` (cut at 2000 chars with `[... N more characters truncated]`); useless call pairs omitted; boundary tags escaped. packages/agent/src/compaction/utils.ts:100
 - [x] AGENT-111 (P2) Summary max output = min(0.8×reserve, 16384) or `compaction.summaryMaxTokens`; input too large is folded over windows, halving on context-overflow; empty → `Summarization failed: empty summary`; length stop → `Summarization failed: model output ended incomplete (stopReason: length)`. packages/agent/src/compaction/compaction.ts:969
 - [x] AGENT-112 (P2) A short PR-style summary is generated too and shown in the UI; read/modified file lists are collected from read/write/edit calls, carried across compactions and appended to the summary. packages/agent/src/compaction/compaction.ts:1361
 - [x] AGENT-113 (P2) Compaction model candidates: active model then role fallbacks; auth failure → `Compaction requires usable credentials for <provider>/<id>. Configure <provider> credentials or assign an authenticated fallback role such as modelRoles.smol.` packages/coding-agent/src/session/session-maintenance.ts:5116
-- [ ] AGENT-114 (P2) Summarizer errors retry with `retry.baseDelayMs`×2^n up to `retry.maxRetries` (provider retry-after honoured; >30 s with other candidates moves on); overflow and auth errors are not retried. packages/coding-agent/src/session/session-maintenance.ts:8055
+- [x] AGENT-114 (P2) Summarizer errors retry with `retry.baseDelayMs`×2^n up to `retry.maxRetries` (provider retry-after honoured; >30 s with other candidates moves on); overflow and auth errors are not retried. packages/coding-agent/src/session/session-maintenance.ts:8055
 - [ ] AGENT-115 (P2) OpenAI Responses remote compaction V2 (streamed `compaction_trigger`, retained message budget `v2RetainedMessageBudget` 64000, `remoteStreamingV2Enabled` true) with V1 `/responses/compact` fallback; history stored in entry `preserveData` and replayed natively. packages/agent/src/compaction/openai.ts:412
 - [ ] AGENT-116 (P2) Anthropic (incl. Bedrock) server compaction beta, with instructions prompt and native replay of the compaction block. packages/agent/src/compaction/anthropic.ts:1
 - [ ] AGENT-117 (P2) A native summary a newly selected model cannot replay is not reused; history behind it is re-read. packages/agent/src/compaction/compaction.ts:1521
@@ -230,7 +230,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-163 (P2) Tool-call loop guard (`model.toolCallLoopGuard.enabled` true, `threshold` 5, `exemptTools` ["wait","vibe_wait"]): the same call with the same result repeated injects a `tool-call-loop-redirect` message (tool, count, args, result summary); unresolved calls use a variant prompt. packages/coding-agent/src/session/settings-tool-call-loop-guard.ts:20
 - [x] AGENT-164 (P2) Thinking/assistant text loop guard (`model.loopGuard.enabled`, `checkAssistantContent`, `toolCallReminder`, all true) cuts looping streams and continues on the same model (no fallback for thinking loops). packages/coding-agent/src/session/settings.ts:387
 - [ ] AGENT-165 (P2) Manual retry (`/retry`): only when idle; removes the failed turn and synthetic results with a fresh budget; if a fully failed tool batch had complete arguments, the tools are re-executed without a model call. packages/coding-agent/src/session/turn-recovery.ts:4604
-- [ ] AGENT-166 (P2) Bare resume after Esc before any output re-sends the unanswered prompt, dropping cut-off thinking-only turns. packages/coding-agent/src/session/turn-recovery.ts:4651
+- [x] AGENT-166 (P2) Bare resume after Esc before any output re-sends the unanswered prompt, dropping cut-off thinking-only turns. packages/coding-agent/src/session/turn-recovery.ts:4651
 - [ ] AGENT-167 (P2) Retry settings can be toggled for the session (`set_auto_retry`) and persisted. packages/coding-agent/src/session/turn-recovery.ts:4533
 - [ ] AGENT-168 (P3) Account-policy denial rotates through each stored credential at most once. packages/coding-agent/src/session/turn-recovery.ts:3855
 - [ ] AGENT-169 (P3) Stale OpenAI Responses item errors reset the provider session and retry immediately; some known thinking-then-close routes and stencil failures retry only once. packages/coding-agent/src/session/turn-recovery.ts:3705
@@ -279,7 +279,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-203 (P1) Esc takes queued user messages back to the editor (restoring text, rich text, images); queued non-user work (advisor cards, custom messages) is recorded in the transcript without starting a turn. packages/coding-agent/src/session/agent-session.ts:14618
 - [x] AGENT-204 (P1) Submitting with an empty editor while streaming and input queued interrupts and sends the queue now. packages/coding-agent/src/session/agent-session.ts:14689
 - [ ] AGENT-205 (P2) Extension commands cannot be queued with steer/follow-up (error). packages/coding-agent/src/session/agent-session.ts:14099
-- [ ] AGENT-206 (P2) Messages queued while idle are drained automatically into a new turn. packages/coding-agent/src/session/agent-session.ts:13900
+- [x] AGENT-206 (P2) Messages queued while idle are drained automatically into a new turn. packages/coding-agent/src/session/agent-session.ts:13900
 - [ ] AGENT-207 (P2) Aside-mode messages (`steeringTarget: aside`) fold in non-interrupting and do not re-enable advisor auto-resume. packages/coding-agent/src/session/agent-session.ts:13660
 - [x] AGENT-208 (P2) ACP `_session/steering` admits a message only into a live client-owned run and otherwise returns it to the caller. packages/coding-agent/src/session/agent-session.ts:13437
 - [ ] AGENT-209 (P2) Prompts may carry follow-ups that queue right behind them once the run is live. packages/coding-agent/src/session/prompt-follow-ups.ts:23
@@ -363,7 +363,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-263 (P2) `continueSeverity` (concern) decides continuation after a terminal answer; `immuneTurns` 3 demotes further concerns to asides; plan mode, user interrupt and deferred ACP keep notes as cards. packages/coding-agent/src/session/session-advisors.ts:1089
 - [x] AGENT-264 (P2) While work is in progress only blockers interrupt; nits/concerns wait for the final boundary. packages/coding-agent/src/advisor/advise-tool.ts:205
 - [x] AGENT-265 (P2) Emission guard: normalised duplicate notes dropped unless higher severity, content-free phrases dropped, non-blocker budget `maxNotesPerUpdate` 4 (1-32), history 4096. packages/coding-agent/src/advisor/emission-guard.ts:164
-- [ ] AGENT-266 (P2) `syncBacklog` off/1/3/5/strict: primary waits (≤30 s, strict unbounded) for backlog; released by abort/failure. packages/coding-agent/src/session/session-advisors.ts:820
+- [x] AGENT-266 (P2) `syncBacklog` off/1/3/5/strict: primary waits (≤30 s, strict unbounded) for backlog; released by abort/failure. packages/coding-agent/src/session/session-advisors.ts:820
 - [ ] AGENT-267 (P2) Advisor failures walk its fallback chain, retry 3 times then drop; 3 dropped cycles halt it; quota pauses it until a usable credential appears. packages/coding-agent/src/advisor/runtime.ts:398
 - [ ] AGENT-268 (P3) Advisor turns with destructive/injection output are quarantined and discarded; twice in a row warns and resets; repeated tool calls aborted by the loop guard. packages/coding-agent/src/advisor/runtime.ts:179
 - [x] AGENT-269 (P3) Advisor transcripts persist as `__advisor.<slug>.jsonl` with cost/usage; `/advisor status` shows state, model, context, tokens, cost. packages/coding-agent/src/advisor/transcript-recorder.ts:38
@@ -416,7 +416,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-304 (P1) A forced tool choice (plan decision, todo, external thinking, user force) is queued and served once; an aborted turn requeues or rejects it. packages/coding-agent/src/session/tool-choice-queue.ts:87
 - [ ] AGENT-305 (P2) MCP tools and server instructions refresh live; changed instructions are announced by a notice. packages/coding-agent/src/session/session-tools.ts:2663
 - [ ] AGENT-306 (P2) New skills found on an unknown-name lookup or `/reload` are adopted and announced; skills can be hidden per session. packages/coding-agent/src/session/session-tools.ts:2843
-- [ ] AGENT-307 (P2) A queued action (e.g. ast_edit preview) awaits a `resolve`/`reject` invocation via a pending-invoker stack. packages/coding-agent/src/session/tool-choice-queue.ts:236
+- [x] AGENT-307 (P2) A queued action (e.g. ast_edit preview) awaits a `resolve`/`reject` invocation via a pending-invoker stack. packages/coding-agent/src/session/tool-choice-queue.ts:236
 - [ ] AGENT-308 (P2) `edit.streamingAbort` (false): a streamed patch whose preview fails aborts the request and retries with the error, at most 2 times per prompt, then `stopped auto-recovery`. packages/coding-agent/src/session/stream-guards.ts:141
 - [ ] AGENT-309 (P2) Background results (jobs, IRC, launch, advisor) queue in a yield queue: folded into the next step while running, or injected in one batch that wakes an idle session; stale entries dropped. packages/coding-agent/src/session/yield-queue.ts:47
 
