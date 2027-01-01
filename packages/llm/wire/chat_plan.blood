@@ -1,0 +1,150 @@
+/// How one chat completions request treats reasoning and tool choice, once the request and the endpoint's switches agree.
+namespace omp.llm.wire
+
+pub struct ChatPlan {
+    /// The model with the switches that hold for this request; some hosts behave differently while thinking.
+    pub model: omp.core.Model
+    /// The effort asked for, in omp's words.
+    pub effort: str = ""
+    /// The effort in the provider's words, or empty when none is sent.
+    pub wire_effort: str = ""
+    pub thinks: bool = false
+    /// Thinking has to be switched off in the request.
+    pub is_off: bool = false
+    /// Why: `caller`, `forced`, `choice`, `tools`, or nothing.
+    pub off_because: str = ""
+    pub names_effort: bool = false
+}
+
+/// What the caller wants before the endpoint has its say.
+pub struct ChatWish { pub effort: str = "", pub off: bool = false }
+
+pub fn chat_wish(req: omp.core.ModelRequest) -> Result<ChatWish, str> {
+    let asked = omp.llm.asked_effort(req)
+    match omp.llm.openai_effort(req.model, if asked is .Some(_) { asked } else { req.effort }) {
+        .Ok(effort) => .Ok(ChatWish { effort: effort ?? "", off: req.no_reasoning && asked is .None }),
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+pub fn is_forced(choice: Option<std.json.Value>) -> bool { match choice { .Some(.Str(s)) => s == "required", .Some(_) => true, .None => false } }
+
+priv fn with_switches(m: omp.core.Model, compat: std.json.Value) -> omp.core.Model {
+    let raw = omp.llm.Node.of(m.raw) ?? omp.llm.Node {}
+    raw.set("compat", compat.clone())
+    let out = m.clone()
+    out.raw = raw.done()
+    out
+}
+
+/// `choice` is the `tool_choice` as it will be sent.
+pub fn chat_plan(m: omp.core.Model, wish: ChatWish, choice: Option<std.json.Value>, has_tools: bool) -> Result<ChatPlan, str> {
+    let clash = if omp.llm.quirk(m, "disableReasoningOnForcedToolChoice") && omp.llm.quirk(m, "supportsForcedToolChoice") && is_forced(choice) { "forced" }
+        else if omp.llm.quirk(m, "disableReasoningOnToolChoice") && choice is .Some(_) { "choice" }
+        else if omp.llm.quirk(m, "disableReasoningWithTools") && has_tools { "tools" }
+        else { "" }
+    let because = if wish.off { "caller" } else { clash }
+    let thinks = !wish.effort.is_empty() && m.reasoning && because.is_empty()
+    let says_none = thinks && omp.llm.quirk_text(m, "reasoningDisableMode") == "zai-thinking-disabled" && omp.llm.provider_effort(m, wish.effort) == "none"
+    if says_none { thinks = false }
+    let model = match (thinks, omp.llm.quirk_value(m, "whenThinking")) { (true, .Some(v)) if v is .Object { .. } => with_switches(m, v), _ => m.clone() }
+    let has_effort = omp.llm.quirk(model, "supportsReasoningEffort")
+    let plan = ChatPlan { model, effort: wish.effort.clone(), thinks, off_because: because.clone(), names_effort: has_effort && !omp.llm.quirk(model, "omitReasoningEffort") }
+    let mode = omp.llm.quirk_text(plan.model, "reasoningDisableMode")
+    if thinks { plan.wire_effort = omp.llm.provider_effort(plan.model, wish.effort) }
+    let off_by_default = wish.effort.is_empty() && !wish.off && omp.llm.is_one(mode, ["zai-thinking-disabled", "qwen-enable-thinking-false", "qwen-template-false", "chat-template-thinking-false"])
+    plan.is_off = m.reasoning && (because == "caller" || off_by_default) || !clash.is_empty() || says_none
+    if plan.is_off && plan.names_effort {
+        if mode == "none-effort" { plan.wire_effort = "none" } else if mode == "lowest-effort" && m.reasoning && because == "caller" && wish.effort.is_empty() {
+            let .Some(lowest) = omp.llm.efforts_of(m).get_cloned(0) else { return .Err("Model ${m.key()} has no supported reasoning efforts") }
+            plan.wire_effort = omp.llm.provider_effort(plan.model, lowest)
+        }
+    }
+    .Ok(plan)
+}
+
+priv fn put_into(mut body: omp.llm.Node, key: str, fields: [(str, std.json.Value)]) {
+    let n = omp.llm.Node.of(body.get(key) ?? .Null) ?? omp.llm.Node {}
+    for f in fields { n.set(f.0, f.1.clone()) }
+    body.set(key, n.done())
+}
+
+priv fn put_kwargs(mut body: omp.llm.Node, fields: [(str, std.json.Value)]) { put_into(mut body, "chat_template_kwargs", fields) }
+
+/// Writes the plan into the body, in the words of the host.
+pub fn put_reasoning(mut body: omp.llm.Node, req: omp.core.ModelRequest, plan: ChatPlan) {
+    let m = plan.model
+    let format = omp.llm.quirk_text(m, "thinkingFormat")
+    // Keeps the thinking of older turns in the prompt. It concerns the history, so it goes along even when this turn does not think.
+    if omp.llm.quirk(m, "qwenPreserveThinking") {
+        if format == "qwen" { body.set("preserve_thinking", .Bool(true)) }
+        put_kwargs(mut body, [("preserve_thinking", .Bool(true))])
+    }
+    if (!m.reasoning && !plan.is_off) || !omp.llm.quirk(m, "supportsReasoningParams") { return }
+    let mode = omp.llm.quirk_text(m, "reasoningDisableMode")
+    if plan.thinks {
+        put_thinking(mut body, plan, mode, format)
+        put_budget(mut body, req, plan)
+    } else if plan.is_off {
+        let is_plain_wish = plan.off_because == "caller" && plan.effort.is_empty() && !plan.wire_effort.is_empty()
+        if is_plain_wish && omp.llm.is_one(mode, ["lowest-effort", "none-effort"]) { body.set("reasoning_effort", .Str(plan.wire_effort.clone())) } else { put_no_thinking(mut body, mode) }
+    }
+}
+
+priv fn put_thinking(mut body: omp.llm.Node, plan: ChatPlan, mode: str, format: str) {
+    let m = plan.model
+    let effort = std.json.Value.Str(plan.wire_effort.clone())
+    match mode {
+        "zai-thinking-disabled" => {
+            let on = omp.llm.Node {}
+            on.set("type", .Str("enabled"))
+            if format == "kimi" { on.set("effort", effort.clone()) }
+            let keep = omp.llm.quirk_text(m, "thinkingKeep")
+            if !keep.is_empty() { on.set("keep", .Str(keep)) }
+            if format == "zai" && omp.llm.quirk(m, "zaiPreservedThinking") { on.set("clear_thinking", .Bool(false)) }
+            body.set("thinking", on.done())
+            if format != "kimi" && omp.llm.quirk(m, "supportsReasoningEffort") { body.set("reasoning_effort", effort) }
+        },
+        "qwen-enable-thinking-false" => {
+            body.set("enable_thinking", .Bool(true))
+            if omp.llm.quirk(m, "qwenTemplateReasoningEffort") {
+                body.set("reasoning_effort", effort.clone())
+                put_kwargs(mut body, [("reasoning_effort", effort)])
+            }
+        },
+        "qwen-template-false" => {
+            put_kwargs(mut body, [("enable_thinking", .Bool(true))])
+            if omp.llm.quirk(m, "qwenTemplateReasoningEffort") { put_kwargs(mut body, [("reasoning_effort", effort)]) }
+        },
+        "chat-template-thinking-false" => {
+            put_kwargs(mut body, [("thinking", .Bool(true)), ("enable_thinking", .Bool(true))])
+            if plan.names_effort { put_kwargs(mut body, [("reasoning_effort", effort)]) }
+        },
+        "openrouter-enabled-false" => put_into(mut body, "reasoning", [("effort", effort)]),
+        _ => if plan.names_effort { body.set("reasoning_effort", effort) },
+    }
+}
+
+priv fn put_no_thinking(mut body: omp.llm.Node, mode: str) {
+    match mode {
+        "none-effort" => body.set("reasoning_effort", .Str("none")),
+        "zai-thinking-disabled" => put_into(mut body, "thinking", [("type", .Str("disabled"))]),
+        "qwen-enable-thinking-false" => body.set("enable_thinking", .Bool(false)),
+        "qwen-template-false" => put_kwargs(mut body, [("enable_thinking", .Bool(false))]),
+        "chat-template-thinking-false" => put_kwargs(mut body, [("thinking", .Bool(false)), ("enable_thinking", .Bool(false))]),
+        "openrouter-enabled-false" | "cline-enabled-false" => put_into(mut body, "reasoning", [("enabled", .Bool(false))]),
+        "venice-disable-thinking" => put_into(mut body, "venice_parameters", [("disable_thinking", .Bool(true))]),
+        _ => {},
+    }
+}
+
+/// ClinePass counts thinking in tokens on some models.
+priv fn put_budget(mut body: omp.llm.Node, req: omp.core.ModelRequest, plan: ChatPlan) {
+    if plan.model.provider != "cline-pass" || omp.llm.thinking_mode(plan.model) != "budget" { return }
+    let tables = [omp.llm.option(req, "thinkingBudgets") ?? .Null, omp.core.at(omp.llm.thinking_of(plan.model), "effortBudgets") ?? .Null]
+    let budget: std.json.Value = .Null
+    for t in tables { if budget is .Null { budget = omp.core.at(t, plan.effort) ?? .Null } }
+    if budget is .Null { return }
+    body.drop("reasoning_effort")
+    put_into(mut body, "reasoning", [("max_tokens", budget)])
+}

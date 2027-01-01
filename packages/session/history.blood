@@ -1,0 +1,238 @@
+/// The prompts the user submitted, in `history.db`, shared with the original.
+///
+/// A prompt is stored once; sending it again renews its time, folder and session and counts one use more. Every call opens
+/// the file and closes it again, so a prompt is on disk when `add_prompt` returns.
+namespace omp.session
+
+pub struct Prompt {
+    pub id: i64
+    pub text: str
+    /// Unix seconds of the last use.
+    pub at: i64
+    pub cwd: Option<str>
+    pub session: Option<str>
+    pub uses: i64
+}
+
+/// Narrows a read; `since` (inclusive) and `until` (exclusive) are Unix milliseconds.
+pub struct Within {
+    pub cwd: Option<str> = .None
+    pub session: Option<str> = .None
+    pub since: Option<i64> = .None
+    pub until: Option<i64> = .None
+}
+
+const PROMPT_TABLE: str = "
+CREATE TABLE IF NOT EXISTS history (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	prompt TEXT NOT NULL UNIQUE,
+	created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)),
+	cwd TEXT,
+	session_id TEXT,
+	use_count INTEGER NOT NULL DEFAULT 1
+);
+"
+
+const PROMPT_INDEX: str = "
+CREATE INDEX IF NOT EXISTS idx_history_created_at ON history(created_at DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(prompt, content='history', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS history_ai AFTER INSERT ON history BEGIN
+	INSERT INTO history_fts(rowid, prompt) VALUES (new.id, new.prompt);
+END;
+CREATE TRIGGER IF NOT EXISTS history_ad AFTER DELETE ON history BEGIN
+	INSERT INTO history_fts(history_fts, rowid, prompt) VALUES ('delete', old.id, old.prompt);
+END;
+"
+
+const SESSION_TABLES: str = "
+CREATE TABLE IF NOT EXISTS session_titles (
+	session_id TEXT PRIMARY KEY,
+	title TEXT NOT NULL,
+	updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+CREATE TABLE IF NOT EXISTS session_recaps (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	recap TEXT NOT NULL,
+	created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+CREATE INDEX IF NOT EXISTS idx_session_recaps_session ON session_recaps(session_id, created_at);
+CREATE TABLE IF NOT EXISTS composer_prediction_offers (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_path TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	turn_id TEXT NOT NULL,
+	text TEXT NOT NULL,
+	UNIQUE (session_id, turn_id, text)
+);
+CREATE INDEX IF NOT EXISTS idx_composer_prediction_offers_path ON composer_prediction_offers(session_path);
+CREATE TABLE IF NOT EXISTS composer_prediction_accepts (
+	offer_id INTEGER PRIMARY KEY REFERENCES composer_prediction_offers(id) ON DELETE CASCADE
+);
+"
+
+pub fn history_file(agent: str) -> str { std.path.join(agent, "history.db") }
+
+/// Runs `job` on `history.db`, which is created or brought up to date first.
+pub fn with_history<T>(agent: str, job: |mut bsqlite.Database| -> T from { job } fails E) -> T
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    let db = open_db(history_file(agent), "composer_prediction_accepts", "$PROMPT_TABLE$SESSION_TABLES")?
+    defer bsqlite.Database.close(move db)
+    renew_history(mut db)?
+    job(mut db)?
+}
+
+priv fn renew_history(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !has_column(mut db, "history", "use_count")? {
+        let _ = db.exec("ALTER TABLE history ADD COLUMN use_count INTEGER NOT NULL DEFAULT 1")?
+    }
+    if !has_table(mut db, "history_ad")? {
+        in_write(mut db, { mut d => let _ = d.exec("DROP TABLE IF EXISTS history_fts; DROP TRIGGER IF EXISTS history_ai; $PROMPT_INDEX INSERT INTO history_fts(rowid, prompt) SELECT id, prompt FROM history")? })?
+    }
+    if int_col(db.query("PRAGMA user_version")?.rows[0], 0) < 1 { in_write(mut db, { mut d => tidy_prompts(mut d)? })? }
+}
+
+/// Line ends become LF, blanks before them go, and so do blanks around the whole.
+pub fn tidy_prompt(text: str) -> str {
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    std.text.join(lines.map({ l => l.trim_end().clone() }), "\n").trim().clone()
+}
+
+/// The one-time step from version 0: prompts that are equal once tidied become one, the newest wins and the uses add up.
+priv fn tidy_prompts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let session = if has_column(mut db, "history", "session_id")? { "session_id" } else { "NULL" }
+    let found = db.query("SELECT id, prompt, created_at, cwd, $session, use_count FROM history WHERE typeof(prompt) = 'text'")?
+    let kept: Vec<Prompt> = []
+    let place: Map<str, u64> = Map.new()
+    for r in found.rows {
+        let p = prompt_of(r)
+        p.text = tidy_prompt(p.text)
+        if p.text.is_empty() { continue }
+        match place.lookup(p.text) {
+            .Some(i) => {
+                let uses = kept[i].uses + p.uses
+                if p.at > kept[i].at || (p.at == kept[i].at && p.id > kept[i].id) { kept[i] = p }
+                kept[i].uses = uses
+            },
+            .None => {
+                place.insert(p.text.clone(), kept.len())
+                kept.push(p)
+            },
+        }
+    }
+    let _ = db.exec("DROP INDEX IF EXISTS idx_history_created_at; DROP TRIGGER IF EXISTS history_ai; DROP TRIGGER IF EXISTS history_ad; DROP TABLE IF EXISTS history_fts; DROP TABLE history; $PROMPT_TABLE $PROMPT_INDEX")?
+    for p in kept {
+        let args: Vec<bsqlite.OwnedVal> = [.Int(p.id), text_val(p.text), .Int(p.at), text_or_null(p.cwd ?? ""), text_or_null(p.session ?? ""), .Int(p.uses)]
+        let _ = db.exec_params("INSERT INTO history (id, prompt, created_at, cwd, session_id, use_count) VALUES (?, ?, ?, ?, ?, ?)", args.view_of())?
+    }
+    let _ = db.exec("PRAGMA user_version = 1")?
+}
+
+priv fn prompt_of(r: bsqlite.OutRow) -> Prompt {
+    Prompt { id: int_col(r, 0), text: text_col(r, 1), at: int_col(r, 2), cwd: some_text(r, 3), session: some_text(r, 4), uses: int_col(r, 5) }
+}
+
+/// Stores a submitted prompt; an empty one is not stored.
+pub fn add_prompt(agent: str, prompt: str, cwd: str, session: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let text = tidy_prompt(prompt)
+    if text.is_empty() { return }
+    with_history(agent, { mut db =>
+        let args: Vec<bsqlite.OwnedVal> = [text_val(text), text_or_null(cwd), text_or_null(session)]
+        let _ = db.exec_params("INSERT INTO history (prompt, cwd, session_id) VALUES (?, ?, ?)
+ON CONFLICT(prompt) DO UPDATE SET created_at = CAST(strftime('%s','now') AS INTEGER), cwd = excluded.cwd,
+session_id = excluded.session_id, use_count = history.use_count + 1", args.view_of())?
+    })?
+}
+
+pub fn delete_prompt(agent: str, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_history(agent, { mut db =>
+        let args: Vec<bsqlite.OwnedVal> = [.Int(id)]
+        let _ = db.exec_params("DELETE FROM history WHERE id = ?", args.view_of())?
+    })?
+}
+
+/// The conditions of `w` and the test that a damaged page did not turn other bytes into rows.
+priv fn conditions(w: Within, mut args: Vec<bsqlite.OwnedVal>) -> str {
+    let out = "typeof(prompt) = 'text' AND typeof(created_at) = 'integer' AND typeof(use_count) = 'integer'"
+    if w.cwd is .Some(c) { out.push(" AND cwd = ?"); args.push(text_val(c)) }
+    if w.session is .Some(s) { out.push(" AND session_id = ?"); args.push(text_val(s)) }
+    out.push(window_condition(w.since, w.until, mut args))
+    out
+}
+
+/// The part of a condition that keeps `created_at`, in seconds, inside a window in milliseconds.
+pub fn window_condition(since: Option<i64>, until: Option<i64>, mut args: Vec<bsqlite.OwnedVal>) -> str {
+    let out = ""
+    if since is .Some(ms) { out.push(" AND created_at * 1000 >= ?"); args.push(.Int(ms)) }
+    if until is .Some(ms) { out.push(" AND created_at * 1000 < ?"); args.push(.Int(ms)) }
+    out
+}
+
+const PROMPT_COLUMNS: str = "SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE"
+const NEWEST_FIRST: str = "ORDER BY created_at DESC, id DESC LIMIT ?"
+
+priv fn capped(limit: i64) -> i64 { if limit < 0 { 0 } else if limit > 1000 { 1000 } else { limit } }
+
+/// The newest prompts, at most 1000.
+pub fn recent_prompts(agent: str, limit: i64, w: Within) -> Vec<Prompt> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = []
+    let which = conditions(w, mut args)
+    args.push(.Int(capped(limit)))
+    with_history(agent, { mut db =>
+        db.query_params("$PROMPT_COLUMNS $which $NEWEST_FIRST", args.view_of())?.rows.map({ r => prompt_of(r) })
+    })?
+}
+
+/// The newest prompts that hold every term of `query`, as a part of the text or as the start of a word. When the word index
+/// is damaged only the first way is left.
+pub fn search_prompts(agent: str, query: str, limit: i64, w: Within) -> Vec<Prompt>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(words) = words_of(query) else { return [] }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let likes: Vec<str> = []
+    for term in std.text.lower(query).split_whitespace() {
+        if words_in(term).is_empty() { continue }
+        likes.push("prompt LIKE ? ESCAPE '\\'")
+        args.push(text_val("%${term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"))
+    }
+    let like = std.text.join(likes, " AND ")
+    let rest: Vec<bsqlite.OwnedVal> = []
+    let which = conditions(w, mut rest)
+    rest.push(.Int(capped(limit)))
+    let with_words: Vec<bsqlite.OwnedVal> = [text_val(words.matcher())]
+    for a in args { with_words.push(a.clone()) }
+    for a in rest {
+        with_words.push(a.clone())
+        args.push(a.clone())
+    }
+    with_history(agent, { mut db =>
+        let full = try db.query_params("$PROMPT_COLUMNS (id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?) OR ($like)) AND $which $NEWEST_FIRST", with_words.view_of())
+        let found = match full {
+            .Ok(f) => f,
+            .Err(_) => db.query_params("$PROMPT_COLUMNS ($like) AND $which $NEWEST_FIRST", args.view_of())?,
+        }
+        found.rows.map({ r => prompt_of(r) })
+    })?
+}
+
+/// For each session with a prompt that holds the words of `query`: its id and a passage of the newest such prompt.
+/// The newest hit comes first, at most `limit` sessions.
+pub fn session_excerpts(agent: str, query: str, limit: u64) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(words) = words_of(query) else { return [] }
+    let args: Vec<bsqlite.OwnedVal> = [text_val(words.matcher())]
+    let found = with_history(agent, { mut db =>
+        db.query_params("SELECT session_id, prompt FROM history WHERE id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?)
+AND typeof(prompt) = 'text' AND typeof(session_id) = 'text' ORDER BY created_at DESC, id DESC", args.view_of())?
+    })?
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<(str, str)> = []
+    for r in found.rows {
+        if out.len() >= limit { break }
+        let id = text_col(r, 0)
+        if seen.contains(id) { continue }
+        out.push((id.clone(), words.excerpt(text_col(r, 1))))
+        seen.insert(id, true)
+    }
+    out
+}
