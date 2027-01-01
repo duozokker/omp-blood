@@ -110,6 +110,26 @@ priv fn Hearth.method_of(h: Hearth, rules: omp.catalog.Rules, m: omp.core.Model)
     how
 }
 
+/// The entry lives from the request that is answered, not from one that was turned away.
+priv fn Hearth.note_retry(h: Hearth, id: u64, e: omp.core.StreamEvent) needs { omp.core.Settings, std.sys.Clock } {
+    let .Retry { delay_ms, .. } = e else { return }
+    let world = h.world_at(omp.agent.now_ms() + delay_ms.to_i64())
+    h.edit({ mut w => w.warmer.sent(id, world) })
+}
+
+priv fn Hearth.note_reply(h: Hearth, session: str, m: omp.core.Message) needs { omp.llm.Learned, omp.core.Settings, std.sys.Clock } {
+    if m.usage.total > 0 { h.edit({ mut w => w.prompt = omp.warm.prompt_of(m.usage) }) }
+    let after = h.world_at(omp.agent.now_ms())
+    after.held = held_by(session, m)
+    h.edit({ mut w => w.warmer.heard(m, after) })
+}
+
+/// Until when Anthropic holds what this answer wrote to the cache.
+priv fn held_by(session: str, m: omp.core.Message) -> Option<i64> needs { omp.llm.Learned } {
+    let .Some(.Str(id)) = m.extra("requestId") else { return .None }
+    omp.llm.with_caches({ mut c => c.held_until(session, id) })
+}
+
 /// Turns of the conversation on their way to the provider, signed and with everything the program adds: a refresh has to be the same to
 /// meet their entry in the cache.
 layer Warming(h: Hearth, rules: omp.catalog.Rules): omp.core.Llm needs { omp.core.Llm, omp.llm.Learned, omp.core.Session, omp.core.Settings, omp.core.Tools, std.sys.Clock } {
@@ -127,22 +147,10 @@ layer Warming(h: Hearth, rules: omp.catalog.Rules): omp.core.Llm needs { omp.cor
             w.warmer.start(req, terms, before)
         })
         let reply = omp.core.Llm.stream(req) { e =>
-            // The entry lives from the request that is answered, not from one that was turned away.
-            if e is .Retry { delay_ms, .. } {
-                let then = h.world_at(omp.agent.now_ms() + delay_ms.to_i64())
-                h.edit({ mut w => w.warmer.sent(id, then) })
-            }
+            h.note_retry(id, e)
             on(e)
         }
-        let after = h.world_at(omp.agent.now_ms())
-        if reply.message.extra("requestId") is .Some(.Str(id)) { after.held = omp.llm.with_caches({ mut c => c.held_until(req.session_id, id) }) }
-        h.edit({ mut w =>
-            if reply.message.usage.total > 0 {
-                w.prompt = omp.warm.prompt_of(reply.message.usage)
-                after.prompt = w.prompt
-            }
-            w.warmer.heard(reply.message, after)
-        })
+        h.note_reply(req.session_id, reply.message)
         reply
     }
 }
@@ -267,6 +275,26 @@ priv fn decision_event(d: omp.warm.Decision) -> std.json.Value {
     o.done()
 }
 
+/// When the refresh went out, and what came back: nothing when it may not go, or when a real request took its place.
+priv fn send_refresh(h: Hearth, run: u64, req: omp.core.ModelRequest) -> (i64, Option<omp.core.Reply>) needs {
+    omp.core.Llm, omp.core.Settings, omp.core.Session, omp.agent.Purse, omp.auth.Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+} {
+    if omp.agent.over_budget() is .Some(_) { return (omp.agent.now_ms(), .None) }
+    let .Some(ready) = with_login_of(req) else { return (omp.agent.now_ms(), .None) }
+    let sent = omp.agent.now_ms()
+    h.edit({ mut w => w.warmer.refresh_sent(run, sent) })
+    (sent, answer_while(h, run, ready))
+}
+
+priv fn answer_while(h: Hearth, run: u64, req: omp.core.ModelRequest) -> Option<omp.core.Reply> needs { omp.core.Llm, std.sys.Clock, std.tasks.Tasks } {
+    omp.core.beside({ => .Some(omp.core.Llm.stream(req) { _ => true }) }, { =>
+        let _ = try std.tasks.sleep(std.time.millis(50))
+        if h.stands(run) { .None } else { .Some(.None) }
+    })
+}
+
+priv fn Hearth.stands(h: Hearth, run: u64) -> bool { h.edit({ mut w => match w.warmer.run { .Some(r) => r.id == run, .None => false } }) }
+
 /// Sends a refresh, unless a real request takes its place, and writes down what it cost.
 priv fn refresh_cache(h: Hearth, run: u64, method: omp.warm.Method, req: omp.core.ModelRequest, phase: omp.warm.Phase, forced: bool) needs {
     omp.core.Llm, omp.llm.Learned, omp.core.Front, omp.core.Session, omp.core.Settings, omp.core.Tools, omp.agent.Purse, omp.auth.Book, http.Client,
@@ -278,17 +306,7 @@ priv fn refresh_cache(h: Hearth, run: u64, method: omp.warm.Method, req: omp.cor
     told.text("provider", req.model.provider)
     told.text("model", req.model.id)
     omp.core.Front.emit(.Other { kind: "cache_warming_start", data: told.clone().done() })
-    let sent = omp.agent.now_ms()
-    let reply: Option<omp.core.Reply> = .None
-    if omp.agent.over_budget() is .None { if with_login_of(req) is .Some(ready) {
-        sent = omp.agent.now_ms()
-        h.edit({ mut w => w.warmer.refresh_sent(run, sent) })
-        reply = omp.core.beside({ => .Some(omp.core.Llm.stream(ready) { _ => true }) }, { =>
-            let _ = try std.tasks.sleep(std.time.millis(50))
-            let stands = h.edit({ mut w => match w.warmer.run { .Some(r) => r.id == run, .None => false } })
-            if stands { .None } else { .Some(.None) }
-        })
-    } }
+    let (sent, reply) = send_refresh(h, run, req)
     let message: Option<omp.core.Message> = match reply { .Some(r) => .Some(r.message.clone()), .None => .None }
     let status: u64 = match reply { .Some(r) => match r.failure { .Some(f) => f.status, .None => 0 }, .None => 0 }
     let world = h.world()
