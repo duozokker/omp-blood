@@ -157,9 +157,9 @@ async function load({ paths = [], tools = [], commands = [], builtins = [], flag
 	// Imports may run side by side; factories run one after another in load order.
 	await Promise.allSettled(paths.map(path => importModule(api.resolveFile(path, facts.cwd), fresh)));
 	for (const path of paths) await loadExtension(path, fresh);
+	for (const command of commands) await loadCommand(command, fresh);
 	const taken = new Set(builtins);
 	for (const path of tools) await loadTool(path, taken, fresh);
-	for (const command of commands) await loadCommand(command, fresh);
 	return { errors: [...errors], registry: describe() };
 }
 
