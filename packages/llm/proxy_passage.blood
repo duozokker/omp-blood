@@ -1,0 +1,272 @@
+/// One request through a proxy: a tunnel for `https`, the whole address in the first line for `http`.
+namespace omp.llm
+
+/// How long one wait for bytes lasts at most; between two of them a stop is noticed.
+priv const SLICE_NS: u64 = 50_000_000
+priv const MOST_HEAD: u64 = 262_144
+
+/// An answer that is under way.
+priv linear struct Passage { wire: ProxyWire, head: http.ReplyHead, chunks: http.ChunkedDecoder, left: u64, is_over: bool }
+
+/// A connection to a proxy, with what came and was not taken yet; `words` is the status of the last answer as it was written.
+/// Once the tunnel stands, `secret` is the secure connection in it and `sealed` what came for that.
+priv linear struct ProxyWire { fd: std.os.Fd, poller: std.sys.Poller, secret: Option<tls.Conn>, sealed: Vec<u8>, rx: std.bytes.Bytes, req: http.ClientRequest, began: u64, words: str = "" }
+
+/// Where a proxy listens, and what it wants to know of us.
+priv struct ProxyPlace { host: str, port: u16, pass: str }
+
+priv fn broken_way(req: http.ClientRequest, move kind: http.RequestError) -> http.ClientError { http.ClientError.Request { method: req.method, url: req.url.clone(), kind } }
+
+priv fn plain_part(s: str) -> str { let out = ""; if (try std.url.decode_component(s, mut out)) is .Ok(_) { out } else { s.clone() } }
+
+priv fn proxy_place(req: http.ClientRequest, proxy: str) -> ProxyPlace fails { http.ClientError } {
+    let (scheme, rest) = match (try proxy.split_once("://")) { .Ok(p) => (p.before.lower(), p.after.clone()), .Err(_) => ("http", proxy.clone()) }
+    if scheme == "https" { fail broken_way(req, .Transport { detail: "not ported yet: a proxy that is itself reached over https" }) }
+    if scheme != "http" { fail broken_way(req, .Transport { detail: "UnsupportedProxyProtocol fetching \"${req.url}\"" }) }
+    let place = rest.split("/")[0].clone()
+    let parts = place.split("@")
+    let who = std.text.join(parts[0..parts.len() - 1].to_vec(), "@")
+    let .Ok(u) = try http.parse_url("http://${parts[parts.len() - 1]}/") else { fail broken_way(req, .InvalidUrl { detail: "the address of the proxy is not valid" }) }
+    let pass = if who.is_empty() { "" } else { "Proxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str(plain_part(who)), .Standard)}\r\n" }
+    ProxyPlace { host: u.host.clone(), port: u.port, pass }
+}
+
+priv fn Passage.open(req: http.ClientRequest, proxy: str) -> Passage
+    needs { http.HostLookup, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { http.ClientError }
+{
+    let place = proxy_place(req, proxy)?
+    let .Ok(u) = try http.parse_url(req.url) else { fail broken_way(req, .InvalidUrl { detail: "bad request" }) }
+    let wire = ProxyWire.dial(req, place)?
+    if u.scheme is .Https {
+        let until = wire.limit(req.timeout.connect_ms)
+        if (try wire.ask_tunnel("${u.host}:${u.port}", place.pass, until)) is .Err(e) { ProxyWire.close(move wire); fail e }
+        let secret = open_secret(req, u.host) catch { e => { ProxyWire.close(move wire); fail e } }
+        wire = ProxyWire.with_secret(move wire, move secret)
+        if (try wire.shake_hands(until)) is .Err(e) { ProxyWire.close(move wire); fail e }
+    }
+    let head = wire.ask(u, place) catch { e => { ProxyWire.close(move wire); fail e } }
+    Passage { wire: move wire, left: if head.framing is .Sized { len } { len } else { 0 }, is_over: head.framing is .Empty, head, chunks: http.ChunkedDecoder.new() }
+}
+
+priv fn Passage.headers(p: Passage) -> http.ClientHeaders {
+    let out = http.ClientHeaders.new()
+    for line in p.head.headers.split("\r\n") { if (try line.split_once(":")) is .Ok(h) { let _ = try out.append(h.before, h.after.trim()) } }
+    out
+}
+
+priv fn Passage.close(move p: Passage) needs { tls.Tls, std.sys.Net, std.sys.Poll } { let Passage { wire, .. } = move p; ProxyWire.close(move wire) }
+
+/// The next bytes of the answer, at most `most` of them.
+priv fn Passage.read(mut p: Passage, most: u64) -> http.ClientBodyChunk needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let is_sized = p.head.framing is .Sized { .. }
+    loop {
+        if is_sized && p.left == 0 { p.is_over = true }
+        if p.is_over { return http.ClientBodyChunk { done: true } }
+        if p.wire.rx.len() > 0 {
+            let n = std.num.min(std.num.max(most, 1), p.wire.rx.len())
+            if p.head.framing is .Chunked {
+                let out = std.bytes.Bytes.new()
+                let used = p.chunks.feed(p.wire.rx.view_range(0, n), mut out) catch { _ => fail broken_way(p.wire.req, .BodyRead { detail: "the answer is broken" }) }
+                p.wire.rx.consume(used)
+                if p.chunks.is_done() { p.is_over = true }
+                if out.len() > 0 { return http.ClientBodyChunk { data: out.view_of().to_vec() } }
+                continue
+            }
+            if is_sized { n = std.num.min(n, p.left); p.left -= n }
+            let data = p.wire.rx.view_range(0, n).to_vec()
+            p.wire.rx.consume(n)
+            return http.ClientBodyChunk { data }
+        }
+        let until = p.wire.limit(p.wire.req.timeout.idle_ms)
+        if !p.wire.fill(until, .Idle)? {
+            if !(p.head.framing is .UntilClose) { fail broken_way(p.wire.req, .BodyRead { detail: "connection ended before reply completed" }) }
+            p.is_over = true
+        }
+    }
+}
+
+// The wire
+
+priv fn ProxyWire.dial(req: http.ClientRequest, place: ProxyPlace) -> ProxyWire needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let began = std.sys.Clock.now()
+    let found = http.HostLookup.resolve(place.host) catch { _ => fail broken_way(req, .Dns { host: place.host.clone(), detail: "the proxy was not found" }) }
+    let ms = if req.timeout.connect_ms == 0 { 600_000 } else { req.timeout.connect_ms }
+    let why = "the proxy has no address"
+    for one in found {
+        let .Ok(ip) = try std.sys.IpAddr.parse(one) else { continue }
+        match move (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, place.port), .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1_000_000).to_i64() }))) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move fd); fail broken_way(req, .Connect { detail: "$e" }) } }
+                let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+                return ProxyWire { fd: move fd, poller, secret: .None, sealed: [], rx: std.bytes.Bytes.new(), req: req.clone(), began }
+            },
+            .Err(e) => why = "$e",
+        }
+    }
+    fail broken_way(req, .Connect { detail: why })
+}
+
+priv fn ProxyWire.with_secret(move w: ProxyWire, move c: tls.Conn) -> ProxyWire needs { tls.Tls } {
+    let ProxyWire { fd, poller, secret, rx, req, began, words, .. } = move w
+    if move secret is .Some(old) { tls.Tls.close(move old) }
+    // Nobody speaks before us in a tunnel, so what came with the proxy's answer belongs to the secure connection.
+    ProxyWire { fd: move fd, poller, secret: .Some(move c), sealed: rx.view_of().to_vec(), rx: std.bytes.Bytes.new(), req, began, words }
+}
+
+priv fn ProxyWire.close(move w: ProxyWire) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let ProxyWire { fd, poller, secret, .. } = move w
+    if move secret is .Some(c) { tls.Tls.close(move c) }
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The moment after which a phase of `ms` has taken too long; the limit for the whole request counts too.
+priv fn ProxyWire.limit(w: ProxyWire, ms: u64) -> u64 needs { std.sys.Clock } {
+    let phase = if ms == 0 { std.u64.MAX } else { std.sys.Clock.now() + ms * 1_000_000 }
+    if w.req.timeout.total_ms == 0 { phase } else { std.num.min(phase, w.began + w.req.timeout.total_ms * 1_000_000) }
+}
+
+priv fn ProxyWire.say(w: ProxyWire, out: std.bytes.Bytes, until: u64) needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { http.ClientError } {
+    let .Some(c) = w.secret else { w.send(out, until)?; return }
+    let sealed: Vec<u8> = []
+    tls.Tls.seal(c, out.view_of(), mut sealed) catch { e => fail insecure(w.req, e) }
+    w.send(std.bytes.Bytes.from_vec(move sealed), until)?
+}
+
+priv fn ProxyWire.send(w: ProxyWire, out: std.bytes.Bytes, until: u64) needs { std.sys.Net, std.sys.Clock } fails { http.ClientError } {
+    let at: u64 = 0
+    while at < out.len() {
+        match (try std.sys.Net.send_from(w.fd, out, at)) {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail broken_way(w.req, .Transport { detail: "$e" }) }
+                if std.tasks.scope_cancelled() { fail broken_way(w.req, .Cancelled) }
+                if std.sys.Clock.now() >= until { fail broken_way(w.req, .Timeout { phase: .Header }) }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+        }
+    }
+}
+
+/// Waits for more bytes of the answer. `false`: the other side has closed.
+priv fn ProxyWire.fill(mut w: ProxyWire, until: u64, phase: http.TimeoutPhase) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    if w.secret is .None {
+        let came = w.receive(until, phase)?
+        w.rx.push_bytes(came.view_of())
+        return !came.is_empty()
+    }
+    loop {
+        let (plain, reply): (Vec<u8>, Vec<u8>) = ([], [])
+        match w.open_next(mut plain, mut reply)? {
+            .PeerClosed => return false,
+            .NeedMore => {
+                let came = w.receive(until, phase)?
+                if came.is_empty() { return false }
+                w.sealed.push_bytes(came.view_of())
+            },
+            .Data | .Handled => {},
+        }
+        if !reply.is_empty() { w.send(std.bytes.Bytes.from_vec(move reply), until)? }
+        if !plain.is_empty() { w.rx.push_bytes(plain.view_of()); return true }
+    }
+}
+
+priv fn ProxyWire.open_next(mut w: ProxyWire, mut plain: Vec<u8>, mut reply: Vec<u8>) -> tls.Opened needs { tls.Tls } fails { http.ClientError } {
+    let .Some(c) = w.secret else { return .PeerClosed }
+    tls.Tls.open_record(c, mut w.sealed, mut plain, mut reply) catch { e => fail insecure(w.req, e) }
+}
+
+/// The next bytes as they come over the wire; none once the other side has closed.
+priv fn ProxyWire.receive(mut w: ProxyWire, until: u64, phase: http.TimeoutPhase) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let into = std.bytes.Bytes.new()
+    loop {
+        match (try std.sys.Net.recv_upto(w.fd, mut into, 65_536)) {
+            .Ok(_) => return into.view_of().to_vec(),
+            .Err(e) => if !(e.kind is .WouldBlock) { fail broken_way(w.req, .Transport { detail: "$e" }) },
+        }
+        if std.tasks.scope_cancelled() { fail broken_way(w.req, .Cancelled) }
+        let now = std.sys.Clock.now()
+        if now >= until { fail broken_way(w.req, .Timeout { phase }) }
+        let _ = try std.sys.Poll.wait(mut w.poller, mut events, .Some(std.num.min(until - now, SLICE_NS)))
+    }
+}
+
+/// A secure connection with `host`, before its first word. The certificates are those the system trusts.
+priv fn open_secret(req: http.ClientRequest, host: str) -> tls.Conn needs { tls.Tls, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { http.ClientError } {
+    let .Ok(name) = try tls.ServerName.parse(host) else { fail broken_way(req, .Tls { kind: .Handshake, detail: "invalid TLS server name" }) }
+    let trusted = tls.TrustStore.system() catch { e => fail insecure(req, e) }
+    let seed = std.sys.Random.bytes(32) catch { _ => fail broken_way(req, .Tls { kind: .Handshake, detail: "no random numbers" }) }
+    let roots = std.sync.Shared.new(move trusted)
+    let conn = try tls.Tls.open_client(name, roots, ["http/1.1"], [], tls.array32(seed.view_of()), std.sys.Clock.wall())
+    std.sync.Shared.release(move roots)
+    match move conn { .Ok(c) => move c, .Err(e) => fail insecure(req, e) }
+}
+
+priv fn insecure(req: http.ClientRequest, e: tls.Error) -> http.ClientError {
+    let detail = ""
+    e.show(mut detail)
+    broken_way(req, .Tls { kind: if e is .Cert { .. } { .BadCert } else { .Handshake }, detail })
+}
+
+priv fn ProxyWire.shake_hands(mut w: ProxyWire, until: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    loop {
+        let reply: Vec<u8> = []
+        let went = try w.step(mut reply)
+        // Also what it says of a failure goes out.
+        if !reply.is_empty() { w.send(std.bytes.Bytes.from_vec(move reply), until)? }
+        if !(went? is .NeedMore) { return }
+        let came = w.receive(until, .Connect)?
+        if came.is_empty() { fail broken_way(w.req, .Transport { detail: "the connection was closed during the handshake" }) }
+        w.sealed.push_bytes(came.view_of())
+    }
+}
+
+priv fn ProxyWire.step(mut w: ProxyWire, mut reply: Vec<u8>) -> tls.Step needs { tls.Tls } fails { http.ClientError } {
+    let .Some(c) = w.secret else { fail broken_way(w.req, .Transport { detail: "no secure connection" }) }
+    tls.Tls.step(c, mut w.sealed, mut reply) catch { e => fail insecure(w.req, e) }
+}
+
+/// The head of an answer; those that only announce one are skipped.
+priv fn ProxyWire.head(mut w: ProxyWire, until: u64, phase: http.TimeoutPhase, has_no_body: bool) -> http.ReplyHead needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    loop {
+        let came = w.rx.len()
+        if std.bytes.find(w.rx.view_of(), 0, came, b"\r\n\r\n") < came {
+            let line = std.text.from_utf8_lossy(w.rx.view_range(0, std.bytes.find(w.rx.view_of(), 0, came, b"\r\n")))
+            w.words = match (try line.split_once(" ")) { .Ok(p) => p.after.clone(), .Err(_) => "" }
+            let head = http.parse_reply_head(w.rx.view_of(), has_no_body) catch { _ => fail broken_way(w.req, .Transport { detail: "the proxy's answer is broken" }) }
+            w.rx.consume(head.body_start)
+            if head.status >= 200 { return head }
+            continue
+        }
+        if w.rx.len() > MOST_HEAD { fail broken_way(w.req, .Transport { detail: "the head of the answer is too long" }) }
+        if !w.fill(until, phase)? { fail broken_way(w.req, .Transport { detail: "the proxy closed the connection" }) }
+    }
+}
+
+/// Asks the proxy to connect us with `target`.
+priv fn ProxyWire.ask_tunnel(mut w: ProxyWire, target: str, pass: str, until: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("CONNECT $target HTTP/1.1\r\nHost: $target\r\nProxy-Connection: Keep-Alive\r\n$pass\r\n")
+    w.say(out, until)?
+    let head = w.head(until, .Connect, true)?
+    if head.status >= 300 { fail broken_way(w.req, .Transport { detail: "Proxy refused to open a tunnel: ${w.words}" }) }
+}
+
+/// Sends the request and reads the head of the answer. Outside a tunnel the proxy gets the whole address, and our pass.
+priv fn ProxyWire.ask(mut w: ProxyWire, u: http.Url, place: ProxyPlace) -> http.ReplyHead needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let is_tunnel = w.secret is .Some(_)
+    let headers = if is_tunnel { "" } else { place.pass.clone() }
+    for h in w.req.headers.entries() { headers.push("${h.name}: ${std.text.from_utf8_lossy(h.value.view_of())}\r\n") }
+    if !w.req.headers.contains("content-type") && w.req.body.default_content_type() is .Some(kind) { headers.push("Content-Type: $kind\r\n") }
+    let target = if is_tunnel { u.target.clone() } else { "http://${u.host}${if u.port == 80 { "" } else { ":${u.port}" }}${u.target}" }
+    let to = http.Url { scheme: u.scheme, host: u.host.clone(), port: u.port, target }
+    let head = http.format_request_head(w.req.method, to, "*/*", headers, w.req.body.len(), false) catch { _ => fail broken_way(w.req, .InvalidUrl { detail: "bad request" }) }
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    match w.req.body { .Empty => {}, .Text { data } | .Json { data } => out.push_str(data), .Bytes { data } => out.push_bytes(data.view_of()) }
+    let until = w.limit(w.req.timeout.headers_ms)
+    w.say(out, until)?
+    w.head(until, .Header, w.req.method is .Head)?
+}
