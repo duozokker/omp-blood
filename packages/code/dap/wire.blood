@@ -1,0 +1,116 @@
+/// Starting an adapter and getting connected with it.
+namespace omp.code.dap
+
+priv const READY_MS: u64 = 10_000
+
+/// At most one process and one socket.
+pub linear struct Wire { pub process: Vec<omp.code.Link>, pub socket: Vec<omp.code.Socket>, pub port: u64 }
+
+priv fn Wire.drop(move w: Wire) needs { std.sys.Process, std.sys.Net } {
+    let Wire { process, socket, .. } = move w
+    socket.drain_with({ move s => omp.code.Socket.close(move s) })
+    process.drain_with({ move l => omp.code.Link.stop(move l) })
+}
+
+pub fn connect(a: Adapter, cwd: str) -> Wire
+    needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let w = Wire { process: Vec.new_linear<omp.code.Link>(), socket: Vec.new_linear<omp.code.Socket>(), port: 0 }
+    match (try w.open(a, cwd)) { .Ok(_) => move w, .Err(f) => { Wire.drop(move w); fail f } }
+}
+
+/// A further connection to an adapter that listens at a port.
+pub fn join(port: u64) -> Wire needs { std.sys.Process, std.sys.Net } fails { Fault } {
+    let w = Wire { process: Vec.new_linear<omp.code.Link>(), socket: Vec.new_linear<omp.code.Socket>(), port }
+    if (try w.dial()) is .Err(f) { Wire.drop(move w); fail f }
+    move w
+}
+
+priv fn Wire.start(mut w: Wire, a: Adapter, args: Vec<str>, cwd: str) needs { Desks, std.sys.Process, std.sys.Env } fails { Fault } {
+    match move (try omp.code.Link.start(a.program, args, quiet_environment(), cwd)) {
+        .Ok(l) => w.process.push_linear(move l),
+        .Err(e) => fail fault(omp.files.os_words(e.kind, "spawn", a.program)),
+    }
+}
+
+priv fn Wire.dial(mut w: Wire) needs { std.sys.Net } fails { Fault } {
+    match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(w.port.to_u16()), .None)) {
+        .Ok(fd) => w.socket.push_linear(omp.code.Socket.over(move fd)),
+        .Err(e) => fail fault(omp.files.os_words(e.kind, "connect", "127.0.0.1:${w.port}")),
+    }
+}
+
+/// A port that is free right now.
+priv fn free_port() -> u64 needs { std.sys.Net } fails { Fault } {
+    let fd = match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })) { .Ok(f) => move f, .Err(e) => fail fault(omp.files.os_words(e.kind, "listen", "127.0.0.1")) }
+    let port = ((try std.sys.Net.local_port(fd)).ok() ?? 0).to_u64()
+    std.sys.Net.close_quiet(move fd)
+    port
+}
+
+priv fn Wire.has_ended(mut w: Wire) -> bool { w.process[0].exit_code(0) is .Some(_) }
+
+priv fn Wire.open(mut w: Wire, a: Adapter, cwd: str)
+    needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let until = omp.code.now_ms() + READY_MS
+    // A wait ends at `READY_MS` with words of its own, so `pause` only watches for the person here.
+    let never = until + READY_MS
+    match a.mode {
+        .Pipes => w.start(a, a.args, cwd)?,
+        .Port => {
+            w.port = free_port()?
+            let args: Vec<str> = a.args.map({ x => x.replace(PORT, "${w.port}") })
+            w.start(a, args, cwd)?
+            // The adapter says when it listens. Before that, something else may still answer at the port.
+            let said = ""
+            while !said.contains("${w.port}") && omp.code.now_ms() < until && w.process[0].pump() {
+                said.push(w.process[0].take_text())
+                if said.contains("${w.port}") { break }
+                pause(never)?
+            }
+            loop {
+                if w.has_ended() { fail fault("Adapter process exited before TCP port 127.0.0.1:${w.port} was ready") }
+                if (try w.dial()) is .Ok(_) { return }
+                if omp.code.now_ms() >= until { fail fault("TCP port 127.0.0.1:${w.port} was not ready after ${READY_MS}ms") }
+                pause(never)?
+            }
+        },
+        .Socket => if std.os.target() is .Linux {
+            let tail = ""
+            for b in std.sys.Random.bytes(8) ?? [] { tail.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+            let path = "/tmp/dap-${a.name}-$tail.sock"
+            let args = a.args.clone()
+            args.push("--listen=unix:$path")
+            w.start(a, args, cwd)?
+            while !omp.code.lsp.is_there(path) {
+                if w.has_ended() { fail fault("Adapter process exited before socket was ready") }
+                if omp.code.now_ms() >= until { fail fault("Socket not ready after ${READY_MS}ms") }
+                pause(never)?
+            }
+            loop {
+                match move (try std.sys.Unix.connect(path)) {
+                    .Ok(fd) => { w.socket.push_linear(omp.code.Socket.over(move fd)); return },
+                    // The file is there a moment before somebody listens.
+                    .Err(e) => if omp.code.now_ms() >= until || w.has_ended() { fail fault(omp.files.os_words(e.kind, "connect", path)) },
+                }
+                pause(never)?
+            }
+        } else { w.await_call(a, cwd, until)? },
+    }
+}
+
+/// Where the adapter cannot listen at a file, it calls back at a port of ours.
+priv fn Wire.await_call(mut w: Wire, a: Adapter, cwd: str, until: u64) needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    let door = match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })) { .Ok(f) => move f, .Err(e) => fail fault(omp.files.os_words(e.kind, "listen", "127.0.0.1")) }
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true) ?? ()
+    let args = a.args.clone()
+    args.push("--client-addr=127.0.0.1:${(try std.sys.Net.local_port(door)).ok() ?? 0}")
+    w.start(a, args, cwd)?
+    loop {
+        if (try std.sys.Net.accept(door)) is .Ok(fd) { w.socket.push_linear(omp.code.Socket.over(move fd)); return }
+        if omp.code.now_ms() >= until { fail fault("${a.name} did not connect within ${READY_MS}ms") }
+        pause(until + READY_MS)?
+    }
+}

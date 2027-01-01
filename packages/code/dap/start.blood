@@ -1,0 +1,128 @@
+/// Launching a program, attaching to one, and the sessions an adapter opens by itself.
+namespace omp.code.dap
+
+/// How long a start waits for the program to stop at its entry.
+priv const ENTRY_MS: u64 = 5_000
+priv const CHILD_MS: u64 = 30_000
+
+pub struct Start {
+    pub adapter: Adapter
+    pub cwd: str
+    pub program: Option<str> = .None
+    /// `launch` or `attach`.
+    pub how: str
+    pub args: std.json.Value
+    /// The adapter is attached as soon as it runs.
+    pub is_attached: bool = false
+}
+
+/// Starts an adapter and the program, and waits a moment for its first stop. Answers the session that has the attention then.
+pub fn start(s: Start, until: u64) -> str
+    needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    clear_slot()?
+    let id = register(s.adapter, s.cwd, s.program, "", connect(s.adapter, s.cwd)?)
+    match (try begin(id, s, until)) {
+        .Ok(out) => out,
+        .Err(f) => {
+            drop_session(id)
+            let lacks = s.adapter.name == "debugpy" && f.message.replace("'", "").replace("\"", "").contains("No module named debugpy")
+            fail if lacks { fault("adapter 'debugpy' is not available: install with 'pip install debugpy'") } else { f }
+        },
+    }
+}
+
+/// Only one program is debugged at a time. What has ended makes room.
+priv fn clear_slot() needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    turn()
+    let over: Vec<str> = []
+    Desks.with { mut d => for i in 0..d.sessions.len() { if d.sessions[i].status == "terminated" || !d.sessions[i].is_alive() { over.push(d.sessions[i].id.clone()) } } }
+    for id in over { drop_session(id) }
+    let first = ""
+    Desks.with { mut d => for i in 0..d.sessions.len() { if first.is_empty() && d.sessions[i].parent.is_empty() { first = d.sessions[i].id.clone() } } }
+    if !first.is_empty() { fail fault("Debug session $first is still active. Terminate it before launching another.") }
+}
+
+priv fn greet(id: str, a: Adapter, until: u64) needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    let yes = std.json.Value.Bool(true)
+    let hello = ask(id, "initialize", omp.code.lsp.object([
+        ("clientID", omp.code.lsp.text("omp")), ("clientName", omp.code.lsp.text("omp")), ("adapterID", omp.code.lsp.text(a.name)), ("locale", omp.code.lsp.text("en-US"))
+        ("linesStartAt1", yes.clone()), ("columnsStartAt1", yes.clone()), ("pathFormat", omp.code.lsp.text("path")), ("supportsRunInTerminalRequest", yes.clone())
+        ("supportsStartDebuggingRequest", yes.clone()), ("supportsMemoryReferences", yes.clone()), ("supportsVariableType", yes.clone()), ("supportsInvalidatedEvent", yes.clone()),
+    ]), until)?
+    let _ = with_session(id) { mut s =>
+        s.capabilities = if hello is .Null { omp.code.lsp.empty_object() } else { hello.clone() }
+        s.needs_done = omp.core.flag_at(hello, "supportsConfigurationDoneRequest") == .Some(true)
+    }
+}
+
+priv fn begin(id: str, s: Start, until: u64) -> str needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    greet(id, s.adapter, until)?
+    if s.is_attached { configure(id, until)?; return id.clone() }
+    let seen = outcomes(id)
+    let end = std.num.min(until, omp.code.now_ms() + ENTRY_MS)
+    begin_program(id, s.how, s.args, until)?
+    // A program that simply runs is fine too.
+    if (try await_outcome(id, seen, end)) is .Ok(_) { return standing(id, until) }
+    let _ = with_session(id) { mut x => if x.is_initialized && x.status == "launching" { x.status = if x.has_sent_done { "running" } else { "configuring" } } }
+    id.clone()
+}
+
+/// Many adapters answer the start only after the configuration is done, so both are under way together.
+priv fn begin_program(id: str, how: str, args: std.json.Value, until: u64) needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    let n = send(id, how, args)?
+    if (try configure(id, until)) is .Err(f) {
+        // The reason for the failed start may come a moment later.
+        match (try answer_of(id, n, omp.code.now_ms() + 50)) {
+            .Err(first) if !first.is_over => fail if first.message == f.message { first } else { fault("DAP $how failed: ${first.message}\nDAP configurationDone also failed: ${f.message}") },
+            _ => fail f,
+        }
+    }
+    let _ = answer_of(id, n, until)?
+}
+
+/// Waits until the adapter takes breakpoints, gives a further session those of the first, and says that this was all.
+priv fn configure(id: str, until: u64) needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    let (needs_done, is_child) = (false, false)
+    let _ = with_session(id) { mut s => needs_done = s.needs_done; is_child = !s.parent.is_empty() }
+    if !needs_done {
+        if is_child { copy_marks(id, until) }
+        let _ = with_session(id) { mut s => if s.status == "launching" || s.status == "configuring" { s.status = "running" } }
+        return
+    }
+    loop {
+        turn()
+        let (is_ready, is_closed) = (false, false)
+        let _ = with_session(id) { mut s => is_ready = s.is_initialized; is_closed = s.closed is .Some(_) }
+        if is_ready { break }
+        // The answer to the start tells what is wrong.
+        if is_closed || (try pause(until)) is .Err(_) { return }
+    }
+    if is_child { copy_marks(id, until) }
+    finish_configuration(id, until)?
+}
+
+pub fn finish_configuration(id: str, until: u64) needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    let is_open = false
+    let _ = with_session(id) { mut s => is_open = s.needs_done && !s.has_sent_done }
+    if !is_open { return }
+    let _ = ask(id, "configurationDone", omp.code.lsp.empty_object(), until)?
+    let _ = with_session(id) { mut s => s.has_sent_done = true; if s.status == "configuring" { s.status = "running" } }
+}
+
+/// An adapter asks for a session of its own for a program that the first one started.
+priv fn start_child(parent: str, asked: std.json.Value) -> std.json.Value needs { Desks, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    let found: Option<(Adapter, str, u64)> = .None
+    let _ = with_session(parent) { mut s => found = .Some((s.adapter.clone(), s.cwd.clone(), s.port)) }
+    let .Some((a, base, port)) = found else { fail fault("DAP adapter disposed") }
+    if a.mode != .Port || port == 0 { fail fault("DAP adapter ${a.name} cannot accept child session connections") }
+    let configuration = object_at(asked, "configuration")
+    let cwd = std.path.normalize(std.path.join(base, omp.core.text_or(configuration, "cwd", ".")))
+    let id = register(a, cwd, omp.core.text_at(configuration, "program"), parent, join(port)?)
+    let until = omp.code.now_ms() + CHILD_MS
+    let how = if omp.core.text_at(asked, "request") == .Some("attach") { "attach" } else { "launch" }
+    let done = try greet(id, a, until)
+    if done is .Ok(_) { done = try begin_program(id, how, omp.code.lsp.with_field(configuration, "cwd", omp.code.lsp.text(cwd)), until) }
+    if done is .Err(f) { drop_session(id); fail f.clone() }
+    omp.code.lsp.empty_object()
+}

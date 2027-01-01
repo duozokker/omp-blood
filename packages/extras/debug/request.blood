@@ -1,0 +1,236 @@
+/// `omp debug <action> <pid>`: asks another running omp for a report. The caller leaves `<pid>.json` in `~/.omp/debug`, sends
+/// SIGUSR2 and waits for `<pid>.done`.
+///
+///     run_debug(DebugCall { action: "report", pid: "4711" }, color: false)     // the command
+///     advertise(dir) ?? ()                                                     // a session that handles SIGUSR2, at its start
+///     answer_request(dir, { r => .Ok(saved) }) ?? ()                           // and at each signal; one at a time
+///     withdraw(dir)                                                            // at its end
+///
+/// SIGUSR2 ends a process that does not handle it. So only a process is signalled that said it does in `<pid>.ready`, with its
+/// start time, which tells it from a later process of the same id.
+namespace omp.extras.debug
+
+pub const ACTIONS: [str; 3] = ["profile", "report", "memory"]
+priv const PROFILE_SECONDS: f64 = 10.0
+priv const LONGEST_PROFILE: f64 = 600.0
+priv const WAIT_SECONDS: f64 = 60.0
+priv const LOOK_MS: i64 = 100
+/// Clocks are read twice with a pause between, so two readings of one start may differ by this much.
+priv const START_TOLERANCE_MS: i64 = 1000
+/// Ticks per second of `/proc/<pid>/stat`, the same on every Linux that has a program of ours.
+priv const TICKS: i64 = 100
+
+/// How `omp debug` was called.
+pub struct DebugCall {
+    pub action: str
+    pub pid: str
+    /// Length of a profile.
+    pub seconds: Option<f64> = .None
+    pub timeout_seconds: Option<f64> = .None
+    pub json: bool = false
+}
+
+/// What a running omp is asked to do.
+pub struct Request {
+    pub action: str
+    pub seconds: f64
+    /// The caller's own mark. It comes back with the answer, so nobody reads an answer meant for another.
+    pub id: Option<str> = .None
+}
+
+/// What an action left behind.
+pub struct Saved {
+    pub path: str
+    pub summary: str = ""
+}
+
+pub fn signal_dir() -> str needs { std.sys.Env } { std.path.join(omp.core.config_root(), "debug") }
+pub fn reports_dir() -> str needs { std.sys.Env } { std.path.join(omp.core.config_root(), "reports") }
+
+pub fn trouble(message: str) -> omp.extras.Trouble { omp.extras.Trouble { message: message.clone() } }
+priv fn unreadable(e: std.sys.IoError) -> omp.extras.Trouble { trouble("$e") }
+
+priv fn js_number(v: f64) -> str { omp.core.number(v).encode() }
+
+priv fn profile_length(seconds: std.json.Value) -> f64 fails { omp.extras.Trouble } {
+    if seconds is .Str(_) { fail trouble("seconds must be a number in (0, 600], got ${seconds.encode()}") }
+    let n = seconds.as_f64() ?? -1.0
+    if !(n > 0.0 && n <= LONGEST_PROFILE) { fail trouble("seconds must be a number in (0, 600], got ${seconds.encode()}") }
+    n
+}
+
+priv fn is_action(name: str) -> bool { ACTIONS.any({ a => a == name }) }
+
+/// Reads a request file. None, or an empty one, asks for a profile of ten seconds.
+pub fn parse_request(text: str) -> Request fails { omp.extras.Trouble } {
+    if text.trim().is_empty() { return Request { action: "profile", seconds: PROFILE_SECONDS } }
+    let v = std.json.Value.parse(text) catch { e => fail trouble("debug request is not JSON: $e") }
+    if !(v is .Object { .. }) { fail trouble("debug request must be a JSON object") }
+    let action = omp.core.at(v, "action") ?? .Null
+    let name = action.as_str() ?? ""
+    if !is_action(name) { fail trouble("unknown debug action ${action.encode()}; expected ${std.text.join(ACTIONS.to_vec(), ", ")}") }
+    let id = omp.core.at(v, "id")
+    if id is .Some(other) { if other.as_str() is .None { fail trouble("debug request id must be a string") } }
+    let seconds = match omp.core.at(v, "seconds") { .Some(s) => profile_length(s)?, .None => PROFILE_SECONDS }
+    Request { action: name, seconds, id: omp.core.text_at(v, "id") }
+}
+
+/// The answer in a `.done` file, if it is one.
+priv fn parse_answer(text: str) -> Option<std.json.Value> {
+    let v = std.json.Value.parse(text) ?? return .None
+    let action = omp.core.text_at(v, "action") ?? return .None
+    let is_answer = match omp.core.flag_at(v, "ok") {
+        .Some(true) => is_action(action) && omp.core.text_at(v, "path").is_some(),
+        .Some(false) => omp.core.text_at(v, "error").is_some(),
+        .None => false,
+    }
+    if is_answer { .Some(v) } else { .None }
+}
+
+/// When a process started, in milliseconds since 1970. Nothing for one that is gone, or where `/proc` does not tell.
+pub fn started_at(pid: u64) -> Option<i64> needs { std.sys.Fs } {
+    let stat = std.text.from_utf8_lossy((std.sys.Fs.read("/proc/$pid/stat") ?? return .None).view_of())
+    // The name in parentheses may hold anything, so the fields count from its end.
+    let close = stat.rfind(")") ?? return .None
+    let fields = stat[close + 1..stat.len()].trim().split(" ")
+    if fields.len() < 20 || fields[0] == "Z" || fields[0] == "X" { return .None }
+    let ticks = std.num.parse_i64(fields[19]) ?? return .None
+    for line in std.text.from_utf8_lossy((std.sys.Fs.read("/proc/stat") ?? return .None).view_of()).lines() {
+        if line.starts_with("btime ") { return .Some((std.num.parse_i64(line[6..line.len()].trim()) ?? return .None) * 1000 + ticks * 1000 / TICKS) }
+    }
+    .None
+}
+
+/// Says that this process answers SIGUSR2. Call it only once the signal is watched.
+pub fn advertise(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let pid = std.sys.Process.pid().to_u64()
+    // A caller could not tell this process from a later one of the same id.
+    let start = started_at(pid) ?? return
+    std.sys.Fs.make_dir_all(dir)?
+    omp.util.write_file_atomically("$dir/$pid.ready", "{\"pid\":$pid,\"startedAt\":$start}\n")?
+}
+
+pub fn withdraw(dir: str) needs { std.sys.Fs, std.sys.Process } { std.sys.Fs.remove("$dir/${std.sys.Process.pid()}.ready") ?? () }
+
+/// Why `pid` must not get the signal; nothing when it asked for it. What a dead process left is removed.
+pub fn refusal(pid: u64, dir: str) -> Option<str> needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    let file = "$dir/$pid.ready"
+    if !(std.sys.Fs.exists(file) catch { e => fail unreadable(e) }) {
+        return .Some("pid $pid does not advertise the omp debug handler (no $file): it is not an omp session, or an omp without `omp debug` support; not signalling it")
+    }
+    let record = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "") ?? .Null
+    let told: Option<f64> = match omp.core.at(record, "startedAt") { .Some(t) => t.as_f64(), .None => .None }
+    if omp.core.uint_at(record, "pid") == .Some(pid) {
+        if told is .Some(ms) { if started_at(pid) is .Some(real) {
+            let apart = real - ms.to_i64()
+            if apart <= START_TOLERANCE_MS && apart >= -START_TOLERANCE_MS { return .None }
+        } }
+    }
+    std.sys.Fs.remove(file) ?? ()
+    .Some("pid $pid is not the omp that advertised the debug handler (stale $file, removed); not signalling it")
+}
+
+priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } {
+    match (try std.sys.Process.kill(pid, 0)) { .Ok(_) => true, .Err(e) => e.code == std.os.EPERM }
+}
+
+/// Asks a running omp and waits for its answer, which is the record it wrote.
+pub fn ask_process(c: DebugCall, dir: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { omp.extras.Trouble }
+{
+    let pid = std.num.parse_u64(c.pid.trim()) ?? 0
+    if pid == 0 || pid > 2147483647 { fail trouble("pid must be a positive integer, got ${c.pid}") }
+    if pid == std.sys.Process.pid().to_u64() { fail trouble("omp debug cannot target itself") }
+    if pid == 1 || !is_alive(pid) { fail trouble("No process with pid $pid") }
+    let seconds: f64 = if c.action == "profile" { profile_length(omp.core.number(c.seconds ?? PROFILE_SECONDS))? } else { 0.0 }
+    let wait = c.timeout_seconds ?? (seconds + WAIT_SECONDS)
+    if !(wait > 0.0) { fail trouble("--timeout must be positive, got ${js_number(wait)}") }
+    if refusal(pid, dir)? is .Some(why) { fail trouble(why) }
+
+    let id = (std.Uuid.v4() catch { _ => fail trouble("no random numbers") }).text()
+    let asked = "$dir/$pid.json"
+    let done = "$dir/$pid.done"
+    let o = omp.core.Obj.new()
+    o.text("action", c.action)
+    if c.action == "profile" { o.float("seconds", seconds) }
+    o.text("id", id)
+    std.sys.Fs.remove(done) ?? ()
+    omp.util.write_file_atomically(asked, "${omp.core.Obj.encode(move o)}\n") catch { e => fail unreadable(e) }
+    std.sys.Process.kill(pid, std.sys.Signal.Usr2.number()) catch {
+        e => {
+            std.sys.Fs.remove(asked) ?? ()
+            fail trouble("Cannot signal pid $pid: $e")
+        },
+    }
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms().to_f64() < wait * 1000.0 {
+        if parse_answer(std.sys.Fs.read_text(done) ?? "") is .Some(answer) {
+            if omp.core.text_or(answer, "id", "") == id {
+                std.sys.Fs.remove(done) ?? ()
+                return answer
+            }
+        }
+        if !is_alive(pid) {
+            std.sys.Fs.remove(asked) ?? ()
+            fail trouble("pid $pid exited before answering")
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+    // A request that is still there was never taken.
+    if (std.sys.Fs.read_text(asked) ?? "").contains(id) {
+        std.sys.Fs.remove(asked) ?? ()
+        fail trouble("pid $pid did not pick up the request within ${js_number(wait)} s: another debug action is still running there, or its main thread is blocked")
+    }
+    fail trouble("pid $pid took the request but did not finish within ${js_number(wait)} s (its main thread may be blocked); raise --timeout")
+}
+
+/// `omp debug profile|report|memory <pid>`.
+pub fn run_debug(c: DebugCall, color: bool) -> omp.config.Printed needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let answer = match (try ask_process(c, signal_dir())) {
+        .Ok(a) => a,
+        .Err(e) => return omp.config.Printed { err: "${omp.extras.painted(e.message, "31", color)}\n", code: 1 },
+    }
+    let is_ok = omp.core.flag_at(answer, "ok") == .Some(true)
+    if c.json { return omp.config.Printed { out: "${std.json.encode_pretty(answer)}\n", code: if is_ok { 0 } else { 1 } } }
+    let action = omp.core.text_or(answer, "action", "")
+    if !is_ok {
+        let why = "omp debug $action failed in the target: ${omp.core.text_or(answer, "error", "")}"
+        return omp.config.Printed { err: "${omp.extras.painted(why, "31", color)}\n", code: 1 }
+    }
+    let out = "${omp.extras.painted("$action saved:", "32", color)} ${omp.core.text_or(answer, "path", "")}\n"
+    let summary = omp.core.text_or(answer, "summary", "")
+    if !summary.is_empty() { out.push("$summary\n") }
+    omp.config.Printed { out }
+}
+
+/// Takes the request for this process, has it done and leaves the answer, also when the request or the work is no good.
+pub fn answer_request(dir: str, act: Request -> Result<Saved, omp.extras.Trouble>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let pid = std.sys.Process.pid()
+    let asked = "$dir/$pid.json"
+    let text = std.sys.Fs.read_text(asked) ?? ""
+    std.sys.Fs.remove(asked) ?? ()
+    let id = omp.core.text_at(std.json.Value.parse(text) ?? .Null, "id")
+    let o = omp.core.Obj.new()
+    let action = "request"
+    let done: Result<Saved, omp.extras.Trouble> = try {
+        let r = parse_request(text)?
+        action = r.action.clone()
+        match act(r) { .Ok(saved) => saved.clone(), .Err(e) => fail e.clone() }
+    }
+    match done {
+        .Ok(saved) => {
+            o.flag("ok", true)
+            o.text("action", action)
+            o.text("path", saved.path)
+            if !saved.summary.is_empty() { o.text("summary", saved.summary) }
+        },
+        .Err(e) => {
+            o.flag("ok", false)
+            o.text("action", action)
+            o.text("error", e.message)
+        },
+    }
+    o.text_opt("id", id)
+    std.sys.Fs.make_dir_all(dir)?
+    omp.util.write_file_atomically("$dir/$pid.done", "${std.json.encode_pretty(omp.core.Obj.done(move o))}\n")?
+}
