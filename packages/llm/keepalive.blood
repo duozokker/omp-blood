@@ -1,0 +1,157 @@
+/// Anthropic's keepalive of a prompt cache, as upstream's `anthropic-cache-keepalive.ts` runs it.
+///
+/// A subscription's turn on the one-hour cache offers it. When the answer says `anthropic-cache-keepalive: active`, the server holds a
+/// record of that request, and a small POST with its id renews the record and the cache behind it. One that is not renewed lapses after
+/// five minutes. It is touched every 30 seconds while the session had a request or a keystroke within the last hour; the session's next
+/// request replaces it. [[HeldCaches]] decides all of this from the times it is told; the program calls [[touch_caches]] now and then.
+namespace omp.llm
+
+const KEEPALIVE: str = "anthropicCacheKeepalive"
+const KEEPALIVE_BETA: str = "cache-keepalive-2026-09-03"
+priv const TOUCH_EVERY_MS: i64 = 30_000
+priv const TOUCH_WAIT_MS: u64 = 10_000
+priv const ACTIVE_MS: i64 = 3_600_000
+/// How long a record lives after its last renewal.
+priv const HELD_MS: i64 = 300_000
+priv const MOST_NOT_FOUND: u64 = 3
+priv const MOST_FAILURES: u64 = 3
+priv const COOL_DOWN_MS: i64 = 3_600_000
+priv const SKIP_MS: i64 = 45_000
+priv const FOR_EVER: i64 = 9_000_000_000_000_000
+
+/// The record of a session's last request.
+pub struct HeldCache {
+    pub session: str
+    pub request_id: str
+    url: str
+    headers: Vec<(str, str)>
+    /// The answer still streams: the record cannot lapse yet.
+    is_open: bool = true
+    renewed: i64
+    active: i64
+    next: i64
+    is_touching: bool = false
+    skip_until: i64 = 0
+    not_found: u64 = 0
+}
+
+pub struct HeldCaches {
+    rows: Vec<HeldCache> = []
+    failures: u64 = 0
+    refused_until: i64 = 0
+}
+
+/// Whether requests may offer it: no refusal and no row of failures lately.
+fn HeldCaches.is_offered(c: HeldCaches, now: i64) -> bool { now >= c.refused_until }
+
+fn HeldCaches.arm(mut c: HeldCaches, session: str, request_id: str, url: str, headers: Vec<(str, str)>, now: i64) {
+    c.stop(session)
+    c.rows.push(HeldCache { session: session.clone(), request_id: request_id.clone(), url: url.clone(), headers: headers.clone(), renewed: now, active: now, next: now + TOUCH_EVERY_MS })
+}
+
+/// The answer to `request_id` is over: from now on its record lapses unless it is renewed.
+fn HeldCaches.settle(mut c: HeldCaches, session: str, request_id: str, now: i64) {
+    c.rows = c.rows.map({ r => if r.session == session && r.request_id == request_id { HeldCache { is_open: false, renewed: now, active: now, ..r.clone() } } else { r.clone() } })
+}
+
+pub fn HeldCaches.stop(mut c: HeldCaches, session: str) { c.rows = c.rows.filter({ r => r.session != session }) }
+
+/// The person is at work.
+pub fn HeldCaches.note_active(mut c: HeldCaches, session: str, now: i64) {
+    c.rows = c.rows.map({ r => if r.session == session { HeldCache { active: now, ..r.clone() } } else { r.clone() } })
+}
+
+/// Until when the record of this very request holds its cache.
+pub fn HeldCaches.held_until(c: HeldCaches, session: str, request_id: str) -> Option<i64> {
+    for r in c.rows { if r.session == session && r.request_id == request_id { return .Some(r.renewed + HELD_MS) } }
+    .None
+}
+
+/// The records to touch now. What lapsed or may not be touched any more is dropped.
+fn HeldCaches.due(mut c: HeldCaches, now: i64) -> Vec<HeldCache> {
+    let (out, left): (Vec<HeldCache>, Vec<HeldCache>) = ([], [])
+    for old in c.rows {
+        let r = old.clone()
+        if now < r.next {
+            left.push(r)
+            continue
+        }
+        r.next = if r.next + TOUCH_EVERY_MS > now { r.next + TOUCH_EVERY_MS } else { now + TOUCH_EVERY_MS }
+        if now < c.refused_until || !r.is_open && now - r.renewed >= HELD_MS - TOUCH_WAIT_MS.to_i64() { continue }
+        let is_idle = now - r.active > ACTIVE_MS
+        if is_idle && r.is_open && !r.is_touching && now >= r.skip_until { continue }
+        if !is_idle && !r.is_touching && now >= r.skip_until {
+            r.is_touching = true
+            out.push(r.clone())
+        }
+        left.push(r)
+    }
+    c.rows = left
+    out
+}
+
+/// How a touch went. `refused`: the status it was refused with, 0 when nobody answered.
+fn HeldCaches.touched(mut c: HeldCaches, session: str, request_id: str, refused: Option<u64>, now: i64) {
+    let .Some(i) = c.rows.find_index({ r => r.session == session && r.request_id == request_id }) else {
+        // Replaced meanwhile. How the route answers counts all the same.
+        c.count(refused, now)
+        return
+    }
+    c.rows[i].is_touching = false
+    match refused {
+        .None => {
+            c.rows[i].renewed = now
+            c.rows[i].not_found = 0
+        },
+        // The record may not exist before the answer is over.
+        .Some(404) => if !c.rows[i].is_open {
+            c.rows[i].not_found += 1
+            if c.rows[i].not_found >= MOST_NOT_FOUND { c.stop(session) }
+        },
+        .Some(_) => c.rows[i].skip_until = now + SKIP_MS,
+    }
+    if c.count(refused, now) { c.stop(session) }
+}
+
+/// Counts for all sessions. The answer says whether this was one too many.
+priv fn HeldCaches.count(mut c: HeldCaches, refused: Option<u64>, now: i64) -> bool {
+    match refused {
+        .None => c.failures = 0,
+        .Some(404) => {},
+        // The route does not take this login.
+        .Some(400) | .Some(403) => {
+            c.refused_until = FOR_EVER
+            return true
+        },
+        .Some(_) => {
+            c.failures += 1
+            if c.failures >= MOST_FAILURES {
+                c.failures = 0
+                c.refused_until = now + COOL_DOWN_MS
+                return true
+            }
+        },
+    }
+    false
+}
+
+pub fn with_caches<R: ?Discard>(f: (mut HeldCaches) -> R) -> R needs { Learned } {
+    let caches = Learned.caches()
+    defer std.sync.Shared.release_mutex(move caches)
+    std.sync.Shared.with_mutex(caches, f)
+}
+
+/// Renews what is due.
+pub fn touch_caches() needs { Learned, http.Client, std.sys.Clock } {
+    for r in with_caches({ mut c => c.due(now_ms()) }) {
+        let refused: Option<u64> = match (try touch(r)) { .Ok(_) => .None, .Err(t) => .Some(t.failure.status) }
+        with_caches({ mut c => c.touched(r.session, r.request_id, refused, now_ms()) })
+    }
+}
+
+priv fn touch(r: HeldCache) needs { http.Client, std.sys.Clock } fails { Trouble } {
+    let body = omp.core.Obj.new()
+    body.text("request_id", r.request_id)
+    let stream = EventStream.open(json_post(r.url, r.headers, body.encode())?, Patience { first_ms: TOUCH_WAIT_MS, idle_ms: TOUCH_WAIT_MS })?
+    stream.close()
+}

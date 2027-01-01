@@ -14,6 +14,8 @@ priv struct Armed {
 struct Warmth {
     warmer: omp.warm.Warmer = omp.warm.Warmer {}
     armed: Armed = Armed {}
+    /// Under which id the provider knows the conversation.
+    sender: str = ""
     /// Tokens of the last prompt.
     prompt: u64 = 0
     was_running: bool = false
@@ -25,6 +27,17 @@ struct Warmth {
 /// What is the same for everything that looks at one conversation. `cap`: how far its cache is kept at most. `ctx`: whose tools count;
 /// `.None` where they stay as they are. `usual`: the retention of the environment, for requests that leave it open.
 struct Hearth { desk: std.sync.Shared<std.sync.Mutex<Warmth>>, cap: omp.warm.Mode, ctx: Option<omp.core.ToolContext>, usual: str = "" }
+
+fn Hearth.release(move h: Hearth) {
+    let Hearth { desk, .. } = move h
+    std.sync.Shared.release_mutex(move desk)
+}
+
+/// The conversation is over: nobody need hold its cache.
+fn Hearth.let_go(h: Hearth) needs { omp.llm.Learned } {
+    let sender = h.edit({ mut w => std.mem.replace(mut w.sender, "") })
+    omp.llm.with_caches({ mut c => c.stop(sender) })
+}
 
 priv fn Hearth.edit<R: ?Discard>(h: Hearth, change: (mut Warmth) -> R) -> R { std.sync.Shared.with_mutex(h.desk, change) }
 
@@ -68,11 +81,17 @@ priv fn change_since(armed: Armed, now: Armed, rows: Vec<omp.core.Entry>) -> Opt
 
 /// Everything a decision needs to know. No bridge is offered: the compaction that runs behind a tool call (AGENT-142, AGENT-143) is not
 /// ported yet, so an entry that refreshing no longer pays for expires where upstream would compact.
-priv fn Hearth.world(h: Hearth) -> omp.warm.World needs { omp.core.Session, omp.core.Settings, omp.core.Tools, std.sys.Clock } {
+priv fn Hearth.world(h: Hearth) -> omp.warm.World needs { omp.llm.Learned, omp.core.Session, omp.core.Settings, omp.core.Tools, std.sys.Clock } {
     let rows = omp.core.Session.branch()
     let now = h.here(rows)
     let (armed, prompt) = h.edit({ mut w => (w.armed.clone(), w.prompt) })
-    omp.warm.World { now: omp.agent.now_ms(), mode: h.mode(), prompt, change: change_since(armed, now, rows) }
+    omp.warm.World { now: omp.agent.now_ms(), mode: h.mode(), prompt, change: change_since(armed, now, rows), held: h.held() }
+}
+
+/// Until when Anthropic holds the newest entry by itself.
+priv fn Hearth.held(h: Hearth) -> Option<i64> needs { omp.llm.Learned } {
+    let e = h.edit({ mut w => w.warmer.entry.clone() }) ?? return .None
+    omp.llm.with_caches({ mut c => c.held_until(e.session, e.request_id) })
 }
 
 /// The same for a request that is going out just now, which nothing can have changed.
@@ -90,7 +109,7 @@ priv fn Hearth.method_of(h: Hearth, rules: omp.catalog.Rules, m: omp.core.Model)
 
 /// Turns of the conversation on their way to the provider, signed and with everything the program adds: a refresh has to be the same to
 /// meet their entry in the cache.
-layer Warming(h: Hearth, rules: omp.catalog.Rules): omp.core.Llm needs { omp.core.Llm, omp.core.Session, omp.core.Settings, omp.core.Tools, std.sys.Clock } {
+layer Warming(h: Hearth, rules: omp.catalog.Rules): omp.core.Llm needs { omp.core.Llm, omp.llm.Learned, omp.core.Session, omp.core.Settings, omp.core.Tools, std.sys.Clock } {
     fn stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply {
         if !omp.llm.option_on(req, "mainLoop") { return omp.core.Llm.stream(req, on) }
         let armed = h.here(omp.core.Session.branch())
@@ -100,6 +119,7 @@ layer Warming(h: Hearth, rules: omp.catalog.Rules): omp.core.Llm needs { omp.cor
         let id = h.edit({ mut w =>
             if w.armed.session != armed.session { w.warmer.cancel() }
             w.armed = armed.clone()
+            w.sender = req.session_id.clone()
             w.warmer.start(req, terms, before)
         })
         let reply = omp.core.Llm.stream(req) { e =>
@@ -111,6 +131,7 @@ layer Warming(h: Hearth, rules: omp.catalog.Rules): omp.core.Llm needs { omp.cor
             on(e)
         }
         let after = h.world_at(omp.agent.now_ms())
+        if reply.message.extra("requestId") is .Some(.Str(id)) { after.held = omp.llm.with_caches({ mut c => c.held_until(req.session_id, id) }) }
         h.edit({ mut w =>
             if reply.message.usage.total > 0 {
                 w.prompt = omp.warm.prompt_of(reply.message.usage)
@@ -123,8 +144,9 @@ layer Warming(h: Hearth, rules: omp.catalog.Rules): omp.core.Llm needs { omp.cor
 }
 
 /// Hears of a changed mode and of the end of a run.
-priv fn Hearth.look(h: Hearth, is_running: () -> bool) needs { omp.core.Settings, std.sys.Clock } {
+priv fn Hearth.look(h: Hearth, is_running: () -> bool) needs { omp.llm.Learned, omp.core.Settings, std.sys.Clock } {
     let world = h.world_at(omp.agent.now_ms())
+    world.held = h.held()
     let running = is_running()
     h.edit({ mut w =>
         if w.mode != world.mode { w.warmer.mode_changed(world) }
@@ -136,7 +158,7 @@ priv fn Hearth.look(h: Hearth, is_running: () -> bool) needs { omp.core.Settings
 
 /// Keeps the cache of the conversation until it is cancelled. `own` is omp's environment. The model below is the one `Warming` asks.
 priv fn tend_warmth(h: Hearth, own: Vec<str>, is_running: () -> bool) needs {
-    omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, omp.core.Tools, omp.agent.Purse, omp.auth.Book, omp.ext.Host, omp.ext.App, http.Client,
+    omp.core.Llm, omp.llm.Learned, omp.core.Front, omp.core.Session, omp.core.Settings, omp.core.Tools, omp.agent.Purse, omp.auth.Book, omp.ext.Host, omp.ext.App, http.Client,
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
 } {
     while (try std.tasks.sleep(std.time.millis(100))) is .Ok(_) {
@@ -164,6 +186,22 @@ priv fn tend_warmth(h: Hearth, own: Vec<str>, is_running: () -> bool) needs {
                 },
             }
         }
+    }
+}
+
+/// Renews what Anthropic holds for the conversations of this program until it is cancelled, as long as somebody is at work: `written`
+/// answers another number whenever the person typed.
+priv fn hold_caches(h: Hearth, written: () -> u64) needs { omp.llm.Learned, omp.core.Session, http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let typed = written()
+    while (try std.tasks.sleep(std.time.millis(250))) is .Ok(_) {
+        let (session, sender) = h.edit({ mut w => (w.armed.session.clone(), w.sender.clone()) })
+        let n = written()
+        if !sender.is_empty() {
+            // Another conversation is open now.
+            if session != omp.core.Session.id() { h.let_go() } else if n != typed { omp.llm.with_caches({ mut c => c.note_active(sender, omp.agent.now_ms()) }) }
+        }
+        typed = n
+        omp.llm.touch_caches()
     }
 }
 
@@ -195,7 +233,7 @@ priv fn decision_event(d: omp.warm.Decision) -> std.json.Value {
 
 /// Sends a refresh, unless a real request takes its place, and writes down what it cost.
 priv fn refresh_cache(h: Hearth, run: u64, method: omp.warm.Method, req: omp.core.ModelRequest, phase: omp.warm.Phase, forced: bool, is_running: () -> bool) needs {
-    omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, omp.core.Tools, omp.agent.Purse, omp.auth.Book, http.Client,
+    omp.core.Llm, omp.llm.Learned, omp.core.Front, omp.core.Session, omp.core.Settings, omp.core.Tools, omp.agent.Purse, omp.auth.Book, http.Client,
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
 } {
     let told = omp.core.Obj.new()
