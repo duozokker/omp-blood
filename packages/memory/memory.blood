@@ -1,0 +1,215 @@
+/// Long-term memory. `memory.backend` picks who keeps it: `local` files, the `mnemopi` database or nobody.
+///
+/// - `specs(ctx)`, `risk(call, ctx)`, `call(call, ctx)`: the tools `retain`, `recall`, `reflect`, `memory_edit`, `learn` and
+///   `manage_skill`. `call` answers `.None` for other tools.
+/// - `instructions(ctx)`: what the system prompt gets, once per session, below everything else.
+/// - `before_turn(prompt, ctx)`: the memories for the first turn, as a last block of the system prompt, and a note about changed ones.
+/// - `after_turn(ctx)`: keeps the conversation every few turns.
+namespace omp.memory
+
+/// What the model or the person is told when memory did not work.
+@derive(Show)
+pub struct Trouble { pub message: str }
+
+priv fn trouble(message: str) -> Trouble { Trouble { message: message.clone() } }
+
+pub fn backend() -> str needs { omp.core.Settings } { omp.core.setting_text("memory.backend", "off") }
+
+priv fn learning() -> bool needs { omp.core.Settings } { omp.core.setting_flag("autolearn.enabled", false) }
+
+/// Whether a memory can go to a bank that every project recalls.
+priv fn global_possible() -> bool needs { omp.core.Settings } { backend() == "mnemopi" && omp.core.setting_text("mnemopi.scoping", "per-project") != "per-project" }
+
+priv fn answers_recall() -> bool needs { omp.core.Settings } { backend() == "mnemopi" }
+
+priv fn tool(name: str, label: str, schema: str, discoverable: bool) -> omp.core.ToolSpec needs { omp.core.Settings } {
+    let vars = omp.core.Obj.new()
+    vars.flag("globalScope", global_possible())
+    let scope = if global_possible() { SCOPE_FIELD.clone() } else { "" }
+    omp.core.ToolSpec {
+        name: name.clone(), label: label.clone(), description: if name == "manage_skill" { omp.prompt.asset("tools/manage-skill.md") } else { omp.prompt.tool_text(name.replace("_", "-"), vars.done()) ?? "" }
+        parameters: std.json.Value.parse(schema.replace("@SCOPE", scope)) ?? .Null, strict: true, discoverable
+    }
+}
+
+pub fn specs(_ctx: omp.core.ToolContext) -> Vec<omp.core.ToolSpec> needs { omp.core.Settings } {
+    let out: Vec<omp.core.ToolSpec> = []
+    if answers_recall() {
+        out.push(tool("retain", "Retain", RETAIN_SCHEMA, true))
+        out.push(tool("recall", "Recall", RECALL_SCHEMA, true))
+        out.push(tool("reflect", "Reflect", REFLECT_SCHEMA, true))
+    }
+    if backend() == "mnemopi" { out.push(tool("memory_edit", "Memory Edit", EDIT_SCHEMA, true)) }
+    if learning() && (answers_recall() || backend() == "local") { out.push(tool("learn", "Learn", LEARN_SCHEMA, false)) }
+    if learning() { out.push(tool("manage_skill", "Manage Skill", SKILL_SCHEMA, false)) }
+    out
+}
+
+/// A memory for every project, a managed skill and the local files need the approval of a file write.
+pub fn risk(call: omp.core.ToolCall, _ctx: omp.core.ToolContext) -> Option<omp.core.Risk> needs { omp.core.Settings } {
+    let a = call.arguments
+    let writes = match call.name {
+        "recall" | "reflect" | "memory_edit" => false,
+        "retain" => omp.core.items_at(a, "items").any({ i => for_all(i) }),
+        "learn" => wanted_skill(a) is .Some(_) || for_all(a) || backend() == "local",
+        "manage_skill" => true,
+        _ => return .None,
+    }
+    .Some(omp.core.Risk.of(if writes { .Write } else { .Read }))
+}
+
+pub fn call(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> Option<omp.core.ToolResult>
+    needs { omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+{
+    let a = call.arguments
+    let done: Result<omp.core.ToolResult, Trouble> = match call.name {
+        "retain" => try retain(a, ctx),
+        "recall" => try recall_tool(a, ctx),
+        "reflect" => try reflect(a, ctx),
+        "memory_edit" => try edit(a, ctx),
+        "learn" => try learn(a, ctx),
+        "manage_skill" => try manage_skill(a, ctx),
+        _ => return .None,
+    }
+    .Some(match done { .Ok(r) => r, .Err(e) => omp.core.ToolResult.error(e.message) })
+}
+
+priv fn told(text: str, details: std.json.Value) -> omp.core.ToolResult { omp.core.ToolResult { content: [omp.core.Block.text(text)], details: .Some(details.clone()) } }
+
+priv fn nothing() -> std.json.Value { omp.core.Obj.new().done() }
+
+/// The bank for memories of every project.
+priv fn shared_bank(s: Scope) -> Bank fails { Trouble } {
+    match s.shared { .Some(b) => b.clone(), .None => fail trouble("Mnemopi global scope requires global or per-project-tagged scoping.") }
+}
+
+/// Keeps what the model found worth keeping.
+priv fn keep_fact(bank: Bank, content: str, tool: str, importance: f64, context: Option<str>, ctx: omp.core.ToolContext) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error }
+{
+    let meta = omp.core.Obj.new()
+    meta.text("session_id", ctx.session_id)
+    meta.text("cwd", ctx.cwd)
+    match context { .Some(c) => meta.text("context", c), .None => meta.null("context") }
+    meta.text("tool", tool)
+    remember(bank, Memory { content: content.clone(), source: "coding-agent-$tool", importance, metadata: meta.done(), scope: "bank", veracity: "tool", kind: "fact" })?
+}
+
+priv fn for_all(item: std.json.Value) -> bool { omp.core.text_at(item, "scope") == .Some("global") }
+
+priv fn retain(a: std.json.Value, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let items = omp.core.items_at(a, "items")
+    if items.is_empty() { fail trouble("items must have at least 1 element") }
+    let scope = scope_of(ctx.cwd)
+    // Asked before the first write, so that a batch is refused whole.
+    let common = if items.any({ i => for_all(i) }) { shared_bank(scope)? } else { scope.retain.clone() }
+    let ids: Vec<str> = []
+    for item in items {
+        let bank = if for_all(item) { common.clone() } else { scope.retain.clone() }
+        match (try keep_fact(bank, omp.core.text_or(item, "content", ""), "retain", 0.75, omp.core.text_at(item, "context"), ctx)) {
+            .Ok(id) => ids.push(id),
+            .Err(e) => fail trouble(half_stored(ids, items.len(), why(e))),
+        }
+    }
+    let o = omp.core.Obj.new()
+    o.uint("count", ids.len())
+    told("${omp.util.format_count("memory", ids.len())} stored.", o.done())
+}
+
+priv fn half_stored(ids: Vec<str>, all: u64, reason: str) -> str {
+    let kept: Vec<str> = []
+    for i in 0..ids.len() { kept.push("item ${i + 1} (id ${ids[i]})") }
+    let so_far = if kept.is_empty() { "Nothing was stored." } else { "Stored before the failure and kept: ${std.text.join(kept, ", ")}." }
+    "Mnemopi did not store item ${ids.len() + 1} of $all: $reason. $so_far${if ids.len() + 1 < all { " Later items were not attempted." } else { "" }}"
+}
+
+priv fn recall_tool(a: std.json.Value, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    let found = recall_scope(scope_of(ctx.cwd), omp.core.text_or(a, "query", ""))?
+    if found.is_empty() {
+        let none = told("No relevant memories found.", nothing())
+        none.useless = true
+        return none
+    }
+    let now = omp.session.now_iso()
+    told("Found ${found.len()} relevant ${omp.util.pluralize("memory", found.len())} (as of ${now[0..10]} ${now[11..16]} UTC):\n\n${listed(found)}", nothing())
+}
+
+/// The hits as the tool lists them, with the ids that `memory_edit` takes.
+priv fn listed(found: Vec<Recalled>) -> str {
+    std.text.join(found.map({ r => "- ${r.content}${if r.id.is_empty() { " (id unavailable)" } else { " (id: ${r.id})" }}${origin(r)} c:${std.text.fmt_f64_fixed(r.score, 1)}" }), "\n\n")
+}
+
+/// ` [source] (2026-04-01)`
+priv fn origin(r: Recalled) -> str { "${if r.source.is_empty() { "" } else { " [${r.source}]" }}${if r.time.is_empty() { "" } else { " (${day_part(r.time)})" }}" }
+
+priv fn day_part(time: str) -> str { if time.len() > 10 { time[0..10].clone() } else { time.clone() } }
+
+priv fn reflect(a: std.json.Value, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    let query = omp.core.text_or(a, "query", "")
+    let more = omp.core.text_or(a, "context", "").trim().clone()
+    let found = recall_scope(scope_of(ctx.cwd), if more.is_empty() { query } else { "${query.trim()}\n\nAdditional context:\n$more" })?
+    told(if found.is_empty() { "No relevant information found to reflect on." } else { "Based on recalled memories:\n\n${in_sections(found)}" }, nothing())
+}
+
+/// The hits in sections: the best, what supports them, the rest.
+priv fn in_sections(found: Vec<Recalled>) -> str {
+    let all = found.clone()
+    all.sort_by { x, y => by_score(x, y) }
+    let first: u64 = if !all.is_empty() && all.len() < 4 { 1 } else { 3 }
+    let lines: Vec<str> = []
+    let count: u64 = 0
+    for (title, from, to) in [("## Top Facts", 0u64, first), ("## Supporting Context", first, first + 5), ("## Recent Signals", first + 5, first + 8)] {
+        if from > 0 {
+            if all.len() <= from { continue }
+            lines.push("")
+        }
+        lines.push(title.clone())
+        for i in from..(if to < all.len() { to } else { all.len() }) {
+            let r = all[i]
+            let source = if r.source.is_empty() { "unknown" } else { r.source.clone() }
+            lines.push("- ${preview(r.content.trim(), 200, []).text} (${if r.time.is_empty() { "?" } else { day_part(r.time) }}, $source, c:${std.text.fmt_f64_fixed(r.score, 1)})")
+            count += 1
+        }
+    }
+    lines.push("\n_($count memories retrieved)_")
+    std.text.join(lines, "\n")
+}
+
+priv fn number_at(a: std.json.Value, key: str) -> Option<f64> { match omp.core.at(a, key) { .Some(v) => v.as_f64(), .None => .None } }
+
+priv fn edit(a: std.json.Value, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    let (op, id) = (omp.core.text_or(a, "op", ""), omp.core.text_or(a, "id", ""))
+    let content = omp.core.text_at(a, "content")
+    let importance: Option<f64> = match number_at(a, "importance") { .Some(x) => .Some(if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }), .None => .None }
+    if op == "update" && content is .None && importance is .None { fail trouble("memory_edit update requires content or importance.") }
+    // The first bank that has the memory and can do this to it. Another one may only have a read-only copy.
+    let near: Option<(str, Stored)> = .None
+    for bank in scope_of(ctx.cwd).all() {
+        let .Some(row) = (match (try stored(bank, id)) { .Ok(r) => r, .Err(e) => fail trouble(why(e)) }) else { continue }
+        let can = row.store == "working" || (row.store == "episodic" && op == "invalidate")
+        let done = can && (match (try apply_edit(bank, id, op, content, importance, omp.core.text_at(a, "replacement_id"))) { .Ok(x) => x, .Err(e) => fail trouble(why(e)) })
+        if done { return edited(id, match op { "update" => "updated", "forget" => "deleted", _ => "invalidated" }, .Some(row)) }
+        if near is .None { near = .Some((if row.store == "fact" { "not_editable" } else { "not_found" }, row)) }
+    }
+    match near { .Some((status, row)) => edited(id, status, .Some(row.clone())), .None => edited(id, "not_found", .None) }
+}
+
+priv fn apply_edit(bank: Bank, id: str, op: str, content: Option<str>, importance: Option<f64>, replacement: Option<str>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    match op { "update" => update(bank, id, content, importance)?, "forget" => forget(bank, id)?, _ => invalidate(bank, id, replacement)? }
+}
+
+priv fn edited(id: str, status: str, row: Option<Stored>) -> omp.core.ToolResult {
+    let o = omp.core.Obj.new()
+    o.text("status", status)
+    let place = ""
+    if row is .Some(r) {
+        o.text("bank", r.bank)
+        o.text("store", r.store)
+        place = " in bank ${r.bank} (${r.store})"
+    }
+    told(match status {
+        "not_found" => "Memory $id was not found$place.",
+        "not_editable" => "Memory $id is a read-only fact$place; it cannot be edited. Read it with memory://$id.",
+        _ => "Memory $id $status$place.",
+    }, o.done())
+}

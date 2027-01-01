@@ -1,0 +1,104 @@
+/// The `bash` call with a `name`: starts a service and waits until it is ready.
+namespace omp.shell
+
+/// Reads `name`, `ready` and `notify` into the plan. Answers why the call cannot be done.
+fn Plan.take_service(mut p: Plan, args: std.json.Value) -> Option<str> needs { omp.core.Settings, std.sys.Clock } {
+    p.name = omp.core.text_or(args, "name", "").trim().clone()
+    p.notify = omp.core.text_or(args, "notify", "").trim().clone()
+    let asked = omp.core.at(args, "ready") ?? .Null
+    p.ready = readiness_of(asked)
+    let has_timeout = omp.core.at(args, "timeout") is .Some(t) && !(t is .Null)
+    if !p.name.is_empty() {
+        if !services_enabled() { return .Some("Service launch is disabled in this session.") }
+        if !is_service_name(p.name) { return .Some("Service name must be 1-48 letters, numbers, dots, underscores, or hyphens") }
+        if p.ready is .None && has_timeout {
+            return .Some("`name` starts a long-lived service, which takes no command timeout. Omit `name` for a finite command, or drop timeout to start a service.")
+        }
+        let first: Vec<str> = []
+        if has_timeout { first.push("[timeout ignored: use ready.timeout]") }
+        if p.ready is .None && (!omp.core.text_or(asked, "host", "").trim().is_empty() || number_at(asked, "timeout") is .Some) { first.push("[ready ignored: needs log or port]") }
+        // One about the command's own timeout means nothing here.
+        for n in p.notices { if !n.starts_with("[timeout clamped") { first.push(n.clone()) } }
+        p.notices = first
+        // Modes whose caller outlives omp turn this on; the service ends with omp all the same.
+        if omp.core.setting_flag("launch.persist", false) { p.notices.push("[launch.persist is not ported yet: ends with this session]") }
+        return .None
+    }
+    if p.ready is .Some {
+        let first: Vec<str> = ["[ready ignored: needs name]"]
+        for n in p.notices { first.push(n.clone()) }
+        p.notices = first
+    }
+    if p.notify.is_empty() { return .None }
+    match watch_for(p.notify, p.timeout_s is .Some, true, wall_ms()) {
+        .Ok(w) => {
+            p.watches.push(w)
+            .None
+        },
+        .Err(e) => .Some("Invalid notify regex: $e"),
+    }
+}
+
+priv fn hears(pattern: str) -> str { "[/$pattern/ matches arrive as follow-ups]" }
+
+pub fn is_service_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 || !is_letter_or_digit(name.byte(0)) { return false }
+    name.find_byte_from(0, { b => !is_letter_or_digit(b) && b != '.' && b != '_' && b != '-' }) is .None
+}
+
+priv fn is_letter_or_digit(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+priv fn number_at(args: std.json.Value, key: str) -> Option<f64> { if omp.core.at(args, key) is .Some(v) { v.as_f64() } else { .None } }
+
+/// `.None` unless it names a pattern or a port. Some models fill every field, with `""` and `0` for nothing.
+priv fn readiness_of(asked: std.json.Value) -> Option<Readiness> {
+    let log = omp.core.text_or(asked, "log", "").trim().clone()
+    let port = number_at(asked, "port") ?? 0.0
+    if log.is_empty() && port == 0.0 { return .None }
+    let wait = number_at(asked, "timeout") ?? 30.0
+    let wait_ms = if wait < 0.05 { 50 } else if wait > 3600.0 { 3_600_000 } else { (wait * 1000.0).to_u64() }
+    // Anything that is no port is refused later as one that is too high.
+    let whole = if port < 0.0 || port > 65_535.0 || port != port.to_u64().to_f64() { 65_536 } else { port.to_u64() }
+    .Some(Readiness { log, port: whole, host: omp.core.text_or(asked, "host", "").trim().clone(), timeout_ms: wait_ms })
+}
+
+/// Starts the service and says how it stands once it is ready, over, or late.
+priv fn run_service(call: omp.core.ToolCall, ctx: omp.core.ToolContext, plan: Plan) -> omp.core.ToolResult
+    needs {
+        Shells, omp.core.Settings, omp.core.Front, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock
+        std.sys.Random, std.sys.Threads
+    }
+{
+    let order = ServiceOrder {
+        name: plan.name.clone(), command: plan.command.clone(), cwd: plan.cwd.clone(), owner: owner_of(ctx), env: call_env(call, ctx)
+        on_terminal: omp.core.flag_at(call.arguments, "pty") ?? true, ready: plan.ready.clone(), notify: plan.notify.clone()
+        tells: omp.core.setting_flag("launch.ownerNotifications", true)
+    }
+    if start_service(order) is .Err(why) { return omp.core.ToolResult.error(why) }
+    let limit = if plan.ready is .Some(r) { r.timeout_ms } else { 0 }
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < limit && !omp.core.Front.stopped() {
+        if (with_service(plan.name, { mut s => s.state }) ?? .Failed) != .Starting { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let .Some(s) = find_service(plan.name) else { return omp.core.ToolResult.error("Service ${plan.name} is gone") }
+    let late = s.state == .Starting && timer.elapsed_ms() >= limit
+    let lines: Vec<str> = ["${s.name}: ${s.state.name()}${if s.pid > 0 { " pid=${s.pid}" } else { "" }}${if s.ready_ms is .Some { " ready" } else { "" }}"]
+    if late { lines.push("[not ready: timed out after ${if omp.core.at(omp.core.at(call.arguments, "ready") ?? .Null, "timeout") is .Some(t) { t.encode() } else { "30" }}s]") }
+    for n in plan.notices { lines.push(n.clone()) }
+    if !plan.notify.is_empty() { lines.push(hears(plan.notify)) }
+    let log = s.log(LOG_LINES)
+    if !log.is_empty() { lines.push(log) }
+    let about = omp.core.Obj.new()
+    about.text("name", s.name)
+    about.text("state", s.state.name())
+    about.flag("ready", s.ready_ms is .Some || s.state == .Running)
+    about.flag("timedOut", late)
+    if s.pid > 0 { about.uint("pid", s.pid) }
+    let details = omp.core.Obj.new()
+    details.put("service", omp.core.Obj.done(move about))
+    omp.core.ToolResult {
+        content: [omp.core.Block.text(std.text.join(lines, "\n"))], details: .Some(omp.core.Obj.done(move details))
+        is_error: plan.ready is .Some && s.state == .Failed && s.ready_ms is .None
+    }
+}

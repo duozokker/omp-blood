@@ -1,0 +1,426 @@
+/// One login in the user's browser: registration, the page to open, the answer that comes back to a port of this machine, the tokens.
+namespace omp.mcp
+
+priv const DEFAULT_PORT: u64 = 3_000
+priv const LOGIN_MS: u64 = 300_000
+priv const TOKEN_MS: u64 = 30_000
+priv const MANUAL_HINT: str = "Configure `oauth.clientId` (and `oauth.clientSecret` if the flow needs one) on the MCP server entry in mcp.json."
+
+pub struct SignInPlan {
+    pub at: Endpoints
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub scopes: str = ""
+    /// The `prompt` of the configuration; an empty one leaves it out.
+    pub prompt: Option<str> = .None
+    pub redirect_uri: str = ""
+    pub callback_port: Option<u64> = .None
+    pub callback_path: str = ""
+    /// What the token is for. A guess is not sent to an authorization server on the same origin.
+    pub resource: str = ""
+    pub is_guess: bool = false
+}
+
+/// Runs the login and answers what is stored: upstream's fields, `expires` in milliseconds since 1970.
+pub fn sign_in(p: SignInPlan, go_on: || -> bool) -> std.json.Value
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    match (try sign_in_plainly(p, go_on)) {
+        .Ok(data) => data,
+        .Err(f) => fail if f.failure is .Aborted || f.message.contains("requires client_id") { f } else { trouble(friendly(f.message)) },
+    }
+}
+
+priv fn friendly(why: str) -> str {
+    if why.contains("timeout") || why.contains("timed out") || why.contains("took too long") { return "OAuth flow timed out. Please try again." }
+    if why.contains("403") || why.contains("unauthorized") { return "OAuth authorization failed. Please check your client credentials." }
+    if why.contains("invalid_grant") { return "OAuth authorization code is invalid or expired. Please try again." }
+    if why.contains("Unable to connect") || why.contains("Could not resolve") { return "Could not connect to OAuth server. Please check the URLs and your network connection." }
+    "OAuth authentication failed: $why"
+}
+
+priv fn sign_in_plainly(p: SignInPlan, go_on: || -> bool) -> std.json.Value
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let deadline = now_ms() + LOGIN_MS
+    check_web(p.at.authorize, "OAuth authorization URL")?
+    if (try std.url.parse(p.at.token)) is .Err(_) { fail trouble("Invalid OAuth URLs. Please check:\n  Authorization URL: ${p.at.authorize}\n  Token URL: ${p.at.token}") }
+    let fixed_client = if p.client_id.is_empty() { url_param(p.at.authorize, "client_id") } else { p.client_id.clone() }
+    let place = callback_place(p)?
+    let (listener, port) = place.listen(p, fixed_client.is_empty())?
+    defer std.sys.Net.close_quiet(move listener)
+    let redirect_uri = if p.redirect_uri.is_empty() { "http://${place.host}:$port${place.path}" } else { p.redirect_uri.clone() }
+    let client = if fixed_client.is_empty() { registered(p, redirect_uri)? } else { Client { id: fixed_client, secret: p.client_secret.clone() } }
+    let state = std.enc.hex_str(random_bytes(16)?.view_of())
+    let verifier = std.enc.base64_str(random_bytes(32)?.view_of(), .UrlNoPad)
+    let resource = resource_for(p)?
+    let (page, scope) = login_page(p, client.id, redirect_uri, state, verifier, resource)
+    if client.id.is_empty() { assert_client_is_optional(page, client.refusal)? }
+    let o = omp.core.Obj.new()
+    o.text("url", page)
+    omp.core.Front.emit(.Other { kind: "open_url", data: omp.core.Obj.done(move o) })
+    tell("━━━ OAuth Authorization Required ━━━\nOpening your browser to authorize. If it did not open:\n$page")
+    tell("Waiting for you to finish in the browser…")
+    let code = wait_for_code(listener, place.path, state, deadline, go_on)?
+    tell("Finishing sign-in…")
+    trade(p, client, code, redirect_uri, verifier, resource, scope)?
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Fault } { std.sys.Random.bytes(n) ?? fail trouble("This machine gives no random numbers") }
+
+priv fn scheme_of(url: str) -> str { match (try url.split_once(":")) { .Ok(p) => std.text.ascii_lower_str(p.before), .Err(_) => "" } }
+
+priv fn check_web(url: str, what: str) fails { Fault } {
+    let scheme = scheme_of(url)
+    if scheme != "http" && scheme != "https" { fail trouble("$what must use http or https, not $scheme:") }
+}
+
+/// Where the browser brings its answer.
+priv struct CallbackPlace { host: str, port: u64, path: str }
+
+priv fn is_loopback(host: str) -> bool { host == "localhost" || host == "127.0.0.1" }
+
+priv fn callback_place(p: SignInPlan) -> CallbackPlace fails { Fault } {
+    let out = CallbackPlace { host: "localhost", port: p.callback_port ?? DEFAULT_PORT, path: "/callback" }
+    let uri = p.redirect_uri
+    if !uri.is_empty() {
+        if uri.trim() != uri { fail trouble("OAuth redirect URI must not include surrounding whitespace") }
+        let scheme = scheme_of(uri)
+        if scheme != "http" && scheme != "https" { fail trouble("OAuth redirect URI must use http or https") }
+        let u = std.url.parse(uri) ?? fail trouble("OAuth redirect URI must use http or https")
+        let uri_port = (u.port ?? if scheme == "https" { 443 } else { 80 }).to_u64()
+        let host = hostname_of(uri)
+        if is_loopback(host) {
+            out.host = host
+            if scheme == "https" {
+                if p.callback_port is .None { fail trouble("HTTPS loopback redirect URIs require oauth.callbackPort to point at the local HTTP callback listener behind your TLS terminator") }
+                if p.callback_port == .Some(uri_port) { fail trouble("HTTPS loopback redirect URIs cannot reuse the same local port; terminate TLS separately and forward to oauth.callbackPort") }
+            } else if p.callback_port is .None { out.port = uri_port }
+        }
+        out.path = path_of(uri)
+    }
+    let set = p.callback_path.trim()
+    if !set.is_empty() { out.path = if set.starts_with("/") { set.clone() } else { "/$set" } }
+    out
+}
+
+priv fn hostname_of(url: str) -> str {
+    let rest = match (try url.split_once("://")) { .Ok(p) => p.after.clone(), .Err(_) => "" }
+    std.text.ascii_lower_str(rest.split("/")[0].split(":")[0])
+}
+
+priv fn path_of(url: str) -> str {
+    let rest = match (try url.split_once("://")) { .Ok(p) => p.after.split("?")[0].clone(), .Err(_) => "" }
+    match (try rest.split_once("/")) { .Ok(p) => "/${p.after}", .Err(_) => "/" }
+}
+
+/// Listens on the wanted port; on any other one only when no provider knows the address yet.
+priv fn CallbackPlace.listen(c: CallbackPlace, p: SignInPlan, may_move: bool) -> (std.os.Fd, u64) needs { std.sys.Net, omp.core.Front } fails { Fault } {
+    let wanted = c.port
+    match move (try listen_at(wanted)) {
+        .Ok(fd) => return (move fd, wanted),
+        .Err(_) => {},
+    }
+    if !p.redirect_uri.is_empty() {
+        fail trouble("OAuth callback port $wanted is in use, but oauth.redirectUri (${p.redirect_uri}) requires this exact port. Free port $wanted (e.g. stop the process bound to it) and retry, or change oauth.redirectUri to point at an available port.")
+    }
+    if !may_move {
+        fail trouble("OAuth callback port $wanted is in use. The OAuth provider validates redirect URIs against its registered callback, so falling back to a random port would be rejected. Free port $wanted (e.g. stop the process bound to it) and retry, or set oauth.callbackPort/oauth.redirectUri to a port the provider has registered.")
+    }
+    let fd = match move (try listen_at(0)) { .Ok(fd) => move fd, .Err(e) => fail trouble("No port for the OAuth callback: ${e.kind.message()}") }
+    let port = (std.sys.Net.local_port(fd) ?? 0).to_u64()
+    tell("Preferred port $wanted unavailable, using port $port")
+    (move fd, port)
+}
+
+priv fn listen_at(port: u64) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(if port < 65_536 { port.to_u16() } else { 0 }), std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+/// Who omp is to the provider. `refusal` says why registering did not work.
+priv struct Client { id: str, secret: str, refusal: str = "" }
+
+/// Registers omp as a public client of its own.
+priv fn registered(p: SignInPlan, redirect_uri: str) -> Client needs { http.Client } fails { Fault } {
+    let endpoint = p.at.registration.clone()
+    if endpoint.is_empty() {
+        let base = if p.at.issuer.is_empty() { p.at.authorize } else { p.at.issuer }
+        for u in well_known_urls("/.well-known/oauth-authorization-server", base, !p.at.issuer.is_empty()) {
+            let .Ok(a) = try web_call(u, .None, TOKEN_MS) else { continue }
+            if a.is_ok() { endpoint = omp.core.text_or(a.json(), "registration_endpoint", "").trim().clone() }
+            if !endpoint.is_empty() { break }
+        }
+    }
+    if endpoint.is_empty() { return Client { id: "", secret: p.client_secret.clone() } }
+    let o = omp.core.Obj.new()
+    o.text("client_name", "Codex")
+    o.list("redirect_uris", omp.core.texts([redirect_uri.clone()]))
+    o.list("grant_types", omp.core.texts(["authorization_code", "refresh_token"]))
+    o.list("response_types", omp.core.texts(["code"]))
+    o.text("token_endpoint_auth_method", "none")
+    o.text("application_type", "native")
+    if !p.scopes.trim().is_empty() { o.text("scope", p.scopes.trim()) }
+    let refusal = ""
+    match (try web_call(endpoint, .Some(("application/json", omp.core.Obj.encode(move o))), TOKEN_MS)) {
+        .Ok(a) => {
+            if a.is_ok() {
+                let v = a.json()
+                let secret = omp.core.text_or(v, "client_secret", "")
+                return Client { id: omp.core.text_or(v, "client_id", "").trim().clone(), secret: if secret.trim().is_empty() { p.client_secret.clone() } else { secret } }
+            }
+            let detail = first_line(a.body)
+            refusal = "POST $endpoint → HTTP ${a.status}${if detail.is_empty() { "" } else { " — $detail" }}"
+            if a.status == 403 && std.text.ascii_lower_str(detail).contains("unapproved_client") { fail client_required(refusal) }
+        },
+        .Err(f) => refusal = "POST $endpoint → network error — ${first_line(f.message)}",
+    }
+    Client { id: "", secret: p.client_secret.clone(), refusal }
+}
+
+priv fn first_line(text: str) -> str {
+    let line = text.trim().split("\n")[0].trim().clone()
+    if line.len() > 200 { "${omp.core.clip(line, 200)}…" } else { line }
+}
+
+priv fn client_required(refusal: str) -> Fault {
+    trouble(if refusal.is_empty() { "OAuth provider requires client_id, and no dynamic-client-registration endpoint was advertised. $MANUAL_HINT" } else {
+        "OAuth provider requires client_id, and dynamic client registration was rejected ($refusal). The server likely restricts registration to pre-approved clients. $MANUAL_HINT"
+    })
+}
+
+/// Some providers work without a client id. The page itself tells when one is missing.
+priv fn assert_client_is_optional(page: str, refusal: str) needs { http.Client } fails { Fault } {
+    let .Ok(a) = try web_call(page, .None, TOKEN_MS) else { return }
+    let text = std.text.ascii_lower_str(a.body)
+    let is_named = text.contains("client_id") || text.contains("client-id") || text.contains("clientid")
+    if a.status >= 400 && is_named && (text.contains("required") || text.contains("missing") || text.contains("invalid")) { fail client_required(refusal) }
+}
+
+/// What the token will be for; empty sends nothing.
+priv fn resource_for(p: SignInPlan) -> str fails { Fault } {
+    let in_page = url_param(p.at.authorize, "resource").trim().clone()
+    let wanted = if p.resource.is_empty() { in_page.clone() } else { p.resource.clone() }
+    check_resource(wanted)?
+    if !p.is_guess { return wanted }
+    if !in_page.is_empty() { return in_page }
+    if is_same_origin(wanted, p.at.authorize) { "" } else { wanted }
+}
+
+priv fn check_resource(uri: str) fails { Fault } {
+    if uri.is_empty() { return }
+    if uri.trim() != uri { fail trouble("OAuth resource URI must not include surrounding whitespace") }
+    let scheme = scheme_of(uri)
+    if scheme != "http" && scheme != "https" { fail trouble("OAuth resource URI must use http or https") }
+    if uri.contains("#") { fail trouble("OAuth resource URI must not include a fragment") }
+}
+
+/// The address to open and the scopes it asks for. What the provider's own address sets already stays.
+priv fn login_page(p: SignInPlan, client: str, redirect_uri: str, state: str, verifier: str, resource: str) -> (str, str) {
+    let (base, query) = match (try p.at.authorize.split("#")[0].split_once("?")) { .Ok(x) => (x.before.clone(), x.after.clone()), .Err(_) => (p.at.authorize.split("#")[0].clone(), "") }
+    let fields: Vec<(str, str)> = []
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let key = match (try part.split_once("=")) { .Ok(x) => x.before.clone(), .Err(_) => part.clone() }
+        fields.push((key.clone(), std.url.query_param(part, key) ?? ""))
+    }
+    if lacks(fields, "response_type") { set_pair(mut fields, "response_type", "code") }
+    if !client.is_empty() { set_pair(mut fields, "client_id", client) }
+    if lacks(fields, "scope") && !p.scopes.is_empty() { set_pair(mut fields, "scope", p.scopes) }
+    let scope = (value_of(fields, "scope") ?? "").trim().clone()
+    let prompt = p.prompt ?? if scope.split(" ").contains("offline_access") { "consent" } else { "" }
+    if lacks(fields, "prompt") && !prompt.is_empty() { set_pair(mut fields, "prompt", prompt) }
+    let host = hostname_of(p.at.authorize)
+    if lacks(fields, "access_type") && (host == "accounts.google.com" || host.ends_with(".accounts.google.com")) { set_pair(mut fields, "access_type", "offline") }
+    if !resource.is_empty() { set_pair(mut fields, "resource", resource) }
+    set_pair(mut fields, "redirect_uri", redirect_uri)
+    set_pair(mut fields, "state", state)
+    set_pair(mut fields, "code_challenge", std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad))
+    set_pair(mut fields, "code_challenge_method", "S256")
+    ("$base?${web_form(fields)}", scope)
+}
+
+priv fn lacks(fields: Vec<(str, str)>, key: str) -> bool { (value_of(fields, key) ?? "").is_empty() }
+
+pub fn web_form(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for f in fields {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, f.0)
+        out.push("=")
+        std.url.encode_form(mut out, f.1)
+    }
+    out
+}
+
+/// What the browser or the user brought back.
+priv struct Answered { code: str = "", state: str = "", error: str = "", detail: str = "" }
+
+/// Reads a whole address, its query, or a bare code with an optional `#state`.
+priv fn Answered.of(text: str) -> Answered {
+    let t = text.trim()
+    let query = match (try t.split_once("?")) { .Ok(p) => p.after.split("#")[0].clone(), .Err(_) => t.clone() }
+    if !query.contains("code=") && !query.contains("error=") {
+        if t.contains("://") || t.starts_with("/") { return Answered {} }
+        let parts = t.split("#")
+        return Answered { code: parts[0].clone(), state: if parts.len() > 1 { parts[1].clone() } else { "" } }
+    }
+    Answered {
+        code: std.url.query_param(query, "code") ?? "", state: std.url.query_param(query, "state") ?? ""
+        error: std.url.query_param(query, "error") ?? "", detail: std.url.query_param(query, "error_description") ?? ""
+    }
+}
+
+/// The code of this login, from the browser or pasted by the user when the browser runs on another machine.
+priv fn wait_for_code(listener: std.os.Fd, path: str, state: str, deadline: u64, go_on: || -> bool) -> str
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let pasted = std.sync.Channel.unbounded<str>()
+    let found = scope {
+        let reader = fork { read_pasted(state, pasted) }
+        let out: Option<Result<str, Fault>> = .None
+        while out is .None {
+            if !go_on() { out = .Some(.Err(Fault { failure: .Aborted, message: "OAuth flow cancelled" })); break }
+            if now_ms() >= deadline { out = .Some(.Err(trouble("OAuth flow timed out after 5 minutes"))); break }
+            if pasted.try_recv() is .Ok(code) { out = .Some(.Ok(code)); break }
+            match move (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(fd) => {
+                    out = answer_browser(fd, path, state)
+                    std.sys.Net.close_quiet(move fd)
+                },
+                .Err(_) => if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { out = .Some(.Err(aborted())) },
+            }
+        }
+        std.tasks.Task.cancel(move reader)
+        out
+    }
+    std.sync.Channel.release(move pasted)
+    (found ?? .Err(aborted()))?
+}
+
+priv fn read_pasted(state: str, out: std.sync.Channel<str>) needs { omp.core.Front } {
+    loop {
+        let .Some(line) = omp.core.Front.input("Paste the redirect URL or code if the browser cannot reach this machine", "http://localhost/callback?code=…") else { return }
+        let a = Answered.of(line)
+        if a.code.is_empty() || (!a.state.is_empty() && a.state != state) { continue }
+        let _ = out.send(a.code.clone())
+        return
+    }
+}
+
+/// Reads one request of the browser and shows it how the login went. Only an answer with this login's state counts.
+priv fn answer_browser(fd: std.os.Fd, path: str, state: str) -> Option<Result<str, Fault>> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let got = std.bytes.Bytes.new()
+    let until = now_ms() + 1_000
+    while !(got.to_str() ?? "").contains("\r\n") && got.len() < 16_384 && now_ms() < until {
+        if (std.sys.Net.readable(fd) ?? 0) == 0 {
+            if (try std.tasks.sleep(std.time.millis(5))) is .Err(_) { return .None }
+            continue
+        }
+        if ((try std.sys.Net.recv_upto(fd, mut got, 4_096)).ok() ?? 0) == 0 { break }
+    }
+    let line = (got.to_str() ?? "").split("\r\n")[0].split(" ")
+    if line.len() < 2 { return .None }
+    if line[1].split("?")[0] != path {
+        reply(fd, "404 Not Found", "text/plain", "Not Found")
+        return .None
+    }
+    let a = Answered.of(line[1])
+    let is_ours = a.state == state
+    let detail = if a.detail.is_empty() { a.error.clone() } else { a.detail.clone() }
+    let shown = omp.core.Obj.new()
+    let outcome: Option<Result<str, Fault>> = .None
+    let status = "500 Internal Server Error"
+    if !a.error.is_empty() {
+        let is_declined = is_ours && a.error == "access_denied"
+        if is_declined { status = "200 OK" }
+        shown.flag("ok", false)
+        if is_declined { shown.flag("canceled", true) }
+        shown.text("error", if is_declined { "Sign-in canceled. You can close this window." } else { "Authorization failed: $detail" })
+        if is_ours { outcome = .Some(.Err(trouble("Authorization failed: $detail"))) }
+    } else if a.code.is_empty() || !is_ours {
+        shown.flag("ok", false)
+        shown.text("error", if a.code.is_empty() { "Missing authorization code" } else { "State mismatch - possible CSRF attack" })
+    } else {
+        status = "200 OK"
+        shown.flag("ok", true)
+        shown.text("code", a.code)
+        shown.text("state", a.state)
+        outcome = .Some(.Ok(a.code.clone()))
+    }
+    reply(fd, status, "text/html", OAUTH_PAGE.replace("__OAUTH_STATE__", omp.core.Obj.encode(move shown).replace("<", "\\u003c")))
+    outcome
+}
+
+priv fn reply(fd: std.os.Fd, status: str, kind: str, body: str) needs { std.sys.Net } {
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body").view_of()) ?? ()
+}
+
+/// Trades the code for tokens.
+priv fn trade(p: SignInPlan, client: Client, code: str, redirect_uri: str, verifier: str, resource: str, scope: str) -> std.json.Value needs { http.Client, std.sys.Clock } fails { Fault } {
+    let fields: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", redirect_uri.clone())]
+    if !client.id.is_empty() { fields.push(("client_id", client.id.clone())) }
+    fields.push(("code_verifier", verifier.clone()))
+    if !resource.is_empty() { fields.push(("resource", resource.clone())) }
+    if !client.secret.is_empty() { fields.push(("client_secret", client.secret.clone())) }
+    let a = web_call(p.at.token, .Some(("application/x-www-form-urlencoded", web_form(fields))), TOKEN_MS)?
+    if !a.is_ok() { fail trouble("Token exchange failed: ${a.status} ${a.body}") }
+    let v = a.json()
+    let access = omp.core.text_or(v, "access_token", "")
+    if access.is_empty() {
+        let why = omp.core.text_or(v, "error_description", omp.core.text_or(v, "error", ""))
+        fail trouble("Token exchange returned no access token${if why.is_empty() { "" } else { ": $why" }}")
+    }
+    let granted = omp.core.text_or(v, "scope", "").trim().clone()
+    let o = omp.core.Obj.new()
+    o.text("access", access)
+    o.text("refresh", omp.core.text_or(v, "refresh_token", ""))
+    o.put("expires", std.json.Value.from_i64(wall_ms() + lifetime_ms(v)))
+    o.text("tokenUrl", p.at.token)
+    let scope_kept = if granted.is_empty() { scope.clone() } else { granted }
+    for (k, x) in [("clientId", client.id.clone()), ("clientSecret", client.secret.clone()), ("resource", resource.clone()), ("authorizationUrl", p.at.authorize.clone()), ("scope", scope_kept)] { if !x.is_empty() { o.text(k, x) } }
+    o.flag("expiresInferred", omp.core.at(v, "expires_in") is .None)
+    omp.core.Obj.done(move o)
+}
+
+pub fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// How long the provider says a token lives; an hour when it does not.
+pub fn lifetime_ms(v: std.json.Value) -> i64 { match (omp.core.at(v, "expires_in") ?? .Null).as_f64() { .Some(s) if s >= 0.0 && s < 1.0e12 => (s * 1000.0).to_i64(), _ => 3_600_000 } }
+
+test "the page to open carries what the provider needs and keeps what its address sets" {
+    let p = SignInPlan { at: Endpoints { authorize: "https://accounts.google.com/auth?client_id=own&x=1", token: "https://t" }, scopes: "a offline_access" }
+    let (page, scope) = login_page(p, "own", "http://localhost:3000/callback", "st", "v", "https://r/mcp")
+    assert scope == "a offline_access" && page.starts_with("https://accounts.google.com/auth?client_id=own&x=1&response_type=code&scope=a+offline_access&prompt=consent&access_type=offline&resource=https%3A%2F%2Fr%2Fmcp&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&state=st&code_challenge=")
+    assert page.ends_with("&code_challenge_method=S256")
+    p.prompt = .Some("")
+    assert !login_page(p, "own", "u", "st", "v", "").0.contains("prompt=")
+}
+
+test "callback places and resources are checked as upstream does" {
+    let p = SignInPlan { at: Endpoints { authorize: "https://a/x", token: "https://t" } }
+    assert (try callback_place(p)) is .Ok(c) && c.host == "localhost" && c.port == 3_000 && c.path == "/callback"
+    p.redirect_uri = "http://127.0.0.1:81/back"
+    assert (try callback_place(p)) is .Ok(c) && c.host == "127.0.0.1" && c.port == 81 && c.path == "/back"
+    p.redirect_uri = "https://localhost:81/back"
+    assert (try callback_place(p)) is .Err(f) && f.message.starts_with("HTTPS loopback redirect URIs require oauth.callbackPort")
+    p.callback_port = .Some(81)
+    assert (try callback_place(p)) is .Err(f) && f.message.starts_with("HTTPS loopback redirect URIs cannot reuse")
+    p.resource = "https://a/mcp"
+    assert (try resource_for(p)).ok() == .Some("https://a/mcp")
+    p.is_guess = true
+    assert (try resource_for(p)).ok() == .Some("")
+    p.resource = "https://b/mcp#x"
+    assert (try resource_for(p)) is .Err(f) && f.message == "OAuth resource URI must not include a fragment"
+    assert (try check_web("javascript:alert(1)", "OAuth authorization URL")) is .Err(f) && f.message == "OAuth authorization URL must use http or https, not javascript:"
+}
+
+test "failures are told in plain words" {
+    for (why, want) in [
+        ("request timed out", "OAuth flow timed out. Please try again."), ("Token exchange failed: 403 no", "OAuth authorization failed. Please check your client credentials.")
+        ("Token exchange failed: 400 invalid_grant", "OAuth authorization code is invalid or expired. Please try again."), ("odd", "OAuth authentication failed: odd")
+    ] { assert friendly(why) == want }
+    assert Answered.of("abc#st").code == "abc" && Answered.of("abc#st").state == "st" && Answered.of("http://localhost/callback?code=x%20y&state=s").code == "x y" && Answered.of("http://localhost/").code == ""
+}

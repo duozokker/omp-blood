@@ -1,0 +1,237 @@
+/// The session's side: what was painted, and the task that carries it to `omp stream` or into a file.
+namespace omp.stream
+
+/// Changes are gathered for so long before they go out.
+priv const FLUSH_NS: u64 = 50_000_000
+
+pub struct Feed {
+    priv gate: std.sync.Shared<std.sync.Mutex<Gate>>
+}
+
+priv struct Gate { encoder: Encoder, over: bool = false }
+
+pub fn Feed.new(cols: u64, rows: u64, redactor: Redactor) -> Feed { Feed { gate: std.sync.Shared.new_mutex<Gate>(Gate { encoder: Encoder.new(cols, rows, redactor) }) } }
+
+pub fn Feed.release(move f: Feed) {
+    let Feed { gate } = move f
+    std.sync.Shared.release_mutex(move gate)
+}
+
+/// A frame of the terminal, from the task that draws. Begin with the screen as it is.
+pub fn Feed.paint(f: Feed, p: Paint) { std.sync.Shared.with_mutex(f.gate) { mut g => if !g.over { g.encoder.paint(p) } } }
+
+/// The secrets changed: everything on the screen goes out again.
+pub fn Feed.use_redactor(f: Feed, r: Redactor) { std.sync.Shared.with_mutex(f.gate) { mut g => g.encoder.use_redactor(r) } }
+
+/// Ends `publish` or `record` once the last frame is out.
+pub fn Feed.stop(f: Feed) { std.sync.Shared.with_mutex(f.gate) { mut g => g.over = true } }
+
+priv fn Feed.drain(f: Feed) -> (Vec<Change>, bool) { std.sync.Shared.with_mutex(f.gate) { mut g => (g.encoder.drain(), g.over) } }
+
+/// Where `omp stream` listens for the sessions of a folder. `key` is `omp.session.bun_hash_hex` of the folder's real path.
+pub fn stream_endpoint(key: str) -> str needs { std.sys.Env } {
+    omp.collab.endpoint(std.path.join(std.path.join(std.path.join(std.path.join(omp.core.base_root(), "run"), "daemon"), "streams"), key), "stream")
+}
+
+pub enum Watched {
+    /// How many watch; the session shows `● LIVE <viewers>`.
+    Viewers { count: u64 },
+    Chat { name: str, text: str, at_ms: i64, is_host: bool },
+    /// The stream is over or the session has left it.
+    Over,
+}
+
+priv const CALL_NS: u64 = 500_000_000
+/// So long the streamer may stand still before the session leaves it.
+priv const SEND_NS: u64 = 10_000_000_000
+
+/// A place in a running `omp stream`.
+pub struct Attached { priv peer: omp.collab.LocalPeer }
+
+/// Joins `omp stream` at `endpoint`. Nothing when none runs there, or one that speaks another version.
+pub fn attach(endpoint: str, session: str, title: str, cols: u64, rows: u64) -> Option<Attached> needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let .Ok(peer) = move (try omp.collab.call_local(endpoint)) else { return .None }
+    let o = omp.core.Obj.new()
+    o.text("t", "hello")
+    o.uint("proto", LOCAL_PROTO)
+    o.text("sessionId", session)
+    o.text("title", title)
+    o.uint("cols", cols)
+    o.uint("rows", rows)
+    let until = std.sys.Clock.now() + CALL_NS
+    let sent = try peer.send(omp.core.Obj.encode(move o), until)
+    let answer: Option<str> = if sent is .Ok(_) { peer.line(MOST_LINE, until) ?? .None } else { .None }
+    let welcome = (try std.json.Value.parse(answer ?? "")).ok() ?? .Null
+    if omp.core.text_or(welcome, "t", "") == "welcome" && omp.core.uint_at(welcome, "proto") == .Some(LOCAL_PROTO) { return .Some(Attached { peer: move peer }) }
+    omp.collab.LocalPeer.close(move peer)
+    .None
+}
+
+/// Sends what is painted until the feed stops or the stream ends.
+pub fn Attached.publish(move a: Attached, f: Feed, tell: Watched -> () from { tell }) needs { std.sys.Net, std.sys.Clock } {
+    let Attached { peer } = move a
+    defer omp.collab.LocalPeer.close(move peer)
+    tell(.Viewers { count: 0 })
+    let due = std.sys.Clock.now()
+    loop {
+        let got = peer.take(MOST_LINE)
+        match got {
+            .Line { text } => {
+                let v = (try std.json.Value.parse(text)).ok() ?? .Null
+                let m = omp.core.at(v, "msg") ?? .Null
+                match omp.core.text_or(v, "t", "") {
+                    "viewers" => tell(.Viewers { count: omp.core.uint_at(v, "n") ?? 0 }),
+                    "chat" => tell(.Chat { name: omp.core.text_or(m, "name", ""), text: omp.core.text_or(m, "text", ""), at_ms: (omp.core.at(m, "ts") ?? .Null).as_i64() ?? 0, is_host: omp.core.flag_at(m, "host") == .Some(true) }),
+                    "bye" => break,
+                    _ => {},
+                }
+                continue
+            },
+            .Gone { .. } => break,
+            .Nothing => {},
+        }
+        let now = std.sys.Clock.now()
+        if now < due {
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        due = now + FLUSH_NS
+        let (changes, over) = f.drain()
+        let lost = false
+        for c in changes { if !lost && (try peer.send(c.to_json().encode(), now + SEND_NS)) is .Err(_) { lost = true } }
+        if over || lost { break }
+    }
+    tell(.Over)
+}
+
+// Recordings.
+
+pub const RECORDING_END: str = ".ompcast"
+priv const RECORDING_VERSION: u64 = 1
+
+/// The folder that `/record` writes to.
+pub fn recordings_dir() -> str needs { std.sys.Env } {
+    let dir = "/tmp"
+    for name in ["TEMP", "TMP", "TMPDIR"] { if std.sys.Env.var(name) is .Some(d) { if !d.is_empty() { dir = d.clone() } } }
+    std.path.join(if dir.len() > 1 && dir.ends_with("/") { dir[0..dir.len() - 1].clone() } else { dir }, "omp-recordings")
+}
+
+/// The file of a new recording; names sort by time.
+pub fn new_recording(session: str) -> str needs { std.sys.Env, std.sys.Clock } {
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1_000_000_000 * 1_000_000_000 })
+    std.path.join(recordings_dir(), "${stamp.replace("Z", "").replace(":", "-")}-${omp.util.utf16_prefix(session, 8)}$RECORDING_END")
+}
+
+/// The recording that was written to last.
+pub fn latest_recording() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let best: Option<(i64, str)> = .None
+    for e in std.sys.Fs.list(recordings_dir()) ?? [] {
+        if !e.name.ends_with(RECORDING_END) { continue }
+        let path = std.path.join(recordings_dir(), e.name)
+        let .Ok(s) = try std.sys.Fs.stat(path) else { continue }
+        if best is .Some((at, _)) { if at >= s.modified.ns { continue } }
+        best = .Some((s.modified.ns, path))
+    }
+    match best { .Some((_, path)) => .Some(path.clone()), .None => .None }
+}
+
+priv fn iso_now() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ns / 1_000_000_000 * 1_000_000_000 })
+    let ms = "${ns / 1_000_000 % 1000 + 1000}"
+    "${whole.replace("Z", "")}.${ms[1..4]}Z"
+}
+
+/// Writes what is painted to `path` until the feed stops.
+pub fn record(f: Feed, path: str, title: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let (cols, rows) = std.sync.Shared.with_mutex(f.gate) { mut g => g.encoder.size }
+    let o = omp.core.Obj.new()
+    o.uint("ompcast", RECORDING_VERSION)
+    o.uint("cols", cols)
+    o.uint("rows", rows)
+    o.text("title", title)
+    o.text("createdAt", iso_now())
+    let out = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move out)
+    std.sys.Fs.write_all(out, std.bytes.of_str("${omp.core.Obj.encode(move o)}\n").view_of())?
+    let start = std.sys.Clock.now()
+    loop {
+        let (changes, over) = f.drain()
+        let at = (std.sys.Clock.now() - start) / 1_000_000
+        let text = ""
+        for c in changes { text.push("[$at,${c.to_json().encode()}]\n") }
+        if !text.is_empty() { std.sys.Fs.write_all(out, std.bytes.of_str(text).view_of())? }
+        if over { return }
+        std.sys.Clock.sleep(std.time.millis((FLUSH_NS / 1_000_000).to_i64()))
+    }
+}
+
+/// A recording as it was read.
+pub struct Recording {
+    /// The first line as it is, with fields this version does not know.
+    pub header: std.json.Value
+    pub cols: u64
+    pub rows: u64
+    /// Milliseconds since the start, and the change.
+    pub changes: Vec<(u64, Change)>
+}
+
+/// Reads a recording. A last line that was cut off is left out.
+pub fn read_recording(text: str) -> Recording fails { StreamError } {
+    let lines = text.split("\n")
+    let header = (try std.json.Value.parse(lines[0])).ok() ?? .Null
+    let version = omp.core.at(header, "ompcast") ?? .Null
+    let (cols, rows) = (omp.core.uint_at(header, "cols"), omp.core.uint_at(header, "rows"))
+    if !version.is_number() || cols is .None || rows is .None || omp.core.text_at(header, "title") is .None || omp.core.text_at(header, "createdAt") is .None {
+        fail StreamError { message: "not an omp recording (missing ompcast header)" }
+    }
+    if version.as_i64() != .Some(RECORDING_VERSION.to_i64()) { fail StreamError { message: "unsupported recording version ${version.encode()}" } }
+    let changes: Vec<(u64, Change)> = []
+    for i in 1..lines.len() {
+        if lines[i].trim().is_empty() { continue }
+        let .Ok(v) = try std.json.Value.parse(lines[i]) else {
+            if i + 1 == lines.len() { break }
+            fail StreamError { message: "malformed recording: Failed to parse JSONL" }
+        }
+        let change = change_in(v) ?? fail StreamError { message: "malformed recording event on line ${i + 1}" }
+        changes.push(change)
+    }
+    Recording { header, cols: cols ?? 0, rows: rows ?? 0, changes }
+}
+
+priv fn change_in(v: std.json.Value) -> Option<(u64, Change)> {
+    let .List(pair) = v else { return .None }
+    if pair.len() != 2 { return .None }
+    let at = pair.get(0).as_i64()?
+    let word = Word.read(pair.get(1))?
+    let .Screen { change } = word else { return .None }
+    if at < 0 { return .None }
+    .Some((at.to_u64(), change.clone()))
+}
+
+// Clips.
+
+pub const MOST_DESCRIPTION: u64 = 5000
+
+/// Publishes a recording and answers the address of its page.
+pub fn upload_clip(server: str, token: str, recording: str, title: Option<str>, description: Option<str>) -> str needs { http.Client } fails { StreamError } {
+    let url = std.url.parse(server) catch { _ => fail StreamError { message: "clip server URL must use http or https: $server" } }
+    if url.scheme != "https" && url.scheme != "http" { fail StreamError { message: "clip server URL must use http or https: $server" } }
+    let r = read_recording(recording)?
+    let o = omp.core.Obj.new()
+    omp.core.each_field(r.header, { k, v => o.put(k, v.clone()) })
+    if title is .Some(t) { o.text("title", t) }
+    if description is .Some(t) { o.text("description", t) }
+    let rest = (try recording.find("\n")).ok() ?? recording.len()
+    let body = "${omp.core.Obj.encode(move o)}${recording[rest..]}"
+    let base = server.trim().split("#")[0].split("?")[0].clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let request = http.ClientRequest.post("$base/api/clips").with_bytes_body(std.compress.gzip.compress(std.bytes.of_str(body).view_of()))
+    for (name, value) in [("Authorization", "Bearer $token"), ("Content-Type", "application/x-ndjson"), ("Content-Encoding", "gzip")] { request = request.with_header(name, value) ?? fail StreamError { message: "clip upload failed: bad header" } }
+    let .Ok(a) = move (try http.Client.execute(request)) else { fail StreamError { message: "clip upload failed: no connection" } }
+    let said = (try std.json.Value.parse(a.text() ?? "")).ok() ?? .Null
+    if a.status / 100 != 2 { fail StreamError { message: "clip upload failed (${a.status}): ${omp.core.text_or(said, "error", "")}" } }
+    if omp.core.text_at(said, "id") is .None { fail StreamError { message: "clip upload failed: unexpected server response" } }
+    omp.core.text_at(said, "url") ?? fail StreamError { message: "clip upload failed: unexpected server response" }
+}
