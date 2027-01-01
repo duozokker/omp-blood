@@ -1,0 +1,870 @@
+/// Tool calls and results of Claude Code, Codex and Antigravity as omp's own. Each of them names tools and arguments its
+/// own way and wraps results in its own envelope; an imported session gets the omp tool that does the same, with omp's
+/// arguments, result text and details, so it draws like a native one and the model goes on with tools it has. A tool omp
+/// has nothing for keeps its foreign name, arguments and result.
+namespace omp.session
+
+@derive(Copy, Eq)
+pub enum Source { Claude, Codex, Agy }
+
+/// How the result of a translated call becomes omp's.
+enum Reading {
+    /// The foreign result as it is.
+    AsIs
+    /// Output of a command and how it ended; the seconds it was allowed.
+    Shell(Option<u64>)
+    /// Numbered lines of a file.
+    Lines
+    /// Claude's structured patch of a file.
+    Patched(str)
+    /// One replacement in a file: where it landed is said in the result.
+    Replaced(str, Replacement)
+    /// Codex's `apply_patch`.
+    Patch
+    /// Codex's code mode, a script.
+    Script(str)
+    Plan(Vec<PlanItem>)
+}
+
+struct Native {
+    name: str
+    args: std.json.Value
+    /// Why the call ran, in the source's words.
+    intent: str = ""
+    /// omp's tool goes by the foreign wire name too.
+    keeps_wire: bool = false
+    reading: Reading = .AsIs
+}
+
+struct Replacement {
+    old: str
+    new: str
+    all: Option<bool> = .None
+}
+
+struct PlanItem {
+    text: str
+    status: str
+}
+
+/// What a foreign tool answered. `extra` is what the source keeps beside it: Claude's `toolUseResult`, the changes of a
+/// Codex patch.
+struct Answer {
+    parts: Vec<str>
+    /// The parts, one per line.
+    text: str
+    images: Vec<std.json.Value>
+    is_error: bool
+    extra: std.json.Value
+}
+
+/// What replaces the foreign result; the rest of it stays.
+struct Better {
+    content: Option<Vec<std.json.Value>> = .None
+    details: Option<std.json.Value> = .None
+    is_error: Option<bool> = .None
+}
+
+/// Serves one transcript: a result is read by the call it answers.
+pub struct Translator {
+    source: Source
+    calls: Map<str, Native> = Map.new()
+    /// Calls without a counterpart, by id.
+    names: Map<str, str> = Map.new()
+}
+
+pub fn translator(source: Source) -> Translator { Translator { source } }
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    for i in 0..fields.len() {
+        let (k, v) = fields[i].clone()
+        o.put(k, v)
+    }
+    omp.core.Obj.done(move o)
+}
+
+pub fn text_block(text: str) -> std.json.Value { object([("type", .Str("text")), ("text", .Str(text.clone()))]) }
+
+/// The items of a list; nothing for anything else.
+pub fn values_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+/// The fields of an object.
+pub fn fields_of(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    omp.core.each_field(v, { k, x => out.push((k.clone(), x.clone())) })
+    out
+}
+
+/// A field that is a text with something in it.
+pub fn filled_at(v: std.json.Value, key: str) -> Option<str> {
+    match omp.core.text_at(v, key) { .Some(s) => some_unless_empty(s), .None => .None }
+}
+
+priv fn count_arg(args: std.json.Value, key: str) -> Option<u64> {
+    let .Some(n) = number_at(args, key) else { return .None }
+    if n > 0.0 && std.f64.round(n) == n { .Some(n.to_u64()) } else { .None }
+}
+
+priv fn texts_in(args: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in omp.core.items_at(args, key) { if v.as_str() is .Some(s) { if !s.is_empty() { out.push(s.clone()) } } }
+    out
+}
+
+priv fn call(name: str, fields: Vec<(str, std.json.Value)>) -> Native { Native { name: name.clone(), args: object(fields) } }
+
+// ─── commands ───
+
+priv fn bash(command: str, cwd: Option<str>, timeout_ms: Option<u64>, intent: Option<str>) -> Native {
+    let fields: Vec<(str, std.json.Value)> = [("command", .Str(command.clone()))]
+    if cwd is .Some(d) { fields.push(("cwd", .Str(d.clone()))) }
+    let timeout: Option<u64> = match timeout_ms { .Some(ms) => .Some((ms + 999) / 1000), .None => .None }
+    if timeout is .Some(s) { fields.push(("timeout", std.json.Value.from_u64(s))) }
+    let n = call("bash", fields)
+    n.intent = intent.clone() ?? ""
+    n.reading = .Shell(timeout)
+    n
+}
+
+priv fn is_plain_arg(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "_@%+=:,./-".contains(s[i..i + 1])
+        if c >= 0x80 || !ok { return false }
+    }
+    true
+}
+
+/// A command given as a script or as words, `["bash", "-lc", script]` unwrapped.
+priv fn shell_command(v: Option<std.json.Value>) -> Option<str> {
+    let .Some(command) = v else { return .None }
+    if command.as_str() is .Some(s) { return some_unless_empty(s) }
+    let words: Vec<str> = []
+    for v in values_of(command) {
+        let .Some(w) = v.as_str() else { return .None }
+        words.push(w.clone())
+    }
+    if words.is_empty() { return .None }
+    if words.len() == 3 && (words[1] == "-c" || words[1] == "-lc") {
+        let program = std.path.file_name(words[0]) ?? ""
+        if ["bash", "zsh", "sh", "dash", "ksh", "fish"].any({ s => s == program }) { return some_unless_empty(words[2]) }
+    }
+    .Some(std.text.join(words.map({ w => if is_plain_arg(w) { w.clone() } else { "'${w.replace("'", "'\\''")}'" } }), " "))
+}
+
+/// What a command printed and how it ended.
+struct Ended {
+    output: str
+    /// Nothing while it still runs, or when the source does not say.
+    code: Option<i64> = .None
+    wall_ms: Option<f64> = .None
+}
+
+priv fn whole(text: str) -> Option<i64> { (try std.num.parse_i64(text)).ok() }
+
+/// `Exit code N` over the output of a failed command; a success is the bare output.
+priv fn claude_ended(a: Answer) -> Option<Ended> {
+    if a.text.starts_with("Exit code ") {
+        let (line, rest) = first_row(a.text)
+        if whole(line[10..line.len()]) is .Some(n) { return .Some(Ended { output: rest, code: .Some(n) }) }
+    }
+    if a.is_error { return .None }
+    let runs = omp.core.at(a.extra, "backgroundTaskId") is .Some(_)
+    .Some(Ended { output: a.text.clone(), code: if runs { .None } else { .Some(0) } })
+}
+
+/// The first line and what follows its line break.
+priv fn first_row(text: str) -> (str, str) {
+    match (try text.find("\n")) {
+        .Ok(at) => (text[0..at].clone(), text[at + 1..text.len()].clone()),
+        .Err(_) => (text.clone(), ""),
+    }
+}
+
+/// Codex puts a header before the output, closed by an `Output:` line; older releases sent JSON.
+priv fn codex_ended(text: str) -> Option<Ended> {
+    if text.starts_with("{") {
+        let .Ok(v) = try std.json.Value.parse(text) else { return .None }
+        let .Some(output) = omp.core.text_at(v, "output") else { return .None }
+        let meta = omp.core.at(v, "metadata") ?? .Null
+        let code: Option<i64> = match number_at(meta, "exit_code") { .Some(n) => .Some(n.to_i64()), .None => .None }
+        let wall: Option<f64> = match number_at(meta, "duration_seconds") { .Some(n) => .Some(n * 1000.0), .None => .None }
+        return .Some(Ended { output, code, wall_ms: wall })
+    }
+    let out = Ended { output: "" }
+    let rest = text.clone()
+    while !rest.starts_with("Output:") {
+        if !rest.contains("\n") { return .None }
+        let (line, more) = first_row(rest)
+        rest = more
+        if line.starts_with("Exit code: ") && whole(line[11..line.len()]) is .Some(n) {
+            out.code = .Some(n)
+        } else if line.starts_with("Process exited with code ") && whole(line[25..line.len()]) is .Some(n) {
+            out.code = .Some(n)
+        } else if line.starts_with("Wall time: ") && line.ends_with(" seconds") {
+            out.wall_ms = .Some(((try std.num.parse_f64(line[11..line.len() - 8])).ok() ?? 0.0) * 1000.0)
+        } else if !["Chunk ID", "Original token count", "Total output lines", "Process running with session ID"].any({ h => line.starts_with(h) }) {
+            return .None
+        }
+    }
+    out.output = rest[7..rest.len()].clone()
+    if out.output.starts_with("\n") { out.output = out.output[1..out.output.len()].clone() } else if !out.output.is_empty() { return .None }
+    .Some(out)
+}
+
+priv const AGY_CUT: str = "\n\nHere is a preview with the middle of the output truncated:\n"
+
+/// Antigravity: `Command exited with code N.`, before it a notice where the full output went if it was cut.
+priv fn agy_ended(text: str) -> Option<Ended> {
+    let notice = ""
+    if text.starts_with("The tool's output was truncated") {
+        let (line, _) = first_row(text)
+        if text[line.len()..text.len()].starts_with(AGY_CUT) { notice = "$line$AGY_CUT" }
+    }
+    let rest = text[notice.len()..text.len()].clone()
+    if !rest.starts_with("Command exited with code ") { return .None }
+    let .Ok(dot) = try rest.find(".") else { return .None }
+    let .Some(n) = whole(rest[25..dot]) else { return .None }
+    let body = rest[dot + 1..rest.len()].clone()
+    for head in ["\n\nCommand output:\n", "\n\nNo output from the command."] {
+        if body.starts_with(head) {
+            body = body[head.len()..body.len()].clone()
+            break
+        }
+    }
+    .Some(Ended { output: "$notice$body", code: .Some(n) })
+}
+
+priv fn read_shell(source: Source, a: Answer, timeout: Option<u64>) -> Option<Better> {
+    let ended = match source { .Claude => claude_ended(a), .Codex => codex_ended(a.text), .Agy => agy_ended(a.text) }
+    let .Some(e) = ended else { return .None }
+    let failed = (e.code ?? 0) != 0
+    let output = e.output.replace("\r\n", "\n")
+    if output.is_empty() { output = if e.code == .Some(0) { "(no output, exit code 0)" } else { "(no output)" } }
+    let details: Vec<(str, std.json.Value)> = []
+    if failed {
+        output = "$output\n\n[exit code ${e.code ?? 0}]"
+        details.push(("exitCode", std.json.Value.from_i64(e.code ?? 0)))
+    }
+    if e.wall_ms is .Some(ms) { details.push(("wallTimeMs", js_number(ms))) }
+    if timeout is .Some(s) { details.push(("timeoutSeconds", std.json.Value.from_u64(s))) }
+    .Some(Better { content: .Some(with_images(output, a)), details: .Some(object(details)), is_error: .Some(a.is_error || failed) })
+}
+
+priv fn with_images(text: str, a: Answer) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = [text_block(text)]
+    for i in a.images { out.push(i.clone()) }
+    out
+}
+
+// ─── files ───
+
+/// The path with `:start-end` or `:start-`.
+priv fn read_target(file: str, start: Option<u64>, end: Option<u64>) -> str {
+    if end is .Some(e) { return "$file:${start ?? 1}-$e" }
+    if (start ?? 1) == 1 { file.clone() } else { "$file:${start ?? 1}-" }
+}
+
+priv fn read(target: str, has_lines: bool = false) -> Native {
+    let n = call("read", [("path", .Str(target.clone()))])
+    if has_lines { n.reading = .Lines }
+    n
+}
+
+/// Reads `offset` and `limit`, as Claude and Codex have them.
+priv fn read_window(file: str, args: std.json.Value) -> Native {
+    let offset = count_arg(args, "offset")
+    let end: Option<u64> = match count_arg(args, "limit") { .Some(n) => .Some((offset ?? 1) + n - 1), .None => .None }
+    read(read_target(file, offset, end), true)
+}
+
+/// Number and text of a row: Claude's `N<tab>` and older `   N→`, Codex's `L<N>: `, Antigravity's `N: `.
+priv fn numbered_row(source: Source, line: str) -> Option<(u64, str)> {
+    if line.contains("\r") { return .None }
+    let row = match source {
+        .Claude => line.trim_start().clone(),
+        .Codex => if line.starts_with("L") { line[1..line.len()].clone() } else { return .None },
+        .Agy => line.clone(),
+    }
+    let digits: u64 = 0
+    while digits < row.len() && row.byte(digits) >= '0' && row.byte(digits) <= '9' { digits += 1 }
+    let .Some(n) = (try std.num.parse_u64(row[0..digits])).ok() else { return .None }
+    let rest = row[digits..row.len()].clone()
+    let marks: Vec<str> = match source { .Claude => ["\t", "→"], .Codex => [": "], .Agy => [": ", ":"] }
+    for m in marks { if rest.starts_with(m) { return .Some((n, rest[m.len()..rest.len()].clone())) } }
+    .None
+}
+
+/// The text of a file and the number of its first line, from rows numbered one after the other.
+priv fn unnumbered(source: Source, text: str) -> Option<(str, u64)> {
+    let rows = text.split("\n")
+    if rows.len() > 0 && rows[rows.len() - 1].is_empty() { rows.truncate(rows.len() - 1) }
+    if rows.is_empty() { return .None }
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..rows.len() {
+        let .Some((n, line)) = numbered_row(source, rows[i]) else { return .None }
+        if i == 0 { start = n } else if n != start + i { return .None }
+        lines.push(line)
+    }
+    .Some((std.text.join(lines, "\n"), start))
+}
+
+/// The place of the note Claude appends after the lines it read.
+priv fn reminder_at(text: str) -> u64 {
+    if text.starts_with("<system-reminder>") { 0 } else { text.find("\n<system-reminder>") ?? text.len() }
+}
+
+priv fn read_lines(source: Source, a: Answer) -> Option<Better> {
+    if a.is_error || !a.images.is_empty() { return .None }
+    let found: Option<(str, u64)> = match source {
+        .Claude => {
+            let file = omp.core.at(a.extra, "file") ?? .Null
+            match omp.core.text_at(file, "content") {
+                .Some(text) => .Some((text, count_arg(file, "startLine") ?? 1)),
+                .None => unnumbered(source, a.text[0..reminder_at(a.text)]),
+            }
+        },
+        .Codex => unnumbered(source, a.text),
+        .Agy => {
+            let (line, rest) = first_row(a.text)
+            let is_header = line.starts_with("Showing lines ") && line.contains(" of ") && a.text.contains("\n")
+            if is_header { unnumbered(source, rest) } else { .None }
+        },
+    }
+    let .Some((text, start)) = found else { return .None }
+    let rows: Vec<str> = []
+    for line in text.split("\n") { rows.push("${start + rows.len()}:$line") }
+    let shown = object([("text", .Str(text.clone())), ("startLine", std.json.Value.from_u64(start))])
+    .Some(Better { content: .Some([text_block(std.text.join(rows, "\n"))]), details: .Some(object([("kind", .Str("file")), ("displayContent", shown)])) })
+}
+
+// ─── changes ───
+
+priv fn replacement(args: std.json.Value, old: str, new: str, all: str) -> Option<Replacement> {
+    let .Some(o) = omp.core.text_at(args, old) else { return .None }
+    let .Some(n) = omp.core.text_at(args, new) else { return .None }
+    .Some(Replacement { old: o, new: n, all: if all.is_empty() { .None } else { omp.core.flag_at(args, all) } })
+}
+
+/// All of a list, or none when one of them is no replacement.
+priv fn replacements(args: std.json.Value, key: str, old: str, new: str, all: str) -> Vec<Replacement> {
+    let out: Vec<Replacement> = []
+    for v in omp.core.items_at(args, key) {
+        let .Some(r) = replacement(v, old, new, all) else { return [] }
+        out.push(r)
+    }
+    out
+}
+
+priv fn Replacement.fields(r: Replacement) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = [("old_string", .Str(r.old.clone())), ("new_string", .Str(r.new.clone()))]
+    if r.all is .Some(b) { out.push(("replace_all", .Bool(b))) }
+    out
+}
+
+priv fn edit(file: str, changes: Vec<Replacement>, reading: Reading) -> Option<Native> {
+    if changes.is_empty() { return .None }
+    let fields: Vec<(str, std.json.Value)> = [("path", .Str(file.clone()))]
+    if changes.len() == 1 { fields.append_move(changes[0].fields()) } else { fields.push(("edits", omp.core.list(changes.map({ c => object(c.fields()) })))) }
+    let n = call("edit", fields)
+    n.reading = reading.clone()
+    .Some(n)
+}
+
+priv fn write(file: str, args: std.json.Value, key: str) -> Option<Native> {
+    let .Some(content) = omp.core.text_at(args, key) else { return .None }
+    .Some(call("write", [("path", .Str(file.clone())), ("content", .Str(content))]))
+}
+
+/// Lines of a diff with their signs, and where they stand in both files.
+struct Hunk {
+    old: u64
+    new: u64
+    lines: Vec<str> = []
+}
+
+priv fn hunk_start(part: str, sign: str) -> Option<u64> {
+    if !part.starts_with(sign) { return .None }
+    let numbers = part.split(",")
+    (try std.num.parse_u64(numbers[0][1..numbers[0].len()])).ok()
+}
+
+priv fn hunk_header(line: str) -> Option<Hunk> {
+    let parts = line.split(" ")
+    if parts.len() < 4 || parts[0] != "@@" || !parts[3].starts_with("@@") { return .None }
+    let .Some(old) = hunk_start(parts[1], "-") else { return .None }
+    let .Some(new) = hunk_start(parts[2], "+") else { return .None }
+    .Some(Hunk { old, new })
+}
+
+priv fn hunks_of(diff: str) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let open = false
+    for line in diff.split("\n") {
+        if hunk_header(line) is .Some(h) {
+            out.push(h.clone())
+            open = true
+            continue
+        }
+        if !open || line.starts_with("\\") { continue }
+        if line.is_empty() { out[out.len() - 1].lines.push(" ") }
+        else if line.starts_with("+") || line.starts_with("-") || line.starts_with(" ") { out[out.len() - 1].lines.push(line.clone()) }
+        else { open = false }
+    }
+    out
+}
+
+priv fn structured_hunks(v: std.json.Value, key: str) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    for h in omp.core.items_at(v, key) {
+        let (.Some(old), .Some(new)) = (number_at(h, "oldStart"), number_at(h, "newStart")) else { return [] }
+        let lines: Vec<str> = []
+        for l in omp.core.items_at(h, "lines") {
+            let .Some(s) = l.as_str() else { return [] }
+            lines.push(s.clone())
+        }
+        out.push(Hunk { old: old.to_u64(), new: new.to_u64(), lines })
+    }
+    out
+}
+
+/// omp's numbered diff: removed rows count in the old file, added ones in the new.
+priv fn compact_text(hunks: Vec<Hunk>) -> str {
+    let out: Vec<str> = []
+    for h in hunks {
+        if !out.is_empty() { out.push("…") }
+        let (old, new) = (h.old, h.new)
+        let o = old
+        let n = new
+        for line in h.lines {
+            let rest = if line.is_empty() { "" } else { line[next_char(line)..line.len()].clone() }
+            if line.starts_with("+") {
+                out.push("+$n|$rest")
+                n += 1
+            } else if line.starts_with("-") {
+                out.push("-$o|$rest")
+                o += 1
+            } else {
+                out.push(" $o|$rest")
+                o += 1
+                n += 1
+            }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The length of the first character.
+priv fn next_char(s: str) -> u64 {
+    let i: u64 = 1
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    i
+}
+
+priv fn first_change(hunks: Vec<Hunk>) -> Option<u64> {
+    for h in hunks {
+        for i in 0..h.lines.len() { if h.lines[i].starts_with("+") || h.lines[i].starts_with("-") { return .Some(h.new + i) } }
+    }
+    .None
+}
+
+priv fn file_change(file: str, hunks: Vec<Hunk>, op: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = [("path", .Str(file.clone())), ("diff", .Str(compact_text(hunks)))]
+    if first_change(hunks) is .Some(n) { out.push(("firstChangedLine", std.json.Value.from_u64(n))) }
+    if !op.is_empty() { out.push(("op", .Str(op.clone()))) }
+    out
+}
+
+/// The details of an edit over its files, as the edit tool sums them up.
+priv fn edit_details(files: Vec<std.json.Value>) -> Option<std.json.Value> {
+    if files.is_empty() { return .None }
+    if files.len() == 1 { return .Some(files[0].clone()) }
+    let diffs = files.map({ f => omp.core.text_or(f, "diff", "") }).filter({ d => !d.is_empty() })
+    let out: Vec<(str, std.json.Value)> = [("diff", .Str(std.text.join(diffs, "\n")))]
+    for f in files {
+        if omp.core.at(f, "firstChangedLine") is .Some(n) {
+            out.push(("firstChangedLine", n.clone()))
+            break
+        }
+    }
+    out.push(("perFileResults", omp.core.list(files.clone())))
+    .Some(object(out))
+}
+
+/// `Made 1 replacement in <path> starting at line N (+a/-b lines).`
+priv fn landed_at(text: str) -> Option<u64> {
+    let (line, _) = first_row(text)
+    if !line.starts_with("Made 1 replacement in ") { return .None }
+    let .Ok(at) = try line.rfind(" starting at line ") else { return .None }
+    let rest = line[at + 18..line.len()].clone()
+    (try std.num.parse_u64(rest[0..rest.find(" ") ?? 0])).ok()
+}
+
+/// The diff of one replacement that begins at line `start` of the file.
+priv fn replaced_details(file: str, r: Replacement, start: u64) -> std.json.Value {
+    let d = omp.files.edit.LineDiff.of(r.old.replace("\r\n", "\n"), r.new.replace("\r\n", "\n")).numbered(2, false)
+    let rows = d.diff.split("\n").map({ row =>
+        let bar = row.find("|") ?? 0
+        let n: Option<u64> = if bar > 1 { (try std.num.parse_u64(row[1..bar])).ok() } else { .None }
+        match n { .Some(k) => "${row[0..1]}${k + start - 1}${row[bar..row.len()]}", .None => row.clone() }
+    })
+    let out: Vec<(str, std.json.Value)> = [("path", .Str(file.clone())), ("diff", .Str(std.text.join(rows, "\n")))]
+    if d.first is .Some(n) { out.push(("firstChangedLine", std.json.Value.from_u64(n + start - 1))) }
+    object(out)
+}
+
+/// What happened to one file: `{type, …}` or `{update: {…}}`.
+priv fn change_of(v: std.json.Value) -> (str, std.json.Value) {
+    if omp.core.text_at(v, "type") is .Some(kind) { return (kind, v.clone()) }
+    let fields = fields_of(v)
+    if fields.len() == 1 && fields[0].1 is .Object { .. } { return fields[0].clone() }
+    ("", .Null)
+}
+
+/// The files a Codex patch changed.
+priv fn patched_files(changes: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for (file, change) in fields_of(changes) {
+        let (kind, body) = change_of(change)
+        if kind == "update" {
+            let diff = omp.core.text_or(body, "unified_diff", "")
+            if diff.ends_with("\n") { diff = diff[0..diff.len() - 1].clone() }
+            let move_to = filled_at(body, "move_path")
+            let fields = file_change(move_to ?? file, hunks_of(diff), "update")
+            if move_to is .Some(to) {
+                fields.push(("move", .Str(to.clone())))
+                fields.push(("sourcePath", .Str(file.clone())))
+            }
+            out.push(object(fields))
+        } else if kind == "add" {
+            let lines = omp.core.text_or(body, "content", "").split("\n")
+            if lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+            out.push(object(file_change(file, [Hunk { old: 0, new: 1, lines: lines.map({ l => "+$l" }) }], "create")))
+        } else if kind == "delete" {
+            out.push(object([("path", .Str(file.clone())), ("diff", .Str("")), ("op", .Str("delete"))]))
+        }
+    }
+    out
+}
+
+priv fn read_patch(a: Answer) -> Option<Better> {
+    let ended = codex_ended(a.text)
+    let failed = match ended { .Some(e) => (e.code ?? 0) != 0, .None => false }
+    let files: Vec<std.json.Value> = if failed || a.is_error { [] } else { patched_files(a.extra) }
+    let details = edit_details(files)
+    if details is .Some(d) {
+        let paths: Vec<std.json.Value> = []
+        for f in files { for k in ["sourcePath", "path"] { if filled_at(f, k) is .Some(p) { paths.push(.Str(p.clone())) } } }
+        details = .Some(with_field(d, "editedPaths", omp.core.list(paths)))
+    }
+    match ended {
+        .Some(e) => .Some(Better { content: .Some([text_block(e.output)]), details, is_error: .Some(a.is_error || failed) }),
+        .None => if details is .None { .None } else { .Some(Better { details }) },
+    }
+}
+
+// ─── search, plans, subagents ───
+
+priv fn without_slash(dir: str) -> str {
+    let n = dir.len()
+    while n > 0 && dir.byte(n - 1) == '/' { n -= 1 }
+    dir[0..n].clone()
+}
+
+/// A folder and a file pattern as one path; a bare pattern still matches at any depth.
+priv fn scoped(dir: Option<str>, glob: Option<str>) -> Option<str> {
+    let .Some(g) = glob else { return dir.clone() }
+    let .Some(d) = dir else { return .Some(g.clone()) }
+    if g.starts_with("/") { return .Some(g.clone()) }
+    .Some(if g.contains("/") { "${without_slash(d)}/$g" } else { "${without_slash(d)}/**/$g" })
+}
+
+priv fn grep(pattern: Option<str>, target: Option<str>, any_case: bool) -> Option<Native> {
+    let .Some(p) = pattern else { return .None }
+    let fields: Vec<(str, std.json.Value)> = [("pattern", .Str(p.clone()))]
+    if target is .Some(t) { fields.push(("path", .Str(t.clone()))) }
+    if any_case { fields.push(("case", .Bool(false))) }
+    .Some(call("grep", fields))
+}
+
+priv fn glob(dir: Option<str>, pattern: Option<str>) -> Option<Native> {
+    let .Some(p) = pattern else { return .None }
+    let target = match dir { .Some(d) => if p.starts_with("/") { p.clone() } else { "${without_slash(d)}/$p" }, .None => p.clone() }
+    .Some(call("glob", [("path", .Str(target))]))
+}
+
+priv fn web_search(query: Option<str>, allowed: Vec<str>, blocked: Vec<str>) -> Option<Native> {
+    let .Some(q) = query else { return .None }
+    let parts: Vec<str> = [q.clone()]
+    if !allowed.is_empty() { parts.push(std.text.join(allowed.map({ d => "site:$d" }), " OR ")) }
+    for d in blocked { parts.push("-site:$d") }
+    .Some(call("web_search", [("query", .Str(std.text.join(parts, " ")))]))
+}
+
+priv fn plan_status(name: str) -> str {
+    match name {
+        "in_progress" => "in_progress",
+        "completed" | "done" => "completed",
+        "cancelled" | "canceled" | "abandoned" => "abandoned",
+        _ => "pending",
+    }
+}
+
+priv const PLAN_NAME: str = "Tasks"
+
+/// A plan as a todo list; nothing unless every item has a text.
+priv fn plan(args: std.json.Value, key: str, text: str) -> Option<Native> {
+    if !(omp.core.at(args, key) is .Some(.List { .. })) { return .None }
+    let items: Vec<PlanItem> = []
+    for v in omp.core.items_at(args, key) {
+        let .Some(t) = filled_at(v, text) else { return .None }
+        items.push(PlanItem { text: t, status: plan_status(omp.core.text_or(v, "status", "")) })
+    }
+    let list: Vec<std.json.Value> = []
+    if !items.is_empty() { list.push(object([("phase", .Str(PLAN_NAME)), ("items", omp.core.list(items.map({ i => std.json.Value.Str(i.text.clone()) })))])) }
+    let n = call("todo", [("op", .Str("init")), ("list", omp.core.list(list))])
+    n.reading = .Plan(items)
+    .Some(n)
+}
+
+/// The list as the todo tool answers it.
+priv fn plan_text(items: Vec<PlanItem>) -> str {
+    if items.is_empty() { return "Todo list cleared." }
+    let open = items.filter({ i => i.status == "pending" || i.status == "in_progress" })
+    let lines: Vec<str> = []
+    if open.is_empty() { lines.push("Remaining items: none.") } else { lines.push("Remaining items (${open.len()}):") }
+    for i in open { lines.push("  - ${i.text} [${i.status}] ($PLAN_NAME)") }
+    let closed = items.len() - open.len()
+    lines.push("Overall: $closed/${items.len()} done, ${open.len()} open.")
+    lines.push("Active phase 1/1 \"$PLAN_NAME\" ($closed/${items.len()}).")
+    lines.push("  $PLAN_NAME:")
+    for i in items {
+        let tag = match i.status { "in_progress" => " (in progress)", "abandoned" => " (dropped)", _ => "" }
+        lines.push("    - ${if i.status == "completed" { "[X]" } else { "[ ]" }} ${i.text}$tag")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn read_plan(a: Answer, items: Vec<PlanItem>) -> Option<Better> {
+    if a.is_error { return .None }
+    let phases: Vec<std.json.Value> = []
+    if !items.is_empty() {
+        let tasks = items.map({ i => object([("content", .Str(i.text.clone())), ("status", .Str(i.status.clone()))]) })
+        phases.push(object([("name", .Str(PLAN_NAME)), ("tasks", omp.core.list(tasks))]))
+    }
+    let details = object([("op", .Str("init")), ("phases", omp.core.list(phases)), ("storage", .Str("session"))])
+    .Some(Better { content: .Some([text_block(plan_text(items))]), details: .Some(details) })
+}
+
+priv fn task(prompt: Option<str>, agent: Option<str>, intent: Option<str>) -> Option<Native> {
+    let .Some(p) = prompt else { return .None }
+    let n = call("task", [("agent", .Str(agent.clone() ?? "task")), ("task", .Str(p.clone()))])
+    n.intent = intent.clone() ?? ""
+    .Some(n)
+}
+
+// ─── the three sources ───
+
+priv fn claude_tool(name: str, args: std.json.Value) -> Option<Native> {
+    match name {
+        "Bash" => match filled_at(args, "command") { .Some(c) => .Some(bash(c, .None, count_arg(args, "timeout"), filled_at(args, "description"))), .None => .None },
+        "Read" => match filled_at(args, "file_path") { .Some(f) => .Some(read_window(f, args)), .None => .None },
+        "Write" => match filled_at(args, "file_path") { .Some(f) => write(f, args, "content"), .None => .None },
+        "Edit" => {
+            let (.Some(f), .Some(r)) = (filled_at(args, "file_path"), replacement(args, "old_string", "new_string", "replace_all")) else { return .None }
+            edit(f, [r], .Patched(f.clone()))
+        },
+        "MultiEdit" => match filled_at(args, "file_path") {
+            .Some(f) => edit(f, replacements(args, "edits", "old_string", "new_string", "replace_all"), .Patched(f.clone())),
+            .None => .None,
+        },
+        "Grep" => grep(filled_at(args, "pattern"), scoped(filled_at(args, "path"), filled_at(args, "glob")), omp.core.flag_at(args, "-i") ?? false),
+        "Glob" => glob(filled_at(args, "path"), filled_at(args, "pattern")),
+        "LS" => match filled_at(args, "path") { .Some(d) => .Some(read(d)), .None => .None },
+        "WebFetch" => match filled_at(args, "url") {
+            .Some(u) => {
+                let n = read(u)
+                n.intent = filled_at(args, "prompt") ?? ""
+                .Some(n)
+            },
+            .None => .None,
+        },
+        "WebSearch" => web_search(filled_at(args, "query"), texts_in(args, "allowed_domains"), texts_in(args, "blocked_domains")),
+        "TodoWrite" => plan(args, "todos", "content"),
+        "Task" | "Agent" => task(filled_at(args, "prompt"), filled_at(args, "subagent_type"), filled_at(args, "description")),
+        _ => .None,
+    }
+}
+
+priv fn codex_shell(command: Option<std.json.Value>, cwd: str, args: std.json.Value) -> Option<Native> {
+    let .Some(script) = shell_command(command) else { return .None }
+    .Some(bash(script, filled_at(args, cwd), count_arg(args, "timeout_ms"), filled_at(args, "justification")))
+}
+
+priv fn codex_tool(name: str, args: std.json.Value) -> Option<Native> {
+    match name {
+        "shell" | "shell_command" => codex_shell(omp.core.at(args, "command"), "workdir", args),
+        "local_shell" => codex_shell(omp.core.at(args, "command"), "working_directory", args),
+        "exec_command" => codex_shell(omp.core.at(args, "cmd"), "workdir", args),
+        "apply_patch" => match filled_at(args, "input") {
+            .Some(input) => {
+                let n = call("edit", [("input", .Str(input.clone()))])
+                n.keeps_wire = true
+                n.reading = .Patch
+                .Some(n)
+            },
+            .None => .None,
+        },
+        "exec" => match filled_at(args, "input") {
+            .Some(code) => {
+                let n = call("eval", [("language", .Str("js")), ("code", .Str(code.clone()))])
+                n.reading = .Script(code.clone())
+                .Some(n)
+            },
+            .None => .None,
+        },
+        "update_plan" => plan(args, "plan", "step"),
+        "view_image" => match filled_at(args, "path") { .Some(f) => .Some(read(f)), .None => .None },
+        "read_file" => match filled_at(args, "file_path") { .Some(f) => .Some(read_window(f, args)), .None => .None },
+        "list_dir" => match filled_at(args, "dir_path") { .Some(d) => .Some(read(d)), .None => .None },
+        "grep_files" => grep(filled_at(args, "pattern"), scoped(filled_at(args, "path"), filled_at(args, "include")), false),
+        "web_search" => {
+            let kind = filled_at(args, "type")
+            if kind == .Some("open_page") { return match filled_at(args, "url") { .Some(u) => .Some(read(u)), .None => .None } }
+            let query = filled_at(args, "query")
+            if query is .None { for q in texts_in(args, "queries").slice(0, 1) { query = .Some(q.clone()) } }
+            if query is .None && kind is .None { query = filled_at(args, "input") }
+            web_search(query, [], [])
+        },
+        _ => .None,
+    }
+}
+
+priv fn agy_tool(name: str, args: std.json.Value) -> Option<Native> {
+    let file = filled_at(args, "Path")
+    match name {
+        "run_command" => match filled_at(args, "CommandLine") { .Some(c) => .Some(bash(c, filled_at(args, "Cwd"), .None, filled_at(args, "toolSummary"))), .None => .None },
+        "read_file" => match file { .Some(f) => .Some(read(read_target(f, count_arg(args, "StartLine"), count_arg(args, "EndLine")), true)), .None => .None },
+        "edit_file" => {
+            let .Some(f) = file else { return .None }
+            match replacement(args, "Target", "Replacement", "") {
+                .Some(r) => edit(f, [r.clone()], .Replaced(f.clone(), r)),
+                .None => edit(f, replacements(args, "Edits", "Target", "Replacement", ""), .AsIs),
+            }
+        },
+        "write_file" => match file { .Some(f) => write(f, args, "Content"), .None => .None },
+        "search_web" => web_search(filled_at(args, "query"), match filled_at(args, "domain") { .Some(d) => [d], .None => [] }, []),
+        "update_steps" => plan(args, "steps", "title"),
+        "invoke_subagent" => task(filled_at(args, "Prompt"), .None, filled_at(args, "Role")),
+        _ => .None,
+    }
+}
+
+/// omp's name of an MCP tool: Claude's `mcp__server__tool`, Codex's `server/tool`.
+priv fn mcp_name(source: Source, name: str) -> Option<str> {
+    let (rest, mark) = match source {
+        .Claude => if name.starts_with("mcp__") { (name[5..name.len()].clone(), "__") } else { return .None },
+        .Codex => (name.clone(), "/"),
+        .Agy => return .None,
+    }
+    let at = rest.find(mark) ?? 0
+    if at == 0 { .None } else { .Some(omp.mcp.tool_name(rest[0..at], rest[at + mark.len()..rest.len()])) }
+}
+
+/// A `toolCall` block with omp's name and arguments.
+priv fn Translator.call_block(mut t: Translator, block: std.json.Value) -> std.json.Value {
+    let name = omp.core.text_or(block, "name", "")
+    let args = omp.core.at(block, "arguments") ?? object([])
+    let id = omp.core.text_or(block, "id", "")
+    let native: Option<Native> = match mcp_name(t.source, name) {
+        .Some(n) => .Some(Native { name: n, args: args.clone() }),
+        .None => match t.source { .Claude => claude_tool(name, args), .Codex => codex_tool(name, args), .Agy => agy_tool(name, args) },
+    }
+    let .Some(n) = native else {
+        let _ = t.calls.remove(id)
+        t.names.insert(id, name)
+        return block.clone()
+    }
+    t.calls.insert(id.clone(), n.clone())
+    let out = omp.core.Obj.new()
+    let wire = omp.core.at(block, "customWireName")
+    omp.core.each_field(block, { k, v => if k != "customWireName" { out.put(k, v.clone()) } })
+    out.text("name", n.name)
+    if n.intent.is_empty() {
+        out.put("arguments", n.args.clone())
+    } else {
+        let with_intent = omp.core.Obj.new()
+        with_intent.text("i", n.intent)
+        omp.core.each_field(n.args, { k, v => with_intent.put(k, v.clone()) })
+        out.put("arguments", omp.core.Obj.done(move with_intent))
+    }
+    if n.keeps_wire { if wire is .Some(w) { out.put("customWireName", w.clone()) } }
+    if !n.intent.is_empty() { out.text("intent", n.intent) }
+    omp.core.Obj.done(move out)
+}
+
+/// The message with its calls, or its result, in omp's tools. Results come after their calls.
+pub fn Translator.message(mut t: Translator, message: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let role = omp.core.text_or(message, "role", "")
+    let out = message.clone()
+    if role == "assistant" {
+        let content: Vec<std.json.Value> = []
+        for b in omp.core.items_at(message, "content") { content.push(if omp.core.text_at(b, "type") == .Some("toolCall") { t.call_block(b) } else { b.clone() }) }
+        out = with_field(out, "content", omp.core.list(content))
+        return out
+    }
+    if role != "toolResult" { return out }
+    let id = omp.core.text_or(message, "toolCallId", "")
+    if t.names.lookup(id) is .Some(name) {
+        if t.calls.lookup(id) is .None {
+            out = with_field(out, "toolName", .Str(name.clone()))
+            return out
+        }
+    }
+    let .Some(n) = t.calls.lookup(id) else { return out }
+    out = with_field(out, "toolName", .Str(n.name.clone()))
+    let better = n.better(t.source, answer_of(message, extra)) ?? Better {}
+    if better.content is .Some(c) { out = with_field(out, "content", omp.core.list(c.clone())) }
+    if better.is_error is .Some(b) { out = with_field(out, "isError", .Bool(b)) }
+    if better.details is .Some(d) { out = with_field(out, "details", d.clone()) }
+    out
+}
+
+priv fn answer_of(message: std.json.Value, extra: std.json.Value) -> Answer {
+    let texts: Vec<str> = []
+    let images: Vec<std.json.Value> = []
+    for b in omp.core.items_at(message, "content") {
+        match omp.core.text_or(b, "type", "") {
+            "text" => texts.push(omp.core.text_or(b, "text", "")),
+            "image" => images.push(b.clone()),
+            _ => (),
+        }
+    }
+    Answer { text: std.text.join(texts, "\n"), parts: texts, images, is_error: omp.core.flag_at(message, "isError") ?? false, extra: extra.clone() }
+}
+
+priv fn Native.better(n: Native, source: Source, a: Answer) -> Option<Better> {
+    match n.reading {
+        .AsIs => .None,
+        .Shell(timeout) => read_shell(source, a, timeout),
+        .Lines => read_lines(source, a),
+        .Patched(file) => {
+            let hunks = structured_hunks(a.extra, "structuredPatch")
+            if a.is_error || hunks.is_empty() { .None } else { .Some(Better { details: .Some(object(file_change(file, hunks, ""))) }) }
+        },
+        .Replaced(file, r) => {
+            if a.is_error { return .None }
+            match landed_at(a.text) { .Some(at) => .Some(Better { details: .Some(replaced_details(file, r, at)) }), .None => .None }
+        },
+        .Patch => read_patch(a),
+        .Script(code) => .Some(read_script(a, code)),
+        .Plan(items) => read_plan(a, items),
+    }
+}
