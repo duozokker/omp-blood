@@ -1,0 +1,346 @@
+/// Perplexity: its API with a key, else the endpoint of its website with the cookies or login of an account, or with none.
+namespace omp.web
+
+priv const PERPLEXITY_ASK: str = "https://www.perplexity.ai/rest/sse/perplexity_ask"
+priv const PERPLEXITY_VERSION: str = "2.18"
+
+priv fn has_perplexity() -> bool needs { Access, std.sys.Env } { env("PERPLEXITY_COOKIES") is .Some(_) || Access.has("perplexity") }
+
+priv enum AskAs { Cookies { text: str }, Login { token: str }, Nobody }
+
+priv fn search_perplexity(a: Ask) -> SearchAnswer needs { http.Client, Access, std.sys.Clock, std.sys.Env, std.sys.Random } fails { SearchError } {
+    let last: Option<SearchError> = .None
+    if env("PERPLEXITY_COOKIES") is .Some(cookies) {
+        match (try perplexity_ask(a, .Cookies { text: cookies.clone() })) { .Ok(x) => return x, .Err(e) => last = .Some(e) }
+    }
+    if Access.credential("perplexity", "") is .Some(c) {
+        if !c.is_oauth { return perplexity_api(a)? }
+        let first = try perplexity_ask(a, .Login { token: secret_of(c) })
+        if first is .Err(e) {
+            if e.status == 401 { if Access.credential("perplexity", secret_of(c)) is .Some(second) { return perplexity_ask(a, .Login { token: secret_of(second) })? } }
+        }
+        return first?
+    }
+    if last is .Some(e) { fail e }
+    if !a.explicit { fail a.failure("No authentication method available.", 401) }
+    perplexity_ask(a, .Nobody)?
+}
+
+// What the directives of the query become
+
+priv fn perplexity_day(iso: str) -> str {
+    let p = iso.split("-")
+    if p.len() != 3 { return iso.clone() }
+    "${std.num.parse_u64(p[1]) ?? 0}/${std.num.parse_u64(p[2]) ?? 0}/${p[0]}"
+}
+
+priv fn perplexity_words(a: Ask) -> str { a.words(Syntax { phrases: true, negation: true, alternatives: true, in_url: true, in_title: true, filetype: true }) }
+
+priv fn put_perplexity_filters(mut o: omp.core.Obj, q: Query) {
+    let hosts = site_hosts(q.sites)
+    for h in site_hosts(q.not_sites) { hosts.push("-$h") }
+    if !hosts.is_empty() { o.list("search_domain_filter", omp.core.texts(first_of(hosts, 20))) }
+    if !q.after.is_empty() { o.text("search_after_date_filter", perplexity_day(q.after)) }
+    if !q.before.is_empty() { o.text("search_before_date_filter", perplexity_day(q.before)) }
+    let lang = q.lang.split("-")[0].split("_")[0].clone()
+    if lang.len() == 2 && has_only(lang, { b => b >= 'a' && b <= 'z' }) { o.list("search_language_filter", omp.core.texts([lang])) }
+}
+
+/// The service takes either a span or days.
+priv fn perplexity_recency(a: Ask) -> str { if a.query.after.is_empty() && a.query.before.is_empty() { a.recency.clone() } else { "" } }
+
+// The API
+
+priv fn perplexity_body(a: Ask, is_responses: bool) -> str needs { std.sys.Env } {
+    let o = omp.core.Obj.new()
+    o.text("model", env("PI_PERPLEXITY_API_MODEL") ?? "sonar-pro")
+    let most = a.max_tokens ?? 8192
+    let heat = a.temperature ?? 0.2
+    if is_responses {
+        let words = omp.core.Obj.new()
+        words.text("type", "input_text")
+        words.text("text", perplexity_words(a))
+        let message = omp.core.Obj.new()
+        message.text("role", "user")
+        message.list("content", [omp.core.Obj.done(move words)])
+        o.list("input", [omp.core.Obj.done(move message)])
+        o.text("instructions", SEARCH_SYSTEM)
+        o.flag("stream", true)
+        o.flag("store", false)
+        o.uint("max_output_tokens", most)
+        o.float("temperature", heat)
+    } else {
+        let usage = omp.core.Obj.new()
+        usage.flag("include_usage", true)
+        o.list("messages", [chat_message("system", SEARCH_SYSTEM), chat_message("user", perplexity_words(a))])
+        o.flag("stream", true)
+        o.put("stream_options", omp.core.Obj.done(move usage))
+        o.float("temperature", heat)
+        o.uint("max_tokens", most)
+    }
+    let how = omp.core.Obj.new()
+    how.text("search_type", "pro")
+    how.text("search_context_size", "high")
+    o.text("search_mode", "web")
+    o.uint("num_search_results", 20)
+    o.put("web_search_options", omp.core.Obj.done(move how))
+    o.flag("enable_search_classifier", true)
+    o.text("reasoning_effort", "medium")
+    o.text("language_preference", "en")
+    o.flag("return_related_questions", true)
+    let recency = perplexity_recency(a)
+    if !recency.is_empty() { o.text("search_recency_filter", recency) }
+    put_perplexity_filters(mut o, a.query)
+    omp.core.Obj.encode(move o)
+}
+
+/// What the stream told besides the answer; later parts replace earlier ones.
+pub struct PerplexityFacts { id: str = "", model: str = "", citations: Vec<str> = [], found: Vec<std.json.Value> = [], related: Vec<str> = [] }
+
+pub fn PerplexityFacts.take(mut f: PerplexityFacts, v: std.json.Value) {
+    if omp.core.at(v, "citations") is .Some(.List { .. }) { f.citations = texts_of(omp.core.at(v, "citations")).filter({ u => !u.is_empty() }) }
+    if omp.core.at(v, "related_questions") is .Some(.List { .. }) { f.related = texts_of(omp.core.at(v, "related_questions")).filter({ q => !q.trim().is_empty() }) }
+    for key in ["search_results", "results"] {
+        if omp.core.at(v, key) is .Some(.List { .. }) { f.found = omp.core.items_at(v, key).filter({ r => !omp.core.text_or(r, "url", "").is_empty() }) }
+    }
+}
+
+pub fn PerplexityFacts.read(mut f: PerplexityFacts, event: std.json.Value) {
+    for v in [event.clone(), deep(event, "response")] {
+        if !is_object(v) { continue }
+        f.id = or_else(omp.core.text_or(v, "id", ""), f.id)
+        f.model = or_else(omp.core.text_or(v, "model", ""), f.model)
+        f.take(v)
+        for item in omp.core.items_at(v, "output") {
+            f.take(item)
+            for part in omp.core.items_at(item, "content") { f.take(part) }
+        }
+    }
+}
+
+priv fn perplexity_api(a: Ask) -> SearchAnswer needs { http.Client, Access, std.sys.Clock, std.sys.Env } fails { SearchError } {
+    let is_responses = env("PI_PERPLEXITY_RESPONSES") == .Some("1")
+    let url = if is_responses { "https://api.perplexity.ai/v1/responses" } else { "https://api.perplexity.ai/chat/completions" }
+    let body = perplexity_body(a, is_responses)
+    let g = a.send_keyed("perplexity", "No authentication method available.", { c =>
+        Req { method: .Post, url: url.clone(), headers: [("Accept", "text/event-stream"), bearer(secret_of(c)), ("Content-Type", "application/json"), ("X-Stainless-Timeout", "900")], body: body.clone() }
+    })?
+    if !g.is_good() { fail a.known_refusal(g.status, g.text) ?? a.failure("Perplexity API error (${g.status}): ${omp.llm.http_trouble(g.status, g.text, .None, .None).message}", g.status) }
+    let f = PerplexityFacts {}
+    let text = ""
+    let out = a.answer([])
+    for e in event_messages(g.text) {
+        f.read(e)
+        let trouble = either(omp.core.at(e, "error"), omp.core.at(deep(e, "response"), "error")) ?? .Null
+        if is_object(trouble) { fail a.failure("Perplexity API error (500): ${omp.core.text_or(trouble, "message", "Perplexity API stream failed")}", 500) }
+        if omp.core.text_or(e, "type", "") == "response.output_text.delta" { text.push(omp.core.text_or(e, "delta", "")) }
+        for choice in omp.core.items_at(e, "choices") { text.push(omp.core.text_or(deep(choice, "delta"), "content", "")) }
+        let u = usage_of(deep(e, if is_responses { "response.usage" } else { "usage" }), ["prompt_tokens", "input_tokens"], ["completion_tokens", "output_tokens"], ["total_tokens"])
+        if u is .Some(_) { out.usage = u }
+    }
+    let cited: Vec<Citation> = []
+    for url in f.citations {
+        let s = Source { title: url.clone(), url: url.clone() }
+        for r in f.found { if omp.core.text_or(r, "url", "") == url { s = perplexity_source(r, "title", "date"); break } }
+        cited.push(Citation { url: url.clone(), title: s.title.clone() })
+        out.sources.push(s)
+    }
+    if cited.is_empty() { out.sources = f.found.map({ r => perplexity_source(r, "title", "date") }) } else { out.citations = .Some(cited) }
+    if a.limit is .Some(n) && n > 0 { out.sources = first_of(out.sources, n) }
+    out.text = some_text(text)
+    out.related = f.related.clone()
+    out.model = .Some(or_else(f.model, env("PI_PERPLEXITY_API_MODEL") ?? "sonar-pro"))
+    out.request_id = some_text(f.id)
+    out.auth = .Some("api_key")
+    out
+}
+
+priv fn perplexity_source(r: std.json.Value, title: str, date: str) -> Source needs { std.sys.Clock } {
+    let url = omp.core.text_or(r, "url", "")
+    Source { title: omp.core.text_or(r, title, url), url, snippet: omp.core.text_at(r, "snippet") }.dated(omp.core.text_at(r, date))
+}
+
+// The website
+
+priv fn perplexity_ask_body(a: Ask, model: str, is_nobody: bool) -> str needs { std.sys.Env, std.sys.Random } {
+    let words = perplexity_words(a)
+    let p = omp.core.Obj.new()
+    p.text("query_str", words)
+    p.text("search_focus", "internet")
+    p.text("mode", "copilot")
+    p.text("model_preference", model)
+    p.list("sources", omp.core.texts(["web"]))
+    p.list("attachments", [])
+    p.text("frontend_uuid", fresh_id())
+    p.text("frontend_context_uuid", fresh_id())
+    p.text("version", PERPLEXITY_VERSION)
+    p.text("language", "en-US")
+    p.text("timezone", env("TZ") ?? "UTC")
+    let recency = perplexity_recency(a)
+    if recency.is_empty() { p.null("search_recency_filter") } else { p.text("search_recency_filter", recency) }
+    p.flag("is_incognito", true)
+    p.flag("use_schematized_api", true)
+    // Otherwise the service may answer from memory.
+    p.flag("skip_search_enabled", false)
+    p.flag("always_search_override", true)
+    p.text("prompt_source", "user")
+    p.text("source", "default")
+    for name in ["local_search_enabled", "should_ask_for_mcp_tool_confirmation", "supports_tool_approval_modal", "force_enable_browser_agent", "is_local_browser_available", "is_local_browser_allowed"] { p.flag(name, false) }
+    if is_nobody { p.flag("send_back_text_in_streaming_api", true) }
+    put_perplexity_filters(mut p, a.query)
+    let o = omp.core.Obj.new()
+    o.text("query_str", words)
+    o.put("params", omp.core.Obj.done(move p))
+    omp.core.Obj.encode(move o)
+}
+
+priv fn fresh_id() -> str needs { std.sys.Random } { match (try std.Uuid.v4()) { .Ok(u) => u.text(), .Err(_) => std.Uuid.nil().text() } }
+
+priv fn perplexity_ask(a: Ask, who: AskAs) -> SearchAnswer needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random } fails { SearchError } {
+    let is_nobody = who is .Nobody
+    let model = env("PI_PERPLEXITY_MODEL") ?? "experimental"
+    let id = fresh_id()
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"), ("Accept", "text/event-stream"), ("Origin", "https://www.perplexity.ai"), ("Referer", "https://www.perplexity.ai/"),
+        ("User-Agent", if is_nobody { chrome_agent(MAC, latest_chrome()) } else { "Perplexity/641 CFNetwork/1568 Darwin/25.2.0" }), ("X-Request-ID", id.clone()),
+    ]
+    match who {
+        .Cookies { text } => headers.push(("Cookie", text.clone())),
+        .Login { token } => headers.push(("Cookie", "__Secure-next-auth.session-token=$token")),
+        .Nobody => {},
+    }
+    if !is_nobody { for h in [("X-App-ApiClient", "default"), ("X-App-ApiVersion", PERPLEXITY_VERSION), ("X-Perplexity-Request-Reason", "submit")] { headers.push((h.0.clone(), h.1.clone())) } }
+    let request = Req { method: .Post, url: PERPLEXITY_ASK, headers, body: perplexity_ask_body(a, model, is_nobody) }
+    // The service sometimes hangs up before it answers.
+    let g = match (try a.send(request)) { .Ok(g) => g, .Err(e) => if e.status == 503 { a.send(request)? } else { fail e } }
+    if !g.is_good() { fail a.refusal(g, "Perplexity ask API error") }
+    let s = Snapshot {}
+    for e in event_messages(g.text) {
+        let code = omp.core.text_or(e, "error_code", "")
+        if !code.is_empty() { fail a.failure("Perplexity ask stream error: ${omp.core.text_or(e, "error_message", code)}", 400) }
+        s.take(e)
+        if s.is_done { break }
+    }
+    // An answer without sources is the note that asks a visitor to sign up, in whatever language.
+    if s.sources.is_empty() {
+        match who {
+            .Nobody => fail a.failure("Perplexity anonymous ask returned no sources (likely signup wall or exhausted anonymous quota); sign in with `/login perplexity` or configure another provider.", 429),
+            .Login { .. } => fail a.failure("Perplexity ask returned no sources (likely signup wall: the stored session is signed out); re-run `/login perplexity` or configure another provider.", 204),
+            .Cookies { .. } => fail a.failure("Perplexity ask returned no sources (likely signup wall: `PERPLEXITY_COOKIES` is signed out); refresh the cookies or configure another provider.", 204),
+        }
+    }
+    let all = s.sources.map({ x => x.1.clone() })
+    let out = a.answer(if a.limit is .Some(n) && n > 0 { first_of(all, n) } else { all })
+    out.text = some_text(s.answer)
+    out.model = some_text(or_else(s.model, if is_nobody { s.shown_model.clone() } else { model }))
+    out.request_id = .Some(or_else(s.id, id))
+    out.auth = .Some(if is_nobody { "anonymous" } else { "oauth" })
+    out
+}
+
+/// One part of the page that the events build up.
+pub struct PageBlock { usage: str, has_text: bool = false, chunks: Vec<str> = [], answer: str = "", found: Vec<std.json.Value> = [] }
+
+/// The page as the events so far have made it.
+pub struct Snapshot {
+    blocks: Vec<PageBlock> = []
+    listed: Vec<std.json.Value> = []
+    text: str = ""
+    answer: str = ""
+    /// By address, without a slash at the end.
+    sources: Vec<(str, Source)> = []
+    model: str = ""
+    shown_model: str = ""
+    picked_model: str = ""
+    id: str = ""
+    is_done: bool = false
+}
+
+pub fn Snapshot.take(mut s: Snapshot, e: std.json.Value) needs { std.sys.Clock } {
+    for b in omp.core.items_at(e, "blocks") { s.merge(b) }
+    if omp.core.at(e, "sources_list") is .Some(.List { .. }) { s.listed = omp.core.items_at(e, "sources_list") }
+    s.text = omp.core.text_or(e, "text", s.text)
+    let said = s.said()
+    if !said.is_empty() { s.answer = said }
+    for x in s.current_sources() {
+        let key = if x.url.ends_with("/") { x.url[0..x.url.len() - 1].clone() } else { x.url.clone() }
+        let is_known = false
+        for i in 0..s.sources.len() { if s.sources[i].0 == key { s.sources[i].1 = x.clone(); is_known = true } }
+        if !is_known { s.sources.push((key, x.clone())) }
+    }
+    s.picked_model = omp.core.text_or(e, "user_selected_model", s.picked_model)
+    s.shown_model = omp.core.text_or(e, "display_model", s.shown_model)
+    // `turbo` is what everybody gets; it says nothing about the choice.
+    for m in [s.shown_model.clone(), s.picked_model.clone()] { if !m.is_empty() && m != "turbo" { s.model = m.clone() } }
+    s.id = or_else(omp.core.text_or(e, "uuid", ""), s.id)
+    s.is_done = omp.core.flag_at(e, "final") == .Some(true) || omp.core.text_or(e, "status", "") == "COMPLETED"
+}
+
+pub fn Snapshot.merge(mut s: Snapshot, b: std.json.Value) {
+    let usage = omp.core.text_or(b, "intended_usage", "")
+    if usage.is_empty() { return () }
+    let at = s.blocks.len()
+    for i in 0..s.blocks.len() { if s.blocks[i].usage == usage { at = i } }
+    if at == s.blocks.len() { s.blocks.push(PageBlock { usage }) }
+    let m = deep(b, "markdown_block")
+    if is_object(m) {
+        s.blocks[at].has_text = true
+        s.blocks[at].answer = omp.core.text_or(m, "answer", s.blocks[at].answer)
+        let more = texts_of(omp.core.at(m, "chunks"))
+        if !more.is_empty() {
+            let kept = first_of(s.blocks[at].chunks, omp.core.uint_at(m, "chunk_starting_offset") ?? 0)
+            for c in more { kept.push(c.clone()) }
+            s.blocks[at].chunks = kept
+        }
+    }
+    let w = deep(b, "web_result_block")
+    if is_object(w) { s.blocks[at].found = omp.core.items_at(w, "web_results") }
+}
+
+pub fn Snapshot.said(s: Snapshot) -> str {
+    for wanted in ["markdown", "ask_text"] {
+        for b in s.blocks {
+            if !b.has_text || (if wanted == "markdown" { !b.usage.contains(wanted) } else { b.usage != wanted }) { continue }
+            let text = or_else(std.text.join(b.chunks, ""), b.answer)
+            if !text.is_empty() { return text }
+            break
+        }
+    }
+    if s.text.is_empty() { "" } else { ask_text(s.text) }
+}
+
+pub fn Snapshot.current_sources(s: Snapshot) -> Vec<Source> needs { std.sys.Clock } {
+    let found: Vec<std.json.Value> = []
+    for b in s.blocks { if b.usage == "web_results" { found = b.found.clone() } }
+    let (title, date) = ("name", "timestamp")
+    if found.is_empty() && !s.listed.is_empty() { found = s.listed.clone(); title = "title"; date = "date" }
+    if found.is_empty() { found = omp.core.items_at(ask_payload(s.text), "web_results") }
+    let out: Vec<Source> = []
+    for r in found { if !omp.core.text_or(r, "url", "").is_empty() { out.push(perplexity_source(r, if omp.core.text_or(r, title, "").is_empty() { "title" } else { title }, date)) } }
+    out
+}
+
+/// The answers in the steps of a text that lists them.
+priv fn ask_steps(text: str) -> Vec<str> {
+    items_of(std.json.Value.parse(text) ?? .Null).map({ step => omp.core.text_or(deep(step, "content"), "answer", "") }).filter({ t => !t.is_empty() })
+}
+
+/// The object that the text is, or that one of its steps has as a text.
+priv fn ask_payload(text: str) -> std.json.Value {
+    let whole = std.json.Value.parse(text) ?? return .Null
+    if is_object(whole) { return whole }
+    for answer in ask_steps(text) { let v = std.json.Value.parse(answer) ?? continue; if is_object(v) { return v } }
+    .Null
+}
+
+priv fn ask_text(text: str) -> str {
+    let v = ask_payload(text)
+    for item in omp.core.items_at(v, "structured_answer") {
+        let t = or_else(omp.core.text_or(item, "text", ""), std.text.join(texts_of(omp.core.at(item, "chunks")), ""))
+        if !t.is_empty() { return t }
+    }
+    let whole = or_else(std.text.join(texts_of(omp.core.at(v, "chunks")), ""), omp.core.text_or(v, "answer", ""))
+    if !whole.is_empty() { return whole }
+    let steps = ask_steps(text)
+    if steps.is_empty() { text.clone() } else { steps[0].clone() }
+}
