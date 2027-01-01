@@ -1,0 +1,102 @@
+/// The gateway's route for typed questions: bodies as upstream reads them (`testdata/decisions.json`), and what its route test expects.
+namespace omp.auth
+
+test "bodies with questions are read, and refused, as upstream does" {
+    provide { std.sys.Host } {
+        let cases = omp.core.items_at(std.json.Value.parse(std.sys.Fs.read_text("packages/auth/testdata/decisions.json")?)?, "cases")
+        assert cases.len() > 60
+        let wrong = ""
+        for c in cases {
+            let got = match try read_decision(omp.core.at(c, "body") ?? .Null) { .Ok(q) => q.name.clone(), .Err(e) => "${e.status} ${e.message}" }
+            let want = match omp.core.text_at(c, "message") { .Some(why) => "422 $why", .None => omp.core.text_or(c, "model", "") }
+            if got != want { wrong = "$wrong\n  $got\n  $want" }
+        }
+        assert wrong == ""
+    }
+}
+
+priv fn judge_row(id: str, api: str = "typesafe", images: bool = false) -> omp.core.Model {
+    let raw = "{\"id\":\"$id\",\"provider\":\"typesafe\",\"api\":\"$api\",\"kind\":\"judge\",\"cost\":{\"input\":1,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}}"
+    omp.core.Model { id: id.clone(), base_url: "https://court.test", images, headers: [("X-Configured-Route", "judges")], ..gw_model(raw, api, "typesafe") }
+}
+
+priv fn bodies_told() -> Vec<str> needs { http.ClientStubCtrl } { http.ClientStubCtrl.requests().map({ r => match r.body { .Json { data } => data.clone(), _ => "" } }) }
+
+test "a judgment goes to the provider with the stored login, and its answer comes back in TypeSafe's form" {
+    let rows: Vec<omp.core.Model> = [judge_row("jev"), judge_row("openjev-4b"), judge_row("luna", "openai-decisions", true), media_model("talker", "openai-completions")]
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()), GatewayModels.Fixed([], rows.clone()), NoModel } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let desk = GatewayDesk.new()
+        defer desk.release()
+        provide { std.sys.Env.Empty, Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            let ask = r#""state":"Help!","questions":{"urgent":{"type":"noul","instructions":{"question":"Urgent?","scope":"billing"}}}"#
+            // Found out before a login is looked up.
+            let early: Vec<(str, u64, str)> = [
+                ("{\"model\":\"nope\",$ask}", 404, "Unknown model: nope"), ("{\"model\":\"talker\",$ask}", 422, "Model talker does not answer System One judgments"), ("{$ask}", 422, "systemone: model must be a string (length at least 1) (was missing)"),
+                ("{\"model\":\"jev\",$ask,\"images\":[{\"type\":\"image\",\"data\":\"AQI=\",\"mimeType\":\"image/png\"}]}", 422, "Native judgment backend typesafe/jev does not support image inputs"),
+            ]
+            for (body, status, why) in early { assert media_sent(desk, "POST /v1/systemone", body) == coded_fault(status, why) }
+            let good = "{\"model\":\"typesafe/jev\",$ask}"
+            assert media_sent(desk, "POST /v1/systemone", good).starts_with("401 ") && requests_told().is_empty()
+            let _ = Book.save(Login.of_key("typesafe", "k1", false))?
+            let answer = r#"{"model":"jev-1.13.0","answers":{"urgent":{"type":"noul","noul":0.92}},"usage":{"input_tokens":300,"output_tokens":20}}"#
+            http.ClientStubCtrl.on_post("/v1/systemone", 200, answer)
+            assert media_sent(desk, "POST /v1/systemone", good) == "200 $answer" && media_sent(desk, "POST /alpha/decisions", good) == "200 $answer"
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 2 && sent[0].headers.get("X-Configured-Route") == .Some("judges") && sent[0].headers.get("TypeSafe-Danger-Zone-Images") is .None
+            assert requests_told()[0] == "POST https://court.test/v1/systemone Bearer k1" && bodies_told()[0] == r#"{"state":"Help!","model":"jev","questions":{"urgent":{"type":"noul","instructions":{"question":"Urgent?","scope":"billing"}}}}"#
+            // The header has the catalogue's price, the body only what a provider billed.
+            let a = GatewayAsk { method: "POST", path: "/v1/systemone", headers: [("content-type", "application/json")], body: std.bytes.of_str(good) }
+            let .Whole { response } = move gateway_answer(GatewaySite {}, desk, a, { => false }) else { assert false; return }
+            assert response.header("x-litellm-response-cost") == .Some("0.0003")
+            // OpenAI's own form, both ways.
+            http.ClientStubCtrl.on_post("/decisions", 200, r#"{"model":"gpt-6-luna","answers":[{"type":"predicate","name":"urgent","probability":0.9}],"usage":{"input_tokens":3,"output_tokens":2}}"#)
+            assert media_sent(desk, "POST /v1/systemone", "{\"model\":\"luna\",$ask,\"images\":[{\"type\":\"image\",\"data\":\"AQI\",\"mimeType\":\"IMAGE/PNG\"}]}") == r#"200 {"model":"gpt-6-luna","answers":{"urgent":{"type":"noul","noul":0.9}},"usage":{"input_tokens":3,"output_tokens":2}}"#
+            let last = bodies_told()
+            assert last[last.len() - 1].contains(r#"{"type":"input_image","image_url":"data:image/png;base64,AQI"}"#)
+        }
+    }
+}
+
+test "more questions than a model takes go in parts, a refused login is replaced, and 499 stands for a client that left" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()), GatewayModels.Fixed([], [judge_row("openjev-4b")]), NoModel } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let desk = GatewayDesk.new()
+        defer desk.release()
+        provide { std.sys.Env.Empty, Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            for k in ["k1", "k2"] { let _ = Book.save(Login.of_key("typesafe", k, false))? }
+            let asked: Vec<str> = []
+            let told: Vec<str> = []
+            for i in 0..20 { asked.push("\"q$i\":{\"type\":\"noul\",\"instructions\":\"$i?\"}"); told.push("\"q$i\":{\"type\":\"noul\",\"noul\":0.5}") }
+            let body = "{\"model\":\"openjev-4b\",\"state\":\"s\",\"questions\":{${std.text.join(asked, ",")}}}"
+            http.ClientStubCtrl.on_post("/v1/systemone", 200, "{\"model\":\"openjev-4b\",\"answers\":{${std.text.join(told, ",")}},\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}")
+            assert media_sent(desk, "POST /v1/systemone", body) == "200 {\"model\":\"openjev-4b\",\"answers\":{${std.text.join(told, ",")}},\"usage\":{\"input_tokens\":20,\"output_tokens\":2}}"
+            assert bodies_told().map({ b => "${b.split("\"noul\"").len() - 1}" }) == ["16", "4"]
+            let a = GatewayAsk { method: "POST", path: "/v1/systemone", headers: [("content-type", "application/json")], body: std.bytes.of_str(body) }
+            let .Whole { response } = move gateway_answer(GatewaySite {}, desk, a, { => true }) else { assert false; return }
+            assert response.status == 499 && std.text.from_utf8_lossy(response.body.as_bytes()) == r#"{"error":{"code":499,"type":"request_aborted","message":"client closed request"}}"#
+        }
+    }
+}
+
+test "a refused login is replaced, and what was billed before a failure is counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(.empty()), GatewayModels.Fixed([], [judge_row("openjev-4b"), judge_row("luna", "openai-decisions")]), NoModel } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let desk = GatewayDesk.new()
+        defer desk.release()
+        provide { std.sys.Env.Empty, Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            for k in ["k1", "k2"] { let _ = Book.save(Login.of_key("typesafe", k, false))? }
+            let body = r#"{"model":"MODEL","state":"s","questions":{"a":{"type":"noul","instructions":"?"}}}"#
+            http.ClientStubCtrl.on_post("/v1/systemone", 401, "bad key")
+            http.ClientStubCtrl.on_post("/decisions", 200, r#"{"model":"luna","answers":[],"usage":{"input_tokens":7,"output_tokens":2}}"#)
+            assert media_sent(desk, "POST /v1/systemone", body.replace("MODEL", "openjev-4b")) == r#"401 {"error":{"code":401,"type":"authentication_error","message":"typesafe/openjev-4b API error (401): bad key"}}"#
+            let keys = requests_told().map({ t => t.split(" Bearer ")[1].clone() })
+            assert keys.len() == 2 && keys[0] != keys[1] && Book.clients(0).is_empty()
+            assert media_sent(desk, "POST /v1/systemone", body.replace("MODEL", "luna")) == r#"502 {"error":{"code":502,"type":"upstream_error","message":"typesafe/luna response is missing a \"noul\" answer for question \"a\""}}"#
+            assert Book.clients(0).len() == 1
+        }
+    }
+}

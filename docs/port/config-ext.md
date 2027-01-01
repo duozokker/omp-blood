@@ -1026,7 +1026,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Foreign tool config import
 
-- [ ] EXT-832 (P1) Claude Code: `.claude/skills/*/SKILL.md` (ancestors, not home), `.claude/commands/**/*.md`, `.claude/CLAUDE.md`, `.claude/.mcp.json` then `.claude/mcp.json` (first that declares servers wins). No `~/.claude` user files. packages/coding-agent/src/discovery/claude.ts:32
+- [x] EXT-832 (P1) Claude Code: `.claude/skills/*/SKILL.md` (ancestors, not home), `.claude/commands/**/*.md`, `.claude/CLAUDE.md`, `.claude/.mcp.json` then `.claude/mcp.json` (first that declares servers wins). No `~/.claude` user files. packages/coding-agent/src/discovery/claude.ts:32
 - [x] EXT-833 (P2) Nested Claude commands are also aliased `dir:name`; `commands.enableClaudeProject=false` disables them. packages/coding-agent/src/discovery/claude.ts:155
 - [ ] EXT-834 (P2) Codex: `.codex/config.toml` `[mcp_servers.*]` (project) and `.codex/skills/`; unparsable TOML warns. packages/coding-agent/src/discovery/codex.ts:30
 - [ ] EXT-835 (P2) Codex server mapping: `env_vars` forwarded from env, `env_http_headers`, `bearer_token_env_var` → `Authorization: Bearer`, `tool_timeout_sec`×1000, url → http, command → stdio, `enabled=false` kept as disabled, relative cwd rooted at `.codex`. packages/coding-agent/src/discovery/codex.ts:75
@@ -1042,7 +1042,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 ### Rules and rulebook
 
 - [x] EXT-844 (P1) Rules load from `.omp/rules/*.{md,mdc}` and `<agentDir>/rules`, plus `.agent(s)/rules`; name = file name without extension; first by priority wins per name. packages/coding-agent/src/discovery/builtin.ts:340
-- [ ] EXT-845 (P1) Frontmatter `alwaysApply: true` puts the body in the system prompt `<generic-rules>`; a `description` lists `- name (globs): description` in `<domain-rules>`, readable as `rule://<name>`; neither and no condition = unused. packages/coding-agent/src/capability/rule-buckets.ts:30
+- [x] EXT-845 (P1) Frontmatter `alwaysApply: true` puts the body in the system prompt `<generic-rules>`; a `description` lists `- name (globs): description` in `<domain-rules>`, readable as `rule://<name>`; neither and no condition = unused. packages/coding-agent/src/capability/rule-buckets.ts:30
 - [x] EXT-846 (P1) Top-level `RULES.md` (agent dir and nearest `.omp`) is always-apply whatever its frontmatter, named `RULES` and `RULES@project`. packages/coding-agent/src/discovery/builtin.ts:370
 - [x] EXT-847 (P2) `enabled: false` removes a rule; `ttsr.disabledRules` drops names; `ttsr.builtinRules=false` drops bundled ones. packages/coding-agent/src/capability/rule-buckets.ts:57
 - [x] EXT-848 (P2) `agents` frontmatter (globs, comma lists, `main`, `sub`) restricts a rule to matching agents. packages/coding-agent/src/capability/rule.ts:170
@@ -1222,7 +1222,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Themes
 
-- [ ] EXT-992 (P1) `theme.dark` (titanium) and `theme.light` (light) are picked by the terminal background (OSC 11, else COLORFGBG, else dark). packages/coding-agent/src/ui/theme/service.ts:198
+- [x] EXT-992 (P1) `theme.dark` (titanium) and `theme.light` (light) are picked by the terminal background (OSC 11, else COLORFGBG, else dark). packages/coding-agent/src/ui/theme/service.ts:198
 - [ ] EXT-993 (P2) Custom themes are `<agentDir>/themes/<name>.json` with `name`, `colors`, optional `vars`, `export`, `terminal`, `symbols`; built-in names win. packages/tui/src/theme/loader.ts:2
 - [ ] EXT-994 (P2) All color tokens are required except `thinkingMax`, `btwMode`, `assistantMessageText`, `mdExtensionLink`, `subagent1-6`; missing ones give a grouped error. packages/tui/src/theme/schema.ts:107
 - [ ] EXT-995 (P2) Color values: `#RRGGBB`, 256 index, `vars` reference (nested; missing or circular throws), `""` terminal default. packages/tui/src/theme/loader.ts:1
@@ -1233,7 +1233,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### MCP config
 
-- [ ] EXT-1000 (P1) Servers come from `.omp/mcp.json`, `.omp/.mcp.json`, `<agentDir>/mcp.json|.mcp.json`, extension packages, Claude, Agent Plugins, marketplace plugins, Codex, OpenCode, root `mcp.json`/`.mcp.json`, in that priority; first name wins, no merging. docs/mcp-config.md:40
+- [x] EXT-1000 (P1) Servers come from `.omp/mcp.json`, `.omp/.mcp.json`, `<agentDir>/mcp.json|.mcp.json`, extension packages, Claude, Agent Plugins, marketplace plugins, Codex, OpenCode, root `mcp.json`/`.mcp.json`, in that priority; first name wins, no merging. docs/mcp-config.md:40
 - [x] EXT-1001 (P1) File shape `{$schema?, mcpServers, disabledServers, enabledServers}`; names ≤100 chars of letters, digits, `_ - . :` and single spaces. packages/coding-agent/src/mcp/config-writer.ts:226
 - [x] EXT-1002 (P1) Server fields: `type` stdio|http|sse, `command,args,env,cwd`, `url,headers`, `enabled`, `timeout` (ms, 0 off), `auth`, `oauth`; URL-only infers http, command infers stdio. packages/coding-agent/src/mcp/types.ts:58
 - [x] EXT-1003 (P2) OMP-only fields `requestIdFormat`, `platforms` (else skipped silently, listed under Other platforms), `instructions:false`; ignored in imported foreign configs (platforms list with a bad value is ignored with a warning). docs/mcp-config.md:105
@@ -1248,7 +1248,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-1012 (P2) Claude marketplace plugin timeouts under 1000 are ignored with a warning. docs/mcp-config.md:113
 - [ ] EXT-1013 (P2) Built-in drops: browser MCP servers while the browser prelude is callable; Codex `node_repl` while eval JS is on (`mcp.builtinTransforms`); Exa servers when native Exa search covers them. docs/mcp-config.md:611
 - [ ] EXT-1014 (P2) `mcp.allowedServers` / `--only-mcp a,b` load only the named servers. docs/mcp-config.md:513
-- [ ] EXT-1015 (P2) ACP sessions load only host-passed servers plus `mcp.acpServers` names; a host server wins a name clash. docs/mcp-config.md:523
+- [x] EXT-1015 (P2) ACP sessions load only host-passed servers plus `mcp.acpServers` names; a host server wins a name clash. docs/mcp-config.md:523
 - [x] EXT-1016 (P2) Writers add `$schema`, reject `Server "n" already exists in <path>` and `Server "n" not found in <path>`; disable/enable of foreign-sourced servers uses the user lists, not the foreign file. packages/coding-agent/src/mcp/config-writer.ts:169
 - [ ] EXT-1017 (P2) Named profiles use their own user `mcp.json`. docs/mcp-config.md:20
 
