@@ -97,6 +97,15 @@ const startsLate = extension =>
 	["providers", "shortcuts", "composerShapes", "messageRenderers"].every(name => extension[name].size === 0) &&
 	["writeFallbacks", "deleteFallbacks", "textRenderers", "thinkingRenderers", "linkSchemes"].every(name => extension[name].length === 0);
 
+function composerSide(shape) {
+	try {
+		const side = shape.sideWidth(shape.paddingX ?? 0);
+		if (Number.isSafeInteger(side) && side >= 0) return side;
+	} catch {
+		// A broken layout must not prevent registration of other extensions.
+	}
+}
+
 function describe() {
 	const of = (name, make) => extensions.flatMap(extension => [...extension[name]].map(([key, value]) => make(key, value, extension)));
 	return {
@@ -127,6 +136,7 @@ function describe() {
 		composerShapes: of("composerShapes", (id, shape) => ({
 			id,
 			label: shape.label,
+			sideWidth: composerSide(shape),
 			...Object.fromEntries(["description", "statusAttachment", "bottomBar", "bottomBarGap", "filled", "sideBorders", "gutter", "paddingX"].map(key => [key, shape[key]])),
 		})),
 		fallsBack: { write: extensions.some(extension => extension.writeFallbacks.length > 0), delete: extensions.some(extension => extension.deleteFallbacks.length > 0) },
@@ -304,7 +314,7 @@ async function present({ block, width }) {
 }
 
 /** The chrome of an extension's composer shape around the rows omp wrote. `colors` are the escapes omp draws with. */
-async function composerChrome({ shape: id, rows, width, paddingX, colors = {}, status, imeSafe }) {
+async function composerChrome({ shape: id, rows, cursorRow = 0, width, paddingX, colors = {}, status, imeSafe }) {
 	const shape = last("composerShapes", id)?.composerShapes.get(id);
 	if (!shape) throw new Error(`Unknown composer shape "${id}"`);
 	const draw = await api.loadDrawing();
@@ -320,7 +330,7 @@ async function composerChrome({ shape: id, rows, width, paddingX, colors = {}, s
 		const gutter = shape.gutter ? (first ? shape.gutter : " ".repeat(draw.widthOf(shape.gutter))) : "";
 		const made = shape.row({ ...chrome, text, pad, gutter, first, last: isLast, overflow, imeSafeCursorTail: isLast && shape.sideBorders && imeSafe ? true : undefined });
 		const lines = Array.isArray(made) ? made : made.rows;
-		if (first) textRow = out.length + (Array.isArray(made) ? 0 : made.textRow);
+		if (index === cursorRow) textRow = out.length + (Array.isArray(made) ? 0 : made.textRow);
 		out.push(...lines);
 	});
 	const bottom = shape.bottom?.(chrome);

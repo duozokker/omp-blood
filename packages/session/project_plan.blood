@@ -1,0 +1,223 @@
+/// What a project move has to touch: the folders with the project's sessions, every session that names a path in it, and the
+/// notes that point at sessions. Only reads. How it is carried out is in `project_move.blood`.
+namespace omp.session
+
+pub struct RelocateError {
+    pub message: str
+    /// The call was wrong or came at a bad time; otherwise something broke.
+    pub is_refusal: bool = true
+}
+
+fn no_move(message: str) -> RelocateError { RelocateError { message: message.clone() } }
+
+/// A session somebody writes, as the daemon knows it.
+pub struct Writer {
+    pub id: str
+    pub file: str
+    pub cwd: str = ""
+    pub dirs: Vec<str> = []
+}
+
+/// A small file that gets another text, and maybe another name.
+struct Rewrite { file: str, target: str, text: str, stat: std.sys.Stat }
+
+struct ProjectPlan {
+    /// Folders with sessions that get a new name, and those whose sessions go into a folder that exists.
+    renames: Vec<Rename> = []
+    merges: Vec<Rename> = []
+    sessions: Map<str, HeaderPlace> = Map.new()
+    /// The notes of what sessions changed, see `changes.jsonl`.
+    change_files: Set<str> = Set.new()
+    notes: Vec<Rewrite> = []
+    /// Ids of the sessions that change.
+    ids: Vec<str> = []
+    /// Ids of all sessions of the profile, except those of subagents.
+    on_disk: Set<str> = Set.new()
+}
+
+const CHANGES: str = "changes.jsonl"
+
+fn stands_at(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+
+fn must_be_free(path: str) needs { std.sys.Fs } fails { RelocateError, std.sys.IoError } { if stands_at(path)? { fail no_move("Destination already exists: $path") } }
+
+priv fn entries_in(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.list(dir)) { .Ok(all) => all, .Err(e) => if e.kind is .NotFound { [] } else { fail e } }
+}
+
+priv fn state_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok() }
+
+priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } { match state_of(path) { .Some(st) => st.kind is .File, .None => false } }
+
+priv fn is_plain_dir(path: str) -> bool needs { std.sys.Fs } { match state_of(path) { .Some(st) => st.kind is .Dir, .None => false } }
+
+/// The further folders of a session that are texts.
+priv fn dirs_in(header: std.json.Value) -> Vec<str> { [d.as_str() ?? "" for d in omp.core.items_at(header, "additionalDirectories")] }
+
+/// Whether a path in the header gets a new name.
+priv fn names_moved(mut a: Atlas, header: std.json.Value) -> bool needs { std.sys.Fs } {
+    if omp.core.text_at(header, "cwd") is .Some(cwd) { if a.place(cwd) != cwd { return true } }
+    if omp.core.text_at(header, "parentSession") is .Some(p) { if a.file(p) != p { return true } }
+    for d in dirs_in(header) { if a.place(d) != d { return true } }
+    false
+}
+
+/// Finds everything once more: a writer that was just stopped may have begun a file. `a` learns the new names of the folders.
+fn plan_move(p: Place, mut a: Atlas, is_virtual: bool, writers: Vec<Writer>) -> ProjectPlan needs { std.sys.Fs } fails { RelocateError, std.sys.IoError } {
+    let plan = ProjectPlan {}
+    a.buckets = []
+    let buckets: Vec<Rename> = []
+    let names: Set<str> = Set.new()
+    for r in a.roots {
+        let _ = names.insert(p.folder_name(r.from))
+        for n in p.old_names(r.from) { let _ = names.insert(n.clone()) }
+    }
+    let root = sessions_root(p.agent)
+    for e in entries_in(root)? {
+        let dir = std.path.join(root, e.name)
+        let is_ours = names.contains(e.name)
+        if e.kind is .Symlink && is_ours { fail no_move("Session directory is a symlink: $dir") }
+        if !(e.kind is .Dir) { continue }
+        if plan.look_into(p, mut a, dir, e.name, is_ours)? is .Some(target) { if target != dir { buckets.push(Rename { from: dir, to: target }) } }
+    }
+    for b in buckets {
+        if [x.to.clone() for x in buckets if x.to == b.to].len() > 1 { fail no_move("Multiple session directories would land at ${b.to}") }
+        if !stands_at(b.to)? { plan.renames.push(b.clone()) } else if is_virtual && is_plain_dir(b.to) {
+            for e in entries_in(b.from)? { must_be_free(std.path.join(b.to, e.name))? }
+            plan.merges.push(b.clone())
+        } else { fail no_move("Destination already exists: ${b.to}") }
+    }
+    a.buckets = buckets
+    plan.find_markers(p, mut a)?
+    plan.find_crumbs(p, mut a)?
+    plan.add_writers(mut a, writers)?
+    plan.keep_changing(mut a)
+    plan
+}
+
+/// Takes the sessions of one folder that the move concerns. Answers the folder they belong in, or nothing when it is not
+/// one of this project.
+priv fn ProjectPlan.look_into(mut plan: ProjectPlan, p: Place, mut a: Atlas, dir: str, name: str, is_ours: bool) -> Option<str> needs { std.sys.Fs } fails { RelocateError, std.sys.IoError } {
+    let entries = entries_in(dir)?
+    let (files, moving) = (0u64, 0u64)
+    let has_unreadable = false
+    let targets: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with(".") || !e.name.ends_with(".jsonl") { continue }
+        files += 1
+        let found = if e.kind is .File { header_in_file(std.path.join(dir, e.name)) } else { Option<HeaderPlace>.None }
+        let .Some(h) = found else {
+            has_unreadable = true
+            continue
+        }
+        let _ = plan.on_disk.insert(omp.core.text_or(h.header, "id", ""))
+        let .Some(cwd) = omp.core.text_at(h.header, "cwd") else { continue }
+        let new_cwd = a.place(cwd)
+        if new_cwd == cwd {
+            // A parent is looked at later, when the new names of all folders are known.
+            let is_parted = omp.core.text_at(h.header, "parentSession") is .Some(_)
+            if is_parted || dirs_in(h.header).any({ d => a.place(d) != d }) { plan.sessions.insert(h.file.clone(), h.clone()) }
+            // Where the project lay before: nobody else asks for these, so they travel along as they are.
+            if is_ours && cwd.starts_with("/") && !stands_at(cwd)? { moving += 1 }
+            continue
+        }
+        // Dashes in the name of a folder do not tell a neighbour from a folder within.
+        if p.folder_name(cwd) != name && !p.old_names(cwd).contains(name) { continue }
+        moving += 1
+        if !targets.contains(new_cwd) { targets.push(new_cwd) }
+        plan.sessions.insert(h.file.clone(), h.clone())
+    }
+    if moving == 0 && (!is_ours || files > 0) {
+        if is_ours && has_unreadable { fail no_move("Unreadable session in $dir") }
+        return .None
+    }
+    if moving != files || targets.len() > 1 { fail no_move("Session directory contains files from different projects: $dir") }
+    for e in entries { if e.kind is .Dir && !e.name.starts_with(".") { plan.look_below(std.path.join(dir, e.name))? } }
+    .Some(p.folder_for(if targets.is_empty() { a.roots[0].to.clone() } else { targets[0].clone() }))
+}
+
+/// Subagents' sessions and notes of changes beside a session.
+priv fn ProjectPlan.look_below(mut plan: ProjectPlan, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in entries_in(dir)? {
+        if e.name.starts_with(".") || e.name == "local" || e.name == "blobs" { continue }
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir { plan.look_below(path)? } else if e.kind is .File && e.name == CHANGES { let _ = plan.change_files.insert(path) } else if e.kind is .File && e.name.ends_with(".jsonl") {
+            if header_in_file(path) is .Some(h) { plan.sessions.insert(path, h) }
+        }
+    }
+}
+
+/// The small files of a folder, with their text and state.
+priv fn pointers_in(dir: str) -> Vec<Rewrite> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Rewrite> = []
+    for e in entries_in(dir)? {
+        if !(e.kind is .File) || e.name.starts_with(".") { continue }
+        let file = std.path.join(dir, e.name)
+        out.push(Rewrite { file: file.clone(), target: file.clone(), text: std.text.from_utf8_lossy(std.sys.Fs.read(file)?.view_of()), stat: std.sys.Fs.stat(file)? })
+    }
+    out
+}
+
+/// Sessions that lie elsewhere have a marker whose name is the hash of where.
+priv fn ProjectPlan.find_markers(mut plan: ProjectPlan, p: Place, mut a: Atlas) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(p.agent, "custom-session-files")
+    for n in pointers_in(dir)? {
+        let file = n.text.trim().clone()
+        if !file.starts_with("/") || file.contains("\0") { continue }
+        let target = a.file(file)
+        if target != file { plan.notes.push(Rewrite { file: n.file.clone(), target: std.path.join(dir, hash_path(target)), text: target.clone(), stat: n.stat.clone() }) }
+        if plan.sessions.contains(file) || !is_plain_file(file) { continue }
+        let .Some(h) = header_in_file(file) else { continue }
+        let .Some(cwd) = omp.core.text_at(h.header, "cwd") else { continue }
+        if target != file || a.place(cwd) != cwd { plan.sessions.insert(file, h) }
+    }
+}
+
+/// What each terminal used last.
+priv fn ProjectPlan.find_crumbs(mut plan: ProjectPlan, p: Place, mut a: Atlas) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for n in pointers_in(std.path.join(p.agent, "terminal-sessions"))? {
+        let .Some(c) = parse_crumb(n.text) else { continue }
+        let cwd = a.place(c.cwd)
+        let file = if c.file.starts_with("/") { std.path.normalize(c.file) } else { std.path.normalize(std.path.join(c.cwd, c.file)) }
+        let moved = a.file(file)
+        if cwd == c.cwd && moved == file { continue }
+        let lines = n.text.split("\n")
+        let rest = [l.clone() for l in lines[2..lines.len()]]
+        let text = "$cwd\n${if c.file.starts_with("/") { moved } else { std.path.relative(cwd, moved) }}"
+        for l in rest { text.push("\n$l") }
+        plan.notes.push(Rewrite { file: n.file.clone(), target: n.file.clone(), text, stat: n.stat.clone() })
+    }
+}
+
+/// Whether the move changes a path of a writer whose session is not among those on disk.
+fn ProjectPlan.concerns(plan: ProjectPlan, mut a: Atlas, w: Writer) -> bool needs { std.sys.Fs } {
+    if plan.on_disk.contains(w.id) { return false }
+    a.file(w.file) != w.file || (!w.cwd.is_empty() && a.place(w.cwd) != w.cwd) || w.dirs.any({ d => a.place(d) != d })
+}
+
+/// A program may write a session that no folder or marker leads to.
+priv fn ProjectPlan.add_writers(mut plan: ProjectPlan, mut a: Atlas, writers: Vec<Writer>) needs { std.sys.Fs } fails { RelocateError, std.sys.IoError } {
+    for w in writers {
+        // A session without an answer has no file yet.
+        if plan.sessions.contains(w.file) || !plan.concerns(mut a, w) || !stands_at(w.file)? { continue }
+        let found = header_in_file(w.file)
+        if found is .Some(h) { if omp.core.text_or(h.header, "id", "") == w.id {
+            plan.sessions.insert(w.file.clone(), h.clone())
+            continue
+        } }
+        fail no_move("Live session ${w.id} no longer matches ${w.file}; retry after it settles")
+    }
+}
+
+/// Lets go of the sessions that stay as they are.
+priv fn ProjectPlan.keep_changing(mut plan: ProjectPlan, mut a: Atlas) needs { std.sys.Fs } {
+    let all = std.mem.replace(mut plan.sessions, Map.new())
+    for (file, h) in all.entries() {
+        if a.file(file) == file && !names_moved(mut a, h.header) { continue }
+        let id = omp.core.text_or(h.header, "id", "")
+        if !plan.ids.contains(id) { plan.ids.push(id) }
+        let changes = std.path.join(file[0..file.len().saturating_sub(".jsonl".len())].clone(), CHANGES)
+        if is_plain_file(changes) { let _ = plan.change_files.insert(changes) }
+        plan.sessions.insert(file.clone(), h.clone())
+    }
+}

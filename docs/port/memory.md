@@ -247,7 +247,7 @@ Paths below `packages/coding-agent/src/` unless they start with `packages/` or `
 - [ ] MEM-160 (P3) `mnemopi` CLI commands: `store, recall, update, delete, stats, sleep, scratchpad read|write|clear, bank list|create|delete, export, import, diagnose, mcp`, with `Usage: …` and `Unknown command: <c>` errors. packages/mnemopi/src/cli.ts:130
 - [ ] MEM-161 (P3) Stdio MCP server (protocol `2024-11-05`, server `mnemopi` 3.1.2) with tools `mnemopi_{remember,recall,shared_remember,shared_recall,shared_forget,shared_stats,sleep,stats,invalidate,validate,get,triple_add,triple_query,scratchpad_write,scratchpad_read,scratchpad_clear,export,update,forget,import,diagnose,graph_query,graph_link}`; results are pretty JSON, errors `{status:"error",message}`; notifications get no reply. packages/mnemopi/src/mcp-tools.ts:285, packages/mnemopi/src/mcp-server.ts:50
 - [ ] MEM-162 (P3) Export is `{mnemopi_export:{version:"1.0",…}, working_memory, episodic_memory, episodic_embeddings, scratchpad, consolidation_log}`; import skips existing ids unless forced and marks imported working rows consolidated. packages/mnemopi/src/core/beam/store.ts:1047
-- [ ] MEM-163 (P3) The scratchpad keeps per-session notes, newest first, at most `MNEMOPI_SP_MAX` (1000). packages/mnemopi/src/core/beam/store.ts:1016
+- [x] MEM-163 (P3) The scratchpad keeps per-session notes, newest first, at most `MNEMOPI_SP_MAX` (1000). packages/mnemopi/src/core/beam/store.ts:1016
 - [ ] MEM-164 (P3) The legacy triples store is migrated once to the annotations split. packages/mnemopi/src/core/migrations/e6-triplestore-split.ts:1
 
 ### Hindsight backend (remote server)
@@ -384,7 +384,7 @@ Slash, path, `@`, `^model`, `#123` and emoji completion lists are rows of `tui-a
 - [ ] MEM-271 (P1) Invalid tool arguments report `<path> must be <expected> (was <actual>)` / `(was missing)`, several errors joined by newline, several failures of one value as `… must be...` with `◦` bullets. packages/omptype/src/errors.ts:105, packages/omptype/src/errors.ts:398
 - [ ] MEM-272 (P1) Validation fills absent defaults, keeps, rejects or deletes undeclared keys per schema and does not mutate the input; morphs and narrows run after defaults. packages/omptype/src/interp.ts:1
 - [x] MEM-273 (P2) `toJsonSchema` targets draft-07 (`definitions`, `additionalItems`) or 2020-12 (`$defs`, `prefixItems`), recursive types become `$ref`, non-representable nodes use the `fallback` option. packages/omptype/src/json-schema.ts:25
-- [ ] MEM-274 (P2) Tool wire schemas are post-processed: `key /** text */` comments become property descriptions, nullable scalar `anyOf` collapses to one typed schema with `null` in `enum`, empty subschemas are normalised. packages/ai/src/utils/schema/wire.ts:40
+- [x] MEM-274 (P2) Tool wire schemas are post-processed: `key /** text */` comments become property descriptions, nullable scalar `anyOf` collapses to one typed schema with `null` in `enum`, empty subschemas are normalised. packages/ai/src/utils/schema/wire.ts:40
 - [ ] MEM-275 (P2) Extension and custom tools may declare schemas with TypeBox-style or zod-style builders that produce the same wire schema. packages/omptype/src/typebox.ts:1, packages/omptype/src/zod.ts:1
 - [ ] MEM-276 (P2) Arbitrary JSON Schema (MCP tools, output schemas) validates per draft 2020-12 and 7, including `$ref`, `$dynamicRef`, `unevaluated*`, `$id/$anchor`, formats only when a check is given, and fills defaults. packages/omptype/src/from-json-schema.ts:1, packages/omptype/src/jsonschema/validator.ts:1
 
