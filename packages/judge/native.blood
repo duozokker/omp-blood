@@ -1,0 +1,468 @@
+/// Models whose API takes typed questions and answers them with probabilities. Mirrors upstream's `judgment/native.ts` and its dialects.
+namespace omp.judge
+
+/// What a provider said, its answers by question.
+priv struct Judged { model: str = "", answers: Vec<(str, std.json.Value)> = [], refused: Vec<str> = [], usage: omp.core.Usage = omp.core.Usage {} }
+
+/// How long one try may take.
+priv const NATIVE_PATIENCE_MS: u64 = 10_000
+priv const NATIVE_TRIES: u64 = 3
+priv const LONGEST_NATIVE_WAIT_MS: u64 = 5_000
+priv const MOST_ANSWER_BYTES: u64 = 16_777_216
+
+/// Where the request goes, and how it is signed.
+priv struct Address { url: str, token: str, header: str = "" }
+
+/// Cloudflare's login keeps the account beside the token.
+priv fn native_address(m: omp.core.Model, base: str, name: str, key: str) -> Result<Address, str> {
+    let rest = base.clone()
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let path = match m.api {
+        "openrouter-decisions" | "openai-decisions" | "google-decisions" => "/decisions",
+        "liquid-systemone" => "/decisions/v1/systemone",
+        _ => "/v1/systemone",
+    }
+    match m.api {
+        "google-decisions" => .Ok(Address { url: "$rest$path", token: key.clone(), header: "x-goog-api-key" }),
+        "ollama-systemone" => .Ok(Address { url: "${without_end(rest, ["/v1", "/api"])}$path", token: key.clone() }),
+        "subq-systemone" | "stencil-systemone" => .Ok(Address { url: "${without_end(rest, ["/v1"])}$path", token: key.clone() }),
+        "workers-ai-systemone" => {
+            let login = (try std.json.Value.parse(key)).ok() ?? .Null
+            let token = omp.core.text_or(login, "token", key).trim().clone()
+            if !rest.contains("<account>") { return .Ok(Address { url: "$rest/$name", token }) }
+            let account = omp.core.text_or(login, "accountId", "").trim().clone()
+            if account.is_empty() { return .Err("Cloudflare account ID is required: log in to Cloudflare Workers AI again or set CLOUDFLARE_ACCOUNT_ID") }
+            .Ok(Address { url: "${rest.replace("<account>", account)}/$name", token })
+        },
+        _ => .Ok(Address { url: "$rest$path", token: key.clone() }),
+    }
+}
+
+priv fn without_end(url: str, ends: Vec<str>) -> str {
+    for e in ends { if url.ends_with(e) { return url[0..url.len() - e.len()].clone() } }
+    url.clone()
+}
+
+/// The state as text, for APIs that take no JSON.
+priv fn plain_state(state: std.json.Value) -> str { match state { .Str(s) => s.clone(), _ => state.encode() } }
+
+/// Every string inside a value, changed by `f`. Keys stay.
+priv fn with_strings(v: std.json.Value, f: str -> str) -> std.json.Value {
+    match v {
+        .Str(s) => .Str(f(s)),
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(with_strings(items[i], f)) }
+            omp.core.list(move out)
+        },
+        .Object { .. } => {
+            let o = omp.core.Obj.new()
+            omp.core.each_field(v) { key, x => o.put(key, with_strings(x, f)) }
+            omp.core.Obj.done(move o)
+        },
+        _ => v.clone(),
+    }
+}
+
+priv const MEDIA_ADDRESS: str = r"data:((?:image|audio|video)/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*|application/pdf)(?:;[^;,\s]*)*;base64,[A-Za-z0-9+/=_-]*"
+
+/// Nace refuses text with a picture, sound, film or PDF inside, so the place only says what was there.
+priv fn without_media(text: str) -> str {
+    if !text.contains(";base64,") { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    while omp.llm.caught(MEDIA_ADDRESS, text, from) is .Some(c) {
+        out.push(text[from..c.end - c.groups[0].len()])
+        out.push("[${c.groups[1]} base64 data URL]")
+        from = c.end
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// A question as the System One routes take it; for Google and OpenAI see below.
+priv fn system_one_question(q: Question) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", match q.kind { .Choice { .. } => "choice", .YesNo { .. } => "noul", .Score { .. } => "score", .Box { .. } => "box" })
+    o.text("instructions", q.ask)
+    match q.kind {
+        .Choice { options } => {
+            let c = omp.core.Obj.new()
+            for (label, why) in options { match why { .Some(w) => c.text(label, w), .None => c.null(label) } }
+            o.put("criteria", omp.core.Obj.done(move c))
+        },
+        .YesNo { yes, no } => if yes is .Some(_) || no is .Some(_) { o.put("criteria", both_sides(yes, no, "true", "false")) },
+        .Score { levels } => o.list("criteria", levels.map({ l => std.json.Value.Str(l.clone()) })),
+        .Box { .. } => {},
+    }
+    omp.core.Obj.done(move o)
+}
+
+priv fn both_sides(yes: Option<str>, no: Option<str>, yes_key: str, no_key: str) -> std.json.Value {
+    let c = omp.core.Obj.new()
+    if yes is .Some(y) { c.text(yes_key, y) }
+    if no is .Some(n) { c.text(no_key, n) }
+    omp.core.Obj.done(move c)
+}
+
+priv fn google_question(q: Question) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    match q.kind {
+        .YesNo { yes, no } => {
+            o.text("type", "noul")
+            o.text("instructions", q.ask)
+            if yes is .Some(_) || no is .Some(_) { o.put("criteria", both_sides(yes, no, "true_description", "false_description")) }
+        },
+        .Choice { options } => {
+            o.text("type", "choice")
+            o.text("instructions", q.ask)
+            let c = omp.core.Obj.new()
+            for (label, why) in options { c.text(label, why ?? "") }
+            o.put("criteria", omp.core.Obj.done(move c))
+        },
+        _ => return system_one_question(q),
+    }
+    omp.core.Obj.done(move o)
+}
+
+priv fn openai_question(q: Question) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", match q.kind { .Choice { .. } => "choice", .Score { .. } => "score", _ => "predicate" })
+    o.text("name", q.id)
+    let ask = q.ask.clone()
+    if q.kind is .YesNo { yes, no } && (yes is .Some(_) || no is .Some(_)) {
+        // Upstream's prompt files lose their outer white space.
+        ask = ask.trim().clone()
+        if yes is .Some(y) && !y.is_empty() { ask.push("\n\nTrue means: $y") }
+        if no is .Some(n) && !n.is_empty() { ask.push("\n\nFalse means: $n") }
+        ask = ask.trim().clone()
+    }
+    o.text("instructions", ask)
+    match q.kind {
+        .Choice { options } => o.list("choices", options.map({ x =>
+            let c = omp.core.Obj.new()
+            c.text("value", x.0)
+            if x.1 is .Some(why) { c.text("description", why) }
+            omp.core.Obj.done(move c)
+        })),
+        .Score { levels } => o.list("levels", levels.map({ l =>
+            let c = omp.core.Obj.new()
+            c.text("label", l)
+            omp.core.Obj.done(move c)
+        })),
+        _ => {},
+    }
+    omp.core.Obj.done(move o)
+}
+
+priv fn is_plain_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() { if !std.text.is_ascii_alnum(id.byte(i)) && id.byte(i) != '_' && id.byte(i) != '-' { return false } }
+    true
+}
+
+/// The names questions travel under: their own, or `q0`, `q1`, … where the server would refuse one of them.
+priv fn sent_ids(api: str, questions: Vec<Question>) -> Vec<str> {
+    let is_choosy = ["openrouter-decisions", "ollama-systemone", "stencil-systemone"].any({ a => a == api })
+    let by_place = api == "google-decisions" || (is_choosy && questions.any({ q => !is_plain_id(q.id) }))
+    let out: Vec<str> = []
+    for i in 0..questions.len() { out.push(if by_place { "q$i" } else { questions[i].id.clone() }) }
+    out
+}
+
+/// The body of a request. `name` is the model on the wire.
+pub fn native_body(api: str, name: str, state: std.json.Value, questions: Vec<Question>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    if api == "openai-decisions" {
+        o.text("model", name)
+        o.text("input", plain_state(state))
+        o.list("questions", questions.map({ q => openai_question(q) }))
+        return omp.core.Obj.done(move o)
+    }
+    let ids = sent_ids(api, questions)
+    let asked = omp.core.Obj.new()
+    for i in 0..questions.len() { asked.put(ids[i], if api == "google-decisions" { google_question(questions[i]) } else { system_one_question(questions[i]) }) }
+    let list = omp.core.Obj.done(move asked)
+    if api == "google-decisions" {
+        o.text("model", name)
+        o.text("input", plain_state(state))
+    } else {
+        o.put("state", if api == "nace-systemone" { with_strings(state, { s => without_media(s) }) } else { state.clone() })
+        let parts = name.split("/")
+        o.text("model", if api == "workers-ai-systemone" { parts[parts.len() - 1] } else { name })
+    }
+    o.put("questions", if api == "nace-systemone" { with_strings(list, { s => without_media(s) }) } else { list })
+    omp.core.Obj.done(move o)
+}
+
+priv fn is_row(v: std.json.Value) -> bool { v is .Object { .. } }
+priv fn is_numeric(v: std.json.Value, key: str) -> bool { match omp.core.at(v, key) { .Some(x) => x.as_f64() is .Some(_), .None => false } }
+
+/// `[{value, probability}]` as a map.
+priv fn odds_of(v: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(list) = v else { return .None }
+    let o = omp.core.Obj.new()
+    match list {
+        .List { items } => for i in 0..items.len() {
+            let name = match omp.core.at(items[i], "value") ?? .Null { .Str(s) => s.clone(), .Bool(b) => "$b", x => if x.as_f64() is .Some(_) { x.encode() } else { return .None } }
+            if !is_numeric(items[i], "probability") { return .None }
+            o.put(name, omp.core.at(items[i], "probability") ?? .Null)
+        },
+        _ => return .None,
+    }
+    .Some(numbered_first(omp.core.Obj.done(move o)))
+}
+
+/// An object in JavaScript's order: names that are whole numbers come first, by size.
+fn numbered_first(v: std.json.Value) -> std.json.Value {
+    let numbered: Vec<(u64, std.json.Value)> = []
+    let named: Vec<(str, std.json.Value)> = []
+    omp.core.each_field(v) { k, x =>
+        let n = (try std.num.parse_u64(k)).ok() ?? 4_294_967_295
+        if n < 4_294_967_295 && "$n" == k { numbered.push((n, x.clone())) } else { named.push((k.clone(), x.clone())) }
+    }
+    if numbered.is_empty() { return v.clone() }
+    numbered.sort_by({ a, b => a.0.cmp(b.0) })
+    let o = omp.core.Obj.new()
+    for (n, x) in numbered { o.put("$n", x.clone()) }
+    for (k, x) in named { o.put(k, x.clone()) }
+    omp.core.Obj.done(move o)
+}
+
+/// A map whose values are all numbers.
+priv fn odds_map(v: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(map) = v else { return .None }
+    if !is_row(map) { return .None }
+    let is_good = true
+    omp.core.each_field(map) { _, x => if x.as_f64() is .None { is_good = false } }
+    if is_good { .Some(numbered_first(map)) } else { .None }
+}
+
+/// An answer of OpenAI or Google in System One's words, or nothing when a part is missing.
+priv fn translated(v: std.json.Value, odds: Option<std.json.Value>, yes_type: str, yes_key: str) -> Option<std.json.Value> {
+    let kind = omp.core.text_or(v, "type", "")
+    let o = omp.core.Obj.new()
+    if kind == yes_type {
+        if !is_numeric(v, yes_key) { return .None }
+        o.text("type", "noul")
+        o.put("noul", omp.core.at(v, yes_key) ?? .Null)
+        return .Some(omp.core.Obj.done(move o))
+    }
+    let p = odds ?? return .None
+    if (kind != "choice" && kind != "score") || !is_numeric(v, "confidence") { return .None }
+    o.text("type", kind)
+    if kind == "score" {
+        if !is_numeric(v, "score") { return .None }
+        o.put("score", omp.core.at(v, "score") ?? .Null)
+    } else {
+        match omp.core.at(v, "choice") ?? .Null { .Str(s) => o.text("choice", s), .Bool(b) => o.text("choice", "$b"), _ => return .None }
+    }
+    o.put("probabilities", p.clone())
+    o.put("confidence", omp.core.at(v, "confidence") ?? .Null)
+    .Some(omp.core.Obj.done(move o))
+}
+
+priv fn counted_tokens(v: std.json.Value, keys: Vec<str>) -> u64 {
+    for k in keys { if omp.core.at(v, k) is .Some(x) && x.as_f64() is .Some(n) { return if n > 0.0 { n.to_u64() } else { 0 } } }
+    0
+}
+
+/// What the provider answered, or nothing when this is no answer of its API.
+priv fn native_answer(api: str, reply: std.json.Value, questions: Vec<Question>) -> Option<Judged> {
+    if api == "workers-ai-systemone" && omp.core.at(reply, "result") is .Some(inner) { if native_answer("typesafe", inner, questions) is .Some(j) { return .Some(j) } }
+    if !is_row(reply) { return .None }
+    let given = omp.core.at(reply, "answers") ?? return .None
+    let used = omp.core.at(reply, "usage") ?? .Null
+    let j = Judged { model: if api == "google-decisions" { "" } else { omp.core.text_or(reply, "model", "") } }
+    if api == "openai-decisions" {
+        if !(given is .List { .. }) { return .None }
+        for row in omp.core.items_at(reply, "answers") {
+            let name = omp.core.text_at(row, "name") ?? continue
+            if omp.core.text_or(row, "type", "") == "refusal" { j.refused.push(name); continue }
+            if translated(row, odds_of(omp.core.at(row, "probabilities")), "predicate", "probability") is .Some(v) { j.answers.push((name, v)) }
+        }
+        j.usage.input = counted_tokens(used, ["input_tokens", "prompt_tokens"])
+        j.usage.output = counted_tokens(used, ["output_tokens", "completion_tokens"])
+    } else {
+        if !is_row(given) { return .None }
+        let ids = sent_ids(api, questions)
+        for i in 0..questions.len() {
+            let row = omp.core.at(given, ids[i]) ?? continue
+            if api == "google-decisions" {
+                if translated(row, odds_map(omp.core.at(row, "probabilities")), "noul", "noul") is .Some(v) { j.answers.push((questions[i].id.clone(), v)) }
+                continue
+            }
+            if omp.core.text_or(row, "type", "") == "refusal" { j.refused.push(questions[i].id.clone()) }
+            j.answers.push((questions[i].id.clone(), row))
+        }
+        if api == "google-decisions" {
+            j.usage.input = counted_tokens(used, ["total_input_tokens"])
+            j.usage.output = counted_tokens(used, ["total_output_tokens"])
+        } else {
+            j.usage.input = counted_tokens(used, ["input_tokens"])
+            j.usage.output = counted_tokens(used, ["output_tokens"])
+            if omp.core.at(used, "cost") is .Some(c) && c.as_f64() is .Some(n) {
+                j.usage.cost.input = n
+                j.usage.cost.total = n
+            }
+        }
+    }
+    j.usage.total = j.usage.input + j.usage.output
+    .Some(j)
+}
+
+/// Why the answers do not do, or nothing. Every question needs one of its own type.
+priv fn native_flaw(label: str, j: Judged, questions: Vec<Question>) -> str {
+    for q in questions {
+        if j.refused.contains(q.id) { return "$label refused to answer question \"${q.id}\"" }
+        let want = match q.kind { .Choice { .. } => "choice", .YesNo { .. } => "noul", .Score { .. } => "score", .Box { .. } => "box" }
+        let v = omp.core.field(j.answers, q.id) ?? .Null
+        if omp.core.text_or(v, "type", "") != want { return "$label response is missing a \"$want\" answer for question \"${q.id}\"" }
+        if want == "noul" {
+            let n = omp.core.at(v, "noul") ?? .Null
+            let p = n.as_f64() ?? -1.0
+            if !(p >= 0.0 && p <= 1.0) { return "$label response has an out-of-range \"noul\" answer for question \"${q.id}\": ${plain_state(n)}" }
+        }
+    }
+    ""
+}
+
+/// The answers as the cell sees them: it calls upstream's `noul` a `bool`.
+priv fn for_cell(j: Judged) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    for (id, v) in j.answers {
+        if omp.core.text_or(v, "type", "") != "noul" { o.put(id, v.clone()); continue }
+        let b = omp.core.Obj.new()
+        b.text("type", "bool")
+        b.put("bool", omp.core.at(v, "noul") ?? .Null)
+        o.put(id, omp.core.Obj.done(move b))
+    }
+    numbered_first(omp.core.Obj.done(move o))
+}
+
+/// What the session's books keep of a judgment: which state it was, by its hash, and the plain answers.
+priv fn judgment_record(state: std.json.Value, j: Judged) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("state", std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(omp.util.stable_json(state)))))
+    let all = omp.core.Obj.new()
+    for (id, v) in j.answers {
+        let kind = omp.core.text_or(v, "type", "")
+        if kind == "noul" { all.put(id, omp.core.at(v, "noul") ?? .Null) }
+        else if kind == "choice" || kind == "score" { all.put(id, omp.core.list([omp.core.at(v, kind) ?? .Null, omp.core.at(v, "confidence") ?? .Null])) }
+    }
+    o.put("answers", numbered_first(omp.core.Obj.done(move all)))
+    omp.core.Obj.done(move o)
+}
+
+/// Sends one body until an answer comes. Trouble that passes gets three tries; a refused key is replaced once. `end_ms` is when all of it
+/// has to be over, 0 for no such time.
+priv fn native_send(m: omp.core.Model, name: str, body: str, work: Work, end_ms: u64) -> Result<std.json.Value, Fault> needs { Desk, omp.catalog.Keys, http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let late = Fault { message: "The operation timed out.", is_late: true }
+    let key = omp.catalog.Keys.key(m.provider, "") ?? ""
+    let tries: u64 = 1
+    let is_renewed = false
+    loop {
+        if is_unwanted(work) { return .Err(Fault { message: "judgment aborted", is_stopped: true }) }
+        let now = wall_ms()
+        if end_ms > 0 && now >= end_ms { return .Err(late.clone()) }
+        let to = match native_address(m, m.base_url, name, key) { .Ok(a) => a, .Err(why) => return .Err(Fault { message: why.clone() }) }
+        let patience = if end_ms > 0 { std.num.min(end_ms - now, NATIVE_PATIENCE_MS) } else { NATIVE_PATIENCE_MS }
+        let r = http.ClientRequest.post(to.url).with_json_body(body)
+        r.timeout = http.ClientTimeout { connect_ms: patience, headers_ms: patience, total_ms: patience, idle_ms: patience }
+        r.max_response_bytes = MOST_ANSWER_BYTES
+        let rows: Vec<(str, str)> = [("User-Agent", "omp/${omp.core.VERSION}")]
+        rows.append_cloned(omp.catalog.headers_of(m.raw))
+        rows.push(if to.header.is_empty() { ("Authorization", "Bearer ${to.token}") } else { (to.header.clone(), to.token.clone()) })
+        rows.push(("Accept", "application/json"))
+        for (k, v) in rows { r.headers.set(k, v) catch { _ => return .Err(Fault { message: "The API key or the header $k has characters HTTP does not allow" }) } }
+        let got = omp.core.beside<Option<Result<http.ClientResponse, http.ClientError>>>({ => .Some(try http.Client.execute(r)) }, { =>
+            if is_unwanted(work) { return .Some(.None) }
+            std.sys.Clock.sleep(std.time.millis(5))
+            .None
+        }) ?? return .Err(Fault { message: "judgment aborted", is_stopped: true })
+        let fault = late.clone()
+        let wait = std.num.min(500 << (tries - 1), LONGEST_NATIVE_WAIT_MS)
+        match got {
+            .Ok(x) => {
+                let text = std.text.from_utf8_lossy(x.body)
+                if x.is_ok() {
+                    return match (try std.json.Value.parse(text)) { .Ok(v) => .Ok(v), .Err(_) => .Err(Fault { message: "${m.provider}/$name returned a malformed judgment response" }) }
+                }
+                let status = x.status.to_u64()
+                fault = Fault { message: "${m.provider}/$name API error ($status): $text", status }
+                if (status == 401 || status == 403) && !is_renewed {
+                    is_renewed = true
+                    if omp.catalog.Keys.key(m.provider, key) is .Some(other) && other != key {
+                        key = other
+                        continue
+                    }
+                }
+                if !(status == 408 || status == 429 || status >= 500) || text.contains("upstream_credentials_exhausted") { return .Err(fault.clone()) }
+                if omp.llm.retry_after_ms(x.headers, std.sys.Clock.wall()) is .Some(ms) { wait = std.num.min(ms, LONGEST_NATIVE_WAIT_MS) }
+            },
+            .Err(e) => if end_ms == 0 || wall_ms() < end_ms { fault = Fault { message: if e is .Request { kind: .Timeout { .. }, .. } { late.message.clone() } else { e.describe() } } },
+        }
+        if tries >= NATIVE_TRIES || fault.is_late { return .Err(fault.clone()) }
+        tries += 1
+        let until = wall_ms() + wait
+        while wall_ms() < until {
+            if is_unwanted(work) { return .Err(Fault { message: "judgment aborted", is_stopped: true }) }
+            if end_ms > 0 && wall_ms() >= end_ms { return .Err(late.clone()) }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+}
+
+/// One native model's answers. More questions than it takes at once go in several requests. The attempt is booked once, also when it failed.
+/// `limit_ms`: how long it may take when another judge of the person's choice waits behind it, 0 for no limit.
+priv fn judged_natively(finder: omp.catalog.Finder, t: Try, a: Ask, work: Work, limit_ms: u64) -> Result<Verdict, Fault>
+    needs { Desk, omp.core.Settings, omp.core.Front, omp.catalog.Keys, omp.config.Secrets, omp.agent.Purse, http.Client, std.sys.Clock, std.tasks.Tasks }
+{
+    let m = t.model
+    if m.provider == "github-copilot" { return .Err(Fault { message: "not ported yet: judging with ${m.provider}" }) }
+    let name = m.request_id ?? m.id
+    let begun = wall_ms()
+    let end = if limit_ms > 0 { begun + limit_ms } else { 0 }
+    let most = match finder.rules.axis(m.raw, "judgmentQuestionsMax") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+    if most == 0 { most = a.questions.len() }
+    let state = with_strings(a.state, { s => omp.config.Secrets.hide(s) })
+    let all = Judged {}
+    let fault: Option<Fault> = .None
+    let from: u64 = 0
+    while from < a.questions.len() && fault is .None {
+        let some: Vec<Question> = []
+        for i in from..std.num.min(from + most, a.questions.len()) { some.push(a.questions[i].clone()) }
+        from += most
+        match native_send(m, name, native_body(m.api, name, state, some).encode(), work, end) {
+            .Err(f) => fault = .Some(f.clone()),
+            .Ok(reply) => match native_answer(m.api, reply, some) {
+                .None => fault = .Some(Fault { message: "${m.provider}/$name returned a malformed judgment response" }),
+                .Some(j) => {
+                    // An answer that does not do was billed all the same.
+                    if j.usage.cost.total == 0.0 { j.usage.cost = omp.catalog.cost(m, j.usage, [], begun.to_i64()) }
+                    all.usage.input += j.usage.input
+                    all.usage.output += j.usage.output
+                    all.usage.total += j.usage.total
+                    all.usage.cost.input += j.usage.cost.input
+                    all.usage.cost.output += j.usage.cost.output
+                    all.usage.cost.total += j.usage.cost.total
+                    let why = native_flaw("${m.provider}/$name", j, some)
+                    if !why.is_empty() { fault = .Some(Fault { message: why }) }
+                    if all.model.is_empty() { all.model = j.model.clone() }
+                    all.answers.append_cloned(j.answers)
+                },
+            },
+        }
+    }
+    let note = omp.core.Message { role: .Assistant, api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), usage: all.usage.clone(), stop: .Stop }
+    note.put_extra("duration", std.json.Value.from_u64(wall_ms() - begun))
+    if fault is .Some(f) {
+        note.stop = if f.is_stopped || f.is_late { .Aborted } else { .Error }
+        note.error = .Some(f.message.clone())
+        all.answers = []
+    }
+    book(a.owner, a.purpose, .Some("typesafe"), note, .None, .Some(judgment_record(a.state, all)))
+    if !a.batch.is_empty() { at_desk { mut d => if batch_at(d, a.batch) is .Some(i) { d.batches[i].cost += all.usage.cost.total } } }
+    if fault is .Some(f) { return .Err(f.clone()) }
+    .Ok(Verdict { answers: for_cell(all), model: "${m.provider}/${if all.model.is_empty() { name } else { all.model.clone() }}" })
+}

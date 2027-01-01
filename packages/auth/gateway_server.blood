@@ -1,0 +1,283 @@
+/// The auth gateway: programs of this machine reach the providers through it and never see a login (`auth-gateway/server.ts`).
+///
+/// `serve_gateway(site, desk, { url => … })` runs on a `Book`, mostly `Book.Broker`, until `GatewayDesk.stop`. What it can serve
+/// comes from `GatewayModels`. The routes that call a model are not ported yet and say so.
+namespace omp.auth
+
+pub struct GatewaySite {
+    /// `host:port`, or a port of this machine; port 0 takes a free one.
+    pub bind: str = "127.0.0.1:4000"
+    /// Who knows it may ask everything. Empty lets everybody in unless there are `clients`.
+    pub token: str = ""
+    /// Clients with a token of their own. A list, even an empty one, asks everybody for a token.
+    pub clients: Option<Vec<GatewayClient>> = .None
+    /// The file they come from, read again every `clients_ms`, and its text at the start.
+    pub clients_path: str = ""
+    pub clients_text: str = ""
+    pub clients_ms: i64 = 10_000
+    pub version: str = ""
+    pub trusts_proxy: bool = false
+    /// Providers that are not served (`disabledProviders`).
+    pub excluded: Vec<str> = []
+    pub rules: UsageRules = UsageRules {}
+}
+
+/// A model in the gateway's list.
+pub struct GatewayModel {
+    pub provider: str
+    pub id: str
+    pub name: str
+    pub api: str
+    /// `chat`, `judge`, `image`, `tts`, `stt`, `embedding`, `rerank` or `video`.
+    pub kind: str = "chat"
+    pub context: Option<u64> = .None
+    pub max_output: Option<u64> = .None
+    pub input: Vec<str> = ["text"]
+    pub has_tools: bool = true
+}
+
+/// The models of providers that have a login here. Asked anew for every list, so a layer can follow logins and the catalogue.
+pub shareable service GatewayModels { fn listed() -> Vec<GatewayModel>; }
+
+pub layer GatewayModels.Fixed(models: Vec<GatewayModel>): GatewayModels { fn listed() -> Vec<GatewayModel> { models.clone() } }
+
+priv const GATEWAY_ROUTES: str = "/v1/usage|/v1/credentials/check|/v1/models"
+/// Routes of upstream that call a model.
+priv const MODEL_ROUTES: str = "POST /v1/chat/completions|POST /v1/messages|POST /v1/responses|POST /v1/pi/stream|GET /v1/pi/models|POST /v1/systemone|POST /alpha/decisions|POST /v1/images/generations|POST /v1/images|POST /v1/images/edits|POST /v1/audio/speech|POST /v1/audio/transcriptions|POST /v1/embeddings|POST /v1/rerank|POST /v1/spotlight|GET /v1/spotlight|POST /v1/videos|GET /v1/tunnel"
+priv const CORS: [(str, str); 5] = [
+    ("Access-Control-Allow-Origin", "*"),
+    ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+    ("Access-Control-Allow-Headers", "authorization, content-type, anthropic-version, anthropic-beta, anthropic-user-profile-id, openai-organization, openai-project, x-stainless-*, x-api-key, x-stencil-speed"),
+    ("Access-Control-Expose-Headers", "x-request-id, request-id, x-litellm-model-id, x-litellm-model-api-base, x-litellm-response-cost, x-litellm-response-duration-ms, openai-processing-ms, retry-after"),
+    ("Access-Control-Max-Age", "86400"),
+]
+/// Headers that go on to a provider or into the log, where a token of the gateway has no business. So have all that begin with
+/// `x-stainless-` or `x-omp-`.
+priv const PASSED_HEADERS: str = "anthropic-beta|anthropic-version|anthropic-user-profile-id|openai-organization|openai-project|openai-beta|chatgpt-account-id|originator|session-id|thread-id|session_id|conversation_id|x-prompt-cache-key|x-session-id|x-conversation-id|x-forwarded-for|x-real-ip|forwarded"
+
+/// What one request asks, apart from how it came.
+priv struct GatewayAsk { method: str, path: str, query: str = "", token: str = "", headers: Vec<(str, str)> = [], peer: str = "unknown" }
+
+/// The token of `Authorization: Bearer <token>`, or `""`.
+priv fn token_sent(header: str) -> str {
+    let words: str = header.trim().clone()
+    if words.len() < 8 || !(words.byte(6) == ' ' || words.byte(6) == '\t') { return "" }
+    let scheme: str = words[0..6].clone()
+    if std.text.ascii_lower_str(scheme) != "bearer" { return "" }
+    let token: str = words[7..words.len()].clone()
+    token.trim().clone()
+}
+
+priv fn gateway_ask(site: GatewaySite, req: http.Request) -> GatewayAsk {
+    let headers: Vec<(str, str)> = []
+    let span = req.head.headers
+    let all = std.text.from_utf8_lossy(req.rx.view_of()[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])
+    for line in all.split("\n") { if (try line.split_once(":")) is .Ok(p) { headers.push((std.text.ascii_lower_str(p.before.trim()), p.after.trim())) } }
+    GatewayAsk {
+        method: req.method().name().clone(), path: std.text.from_utf8_lossy(req.path()), query: std.text.from_utf8_lossy(req.query())
+        token: token_sent(req.header("Authorization") ?? ""), headers, peer: peer_of(BrokerSite { trusts_proxy: site.trusts_proxy }, req)
+    }
+}
+
+/// Decodes what can be decoded, so that a broken escape does not hide a token elsewhere in the address.
+priv fn loosely_decoded(text: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let code: Option<u64> = if text.byte(i) == '%' && i + 2 < text.len() { hex_pair(text.byte(i + 1), text.byte(i + 2)) } else { .None }
+        match code { .Some(c) => { out.push(c.to_u8()); i += 3 }, .None => { out.push(text.byte(i)); i += 1 } }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+priv fn hex_pair(a: u8, b: u8) -> Option<u64> { match (hex_digit(a), hex_digit(b)) { (.Some(x), .Some(y)) => .Some(x * 16 + y), _ => .None } }
+
+/// Whether a token stands in the address or in a header that is passed on.
+priv fn is_misplaced(a: GatewayAsk, token: str) -> bool {
+    if token.is_empty() { return false }
+    let place = "${a.path}?${a.query}"
+    if place.contains(token) || loosely_decoded(place).contains(token) { return true }
+    let passed = PASSED_HEADERS.split("|")
+    a.headers.any({ h => h.1.contains(token) && (passed.contains(h.0) || h.0.starts_with("x-stainless-") || h.0.starts_with("x-omp-")) })
+}
+
+/// A path for the log. An unknown one may carry a secret.
+priv fn gateway_path(path: str) -> str {
+    let is_known = GATEWAY_ROUTES.split("|").contains(path) || MODEL_ROUTES.split("|").any({ r => r.split(" ")[1] == path })
+    if is_known { path.clone() } else { "<unrouted>" }
+}
+
+/// The answer that needs no route: to browsers that ask first, to `/healthz`, and to whoever may not come in.
+priv fn at_the_door(site: GatewaySite, desk: GatewayDesk, a: GatewayAsk) -> Option<http.Response> needs { std.Log } {
+    if a.method == "OPTIONS" {
+        let r = http.Response.empty(204)
+        if a.path != "/v1/spotlight" { return .Some(move r) }
+        return .Some(r.with_header("Access-Control-Allow-Headers", "${CORS[2].1}, content-encoding"))
+    }
+    if a.method == "GET" && a.path == "/healthz" {
+        let o = omp.core.Obj.new()
+        o.flag("ok", true)
+        if !site.version.is_empty() { o.text("version", site.version) }
+        return .Some(reply_json(200, omp.core.Obj.done(move o)))
+    }
+    let asks_token = !site.token.is_empty() || site.clients is .Some(_)
+    let is_owner = !site.token.is_empty() && same_text(a.token, site.token)
+    if asks_token && !is_owner && (a.token.is_empty() || !is_client(desk, a.token)) {
+        info("auth-gateway request unauthorized", a.peer, [("method", a.method.clone()), ("path", gateway_path(a.path))])
+        return .Some(reply_error(401, "unauthorized"))
+    }
+    if is_misplaced(a, site.token) || asks_token && is_misplaced(a, a.token) { return .Some(reply_error(400, "gateway bearer token outside Authorization")) }
+    .None
+}
+
+/// Every model once; the first of a name counts.
+priv fn models_answer(visit: Option<Visit>) -> http.Response needs { GatewayModels } {
+    let seen: Vec<str> = []
+    let rows: Vec<std.json.Value> = []
+    for m in GatewayModels.listed() {
+        let id = "${m.provider}/${m.id}"
+        if seen.contains(id) || (match visit { .Some(v) => !v.client.allows(m.provider, m.id), .None => false }) { continue }
+        seen.push(id.clone())
+        let o = omp.core.Obj.new()
+        o.text("id", id)
+        o.text("object", "model")
+        o.text("owned_by", m.provider)
+        o.text("api", m.api)
+        o.text("display_name", m.name)
+        o.list("input_modalities", m.input.filter({ x => x != "video" }).map({ x => std.json.Value.Str(x.clone()) }))
+        if m.kind != "chat" { o.text("kind", m.kind) }
+        if m.context is .Some(n) { o.uint("context_length", n) }
+        if m.max_output is .Some(n) { o.uint("max_output_tokens", n) }
+        if !m.has_tools { o.flag("supports_tools", false) }
+        rows.push(omp.core.Obj.done(move o))
+    }
+    let o = omp.core.Obj.new()
+    o.text("object", "list")
+    o.list("data", rows)
+    reply_json(200, omp.core.Obj.done(move o))
+}
+
+/// The answer to a request that was let in.
+priv fn gateway_answer(site: GatewaySite, desk: GatewayDesk, a: GatewayAsk) -> http.Response
+    needs { Book, GatewayModels, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let is_owner = site.token.is_empty() && site.clients is .None || !site.token.is_empty() && same_text(a.token, site.token)
+    let visit = if is_owner { Option<Visit>.None } else { begin_visit(desk, a.token) }
+    // Taken off the list since it came through the door.
+    if !is_owner && visit is .None { return reply_error(401, "unauthorized") }
+    defer { if visit is .Some(v) { end_visit(desk, v) } }
+    match "${a.method} ${a.path}" {
+        "GET /v1/models" => models_answer(visit),
+        "GET /v1/usage" | "GET /v1/credentials/check" if visit is .Some(_) => reply_error(403, "client tokens cannot read gateway-wide usage or credential health"),
+        "GET /v1/usage" => listed_at("reports", usage_reports("", site.rules).filter({ r => !site.excluded.contains(r.provider) }).map({ r => r.to_json() })),
+        "GET /v1/credentials/check" => listed_at("credentials", check_logins(site.rules, site.excluded).map({ h => health_json(h) })),
+        _ => no_gateway_route(a),
+    }
+}
+
+priv fn no_gateway_route(a: GatewayAsk) -> http.Response {
+    let route = "${a.method} ${a.path}"
+    let is_video = a.method == "GET" && a.path.starts_with("/v1/videos/")
+    if is_video || MODEL_ROUTES.split("|").contains(route) { return reply_error(501, "not ported yet: $route") }
+    reply_error(404, "No route: $route")
+}
+
+priv layer GatewayExchange(site: GatewaySite, desk: GatewayDesk): http.Exchange needs { std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 1
+        for path in GATEWAY_ROUTES.split("|") { b.add_with_plan(.Get, path, id, .Worker {})?; id += 1 }
+    }
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match move at_the_door(site, desk, gateway_ask(site, req)) { .Some(r) => .Reply(move r), .None => .Proceed }
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(no_gateway_route(gateway_ask(site, req))) }
+    /// Pages in a browser may read every answer.
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        for (name, value) in CORS { if head.header(name) is .None { head.headers.set(name, value) ?? () } }
+        if head.status != 204 { head.headers.set("X-Content-Type-Options", "nosniff") ?? () }
+    }
+}
+
+priv layer GatewayWorker(site: GatewaySite, desk: GatewayDesk, env: std.sys.EnvMap): http.WorkerHandler
+    needs { Book, GatewayModels, http.Client, std.Log, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(provide { std.sys.Env.Fixed(env.clone()) } { gateway_answer(site, desk, gateway_ask(site, req)) })
+    }
+}
+
+priv layer GatewayTicker(desk: GatewayDesk): http.Ticker {
+    fn on_tick(_now: u64) -> http.TickAction { if is_closing(desk) || std.tasks.scope_cancelled() { .Stop } else { .Continue } }
+}
+
+/// Takes over the clients file when its text is another one. A file that cannot be read or is wrong shuts every client out until it
+/// is mended: the old list would keep serving one that was just removed. `applied` is the text in force, nothing after a fault.
+priv fn reload_clients(site: GatewaySite, desk: GatewayDesk, applied: Option<str>) -> Option<str> needs { Book, std.Log, std.sys.Fs, std.sys.Random } {
+    let path = site.clients_path.clone()
+    let got: Result<str, AuthError> = try { file_text(path)? ?? fail AuthError.of("No such file: $path") }
+    let why = match got {
+        .Err(e) => e.message.clone(),
+        .Ok(text) => {
+            if applied is .Some(old) && old == text { return applied.clone() }
+            match try { admit_clients(desk, site.token, gateway_clients(text)?)? } {
+                .Ok(_) => { std.Log.log(.Info, "", "auth-gateway clients reloaded", [.Str("path", path)]); return .Some(text.clone()) },
+                .Err(e) => e.message.clone(),
+            }
+        },
+    }
+    if applied is .None { return .None }
+    let _ = try admit_clients(desk, site.token, [])
+    std.Log.log(.Error, "", "auth-gateway clients file rejected; refusing every client token until it is fixed", [.Str("path", path), .Str("error", why)])
+    .None
+}
+
+priv fn watch_clients(site: GatewaySite, desk: GatewayDesk) needs { Book, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if site.clients_path.is_empty() { return }
+    let applied: Option<str> = .Some(site.clients_text.clone())
+    let next = now_ms().to_i64() + site.clients_ms
+    while !is_closing(desk) {
+        if now_ms().to_i64() >= next {
+            applied = reload_clients(site, desk, applied)
+            next = now_ms().to_i64() + site.clients_ms
+        }
+        let .Ok(_) = try std.tasks.sleep(std.time.millis(50)) else { return }
+    }
+}
+
+/// Serves until `GatewayDesk.stop`. `ready` hears the address once programs can come.
+pub fn serve_gateway(site: GatewaySite, desk: GatewayDesk, ready: |str| -> ())
+    needs { Book, GatewayModels, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { AuthError }
+{
+    admit_clients(desk, site.token, site.clients ?? [])?
+    defer { let _ = try admit_clients(desk, "", []) }
+    let (listener, url) = listen_on_bind(site.bind)?
+    defer std.sys.Net.close_quiet(move listener)
+    let env = std.sys.Env.snapshot()
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 512 }, workers: std.num.min(http.WorkerPool.max_workers(), 32) }) catch { _ => fail AuthError.of("This machine cannot run the gateway's workers") }
+    defer pool.release()
+    let fault = provide { http.SseHub.None, GatewayWorker(site, desk, env.clone()) } {
+        scope {
+            let rounds = fork { watch_clients(site, desk) }
+            let workers = fork { pool.run() }
+            ready(url)
+            let config = http.Config { max_body: 33_554_432, idle_ms: 255_000 }
+            let ended = provide { http.WorkerLane.FromPool(pool) } {
+                provide { GatewayExchange(site, desk), GatewayTicker(desk), http.PipeLane.None } {
+                    try { http.serve_exchange_on(listener, http.ServeOptions { config, tick_ms: .Some(100), drain_ms: 5000 })?; "" } catch { std.sys.IoError { kind, .. } => "$kind", _ => "two routes conflict" }
+                }
+            }
+            desk.stop()
+            pool.close()
+            workers.join_ok()
+            rounds.join_ok()
+            ended
+        }
+    }
+    if !fault.is_empty() { fail AuthError.of("The auth gateway stopped: $fault") }
+}

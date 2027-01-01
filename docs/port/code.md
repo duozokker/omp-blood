@@ -285,7 +285,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-193 (P1) Cells are rewritten so `import` declarations and dynamic imports work, TypeScript syntax is stripped, and declarations persist to later cells. packages/coding-agent/src/eval/js/shared/rewrite-imports.ts:264
 - [x] CODE-194 (P1) Syntax errors show the location with 2 context lines, and for an early-closed template literal the backtick hint "… closes the template literal before it; escape a backtick inside the template". packages/coding-agent/src/eval/js/shared/rewrite-imports.ts:212
 - [x] CODE-195 (P1) The last expression is printed; `print` and `console.*` stream to the cell output. packages/coding-agent/src/eval/js/shared/runtime.ts:1
-- [x] CODE-196 (P1) Abort or timeout unwinds within 1 s keeping state ("JS state kept") else kills the worker ("JS worker killed, state gone"); a crash reads "JS worker crashed while <x> ran: …; earlier state gone". packages/coding-agent/src/eval/js/executor.ts:77, packages/coding-agent/src/eval/js/context-manager.ts:770
+- [x] CODE-196 (P1) Abort or timeout unwinds within 1 s keeping state ("JS state kept") else kills the worker ("JS worker killed, state gone"); a crash reads "JS worker crashed while <x> ran: …; earlier state gone". Known difference: upstream counts the frames of its own JavaScript below a failed tool call ("(N omp frames hidden)", 2 for `read`, 8 for `agent`); those frames do not exist here and no number is made up. packages/coding-agent/src/eval/js/executor.ts:77, packages/coding-agent/src/eval/js/context-manager.ts:770
 - [x] CODE-197 (P2) Unhandled rejections are reported as "Unhandled rejection (missing await?): <msg>" (at most 10 late notices). packages/coding-agent/src/eval/js/worker-core.ts:72
 - [ ] CODE-198 (P2) Without Bun on PATH a `bun` stub prints "bun: not installed; install bun from https://bun.sh to use it from an omp eval cell". packages/coding-agent/src/eval/js/kernel-env.ts:28
 - [x] CODE-199 (P2) Local modules imported by cells are reloaded when changed. packages/coding-agent/src/eval/js/shared/local-module-loader.ts:1
@@ -337,7 +337,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-233 (P2) Report bundle `omp-report-<ts>.tar.gz` in the reports dir: system.json, env.json, config.json, agents.md, raw-sse/<id>, session.jsonl, artifacts/, logs.txt (1000 lines per same-day process), session-logs.txt, profile/memory/work files when taken. packages/coding-agent/src/debug/report-bundle.ts:105
 - [x] CODE-234 (P2) Environment values whose names match key, secret, token, pass, auth, credential, api, private are "[REDACTED]". packages/coding-agent/src/debug/system-info.ts:100
 - [ ] CODE-235 (P2) Performance report profiles CPU (100 µs sampling) until submit, then bundles; memory report warns "Review before sharing: session data, artifacts, logs and settings may contain secrets.". packages/coding-agent/src/debug/index.tsx:263, packages/coding-agent/src/debug/profiler.ts:42
-- [ ] CODE-236 (P2) Clear artifact cache asks, then removes saved tool outputs of sessions unused 30 days; transcripts stay; "Artifact cache is empty.". packages/coding-agent/src/debug/index.tsx:492
+- [x] CODE-236 (P2) Clear artifact cache asks, then removes saved tool outputs of sessions unused 30 days; transcripts stay; "Artifact cache is empty.". packages/coding-agent/src/debug/index.tsx:492
 - [ ] CODE-237 (P2) Logs view shows today's recent entries ("No log entries found for today."); system info and terminal state print inline; transcript export writes a temp txt; artifacts folder opens ("Artifact folder does not exist yet."). packages/coding-agent/src/debug/index.tsx:355
 - [ ] CODE-238 (P2) Live provider requests view refreshes every second with each agent's request phase, timing, retries, headers ("No request yet: …"). packages/coding-agent/src/debug/index.tsx:154
 - [ ] CODE-239 (P2) Raw SSE viewer keeps 1000 events / 512,000 chars (64,000 per event), eliding long tool schemas and descriptions (200 chars). packages/coding-agent/src/debug/raw-sse-buffer.ts:4
@@ -396,12 +396,12 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 
 ### cleanse: repair loop
 
-- [ ] CODE-280 (P2) A request starts a discovery agent (agent "task", structured `checkers[{label, language?, cwd?, command[], parser?}]`); "Checker discovery failed: …", "Checker discovery produced no runnable command.". packages/coding-agent/src/cleanse/agent.ts:126
-- [ ] CODE-281 (P2) Diagnostics group by file (weights error 5, warning 3, info 1) into file-disjoint batches of about total/maxAgents; at most maxAgents workers `CleanseA<n>` (agent "sonic", LSP and IRC on). packages/coding-agent/src/cleanse/balance.ts:4, packages/coding-agent/src/cleanse/loop.ts:146
+- [x] CODE-280 (P2) A request starts a discovery agent (agent "task", structured `checkers[{label, language?, cwd?, command[], parser?}]`); "Checker discovery failed: …", "Checker discovery produced no runnable command.". packages/coding-agent/src/cleanse/agent.ts:126
+- [x] CODE-281 (P2) Diagnostics group by file (weights error 5, warning 3, info 1) into file-disjoint batches of about total/maxAgents; at most maxAgents workers `CleanseA<n>` (agent "sonic", LSP and IRC on). packages/coding-agent/src/cleanse/balance.ts:4, packages/coding-agent/src/cleanse/loop.ts:146
 - [x] CODE-282 (P2) New diagnostics for an owned file go to its worker as a follow-up message; undeliverable ones are requeued when it ends. packages/coding-agent/src/cleanse/loop.ts:93
 - [x] CODE-283 (P2) Worker assignment carries write scope, diagnostics (message cut at 4000 chars), checker commands and peer ownership (prompts/assignment.md). packages/coding-agent/src/cleanse/agent.ts:238
 - [x] CODE-284 (P2) After workers, checkers rerun: "Clean: …" exit 0, else "Unresolved: N diagnostic(s)." with up to 50 files, exit 1; SIGINT/SIGTERM cancel, exit 130. packages/coding-agent/src/cleanse/index.ts:260
-- [ ] CODE-285 (P2) The run is a persisted session "Cleanse" with cleanse, cleanse_discovery, cleanse_dispatch, cleanse_follow_up entries; board logs "Model: …", "Session: …", "Checkers done: N diagnostics across M files.", "Verification: N diagnostics remaining.". packages/coding-agent/src/cleanse/agent.ts:84, packages/coding-agent/src/cleanse/index.ts:188
+- [x] CODE-285 (P2) The run is a persisted session "Cleanse" with cleanse, cleanse_discovery, cleanse_dispatch, cleanse_follow_up entries; board logs "Model: …", "Session: …", "Checkers done: N diagnostics across M files.", "Verification: N diagnostics remaining.". packages/coding-agent/src/cleanse/agent.ts:84, packages/coding-agent/src/cleanse/index.ts:188
 
 ### sharpshooter: capture and injection
 

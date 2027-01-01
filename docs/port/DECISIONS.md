@@ -70,3 +70,14 @@ and the chat goes on. It is tested only inside `box`, in a pty with a shell that
 
 As in upstream, `tools.restrictedFolders` does not see the paths of `ast_edit`: only the working directory of the call counts.
 A rewrite of files in a restricted folder from a working directory outside it is therefore not asked about. This gap is known and kept on purpose.
+
+## Recordings and the source
+
+The program the recordings come from is the published npm package 19.9.1. The pinned source (commit ec57302d) carries the same version number but is newer
+in places: it marks an answer that was cut off and continued with `retryRecovery.status: "continued"`, which the published program never writes.
+Where the two differ, the pinned source is the spec, and the recording's difference is noted on the row. Before the port is changed to fit a recording, the source is read.
+
+## No preview of the first frame
+
+Upstream draws a remembered composer (`cache/composer.db`) to bridge the 3.3 to 3.5 s until it has loaded. The port's real composer stands after 0.13 s
+(both measured in a pty inside `box`), so that cache is not built, and APP-556 and APP-557 stay open.
