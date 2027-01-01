@@ -1,0 +1,147 @@
+/// How far the limits of subscriptions were used over time, from the reports `usage_history` keeps in `agent.db`.
+namespace omp.session
+
+/// A smaller drop is a rounding, not a new window.
+priv const RESET_DROP: f64 = 0.05
+priv const MOST_POINTS: u64 = 400
+
+struct UsageReport { at: i64, provider: str, account: str, email: Option<str>, account_id: Option<str>, limit: str, label: str, window: Option<str>, used: Option<f64>, status: Option<str> }
+
+priv fn UsageReport.is_exhausted(r: UsageReport) -> bool { r.status == .Some("exhausted") || (r.used ?? 0.0) >= 0.999 }
+
+/// The same window of several accounts has one key. `:primary` and `:secondary` only name the place in a report: which
+/// window stands there depends on the plan, so its length goes into the key instead.
+priv fn UsageReport.key(r: UsageReport) -> str {
+    let .Some(window) = r.window else { return r.limit.clone() }
+    for end in [":primary", ":secondary"] { if r.limit.ends_with(end) && !window.is_empty() { return "${r.limit[0..r.limit.len() - end.len()]}:$window" } }
+    r.limit.clone()
+}
+
+priv fn UsageReport.title(r: UsageReport) -> str {
+    let window = r.window ?? ""
+    if window.is_empty() || r.label.lower().contains(window.lower()) { r.label.clone() } else { "${r.label} · $window" }
+}
+
+struct Account { key: str, label: str, reports: Vec<UsageReport> }
+
+struct Limit { provider: str, key: str, label: str, accounts: Vec<Account> }
+
+fn reports_since(agent: str, since: i64) -> Vec<UsageReport> needs { std.sys.Fs, std.sys.Clock } {
+    let found: Option<Vec<UsageReport>> = (try with_agent_db(agent, { mut db =>
+        db.query("SELECT recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status FROM usage_history WHERE recorded_at >= $since ORDER BY recorded_at")?.rows.map({ r =>
+            UsageReport {
+                at: int_col(r, 0), provider: text_col(r, 1), account: text_col(r, 2), email: some_text(r, 3), account_id: some_text(r, 4), limit: text_col(r, 5), label: text_col(r, 6)
+                window: some_text(r, 7), used: if r.vals[8] is .Null { .None } else { .Some(real_col(r, 8)) }, status: some_text(r, 9)
+            }
+        })
+    })).ok()
+    // Without a subscription nobody ever wrote that table.
+    found ?? []
+}
+
+priv fn by_limit(reports: Vec<UsageReport>) -> Vec<Limit> {
+    let out: Vec<Limit> = []
+    for r in reports {
+        let key = r.key()
+        let i: u64 = 0
+        while i < out.len() && !(out[i].provider == r.provider && out[i].key == key) { i += 1 }
+        if i == out.len() { out.push(Limit { provider: r.provider.clone(), key, label: "", accounts: [] }) }
+        out[i].label = r.title()
+        let k: u64 = 0
+        while k < out[i].accounts.len() && out[i].accounts[k].key != r.account { k += 1 }
+        if k == out[i].accounts.len() { out[i].accounts.push(Account { key: r.account.clone(), label: r.account.clone(), reports: [] }) }
+        if either_text(r.email, r.account_id) is .Some(name) { out[i].accounts[k].label = name }
+        out[i].accounts[k].reports.push(r.clone())
+    }
+    out
+}
+
+priv fn either_text(a: Option<str>, b: Option<str>) -> Option<str> { if a is .Some(x) { .Some(x.clone()) } else { b.clone() } }
+
+/// At most `MOST_POINTS` points: of each stretch of time the one with the highest use.
+priv fn thinned(all: Vec<UsageReport>) -> Vec<UsageReport> {
+    if all.len() <= MOST_POINTS { return all.clone() }
+    let first = all[0].at
+    let most = MOST_POINTS.to_i64()
+    let step = (all[all.len() - 1].at - first + most - 1) / most
+    if step < 1 { step = 1 }
+    let out: Vec<UsageReport> = []
+    let now: i64 = -1
+    for r in all {
+        let b = (r.at - first) / step
+        if b != now {
+            out.push(r.clone())
+            now = b
+        } else if (r.used ?? -1.0) >= (out[out.len() - 1].used ?? -1.0) { out[out.len() - 1] = r.clone() }
+    }
+    out
+}
+
+/// The highest sum over all accounts at any one time; an account counts with its last known use.
+priv fn highest_together(l: Limit) -> f64 {
+    let all: Vec<(i64, u64, f64)> = []
+    for i in 0..l.accounts.len() { for r in l.accounts[i].reports { if r.used is .Some(u) { all.push((r.at, i, u)) } } }
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    let current: Vec<f64> = l.accounts.map({ _ => 0.0f64 })
+    let sum = 0.0
+    let peak = 0.0
+    for (_, i, used) in all {
+        sum += used - current[i]
+        current[i] = used
+        if sum > peak { peak = sum }
+    }
+    peak
+}
+
+struct Insight { provider: str, used: f64, json: std.json.Value }
+
+priv fn insight_of(l: Limit, tokens: f64) -> Insight {
+    let used = 0.0
+    let (cycles, exhausted) = (0u64, 0u64)
+    for a in l.accounts {
+        let before: Option<f64> = .None
+        let was_exhausted = false
+        for r in a.reports {
+            if r.is_exhausted() && !was_exhausted { exhausted += 1 }
+            was_exhausted = r.is_exhausted()
+            let .Some(u) = r.used else { continue }
+            if before is .Some(b) { if u > b { used += u - b } else if u - b < -RESET_DROP { cycles += 1 } }
+            before = .Some(u)
+        }
+    }
+    let peak = highest_together(l)
+    let ideal = std.f64.ceil(peak / 0.9)
+    Insight { provider: l.provider.clone(), used, json: object([
+        ("provider", .Str(l.provider.clone())), ("windowKey", .Str(l.key.clone())), ("windowLabel", .Str(l.label.clone())), ("accounts", std.json.Value.from_u64(l.accounts.len()))
+        ("cycles", std.json.Value.from_u64(cycles)), ("fractionConsumed", js_number(used)), ("estTokensPerWindow", if tokens > 0.0 && used >= 0.1 { js_number(std.f64.round(tokens / used)) } else { .Null })
+        ("peakConcurrentFraction", js_number(peak)), ("idealAccounts", js_number(if ideal < 1.0 { 1.0 } else { ideal })), ("exhaustedEvents", std.json.Value.from_u64(exhausted))
+    ]) }
+}
+
+/// What the Providers page shows of subscriptions: every window, and the course of those of `provider`.
+fn usage_windows(mut db: bsqlite.Database, agent: str, w: Window, provider: Option<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let only = match w.since { .Some(at) => "WHERE timestamp >= $at", .None => "" }
+    let tokens: Map<str, f64> = Map.new()
+    for r in db.query("SELECT provider, TOTAL(total_tokens) FROM messages $only GROUP BY 1")?.rows { tokens.insert(text_col(r, 0), real_col(r, 1)) }
+    windows_json(reports_since(agent, ((w.since ?? 0) / 3600000) * 3600000), tokens, provider)
+}
+
+/// `tokens`: what each provider's models used in the same time; it tells how many tokens one window holds.
+fn windows_json(reports: Vec<UsageReport>, tokens: Map<str, f64>, provider: Option<str>) -> std.json.Value {
+    let insights: Vec<Insight> = []
+    let series: Vec<(str, std.json.Value)> = []
+    for l in by_limit(reports) {
+        insights.push(insight_of(l, tokens.lookup(l.provider) ?? 0.0))
+        if provider != .Some(l.provider.clone()) { continue }
+        for a in l.accounts {
+            let points = thinned(a.reports).map({ r => object([("timestamp", std.json.Value.from_i64(r.at)), ("usedFraction", match r.used { .Some(u) => js_number(u), .None => .Null }), ("exhausted", .Bool(r.is_exhausted()))]) })
+            series.push(("${l.key}\n${a.label}", object([
+                ("provider", .Str(l.provider.clone())), ("accountKey", .Str(a.key.clone())), ("accountLabel", .Str(a.label.clone())), ("windowKey", .Str(l.key.clone())), ("windowLabel", .Str(l.label.clone()))
+                ("points", omp.core.list(points))
+            ])))
+        }
+    }
+    insights.sort_by({ a, b => if a.provider != b.provider { a.provider.cmp(b.provider) } else if a.used > b.used { .Less } else if a.used < b.used { .Greater } else { .Equal } })
+    series.sort_by({ a, b => a.0.cmp(b.0) })
+    object([("windowInsights", omp.core.list(insights.map({ i => i.json.clone() }))), ("usageSeries", omp.core.list(series.map({ s => s.1.clone() })))])
+}

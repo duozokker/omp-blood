@@ -1,0 +1,217 @@
+/// Asks providers for their models, keeps what they answer, and lists what can be used. Mirrors the discovery passes of
+/// `config/model-registry.ts` and the times of `model-manager.ts`.
+namespace omp.catalog
+
+/// When to ask.
+@derive(Copy, Eq)
+pub enum Asking {
+    /// Never: what is kept has to do.
+    Offline
+    /// When the kept list is missing, older than two hours, or from a try that failed.
+    IfNeeded
+    /// Always.
+    Online
+}
+
+priv const FRESH_MS: i64 = 7_200_000
+/// After a failed try.
+priv const RETRY_MS: i64 = 300_000
+/// How long nobody looks again for a local server that was not there.
+priv const ABSENT_MS: i64 = 60_000
+
+priv fn must_ask(how: Asking, kept: Option<Kept>, now: i64) -> bool {
+    match how {
+        .Offline => false,
+        .Online => true,
+        .IfNeeded => match kept {
+            .None => true,
+            .Some(k) => {
+                let age = now - k.at_ms
+                // A time in the future says nothing about the age.
+                age < 0 || age > FRESH_MS || (!k.is_whole && age >= RETRY_MS)
+            },
+        },
+    }
+}
+
+/// One question under way.
+priv struct Job {
+    priv source: Source
+    priv kept: Option<Kept>
+    priv headers: Vec<(str, str)> = []
+    priv key: Option<str> = .None
+}
+
+priv struct Answer { priv rows: Vec<std.json.Value> = [], priv error: Option<ProbeError> = .None }
+
+/// Brings the lists up to date: those of `only`, or of everybody when it is empty. Providers are asked at the same time. With
+/// `runs_commands` false no key or header that is a `!command` in `models.yml` is used.
+///
+/// A built-in provider is asked only when it could be used, which is when there is a key or none is needed.
+pub fn refresh(how: Asking, only: Vec<str> = [], runs_commands: bool = true) needs { Models, Keys, http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let now = now_in_ms()
+    let path = std.path.join(Models.place().dir, "models.db")
+    let jobs: Vec<Job> = []
+    for s in Models.sources() {
+        if !only.is_empty() && !only.contains(s.provider) { continue }
+        if prepared(s, how, runs_commands, now, path) is .Some(j) { jobs.push(j) }
+    }
+    if jobs.is_empty() { return }
+    let rules = Rules.open()
+    let bundle = Bundle.open()
+    let has_strangers = false
+    for j in jobs { if j.source.lister is .Some(_) { has_strangers = true } }
+    let refs = if has_strangers { References.of(bundle) } else { References.none() }
+    // A refused key may have a successor, so those come round again.
+    for round in 0u64..4 {
+        let answers = std.tasks.par_map_dynamic(jobs, 1) { j => asked(rules, refs, bundle, j, now) }
+        let again: Vec<Job> = []
+        for i in 0..jobs.len() {
+            if round < 3 { if successor(jobs[i], answers[i]) is .Some(j) {
+                again.push(j)
+                continue
+            } }
+            finish(jobs[i], answers[i], now_in_ms(), path)
+        }
+        if again.is_empty() { return }
+        jobs = again
+    }
+}
+
+/// The same question with another key, when the server refused this one and there is one.
+priv fn successor(j: Job, a: Answer) -> Option<Job> needs { Keys } {
+    let e = a.error ?? return .None
+    let old = j.key ?? return .None
+    if e.status != 401 { return .None }
+    let new = Keys.key(j.source.provider, old) ?? return .None
+    if new == old { .None } else { .Some(Job { key: .Some(new), ..j.clone() }) }
+}
+
+/// Decides whether the provider is asked. If not, its state is settled here.
+priv fn prepared(s: Source, how: Asking, runs_commands: bool, now: i64, path: str) -> Option<Job> needs { Models, Keys, std.sys.Clock, std.sys.Fs } {
+    let kept = Models.kept(s)
+    // A list from before the last change of `models.yml` may be of another server; a llama.cpp may have loaded another model.
+    let is_old = match kept { .Some(k) => s.lister is .Some(_) && k.at_ms < Models.file_time(), .None => false }
+    let is_doubtful = is_old || way_of(s) == "llama.cpp"
+    let asking = if how == .IfNeeded && is_doubtful { Asking.Online } else { how }
+    let state = ListState { provider: s.provider.clone(), is_optional: s.is_optional }
+    if kept is .Some(k) {
+        state.at_ms = .Some(k.at_ms)
+        state.models = ids_in(k.rows)
+        state.status = .Cached
+        state.is_stale = !k.is_whole || now - k.at_ms > FRESH_MS || is_doubtful
+    }
+    if !must_ask(asking, kept, now) {
+        Models.settle(s, .None, state)
+        return .None
+    }
+    let job = Job { source: s.clone(), kept: kept.clone() }
+    let may_look = runs_commands || !has_command(Models.file().provider(s.provider) ?? .Null)
+    if may_look && takes_key(way_of(s)) { job.key = Keys.key(s.provider, "") }
+    if job.key is .None && !s.is_keyless && s.lister is .None { return .None }
+    if job.key is .None && !s.is_keyless {
+        state.status = .Unauthenticated
+        state.is_stale = kept is .Some(_)
+        Models.settle(s, .None, state)
+        return .None
+    }
+    if may_look { if s.lister is .Some(l) { job.headers = list_headers(l) } }
+    if is_local_guess(s) && how != .Online && (rests(path, rest_key(s), now) ?? false) {
+        state.status = if state.models.is_empty() { .Unavailable } else { .Cached }
+        Models.settle(s, .None, state)
+        return .None
+    }
+    .Some(job)
+}
+
+priv fn rest_key(s: Source) -> str { "omp-blood:${list_name(s)}" }
+
+/// Whether the key or a header of the entry is the output of a command.
+priv fn has_command(config: std.json.Value) -> bool {
+    if omp.core.text_or(config, "apiKey", "").starts_with("!") { return true }
+    let found = false
+    if omp.core.at(config, "headers") is .Some(h) { omp.core.each_field(h) { _, v => if (v.as_str() ?? "").starts_with("!") { found = true } } }
+    found
+}
+
+priv fn asked(r: Rules, refs: References, b: Bundle, j: Job, now: i64) -> Answer needs { http.Client } {
+    if j.source.lister is .Some(l) {
+        let headers = j.headers.clone()
+        if j.key is .Some(k) { put_header(mut headers, "Authorization", "Bearer $k") }
+        return match try listed(r, refs, l, way_of(j.source), headers, now) { .Ok(rows) => Answer { rows }, .Err(e) => Answer { error: .Some(e) } }
+    }
+    let h = j.source.home ?? return Answer {}
+    match try read_home(r, h, b.models(h.provider), j.key) { .Ok(rows) => Answer { rows }, .Err(e) => Answer { error: .Some(e) } }
+}
+
+priv fn finish(j: Job, a: Answer, now: i64, path: str) needs { Models, std.sys.Clock, std.sys.Fs } {
+    let s = j.source
+    let state = ListState { provider: s.provider.clone(), is_optional: s.is_optional }
+    let .Some(e) = a.error else {
+        let rows: Vec<std.json.Value> = []
+        for row in a.rows { rows.push(without_headers(if s.lister is .Some(_) { row_of(row) } else { row.clone() })) }
+        // An empty answer counts now but is asked for again soon.
+        let k = Kept { name: list_name(s), at_ms: now, is_whole: !rows.is_empty(), rows }
+        state.status = if k.is_whole { .Ok } else { .Empty }
+        state.at_ms = .Some(now)
+        state.models = ids_in(k.rows)
+        write_kept(path, k) ?? ()
+        Models.settle(s, .Some(k), state)
+        return
+    }
+    if is_local_guess(s) && e.is_absent { let_rest(path, rest_key(s), now + ABSENT_MS) ?? () } else {
+        state.error = .Some(e.message.clone())
+        warn_of(s, e.message)
+    }
+    state.is_stale = true
+    let list: Option<Kept> = .None
+    if j.kept is .Some(old) {
+        let k = Kept { name: old.name.clone(), at_ms: now, is_whole: false, rows: old.rows.clone() }
+        state.at_ms = .Some(old.at_ms)
+        state.models = ids_in(k.rows)
+        write_kept(path, k) ?? ()
+        list = .Some(k)
+    }
+    state.status = if !state.models.is_empty() { .Cached } else { if e.status == 401 || e.status == 403 { .Unauthenticated } else { .Unavailable } }
+    Models.settle(s, list, state)
+}
+
+/// Nobody wrote down a provider whose address comes from a variable, so its failure is explained.
+priv fn warn_of(s: Source, why: str) needs { Models } {
+    if s.variable == "" { return }
+    let url = shown_address(s.url())
+    let detail = std.text.join(why.replace(s.url(), url).split_whitespace(), " ")
+    Models.warn("Built-in ${s.provider} provider: model discovery at $url (from ${s.variable}) failed. Fix or unset ${s.variable}, or add \"${s.provider}\" to disabledProviders. Error: $detail")
+}
+
+/// The address without a user and password.
+priv fn shown_address(url: str) -> str {
+    let at = url.find("@") ?? return url.clone()
+    let from = (url.find("://") ?? return url.clone()) + 3
+    if at < from { url.clone() } else { "${url[0..from]}${url[at + 1..url.len()]}" }
+}
+
+/// The models of one kind that can be used now: their provider is not disabled and has a key or needs none. `"all"` gives every kind. Runs no
+/// command.
+pub fn usable(kind: str = "chat") -> Vec<omp.core.Model> needs { Catalog, Models, Keys } {
+    let out: Vec<omp.core.Model> = []
+    for p in Catalog.providers() {
+        if !is_usable(p) { continue }
+        for m in move Catalog.of_provider(p) { if kind == "all" || kind_of(m) == kind { out.push(move m) } }
+    }
+    out
+}
+
+pub fn is_usable(provider: str) -> bool needs { Models, Keys } {
+    if Models.is_disabled(provider) { return false }
+    if Models.is_keyless(provider) || Keys.is_configured(provider) { return true }
+    match Models.file().provider(provider) { .Some(config) => omp.core.text_or(config, "apiKey", "") != "", .None => false }
+}
+
+/// The address of the provider: what `models.yml` says, else that of its first chat model, else of any model.
+pub fn address_of(provider: str) -> Option<str> needs { Catalog, Models } {
+    if Models.file().provider(provider) is .Some(config) { if omp.core.text_at(config, "baseUrl") is .Some(url) { return .Some(url) } }
+    let all = Catalog.of_provider(provider)
+    for m in all { if kind_of(m) == "chat" { return .Some(m.base_url.clone()) } }
+    match all.get_cloned(0) { .Some(m) => .Some(m.base_url.clone()), .None => .None }
+}

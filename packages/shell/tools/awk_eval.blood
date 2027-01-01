@@ -1,0 +1,664 @@
+/// Values, expressions and functions of `awk`: `crates/builtins/src/awk/{value,format,interp}.rs`.
+namespace omp.shell.tools
+
+/// `StrNum` is text from outside: it compares as a number when it looks like one.
+pub enum AwkValue { Null, Num { n: f64 }, Str { s: str }, StrNum { s: str } }
+
+/// Why the program stopped early. `Quiet`: nobody reads the output, or the caller gave up; the status is set.
+pub enum AwkStop { Error { why: str }, Next, NextFile, Exit, Quiet }
+
+/// How `FS` or the third argument of `split` splits; `Literal` is a pattern of the program.
+pub enum AwkSplit { Blank, Text { s: str }, Regex { s: str }, Literal { id: u64 } }
+
+/// Where a value goes, its subscript worked out.
+pub enum AwkPlace { Global { i: u64 }, Local { i: u64 }, Special { i: i64 }, Elem { array: u64, key: str }, Field { i: u64 } }
+
+/// Bytes that are no UTF-8 are characters of their own inside: the last 128 of Unicode.
+priv const AWK_BYTE: u32 = 0x10ff00
+priv const AWK_FIELDS: f64 = 10000000.0
+priv const AWK_PATTERNS: u64 = 500
+
+priv fn awk_error(why: str) -> AwkStop { .Error { why: why.clone() } }
+
+priv fn awk_text(bytes: [u8]) -> str {
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(s) { return s }
+    let out = ""
+    let at: u64 = 0
+    while at < bytes.len {
+        let b = bytes[at]
+        let n: u64 = if b < 128 { 1 } else if b >= 240 { 4 } else if b >= 224 { 3 } else { 2 }
+        if at + n <= bytes.len { if (try std.text.from_utf8_slice(bytes[at..at + n])) is .Ok(c) { out.push(c); at += n; continue } }
+        out.push(std.text.from_scalar(AWK_BYTE + b.to_u32()))
+        at += 1
+    }
+    out
+}
+
+/// Writes such a text as the bytes it stands for.
+priv fn awk_bytes(text: str, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    loop {
+        let hit = std.text.find_byte_in(text, at, text.len(), 0xf4)
+        if hit >= text.len() { break }
+        let c = std.text.decode_char(text, hit)
+        out.push_str(text[at..hit])
+        let u: u32 = c.c
+        if u >= AWK_BYTE + 128 { out.push_byte((u - AWK_BYTE).to_u8()) } else { out.push_str(text[hit..hit + c.len]) }
+        at = hit + c.len
+    }
+    out.push_str(text[at..text.len()])
+}
+
+priv fn awk_blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// The number at the start of a text, and how long it is; 0 long when there is none.
+priv fn awk_prefix(s: str, from: u64) -> (f64, u64) {
+    let end = s.len()
+    let i = from
+    let signed = i < end && (s.byte(i) == '+' || s.byte(i) == '-')
+    if signed {
+        i += 1
+        if i + 3 <= end && !std.text.is_ascii_digit(s.byte(i)) && s.byte(i) != '.' && s.byte(i) < 128 && s.byte(i + 1) < 128 && s.byte(i + 2) < 128 {
+            let word = std.text.ascii_lower_str(s[i..i + 3].clone())
+            let minus = s.byte(from) == '-'
+            if word == "nan" { return (std.f64.NAN, 4) }
+            if word == "inf" { return (if minus { std.f64.NEG_INFINITY } else { std.f64.INFINITY }, if i + 8 <= end && s.is_char_boundary(i + 8) && std.text.ascii_lower_str(s[i..i + 8].clone()) == "infinity" { 9 } else { 4 }) }
+        }
+    }
+    let first = i
+    let whole: u64 = 0
+    while i < end && std.text.is_ascii_digit(s.byte(i)) { if i - first < 15 { whole = whole * 10 + (s.byte(i) - '0').to_u64() }; i += 1 }
+    let digits = i - first
+    let plain = digits <= 15
+    if i < end && s.byte(i) == '.' { i += 1; plain = false; while i < end && std.text.is_ascii_digit(s.byte(i)) { i += 1; digits += 1 } }
+    if digits == 0 { return (0.0, 0) }
+    if i < end && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let j = i + 1
+        if j < end && (s.byte(j) == '+' || s.byte(j) == '-') { j += 1 }
+        if j < end && std.text.is_ascii_digit(s.byte(j)) { plain = false; while j < end && std.text.is_ascii_digit(s.byte(j)) { j += 1 }; i = j }
+    }
+    if plain { let n = whole.to_f64(); return (if signed && s.byte(from) == '-' { -n } else { n }, i - from) }
+    (std.num.parse_f64(s[if signed && s.byte(from) == '+' { from + 1 } else { from }..i]) ?? 0.0, i - from)
+}
+
+priv fn awk_start(s: str) -> u64 { let i: u64 = 0; while i < s.len() && awk_blank(s.byte(i)) { i += 1 }; i }
+
+priv fn awk_number(s: str) -> f64 { awk_prefix(s, awk_start(s)).0 }
+
+/// The number when the whole text is one.
+priv fn awk_numeric(s: str) -> Option<f64> {
+    let from = awk_start(s)
+    let to = s.len()
+    while to > from && awk_blank(s.byte(to - 1)) { to -= 1 }
+    let (n, size) = awk_prefix(s, from)
+    if size > 0 && from + size == to { .Some(n) } else { .None }
+}
+
+pub fn AwkValue.num(v: AwkValue) -> f64 { match v { .Null => 0.0, .Num { n } => n, .Str { s } | .StrNum { s } => awk_number(s) } }
+
+pub fn AwkValue.numeric(v: AwkValue) -> Option<f64> { match v { .Null => .Some(0.0), .Num { n } => .Some(n), .Str { .. } => .None, .StrNum { s } => awk_numeric(s) } }
+
+pub fn AwkValue.truth(v: AwkValue) -> bool {
+    match v {
+        .Null => false, .Num { n } => n != 0.0, .Str { s } => !s.is_empty(),
+        .StrNum { s } => match awk_numeric(s) { .Some(n) => n != 0.0, .None => !s.is_empty() },
+    }
+}
+
+pub fn AwkValue.text(v: AwkValue, format: str) -> str { match v { .Null => "", .Num { n } => awk_shown(n, format), .Str { s } | .StrNum { s } => s.clone() } }
+
+priv fn awk_bool(b: bool) -> AwkValue { .Num { n: if b { 1.0 } else { 0.0 } } }
+
+/// A number as text: whole ones plainly, others through `CONVFMT` or `OFMT`.
+priv fn awk_shown(n: f64, format: str) -> str {
+    if n != n { return "nan" }
+    if n > std.f64.MAX { return "inf" }
+    if n < -std.f64.MAX { return "-inf" }
+    if n == std.f64.trunc(n) && n < 9.2e18 && n > -9.2e18 { return "${n.to_i64()}" }
+    if format == "%.6g" { return Shape { letter: 'g' }.float(n) }
+    (try awk_sprintf(format, [AwkValue.Num { n }], "%.6g")).ok() ?? format.clone()
+}
+
+/// `sprintf`, with upstream's complaints.
+priv fn awk_sprintf(format: str, args: [AwkValue], convert: str) -> str fails { AwkStop } {
+    let out = ""
+    let at: u64 = 0
+    let next: u64 = 0
+    while at < format.len() {
+        let hit = format.find_from("%", at) ?? format.len()
+        out.push(format[at..hit])
+        if hit >= format.len() { break }
+        at = hit + 1
+        if at >= format.len() { fail awk_error("format error: expected type specifier after %") }
+        if format.byte(at) == '%' { out.push("%"); at += 1; continue }
+        let star: Vec<i64> = []
+        let from = at
+        let stars: u64 = 0
+        let end = at
+        while end < format.len() && "-+ #0123456789.*hlLqjzt".contains(format[end..end + std.text.decode_char(format, end).len]) { if format.byte(end) == '*' { stars += 1 }; end += 1 }
+        for _ in 0..stars {
+            if next >= args.len { fail awk_missing(format) }
+            let n = args[next].num()
+            star.push(if n == n && n < 1e9 && n > -1e9 { n.to_i64() } else { 0 })
+            next += 1
+        }
+        let s = read_shape(format, mut at, mut star)
+        if s.letter == 0 { fail awk_error("format error: expected type specifier after %") }
+        if s.letter >= 128 || !"diouxXeEfFgGcs".contains(std.text.from_scalar(s.letter.to_u32())) {
+            let c: u32 = 0
+            for x in format[from..at].chars() { let u: u32 = x; c = u }
+            fail awk_error("format error: invalid format type '${std.text.from_scalar(c)}'")
+        }
+        if next >= args.len { fail awk_missing(format) }
+        let v = args[next].clone()
+        next += 1
+        let n = v.num()
+        out.push(match s.letter {
+            'd' | 'i' | 'o' | 'x' | 'X' | 'u' => {
+                let odd = n != n || n > std.f64.MAX || n < -std.f64.MAX
+                if odd { s.letter = 'f'; s.precision = .Some(0); s.float(n) }
+                else if s.letter == 'd' || s.letter == 'i' { let w = awk_whole(n); s.integer(w < 0, "${w.unsigned_abs()}") }
+                else if n < 0.0 { s.unsigned(if n <= -9.223372036854775e18 { 1u64 << 63 } else { std.u64.MAX - (-n).to_u64() + 1 }) }
+                else { s.unsigned(if n >= 1.8446744073709551e19 { std.u64.MAX } else { n.to_u64() }) }
+            },
+            'c' => {
+                s.precision = .None
+                let code: Option<f64> = match v { .Num { .. } | .StrNum { .. } => v.numeric(), _ => .None }
+                match code {
+                    .Some(c) => s.text(std.text.from_scalar(if c >= 0.0 { if c < 1114112.0 { c.to_u32() } else { 0xfffd } } else { 0 })),
+                    .None => { let t = v.text(convert); s.text(t[0..awk_offset(t, 1)]) },
+                }
+            },
+            's' => s.text(v.text(convert)),
+            _ => s.float(n),
+        })
+    }
+    out
+}
+
+priv fn awk_missing(format: str) -> AwkStop { awk_error("format error: not enough args for format ${std.text.fmt_quoted(format)}") }
+
+priv fn awk_whole(n: f64) -> i64 { if n >= 9.223372036854775e18 { std.i64.MAX } else if n <= -9.223372036854775e18 { std.i64.MIN } else { n.to_i64() } }
+
+/// Where character `n` of a text starts.
+priv fn awk_offset(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    let left = n
+    while left > 0 && at < s.len() { at += if s.byte(at) < 128 { 1u64 } else { std.text.decode_char(s, at).len }; left -= 1 }
+    at
+}
+
+/// The pieces of a text. `lines`: in paragraphs a newline separates fields too.
+pub fn AwkMachine.split_spans(mut m: AwkMachine, text: str, how: AwkSplit, lines: bool) -> Vec<(u64, u64)> fails { AwkStop } {
+    let out: Vec<(u64, u64)> = []
+    let end = text.len()
+    let pattern: u64 = match how {
+        .Blank => {
+            let i: u64 = 0
+            loop {
+                while i < end && awk_blank(text.byte(i)) { i += 1 }
+                if i >= end { break }
+                let from = i
+                while i < end && !awk_blank(text.byte(i)) { i += 1 }
+                out.push((from, i))
+            }
+            return out
+        },
+        .Text { s } => {
+            if end == 0 { return out }
+            let at: u64 = 0
+            if s.is_empty() { while at < end { let n = std.text.decode_char(text, at).len; out.push((at, at + n)); at += n }; return out }
+            while at <= end {
+                let hit = text.find_from(s, at) ?? end
+                let stop = hit
+                if lines { stop = std.num.min(text.find_from("\n", at) ?? end, hit) }
+                out.push((at, if lines && stop < hit && stop > at && text.byte(stop - 1) == '\r' { stop - 1 } else { stop }))
+                if stop >= end { break }
+                at = stop + if stop == hit { s.len() } else { 1 }
+            }
+            return out
+        },
+        .Regex { s } => m.pattern(s)?,
+        .Literal { id } => id,
+    }
+    if end == 0 { return out }
+    let (from, at) = (0u64, 0u64)
+    while m.patterns[pattern].find(text, at) is .Some(hit) {
+        if hit.hi > hit.lo { out.push((from, hit.lo)); from = hit.hi; at = hit.hi } else { at = hit.lo + 1 }
+    }
+    out.push((from, end))
+    out
+}
+
+/// `sub` and `gsub`: the new text and how often. `&` is the match.
+priv fn awk_replaced(pattern: Pattern, with: str, text: str, all: bool) -> (str, u64) {
+    let parts: Vec<Option<str>> = []
+    let plain = ""
+    let i: u64 = 0
+    while i < with.len() {
+        let n = std.text.decode_char(with, i).len
+        if with.byte(i) == '&' { parts.push(.Some(plain)); parts.push(.None); plain = ""; i += 1; continue }
+        if with.byte(i) == '\\' && i + 1 < with.len() && (with.byte(i + 1) == '&' || with.byte(i + 1) == '\\') { i += 1 }
+        plain.push(with[i..i + n])
+        i += n
+    }
+    parts.push(.Some(plain))
+    let out = ""
+    let (at, times, last) = (0u64, 0u64, std.u64.MAX)
+    while at <= text.len() {
+        let .Some(hit) = pattern.find(text, at) else { break }
+        let step: u64 = if hit.lo < text.len() { std.text.decode_char(text, hit.lo).len } else { 1 }
+        if hit.lo == hit.hi && last == hit.lo {
+            // Nothing empty right behind the match before.
+            if hit.lo >= text.len() { break }
+            out.push(text[at..hit.lo + step])
+            at = hit.lo + step
+            continue
+        }
+        out.push(text[at..hit.lo])
+        for p in parts { match p { .Some(t) => out.push(t), .None => out.push(text[hit.lo..hit.hi]) } }
+        times += 1
+        if hit.lo == hit.hi { if hit.lo < text.len() { out.push(text[hit.lo..hit.lo + step]) }; at = hit.lo + step } else { at = hit.hi; last = hit.hi }
+        if !all { break }
+    }
+    if at < text.len() { out.push(text[at..text.len()]) }
+    (out, times)
+}
+
+// Patterns
+
+/// The number of the compiled pattern of a text.
+pub fn AwkMachine.pattern(mut m: AwkMachine, text: str) -> u64 fails { AwkStop } {
+    if m.known.index_of_str_opt(text) is .Some(i) { return m.known.values_view()[i] }
+    if m.patterns.len() >= m.literals + AWK_PATTERNS { m.patterns.truncate(m.literals); m.known.clear() }
+    match move (try awk_pattern(text)) {
+        .Ok(p) => m.patterns.push(move p),
+        .Err(e) => fail awk_error(e.why),
+    }
+    let id = m.patterns.len() - 1
+    m.known.insert(text.clone(), id)
+    id
+}
+
+pub fn AwkMachine.pattern_of(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> u64 needs { Machine } fails { AwkStop } {
+    if p.nodes[id].op is .RegexArg { return p.nodes[id].a }
+    let text = m.string(mut h, p, id)?
+    m.pattern(text)?
+}
+
+priv fn awk_splitter(text: str) -> AwkSplit {
+    if text == " " { .Blank } else if awk_offset(text, 1) == text.len() { .Text { s: text.clone() } } else { .Regex { s: text.clone() } }
+}
+
+// Variables
+
+/// The number of the array a `Var` node names.
+pub fn AwkMachine.array(m: AwkMachine, p: AwkProgram, node: u64) -> u64 {
+    let id = p.nodes[node].a
+    if p.names[id].local { m.bound[m.base + p.names[id].index] } else { p.names[id].index }
+}
+
+pub fn AwkMachine.place(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> AwkPlace needs { Machine } fails { AwkStop } {
+    let a = p.nodes[id].a
+    match p.nodes[id].op {
+        .Var => if p.names[a].special >= 0 { .Special { i: p.names[a].special } } else if p.names[a].local { .Local { i: m.base + p.names[a].index } } else { .Global { i: p.names[a].index } },
+        .Elem => { let key = m.key(mut h, p, id)?; .Elem { array: m.array(p, a), key } },
+        .Field => .Field { i: m.field_index(mut h, p, a)? },
+        .Cond => m.place(mut h, p, p.nodes[id].b)?,
+        _ => fail awk_error("assignment to non-lvalue"),
+    }
+}
+
+pub fn AwkMachine.field_index(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> u64 needs { Machine } fails { AwkStop } {
+    let n = m.eval(mut h, p, id)?.num()
+    if n < 0.0 || n != n { fail awk_error("trying to access out of range field ${if n != n { 0 } else { awk_whole(n) }}") }
+    if n > AWK_FIELDS { fail awk_error("field index too large: ${awk_shown(n, "%.17g")}") }
+    n.to_u64()
+}
+
+/// The subscript in the `list` of a node.
+pub fn AwkMachine.key(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> str needs { Machine } fails { AwkStop } {
+    let out = m.string(mut h, p, p.nodes[id].list[0])?
+    for i in 1..p.nodes[id].list.len() { out.push(m.subsep); out.push(m.string(mut h, p, p.nodes[id].list[i])?) }
+    out
+}
+
+pub fn AwkMachine.get(mut m: AwkMachine, place: AwkPlace) -> AwkValue fails { AwkStop } {
+    match place {
+        .Global { i } => m.globals[i].clone(), .Local { i } => m.locals[i].clone(), .Special { i } => m.special(i)?, .Field { i } => m.field(i)?,
+        .Elem { array, key } => m.element(array, key),
+    }
+}
+
+/// An element; asking for it makes it.
+pub fn AwkMachine.element(mut m: AwkMachine, array: u64, key: str) -> AwkValue {
+    if m.arrays[array].index_of_str_opt(key) is .Some(i) { return m.arrays[array].values_view()[i].clone() }
+    m.arrays[array].insert(key.clone(), .Null)
+    .Null
+}
+
+pub fn AwkMachine.set(mut m: AwkMachine, place: AwkPlace, value: AwkValue) fails { AwkStop } {
+    match place {
+        .Global { i } => m.globals[i] = value.clone(), .Local { i } => m.locals[i] = value.clone(), .Special { i } => m.set_special(i, value)?, .Field { i } => m.set_field(i, value)?,
+        .Elem { array, key } => m.arrays[array].insert(key.clone(), value.clone()),
+    }
+}
+
+/// The variables of `AWK_SPECIAL`, by their place in it.
+pub fn AwkMachine.special(mut m: AwkMachine, i: i64) -> AwkValue fails { AwkStop } {
+    match AWK_SPECIAL[i.to_u64()] {
+        "NF" => { m.split_record()?; .Num { n: m.nf.to_f64() } },
+        "NR" => m.nr.clone(), "FNR" => m.fnr.clone(), "FILENAME" => m.filename.clone(), "RSTART" => m.rstart.clone(), "RLENGTH" => m.rlength.clone(), "ARGC" => m.argc.clone()
+        "FS" => .Str { s: m.fs.clone() }, "OFS" => .Str { s: m.ofs.clone() }, "ORS" => .Str { s: m.ors.clone() }, "RS" => .Str { s: m.rs.clone() }
+        "SUBSEP" => .Str { s: m.subsep.clone() }, "CONVFMT" => .Str { s: m.convfmt.clone() }, _ => .Str { s: m.ofmt.clone() }
+    }
+}
+
+pub fn AwkMachine.set_special(mut m: AwkMachine, i: i64, value: AwkValue) fails { AwkStop } {
+    let text = value.text(m.convfmt)
+    match AWK_SPECIAL[i.to_u64()] {
+        "NF" => {
+            let n = value.num()
+            if n < 0.0 || n != n { fail awk_error("NF set to negative value: $text") }
+            if n > AWK_FIELDS { fail awk_error("NF set too large: $text") }
+            m.own_fields()?
+            m.resize(n.to_u64())
+            m.join_record()
+        },
+        "NR" => m.nr = value.clone(), "FNR" => m.fnr = value.clone(), "FILENAME" => m.filename = value.clone(), "RSTART" => m.rstart = value.clone(), "RLENGTH" => m.rlength = value.clone(), "ARGC" => m.argc = value.clone()
+        "FS" => {
+            m.splitting = awk_splitter(text)
+            if m.splitting is .Regex { s } { let _ = m.pattern(s)? }
+            m.fs = text
+        },
+        "RS" => { if awk_offset(text, 1) < text.len() { let _ = m.pattern(text)? }; m.rs = text },
+        "OFS" => m.ofs = text, "ORS" => m.ors = text, "SUBSEP" => m.subsep = text, "CONVFMT" => m.convfmt = text, _ => m.ofmt = text
+    }
+}
+
+// The record and its fields
+
+/// A new record. It is split by the `FS` of now, but only when somebody asks.
+pub fn AwkMachine.set_record(mut m: AwkMachine, text: str, from_program: bool) {
+    m.record = text.clone()
+    m.record_text = from_program
+    m.split = false
+    m.owned = false
+    m.record_split = m.splitting.clone()
+    m.record_lines = m.rs.is_empty()
+}
+
+pub fn AwkMachine.split_record(mut m: AwkMachine) fails { AwkStop } {
+    if m.split { return }
+    let how = m.record_split.clone()
+    let lines = m.record_lines && !(how is .Text { s } && s.is_empty())
+    let record = m.record.clone()
+    m.spans = m.split_spans(record, how, lines)?
+    m.nf = m.spans.len()
+    m.split = true
+}
+
+pub fn AwkMachine.field(mut m: AwkMachine, i: u64) -> AwkValue fails { AwkStop } {
+    if i == 0 { return if m.record_text { .Str { s: m.record.clone() } } else { .StrNum { s: m.record.clone() } } }
+    m.split_record()?
+    if i > m.nf { return .Null }
+    if m.owned { return m.fields[i - 1].clone() }
+    let (lo, hi) = m.spans[i - 1]
+    .StrNum { s: m.record[lo..hi].clone() }
+}
+
+/// From places in the record to values of their own.
+pub fn AwkMachine.own_fields(mut m: AwkMachine) fails { AwkStop } {
+    m.split_record()?
+    if m.owned { return }
+    m.fields.clear()
+    for (lo, hi) in m.spans { m.fields.push(.StrNum { s: m.record[lo..hi].clone() }) }
+    m.owned = true
+}
+
+pub fn AwkMachine.resize(mut m: AwkMachine, n: u64) {
+    m.fields.truncate(n)
+    while m.fields.len() < n { m.fields.push(.Null) }
+    m.nf = n
+}
+
+pub fn AwkMachine.join_record(mut m: AwkMachine) {
+    let out = ""
+    for i in 0..m.fields.len() { if i > 0 { out.push(m.ofs) }; out.push(m.fields[i].text(m.convfmt)) }
+    m.record = out
+    m.record_text = true
+}
+
+pub fn AwkMachine.set_field(mut m: AwkMachine, i: u64, value: AwkValue) fails { AwkStop } {
+    if i == 0 { let text = value.text(m.convfmt); m.set_record(text, true); return }
+    m.own_fields()?
+    if i > m.fields.len() { m.resize(i) }
+    m.fields[i - 1] = value.clone()
+    m.join_record()
+}
+
+// Expressions
+
+pub fn AwkMachine.string(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> str needs { Machine } fails { AwkStop } {
+    if p.nodes[id].op is .Str { return p.nodes[id].text.clone() }
+    m.eval(mut h, p, id)?.text(m.convfmt)
+}
+
+priv fn awk_arithmetic(op: AwkOp, x: f64, y: f64) -> f64 fails { AwkStop } {
+    match op {
+        .Add => x + y, .Sub => x - y, .Mul => x * y,
+        .Div => { if y == 0.0 { fail awk_error("division by zero") }; x / y },
+        .Mod => { if y == 0.0 { fail awk_error("division by zero in mod") }; awk_remainder(x, y) },
+        _ => std.f64.pow(x, y),
+    }
+}
+
+/// C's `fmod`.
+priv fn awk_remainder(x: f64, y: f64) -> f64 {
+    if x != x || y != y || x > std.f64.MAX || x < -std.f64.MAX { return std.f64.NAN }
+    x % y
+}
+
+/// -1, 0 or 1; nothing when one is no number.
+pub fn AwkMachine.compare(m: AwkMachine, a: AwkValue, b: AwkValue) -> Option<i64> {
+    if a.numeric() is .Some(x) { if b.numeric() is .Some(y) { return if x < y { .Some(-1) } else if x > y { .Some(1) } else if x == y { .Some(0) } else { .None } } }
+    match std.text.cmp(a.text(m.convfmt), b.text(m.convfmt)) { .Less => .Some(-1), .Equal => .Some(0), .Greater => .Some(1) }
+}
+
+pub fn AwkMachine.eval(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> AwkValue needs { Machine } fails { AwkStop } {
+    let (a, b) = (p.nodes[id].a, p.nodes[id].b)
+    match p.nodes[id].op {
+        .Num => .Num { n: p.nodes[id].n },
+        .Str | .RegexArg => .Str { s: p.nodes[id].text.clone() },
+        .Regex => awk_bool(m.patterns[a].matches(m.record)),
+        .Var => if p.names[a].special >= 0 { m.special(p.names[a].special)? } else if p.names[a].local { m.locals[m.base + p.names[a].index].clone() } else { m.globals[p.names[a].index].clone() },
+        .Elem => { let key = m.key(mut h, p, id)?; m.element(m.array(p, a), key) },
+        .Field => { let i = m.field_index(mut h, p, a)?; m.field(i)? },
+        .Cond => if a == 0 || m.eval(mut h, p, a)?.truth() { m.eval(mut h, p, b)? } else { m.eval(mut h, p, p.nodes[id].c)? },
+        .And => awk_bool(m.eval(mut h, p, a)?.truth() && m.eval(mut h, p, b)?.truth()),
+        .Or => awk_bool(m.eval(mut h, p, a)?.truth() || m.eval(mut h, p, b)?.truth()),
+        .Not => awk_bool(!m.eval(mut h, p, a)?.truth()),
+        .Neg => .Num { n: -(m.eval(mut h, p, a)?.num()) },
+        .Plus => .Num { n: m.eval(mut h, p, a)?.num() },
+        .Match | .NoMatch => {
+            let text = m.string(mut h, p, a)?
+            let pattern = m.pattern_of(mut h, p, b)?
+            awk_bool(m.patterns[pattern].matches(text) == (p.nodes[id].op is .Match))
+        },
+        .Assign | .Step => m.assign(mut h, p, id)?,
+        .In => { let key = m.key(mut h, p, id)?; awk_bool(m.arrays[m.array(p, a)].contains_str(key)) },
+        .Concat => { let out = m.string(mut h, p, a)?; out.push(m.string(mut h, p, b)?); .Str { s: out } },
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let left = m.eval(mut h, p, a)?
+            let right = m.eval(mut h, p, b)?
+            let order = m.compare(left, right)
+            awk_bool(match order {
+                .None => p.nodes[id].op is .Ne,
+                .Some(o) => match p.nodes[id].op { .Eq => o == 0, .Ne => o != 0, .Lt => o < 0, .Le => o <= 0, .Gt => o > 0, _ => o >= 0 },
+            })
+        },
+        .Call => m.call(mut h, p, id)?,
+        .User => m.call_user(mut h, p, id)?,
+        .GetMain | .GetFile | .GetCommand => m.getline(mut h, p, id)?,
+        .Multi => fail awk_error("unexpected comma-separated expression"),
+        _ => { let x = m.eval(mut h, p, a)?.num(); let y = m.eval(mut h, p, b)?.num(); .Num { n: awk_arithmetic(p.nodes[id].op, x, y)? } },
+    }
+}
+
+pub fn AwkMachine.assign(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> AwkValue needs { Machine } fails { AwkStop } {
+    let (a, b) = (p.nodes[id].a, p.nodes[id].b)
+    let place = m.place(mut h, p, a)?
+    if p.nodes[id].op is .Step {
+        let old = m.get(place)?.num()
+        m.set(place, .Num { n: old + p.nodes[id].n })?
+        return .Num { n: if b == 1 { old } else { old + p.nodes[id].n } }
+    }
+    if p.nodes[id].c == 0 { let value = m.eval(mut h, p, b)?; m.set(place, value)?; return value }
+    let right = m.eval(mut h, p, b)?.num()
+    let value = AwkValue.Num { n: awk_arithmetic(p.nodes[p.nodes[id].list[0]].op, m.get(place)?.num(), right)? }
+    m.set(place, value)?
+    value
+}
+
+/// The stack one level of a program costs: 2.7 KiB measured, and some to spare.
+priv const AWK_LEVEL: u64 = 3584
+
+pub fn AwkMachine.call_user(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> AwkValue needs { Machine } fails { AwkStop } {
+    let k = p.nodes[id].b
+    let cost = (p.functions[k].reach + 1) * AWK_LEVEL
+    if m.stack < cost { fail awk_error("function call nesting too deep in ${std.text.fmt_quoted(p.functions[k].name)}") }
+    let values: Vec<AwkValue> = []
+    let bound: Vec<u64> = []
+    let arrays = m.arrays.len()
+    for i in 0..p.functions[k].params.len() {
+        let wants = p.names[p.functions[k].params[i]].kind is .Array
+        let given = i < p.nodes[id].list.len()
+        bound.push(if wants && given { m.array(p, p.nodes[id].list[i]) } else { 0 })
+        values.push(if given && !wants { m.eval(mut h, p, p.nodes[id].list[i])? } else { .Null })
+    }
+    let base = m.base
+    m.base = m.locals.len()
+    for i in 0..values.len() {
+        // An array nobody handed in lives as long as the call.
+        if p.names[p.functions[k].params[i]].kind is .Array && i >= p.nodes[id].list.len() { bound[i] = m.arrays.len(); m.arrays.push(std.Map.new()) }
+        m.locals.push(values[i].clone())
+        m.bound.push(bound[i])
+    }
+    m.stack -= cost
+    m.result = .Null
+    let end = try m.run(mut h, p, p.functions[k].body)
+    m.stack += cost
+    m.locals.truncate(m.base)
+    m.bound.truncate(m.base)
+    m.arrays.truncate(arrays)
+    m.base = base
+    let _ = end?
+    std.mem.replace(mut m.result, .Null)
+}
+
+priv fn awk_now() -> f64 needs { std.sys.Clock } { std.time.wall_ns().to_f64() / 1000000000.0 }
+
+/// The functions of the language.
+pub fn AwkMachine.call(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> AwkValue needs { Machine } fails { AwkStop } {
+    let list = p.nodes[id].list.clone()
+    let n = list.len()
+    match p.nodes[id].text {
+        "length" => {
+            if n == 0 { return .Num { n: std.text.char_count(m.record).to_f64() } }
+            if p.nodes[list[0]].op is .Var && p.names[p.nodes[list[0]].a].kind is .Array { return .Num { n: m.arrays[m.array(p, list[0])].len().to_f64() } }
+            .Num { n: std.text.char_count(m.string(mut h, p, list[0])?).to_f64() }
+        },
+        "substr" => {
+            let s = m.string(mut h, p, list[0])?
+            let from = m.eval(mut h, p, list[1])?.num()
+            let size = if n > 2 { m.eval(mut h, p, list[2])?.num() } else { std.f64.INFINITY }
+            .Str { s: awk_substr(s, from, size) }
+        },
+        "index" => {
+            let s = m.string(mut h, p, list[0])?
+            let t = m.string(mut h, p, list[1])?
+            .Num { n: match (try s.find(t)) { .Ok(at) => (std.text.char_count(s[0..at]) + 1).to_f64(), .Err(_) => 0.0 } }
+        },
+        "match" => {
+            let s = m.string(mut h, p, list[0])?
+            let pattern = m.pattern_of(mut h, p, list[1])?
+            let (at, size): (f64, f64) = match m.patterns[pattern].find(s, 0) { .Some(hit) => ((std.text.char_count(s[0..hit.lo]) + 1).to_f64(), std.text.char_count(s[hit.lo..hit.hi]).to_f64()), .None => (0.0, -1.0) }
+            m.rstart = .Num { n: at }
+            m.rlength = .Num { n: size }
+            .Num { n: at }
+        },
+        "sub" | "gsub" => {
+            let pattern = m.pattern_of(mut h, p, list[0])?
+            let with = m.string(mut h, p, list[1])?
+            let place: AwkPlace = if n > 2 { m.place(mut h, p, list[2])? } else { .Field { i: 0 } }
+            let text = m.get(place)?.text(m.convfmt)
+            let (out, times) = awk_replaced(m.patterns[pattern], with, text, p.nodes[id].text == "gsub")
+            if times > 0 { m.set(place, .Str { s: out })? }
+            .Num { n: times.to_f64() }
+        },
+        "split" => {
+            let text = m.string(mut h, p, list[0])?
+            let how: AwkSplit = if n < 3 { m.splitting.clone() } else if p.nodes[list[2]].op is .RegexArg { .Literal { id: p.nodes[list[2]].a } } else { awk_splitter(m.string(mut h, p, list[2])?) }
+            let spans = m.split_spans(text, how, false)?
+            let array = m.array(p, p.nodes[id].a)
+            m.arrays[array].clear()
+            for i in 0..spans.len() { let (lo, hi) = spans[i]; m.arrays[array].insert("${i + 1}", .StrNum { s: text[lo..hi].clone() }) }
+            .Num { n: spans.len().to_f64() }
+        },
+        "sprintf" => .Str { s: m.formatted(mut h, p, list)? },
+        "tolower" => .Str { s: std.text.lower(m.string(mut h, p, list[0])?) },
+        "toupper" => .Str { s: std.text.upper(m.string(mut h, p, list[0])?) },
+        "rand" => .Num { n: m.random.unit() },
+        "srand" => {
+            let before = m.seed
+            m.seed = if n == 0 { std.f64.trunc(awk_now()) } else { m.eval(mut h, p, list[0])?.num() }
+            m.random = std.rand.seeded(std.f64.to_bits(m.seed))
+            .Num { n: before }
+        },
+        "atan2" => { let y = m.eval(mut h, p, list[0])?.num(); let x = m.eval(mut h, p, list[1])?.num(); .Num { n: std.f64.atan2(y, x) } },
+        "system" => {
+            let line = m.string(mut h, p, list[0])?
+            m.flush_all(mut h)
+            .Num { n: m.shell(mut h, line, h.io.stdin)?.to_f64() }
+        },
+        "close" => { let name = m.string(mut h, p, list[0])?; .Num { n: m.close(mut h, name)?.to_f64() } },
+        "fflush" => {
+            let name = if n > 0 { m.string(mut h, p, list[0])? } else { "" }
+            if !name.is_empty() && !m.outputs.any({ o => o.name == name }) { m.warn(mut h, "fflush: $name is not an open output file or pipe"); return .Num { n: -1.0 } }
+            m.flush_all(mut h)
+            .Num { n: 0.0 }
+        },
+        "systime" => .Num { n: std.f64.trunc(awk_now()) },
+        "strftime" => {
+            let format = if n > 0 { m.string(mut h, p, list[0])? } else { "%a %b %e %H:%M:%S %Z %Y" }
+            let at = if n > 1 { m.eval(mut h, p, list[1])?.num() } else { awk_now() }
+            let zone = if n > 2 && m.eval(mut h, p, list[2])?.truth() { time.TimeZone.utc() } else { zone_of(h.io) }
+            .Str { s: if at == at && at < 2.5e11 && at > -6e10 { strftime(format, moment(std.f64.trunc(at).to_i64(), 0, zone)) } else { "" } }
+        },
+        name => {
+            let x = m.eval(mut h, p, list[0])?.num()
+            .Num { n: match name { "int" => std.f64.trunc(x), "sqrt" => std.f64.sqrt(x), "exp" => std.f64.exp(x), "log" => std.f64.ln(x), "sin" => std.f64.sin(x), _ => std.f64.cos(x) } }
+        },
+    }
+}
+
+pub fn AwkMachine.formatted(mut m: AwkMachine, mut h: Host, p: AwkProgram, list: Vec<u64>) -> str needs { Machine } fails { AwkStop } {
+    let format = m.string(mut h, p, list[0])?
+    let args: Vec<AwkValue> = []
+    for i in 1..list.len() { args.push(m.eval(mut h, p, list[i])?) }
+    awk_sprintf(format, args, m.convfmt)?
+}
+
+/// Characters from `round(from)` up to `round(from) + round(size)`.
+priv fn awk_substr(s: str, from: f64, size: f64) -> str {
+    if from != from || size != size { return "" }
+    let length = std.text.char_count(s)
+    let first = std.f64.round(from)
+    let end = std.f64.min(if size > std.f64.MAX { size } else { first + std.f64.round(size) }, length.to_f64() + 1.0)
+    first = std.f64.max(first, 1.0)
+    if !(end > first) { return "" }
+    if length == s.len() { return s[first.to_u64() - 1..end.to_u64() - 1].clone() }
+    let lo = awk_offset(s, first.to_u64() - 1)
+    let rest = s[lo..s.len()].clone()
+    rest[0..awk_offset(rest, (end - first).to_u64())].clone()
+}
