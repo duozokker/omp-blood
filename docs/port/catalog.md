@@ -298,10 +298,10 @@ Paths are below upstream `packages/catalog/src`.
 ### Pricing
 
 - [x] CAT-199 (P1) Request cost is per-million rates times input, output, cacheRead and cacheWrite tokens, including orchestration tokens, with total as their sum. packages/catalog/src/models.ts:238
-- [x] CAT-200 (P1) Long-context rates apply when input+cacheRead+cacheWrite exceeds the threshold (or equals it when marked inclusive). packages/catalog/src/models.ts:158
+- [ ] CAT-200 (P1) Long-context rates apply when input+cacheRead+cacheWrite exceeds the threshold (or equals it when marked inclusive). packages/catalog/src/models.ts:158
 - [x] CAT-201 (P1) Pricing status is "fixed" when any rate is non-zero, else the row's free, included, variable or unknown; a missing price is never shown as free. packages/catalog/src/models.ts:140
-- [x] CAT-202 (P2) With a TTL breakdown, 5-minute cache writes bill at the cacheWrite rate, 1-hour writes at twice the input rate and any unattributed remainder at the cacheWrite rate. packages/catalog/src/models.ts:276
-- [x] CAT-203 (P2) A time-based schedule bills off-peak (outside the UTC weekday/minute windows) at offPeakMultiplier; dated effectiveRates select the latest card at the request time. packages/catalog/src/models.ts:180
+- [ ] CAT-202 (P2) With a TTL breakdown, 5-minute cache writes bill at the cacheWrite rate, 1-hour writes at twice the input rate and any unattributed remainder at the cacheWrite rate. packages/catalog/src/models.ts:276
+- [ ] CAT-203 (P2) A time-based schedule bills off-peak (outside the UTC weekday/minute windows) at offPeakMultiplier; dated effectiveRates select the latest card at the request time. packages/catalog/src/models.ts:180
 - [x] CAT-204 (P2) Whether a row is peak or off-peak and the next transition within a week can be queried for display. packages/catalog/src/models.ts:203
 - [x] CAT-205 (P2) Rule corrections apply to every upstream row: cost-patch overwrites, cost-fallback only fills an all-zero price, long-context tiers may be multipliers of the corrected base, cache-read-at-input-rate and cache-write-rate derive rates. packages/catalog/src/build.ts:178
 - [x] CAT-206 (P2) Rule limits apply likewise: limits-patch, max-tokens fallback and ceiling, context-window floor, input modalities. packages/catalog/src/build.ts:323

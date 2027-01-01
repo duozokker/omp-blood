@@ -1,0 +1,178 @@
+/// The calls of one answer on their way: all are told of at once, each runs as soon as the earlier ones it builds on are through,
+/// and the results go into the conversation in call order. See `must_follow` for who waits for whom.
+namespace omp.agent
+
+const MAX_SIDE_BY_SIDE: u64 = 8
+/// How long a tool may take to notice a stop before it is left behind.
+const STOP_GRACE_MS: u64 = 3_000
+/// How often a waiting tool is asked whether something arrived.
+const LOOK_MS: u64 = 250
+const TIME_UP: str = "Deadline exceeded"
+
+priv fn is_late(o: Options) -> bool needs { std.sys.Clock } { match o.deadline_ms { .Some(at) => now_ms() >= at, .None => false } }
+
+/// The results of a batch until they are told.
+priv struct Batch {
+    done: Vec<Option<omp.core.Message>>
+    next: u64 = 0
+    /// Calls that ended and were not told of yet.
+    ended: Vec<(u64, omp.core.ToolCall, omp.core.ToolResult)> = []
+    busy: bool = false
+}
+
+priv enum News { End(u64, omp.core.ToolCall, omp.core.ToolResult), Row(omp.core.Message), Nothing }
+
+/// Tells of a call that ended, and hands on every result whose predecessors are through. Only one task at a time does it, so that
+/// neither the order nor the events of one message are torn apart.
+priv fn hand_on(w: std.sync.Shared<std.sync.Mutex<Batch>>, index: u64, call: omp.core.ToolCall, result: omp.core.ToolResult) needs { omp.core.Front, omp.core.Session, std.sys.Clock } {
+    let mine = std.sync.Shared.with_mutex(w) { mut s =>
+        s.ended.push((index, call.clone(), result.clone()))
+        let free = !s.busy
+        if free { s.busy = true }
+        free
+    }
+    if !mine { return }
+    loop {
+        let news: News = std.sync.Shared.with_mutex(w) { mut s =>
+            let due: Option<omp.core.Message> = if s.next < s.done.len() { s.done[s.next].clone() } else { .None }
+            if due is .Some(m) {
+                s.next += 1
+                .Row(m.clone())
+            } else if s.ended.is_empty() {
+                s.busy = false
+                .Nothing
+            } else {
+                let (i, c, r) = s.ended[0].clone()
+                s.ended = s.ended[1..s.ended.len()].to_vec()
+                .End(i, c, r)
+            }
+        }
+        match news {
+            .Nothing => return,
+            .Row(m) => publish(m),
+            .End(i, c, r) => {
+                omp.core.Front.emit(.ToolEnd { call: c.clone(), result: r.clone() })
+                let m = r.to_message(c, now_ms())
+                std.sync.Shared.with_mutex(w) { mut s => s.done[i] = .Some(m.clone()) }
+            },
+        }
+    }
+}
+
+/// Runs the calls of `answer` and gives their results in call order, already shown and stored.
+priv fn run_calls(answer: omp.core.Message, specs: Vec<omp.core.ToolSpec>, o: Options) -> Vec<omp.core.Message>
+    needs { omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, std.sys.Clock, std.tasks.Tasks }
+{
+    let calls: Vec<Ready> = []
+    for c in answer.calls() { calls.push(ready(c, specs, o.intent)) }
+    let blank: Vec<Option<omp.core.Message>> = []
+    for _ in calls { blank.push(.None) }
+    let batch = std.sync.Shared.new_mutex<Batch>(Batch { done: move blank })
+    let after = forerunners(calls, o)
+    let good: Vec<u64> = []
+    for i in 0..calls.len() {
+        store_start(calls[i].call)
+        omp.core.Front.emit(.ToolStart { call: calls[i].call.clone() })
+        if calls[i].fault is .Some(why) { hand_on(batch, i, calls[i].call, misfit(why)) } else { good.push(i) }
+    }
+    // Calls are taken up in order, so whatever a call waits for is always under way.
+    let _ = std.tasks.for_n_bounded(good.len(), MAX_SIDE_BY_SIDE, { k =>
+        let i = good[k]
+        hand_on(batch, i, calls[i].call, run_one(calls[i], after[i], batch, o))
+        true
+    })
+    let results = std.sync.Shared.with_mutex(batch) { mut s =>
+        let out: Vec<omp.core.Message> = []
+        for m in s.done { if m is .Some(x) { out.push(x.clone()) } }
+        out
+    }
+    batch.release_mutex()
+    results
+}
+
+/// For every call the earlier ones it has to wait for. A question to a person is asked alone.
+priv fn forerunners(calls: Vec<Ready>, o: Options) -> Vec<Vec<u64>> needs { omp.core.Tools, omp.core.Settings, Memo } {
+    let asks: Vec<bool> = []
+    for r in calls { asks.push(r.fault is .None && decision_for(r.call, omp.core.Tools.risk(r.call, o.context), o.auto_approve).policy == .Prompt) }
+    let out: Vec<Vec<u64>> = []
+    for i in 0..calls.len() {
+        let before: Vec<u64> = []
+        for k in 0..i {
+            if calls[i].fault is .Some(_) || calls[k].fault is .Some(_) { continue }
+            let (a, b) = (calls[i].call.clone(), calls[k].call.clone())
+            if asks[i] || asks[k] || (omp.core.Tools.waits_for(a, b, o.context) ?? !(omp.core.Tools.parallel(a) && omp.core.Tools.parallel(b))) { before.push(k) }
+        }
+        out.push(before)
+    }
+    out
+}
+
+/// What happened to a wait that must not go on: the run was stopped, its time is up, or something arrived that ends a mere wait.
+priv fn cut_off(r: Ready, o: Options, look: bool) -> Option<omp.core.ToolResult> needs { omp.core.Front, std.sys.Clock } {
+    if omp.core.Front.stopped() { return .Some(error_result("Tool was not executed because the run was aborted: $INTERRUPTED.")) }
+    if is_late(o) { return .Some(error_result("Tool was not executed because the run was aborted: $TIME_UP.")) }
+    if look && r.waits { arrived() } else { .None }
+}
+
+priv fn run_one(r: Ready, after: Vec<u64>, batch: std.sync.Shared<std.sync.Mutex<Batch>>, o: Options) -> omp.core.ToolResult
+    needs { omp.core.Tools, omp.core.Front, omp.core.Settings, Memo, std.sys.Clock, std.tasks.Tasks }
+{
+    let timer = std.time.Timer.start()
+    let looked: u64 = 0
+    loop {
+        let look = timer.elapsed_ms() >= looked + LOOK_MS
+        if look { looked = timer.elapsed_ms() }
+        if cut_off(r, o, look) is .Some(end) { return end }
+        let free = std.sync.Shared.with_mutex(batch) { mut s => after.all({ i => s.done[i] is .Some(_) }) }
+        if free { break }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    let risk = omp.core.Tools.risk(r.call, o.context)
+    match refusal(r.call, risk, decision_for(r.call, risk, o.auto_approve), o.context.interactive, o.hosted) {
+        .Some(why) => error_result(why),
+        .None => perform(r, o),
+    }
+}
+
+/// Runs the tool. It should notice a stop itself; one that does not is left behind after a grace time. The deadline cancels it, and
+/// whatever arrives ends a mere wait.
+priv fn perform(r: Ready, o: Options) -> omp.core.ToolResult
+    needs { omp.core.Tools, omp.core.Front, std.sys.Clock, std.tasks.Tasks }
+{
+    let timer = std.time.Timer.start()
+    let stopped_at: Option<u64> = .None
+    let looked: u64 = 0
+    let nap: i64 = 1
+    never_empty(omp.core.beside({ => omp.core.Tools.call(r.call, o.context) }, { =>
+        if is_late(o) { return .Some(error_result("Tool execution was aborted: $TIME_UP")) }
+        if stopped_at is .None && omp.core.Front.stopped() { stopped_at = .Some(timer.elapsed_ms()) }
+        if stopped_at is .Some(at) && timer.elapsed_ms() >= at + STOP_GRACE_MS { return .Some(error_result("Tool execution was aborted: $INTERRUPTED")) }
+        if r.waits && stopped_at is .None && timer.elapsed_ms() >= looked {
+            looked = timer.elapsed_ms() + LOOK_MS
+            if arrived() is .Some(end) { return .Some(end) }
+        }
+        std.tasks.sleep(std.time.millis(nap)) ?? ()
+        if nap < 50 { nap *= 2 }
+        .None
+    }))
+}
+
+/// The result of a wait that something queued puts an end to. Nothing is taken: the next boundary brings it in.
+priv fn arrived() -> Option<omp.core.ToolResult> needs { omp.core.Front } {
+    let w = omp.core.Front.waiting()
+    let who = if !w.steering.is_empty() { w.steering.clone() } else if w.peer { "irc" } else if w.aside { "aside" } else if w.background { "background" } else { return .None }
+    let (reason, blocker) = match who {
+        "user" => ("queued user message", "queued message"),
+        "agent" => ("pending parent steering message", "steering message"),
+        "system" => ("pending system advisory", "advisory"),
+        "irc" => ("pending peer interrupt", "interrupt"),
+        "aside" => ("a queued aside message", "aside"),
+        "background" => ("a queued background completion (job or supervised process)", "completion notice"),
+        _ => ("pending steering message", "queued message"),
+    }
+    let text = "Skipped due to $reason. Do not count this skipped result as completed work or verification. After the $blocker is handled on the next step, retry the skipped tool if it is still needed."
+    .Some(omp.core.ToolResult {
+        content: [omp.core.Block.text(text)], is_error: true
+        details: details_of([("__interrupted", .Bool(true)), ("source", .Str("interrupt_skipped")), ("execution", .Str("started"))])
+    })
+}
