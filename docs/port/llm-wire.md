@@ -114,7 +114,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-048 (P1) Discarded attempts that billed tokens are reported through `onDiscardedAttempt(message, "empty-completion"|"provider-error")`. packages/ai/src/utils/empty-completion-retry.ts:234
 - [ ] WIRE-049 (P1) Provider-retryable = not a usage limit/policy refusal/retries-exhausted/blocked/payload error; `x-should-retry: true|false` decides; other 4xx except 408/429 are final (except the Aliyun multimodal 400); else transient transport, stream-parse, socket-drop, envelope and errno patterns retry. packages/ai/src/error/retryable.ts:55
 - [ ] WIRE-050 (P1) Retry delay hints: the largest of `retry-after-ms`, `retry-after` (seconds or HTTP date), `x-ratelimit-reset-ms`, `x-ratelimit-reset` (epoch or delta) is used, and appended to the message as ` retry-after-ms=N`. packages/ai/src/utils/retry-after.ts:45
-- [ ] WIRE-051 (P1) A server delay above `maxRetryDelayMs` (default 60000, 0 = no cap) fails at once with the delay in the error so the caller handles it. packages/ai/src/types.ts:794
+- [x] WIRE-051 (P1) A server delay above `maxRetryDelayMs` (default 60000, 0 = no cap) fails at once with the delay in the error so the caller handles it. packages/ai/src/types.ts:794
 - [ ] WIRE-052 (P2) `maxHttpAttempts` caps HTTP attempts for chat completions, Responses SSE and Anthropic. packages/ai/src/types.ts:746
 - [ ] WIRE-053 (P2) A `x-ratelimit-limit-*: 0` header is reported as `(<header>: 0 — this plan grants no allowance for the model; switch models or upgrade the plan)`. packages/ai/src/error/rate-limit.ts:155
 
@@ -205,7 +205,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-121 (P1) A tool call written as text (Kimi, DeepSeek DSML, Qwen XML grammars) does not run unless `textToolCalls:true`; it becomes a failed call saying `Nothing ran: this tool call was written as text, not made through the tool-calling interface. …`. packages/ai/src/utils/stream-markup-healing.ts:25
 - [ ] WIRE-122 (P1) With `textToolCalls` on, a text call lacking the intent argument is still refused. packages/ai/src/utils/stream-markup-healing.ts:29
 - [ ] WIRE-123 (P1) A healed tool call turns `stop` into `toolUse`. packages/ai/src/utils/leaked-thinking-stream.ts:64
-- [ ] WIRE-124 (P1) Markup the reply would be parsed for (dialect tags, thinking tags, DeepSeek encoder tokens, edit headers `@@:open|find|rep`) is defused in the request with a zero-width space and restored in the reply (offsets kept in `restoredMarkup`). packages/ai/src/utils/tool-markup-defuse.ts:438
+- [x] WIRE-124 (P1) Markup the reply would be parsed for (dialect tags, thinking tags, DeepSeek encoder tokens, edit headers `@@:open|find|rep`) is defused in the request with a zero-width space and restored in the reply (offsets kept in `restoredMarkup`). packages/ai/src/utils/tool-markup-defuse.ts:438
 - [ ] WIRE-125 (P2) Harmony-dialect models: `<|start|>`-style control tokens in input are escaped. packages/ai/src/utils/harmony-leak.ts:33
 - [ ] WIRE-126 (P2) Harmony leaks in replies (`to=functions.X` plus signal classes) are detected, the tool call recovered where possible and an audit event produced. packages/ai/src/utils/harmony-leak.ts:191
 - [ ] WIRE-127 (P2) Glyph codec: private-use characters are sent as `⟦Uxxxx⟧` tokens with the `glyph-notice.md` text, literals escaped `⟦E⟧`, and decoded in text, thinking and tool arguments while streaming. packages/ai/src/utils/glyph-codec.ts:61
@@ -227,7 +227,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 - [ ] WIRE-138 (P2) One-shot side requests retry up to 3 times, 500 ms doubling to 8 s (server delay up to 30 s). packages/ai/src/oneshot-retry.ts:98
 - [ ] WIRE-139 (P2) Credential retry is bounded at 64 attempts, then the preferred (most informative) error is shown. packages/ai/src/auth-retry.ts:247
-- [ ] WIRE-140 (P2) Unknown OpenAI-compatible models are probed for thinking controls (45 s, 1024 output tokens; disable probe 128) with the prompt `What is 17 times 23? Answer with only the number.`; the result is cached in the models database. packages/ai/src/thinking-probe.ts:20
+- [x] WIRE-140 (P2) Unknown OpenAI-compatible models are probed for thinking controls (45 s, 1024 output tokens; disable probe 128) with the prompt `What is 17 times 23? Answer with only the number.`; the result is cached in the models database. packages/ai/src/thinking-probe.ts:20
 - [ ] WIRE-141 (P2) Image blocks that are unresolved `blob:sha256:` refs are replaced by `[image omitted: unresolved blob reference]`. packages/ai/src/utils/blob-ref.ts:25
 - [ ] WIRE-142 (P2) Narration thinking blocks are presented as answer text to users. packages/ai/src/utils/narration.ts:10
 - [ ] WIRE-143 (P3) `/provider` details list provider, API, auth and transport facts. packages/ai/src/provider-details.ts:29
@@ -240,10 +240,10 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-146 (P1) Orphaned tool results (call compacted away) become a synthetic user message `<stale-tool-result tool="…" id="…" is-error="true">…</stale-tool-result>`, or are dropped while a call window is open. packages/ai/src/providers/transform-messages.ts:1827
 - [x] WIRE-147 (P1) Delayed or duplicate results for one call are sent once. packages/ai/src/providers/transform-messages.ts:1656
 - [x] WIRE-148 (P1) Truncated (`length`/`error`/`aborted`) assistant turns with only thinking are dropped; `stop` thinking-only turns stay. packages/ai/src/providers/transform-messages.ts:550
-- [ ] WIRE-149 (P1) Tool call ids are reduced to `[a-zA-Z0-9_-]{1,64}`; on Anthropic an id still invalid becomes `toolu_<hash>`; results are renamed to match. packages/ai/src/providers/transform-messages.ts:49
+- [x] WIRE-149 (P1) Tool call ids are reduced to `[a-zA-Z0-9_-]{1,64}`; on Anthropic an id still invalid becomes `toolu_<hash>`; results are renamed to match. packages/ai/src/providers/transform-messages.ts:49
 - [x] WIRE-150 (P1) Repeated tool call ids get `_dup<N>` suffixes (within the length limit) and their results follow. packages/ai/src/providers/transform-messages.ts:235
 - [x] WIRE-151 (P1) Calls with an empty id or a name outside the target's charset/length (default `[a-zA-Z0-9_-]`, 128; Google allows `.:`; declared tool names always pass) are dropped with their results. packages/ai/src/providers/transform-messages.ts:360
-- [ ] WIRE-152 (P1) Responses composite ids `call_id|item_id` pair by `call_id` across providers. packages/ai/src/providers/transform-messages.ts:79
+- [x] WIRE-152 (P1) Responses composite ids `call_id|item_id` pair by `call_id` across providers. packages/ai/src/providers/transform-messages.ts:79
 - [x] WIRE-153 (P1) Thinking signatures are stripped on aborted turns (last block only) and on turns that made calls without `toolUse` (all blocks), except the target's own latest turn. packages/ai/src/providers/transform-messages.ts:1288
 - [x] WIRE-154 (P1) Same model: signed thinking replays natively; on signing Anthropic endpoints unsigned same-model thinking is dropped. packages/ai/src/providers/transform-messages.ts:1409
 - [x] WIRE-155 (P1) Cross-model reasoning is replayed natively only for the same model on another host (non-summary, target has a plaintext slot), else demoted to text in the target's thinking dialect; Claude-to-Claude unsigned reasoning from non-Anthropic wires is dropped (narration becomes text). packages/ai/src/providers/transform-messages.ts:1402
