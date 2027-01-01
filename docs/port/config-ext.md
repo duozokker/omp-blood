@@ -1095,16 +1095,16 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Hooks
 
-- [ ] EXT-891 (P2) Hook files are JS/TS modules in `hooks/pre/` and `hooks/post/` (project `.omp/`, user `<agentDir>/`); files directly in `hooks/` are ignored; `--hook` is an alias of `--extension`. docs/hooks.md:81
+- [x] EXT-891 (P2) Hook files are JS/TS modules in `hooks/pre/` and `hooks/post/` (project `.omp/`, user `<agentDir>/`); files directly in `hooks/` are ignored; `--hook` is an alias of `--extension`. docs/hooks.md:81
 - [x] EXT-892 (P2) Hook capability key is `type:tool:name`; higher-priority providers shadow; extension id `hook:<type>:<tool>:<name>`. packages/coding-agent/src/capability/hook.ts:31
 - [x] EXT-893 (P2) Discovered hooks run through the extension runner as factories `default(pi)`; a module without a default function is reported and loading continues. packages/coding-agent/src/extensibility/hooks/loader.ts:155
-- [ ] EXT-894 (P2) `tool_call` handlers may return `{block, reason, input, additionalContext}`: first block wins and discards context; last `input` wins and is revalidated before display, approval and execution. docs/hooks.md:152
+- [x] EXT-894 (P2) `tool_call` handlers may return `{block, reason, input, additionalContext}`: first block wins and discards context; last `input` wins and is revalidated before display, approval and execution. docs/hooks.md:152
 - [x] EXT-895 (P2) A throwing `tool_call` handler blocks the call (fail closed). docs/hooks.md:271
-- [ ] EXT-896 (P2) `tool_result` handlers may replace `content`, `details`, `isError` and add `additionalContext`, merged per field; distinct context strings are delivered once, after tool results, before the next request. docs/hooks.md:272
+- [x] EXT-896 (P2) `tool_result` handlers may replace `content`, `details`, `isError` and add `additionalContext`, merged per field; distinct context strings are delivered once, after tool results, before the next request. docs/hooks.md:272
 - [x] EXT-897 (P2) `context` handlers chain message lists; `before_agent_start` keeps the first returned message; `session_before_*` handlers may return `cancel:true`, which stops immediately. docs/hooks.md:275
 - [x] EXT-898 (P2) Handler errors on other events are reported with hook path and event and do not stop the agent. docs/hooks.md:322
 - [x] EXT-899 (P2) Without a UI, `select`/`input`/`editor`/`custom` return undefined, `confirm` false, the rest are no-ops. docs/hooks.md:299
-- [ ] EXT-900 (P2) `ctx.ui.setStatus(key,text)` shows entries sorted by key in the status line, escape sequences and control characters removed. docs/hooks.md:306
+- [x] EXT-900 (P2) `ctx.ui.setStatus(key,text)` shows entries sorted by key in the status line, escape sequences and control characters removed. docs/hooks.md:306
 - [ ] EXT-901 (P3) Library-only legacy `HookRunner`/`HookToolWrapper` (no tool_call timeout, error flag kept) is exported for SDK users. docs/hooks.md:414
 
 ### Extension loading
@@ -1115,10 +1115,10 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-905 (P2) `disabledExtensions: [extension-module:<name>]` disables discovered modules; `enabledExtensions` re-enables over it; explicit file paths bypass the filter. packages/coding-agent/src/extensibility/extensions/loader.ts:762
 - [x] EXT-906 (P2) A module whose default export is not a function fails with `Extension does not export a valid factory function: <path>`, other errors as `Failed to load extension: <message>`; others still load. packages/coding-agent/src/extensibility/extensions/loader.ts:607
 - [x] EXT-907 (P2) Factories run one after another in path order; calling a session action while loading fails with `Extension runtime not initialized. Action methods cannot be called during extension loading.`. packages/coding-agent/src/extensibility/extensions/loader.ts:121
-- [ ] EXT-908 (P2) `--no-extensions` loads only explicit paths and the tool directories of explicitly named extension packages; no custom commands, no plugin extensions. docs/extension-loading.md:118
+- [x] EXT-908 (P2) `--no-extensions` loads only explicit paths and the tool directories of explicitly named extension packages; no custom commands, no plugin extensions. docs/extension-loading.md:118
 - [ ] EXT-909 (P2) Changing extension settings or the working directory suspends sources that left the set and resumes them when they return, without re-evaluating modules. docs/extension-loading.md:305
 - [x] EXT-910 (P2) Extension imports of `@oh-my-pi/*`, legacy `@mariozechner/*`/`@earendil-works/*` and `@sinclair/typebox` resolve to the host copies. packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts:877
-- [ ] EXT-911 (P3) `--trusted-extension <absolute file>` loads only those files (no `-e`/`--hook` mix), and a load failure aborts startup. docs/extension-loading.md:136
+- [x] EXT-911 (P3) `--trusted-extension <absolute file>` loads only those files (no `-e`/`--hook` mix), and a load failure aborts startup. docs/extension-loading.md:136
 - [x] EXT-912 (P3) A path containing `?` is refused with an error naming the path. packages/coding-agent/src/extensibility/module-path.ts:1
 - [ ] EXT-913 (P3) Extensions that register no providers, shortcuts, shapes or file fallbacks may be bound after the composer accepts input; the first message waits for them. packages/coding-agent/src/extensibility/extensions/startup-deferral.ts:7
 
@@ -1145,7 +1145,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-932 (P2) Without a TUI, UI calls are no-ops with defaults; RPC mode forwards dialogs to the client. packages/coding-agent/src/extensibility/extensions/noop-ui-context.ts:1
 - [x] EXT-933 (P2) `pi.exec(command,args,{cwd,signal,timeout})` runs a process, usable during load. packages/coding-agent/src/extensibility/extensions/loader.ts:483
 - [x] EXT-934 (P2) `ctx.setInterval/setTimeout/clearTimer`: callback errors are reported, not fatal; timers are unref'd and cleared at shutdown. packages/coding-agent/src/extensibility/extensions/managed-timers.ts:10
-- [ ] EXT-935 (P2) `pi.events` is a shared event bus between extensions, unsubscribed per extension on failure or reload. packages/coding-agent/src/extensibility/extensions/loader.ts:572
+- [x] EXT-935 (P2) `pi.events` is a shared event bus between extensions, unsubscribed per extension on failure or reload. packages/coding-agent/src/extensibility/extensions/loader.ts:572
 - [ ] EXT-936 (P2) `ctx.runEphemeralTurn` asks the current model a side question without touching history (`maxTokens`, `maxContextBytes`, `tools:false`; reply deduped and capped at 4 KiB). docs/extensions.md:531
 - [ ] EXT-937 (P2) `ctx.startAsyncJob(label,run)` creates a background job (label cut to 120 chars, progress keeps 50 KB / 3000 lines, throws at `async.maxJobs`). docs/extensions.md:555
 - [ ] EXT-938 (P2) `ctx.startAgent(spec,run)` shows an externally driven agent as a subagent with transcript, follow-ups, kill; duplicate id throws `Agent id "<id>" is already registered.`. packages/coding-agent/src/extensibility/extensions/agent-run.ts:156
@@ -1157,7 +1157,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-944 (P3) `ctx.startLive` runs a `/live` voice session on an extension-owned WebRTC peer. docs/extensions.md:595
 - [x] EXT-945 (P3) `registerFileWriteFallback`/`registerFileDeleteFallback`: tried in order when a write or delete is denied; a throwing handler is skipped. packages/coding-agent/src/extensibility/extensions/runner.ts:1349
 - [x] EXT-946 (P3) `registerLinkScheme` (two or more characters, not a standard or omp scheme) and `registerComposerShape` (not a built-in id). packages/coding-agent/src/extensibility/extensions/loader.ts:405
-- [ ] EXT-947 (P3) `ctx.invokeTool` delegates to a native built-in; unknown name fails, depth over 8 fails. packages/coding-agent/src/extensibility/extensions/runner.ts:2235
+- [x] EXT-947 (P3) `ctx.invokeTool` delegates to a native built-in; unknown name fails, depth over 8 fails. packages/coding-agent/src/extensibility/extensions/runner.ts:2235
 
 ### Extension dispatch
 
@@ -1197,7 +1197,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-972 (P2) Install validates that every declared extension loads and rolls back package.json, lock and package on any failure. packages/coding-agent/src/extensibility/plugins/manager.ts:454
 - [x] EXT-973 (P2) `plugin list|link|uninstall|enable|disable|upgrade|features|config get/set/delete`, `--json`, `--dry-run` (rejected with exit 1 on actions that cannot preview). packages/coding-agent/src/cli/plugin-cli.ts:911
 - [x] EXT-974 (P2) `plugin doctor [--fix] [--load-extensions]` reports missing entries, orphan settings and invalid features. packages/coding-agent/src/extensibility/plugins/doctor.ts:45
-- [ ] EXT-975 (P2) Plugin conventional folders `skills/`, `hooks/pre|post/`, `tools/`, `commands/`, `rules/`, `prompts/`, `agents/`, `.mcp.json` are discovered for enabled npm/link plugins. packages/coding-agent/src/discovery/omp-plugins.ts:50
+- [x] EXT-975 (P2) Plugin conventional folders `skills/`, `hooks/pre|post/`, `tools/`, `commands/`, `rules/`, `prompts/`, `agents/`, `.mcp.json` are discovered for enabled npm/link plugins. packages/coding-agent/src/discovery/omp-plugins.ts:50
 - [ ] EXT-976 (P2) `.omp/plugin-overrides.json` disables plugins or overrides features/settings per project (read-only; invalid file logged and ignored). packages/coding-agent/src/extensibility/plugins/loader.ts:71
 - [ ] EXT-977 (P2) Packages whose root `plugin.json` declares Agent Plugins 1.0.0 supply `skills/` and `mcp.json` through the portable loader; an invalid manifest suppresses legacy discovery. packages/coding-agent/src/discovery/agent-plugin-format.ts:5
 - [ ] EXT-978 (P2) Manifest paths must stay inside the plugin directory and `${CLAUDE_PLUGIN_ROOT}`-style placeholders are substituted. packages/coding-agent/src/discovery/substitute-plugin-root.ts:4
