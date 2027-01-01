@@ -77,7 +77,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-028 (P2) `task.autoParallel` (`off`|`suggest`|`on`) asks the judge role which parts of a new top-level prompt can run concurrently; `suggest` reports, `on` tells the agent to delegate. packages/coding-agent/src/task/settings.ts:297
 - [ ] TASK-029 (P3) `task.steps` sends at most 4 prompts per agent (more steps are grouped), one after each delivered stage; earlier stages' reports reach the parent as progress messages, the last result is returned; progress persists in `task-steps` entries. packages/coding-agent/src/task/steps.ts:25
 - [ ] TASK-030 (P3) `task.perCallModel` (`off`|`eval`|`on`) plus `task.perCallModelAllow`: a per-call `provider/model-id[@upstream][:level]` must be a chat model approved by a non-project chat role, the agent's own frontmatter or the parent model; errors name the reason and forbid substitution; retry fallback, context promotion and prewalk are off for it. packages/coding-agent/src/task/model-approval.ts:359
-- [ ] TASK-031 (P3) `/`-command files for workflows are discovered and expanded with arguments (task commands). packages/coding-agent/src/task/commands.ts:119
+- [x] TASK-031 (P3) `/`-command files for workflows are discovered and expanded with arguments (task commands). packages/coding-agent/src/task/commands.ts:119
 
 ### Agent definitions
 - [x] TASK-032 (P1) Bundled agents `scout`, `reviewer`, `security-reviewer`, `task` (model `@task`, thinking auto, spawns `*`) and `sonic` (model `@smol`, thinking medium) with upstream descriptions and prompts. packages/coding-agent/src/task/agents.ts:45
@@ -208,7 +208,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [x] TASK-141 (P1) The result summarizes errors, remaining items with status and phase, "Overall: D/T done, N open.", the active phase and every phase's tasks; details carry `{op, phases}` and drive the TUI todo panel with completion transitions. packages/coding-agent/src/tools/todo.ts:789
 - [x] TASK-142 (P1) The list is restored from the branch's last non-view, non-error `todo` result or `user_todo_edit` entry (old `blocked` becomes pending). packages/coding-agent/src/tools/todo.ts:155
 - [x] TASK-143 (P1) `todo.reminders` (true): a turn ending with open items gets "You stopped with N incomplete todo item(s): … (Reminder i/3)" up to `todo.remindersMax` (3); silent when waiting on the user, background work will resume the run, or the previous reminder got no action. packages/coding-agent/src/session/todo-tracker.ts:333
-- [ ] TASK-144 (P2) `todo.midRunNudges` (off|capped|backoff, capped): after 12 mutating tool results without a todo update, a hidden `mid-run-todo-nudge` (max 2 per cycle; backoff doubles up to 4 times). packages/coding-agent/src/session/todo-tracker.ts:28
+- [x] TASK-144 (P2) `todo.midRunNudges` (off|capped|backoff, capped): after 12 mutating tool results without a todo update, a hidden `mid-run-todo-nudge` (max 2 per cycle; backoff doubles up to 4 times). packages/coding-agent/src/session/todo-tracker.ts:28
 - [ ] TASK-145 (P2) `todo.eager` (default|preferred|always): first non-question prompt of a session (not ending ? or !, not plan mode) gets a reminder, `always` forcing a `todo` call where the model supports it. packages/coding-agent/src/session/todo-tracker.ts:200
 - [x] TASK-146 (P2) Lenient arguments: JSON-encoded `op` unwrapped (3 levels), missing op inferred from `list`/`items`; unknown fields on init/append and JSON-object task strings are refused with the expected shape. packages/coding-agent/src/tools/todo.ts:555
 - [x] TASK-147 (P2) `/todo` command: edit (Markdown in editor), copy, export (default `TODO.md`), import, append, start, done, drop, rm with fuzzy task/phase matching; Markdown uses `# phase` and `- [ ] [x] [/] [-]`, parse errors name the line. packages/coding-agent/src/modes/controllers/todo-command-controller.ts:31
@@ -262,7 +262,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [x] TASK-185 (P2) A plan-mode turn ending without `ask` or `propose` gets the tool-decision reminder. packages/coding-agent/src/prompts/system/plan-mode-tool-decision-reminder.md:6
 - [ ] TASK-186 (P2) `modelRoles.plan` switches model/thinking on entering (deferred while streaming) and the previous selection is journaled and restored on exit. packages/coding-agent/src/plan-mode/model-transition.ts:4
 - [ ] TASK-187 (P2) The approved plan stays referenced: subagents get it in their prompt and reads of it survive pruning. packages/coding-agent/src/plan-mode/plan-protection.ts:21
-- [ ] TASK-188 (P2) `/plan-review` reopens the review of the latest plan. packages/coding-agent/src/slash-commands/builtin-modes.ts:413
+- [x] TASK-188 (P2) `/plan-review` reopens the review of the latest plan. packages/coding-agent/src/slash-commands/builtin-modes.ts:413
 - [x] TASK-189 (P2) `plan.autosave` (false) writes the approved plan to `plan.autosaveDir` (default `<project>/.omp/plans/`) as `UPPER_SNAKE_PLAN.md` (stem ≤32 cut at `_`), never overwriting (`-1`, `-2`…). packages/coding-agent/src/plan-mode/plan-autosave.ts:35
 - [ ] TASK-190 (P2) RPC and ACP hosts have their own not-approved notices; `--plan-yolo` auto-approves and refuses `/plan off`. packages/coding-agent/src/prompts/system/rpc-plan-not-approved.md:1
 - [ ] TASK-191 (P2) Plan state is persisted and restored on resume; a table of contents of the plan is shown in review. packages/coding-agent/src/plan-mode/journal.ts:1
@@ -420,11 +420,11 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 ### Judgment (judge role)
 - [ ] TASK-318 (P1) Model role `judge` accepts judge, tiny and chat models and is walked as a fallback chain; with no candidate it throws `judgment: no judge model available`, or `every judge candidate failed: <last>`. packages/coding-agent/src/judgment/index.ts:777
 - [ ] TASK-319 (P2) Question types: noul (yes/no probability), choice, score, box; answered natively by a jev judge backend, otherwise emulated by a chat/local model (16 answer tokens, 1024 with reasoning). packages/coding-agent/src/judgment/index.ts:162
-- [ ] TASK-320 (P2) `judgment.attemptTimeoutMs` (default 3000, positive integer) is the budget per native candidate including retries. packages/coding-agent/src/config/model-settings.ts:214
-- [ ] TASK-321 (P2) A candidate rejecting with 401/402/403/451 is skipped for the process; 404 or "model not served" 400 for 5 min; a timeout for 30 s per session; skipped reasons appear in the error. packages/coding-agent/src/judgment/index.ts:169
+- [x] TASK-320 (P2) `judgment.attemptTimeoutMs` (default 3000, positive integer) is the budget per native candidate including retries. packages/coding-agent/src/config/model-settings.ts:214
+- [x] TASK-321 (P2) A candidate rejecting with 401/402/403/451 is skipped for the process; 404 or "model not served" 400 for 5 min; a timeout for 30 s per session; skipped reasons appear in the error. packages/coding-agent/src/judgment/index.ts:169
 - [ ] TASK-322 (P2) Image inputs require non-empty base64 and an image MIME type and only image-capable candidates are used; box questions need a candidate that answers boxes. packages/coding-agent/src/judgment/index.ts:633
 - [ ] TASK-323 (P2) Answers are cached in SQLite `~/.omp/cache/judgment-cache.db` (env `OMP_JUDGMENT_CACHE_DB`) keyed by sha256 of the canonical state (stored zstd), model and question; busy database never blocks. packages/coding-agent/src/judgment/cache.ts:58
-- [ ] TASK-324 (P2) Judge usage and compact answers are journaled into the session's model-usage ledger with the leaf id. packages/coding-agent/src/judgment/index.ts:149
+- [x] TASK-324 (P2) Judge usage and compact answers are journaled into the session's model-usage ledger with the leaf id. packages/coding-agent/src/judgment/index.ts:149
 - [ ] TASK-325 (P3) Cache pruning keeps at most 10,000 samples per question in batches of 512 and drops states whose answers aged out. packages/coding-agent/src/judgment/cache-prune.ts:8
 - [ ] TASK-326 (P3) `--no-judge` restricts judge calls to the active session model's provider. packages/coding-agent/src/commands/launch-help.ts:103
 
