@@ -1,0 +1,146 @@
+/// Keeps a Python that lives through a long session from hoarding memory.
+namespace omp.code.eval
+
+/// An idle kernel above this gives memory back.
+priv const RELEASE_BYTES: u64 = 2 * 1024 * 1024 * 1024
+/// From here on the model is asked to reset the kernel, and again whenever it has doubled since.
+priv const NOTICE_BYTES: u64 = 4 * 1024 * 1024 * 1024
+/// After this many turns without a cell a kernel counts as idle.
+priv const IDLE_TURNS: u64 = 5
+/// Giving memory back walks everything the cells made, which takes seconds on a large heap.
+priv const ANSWER_MS: u64 = 30_000
+
+/// What is known of a kernel's memory from turn to turn.
+pub struct MemoryWatch {
+    /// Cells it had run at the last turn's end.
+    priv uses: u64 = 0
+    priv idle_turns: u64 = 0
+    priv has_released: bool = false
+    /// The size the last notice told; 0 while it is small.
+    priv noticed: u64 = 0
+}
+
+priv struct Footprint { bytes: u64, caches: u64 = 0, after: Option<u64> = .None }
+
+/// Asks the interpreter how large it is. Above `release_above` it first gives back what it can.
+priv fn footprint(mut k: Kernel, release_above: Option<u64>) -> Option<Footprint> needs { std.sys.Clock } {
+    let id = "memory-${k.uses}-${k.memory.idle_turns}"
+    let o = omp.core.Obj.new()
+    o.text("type", "memory")
+    o.text("id", id)
+    if release_above is .Some(n) { o.uint("releaseAbove", n) }
+    k.runner.say(omp.core.Obj.encode(move o))
+    let until = omp.code.now_ms() + ANSWER_MS
+    while omp.code.now_ms() < until {
+        let is_open = k.runner.pump(5)
+        for line in k.runner.lines() {
+            let .Ok(f) = (try std.json.Value.parse(line)) else { continue }
+            if omp.core.text_or(f, "id", "") != id { continue }
+            if omp.core.text_or(f, "type", "") == "done" { return .None }
+            if omp.core.text_or(f, "type", "") != "reply" { continue }
+            let value = omp.core.at(f, "value") ?? .Null
+            let bytes = omp.core.uint_at(value, "footprint") ?? return .None
+            let released = omp.core.at(value, "released") ?? .Null
+            return .Some(Footprint { bytes, caches: omp.core.uint_at(released, "caches") ?? 0, after: omp.core.uint_at(released, "footprint") })
+        }
+        if !is_open { return .None }
+    }
+    .None
+}
+
+/// One turn is over: what to tell the model, as an entry of the notice.
+priv fn MemoryWatch.turn_ended(mut w: MemoryWatch, uses: u64, measure: (Option<u64>) -> Option<Footprint>) -> Option<std.json.Value> {
+    if w.uses == uses { w.idle_turns += 1 } else {
+        w.uses = uses
+        w.idle_turns = 0
+        w.has_released = false
+    }
+    let releases = !w.has_released && w.idle_turns >= IDLE_TURNS
+    let .Some(size) = measure(if releases { .Some(RELEASE_BYTES) } else { .None }) else { return .None }
+    let entry = omp.core.Obj.new()
+    let is_news = false
+    if size.after is .Some(after) {
+        w.has_released = true
+        // Cells can notice emptied caches, and nothing else of this.
+        if size.caches > 0 {
+            let r = omp.core.Obj.new()
+            r.uint("idleTurns", w.idle_turns)
+            r.uint("caches", size.caches)
+            r.text("before", omp.util.format_bytes(size.bytes))
+            r.text("after", omp.util.format_bytes(after))
+            entry.put("released", omp.core.Obj.done(move r))
+            is_news = true
+        }
+    }
+    let now = size.after ?? size.bytes
+    if now < NOTICE_BYTES { w.noticed = 0 } else if w.noticed == 0 || now >= 2 * w.noticed {
+        w.noticed = now
+        let r = omp.core.Obj.new()
+        r.text("size", omp.util.format_bytes(now))
+        entry.put("reset", omp.core.Obj.done(move r))
+        is_news = true
+    }
+    let value = omp.core.Obj.done(move entry)
+    if is_news { .Some(value) } else { .None }
+}
+
+/// Call this when a turn of the agent is over. The message is for the model only, before its next turn.
+pub fn guard_memory(ctx: omp.core.ToolContext) -> Option<omp.core.Message> needs { Kernels, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } {
+    let key = kernel_key(.Python, ctx)
+    // A kernel that runs a cell is measured when it has done so.
+    let is_mine = in_hall { mut h =>
+        let i = h.seat(key)
+        let is_free = !h.seats[i].is_out
+        if is_free { h.seats[i].is_out = true }
+        is_free
+    }
+    if !is_mine { return .None }
+    let idle = in_hall { mut h => h.take_parked({ k => k == key }) }
+    let entries: Vec<std.json.Value> = []
+    let was_idle = false
+    while (try idle.pop_linear()) is .Ok(p) {
+        was_idle = true
+        let Parked { kernel, .. } = move p
+        let watch = kernel.memory.clone()
+        if watch.turn_ended(kernel.uses, { above => footprint(mut kernel, above) }) is .Some(entry) { entries.push(entry.clone()) }
+        kernel.memory = watch
+        give_back(key, move kernel, true)
+    }
+    idle.drain_with(|move p| finish_parked(move p))
+    if !was_idle { leave_seat(key, false) }
+    if entries.is_empty() { .None } else { .Some(memory_message(entries)) }
+}
+
+priv fn memory_message(entries: Vec<std.json.Value>) -> omp.core.Message needs { std.sys.Clock } {
+    let vars = omp.core.Obj.new()
+    vars.list("entries", entries.clone())
+    let text = filled("python-memory-notice.md", omp.core.Obj.done(move vars)).trim().clone()
+    let m = omp.core.Message { role: .Custom, content: [omp.core.Block.text(text)], plain: true, timestamp: omp.shell.wall_ms().to_i64() }
+    m.put_extra("customType", .Str("python-memory-notice"))
+    m.put_extra("display", .Bool(false))
+    m.put_extra("attribution", .Str("agent"))
+    m
+}
+
+test "an idle Python gives memory back once, and a large one is reported when it doubles" {
+    let w = MemoryWatch {}
+    let big: u64 = 5 * 1024 * 1024 * 1024
+    let first = w.turn_ended(1, { _above => .Some(Footprint { bytes: big }) })
+    assert first is .Some(v) && v.encode() == r#"{"reset":{"size":"5.0GB"}}"#
+    for _ in 0..4 { assert w.turn_ended(1, { above => if above is .None { .Some(Footprint { bytes: big }) } else { .None } }) is .None }
+    let freed = w.turn_ended(1, { above => if above == .Some(RELEASE_BYTES) { .Some(Footprint { bytes: big, caches: 2, after: .Some(1024) }) } else { .None } })
+    assert freed is .Some(v) && v.encode() == r#"{"released":{"idleTurns":5,"caches":2,"before":"5.0GB","after":"1.0KB"}}"#
+    assert w.turn_ended(1, { above => if above is .None { .Some(Footprint { bytes: 10 }) } else { .None } }) is .None
+    assert w.turn_ended(2, { _above => .Some(Footprint { bytes: big }) }) is .Some(_)
+    assert w.turn_ended(3, { _above => .Some(Footprint { bytes: big + 1 }) }) is .None
+    assert w.turn_ended(4, { _above => .Some(Footprint { bytes: 2 * big }) }) is .Some(_)
+}
+
+test "the notice reads as upstream's" {
+    provide { std.sys.Host } {
+        let m = memory_message([std.json.Value.parse(r#"{"reset":{"size":"5.0GB"}}"#)?])
+        assert m.to_json().encode().contains("Python eval kernel holds 5.0GB. Once its state is no longer needed, you SHOULD reset it (`eval` with `reset: true`)")
+        let n = memory_message([std.json.Value.parse(r#"{"released":{"idleTurns":5,"caches":2,"before":"5.0GB","after":"1.0KB"}}"#)?])
+        assert n.to_json().encode().contains("was unused for 5 turns at 5.0GB: the host cleared 2 `functools` cache(s)")
+    }
+}
