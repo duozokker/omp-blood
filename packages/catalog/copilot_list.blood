@@ -1,0 +1,253 @@
+/// The models of a GitHub Copilot account, from the address of its plan. A model with a dearer price for long prompts becomes two: the
+/// plain one ends where the ordinary price does, `<id>-1m` takes the rest. Mirrors `githubCopilotModelManagerOptions`.
+namespace omp.catalog
+
+priv const COPILOT_URL: str = "https://api.githubcopilot.com"
+priv const COPILOT_CLI: str = "copilot/1.0.82"
+
+/// How requests to Copilot say who sends them. No secrets, so a kept list may hold them.
+priv fn copilot_identity() -> Vec<(str, str)> {
+    [
+        ("User-Agent", COPILOT_CLI.clone()), ("Editor-Version", COPILOT_CLI.clone()), ("Copilot-Integration-Id", "copilot-developer-cli")
+        ("Copilot-Harness-Id", "copilot-sdk"), ("Openai-Intent", "conversation-agent"), ("X-GitHub-Api-Version", "2026-08-01"),
+    ]
+}
+
+priv fn copilot_headers() -> std.json.Value {
+    let f = Fields {}
+    for (name, value) in copilot_identity() { f.push(name, text(value)) }
+    f.done()
+}
+
+/// The token in a key, and the address its models are at. A key is the token itself or the login as JSON: `token`, `enterpriseUrl`,
+/// `apiEndpoint`. An address from `models.yml` that is not GitHub's stays.
+priv fn copilot_place(key: str, url: str) -> (str, str) {
+    let login = std.json.Value.parse(key) ?? .Null
+    let token = omp.core.text_at(login, "token") ?? return (key.clone(), url.clone())
+    if !url.contains("githubcopilot.com") { return (token, url.clone()) }
+    let named = omp.core.text_or(login, "apiEndpoint", "").trim()
+    if named.starts_with("https://") && named.len() > 8 { return (token, without_slashes(named)) }
+    let written = omp.core.text_or(login, "enterpriseUrl", "").trim()
+    let a = Address.of(if written.contains("://") { written } else { "https://$written" }) ?? return (token, url.clone())
+    let host = lower(a.host)
+    if host == "" || ["api.github.com", "github.com", "www.github.com"].any({ h => h == host }) { return (token, url.clone()) }
+    (token, if host.starts_with("copilot-api.") { "https://$host" } else { "https://copilot-api.$host" })
+}
+
+/// The address GitHub names for the account of a token.
+priv fn plan_address(token: str) -> Option<str> needs { http.Client } {
+    let about = (try ask_one(Ask { url: "https://api.github.com/copilot_internal/user", headers: [("Accept", "application/json"), ("Authorization", "token $token"), ("User-Agent", COPILOT_CLI.clone())] })).ok()?
+    let url = omp.core.text_or(part_at(about, "endpoints"), "api", "").trim()
+    if url.starts_with("https://") && url.len() > 8 { .Some(without_slashes(url)) } else { .None }
+}
+
+priv fn copilot_rows(r: Rules, d: Reader, key: str) -> Vec<std.json.Value> needs { http.Client } fails { ProbeError } {
+    let (token, root) = copilot_place(key, trimmed_url(d.home.url))
+    if root == COPILOT_URL { root = plan_address(token) ?? root }
+    let headers = copilot_identity()
+    headers.push(("X-Initiator", "user"))
+    let rows = ask_list(root, with_bearer(headers, .Some(token)))?
+    let refs = References.of(Bundle.open())
+    let out: Vec<std.json.Value> = []
+    let more: Vec<std.json.Value> = []
+    for row in rows {
+        if omp.core.text_or(part_at(row, "policy"), "state", "") == "disabled" { continue }
+        match omp.core.text_or(part_at(row, "capabilities"), "type", "chat") {
+            "chat" => {
+                let (plain, long) = copilot_row(r, d, refs, row, root)
+                out.push(plain)
+                if long is .Some(m) { more.push(m.clone()) }
+            },
+            "decisions" => if copilot_judge(row, root) is .Some(m) { out.push(m.clone()) },
+            _ => {},
+        }
+    }
+    // A model of that name on the list is not replaced.
+    for m in more { if place_of(out, omp.core.text_or(m, "id", "")) is .None { out.push(m.clone()) } }
+    by_id(out)
+}
+
+priv fn copilot_base(row: std.json.Value, root: str) -> Fields {
+    let f = with_reference(row, "github-copilot", "openai-completions", root, .None)
+    f.put("headers", copilot_headers())
+    f
+}
+
+/// A model that decides and does not talk.
+priv fn copilot_judge(row: std.json.Value, root: str) -> Option<std.json.Value> {
+    let paths = texts_at(row, "supported_endpoints")
+    let api = if paths.contains("/v1/decisions") { "openai-decisions" } else if paths.contains("/v1/systemone") { "typesafe" } else { return .None }
+    let can = part_at(row, "capabilities")
+    let f = copilot_base(row, root)
+    f.put("api", text(api))
+    f.put("input", text_input(omp.core.flag_at(part_at(can, "supports"), "vision") == .Some(true)))
+    put_number(mut f, "contextWindow", positive(part_at(can, "limits"), "max_context_window_tokens"))
+    let prices = part_at(part_at(row, "billing"), "token_prices")
+    if tier_price(part_at(prices, "default"), no_cost(), false, numeric(omp.core.at(prices, "batch_size"))) is .Some(cost) { f.put("cost", with_promo(cost, part_at(row, "billing"))) }
+    f.put("kind", text("judge"))
+    f.put("reasoning", .Bool(false))
+    f.put("supportsTools", .Bool(false))
+    .Some(f.done())
+}
+
+/// Up to how many tokens of a prompt a price counts.
+priv fn tier_end(tier: std.json.Value) -> Option<f64> { first_of([numeric(omp.core.at(tier, "max_prompt_tokens")), numeric(omp.core.at(tier, "context_max"))]) }
+
+/// Without the dust of binary fractions.
+priv fn clean(x: f64) -> f64 { (x * 1.0e9).round() / 1.0e9 }
+
+/// Dollars for a million tokens from cents for `batch`.
+priv fn dollars(cents: f64, batch: f64) -> f64 { clean(cents / 100.0 * (1_000_000.0 / batch)) }
+
+/// The prices of one tier, which GitHub lists in cents for `batch` tokens. What it leaves out is unknown and not free, so it is taken from
+/// `old`, in the same ratio to the input price with `in_ratio`. Nothing for a model without a price, marked by a batch of 0.
+priv fn tier_price(tier: std.json.Value, old: std.json.Value, in_ratio: bool, batch: Option<f64>) -> Option<Fields> {
+    let size = batch ?? 1_000_000.0
+    if size <= 0.0 { return .None }
+    let input = numeric(omp.core.at(tier, "input_price"))?
+    let output = numeric(omp.core.at(tier, "output_price"))?
+    let before = number_at(old, "input") ?? 0.0
+    let ratio = if in_ratio && before > 0.0 { dollars(input, size) / before } else { 1.0 }
+    let f = Fields {}
+    f.push("input", number(dollars(input, size)))
+    f.push("output", number(dollars(output, size)))
+    for (key, names) in [("cacheRead", ["cache_read_price", "cache_price"]), ("cacheWrite", ["cache_write_price", "cache_write_price"])] {
+        let listed = first_of([numeric(omp.core.at(tier, names[0])), numeric(omp.core.at(tier, names[1]))])
+        f.push(key, number(match listed { .Some(cents) => dollars(cents, size), .None => clean((number_at(old, key) ?? 0.0) * ratio) }))
+    }
+    .Some(f)
+}
+
+/// The price with the discount of `billing.promo`, and the full one from the day it ends.
+priv fn with_promo(cost: Fields, billing: std.json.Value) -> std.json.Value {
+    let promo = part_at(billing, "promo")
+    let percent = numeric(omp.core.at(promo, "discount_percent")) ?? 0.0
+    let until = instant_ms(promo, "ends_at")
+    if percent <= 0.0 || percent > 100.0 || until == EARLIEST { return cost.view() }
+    let (now, later) = (Fields {}, Fields {})
+    now.push("effectiveFrom", std.json.Value.from_i64(EARLIEST))
+    later.push("effectiveFrom", std.json.Value.from_i64(until))
+    for key in LEGS {
+        now.push(key, number(clean(leg(cost, key) * (100.0 - percent) / 100.0)))
+        later.push(key, number(leg(cost, key)))
+    }
+    let schedule = tariff(.Null)
+    let out = now.clone()
+    out.remove("effectiveFrom")
+    schedule.put("effectiveRates", omp.core.list([now.done(), later.done()]))
+    out.put("timeBased", schedule.done())
+    out.done()
+}
+
+/// The API of a model: as the rules say by name, else the best way the row lists.
+priv fn copilot_api(r: Rules, row: std.json.Value, id: str) -> str {
+    let paths = texts_at(row, "supported_endpoints")
+    let listed: Option<str> = if paths.contains("/v1/messages") { .Some("anthropic-messages") } else if paths.contains("/responses") { .Some("openai-responses") } else { .None }
+    let api = named_route(r, "github-copilot", id) ?? (listed ?? "")
+    if api == "anthropic-messages" || api == "openai-responses" { api } else { "openai-completions" }
+}
+
+/// A chat model, and its twin for long prompts.
+priv fn copilot_row(r: Rules, d: Reader, refs: References, row: std.json.Value, root: str) -> (std.json.Value, Option<std.json.Value>) {
+    let id = omp.core.text_or(row, "id", "")
+    let limits = part_at(part_at(row, "capabilities"), "limits")
+    let can = part_at(part_at(row, "capabilities"), "supports")
+    let own = known_row(d, id)
+    let known: Option<std.json.Value> = match own { .Some(_) => own.clone(), .None => match refs.widest(r, id) { .Some(m) => .Some(row_of(m)), .None => .None } }
+    let before = known ?? .Null
+    let window = first_of([positive(limits, "max_context_window_tokens"), positive(row, "context_length"), positive(limits, "max_prompt_tokens"), number_at(before, "contextWindow")])
+    let most = first_of([positive(limits, "max_output_tokens"), positive(row, "max_completion_tokens"), positive(limits, "max_non_streaming_output_tokens"), number_at(before, "maxTokens")])
+    let api = copilot_api(r, row, id)
+    let billing = part_at(row, "billing")
+    let prices = part_at(billing, "token_prices")
+    let (usual, long) = (part_at(prices, "default"), part_at(prices, "long_context"))
+    let batch = numeric(omp.core.at(prices, "batch_size"))
+
+    let f = copilot_base(row, root)
+    if known is .Some(k) {
+        f = Fields.of(k)
+        f.put("provider", text("github-copilot"))
+        f.put("baseUrl", text(root))
+        f.put("headers", copilot_headers())
+        if own is .None { f.remove("requestModelId") }
+    }
+    let shown = omp.core.text_or(row, "name", "")
+    f.put("name", text(if shown.trim() != "" { shown } else { omp.core.text_or(before, "name", id) }))
+    f.put("api", text(api))
+    f.put("input", match omp.core.flag_at(can, "vision") {
+        .Some(sees) => text_input(sees),
+        .None => text_input(root == COPILOT_URL && texts_at(before, "input").contains("image")),
+    })
+    let ends = tier_end(usual) ?? 0.0
+    let budget = if (tier_end(long) ?? 0.0) > 0.0 { numeric(omp.core.at(limits, "max_prompt_tokens")) ?? 0.0 } else { 0.0 }
+    if budget > 0.0 && (ends <= 0.0 || budget < ends) { ends = budget }
+    let plain_window: Option<f64> = match (window, most) { (.Some(w), .Some(m)) if ends > 0.0 && ends + m < w => .Some(ends + m), _ => window }
+    f.put("contextWindow", match plain_window { .Some(n) => number(n), .None => .Null })
+    f.put("maxTokens", match most { .Some(n) => number(n), .None => .Null })
+    f.remove("contextPromotionTarget")
+    if numeric(omp.core.at(billing, "multiplier")) is .Some(times) { if times >= 0.0 { f.put("premiumMultiplier", number(times)) } }
+    f.remove("compat")
+    if api == "openai-completions" { f.put("compat", written(r#"{"supportsStore":false,"supportsDeveloperRole":false,"supportsReasoningEffort":false}"#)) }
+    put_copilot_thinking(r, mut f, can, id, known is .Some(_), own is .Some(_))
+
+    let old = f.get("cost") ?? no_cost()
+    let cost = tier_price(usual, old, false, batch)
+    if cost is .Some(c) { f.put("cost", c.view()) } else if (batch ?? 1.0) <= 0.0 && own is .None { f.put("cost", no_cost()) }
+    let twin = long_twin(r, f, window, most, long, batch)
+    if cost is .Some(c) { f.put("cost", with_promo(c, billing)) }
+    if twin is .Some(t) {
+        if cost is .Some(_) { t.put("cost", with_promo(Fields.of(t.get("cost") ?? .Null), billing)) }
+        f.put("contextPromotionTarget", text("github-copilot/$id-1m"))
+        return (f.done(), .Some(t.view()))
+    }
+    (f.done(), .None)
+}
+
+/// What the row says about thinking. A known model keeps what the rules say when the account lists nothing.
+priv fn put_copilot_thinking(r: Rules, mut f: Fields, can: std.json.Value, id: str, is_known: bool, is_own: bool) {
+    let who = r.classify("github-copilot", id)
+    if !is_known && f.text("api") == "anthropic-messages" && who.is("anthropic") && who.since("0") { f.put("reasoning", .Bool(who.since("3.7"))) }
+    let is_adaptive = omp.core.flag_at(can, "adaptive_thinking") == .Some(true)
+    let efforts = texts_at(can, "reasoning_effort").filter({ e => ["minimal", "low", "medium", "high", "xhigh", "max"].any({ x => x == e }) })
+    if is_adaptive || (numeric(omp.core.at(can, "max_thinking_budget")) ?? 0.0) > 0.0 || !efforts.is_empty() {
+        f.put("reasoning", .Bool(true))
+    } else if !is_known && (has(can, "streaming") || has(can, "tool_calls")) { f.put("reasoning", .Bool(false)) }
+    let old = f.get("thinking") ?? .Null
+    if !efforts.is_empty() {
+        let mode = if is_own { omp.core.text_or(old, "mode", "") } else { "" }
+        if mode == "" && who.class != "unknown" {
+            let bare = f.clone()
+            bare.remove("thinking")
+            mode = omp.core.text_or(part_at(r.build(bare.done(), 0), "thinking"), "mode", "")
+        }
+        if mode == "" { mode = if f.text("api") == "anthropic-messages" && is_adaptive { "anthropic-adaptive" } else { "effort" } }
+        let t = Fields.of(if omp.core.text_or(old, "mode", "") == mode { old.clone() } else { .Null })
+        t.put("mode", text(mode))
+        t.put("efforts", omp.core.list(omp.core.texts(efforts)))
+        f.put("thinking", t.done())
+    }
+    // Under which id an effort goes out is another provider's matter.
+    if is_known && !is_own { if f.get("thinking") is .Some(t) {
+        let bare = Fields.of(t)
+        bare.remove("effortRouting")
+        f.put("thinking", bare.done())
+    } }
+}
+
+/// The same model with the window of the dearer tier, when that one reaches further.
+priv fn long_twin(r: Rules, f: Fields, window: Option<f64>, most: Option<f64>, tier: std.json.Value, batch: Option<f64>) -> Option<Fields> {
+    let (whole, output, end) = (window?, most?, tier_end(tier)?)
+    if end <= 0.0 { return .None }
+    let reach = if end + output < whole { end + output } else { whole }
+    if reach <= number_at(f.view(), "contextWindow")? { return .None }
+    let t = f.clone()
+    let id = f.text("id")
+    t.put("id", text("$id-1m"))
+    t.put("requestModelId", text(id))
+    t.put("name", text("${f.text("name")} (${if reach >= 1_000_000.0 { "${(reach / 1_000_000.0).floor().to_i64()}M" } else { "${(reach / 1_000.0).round().to_i64()}K" }})"))
+    t.put("contextWindow", number(reach))
+    if r.trouble(t.view()) is .Some(_) { return .None }
+    let in_ratio = r.axis(t.view(), "tierCacheFollowsInput") == .Some(.Bool(true))
+    if tier_price(tier, f.get("cost") ?? no_cost(), in_ratio, batch) is .Some(cost) { t.put("cost", cost.done()) }
+    .Some(t)
+}
