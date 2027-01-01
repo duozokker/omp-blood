@@ -1270,7 +1270,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-1033 (P2) A server may ask the user a form (elicitation) during a call or prompt; without a UI it is declined. packages/coding-agent/src/mcp/elicitation.ts:51
 - [ ] EXT-1034 (P2) `input_required` results are answered with `roots/list` (session roots) and retried up to 8 rounds; other asks fail. docs/mcp-protocol-transports.md:24
 - [ ] EXT-1035 (P2) Task subagents borrow the parent's MCP connections with the same deadlines. docs/mcp-config.md:115
-- [ ] EXT-1036 (P2) `o2ctl mcp mount` adds an ephemeral server for the session (never written; `--replace` only other mounts; OAuth opens the browser). docs/mcp-runtime-lifecycle.md:74
+- [x] EXT-1036 (P2) `o2ctl mcp mount` adds an ephemeral server for the session (never written; `--replace` only other mounts; OAuth opens the browser). docs/mcp-runtime-lifecycle.md:74
 
 ### MCP resources and prompts
 
@@ -1301,14 +1301,14 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### MCP OAuth
 
-- [ ] EXT-1055 (P2) A 401/403 (or `/mcp reauth`) discovers endpoints from `WWW-Authenticate`, protected-resource and authorization-server metadata (10s per fetch), else fails `Could not discover OAuth endpoints from server response.`. packages/coding-agent/src/mcp/oauth-discovery.ts:481
-- [ ] EXT-1056 (P2) Flow: PKCE S256, state, `resource` indicator, loopback callback on port 3000 `/callback` (from `oauth.callbackPort/callbackPath/redirectUri`), 5 minute deadline, manual code paste fallback. packages/coding-agent/src/mcp/oauth-flow.ts:210
-- [ ] EXT-1057 (P2) Without a client id, dynamic registration (`client_name: "Codex"`, public native client, `scope` if set); rejection messages name endpoint and status. packages/coding-agent/src/mcp/oauth-flow.ts:685
-- [ ] EXT-1058 (P2) Scopes: `oauth.scope` exact if set, else advertised; `insufficient_scope` adds to granted ones; `prompt=consent` for `offline_access`; Google adds `access_type=offline`. packages/coding-agent/src/mcp/oauth-flow.ts:494
-- [ ] EXT-1059 (P2) Non-http(s) authorization URLs are refused; HTTPS loopback redirect needs a different `callbackPort`. packages/coding-agent/src/mcp/oauth-flow.ts:187
-- [ ] EXT-1060 (P2) Credentials are stored per profile and URL (`mcp_oauth:profile:<profile>:<url>`), refreshed automatically, reused by any definition of that URL; an explicit `Authorization` header disables the fallback. packages/coding-agent/src/mcp/oauth-credentials.ts:57
-- [ ] EXT-1061 (P2) Friendly errors: `OAuth flow timed out. Please try again.`, `OAuth authorization failed. Please check your client credentials.`, invalid/expired code, unreachable server. packages/coding-agent/src/mcp/oauth-reauth.ts:680
-- [ ] EXT-1062 (P2) A second login supersedes the running one (`MCP OAuth flow superseded by a new login`); Esc cancels. packages/coding-agent/src/mcp/oauth-reauth.ts:95
+- [x] EXT-1055 (P2) A 401/403 (or `/mcp reauth`) discovers endpoints from `WWW-Authenticate`, protected-resource and authorization-server metadata (10s per fetch), else fails `Could not discover OAuth endpoints from server response.`. packages/coding-agent/src/mcp/oauth-discovery.ts:481
+- [x] EXT-1056 (P2) Flow: PKCE S256, state, `resource` indicator, loopback callback on port 3000 `/callback` (from `oauth.callbackPort/callbackPath/redirectUri`), 5 minute deadline, manual code paste fallback. packages/coding-agent/src/mcp/oauth-flow.ts:210
+- [x] EXT-1057 (P2) Without a client id, dynamic registration (`client_name: "Codex"`, public native client, `scope` if set); rejection messages name endpoint and status. packages/coding-agent/src/mcp/oauth-flow.ts:685
+- [x] EXT-1058 (P2) Scopes: `oauth.scope` exact if set, else advertised; `insufficient_scope` adds to granted ones; `prompt=consent` for `offline_access`; Google adds `access_type=offline`. packages/coding-agent/src/mcp/oauth-flow.ts:494
+- [x] EXT-1059 (P2) Non-http(s) authorization URLs are refused; HTTPS loopback redirect needs a different `callbackPort`. packages/coding-agent/src/mcp/oauth-flow.ts:187
+- [x] EXT-1060 (P2) Credentials are stored per profile and URL (`mcp_oauth:profile:<profile>:<url>`), refreshed automatically, reused by any definition of that URL; an explicit `Authorization` header disables the fallback. packages/coding-agent/src/mcp/oauth-credentials.ts:57
+- [x] EXT-1061 (P2) Friendly errors: `OAuth flow timed out. Please try again.`, `OAuth authorization failed. Please check your client credentials.`, invalid/expired code, unreachable server. packages/coding-agent/src/mcp/oauth-reauth.ts:680
+- [x] EXT-1062 (P2) A second login supersedes the running one (`MCP OAuth flow superseded by a new login`); Esc cancels. packages/coding-agent/src/mcp/oauth-reauth.ts:95
 
 ### /mcp command
 
