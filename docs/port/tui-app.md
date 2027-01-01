@@ -168,7 +168,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Slash command completion and hints
 
 - [x] APP-107 (P1) Typing a subcommand prefix lists matching subcommands; the selected one shows its remaining letters plus usage as ghost text, and accepting inserts the name and a space. packages/coding-agent/src/slash-commands/builtin-completions.ts:36, packages/coding-agent/src/slash-commands/builtin-completions.ts:27
-- [ ] APP-108 (P1) A command whose bare form is complete (`/fork`, `/schedule`, `/secrets`, `/sampling`) offers no completion until a letter is typed, so Enter runs it; its ghost text lists `[a|b|c]`. packages/coding-agent/src/slash-commands/builtin-completions.ts:41, packages/coding-agent/src/slash-commands/builtin-completions.ts:239
+- [x] APP-108 (P1) A command whose bare form is complete (`/fork`, `/schedule`, `/secrets`, `/sampling`) offers no completion until a letter is typed, so Enter runs it; its ghost text lists `[a|b|c]`. packages/coding-agent/src/slash-commands/builtin-completions.ts:41, packages/coding-agent/src/slash-commands/builtin-completions.ts:239
 - [x] APP-109 (P1) Usage ghost text shrinks word by word as arguments are typed. packages/coding-agent/src/slash-commands/builtin-completions.ts:256
 - [x] APP-110 (P1) `/effort` completes only the levels of the current model and marks the active one with `(current)`. packages/coding-agent/src/slash-commands/builtin-completions.ts:60
 - [ ] APP-111 (P2) `/model @…` completes configured role aliases, roles of the cycle order first, and keeps a typed `:suffix`. packages/coding-agent/src/slash-commands/builtin-completions.ts:278
@@ -182,7 +182,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 - [x] APP-117 (P1) The command name ends at the first whitespace or `:`, so `/foo bar` and `/foo:bar` both give name `foo`, arguments `bar`. packages/coding-agent/src/slash-commands/helpers/parse.ts:23
 - [x] APP-118 (P1) After a command only the text of that submission is cleared; text typed meanwhile stays, and a returned draft is put in front of newer text with a blank line, its images numbered after the newer ones. packages/coding-agent/src/slash-commands/helpers/draft.ts:8, packages/coding-agent/src/slash-commands/helpers/draft.ts:17
-- [ ] APP-119 (P1) Text-only commands refuse a draft with images: `/<name> takes text only; remove the images to run it`. packages/coding-agent/src/slash-commands/helpers/draft.ts:34
+- [x] APP-119 (P1) Text-only commands refuse a draft with images: `/<name> takes text only; remove the images to run it`. packages/coding-agent/src/slash-commands/helpers/draft.ts:34
 - [x] APP-120 (P1) `/effort` errors: `Unknown thinking level: <x>. Available: <list>` and `<provider>/<model> has no adjustable thinking level.` packages/coding-agent/src/slash-commands/helpers/effort.ts:18, packages/coding-agent/src/slash-commands/helpers/effort.ts:8
 - [x] APP-121 (P2) `/goal` texts: `Goal mode is already active. Use /goal to manage it, or /goal drop to start over.`, `Resume the current goal first, or drop it before setting a new objective.`, `Goal budget must be a positive integer or \`off\`.` (`12k` and `1e6` are refused). packages/coding-agent/src/slash-commands/helpers/goal.ts:11, packages/coding-agent/src/slash-commands/helpers/goal.ts:39
 - [x] APP-122 (P2) `/goal show` prints Objective, Status (with `(paused)`), Tokens (`<used> / <budget> (<n> left)` or `(no budget)`) and Time spent. packages/coding-agent/src/slash-commands/helpers/goal.ts:54
@@ -342,7 +342,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Notifications, title, program status
 
 - [x] APP-254 (P1) When a turn ends a desktop notification says `Complete`, or `Stopped with error`, titled with the session name or `omp`; an interrupted turn, a pending retry and the setting `off` send none. packages/coding-agent/src/modes/controllers/event-controller.ts:3945, packages/coding-agent/src/modes/controllers/event-controller.ts:3983
-- [ ] APP-255 (P1) The program status follows the main run: working, done, error or idle, also while a subagent is viewed; a restarted run never reports the older end. packages/coding-agent/src/modes/controllers/event-controller.ts:1309, packages/coding-agent/src/modes/controllers/event-controller.ts:3511
+- [x] APP-255 (P1) The program status follows the main run: working, done, error or idle, also while a subagent is viewed; a restarted run never reports the older end. packages/coding-agent/src/modes/controllers/event-controller.ts:1309, packages/coding-agent/src/modes/controllers/event-controller.ts:3511
 - [x] APP-256 (P2) Terminal progress (OSC 9;4) is on while a run or automatic compaction works; the Tern terminal gets it regardless of the setting. packages/coding-agent/src/modes/controllers/event-controller.ts:1586, packages/coding-agent/src/modes/controllers/event-controller.ts:1895
 - [ ] APP-257 (P2) In Warp with its own structured messages the ordinary notification is left out. packages/coding-agent/src/modes/controllers/event-controller.ts:3958
 
@@ -497,8 +497,8 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Tool cards: common behaviour
 
-- [ ] APP-380 (P1) A tool card shows title, main argument, short facts, state (pending, running with clock, done, failed, aborted) and a body folded to 10 lines unless the tool sets its own. packages/coding-agent/src/ui/transcript/tool-block.tsx:864, packages/coding-agent/src/ui/tools/contract.ts:39
-- [ ] APP-381 (P1) Unknown tools get a generic card: name, arguments on one line up to 160 characters, result text or `(no output)`. packages/coding-agent/src/ui/tools/default.tsx:15, packages/coding-agent/src/ui/tools/args.ts:1
+- [x] APP-380 (P1) A tool card shows title, main argument, short facts, state (pending, running with clock, done, failed, aborted) and a body folded to 10 lines unless the tool sets its own. The plain terminal folds generic output to four rows. Tern’s own drawing is outside this port. packages/coding-agent/src/ui/transcript/tool-block.tsx:864, packages/coding-agent/src/ui/tools/contract.ts:39
+- [x] APP-381 (P1) Unknown tools get a generic card: name, arguments on one line up to 160 characters, result text or `(no output)`. The plain terminal fits arguments to the available cells. Tern’s own drawing is outside this port. packages/coding-agent/src/ui/tools/default.tsx:15, packages/coding-agent/src/ui/tools/args.ts:1
 - [x] APP-382 (P1) Arguments that are still streaming or malformed never break a card; a failing presenter falls back to the generic card. packages/coding-agent/src/ui/transcript/tool-block.tsx:417, packages/coding-agent/src/ui/transcript/tool-block.tsx:427
 - [x] APP-383 (P1) A single card folded by hand keeps its state until the next global expand or collapse. packages/coding-agent/src/ui/transcript/tool-block.tsx:383, packages/coding-agent/src/ui/transcript/expansion.ts:3
 - [x] APP-384 (P2) In concise mode a card is one row: time, status, tool and intent; failures add the error after 48 characters of summary. packages/coding-agent/src/ui/transcript/tool-block.tsx:1247, packages/coding-agent/src/ui/transcript/tool-block.tsx:1261
@@ -524,8 +524,8 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 - [ ] APP-399 (P1) Bash shows the command (6 lines before `more`), the last 10 output rows live, then exit code, time, and a warning when output was truncated. packages/coding-agent/src/ui/tools/run.tsx:24, packages/coding-agent/src/ui/tools/bash.tsx:176
 - [ ] APP-400 (P1) Run states read Running, In background, Done, Failed, Cancelled, Timed out; a non-zero exit reads `exit <n>`. packages/coding-agent/src/ui/tools/run.tsx:30, packages/coding-agent/src/ui/tools/run.tsx:53
-- [x] APP-401 (P1) Eval shows each cell with language, source, outputs in print order and the last 8 helper events. packages/coding-agent/src/ui/tools/eval.tsx:102, packages/coding-agent/src/ui/tools/eval.tsx:247
-- [ ] APP-402 (P1) Task shows one row per agent with state, model, tools, requests, context fill and cost; 4 rows while folded, finished ones first. packages/coding-agent/src/ui/tools/task/model.ts:26, packages/coding-agent/src/ui/tools/task/rows.ts:205
+- [x] APP-401 (P1) Eval shows each cell with language, source, outputs in print order and the last 8 helper events. The plain terminal shows the last three helper events. Tern’s own drawing is outside this port. packages/coding-agent/src/ui/tools/eval.tsx:102, packages/coding-agent/src/ui/tools/eval.tsx:247
+- [x] APP-402 (P1) Task shows one row per agent with state, model, tools, requests, context fill and cost; 4 rows while folded, finished ones first. packages/coding-agent/src/ui/tools/task/model.ts:26, packages/coding-agent/src/ui/tools/task/rows.ts:205
 - [x] APP-403 (P1) Todo shows the phases as a checklist; a folded card shows only the phases the update touched. packages/coding-agent/src/ui/tools/todo.tsx:94
 - [x] APP-404 (P1) Ask shows the questions while they stream, then the answers; a timeout is marked `auto-selected after timeout — not a user choice`, an empty one `(no answer)`. packages/coding-agent/src/ui/tools/ask.tsx:70
 - [x] APP-405 (P1) Web search shows query, provider, number of sources, the answer and the linked source list with age. packages/coding-agent/src/ui/tools/web-search.tsx:2, packages/coding-agent/src/ui/tools/web-search.tsx:231
