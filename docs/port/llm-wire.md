@@ -227,7 +227,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 - [ ] WIRE-138 (P2) One-shot side requests retry up to 3 times, 500 ms doubling to 8 s (server delay up to 30 s). packages/ai/src/oneshot-retry.ts:98
 - [ ] WIRE-139 (P2) Credential retry is bounded at 64 attempts, then the preferred (most informative) error is shown. packages/ai/src/auth-retry.ts:247
-- [ ] WIRE-140 (P2) Unknown OpenAI-compatible models are probed for thinking controls (45 s, 1024 output tokens; disable probe 128) with the prompt `What is 17 times 23? Answer with only the number.`; the result is cached in the models database. packages/ai/src/thinking-probe.ts:20
+- [x] WIRE-140 (P2) Unknown OpenAI-compatible models are probed for thinking controls (45 s, 1024 output tokens; disable probe 128) with the prompt `What is 17 times 23? Answer with only the number.`; the result is cached in the models database. packages/ai/src/thinking-probe.ts:20
 - [ ] WIRE-141 (P2) Image blocks that are unresolved `blob:sha256:` refs are replaced by `[image omitted: unresolved blob reference]`. packages/ai/src/utils/blob-ref.ts:25
 - [ ] WIRE-142 (P2) Narration thinking blocks are presented as answer text to users. packages/ai/src/utils/narration.ts:10
 - [ ] WIRE-143 (P3) `/provider` details list provider, API, auth and transport facts. packages/ai/src/provider-details.ts:29
