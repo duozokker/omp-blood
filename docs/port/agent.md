@@ -329,7 +329,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 
 - [ ] AGENT-236 (P2) Off by default: `prewalk.enabled` false, `from` "@default", `into` "@smol"; CLI `--prewalk`, `--no-prewalk` (conflicts with the others), `--prewalk-into <pattern|role>`; configured setting arms only new sessions. packages/coding-agent/src/session/settings.ts:104
 - [ ] AGENT-237 (P2) Target resolution takes the first authenticated enabled candidate (discovering provider models if needed); else warning `prewalk disabled — no API key for p/id` / `provider "x" is disabled` / `model "x" not found`. packages/coding-agent/src/session/prewalk-target.ts:20
-- [ ] AGENT-238 (P2) `/prewalk [into]` arms (`Prewalk: armed for … — will switch at the first edit/write once the todo list exists.`); `/prewalk off` disarms keeping the current model; `/prewalk restart [from] [into]` returns and re-arms. packages/coding-agent/src/session/prewalk.ts:703
+- [x] AGENT-238 (P2) `/prewalk [into]` arms (`Prewalk: armed for … — will switch at the first edit/write once the todo list exists.`); `/prewalk off` disarms keeping the current model; `/prewalk restart [from] [into]` returns and re-arms. packages/coding-agent/src/session/prewalk.ts:703
 - [x] AGENT-239 (P2) After the first completed assistant turn a planning nudge is injected (todo tool added even if disabled); any successful todo call opens the gate. packages/coding-agent/src/session/prewalk.ts:506
 - [x] AGENT-240 (P2) At the turn end with the first `edit`/`write` (file-changing; write-tier bash dispatch) switch to target, emit `Prewalk: switched to p/id after first <tool> call.`, remove the nudge, steer an implementation checklist; continue nudges max 2. packages/coding-agent/src/session/prewalk.ts:630
 - [ ] AGENT-241 (P2) A user model/thinking choice during or after the switch wins (`Prewalk: cancelled the switch …`); same model and thinking → `already matches…; nothing to switch`. packages/coding-agent/src/session/prewalk.ts:622
@@ -377,7 +377,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-274 (P2) Statuses active/paused/budget-limited/complete/dropped; persisted as mode_change goal/goal_paused/none; resuming a session pauses an active goal; user interrupt pauses it; raising the budget reactivates. packages/coding-agent/src/goals/runtime.ts:248
 - [x] AGENT-275 (P2) While active, each prompt carries the goal-mode context (objective escaped in `<objective>`, budget, todo context). packages/coding-agent/src/session/agent-session.ts:11396
 - [ ] AGENT-276 (P2) Auto-continuation in `goal.continuationModes` (["interactive"], "rpc"): at agent_end send goal-continuation.md; stops when a continuation turn had no tool activity or repeated the previous one. packages/coding-agent/src/goals/state.ts:54
-- [ ] AGENT-277 (P3) Guided goal interview turns a rough idea into an objective before creating the goal. packages/coding-agent/src/goals/guided-interview.ts:10
+- [x] AGENT-277 (P3) Guided goal interview turns a rough idea into an objective before creating the goal. packages/coding-agent/src/goals/guided-interview.ts:10
 
 ### System prompt
 

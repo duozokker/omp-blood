@@ -1,0 +1,225 @@
+/// Signing in with Google's Antigravity command line: getting `agy` and letting it run its own sign-in in a folder of its own.
+namespace omp.auth
+
+priv const AGY_MANIFESTS: str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests"
+priv const AGY_TOKEN_FILE: str = "antigravity-cli/antigravity-oauth-token"
+
+priv fn agy_root() -> str needs { std.sys.Env } { std.path.join(omp.core.config_root(), AGY_ID) }
+
+/// The name of this machine in Google's list of releases.
+priv fn agy_platform() -> str needs { std.sys.Fs } fails { AuthError } {
+    let cpu = match std.os.host_arch_raw() { .Some(.X86_64) => "amd64", .Some(.Aarch64) => "arm64", .None => fail AuthError.of("Antigravity CLI has no release for this processor") }
+    match std.os.target() {
+        .MacOs => "darwin_$cpu",
+        .Linux => "linux_$cpu${if std.sys.Fs.exists("/lib/libc.musl-${if cpu == "amd64" { "x86_64" } else { "aarch64" }}.so.1") ?? false { "_musl" } else { "" }}",
+        _ => fail AuthError.of("Antigravity CLI has no release for this system"),
+    }
+}
+
+priv fn is_release(version: str) -> bool {
+    if version.is_empty() || version.byte(0) < 48 || version.byte(0) > 57 { return false }
+    for i in 0..version.len() { let b = version.byte(i); if !(is_word(b) || b == 46 || b == 45) { return false } }
+    true
+}
+
+/// `agy`: the one of `PI_AGY_PATH`, else the one installed here, which is fetched when it is missing. A newer one is looked for once a day.
+priv fn agy_binary() -> str needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    if env("PI_AGY_PATH") is .Some(path) { return path }
+    let dir = std.path.join(agy_root(), "bin")
+    let (version, checked) = agy_installed(dir)
+    let old = if version.is_empty() { "" } else { std.path.join(dir, "$version/agy") }
+    if !old.is_empty() && now_ms().to_i64() - checked < DAY_MS { return old }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail AuthError.of("Could not write $dir: ${e.kind.message()}") }
+    let done: Option<Result<str, AuthError>> = try omp.util.with_file_lock(std.path.join(dir, "install"), { => try install_agy(dir) }, omp.util.LockPatience { tries: 1800 })
+    match done {
+        .Some(.Ok(path)) => path.clone(),
+        // An older release goes on when a newer one cannot be had.
+        .Some(.Err(e)) => if old.is_empty() { fail e.clone() } else { old },
+        .None => if old.is_empty() { fail AuthError.of("Another omp is installing the Antigravity CLI") } else { old },
+    }
+}
+
+/// The release that is here and when it was compared with Google's last. Empty when there is none.
+priv fn agy_installed(dir: str) -> (str, i64) needs { std.sys.Fs } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(std.path.join(dir, "install.json")) ?? "") ?? .Null
+    let version = omp.core.text_or(v, "version", "")
+    if !is_release(version) || !(std.sys.Fs.exists(std.path.join(dir, "$version/agy")) ?? false) { return ("", 0) }
+    (version, ms_at(v, "checkedAt") ?? 0)
+}
+
+priv fn install_agy(dir: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let (before, checked) = agy_installed(dir)
+    if !before.is_empty() && now_ms().to_i64() - checked < DAY_MS { return std.path.join(dir, "$before/agy") }
+    let a = call(.Get, "$AGY_MANIFESTS/${agy_platform()?}.json", [], .None)?
+    if !is_good(a) { fail AuthError { message: "Antigravity CLI manifest request failed: HTTP ${a.status}", status: a.status } }
+    let version = omp.core.text_or(a.body, "version", "")
+    let url = omp.core.text_or(a.body, "url", "")
+    let sum = std.text.ascii_lower_str(omp.core.text_or(a.body, "sha512", ""))
+    if !is_release(version) || url.is_empty() || sum.len() != 128 { fail AuthError.of("Malformed Antigravity CLI release manifest") }
+    if !url.starts_with("https://storage.googleapis.com/") { fail AuthError.of("Antigravity CLI manifest did not reference Google's HTTPS release storage") }
+    let path = std.path.join(dir, "$version/agy")
+    if !(std.sys.Fs.exists(path) ?? false) {
+        let file = fetched_agy(url, sum)?
+        let staged = "$path.${random_uuid()?}.tmp"
+        let put = try {
+            std.sys.Fs.make_dir_all(std.path.join(dir, version))?
+            write_program(staged, file)?
+            std.sys.Fs.rename(staged, path)?
+        }
+        if put is .Err(e) { let _ = try std.sys.Fs.remove(staged); fail AuthError.of("Could not write $path: ${e.kind.message()}") }
+    }
+    let o = omp.core.Obj.new()
+    o.text("version", version)
+    o.int("checkedAt", now_ms().to_i64())
+    let note = std.path.join(dir, "install.json")
+    if (try omp.util.write_file_atomically(note, omp.core.Obj.encode(move o))) is .Err(_) { fail AuthError.of("Could not write $note") }
+    // The one before stays, because somebody may be running it.
+    if !before.is_empty() && before != version {
+        for e in std.sys.Fs.list(dir) ?? [] {
+            if e.name != version && e.name != before && is_release(e.name) && (std.sys.Fs.exists(std.path.join(dir, "${e.name}/agy")) ?? false) { let _ = try std.sys.Fs.remove_tree(std.path.join(dir, e.name)) }
+        }
+    }
+    path
+}
+
+priv fn write_program(path: str, file: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, file.view_of())?
+}
+
+/// The program from Google's store, checked against its sum. A release is large, so only silence ends the download.
+priv fn fetched_agy(url: str, sum: str) -> Vec<u8> needs { http.Client } fails { AuthError } {
+    let r = http.ClientRequest.get(url).with_max_response_bytes(1_073_741_824).with_timeout(http.ClientTimeout { headers_ms: 60_000, total_ms: 7_200_000, idle_ms: 60_000 })
+    let .Ok(a) = move (try http.Client.execute(r)) else { fail AuthError { message: "Antigravity CLI download stalled: no data for 60s", code: "network" } }
+    if a.status / 100 != 2 { fail AuthError { message: "Antigravity CLI download failed: HTTP ${a.status}", status: a.status.to_u64() } }
+    let all = a.bytes().to_vec()
+    if std.enc.hex_str(std.crypto.sha512(all.view_of())) != sum { fail AuthError.of("Antigravity CLI download failed its SHA-512 check") }
+    if !url.split("?")[0].ends_with(".tar.gz") { return all }
+    let raw = std.compress.gzip.decompress(all.view_of(), 2_147_483_648) catch { _ => fail AuthError.of("Antigravity CLI archive cannot be read") }
+    let t = tar.Reader.with_options(tar.Options.raw())
+    t.push(raw.view_of())
+    t.finish()
+    let out: Vec<u8> = []
+    let is_wanted = false
+    loop {
+        match t.next() catch { _ => fail AuthError.of("Antigravity CLI archive cannot be read") } {
+            .Entry { header } => is_wanted = header.path == "antigravity" || header.path == "./antigravity",
+            .Data { at, len } => if is_wanted { for b in t.buffer()[at..at + len] { out.push(b) } },
+            .EntryEnd => if is_wanted { return out },
+            _ => break,
+        }
+    }
+    fail AuthError.of("Antigravity CLI archive has no antigravity executable")
+}
+
+/// Removes folders of sign-ins that were given up more than a day ago. One with a login in it stays: it can still be used.
+priv fn drop_old_logins(root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for e in std.sys.Fs.list(root) ?? [] {
+        let dir = std.path.join(root, e.name)
+        if !e.name.starts_with("login-") || (std.sys.Fs.exists(std.path.join(dir, AGY_TOKEN_FILE)) ?? true) { continue }
+        let .Ok(s) = try std.sys.Fs.stat(dir) else { continue }
+        if !(s.kind is .Dir) || now_ms().to_i64() - s.modified.ns / 1_000_000 < DAY_MS { continue }
+        // Moved first: a login that is written in this moment is either found there or cannot be written any more.
+        let aside = std.path.join(root, "cleanup-${random_uuid() ?? continue}")
+        if (try std.sys.Fs.rename(dir, aside)) is .Err(_) { continue }
+        if (std.sys.Fs.exists(std.path.join(aside, AGY_TOKEN_FILE)) ?? true) { let _ = try std.sys.Fs.rename(aside, dir) } else { let _ = try std.sys.Fs.remove_tree(aside) }
+    }
+}
+
+/// The address of the page in what `agy` has written so far. It is whole once something follows it or nothing more comes.
+priv fn agy_page(text: str, is_all: bool) -> Option<str> fails { AuthError } {
+    let .Ok(at) = try text.find("https://accounts.google.com/") else {
+        if text.len() > 65_536 { fail AuthError.of("Antigravity CLI sign-in output exceeded its limit") }
+        return .None
+    }
+    let end = at
+    while end < text.len() && text.byte(end) > 32 { end += 1 }
+    if end == text.len() && !is_all {
+        if end - at > 65_536 { fail AuthError.of("Antigravity CLI sign-in output exceeded its limit") }
+        return .None
+    }
+    let url: str = text[at..end].clone()
+    let query = match try url.split_once("?") { .Ok(p) => p.after.clone(), .Err(_) => "" }
+    if param(query, "client_id") != AGY_CLIENT { fail AuthError.of("Antigravity CLI returned an unexpected OAuth client") }
+    .Some(url)
+}
+
+/// The code in what was pasted: itself, or the one in the address the browser ended at.
+priv fn agy_code(pasted: str) -> str fails { AuthError } {
+    let code = pasted.trim()
+    if std.text.ascii_lower_str(code).starts_with("http://") || std.text.ascii_lower_str(code).starts_with("https://") {
+        code = match try code.split_once("?") { .Ok(p) => param(p.after.split("#")[0], "code"), .Err(_) => "" }
+    }
+    if code.is_empty() || code.contains("\n") || code.contains("\r") { fail AuthError.of("Paste the authorization code or a callback URL containing a code") }
+    code
+}
+
+priv fn login_agy() -> std.json.Value needs { SignIn, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    SignIn.progress("Preparing the Antigravity CLI...")
+    let program = agy_binary()?
+    go_on()?
+    let root = std.path.join(agy_root(), "gemini/logins")
+    let dir = std.path.join(root, "login-${random_uuid()?}")
+    std.sys.Fs.make_dir_all(root) catch { e => fail AuthError.of("Could not write $root: ${e.kind.message()}") }
+    drop_old_logins(root)
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail AuthError.of("Could not write $dir: ${e.kind.message()}") }
+    let is_signed_in = false
+    let got = try agy_signed_in(program, dir, mut is_signed_in)
+    // A login that was made but cannot be read stays there, so that it is not lost.
+    if got is .Ok(_) || !is_signed_in { let _ = try std.sys.Fs.remove_tree(dir) }
+    match got { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn agy_failed() -> AuthError { AuthError.of("Antigravity CLI sign-in failed; try signing in again") }
+
+/// Runs the sign-in. Nothing that `agy` writes is shown: it may hold codes or tokens.
+priv fn agy_signed_in(program: str, dir: str, mut is_signed_in: bool) -> std.json.Value needs { SignIn, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AuthError } {
+    let c = std.sys.command(program)
+    c.args = ["acp", "--login", "--gemini-dir", dir.clone()]
+    // These keep `agy` away from the person's own keychain.
+    let own: Vec<(str, str)> = [("SSH_TTY", "omp-agy-file-auth"), ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"), ("AGY_CLI_DISABLE_AUTO_UPDATE", "1")]
+    let vars: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() { if !own.any({ o => o.0 == name }) { vars.push("$name=$value") } }
+    for (name, value) in own { vars.push("$name=$value") }
+    c.env = .Some(vars)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .MergeStdout
+    let child = std.sys.spawn_io(c, options) catch { _ => fail agy_failed() }
+    let ended = try talk_to_agy(mut child)
+    // One that has been waited for has no number any more.
+    if child.pid() > 1 { child.abort() } else { let _ = try child.close_exit() }
+    if ended is .Err(e) { fail e.clone() }
+    is_signed_in = true
+    let text = std.sys.Fs.read_text(std.path.join(dir, AGY_TOKEN_FILE)) catch { _ => fail AuthError.of("Antigravity CLI did not write its isolated credential file; sign in again") }
+    let login = agy_login(text)?
+    if !has_text(login, "accountId") && !has_text(login, "email") { fail AuthError.of("Antigravity CLI did not export account identity; private login state retained") }
+    login
+}
+
+priv fn talk_to_agy(mut child: std.sys.IoChild) needs { SignIn, std.sys.Process, std.sys.Clock } fails { AuthError } {
+    let began = now_ms()
+    let seen = std.bytes.Bytes.new()
+    let page = ""
+    while page.is_empty() {
+        go_on()?
+        if now_ms() - began > 60_000 { fail AuthError { message: "Antigravity CLI sign-in timed out", code: "timeout" } }
+        let is_all = match try child.read_stdout_within(mut seen, 100_000_000) { .Ok(0) => true, .Ok(_) => false, .Err(e) => if e.kind is .TimedOut { continue } else { fail agy_failed() } }
+        page = agy_page(std.text.from_utf8_lossy(seen.view_of()), is_all)? ?? ""
+        if is_all && page.is_empty() { fail AuthError.of("Antigravity CLI sign-in did not produce an authorization URL") }
+    }
+    SignIn.show(page, .None, "Sign in with Google, then paste the authorization code or the callback URL.")
+    let code = agy_code(SignIn.ask(Question { message: "Paste the authorization code (or callback URL)", is_secret: true }) ?? fail unanswered())?
+    if now_ms() - began > 600_000 { fail AuthError { message: "Antigravity CLI sign-in timed out", code: "timeout" } }
+    child.write_all(std.bytes.of_str("$code\n").view_of()) catch { _ => fail agy_failed() }
+    child.close_stdin()
+    let until = now_ms() + 60_000
+    loop {
+        go_on()?
+        if now_ms() > until { fail AuthError { message: "Antigravity CLI sign-in timed out", code: "timeout" } }
+        // What it still writes is read, or it would wait for a reader.
+        let rest = std.bytes.Bytes.new()
+        match try child.read_stdout_within(mut rest, 100_000_000) { .Ok(0) => break, .Ok(_) => {}, .Err(e) => if !(e.kind is .TimedOut) { break } }
+    }
+    match try child.wait_within(10_000_000_000) { .Ok(.Some(.Code { code: 0 })) => {}, _ => fail agy_failed() }
+}
