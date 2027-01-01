@@ -383,7 +383,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 
 - [ ] CODE-268 (P2) `omp cleanse [request]`: `-n/--agents` (32), `-m/--model` (@smol), `-t/--tests`, `-a/--all`; "--agents must be a positive integer". packages/coding-agent/src/commands/cleanse.ts:7
 - [ ] CODE-269 (P2) Without a request on a TTY a picker "Select what to cleanse:" offers all checkers, each one, or "Describe what to fix…"; cancel prints "Cleanse cancelled." (exit 130). Without a TTY all run. packages/coding-agent/src/cleanse/picker.ts:1, packages/coding-agent/src/cleanse/index.ts:100
-- [ ] CODE-270 (P2) No checker: "No supported checker with an available executable was found." (TTY may ask a request), exit 1; skipped ones print "- <label>: skipped (<reason>)" (executable not found, empty command, cwd escapes project). packages/coding-agent/src/cleanse/index.ts:115
+- [x] CODE-270 (P2) No checker: "No supported checker with an available executable was found." (TTY may ask a request), exit 1; skipped ones print "- <label>: skipped (<reason>)" (executable not found, empty command, cwd escapes project). packages/coding-agent/src/cleanse/index.ts:115
 - [x] CODE-271 (P2) Files come from git tracked+untracked (else a glob) minus ignored dirs (.git, build, dist, coverage, .venv, bazel-*, …); only topmost marker roots are used. packages/coding-agent/src/cleanse/checkers.ts:8, packages/coding-agent/src/cleanse/checkers.ts:280
 - [x] CODE-272 (P2) Binaries resolve from node_modules/.bin, .venv, venv, vendor/bin up to the project root, then PATH. packages/coding-agent/src/cleanse/checkers.ts:349
 - [x] CODE-273 (P2) Rust: clippy per first-party workspace package (mutating, so run first), tests `cargo test --no-fail-fast … --message-format=json`. packages/coding-agent/src/cleanse/checkers.ts:409
@@ -392,15 +392,15 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-276 (P2) Go: `go vet -json`, staticcheck, golangci-lint, `go test -json` (-t). packages/coding-agent/src/cleanse/checkers.ts:527
 - [x] CODE-277 (P2) Also rubocop/rspec, phpstan/psalm/phpunit, swiftlint/swift test, dart analyze/test, mix credo/test, shellcheck (batches of 200), hlint and cabal/stack tests, tflint/terraform validate, luacheck/busted, clang-tidy, dotnet build/test, zig build/test, gradle check, actionlint. packages/coding-agent/src/cleanse/checkers.ts:796
 - [x] CODE-278 (P2) Parsers for rust, rust-test, go, go-test, staticcheck, golangci, ruff, pyright, mypy, pylint, flake8, ty, eslint, biome, oxlint, deno-lint, stylelint, rubocop, phpstan, psalm, swiftlint, dart, credo, shellcheck, hlint, terraform, tflint, actionlint, generic (tsc/clang/zig/MSVC lines) normalize to file, line, column, code, severity error/warning/info, message, suggestion (cases in upstream test cleanse-parsers). packages/coding-agent/src/cleanse/parsers.ts:69
-- [ ] CODE-279 (P2) Output streams into repair while checkers run (flush every 5 s), duplicates removed; failing output without parsed diagnostics is kept to 12,000 chars. packages/coding-agent/src/cleanse/checkers.ts:1213, packages/coding-agent/src/cleanse/checkers.ts:1213
+- [x] CODE-279 (P2) Output streams into repair while checkers run (flush every 5 s), duplicates removed; failing output without parsed diagnostics is kept to 12,000 chars. packages/coding-agent/src/cleanse/checkers.ts:1213, packages/coding-agent/src/cleanse/checkers.ts:1213
 
 ### cleanse: repair loop
 
 - [ ] CODE-280 (P2) A request starts a discovery agent (agent "task", structured `checkers[{label, language?, cwd?, command[], parser?}]`); "Checker discovery failed: …", "Checker discovery produced no runnable command.". packages/coding-agent/src/cleanse/agent.ts:126
 - [ ] CODE-281 (P2) Diagnostics group by file (weights error 5, warning 3, info 1) into file-disjoint batches of about total/maxAgents; at most maxAgents workers `CleanseA<n>` (agent "sonic", LSP and IRC on). packages/coding-agent/src/cleanse/balance.ts:4, packages/coding-agent/src/cleanse/loop.ts:146
-- [ ] CODE-282 (P2) New diagnostics for an owned file go to its worker as a follow-up message; undeliverable ones are requeued when it ends. packages/coding-agent/src/cleanse/loop.ts:93
-- [ ] CODE-283 (P2) Worker assignment carries write scope, diagnostics (message cut at 4000 chars), checker commands and peer ownership (prompts/assignment.md). packages/coding-agent/src/cleanse/agent.ts:238
-- [ ] CODE-284 (P2) After workers, checkers rerun: "Clean: …" exit 0, else "Unresolved: N diagnostic(s)." with up to 50 files, exit 1; SIGINT/SIGTERM cancel, exit 130. packages/coding-agent/src/cleanse/index.ts:260
+- [x] CODE-282 (P2) New diagnostics for an owned file go to its worker as a follow-up message; undeliverable ones are requeued when it ends. packages/coding-agent/src/cleanse/loop.ts:93
+- [x] CODE-283 (P2) Worker assignment carries write scope, diagnostics (message cut at 4000 chars), checker commands and peer ownership (prompts/assignment.md). packages/coding-agent/src/cleanse/agent.ts:238
+- [x] CODE-284 (P2) After workers, checkers rerun: "Clean: …" exit 0, else "Unresolved: N diagnostic(s)." with up to 50 files, exit 1; SIGINT/SIGTERM cancel, exit 130. packages/coding-agent/src/cleanse/index.ts:260
 - [ ] CODE-285 (P2) The run is a persisted session "Cleanse" with cleanse, cleanse_discovery, cleanse_dispatch, cleanse_follow_up entries; board logs "Model: …", "Session: …", "Checkers done: N diagnostics across M files.", "Verification: N diagnostics remaining.". packages/coding-agent/src/cleanse/agent.ts:84, packages/coding-agent/src/cleanse/index.ts:188
 
 ### sharpshooter: capture and injection
