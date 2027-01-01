@@ -1,0 +1,286 @@
+/// Pictures for a model that cannot see: each is kept under `local://`, and what a model that can see says of it stands in its place.
+namespace omp
+
+priv const NO_EYES: str = "[No vision-capable model is configured, so this image could not be described automatically. The image was saved; configure a vision model role (modelRoles.vision) and read the saved image with ?q=<question> to analyze it.]"
+priv const NO_WORDS: str = "[Image description unavailable: the vision model returned no usable text. The image was saved for further analysis.]"
+priv const LATE_WORDS: str = "image-description-notice"
+priv const DESCRIBE_MS: u64 = 20_000
+/// How long the request waits beyond the time of one question.
+priv const SETTLE_MS: u64 = 1_000
+priv const DESCRIBE_AT_ONCE: u64 = 4
+priv const DESCRIBE_AGAIN_MS: i64 = 60_000
+
+/// `Unasked`: nobody could be asked, which is worth another look each time. `Failed`: worth another question after a while.
+@derive(Copy, Eq, Show)
+priv enum SightEnd { Described, Unasked, Failed }
+
+priv struct Sight { text: str, end: SightEnd, again_at: i64 = 0 }
+
+/// How a picture went out to a model the first time. It stays that way, so that the start of the request does not change.
+priv struct SentSight {
+    epoch: u64
+    /// `.None`: the picture itself.
+    text: Option<str>
+    /// The newest text the model has.
+    told: Option<str>
+    /// Whether the conversation itself sent it, and not a question beside it.
+    main: bool
+}
+
+priv struct Sights { known: Map<str, Sight> = Map.new(), sent: Map<str, SentSight> = Map.new() }
+
+priv struct Shown { name: str, data: str, mime: str }
+
+/// The name follows from the content, so that the same picture is kept once.
+priv fn shown_name(data: str, mime: str) -> str {
+    let kind = match (try mime.find("/")) { .Ok(at) => mime[at + 1..mime.len()].lower(), .Err(_) => "" }
+    if kind.contains("/") { kind = kind[0..kind.find("/") ?? kind.len()].clone() }
+    if kind == "jpeg" { kind = "jpg" }
+    let ending = ""
+    for i in 0..kind.len() { if std.text.is_ascii_alnum(kind.byte(i)) { ending.push(kind[i..i + 1]) } }
+    "image-${std.text.fmt_hex_u64(omp.util.bun_hash(std.bytes.of_str(data)), 1)}.${if ending.is_empty() { "png" } else { ending }}"
+}
+
+/// A message whose pictures a person, or something speaking for one, put in. Archived history and results of tools are not described.
+priv fn is_describable(m: omp.core.Message) -> bool {
+    (m.role == .User || m.role == .Developer || m.role == .Custom || m.role == .HookMessage) && m.extra("historyRewriteAt") is .None
+}
+
+/// Every picture of `messages` once, in their order.
+priv fn shown_in(messages: Vec<omp.core.Message>) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    let seen: Set<str> = Set.new()
+    for m in messages {
+        if !is_describable(m) { continue }
+        for b in m.content { if b is .Image { data, mime, .. } {
+            if data.is_empty() { continue }
+            let name = shown_name(data, mime)
+            if seen.insert(name.clone()) { out.push(Shown { name, data: data.clone(), mime: mime.clone() }) }
+        } }
+    }
+    out
+}
+
+/// Whether what a person shows `m` is described for it.
+priv fn needs_words(m: omp.core.Model) -> bool needs { omp.core.Settings } {
+    !sends_pictures(m) && !omp.core.setting_flag("images.blockImages", false) && omp.core.setting_flag("images.describeForTextModels", true)
+}
+
+/// The conversation as long as its first message stays: a summary in its place begins it anew.
+priv fn epoch_of(messages: Vec<omp.core.Message>) -> u64 {
+    if messages.is_empty() { 0 } else { omp.util.bun_hash(std.bytes.of_str("${messages[0].timestamp} ${messages[0].text()}")) }
+}
+
+/// `messages` with the words that stand for their pictures, in the form they went out first to `m`.
+priv fn worded_pictures(messages: Vec<omp.core.Message>, mut s: Sights, m: omp.core.Model, main: bool) -> Vec<omp.core.Message> {
+    let epoch = epoch_of(messages)
+    let out = messages.clone()
+    for i in 0..out.len() {
+        if !is_describable(out[i]) { continue }
+        for j in 0..out[i].content.len() {
+            let b = out[i].content[j].clone()
+            if b is .Image { data, mime, .. } {
+                if data.is_empty() { continue }
+                let name = shown_name(data, mime)
+                let now: Option<str> = match s.known.get_cloned(name) { .Some(k) => .Some(k.text.clone()), .None => .None }
+                let key = "${m.key()} $name"
+                let form = SentSight { epoch, text: now.clone(), told: now, main }
+                if s.sent.get_cloned(key) is .Some(old) { if old.epoch == epoch { form = SentSight { main: old.main || main, ..old.clone() } } }
+                let text = form.text.clone()
+                s.sent.insert(key, form)
+                if text is .Some(t) {
+                    out[i].content[j] = omp.core.Block.text(t)
+                    out[i].plain = false
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Descriptions that came after their picture had gone out to `m` in another form, each handed out once.
+priv fn late_words_for(mut s: Sights, m: omp.core.Model) -> Vec<str> {
+    let out: Vec<str> = []
+    let begins = "${m.key()} "
+    let told: Vec<(str, SentSight)> = []
+    for (key, form) in s.sent.entries() {
+        if !key.starts_with(begins) || !form.main { continue }
+        let k = s.known.get_cloned(key[begins.len()..key.len()]) ?? continue
+        if k.end != .Described || form.told == .Some(k.text.clone()) { continue }
+        out.push(k.text.clone())
+        told.push((key.clone(), SentSight { told: .Some(k.text), ..form.clone() }))
+    }
+    for (key, form) in told { s.sent.insert(key.clone(), form.clone()) }
+    out
+}
+
+/// Whether it is time to describe a picture, or to try again. `can_ask`: somebody is there to be asked.
+priv fn is_sight_due(s: Sights, name: str, now: i64, can_ask: bool) -> bool {
+    match s.known.get_cloned(name) { .None => true, .Some(k) => match k.end { .Described => false, .Unasked => can_ask, .Failed => now >= k.again_at } }
+}
+
+/// The model that describes: of the role `vision`, then of `default`, then the cheapest of known price, then any.
+priv fn describing_model(finder: omp.catalog.Finder, pool: omp.catalog.Pool, now: i64) -> Option<omp.core.Model> needs { omp.catalog.Catalog, omp.core.Settings } {
+    for role in ["@vision", "@default"] {
+        let p = finder.pick(pool, role, role_list())
+        if p.model is .Some(m) { if sends_pictures(m) { return .Some(m.clone()) } }
+    }
+    let any: Option<omp.core.Model> = .None
+    let best: Option<omp.core.Model> = .None
+    let least = 0.0
+    for m in pool.models {
+        if !sends_pictures(m) { continue }
+        if any is .None { any = .Some(m.clone()) }
+        if omp.catalog.pricing_status(m, now) == "unknown" { continue }
+        let p = omp.catalog.price_at(m, now)
+        if best is .None || p.input + p.output < least {
+            best = .Some(m.clone())
+            least = p.input + p.output
+        }
+    }
+    if best is .Some(_) { best } else { any }
+}
+
+/// What the pictures of one request share while they are described.
+priv struct Describing { left: Vec<Shown>, failing: bool = false, done: Vec<(str, Sight)> = [] }
+
+priv fn sight_block(name: str, words: str) -> str { "<image path=\"local://$name\">\n$words\n</image>" }
+
+/// Keeps a picture and its description. `.None`: it could not be kept, or the person stopped.
+priv fn describe_one(g: Gear, p: Shown, by: Option<omp.core.Model>, can_ask: bool, blank: str, root: str) -> Option<Sight> needs {
+    omp.agent.Purse, omp.core.Front, omp.core.Session, omp.core.Settings, omp.config.Secrets, omp.auth.Book, omp.llm.Learned, omp.llm.probe.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys
+    http.Client, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks
+} {
+    let file = std.path.join(root, p.name)
+    let bytes = (try std.enc.base64_decode_vec(p.data, .Standard)).ok() ?? return .None
+    let _ = try std.sys.Fs.make_dir_all(root)
+    if (try std.sys.Fs.write_atomic(file, bytes)) is .Err(e) {
+        let why = "${e.kind}"
+        std.Log.log(.Warn, "", "image description for a text-only model failed; image left undescribed", [.Str("error", why)])
+        return .None
+    }
+    // Kept beside the picture, so that a session taken up again does not ask for it once more.
+    let beside = "$file.description.md"
+    let old = ((try std.sys.Fs.read_text(beside)).ok() ?? "").trim().clone()
+    if !old.is_empty() { return .Some(Sight { text: sight_block(p.name, old), end: .Described }) }
+    let who = by ?? return .Some(Sight { text: sight_block(p.name, blank), end: .Unasked })
+    if !can_ask { return .Some(Sight { text: sight_block(p.name, blank), end: .Unasked }) }
+    let none = std.json.Value.Null
+    let ask = MediaAsk {
+        label: "Image description", capable: "vision-capable", purpose: "image-describe"
+        system: (omp.prompt.asset_text("tools/image-attachment-describe-system.md", none) ?? "").trim().clone(), question: (omp.prompt.asset_text("tools/image-attachment-describe.md", none) ?? "").trim().clone()
+        block: .Image { data: p.data.clone(), mime: p.mime.clone(), carry: [] }, limit_ms: .Some(DESCRIBE_MS), usage_only: true
+    }
+    let said = match provide { std.sys.Env.Fixed(env_of(g.own)) } { try ask_media(g, MediaModel { model: who.clone() }, ask) } {
+        .Ok(m) => m.text().trim().clone(),
+        .Err(e) => {
+            if omp.core.Front.stopped() { return .None }
+            std.Log.log(.Warn, "", "image attachment description failed", [.Str("error", e.message.clone()), .Str("model", who.key())])
+            ""
+        },
+    }
+    if said.is_empty() { return .Some(Sight { text: sight_block(p.name, NO_WORDS), end: .Failed, again_at: omp.agent.now_ms() + DESCRIBE_AGAIN_MS }) }
+    if (try std.sys.Fs.write_atomic(beside, std.bytes.of_str(said))) is .Err(e) {
+        let why = "${e.kind}"
+        std.Log.log(.Warn, "", "could not save image description", [.Str("error", why)])
+    }
+    .Some(Sight { text: sight_block(p.name, said), end: .Described })
+}
+
+/// Describes what is due. The newest come first: what the prompt asks about must not wait behind the pictures of the history.
+/// One question that fails ends the questions of this round.
+priv fn describe_due(g: Gear, sights: std.sync.Mutex<Sights>, pictures: Vec<Shown>, m: omp.core.Model) needs {
+    omp.agent.Purse, omp.core.Front, omp.core.Session, omp.core.Settings, omp.config.Secrets, omp.auth.Book, omp.llm.Learned, omp.llm.probe.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys
+    http.Client, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks
+} {
+    let now = omp.agent.now_ms()
+    if !std.sync.Mutex.with(sights, { mut s => pictures.any({ p => is_sight_due(s, p.name, now, true) }) }) { return }
+    let ctx = omp.core.ToolContext { session_id: omp.core.Session.id(), cwd: omp.core.Session.cwd(), model: .Some(m.clone()), artifacts: omp.session.artifacts_dir(omp.core.Session.file()) }
+    let who = describing_model(g.finder, near_pool(true, ctx), now)
+    let has_key = match who {
+        .Some(w) => needs_no_key(w.provider) || provide { std.sys.Env.Fixed(env_of(g.own)) } { try omp.auth.credential_for(w.provider, omp.core.Session.id(), w.id) } is .Ok(.Some(_)),
+        .None => false,
+    }
+    let is_capped = omp.agent.over_budget() is .Some(_)
+    let can_ask = has_key && !is_capped
+    let blank = NO_EYES.clone()
+    if who is .None && omp.core.setting_flag("models.offline", false) {
+        let words = omp.core.Obj.new()
+        words.text("provider", m.provider)
+        blank = (omp.prompt.asset_text("tools/image-attachment-offline.md", words.done()) ?? "").trim().clone()
+    } else if has_key { blank = NO_WORDS.clone() }
+    let due = std.sync.Mutex.with(sights) { mut s => pictures.filter({ p => is_sight_due(s, p.name, now, can_ask) }) }
+    if due.is_empty() { return }
+    let root = provide { std.sys.Env.Fixed(env_of(g.own)) } { omp.files.local_root(ctx) }
+    let job = std.sync.Shared.new_mutex<Describing>(Describing { left: due.clone() })
+    defer job.release_mutex()
+    let until = std.sys.Clock.now() + (DESCRIBE_MS + SETTLE_MS) * 1_000_000
+    omp.core.beside<()>({ =>
+        scope {
+            let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..std.num.min(due.len(), DESCRIBE_AT_ONCE) { hands.push_linear(fork { describe_on(g, job, who, can_ask, blank, root) }) }
+            for h in move hands { std.tasks.Task.join_ok(move h) }
+        }
+    }, { =>
+        let _ = try std.tasks.sleep(std.time.millis(5))
+        if omp.core.Front.stopped() || std.sys.Clock.now() >= until { .Some(()) } else { .None }
+    })
+    let (done, held) = std.sync.Shared.with_mutex(job) { mut d => (d.done.clone(), if d.failing { d.left.clone() } else { [] }) }
+    std.sync.Mutex.with(sights) { mut s =>
+        for (name, seen) in done { s.known.insert(name.clone(), seen.clone()) }
+        // The model fails now: the rest waits as long as the one that showed it. One that was never described stays a picture.
+        for p in held { if s.known.get_cloned(p.name) is .Some(old) { if old.end == .Failed { s.known.insert(p.name.clone(), Sight { again_at: now + DESCRIBE_AGAIN_MS, ..old.clone() }) } } }
+    }
+}
+
+/// Takes one picture after the other until none is left.
+priv fn describe_on(g: Gear, job: std.sync.Shared<std.sync.Mutex<Describing>>, who: Option<omp.core.Model>, can_ask: bool, blank: str, root: str) needs {
+    omp.agent.Purse, omp.core.Front, omp.core.Session, omp.core.Settings, omp.config.Secrets, omp.auth.Book, omp.llm.Learned, omp.llm.probe.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys
+    http.Client, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks
+} {
+    loop {
+        let next: Option<Shown> = std.sync.Shared.with_mutex(job) { mut d => if d.failing { Option<Shown>.None } else { (try d.left.pop()).ok() } }
+        let p = next ?? return
+        let seen = describe_one(g, p, who, can_ask, blank, root) ?? continue
+        std.sync.Shared.with_mutex(job) { mut d =>
+            if seen.end == .Failed { d.failing = true }
+            d.done.push((p.name.clone(), seen.clone()))
+        }
+    }
+}
+
+/// Stands before the layer that signs: a model that cannot see gets words for the pictures a person shows it.
+layer Described(g: Gear): omp.core.Llm needs {
+    omp.core.Llm, omp.agent.Purse, omp.core.Front, omp.core.Session, omp.core.Settings, omp.config.Secrets, omp.auth.Book, omp.llm.Learned, omp.llm.probe.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys
+    http.Client, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks
+} {
+    let sights: std.sync.Mutex<Sights> = std.sync.Mutex.new(Sights {})
+
+    fn prepare(messages: Vec<omp.core.Message>) -> Vec<omp.core.Message> { omp.core.Llm.prepare(messages) }
+    fn late(m: omp.core.Model) -> Vec<omp.core.Message> {
+        if !needs_words(m) || std.sync.Mutex.with(sights, { mut s => s.sent.is_empty() }) { return [] }
+        // A picture that is to be tried again is tried now, so that its description goes along with this prompt.
+        describe_due(g, sights, shown_in(omp.agent.for_model(omp.core.Session.messages())), m)
+        let words = std.sync.Mutex.with(sights) { mut s => late_words_for(mut s, m) }
+        if words.is_empty() { return [] }
+        [late_notice(words, omp.agent.now_ms())]
+    }
+    fn stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply {
+        if omp.llm.option_on(req, "outsideConversation") || !needs_words(req.model) { return omp.core.Llm.stream(req, on) }
+        let pictures = shown_in(req.messages)
+        if pictures.is_empty() { return omp.core.Llm.stream(req, on) }
+        describe_due(g, sights, pictures, req.model)
+        let main = omp.llm.option_on(req, "mainLoop")
+        let messages = std.sync.Mutex.with(sights) { mut s => worded_pictures(req.messages, mut s, req.model, main) }
+        omp.core.Llm.stream(omp.core.ModelRequest { messages, ..req.clone() }, on)
+    }
+}
+
+priv fn late_notice(words: Vec<str>, now: i64) -> omp.core.Message {
+    let vars = omp.core.Obj.new()
+    vars.text("descriptions", std.text.join(words, "\n\n"))
+    omp.core.Message {
+        role: .Custom, content: [omp.core.Block.text((omp.prompt.asset_text("system/image-description-notice.md", vars.done()) ?? "").trim())], plain: true, timestamp: now
+        carry: [("customType", .Str(LATE_WORDS)), ("display", .Bool(false)), ("attribution", .Str("agent"))]
+    }
+}

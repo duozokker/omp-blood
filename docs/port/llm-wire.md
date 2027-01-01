@@ -115,7 +115,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-049 (P1) Provider-retryable = not a usage limit/policy refusal/retries-exhausted/blocked/payload error; `x-should-retry: true|false` decides; other 4xx except 408/429 are final (except the Aliyun multimodal 400); else transient transport, stream-parse, socket-drop, envelope and errno patterns retry. packages/ai/src/error/retryable.ts:55
 - [x] WIRE-050 (P1) Retry delay hints: the largest of `retry-after-ms`, `retry-after` (seconds or HTTP date), `x-ratelimit-reset-ms`, `x-ratelimit-reset` (epoch or delta) is used, and appended to the message as ` retry-after-ms=N`. packages/ai/src/utils/retry-after.ts:45
 - [x] WIRE-051 (P1) A server delay above `maxRetryDelayMs` (default 60000, 0 = no cap) fails at once with the delay in the error so the caller handles it. packages/ai/src/types.ts:794
-- [ ] WIRE-052 (P2) `maxHttpAttempts` caps HTTP attempts for chat completions, Responses SSE and Anthropic. packages/ai/src/types.ts:746
+- [x] WIRE-052 (P2) `maxHttpAttempts` caps HTTP attempts for chat completions, Responses SSE and Anthropic. packages/ai/src/types.ts:746
 - [x] WIRE-053 (P2) A `x-ratelimit-limit-*: 0` header is reported as `(<header>: 0 — this plan grants no allowance for the model; switch models or upgrade the plan)`. packages/ai/src/error/rate-limit.ts:155
 
 ### Error classification and messages
@@ -181,7 +181,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-103 (P1) Google schemas drop the unsupported keyword set, turn `type:["T","null"]` into `nullable`, multi-types into `anyOf`, `const` into `enum`, add `properties:{}` to bare objects, and append dropped constraints to the description as `{key: value}`. packages/ai/src/utils/schema/normalize.ts:858
 - [x] WIRE-104 (P1) `$ref`/`$defs` are inlined locally (cycles kept safe) where a provider needs it. packages/ai/src/utils/schema/dereference.ts:123
 - [ ] WIRE-105 (P1) Tool schemas that fail the strict meta-check report the first violation instead of being sent broken. packages/ai/src/utils/schema/strict-tool-validation.ts:85
-- [ ] WIRE-106 (P2) MCP, Moonshot/Kimi (MFJS), Ollama, Cursor and grammar-constrained hosts each have their own sanitizer (keyword sets in `fields.ts`). packages/ai/src/utils/schema/normalize.ts:923
+- [x] WIRE-106 (P2) MCP, Moonshot/Kimi (MFJS), Ollama, Cursor and grammar-constrained hosts each have their own sanitizer (keyword sets in `fields.ts`). packages/ai/src/utils/schema/normalize.ts:923
 - [x] WIRE-107 (P2) Ollama schemas are reduced to the keywords its template understands, open subschemas widened. packages/ai/src/utils/schema/normalize.ts:1012
 - [x] WIRE-108 (P2) Grammar-based hosts get a schema without the keywords their grammar compiler rejects. packages/ai/src/utils/schema/normalize.ts:1102
 - [ ] WIRE-109 (P2) Foundation-model (Apple) schemas are converted to its restricted form. packages/ai/src/utils/schema/foundation-models.ts:22
@@ -206,7 +206,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-122 (P1) With `textToolCalls` on, a text call lacking the intent argument is still refused. packages/ai/src/utils/stream-markup-healing.ts:29
 - [x] WIRE-123 (P1) A healed tool call turns `stop` into `toolUse`. packages/ai/src/utils/leaked-thinking-stream.ts:64
 - [x] WIRE-124 (P1) Markup the reply would be parsed for (dialect tags, thinking tags, DeepSeek encoder tokens, edit headers `@@:open|find|rep`) is defused in the request with a zero-width space and restored in the reply (offsets kept in `restoredMarkup`). packages/ai/src/utils/tool-markup-defuse.ts:438
-- [ ] WIRE-125 (P2) Harmony-dialect models: `<|start|>`-style control tokens in input are escaped. packages/ai/src/utils/harmony-leak.ts:33
+- [x] WIRE-125 (P2) Harmony-dialect models: `<|start|>`-style control tokens in input are escaped. packages/ai/src/utils/harmony-leak.ts:33
 - [ ] WIRE-126 (P2) Harmony leaks in replies (`to=functions.X` plus signal classes) are detected, the tool call recovered where possible and an audit event produced. packages/ai/src/utils/harmony-leak.ts:191
 - [ ] WIRE-127 (P2) Glyph codec: private-use characters are sent as `⟦Uxxxx⟧` tokens with the `glyph-notice.md` text, literals escaped `⟦E⟧`, and decoded in text, thinking and tool arguments while streaming. packages/ai/src/utils/glyph-codec.ts:61
 
@@ -313,13 +313,13 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-210 (P1) Strict-grammar rejection disables strict tools for the session and retries (`disabledFeatures`). packages/ai/src/providers/anthropic.ts:2942
 - [x] WIRE-211 (P1) Invalid thinking signature: retry demoting unsigned thinking, then dropping all thinking; latched for the session. packages/ai/src/providers/anthropic.ts:3077
 - [x] WIRE-212 (P1) A rejected `cache_control` retries without TTL, then without caching (`prompt-cache`, `prompt-cache-retention` disabled features). packages/ai/src/providers/anthropic.ts:3268
-- [ ] WIRE-213 (P2) A 400 naming unexpected `anthropic-beta` values retries without them. packages/ai/src/providers/anthropic-headers.ts:455
+- [x] WIRE-213 (P2) A 400 naming unexpected `anthropic-beta` values retries without them. packages/ai/src/providers/anthropic-headers.ts:455
 - [x] WIRE-214 (P2) Fast mode unsupported retries without `speed` and reports `priority` disabled. packages/ai/src/providers/anthropic.ts:3110
 - [ ] WIRE-215 (P2) Rejected inline tool definitions are disabled for the session and retried. packages/ai/src/providers/anthropic.ts:2949
 - [ ] WIRE-216 (P2) Thinking prefix-binding rejections remember the dropped blocks (`inputTransformations`) and drop them on later requests. packages/ai/src/providers/anthropic.ts:1479
 - [ ] WIRE-217 (P2) A refusal with a fallback credit token yields a handle valid 5 minutes; redeeming replays the frozen body on the fallback model. packages/ai/src/providers/anthropic.ts:283
 - [ ] WIRE-218 (P2) Server-side `fallbacks`: `fallback` blocks mark the model switch, `model` and per-iteration cost reflect the serving model, tool events are held until safe. packages/ai/src/providers/anthropic.ts:1375
-- [ ] WIRE-219 (P2) A thinking block wrapped in `<thinking>` text is unwrapped and unsigned; signatures name `upstreamModel` and mark narration. packages/ai/src/providers/anthropic.ts:1121
+- [x] WIRE-219 (P2) A thinking block wrapped in `<thinking>` text is unwrapped and unsigned; signatures name `upstreamModel` and mark narration. packages/ai/src/providers/anthropic.ts:1121
 - [ ] WIRE-220 (P2) Message threads (`statefulResponses`/`PI_ANTHROPIC_MESSAGE_THREADS`) continue with `previous_message_id` for 270 s and replay unthreaded on thread errors. packages/ai/src/providers/anthropic-threads.ts:57
 - [x] WIRE-221 (P2) Subscription slow mode reads `anthropic-ratelimit-unified-slow-*` headers, sends `anthropic-usage-limit: slow` and waits for capacity. packages/ai/src/providers/anthropic-slow-mode.ts:120
 - [ ] WIRE-222 (P2) Cache keepalive touches `/v1/messages/cache_touch` every 30 s within 60 min of activity, giving up after 3 failures. packages/ai/src/providers/anthropic-cache-keepalive.ts:29
@@ -356,7 +356,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-249 (P2) `finish_reason` or `stop_reason` of `repetition`/`repetition_detected` empties the content and fails with `Provider reported a repetition stop: …`, classified as a thinking loop. packages/ai/src/providers/openai-completions.ts:3587
 - [x] WIRE-250 (P2) Ollama-style hosts that end with `length` and no visible content are reported as an error telling the user the context is too small. packages/ai/src/providers/openai-completions.ts:2189
 - [x] WIRE-251 (P2) A 400/422 that blames strict mode or tool schemas (or OpenRouter's bare `Provider returned error` without raw metadata) is retried once without strict tools, and the provider session stays non-strict. packages/ai/src/providers/openai-shared.ts:1596
-- [ ] WIRE-252 (P2) A `compiled grammar … too large` rejection likewise retries without strict tools when compat enables that retry. packages/ai/src/providers/openai-shared.ts:1542
+- [x] WIRE-252 (P2) A `compiled grammar … too large` rejection likewise retries without strict tools when compat enables that retry. packages/ai/src/providers/openai-shared.ts:1542
 - [x] WIRE-253 (P2) A rejected reasoning effort value is mapped to a supported one (or dropped), retried, and remembered per endpoint and model for the session unless it was an explicit disable. packages/ai/src/providers/openai-completions.ts:1253
 - [x] WIRE-254 (P2) A 400 `thinking prefix changed` style rejection strips the bound thinking from the offending message and retries, remembering the dropped entries for the session. packages/ai/src/providers/openai-completions.ts:1224
 - [x] WIRE-255 (P3) MiniMax-style hosts that stream `function.arguments` as objects have the fragments deep-merged into one argument object. packages/ai/src/providers/openai-completions.ts:796
@@ -546,7 +546,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 ### Glyphs, grammar, prewarm and debug
 - [ ] WIRE-407 (P2) Private-use-area glyphs in model-bound text are encoded as `⟦U<hex>⟧` (literal `⟦` forms as `⟦E⟧`), a notice is appended once, and replies are decoded live in text, tool arguments and the final message. packages/ai/src/utils/glyph-codec.ts:44
 - [ ] WIRE-408 (P2) A tool can carry an argument grammar (`x-grammar`, lark or regex) used for constrained decoding where supported; definitions are compacted. packages/ai/src/providers/grammar.ts:34
-- [ ] WIRE-409 (P2) Harmony control tokens in replayed or tool text are escaped for Harmony-family models. packages/ai/src/utils/harmony-leak.ts:33
+- [x] WIRE-409 (P2) Harmony control tokens in replayed or tool text are escaped for Harmony-family models. packages/ai/src/utils/harmony-leak.ts:33
 - [ ] WIRE-410 (P2) A reply that is only narration can be presented as the answer. packages/ai/src/utils/narration.ts:10
 - [ ] WIRE-411 (P2) The provider connection is prewarmed (at most every 30 s, timeout 10 s) before the first request. packages/ai/src/providers/connection-prewarm.ts:48
 - [ ] WIRE-412 (P2) Two tool names that encode to the same wire name are an error `Tool names "a" and "b" both encode as "x"`. packages/ai/src/utils/tool-names.ts:17
@@ -572,7 +572,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 ### Images, embeddings and rerank
 - [ ] WIRE-429 (P2) Image generation dispatches by model API (openai-images, openrouter-images, google-generative-ai, Responses/Codex hosted, antigravity); others say `Image generation does not support model API <api>`. packages/ai/src/images/index.ts:49
 - [x] WIRE-430 (P2) OpenAI-style images post to `/images/generations` or `/images/edits` with b64 replies, size/aspect handling per backend, edit image limits (xAI 3, Stencil 5), falling back on 404. packages/ai/src/images/openai-images.ts:29
-- [ ] WIRE-431 (P2) Hosted image generation needs a carrier model (`Hosted image generation requires an explicit carrier model`) and streams the image tool result. packages/ai/src/images/openai-hosted.ts:170
+- [x] WIRE-431 (P2) Hosted image generation needs a carrier model (`Hosted image generation requires an explicit carrier model`) and streams the image tool result. packages/ai/src/images/openai-hosted.ts:170
 - [x] WIRE-432 (P2) OpenRouter images post to `<base>/images`; a model without base URL is an error. packages/ai/src/images/openrouter-images.ts:5
 - [x] WIRE-433 (P2) Gemini images come from generateContent; malformed JSON is an error. packages/ai/src/images/google-generative-ai.ts:18
 - [x] WIRE-434 (P2) Downloaded image URLs must succeed and be an image type, else `Image download failed (<status>)` or `Image URL returned unsupported content type`. packages/ai/src/images/shared.ts:145
