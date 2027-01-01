@@ -1252,7 +1252,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### MCP startup and tools
 
-- [ ] EXT-1018 (P1) Configured servers connect at session start; a 250ms window (`mcp.startupTimeoutMs`, `OMP_MCP_STARTUP_TIMEOUT_MS`, 0 waits) gates the first tools, others join later; interactive first turn waits up to 1.5s. docs/mcp-runtime-lifecycle.md:10
+- [x] EXT-1018 (P1) Configured servers connect at session start; a 250ms window (`mcp.startupTimeoutMs`, `OMP_MCP_STARTUP_TIMEOUT_MS`, 0 waits) gates the first tools, others join later; interactive first turn waits up to 1.5s. docs/mcp-runtime-lifecycle.md:10
 - [x] EXT-1019 (P1) MCP tools register as `mcp__<server>_<tool>`: lowercased, non `[a-z0-9_]` to `_`, redundant server prefix removed, over 64 chars truncated with an 8-char base36 hash. packages/coding-agent/src/mcp/tool-bridge.ts:668
 - [x] EXT-1020 (P1) A failing server is reported and the others still work; discovery failure leaves no MCP tools and one error. docs/mcp-runtime-lifecycle.md:27
 - [x] EXT-1021 (P2) A model name in the `mcp__server__tool` spelling resolves to the registered tool. packages/coding-agent/src/mcp/tool-bridge.ts:797
