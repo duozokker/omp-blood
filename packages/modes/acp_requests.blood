@@ -1,0 +1,359 @@
+/// The requests of an ACP client besides prompts.
+namespace omp.modes
+
+priv const ACP_PAGE: u64 = 50
+
+/// The answer to `initialize`.
+priv fn acp_welcome(params: std.json.Value) -> std.json.Value {
+    let auth: Vec<std.json.Value> = []
+    let agent = omp.core.Obj.new()
+    agent.text("id", "agent")
+    agent.text("name", "Use existing local credentials")
+    agent.text("description", "Authenticate via the provider keys/OAuth state already configured under ~/.omp.")
+    auth.push(omp.core.Obj.done(move agent))
+    if has_terminal_auth(omp.core.at(params, "clientCapabilities") ?? .Null) {
+        let terminal = omp.core.Obj.new()
+        terminal.text("type", "terminal")
+        terminal.text("id", "terminal")
+        terminal.text("name", "Set up omp in terminal")
+        terminal.text("description", "Launch the omp TUI to add provider keys and select models.")
+        terminal.list("args", omp.core.texts(["--acp-terminal-auth"]))
+        auth.push(omp.core.Obj.done(move terminal))
+    }
+    let info = omp.core.Obj.new()
+    info.text("name", "omp")
+    info.text("title", "omp")
+    info.text("version", omp.core.VERSION)
+    let o = omp.core.Obj.new()
+    o.uint("protocolVersion", 1)
+    o.put("agentInfo", omp.core.Obj.done(move info))
+    o.list("authMethods", move auth)
+    o.put("agentCapabilities", std.json.Value.parse(r#"{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true},"promptCapabilities":{"embeddedContext":true,"image":true},"sessionCapabilities":{"list":{},"fork":{},"resume":{},"close":{},"title":{}}}"#) ?? .Null)
+    o.put("_meta", std.json.Value.parse(r#"{"steering":{"supported":true}}"#) ?? .Null)
+    omp.core.Obj.done(move o)
+}
+
+priv fn has_terminal_auth(client: std.json.Value) -> bool { omp.core.flag_at(omp.core.at(client, "auth") ?? .Null, "terminal") == .Some(true) }
+
+priv fn authenticate(l: AcpLink, params: std.json.Value) -> std.json.Value fails { HostError } {
+    let method = omp.core.text_or(params, "methodId", "undefined")
+    let terminal = std.sync.Shared.with_mutex(l.desk) { mut d => has_terminal_auth(d.client) }
+    if method != "agent" && !(method == "terminal" && terminal) { fail refused("Unknown ACP auth method: $method") }
+    nothing()
+}
+
+priv fn nothing() -> std.json.Value { omp.core.Obj.done(omp.core.Obj.new()) }
+
+priv fn unknown_session() -> HostError { HostError { message: "", code: "session_not_found" } }
+
+/// What a request answers.
+priv fn acp_request(l: AcpLink, method: str, params: std.json.Value) -> std.json.Value
+    needs { AcpHost, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { HostError }
+{
+    let id = omp.core.text_or(params, "sessionId", "")
+    match method {
+        "initialize" => acp_welcome(params),
+        "authenticate" => authenticate(l, params)?,
+        "session/new" => open_session(l, "", params, true)?,
+        "session/load" => {
+            let answer = open_session(l, id, params, false)?
+            show_history(l, id)
+            answer
+        },
+        "session/resume" => open_session(l, id, params, false)?,
+        "session/fork" => open_session(l, id, params, true)?,
+        "session/list" => list_sessions(params, host_name(l))?,
+        "session/close" => {
+            close_session(l, id, true)
+            nothing()
+        },
+        "session/set_title" => set_title(l, params)?,
+        "session/set_mode" => {
+            set_mode(l, id, omp.core.text_or(params, "modeId", "undefined"))?
+            let view = AcpHost.view(id)
+            tell_client(l, id, [mode_update(view)], view)
+            nothing()
+        },
+        "session/set_config_option" => set_option(l, id, params)?,
+        "_session/steering" => steer_session(l, params)?,
+        "_omp/sessions/listAll" => list_all(params),
+        "_omp/projects/list" => list_projects(),
+        "_omp/chats/byCwd" => list_folder(params)?,
+        "_omp/extensions/toggle" if omp.core.text_at(params, "providerId") is .None => fail refused("providerId required"),
+        "_omp/usage" | "_omp/extensions" | "_omp/extensions/toggle" | "speech.models.list" => AcpHost.call(method, params)?,
+        _ => fail refused("Unknown ACP ext method: $method"),
+    }
+}
+
+// Sessions.
+
+priv fn host_name(l: AcpLink) -> str { std.sync.Shared.with_mutex(l.desk) { mut d => d.host.clone() } }
+
+/// Opens a new session (no `id`), a stored one, or a copy of one.
+priv fn open_session(l: AcpLink, id: str, params: std.json.Value, fresh: bool) -> std.json.Value
+    needs { AcpHost, std.sys.Clock }
+    fails { HostError }
+{
+    let site = std.sync.Shared.with_mutex(l.desk) { mut d => Site { cwd: "", home: d.home.clone() } }
+    site.cwd = std.path.normalize(acp_folder(params, host_name(l))?)
+    let servers: Vec<(str, std.json.Value)> = []
+    for s in omp.core.items_at(params, "mcpServers") { servers.push((omp.core.text_or(s, "name", ""), acp_server(s)?)) }
+    let (forms, busy, elsewhere): (bool, bool, str) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let forms = has_forms(d)
+        let .Some(i) = session_at(d, id) else { return (forms, false, "") }
+        let there = d.sessions[i].teller.site.cwd.clone()
+        (forms, d.sessions[i].live is .Some(_) || d.sessions[i].running, if there == site.cwd { "" } else { there })
+    }
+    if fresh && busy { fail refused("ACP session fork is unavailable while a prompt is in progress: $id") }
+    if !fresh && !elsewhere.is_empty() { fail refused("ACP session $id is already loaded for $elsewhere, not ${site.cwd}") }
+    let place = AcpPlace { cwd: site.cwd.clone(), servers, forms }
+    let opened = if id.is_empty() && fresh { AcpHost.create(place)? } else { if fresh { AcpHost.fork(id, place)? } else { AcpHost.load(id, place)? } }
+    let view = AcpHost.view(opened.id)
+    let due = wall_ms() + 50
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        if session_at(d, opened.id) is .None { d.sessions.push(AcpSession { id: opened.id.clone(), teller: Teller { site: site.clone() } }) }
+        if session_at(d, opened.id) is .Some(i) {
+            d.sessions[i].config = config_options(view).encode()
+            // A client that loads an open session builds its view again.
+            d.sessions[i].title = .None
+        }
+        d.due.push((due, .Greet { session: opened.id.clone(), troubles: opened.troubles.clone() }))
+    }
+    let o = omp.core.Obj.new()
+    if fresh { o.text("sessionId", opened.id) }
+    o.put("configOptions", config_options(view))
+    o.put("modes", mode_state(view))
+    omp.core.Obj.done(move o)
+}
+
+priv fn show_history(l: AcpLink, id: str) needs { AcpHost, std.sys.Fs, std.sys.Random } {
+    let site = std.sync.Shared.with_mutex(l.desk) { mut d => match session_at(d, id) { .Some(i) => d.sessions[i].teller.site.clone(), .None => Site { cwd: "" } } }
+    let t = Teller { site }
+    for m in AcpHost.history(id) { acp_send(l, session_updates(id, replay(mut t, m, fresh_uuid()))) }
+}
+
+priv fn mcp_trouble(t: AcpTrouble) -> std.json.Value {
+    let until = if t.can_login { "it is reauthorized (/mcp reauth ${t.name}) or the client restarts the session" } else { "the client restarts the session" }
+    let o = acp_update("agent_message_chunk")
+    o.put("content", acp_text("MCP server \"${t.name}\" failed to connect: ${t.message}. Its tools are unavailable until $until."))
+    omp.core.Obj.done(move o)
+}
+
+/// The client knows the session now: what waited goes out, then the commands and the title.
+priv fn greet(l: AcpLink, id: str, troubles: Vec<AcpTrouble>) needs { AcpHost } {
+    if !is_known(l, id) { return }
+    let view = AcpHost.view(id)
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        make_known(l, mut d, id)
+        let .Some(i) = session_at(d, id) else { return }
+        for t in troubles { acp_send(l, [session_update(id, mcp_trouble(t))]) }
+        acp_send(l, session_updates(id, news(mut d.sessions[i], view, true)))
+    }
+}
+
+priv fn is_known(l: AcpLink, id: str) -> bool { std.sync.Shared.with_mutex(l.desk) { mut d => session_at(d, id) is .Some(_) } }
+
+priv fn make_known(l: AcpLink, mut d: AcpDesk, id: str) {
+    let .Some(i) = session_at(d, id) else { return }
+    d.sessions[i].known = true
+    acp_send(l, d.sessions[i].waiting)
+    d.sessions[i].waiting = []
+}
+
+/// Tells the client what the host changed on its own.
+priv fn tell_changes(l: AcpLink, id: str) needs { AcpHost } {
+    let view = AcpHost.view(id)
+    std.sync.Shared.with_mutex(l.desk) { mut d => if session_at(d, id) is .Some(i) { acp_send(l, session_updates(id, news(mut d.sessions[i], view, false))) } }
+}
+
+/// Sends `first`, then the settings, whether or not they changed.
+priv fn tell_client(l: AcpLink, id: str, first: Vec<std.json.Value>, view: AcpView) {
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let .Some(i) = session_at(d, id) else { return }
+        d.sessions[i].config = config_options(view).encode()
+        acp_send(l, session_updates(id, first))
+        acp_send(l, [session_update(id, config_update(view))])
+    }
+}
+
+// Lists.
+
+priv fn iso_time(ms: i64) -> str {
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
+    let rest = "${ms % 1000}"
+    "${whole[0..whole.len() - 1]}.${"0".repeat(3 - rest.len())}${rest}Z"
+}
+
+priv fn stored_info(s: AcpStored) -> std.json.Value {
+    let meta = omp.core.Obj.new()
+    meta.uint("messageCount", s.messages)
+    meta.uint("size", s.size)
+    let o = omp.core.Obj.new()
+    o.text("sessionId", s.id)
+    o.text("cwd", s.cwd)
+    o.text_opt("title", s.title)
+    o.text("updatedAt", iso_time(s.updated_ms))
+    o.put("_meta", omp.core.Obj.done(move meta))
+    omp.core.Obj.done(move o)
+}
+
+/// The number at the start of a cursor, as JavaScript reads one.
+priv fn cursor_offset(cursor: str) -> u64 fails { HostError } {
+    let text = cursor.trim()
+    let end: u64 = 0
+    while end < text.len() && end < 18 && is_number(text.byte(end)) { end += 1 }
+    if end == 0 { fail refused("Invalid ACP session cursor: $cursor") }
+    let n: u64 = 0
+    for i in 0..end { n = n * 10 + (text.byte(i) - '0').to_u64() }
+    n
+}
+
+priv fn list_sessions(params: std.json.Value, host: str) -> std.json.Value needs { AcpHost } fails { HostError } {
+    let cwd = filled(params, "cwd")
+    if cwd is .Some(_) { let _ = acp_folder(params, host)? }
+    let from = match filled(params, "cursor") { .Some(c) => cursor_offset(c)?, .None => 0 }
+    let shown: Vec<std.json.Value> = []
+    let seen: u64 = 0
+    for s in AcpHost.list(cwd) {
+        // A session nobody spoke in is no history; its id still opens it.
+        if s.is_empty { continue }
+        if seen >= from && shown.len() < ACP_PAGE { shown.push(stored_info(s)) }
+        seen += 1
+    }
+    let next = from + shown.len()
+    let o = omp.core.Obj.new()
+    o.list("sessions", move shown)
+    if next < seen { o.text("nextCursor", "$next") }
+    omp.core.Obj.done(move o)
+}
+
+priv fn limit_of(params: std.json.Value, fallback: u64, most: u64) -> u64 {
+    let n = omp.core.at(params, "limit") ?? .Null
+    if !n.is_number() { return fallback }
+    let wanted = n.as_u64() ?? 1
+    if wanted < 1 { 1 } else { if wanted > most { most } else { wanted } }
+}
+
+priv fn infos(all: Vec<AcpStored>, limit: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for s in all { if out.len() < limit { out.push(stored_info(s)) } }
+    out
+}
+
+priv fn list_all(params: std.json.Value) -> std.json.Value needs { AcpHost } {
+    let all = AcpHost.list(.None)
+    let o = omp.core.Obj.new()
+    o.list("sessions", infos(all, limit_of(params, 1000, 5000)))
+    o.uint("total", all.len())
+    omp.core.Obj.done(move o)
+}
+
+priv fn list_folder(params: std.json.Value) -> std.json.Value needs { AcpHost } fails { HostError } {
+    let cwd = filled(params, "cwd") ?? fail refused("cwd required")
+    let o = omp.core.Obj.new()
+    o.list("sessions", infos(AcpHost.list(.Some(cwd)), limit_of(params, 100, 500)))
+    omp.core.Obj.done(move o)
+}
+
+/// The folders that have sessions, the last used one first.
+priv fn list_projects() -> std.json.Value needs { AcpHost } {
+    let all = AcpHost.list(.None)
+    // The sessions come newest first, so the first of a folder is its last.
+    let newest: Vec<AcpStored> = []
+    let counts: Vec<u64> = []
+    for s in all {
+        if s.cwd.is_empty() { continue }
+        let known = false
+        for i in 0..newest.len() {
+            if newest[i].cwd != s.cwd { continue }
+            counts[i] += 1
+            known = true
+        }
+        if !known {
+            newest.push(s.clone())
+            counts.push(1)
+        }
+    }
+    let projects: Vec<std.json.Value> = []
+    for i in 0..newest.len() {
+        let p = omp.core.Obj.new()
+        p.text("cwd", newest[i].cwd)
+        p.uint("sessionCount", counts[i])
+        p.int("lastActivityAt", newest[i].updated_ms)
+        p.text("lastTitle", newest[i].title ?? "")
+        projects.push(omp.core.Obj.done(move p))
+    }
+    let o = omp.core.Obj.new()
+    o.list("projects", move projects)
+    o.uint("totalSessions", all.len())
+    omp.core.Obj.done(move o)
+}
+
+// Settings of a session.
+
+priv fn set_mode(l: AcpLink, id: str, mode: str) needs { AcpHost } fails { HostError } {
+    if !is_known(l, id) { fail unknown_session() }
+    if mode != "default" && !(mode == "plan" && AcpHost.view(id).can_plan) { fail refused("Unsupported ACP mode: $mode") }
+    AcpHost.set_planning(id, mode == "plan")?
+}
+
+priv const THINKING: [str; 10] = ["inherit", "off", "auto", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
+
+priv fn set_option(l: AcpLink, id: str, params: std.json.Value) -> std.json.Value needs { AcpHost } fails { HostError } {
+    if !is_known(l, id) { fail unknown_session() }
+    let option = omp.core.text_or(params, "configId", "undefined")
+    if omp.core.flag_at(params, "value") is .Some(_) { fail refused("Unsupported boolean ACP config option: $option") }
+    let value = omp.core.text_or(params, "value", "undefined")
+    match option {
+        "mode" => set_mode(l, id, value)?,
+        "model" => {
+            if !AcpHost.view(id).models.any({ m => m.0 == value }) { fail refused("Unknown ACP model: $value") }
+            AcpHost.set_model(id, value)?
+        },
+        "thinking" => {
+            if !THINKING.any({ t => t == value }) { fail refused("Unknown ACP thinking level: $value") }
+            AcpHost.set_thinking(id, value)?
+        },
+        _ => fail refused("Unknown ACP config option: $option"),
+    }
+    let view = AcpHost.view(id)
+    tell_client(l, id, if option == "mode" { [mode_update(view)] } else { [] }, view)
+    let o = omp.core.Obj.new()
+    o.put("configOptions", config_options(view))
+    omp.core.Obj.done(move o)
+}
+
+/// Control characters are spaces, and spaces stand alone.
+priv fn plain_title(raw: str) -> str {
+    let out = ""
+    let b = std.bytes.of_str(raw)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let wide = b[i] == 0xc2 && i + 1 < b.len() && b[i + 1] < 0xa0
+        if b[i] > 32 && b[i] != 127 && !wide {
+            i += 1
+            continue
+        }
+        out.push(raw[start..i])
+        if !out.ends_with(" ") { out.push(" ") }
+        i += if wide { 2 } else { 1 }
+        start = i
+    }
+    out.push(raw[start..raw.len()])
+    out.trim().clone()
+}
+
+priv fn set_title(l: AcpLink, params: std.json.Value) -> std.json.Value needs { AcpHost } fails { HostError } {
+    let id = omp.core.text_at(params, "sessionId") ?? fail HostError { message: "Session ID must be a string.", code: "invalid_params" }
+    let raw = omp.core.text_at(params, "title") ?? fail HostError { message: "Title must be a string.", code: "invalid_params" }
+    let title = plain_title(raw)
+    if title.is_empty() { fail HostError { message: "Title must not be empty.", code: "invalid_params" } }
+    AcpHost.set_title(id, title)?
+    if is_known(l, id) {
+        std.sync.Shared.with_mutex(l.desk) { mut d => make_known(l, mut d, id) }
+        tell_changes(l, id)
+    }
+    one_field("title", title)
+}
