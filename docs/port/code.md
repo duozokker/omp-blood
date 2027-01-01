@@ -118,7 +118,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-062 (P2) Results lines that do not contain the symbol add "⚠ N location(s) do not mention <name> (a, b, c)", with "; clangd has no compile_commands.json and is parsing with fallback flags" when true. packages/coding-agent/src/lsp/tool.ts:298
 - [x] CODE-063 (P2) A text search (same extension, 3 s, 2000 matches) adds "⚠ N textual occurrence(s) of <name> in M file(s) are not in the result (comments and strings included; the server's index may be incomplete): <5 examples>". packages/coding-agent/src/lsp/completeness.ts:1
 - [x] CODE-064 (P2) rust-analyzer empty lookups on a file in no crate add "note: rust-analyzer loaded no crate that contains this file, so it cannot resolve its symbols; check `cargo metadata` in its checkout and whether a `mod` declares the file". packages/coding-agent/src/lsp/tool.ts:2078
-- [ ] CODE-065 (P2) Project-aware queries wait for project load first (rust-analyzer: workspace ready, 5 s, settle 2 s). packages/coding-agent/src/lsp/client.ts:1578, packages/coding-agent/src/lsp/tool.ts:1640
+- [x] CODE-065 (P2) Project-aware queries wait for project load first (rust-analyzer: workspace ready, 5 s, settle 2 s). packages/coding-agent/src/lsp/client.ts:1578, packages/coding-agent/src/lsp/tool.ts:1640
 
 ### lsp: rename, rename_file, code_actions
 
