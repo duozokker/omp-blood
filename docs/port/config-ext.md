@@ -1258,11 +1258,11 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-1019 (P1) MCP tools register as `mcp__<server>_<tool>`: lowercased, non `[a-z0-9_]` to `_`, redundant server prefix removed, over 64 chars truncated with an 8-char base36 hash. packages/coding-agent/src/mcp/tool-bridge.ts:668
 - [x] EXT-1020 (P1) A failing server is reported and the others still work; discovery failure leaves no MCP tools and one error. docs/mcp-runtime-lifecycle.md:27
 - [x] EXT-1021 (P2) A model name in the `mcp__server__tool` spelling resolves to the registered tool. packages/coding-agent/src/mcp/tool-bridge.ts:797
-- [ ] EXT-1022 (P2) Tool results: text and images inline; audio and blobs saved as session artifacts; resources shown as `[Resource: <uri>]`; progress shown, updated at most every 50ms. packages/coding-agent/src/mcp/tool-bridge.ts:336
+- [x] EXT-1022 (P2) Tool results: text and images inline; audio and blobs saved as session artifacts; resources shown as `[Resource: <uri>]`; progress shown, updated at most every 50ms. packages/coding-agent/src/mcp/tool-bridge.ts:336. packages/mcp/result.blood checks images, file bytes, links and audio. packages/mcp/tools_tests.blood observes three progress steps through the 50 ms gate in tools.blood.
 - [ ] EXT-1023 (P2) Server instructions appear in an `MCP Server Instructions` prompt section (unless `instructions:false`); later changes arrive as a hidden notice so the cached prefix survives. docs/mcp-config.md:109
-- [ ] EXT-1024 (P2) A server with more than `mcp.namespaceThreshold` (12) tools becomes one namespace command/eval global `mcp-<server>` with grouped subcommands and `--help`. packages/coding-agent/src/mcp/namespaces.ts:154
+- [ ] EXT-1024 (P2) A server with more than `mcp.namespaceThreshold` (12) tools becomes one namespace command/eval global `mcp-<server>` with grouped subcommands and `--help`. packages/coding-agent/src/mcp/namespaces.ts:154. packages/mcp/namespaces_tests.blood checks 12 vs 13, threshold zero and 33 command fixtures. Upstream docs/mcp-config.md:125 names the shell command mcp-<server> and the eval global <server>. Eval verification still depends on EXT-1025.
 - [ ] EXT-1025 (P2) `mcp.evalNamespaces` exposes servers as callable globals in eval cells (JS and Python). packages/coding-agent/src/mcp/eval-namespaces.ts:2
-- [ ] EXT-1026 (P2) Tool approval policies are written against the `mcp__` registry names, also for namespaced members. packages/coding-agent/src/mcp/tool-bridge.ts:879
+- [x] EXT-1026 (P2) Tool approval policies are written against the `mcp__` registry names, also for namespaced members. packages/coding-agent/src/mcp/tool-bridge.ts:879. packages/mcp/namespaces_tests.blood resolves an alias to mcp__big_auth_get_user, whose deny policy wins over an allow for mcp-big.
 - [x] EXT-1027 (P2) A call to a server still connecting answers `MCP server "s" is still connecting; tool "t" is not yet available. Retry after the MCP connection completes.`. packages/coding-agent/src/sdk.ts:680
 - [ ] EXT-1028 (P2) Print/json mode waits for every server to list tools up to `OMP_MCP_TIMEOUT_MS` (30s); stragglers are named on stderr, `OMP_MCP_REQUIRE_READY=1` exits 1. docs/mcp-config.md:117
 - [x] EXT-1029 (P2) Timeouts: `OMP_MCP_TIMEOUT_MS` over server `timeout`, default 10 min for tool calls (at least the tool's own timeout arg + 30s), 30s otherwise; progress restarts the deadline up to 1h. docs/mcp-protocol-transports.md:48
@@ -1271,7 +1271,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-1032 (P2) List-changed notifications refresh tools, resources and prompts live. packages/coding-agent/src/mcp/manager.ts:704
 - [ ] EXT-1033 (P2) A server may ask the user a form (elicitation) during a call or prompt; without a UI it is declined. packages/coding-agent/src/mcp/elicitation.ts:51
 - [x] EXT-1034 (P2) `input_required` results are answered with `roots/list` (session roots) and retried up to 8 rounds; other asks fail. docs/mcp-protocol-transports.md:24
-- [ ] EXT-1035 (P2) Task subagents borrow the parent's MCP connections with the same deadlines. docs/mcp-config.md:115
+- [x] EXT-1035 (P2) Task subagents borrow the parent's MCP connections with the same deadlines. docs/mcp-config.md:115. packages/mcp/tools_tests.blood calls one local server from parent and child contexts and checks a single startup and both 1,500 ms timeouts.
 - [ ] EXT-1036 (P2) `o2ctl mcp mount` adds an ephemeral server for the session (never written; `--replace` only other mounts; OAuth opens the browser). docs/mcp-runtime-lifecycle.md:74 — built and tested in mcp, nothing calls it yet.
 
 ### MCP resources and prompts
