@@ -1,0 +1,124 @@
+/// Sharing, with a server and a `gh` that only exist here. The cases are upstream's `share.test.ts`.
+namespace omp.session
+
+/// A server that says the same to every upload.
+priv fn says(status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_default_reply(.Ok { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) })
+}
+
+/// `gh`, signed in or not. It keeps what it was asked and the file it was given.
+priv layer FakeGh(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>, signed_in: bool, url: str): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let what = if cmd.args[0] == "gist" { std.sys.Fs.read_text(cmd.args[3]) ?? "" } else { "" }
+        std.sync.Shared.with_mutex(asked) { mut a =>
+            a.push("${cmd.program} ${std.text.join(cmd.args, " ")}")
+            if !what.is_empty() { a.push(what.clone()) }
+        }
+        std.sys.Output { status: .Code(if signed_in { 0 } else { 1 }), stdout: "- Creating gist\n$url\n", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+priv fn unsealed(key: Vec<u8>, sealed: Vec<u8>) -> std.json.Value {
+    let out = std.bytes.Bytes.new()
+    if (try std.crypto.aes_gcm_open(key.view_of(), sealed.slice(0, 12).view_of(), "", sealed.slice(12, sealed.len()).view_of(), mut out)) is .Err(_) { return .Null }
+    std.json.Value.parse(std.text.from_utf8_lossy((std.compress.gzip.decompress(out.view_of(), 100000000) ?? []).view_of())) ?? .Null
+}
+
+/// Text that gzip cannot make much smaller.
+priv fn noise(count: u64) -> str needs { std.sys.Random } { std.enc.hex_str((std.sys.Random.bytes(count) ?? []).view_of()) }
+
+priv fn of_entries(lines: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for l in lines { out.push(std.json.Value.parse(l) ?? .Null) }
+    object([("entries", omp.core.list(out)), ("leafId", .Str("e2"))])
+}
+
+test "sealing gives up images first, then long texts, then old entries, and says when nothing helps" {
+    provide { std.sys.Host } {
+        let key = std.sys.Random.bytes(32)?
+        let small = of_entries([r#"{"id":"e1","text":"hello"}"#, r#"{"id":"e2"}"#])
+        let whole = seal_to_fit(key, small, SERVER_MAX)?
+        assert !whole.is_cut && unsealed(key, whole.bytes).encode() == small.encode()
+
+        let image = of_entries(["{\"content\":[{\"type\":\"text\",\"text\":\"see screenshot\"},{\"type\":\"image\",\"data\":\"${noise(8000)}\"}],\"url\":\"data:image/png;base64,${noise(4000)}\"}"])
+        let first = seal_to_fit(key, image, 4000)?
+        assert first.is_cut && first.bytes.len() <= 4000
+        assert unsealed(key, first.bytes).encode().contains(r#"[{"type":"text","text":"see screenshot"},{"type":"text","text":"[image omitted from share]"}],"url":"data:image/gif;base64,R0"#)
+
+        let long = of_entries([r#"{"id":"e1","text":"keep me"}"#, "{\"id\":\"e2\",\"text\":\"${noise(40000)}\"}"])
+        let second = unsealed(key, seal_to_fit(key, long, 4000)?.bytes)
+        assert omp.core.items_at(second, "entries").len() == 2 && omp.core.text_or(second, "leafId", "") == "e2"
+        assert second.encode().contains("keep me") && second.encode().contains("\\n…[truncated for share]")
+
+        let many: Vec<str> = []
+        for i in 0..41 { many.push("{\"id\":\"$i\",\"text\":\"${noise(200)}\"}") }
+        let third = omp.core.items_at(unsealed(key, seal_to_fit(key, of_entries(many), 4000)?.bytes), "entries")
+        assert third.len() == 10 && omp.core.text_or(third[9], "id", "") == "40"
+        match (try seal_to_fit(key, of_entries(many), 100)) {
+            .Ok(_) => { assert false },
+            .Err(e) => { assert e.message.starts_with("Session too large to share: ") && e.message.ends_with(" bytes sealed exceeds the 100 byte limit") },
+        }
+    }
+}
+
+test "secrets and what nobody can look into stay here" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("share")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let all = std.json.Value.parse(std.sys.Fs.read_text("packages/session/testdata/share.json")?)?
+        let file = std.path.join(t.path(), "s.jsonl")
+        write_private(file, omp.core.text_or(all, "file", ""))?
+        let l = open(file, "/", t.path())?
+        let info = AgentInfo { system: "be SECRET-VALUE-1", tools: [("t", "uses SECRET-VALUE-1")] }
+        let none = omp.config.new_veil([], "")
+        assert snapshot_of(l, info, mut none).encode() == omp.core.text_or(all, "plain", "")
+        let veil = omp.config.new_veil([omp.config.SecretEntry { pattern: false, content: "SECRET-VALUE-1", one_way: true, replacement: .Some("<gone>") }], "")
+        assert snapshot_of(l, info, mut veil).encode() == omp.core.text_or(all, "veiled", "")
+    }
+}
+
+test "the link holds the id of the server and the key that opens the upload" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("share")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let l = open("packages/session/testdata/family/s.jsonl", "/", t.path())?
+        let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move asked)
+        let veil = omp.config.new_veil([], "")
+        provide { http.Client.Stub(says(200, r#"{"id":"blobshareid01"}"#)), FakeGh(asked, true, "https://gist.example.test/0123456789abcdef0123") } {
+            let done = share_session(l, Sharing { server: " https://share.example.test/s// " }, mut veil)?
+            assert done.text().starts_with("Share URL: https://share.example.test/s/blobshareid01#") && !done.is_cut && done.gist_url is .None
+            let sent = http.ClientStubCtrl.requests()[0].clone()
+            assert sent.url == "https://share.example.test/s" && sent.method == .Post && sent.headers.get("Content-Type") == .Some("application/octet-stream")
+            let key = std.enc.base64_decode_vec(done.url.split("#")[1], .UrlNoPad)?
+            let body: Vec<u8> = match sent.body { .Bytes { data } => data.clone(), _ => [] }
+            assert unsealed(key, body).encode() == snapshot_of(l, AgentInfo {}, mut veil).encode()
+
+            let gist = share_session(l, Sharing { server: "https://share.example.test/s", gist: true }, mut veil)?
+            assert gist.url.starts_with("https://share.example.test/s/0123456789abcdef0123#") && gist.text().ends_with("\nGist: https://gist.example.test/0123456789abcdef0123")
+            let calls = std.sync.Shared.with_mutex(asked) { mut a => a.clone() }
+            assert calls.len() == 3 && calls[0] == "gh auth status" && calls[1].starts_with("gh gist create --public=false ") && calls[1].ends_with("/session.ompshare.txt")
+            assert unsealed(std.enc.base64_decode_vec(gist.url.split("#")[1], .UrlNoPad)?, std.enc.base64_decode_vec(calls[2], .Standard)?).encode() == unsealed(key, body).encode()
+            assert !(std.sys.Fs.exists(calls[1].split(" ")[4]) ?? true)
+        }
+        // Without a usable `gh` the server takes it.
+        for (signed_in, url) in [(false, "https://gist.example.test/0123456789abcdef0123"), (true, "https://gist.example.test/none")] {
+            provide { http.Client.Stub(says(200, r#"{"id":"blobshareid01"}"#)), FakeGh(asked, signed_in, url) } {
+                assert share_session(l, Sharing { gist: true }, mut veil)?.url.starts_with("$SHARE_SERVER/blobshareid01#")
+            }
+        }
+        for (status, reply, why) in [(413u16, " too big ", "HTTP 413 (too big)"), (500u16, "", "HTTP 500"), (200u16, r#"{"id":"short"}"#, "server returned no usable id"), (200u16, "x", "server returned no usable id")] {
+            provide { http.Client.Stub(says(status, reply)), std.sys.Process.Test } {
+                match (try share_session(l, Sharing { server: "https://share.example.test/s" }, mut veil)) {
+                    .Ok(_) => { assert false },
+                    .Err(e) => { assert e.message == "Share upload to https://share.example.test/s failed: $why" },
+                }
+            }
+        }
+    }
+}

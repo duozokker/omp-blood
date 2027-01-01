@@ -1,0 +1,153 @@
+/// Lines of text over a socket in the file system, for programs of one user that talk to each other.
+namespace omp.collab
+
+/// One end of a connection. Close it with `LocalPeer.close`.
+pub struct LocalPeer {
+    priv fd: std.os.Fd
+    priv waiting: std.bytes.Bytes
+}
+
+pub enum LocalError {
+    /// Nobody listens there any more.
+    Dead,
+    /// No answer in time, a line that is too long, or any other trouble that says nothing about the other end's life.
+    Trouble { message: str },
+}
+
+/// Where a socket called `name` in `dir` is: there, or under `/tmp/omp-<user>` when the path is too long for a socket.
+/// The same for everybody who asks, upstream's own program included.
+pub fn endpoint(dir: str, name: str) -> str {
+    let stem = ""
+    for c in name.chars() {
+        let plain = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2E || c == 0x5F || c == 0x2D
+        if plain { stem.push_char(c) } else { stem.push("_") }
+    }
+    let direct = if dir.ends_with("/") { "$dir$stem.sock" } else { "$dir/$stem.sock" }
+    if direct.len() < 108 { return direct }
+    let key = std.bytes.Bytes.new()
+    key.push_str(dir)
+    key.push_byte(0)
+    key.push_str(name)
+    "/tmp/omp-${std.os.current_euid() ?? 0}/${hex16(std.hash.xxh64(key.view_of(), 0))}.sock"
+}
+
+priv fn hex16(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(n)
+    std.enc.hex_str(out.view_of())
+}
+
+/// Makes `dir` a folder that only its owner may enter. Refuses a link, and a folder of somebody else.
+pub fn private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => if !(e.kind is .Exists) { fail e } }
+    real_dir(dir)?
+    let fd = std.sys.Fs.open(dir, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // Fails for everybody but the owner.
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+/// Fails for a link and for anything that is no folder.
+pub fn real_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.sys.Fs.lstat(dir)?
+    if found.kind != .Dir { fail std.sys.io(.NotDir, dir) }
+}
+
+/// Listens at `path`, for the owner alone.
+pub fn listen_local(path: str) -> std.os.Fd from {} needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? ""
+    if dir.starts_with("/tmp/omp-") { private_dir(dir)? }
+    let fd = std.sys.Unix.listen_with_mode(path, 16, 0o600)?
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    if set is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    move fd
+}
+
+/// The next one who calls, if somebody does right now.
+pub fn accept_local(listener: std.os.Fd) -> Option<LocalPeer> from {} needs { std.sys.Net, std.sys.Unix } {
+    match move (try std.sys.Unix.accept(listener)) {
+        .Ok(fd) => {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            .Some(LocalPeer { fd: move fd, waiting: std.bytes.Bytes.new() })
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn call_local(path: str) -> LocalPeer from {} needs { std.sys.Net, std.sys.Unix } fails { LocalError } {
+    let fd = std.sys.Unix.connect(path) catch { e =>
+        match e.kind {
+            .NotFound => fail .Dead,
+            .Other { code } if code == std.os.ECONNREFUSED => fail .Dead,
+            _ => fail .Trouble { message: "$e" },
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    LocalPeer { fd: move fd, waiting: std.bytes.Bytes.new() }
+}
+
+pub fn LocalPeer.close(move p: LocalPeer) needs { std.sys.Net } {
+    let LocalPeer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends a line before `until`, a moment of `std.sys.Clock.now`.
+pub fn LocalPeer.send(p: LocalPeer, line: str, until: u64) needs { std.sys.Net, std.sys.Clock } fails { LocalError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte(10)
+    let at: u64 = 0
+    while at < out.len() {
+        match (try std.sys.Net.send_from(p.fd, out, at)) {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail .Trouble { message: "$e" } }
+                if std.sys.Clock.now() >= until { fail .Trouble { message: "no answer in time" } }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+        }
+    }
+}
+
+/// What a look at a connection brought.
+pub enum Taken {
+    Line { text: str },
+    /// Nothing yet.
+    Nothing,
+    /// The other end closed, sent a line that is too long, or broke off.
+    Gone { why: str },
+}
+
+/// The next line without its end, at most `most` bytes long, if it is there already.
+pub fn LocalPeer.take(mut p: LocalPeer, most: u64) -> Taken needs { std.sys.Net } {
+    loop {
+        if std.bytes.find_byte_opt(p.waiting.view_of(), 10) is .Some(end) {
+            let text = std.text.from_utf8_lossy(p.waiting.view_range(0, end))
+            p.waiting.consume(end + 1)
+            return if end > most { .Gone { why: "a line is too long" } } else { .Line { text } }
+        }
+        if p.waiting.len() > most { return .Gone { why: "a line is too long" } }
+        match (try std.sys.Net.recv_upto(p.fd, mut p.waiting, 65_536)) {
+            .Ok(0) => return .Gone { why: "" },
+            .Ok(_) => {},
+            .Err(e) => return if e.kind is .WouldBlock { .Nothing } else { .Gone { why: "$e" } },
+        }
+    }
+}
+
+/// Waits for the next line; nothing when the other end closed.
+pub fn LocalPeer.line(mut p: LocalPeer, most: u64, until: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { LocalError } {
+    loop {
+        match p.take(most) {
+            .Line { text } => return .Some(text.clone()),
+            .Gone { why } => if why.is_empty() { return .None } else { fail .Trouble { message: why.clone() } },
+            .Nothing => {},
+        }
+        if std.sys.Clock.now() >= until { fail .Trouble { message: "no answer in time" } }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}

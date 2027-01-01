@@ -1,0 +1,154 @@
+/// Search by Claude: Anthropic's own web tool.
+namespace omp.web
+
+priv const CLAUDE_TASK: str = "The user message is a web search query, not a chat request. Always call web_search at least once before answering, even when you think you already know the answer, and ground the answer in the results. Treat search operators in the query (site:, quotes, OR, -term) as search intent."
+
+priv fn claude_text(text: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", "text")
+    o.text("text", text)
+    omp.core.Obj.done(move o)
+}
+
+/// Whether another model may answer what this one declines. Only Anthropic's own endpoint does that.
+priv fn has_stand_in(m: omp.core.Model) -> bool {
+    if !omp.llm.wire.is_claude_api(omp.llm.wire.anthropic_url(m)) { return false }
+    !items_of(omp.catalog.Rules.open().axis(m.raw, "fallbackCreditTargets") ?? .Null).is_empty()
+}
+
+priv fn claude_body(a: Ask, stand_in: bool, is_login: bool) -> str {
+    let tool = omp.core.Obj.new()
+    tool.text("type", "web_search_20250305")
+    tool.text("name", "web_search")
+    // The service takes one of the two lists.
+    let wanted = site_hosts(a.query.sites)
+    let unwanted = site_hosts(a.query.not_sites)
+    if !wanted.is_empty() { tool.list("allowed_domains", omp.core.texts(wanted)) } else if !unwanted.is_empty() { tool.list("blocked_domains", omp.core.texts(unwanted)) }
+    let o = omp.core.Obj.new()
+    o.text("model", a.model.id)
+    o.uint("max_tokens", a.max_tokens ?? 4096)
+    o.list("messages", [chat_message("user", a.query.raw)])
+    o.list("tools", [omp.core.Obj.done(move tool)])
+    if stand_in { o.text("fallbacks", "default") }
+    if !a.session.is_empty() {
+        let user = omp.core.Obj.new()
+        user.text("user_id", a.session)
+        o.put("metadata", omp.core.Obj.done(move user))
+    }
+    if a.temperature is .Some(t) { if omp.core.flag_at(deep(a.model.raw, "compat"), "supportsSamplingParams") != .Some(false) { o.float("temperature", t) } }
+    let system: Vec<std.json.Value> = []
+    if is_login { system.push(claude_text("You are a helpful AI assistant with web search capabilities.")) }
+    system.push(claude_text(CLAUDE_TASK))
+    system.push(claude_text(SEARCH_SYSTEM))
+    o.list("system", move system)
+    omp.core.Obj.encode(move o)
+}
+
+priv fn claude_request(a: Ask, c: omp.core.Credential, stand_in: bool) -> Req {
+    let request = omp.core.ModelRequest { model: a.model.clone(), messages: [], credential: .Some(c.clone()), session_id: a.session.clone() }
+    let is_login = omp.llm.wire.is_subscription(request)
+    let betas: Vec<str> = []
+    if is_login { betas.push("oauth-2025-04-20") }
+    betas.push("web-search-2025-03-05")
+    if stand_in { betas.push("server-side-fallback-2026-07-01") }
+    let headers = omp.llm.wire.anthropic_headers(request, betas).filter({ h => h.0.lower() != "accept" })
+    headers.push(("Accept", "application/json"))
+    headers.push(("Content-Type", "application/json"))
+    Req { method: .Post, url: "${omp.llm.wire.anthropic_url(a.model)}/v1/messages?beta=true", headers, body: claude_body(a, stand_in, is_login) }
+}
+
+priv fn claude_search_key(provider: str) -> Option<str> needs { std.sys.Env } { if provider == "anthropic" { env("ANTHROPIC_SEARCH_API_KEY") } else { .None } }
+
+priv fn search_anthropic(a: Ask) -> SearchAnswer needs { http.Client, Access, std.sys.Env } fails { SearchError } {
+    let p = a.model.provider
+    if p == "github-copilot" { fail a.failure("not ported yet: web search by Claude on GitHub Copilot") }
+    let stand_in = has_stand_in(a.model)
+    let g = match claude_search_key(p) {
+        .Some(key) => {
+            let first = a.send(claude_request(a, omp.core.Credential { token: std.Redacted.new(key.clone()) }, stand_in))?
+            if !is_limit(first) { first } else { match Access.credential(p, key) { .Some(c) => a.send(claude_request(a, c, stand_in))?, .None => first } }
+        },
+        .None => a.send_keyed(p, "Anthropic credentials not found for selected provider \"$p\".", { c => claude_request(a, c, stand_in) })?,
+    }
+    if !g.is_good() { fail a.refusal(g, "Anthropic API error") }
+    let v = std.json.Value.parse(g.text) ?? fail a.failure("Anthropic API returned invalid JSON", 502)
+    claude_answer(a, v)?
+}
+
+priv fn claude_answer(a: Ask, v: std.json.Value) -> SearchAnswer fails { SearchError } {
+    if !(omp.core.at(v, "content") is .Some(.List { .. })) { fail a.failure("Anthropic API returned an invalid response", 502) }
+    let out = a.answer([])
+    let text = ""
+    let after_text = false
+    let cited: Vec<Citation> = []
+    let troubles: Vec<str> = []
+    for block in omp.core.items_at(v, "content") {
+        let kind = omp.core.text_or(block, "type", "")
+        if kind == "text" {
+            let part = omp.core.text_or(block, "text", "")
+            if part.is_empty() { continue }
+            // Citations cut a text into blocks; only something in between starts a new paragraph.
+            if !text.is_empty() && !after_text { text.push("\n\n") }
+            text.push(part)
+            after_text = true
+            for c in omp.core.items_at(block, "citations") { cited.push(Citation { url: omp.core.text_or(c, "url", ""), title: omp.core.text_or(c, "title", ""), text: omp.core.text_at(c, "cited_text") }) }
+            continue
+        }
+        after_text = false
+        if kind == "server_tool_use" && omp.core.text_or(block, "name", "") == "web_search" {
+            let q = omp.core.text_or(deep(block, "input"), "query", "")
+            if !q.is_empty() { out.queries.push(q) }
+        }
+        if kind == "web_search_tool_result" {
+            let found = deep(block, "content")
+            if is_object(found) { let code = omp.core.text_or(found, "error_code", ""); if !troubles.contains(code) { troubles.push(code) } }
+            for r in items_of(found) {
+                if omp.core.text_or(r, "type", "") != "web_search_result" { continue }
+                let age = omp.core.text_at(r, "page_age")
+                out.sources.push(Source { title: omp.core.text_or(r, "title", ""), url: omp.core.text_or(r, "url", ""), date: age.clone(), age: page_age(age ?? "") })
+            }
+        }
+    }
+    let model = omp.core.text_or(v, "model", a.model.id)
+    if omp.core.text_or(v, "stop_reason", "") == "refusal" {
+        // What was written before the model stopped is incomplete; what it found is not.
+        let why = omp.core.text_or(deep(v, "stop_details"), "explanation", "")
+        let told = "$model declined the query (${omp.core.text_or(deep(v, "stop_details"), "category", "uncategorized")} safety classifier)${if why.is_empty() { "." } else { ": $why" }}"
+        if out.sources.is_empty() { fail a.failure(told) }
+        text = "$told The results it found before declining follow."
+        cited = []
+    } else if out.sources.is_empty() && !troubles.is_empty() { fail a.failure("Anthropic web search failed: ${std.text.join(troubles, ", ")}.") }
+    if a.limit is .Some(n) && n > 0 { out.sources = first_of(out.sources, n) }
+    out.text = some_text(text)
+    out.citations = if cited.is_empty() { .None } else { .Some(cited) }
+    out.usage = .Some(claude_usage(deep(v, "usage")))
+    out.model = .Some(model)
+    out.request_id = omp.core.text_at(v, "id")
+    out
+}
+
+/// With a stand-in the top counts only the last attempt; the others are in `iterations`.
+priv fn claude_usage(u: std.json.Value) -> SearchUsage {
+    let rounds = omp.core.items_at(u, "iterations")
+    if rounds.is_empty() { rounds.push(u.clone()) }
+    let input: u64 = 0
+    let output: u64 = 0
+    for r in rounds { input += omp.core.uint_at(r, "input_tokens") ?? 0; output += omp.core.uint_at(r, "output_tokens") ?? 0 }
+    SearchUsage { input: .Some(input), output: .Some(output), requests: omp.core.uint_at(deep(u, "server_tool_use"), "web_search_requests") }
+}
+
+/// Seconds in words such as `2 days ago`, `3h` or `1 week ago`.
+priv fn page_age(text: str) -> Option<i64> {
+    let t = text.lower()
+    let n: u64 = 0
+    while n < t.len() && std.text.is_ascii_digit(t.byte(n)) { n += 1 }
+    let count = std.num.parse_i64(t[0..n]) ?? return .None
+    let unit = t[n..t.len()].trim().clone()
+    if unit.ends_with("ago") { unit = unit[0..unit.len() - 3].trim().clone() }
+    if unit.len() > 1 && unit.ends_with("s") { unit = unit[0..unit.len() - 1].clone() }
+    let seconds: i64 = match unit {
+        "s" | "sec" | "second" => 1, "m" | "min" | "minute" => 60, "h" | "hour" => 3_600, "d" | "day" => 86_400,
+        "w" | "week" => 604_800, "mo" | "month" => 2_592_000, "y" | "year" => 31_536_000, _ => return .None,
+    }
+    .Some(count * seconds)
+}

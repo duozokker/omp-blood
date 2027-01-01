@@ -1,0 +1,470 @@
+/// Installing, linking and removing plugins in `~/.omp/plugins`. Packages are fetched by the user's `bun`, which writes the
+/// `package.json`, `bun.lock` and `node_modules` there.
+namespace omp.ext
+
+/// What a program said.
+pub struct ToolRun { pub code: i32, pub out: str, pub err: str }
+
+/// Runs `bun` in a folder and waits for its end.
+pub fn run_bun(args: Vec<str>, cwd: str) -> ToolRun needs { std.sys.Process } fails { PluginFault } {
+    let cmd = std.sys.command("bun")
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    match (try std.sys.run_bytes(cmd, 0)) {
+        .Ok(done) => ToolRun {
+            code: match done.status { .Code { code } => code.to_i32(), _ => -1 }
+            out: std.text.from_utf8_lossy(done.stdout.view_of()), err: std.text.from_utf8_lossy(done.stderr.view_of())
+        },
+        .Err(e) if e.kind is .NotFound => fail PluginFault { message: "installing packages needs bun, which is not installed" },
+        .Err(e) => fail io_fault(e),
+    }
+}
+
+priv fn bun_ok(args: Vec<str>, cwd: str, what: str) needs { std.sys.Process } fails { PluginFault } {
+    let ran = run_bun(args, cwd)?
+    if ran.code != 0 { fail PluginFault { message: "$what failed: ${ran.err}" } }
+}
+
+priv fn modules_dir(root: str) -> str { std.path.join(root, "node_modules") }
+priv fn module_of(root: str, name: str) -> str { std.path.join(modules_dir(root), name) }
+
+/// The `dependencies` in the `package.json` of a folder.
+priv fn deps_of(dir: str) -> std.json.Value needs { std.sys.Fs } fails { PluginFault } { object_at(json_in(std.path.join(dir, "package.json"))?, "dependencies") }
+
+priv fn names_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    omp.core.each_field(v) { k, _ => out.push(k.clone()) }
+    out
+}
+
+priv fn ensure_package_json(root: str) needs { std.sys.Fs } fails { PluginFault } {
+    let path = std.path.join(root, "package.json")
+    if !(json_in(path)? is .Null) { return }
+    let o = omp.core.Obj.new()
+    o.text("name", "omp-plugins")
+    o.flag("private", true)
+    o.put("dependencies", omp.core.Obj.done(omp.core.Obj.new()))
+    write_json(path, omp.core.Obj.done(move o))?
+}
+
+/// Takes names out of the dependencies, before bun adds one of them anew. Writing the file again also drops doubled keys.
+priv fn drop_deps(root: str, names: Vec<str>) needs { std.sys.Fs } fails { PluginFault } {
+    let path = std.path.join(root, "package.json")
+    let pkg = json_in(path)?
+    let deps = object_at(pkg, "dependencies")
+    for n in names { deps = without_field(deps, n) }
+    write_json(path, with_field(pkg, "dependencies", deps))?
+}
+
+priv fn git_package(source: GitSource, deps: std.json.Value) -> Option<str> {
+    for name in names_of(deps) {
+        if git_source(omp.core.text_or(deps, name, "")) is .Some(s) { if s.host == source.host && s.path == source.path { return .Some(name.clone()) } }
+    }
+    .None
+}
+
+/// What bun gets for a git source. It knows GitHub by itself; for other hosts `git+` keeps it from taking the address for an archive.
+priv fn bun_spec(typed: str, s: GitSource) -> str {
+    let whole = match s.ref_name { .Some(r) if !s.repo.contains("#") => "${s.repo}#$r", _ => s.repo.clone() }
+    let low = std.text.ascii_lower_str(typed)
+    if s.host == "github.com" { return if low.starts_with("git:") && !low.starts_with("git://") { whole } else { typed.clone() } }
+    if ["https://", "http://", "ssh://"].any({ p => std.text.ascii_lower_str(whole).starts_with(p) }) { "git+$whole" } else { whole }
+}
+
+// ── What is installed ────────────────────────────────────────────────────────
+
+/// The plugin in a folder as the lock file and the project's overrides have it, switched on or off. `.None` without a `package.json`.
+pub fn plugin_at(name: str, path: str, lock: Lock, over: std.json.Value) -> Option<Plugin> needs { std.sys.Fs } fails { PluginFault } {
+    let pkg = json_in(std.path.join(path, "package.json"))?
+    if pkg is .Null { return .None }
+    let own = omp.core.text_or(pkg, "name", "")
+    let called = if own.is_empty() { name.clone() } else { own }
+    let version = omp.core.text_or(pkg, "version", "")
+    let state = lock.state(called) ?? State { version: version.clone() }
+    .Some(Plugin {
+        name: called.clone(), version: version.clone(), path: path.clone(), level: .User, manifest: full_manifest(pkg)
+        features: match list_at(object_at(over, "features"), called) { .Some(f) => .Some(f.clone()), .None => state.features.clone() }
+        is_enabled: state.is_enabled && !strings(over, "disabled").contains(called)
+    })
+}
+
+/// The manifest with the version of the package in it.
+priv fn full_manifest(pkg: std.json.Value) -> std.json.Value {
+    let m = manifest_of(pkg)
+    with_field(if m is .Null { omp.core.Obj.done(omp.core.Obj.new()) } else { m }, "version", .Str(omp.core.text_or(pkg, "version", "")))
+}
+
+pub fn Plugin.to_json(x: Plugin) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("name", x.name)
+    o.text("version", x.version)
+    o.text("path", x.path)
+    o.put("manifest", x.manifest.clone())
+    o.put("enabledFeatures", features_json(x.features))
+    o.flag("enabled", x.is_enabled)
+    omp.core.Obj.done(move o)
+}
+
+/// The names in `package.json` and in the lock file.
+priv fn installed_names(deps: std.json.Value, lock: Lock) -> Vec<str> {
+    let out = names_of(deps)
+    for n in names_of(lock.plugins) { if !out.contains(n) { out.push(n.clone()) } }
+    out
+}
+
+/// Every installed or linked package of the user, also those switched off. Plugins of marketplaces are not among them.
+pub fn installed_plugins(p: omp.prompt.Place) -> Vec<Plugin> needs { std.sys.Fs, std.sys.Env } fails { PluginFault } {
+    let root = plugins_dir()
+    let deps = deps_of(root)?
+    let lock = Lock.read(root)
+    let ignored: Vec<str> = []
+    let over = overrides(p, mut ignored)
+    let targets = market_links(root)
+    let out: Vec<Plugin> = []
+    for name in installed_names(deps, lock) {
+        let path = module_of(root, name)
+        if is_market_link(name, deps, targets, path) { continue }
+        if plugin_at(name, path, lock, over)? is .Some(x) { out.push(x.clone()) }
+    }
+    out
+}
+
+/// The package a name stands for where `omp` runs: the project's copy when it is switched on, else the user's.
+pub fn plugin_named(name: str, p: omp.prompt.Place) -> Option<Plugin> needs { std.sys.Fs, std.sys.Env } fails { PluginFault } {
+    let ignored: Vec<str> = []
+    let over = overrides(p, mut ignored)
+    let root = plugins_dir()
+    let own: Option<Plugin> = .None
+    if project_plugins_dir(p) is .Some(dir) { if omp.prompt.real_path(dir) != omp.prompt.real_path(root) { own = plugin_in(dir, name, over)? } }
+    if own is .Some(x) { if x.is_enabled { return own } }
+    match plugin_in(root, name, over)? { .Some(x) => .Some(x.clone()), .None => own }
+}
+
+priv fn plugin_in(root: str, name: str, over: std.json.Value) -> Option<Plugin> needs { std.sys.Fs } fails { PluginFault } {
+    let lock = Lock.read(root)
+    if !installed_names(deps_of(root)?, lock).contains(name) { return .None }
+    plugin_at(name, module_of(root, name), lock, over)?
+}
+
+// ── Changing it ──────────────────────────────────────────────────────────────
+
+/// How things were before an install, to go back to when it fails.
+priv struct Before { package: str, bun_lock: Option<str>, module: Module }
+priv enum Module {
+    Missing
+    Linked { target: str }
+    Copied { dir: str }
+}
+
+priv fn bun_lock_of(root: str) -> Option<str> needs { std.sys.Fs } { omp.prompt.read_file(std.path.join(root, "bun.lock")) }
+
+priv fn keep_module(root: str, name: Option<str>) -> Module needs { std.sys.Fs, std.sys.Env } fails { PluginFault } {
+    let path = module_of(root, name ?? return .Missing)
+    let st = (try std.sys.Fs.lstat(path)).ok() ?? return .Missing
+    if st.kind == .Symlink {
+        let at = (try std.sys.Fs.read_link(path)).ok() ?? return .Missing
+        return .Linked { target: if at.starts_with("/") { at } else { std.path.normalize(std.path.join(std.path.parent(path) ?? "/", at)) } }
+    }
+    let dir = new_temp_folder("omp-plugin-backup-")?
+    copy_folder(path, std.path.join(dir, "package"))?
+    .Copied { dir }
+}
+
+priv fn drop_backup(b: Before) needs { std.sys.Fs } { if b.module is .Copied { dir } { let _ = try clear(dir) } }
+
+priv fn go_back(b: Before, root: str, name: Option<str>) needs { std.sys.Fs } fails { PluginFault } {
+    write_text(std.path.join(root, "package.json"), b.package)?
+    let lock = std.path.join(root, "bun.lock")
+    match b.bun_lock { .Some(text) => write_text(lock, text)?, .None => clear(lock)? }
+    let path = module_of(root, name ?? return)
+    clear(path)?
+    match b.module {
+        .Missing => {},
+        .Linked { target } => link_folder(target, path)?,
+        .Copied { dir } => copy_folder(std.path.join(dir, "package"), path)?,
+    }
+}
+
+/// How to install.
+pub struct InstallOptions {
+    pub force: bool = false
+    /// Goes on with this state instead of what a first install gives: for an upgrade.
+    pub keep: Option<State> = .None
+}
+
+/// Refuses a spec that is neither a package nor a git repository.
+pub fn check_spec(spec: str) fails { PluginFault } {
+    let (name, _) = split_features(spec)
+    if git_source(name) is .Some(_) { check_git_spec(name)? } else { check_package_name(name)? }
+}
+
+/// Installs a package from npm or git with the features in brackets behind it. Everything is as before when it fails, also when
+/// an extension of the plugin does not load.
+pub fn install(spec: str, p: omp.prompt.Place, options: InstallOptions = InstallOptions {}) -> Plugin
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { PluginFault }
+{
+    check_spec(spec)?
+    let (name, features) = split_features(spec)
+    let source = git_source(name)
+    let root = plugins_dir()
+    ensure_package_json(root)?
+    let deps = deps_of(root)?
+    let known: Option<str> = match source { .Some(s) => git_package(s, deps), .None => .Some(package_name(name)) }
+    let before = Before { package: omp.prompt.read_file(std.path.join(root, "package.json")) ?? "", bun_lock: bun_lock_of(root), module: keep_module(root, known)? }
+    let actual: Option<str> = .None
+    let done = try put_package(root, name, source, known, deps, features, options, p, mut actual)
+    let outcome: Result<Plugin, PluginFault> = match done {
+        .Ok(x) => .Ok(x),
+        .Err(f) => match (try go_back(before, root, if actual is .Some(_) { actual } else { known })) {
+            .Ok(_) => .Err(f),
+            .Err(g) => .Err(PluginFault { message: "${f.message}\nRollback failed: ${g.message}" }),
+        },
+    }
+    drop_backup(before)
+    outcome?
+}
+
+priv fn put_package(root: str, name: str, source: Option<GitSource>, known: Option<str>, deps: std.json.Value, features: Features, options: InstallOptions, p: omp.prompt.Place, mut actual: Option<str>) -> Plugin
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { PluginFault }
+{
+    let stale: Vec<str> = []
+    for n in names_of(deps) {
+        let is_same = match source {
+            // bun takes another ref of the same repository for a dependency on itself.
+            .Some(s) => known == .Some(n.clone()) && !(git_source(omp.core.text_or(deps, n, "")) is .Some(old) && old.ref_name == s.ref_name),
+            .None => package_name(n) == package_name(name),
+        }
+        if is_same { stale.push(n.clone()) }
+    }
+    if !stale.is_empty() { drop_deps(root, stale)? }
+    let args: Vec<str> = ["install"]
+    // bun's own copy of the registry may not know the newest version yet.
+    if source is .None { args.push("--no-cache") }
+    if options.force { args.push("--force") }
+    args.push(match source { .Some(s) => bun_spec(name, s), .None => name.clone() })
+    bun_ok(args, root, "bun install")?
+    if source is .Some(s) {
+        let now = deps_of(root)?
+        actual = names_of(now).find({ n => omp.core.at(deps, n) is .None })
+        if actual is .None { actual = git_package(s, now) }
+        if actual is .None { fail PluginFault { message: "Installed $name but could not determine package name from plugins/package.json" } }
+        if known is .Some(_) {
+            refresh_bun_cache(s, root)?
+            bun_ok(["update", (actual ?? "").clone()], root, "bun update ${actual ?? ""}")?
+        }
+    } else { actual = .Some(package_name(name)) }
+
+    let path = module_of(root, actual ?? "")
+    let pkg = json_in(std.path.join(path, "package.json"))?
+    if pkg is .Null { fail PluginFault { message: "Package installed but package.json not found at ${std.path.join(path, "package.json")}" } }
+    let called = omp.core.text_or(pkg, "name", "")
+    let manifest = full_manifest(pkg)
+    let state = State { version: omp.core.text_or(pkg, "version", ""), features: chosen(features, manifest, actual ?? "")? }
+    if options.keep is .Some(old) {
+        state.is_enabled = old.is_enabled
+        state.features = match old.features {
+            .Some(list) if omp.core.at(manifest, "features") is .Some(_) => {
+                let offered = keys_at(manifest, "features")
+                .Some(list.filter({ f => offered.contains(f) }))
+            },
+            other => other.clone(),
+        }
+    }
+    let x = Plugin { name: called.clone(), version: state.version.clone(), path, level: .User, manifest, features: state.features.clone(), is_enabled: state.is_enabled }
+    let broken = extension_failures(x, p, true)
+    if !broken.is_empty() {
+        let lines: Vec<str> = []
+        for (_, message) in broken { lines.push(message.clone()) }
+        fail PluginFault { message: "Plugin $called extension validation failed:\n${std.text.join(lines, "\n")}" }
+    }
+    let lock = Lock.read(root)
+    lock.set(called, state)
+    lock.save()?
+    x
+}
+
+priv fn chosen(features: Features, manifest: std.json.Value, name: str) -> Option<Vec<str>> fails { PluginFault } {
+    let has_any = omp.core.at(manifest, "features") is .Some(_)
+    match features {
+        .Default => .None,
+        .All => if has_any { .Some(keys_at(manifest, "features")) } else { .None },
+        .Named(list) => {
+            if has_any { check_features(list, manifest, name)? }
+            .Some(list.clone())
+        },
+    }
+}
+
+priv fn check_features(list: Vec<str>, manifest: std.json.Value, name: str) fails { PluginFault } {
+    let offered = keys_at(manifest, "features")
+    for f in list { if !offered.contains(f) { fail PluginFault { message: "Unknown feature \"$f\" in $name. Available: ${std.text.join(offered, ", ")}" } } }
+}
+
+/// Lets bun's own clones of a repository catch up, for `bun update` looks no further.
+priv fn refresh_bun_cache(s: GitSource, root: str) needs { std.sys.Fs, std.sys.Process } fails { PluginFault } {
+    let asked = run_bun(["pm", "cache"], root)?
+    if asked.code != 0 { fail PluginFault { message: "bun pm cache failed: ${asked.err}" } }
+    let dir = asked.out.trim().clone()
+    if dir.is_empty() { fail fault("bun pm cache returned an empty cache path") }
+    let wanted = plain_address(s.repo)
+    for name in omp.prompt.names_in(dir) {
+        let clone = std.path.join(dir, name)
+        if !name.ends_with(".git") || !omp.prompt.is_dir(clone) { continue }
+        let origin = (try omp.git.git(clone, ["config", "--get", "remote.origin.url"])).ok() ?? continue
+        if origin.code != 0 || plain_address(origin.text().trim()) != wanted { continue }
+        match (try omp.git.git_ok(clone, ["fetch", "--force", "--prune", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], omp.git.How { seconds: omp.git.NETWORK_SECONDS })) {
+            .Ok(_) => {},
+            .Err(t) => fail PluginFault { message: "Failed to refresh Bun's git cache for ${s.host}/${s.path}: ${t.message()}" },
+        }
+    }
+}
+
+/// An address for comparing: no `git+`, no ref, no name and password, no `.git`.
+priv fn plain_address(given: str) -> str {
+    let whole = if std.text.ascii_lower_str(given).starts_with("git+") { given[4..given.len()].clone() } else { given.clone() }
+    let text = before(whole, "#")
+    if !text.contains("://") {
+        let cut = (try text.split_once(":")).ok() ?? return trimmed_repo(text)
+        let host = match (try cut.before.rfind("@")) { .Ok(at) => cut.before[at + 1..cut.before.len()].clone(), .Err(_) => cut.before.clone() }
+        return "ssh://${std.text.ascii_lower_str(host)}/${trimmed_repo(cut.after)}"
+    }
+    let u = (try std.url.parse(text)).ok() ?? return trimmed_repo(text)
+    let port = match u.port { .Some(n) => ":$n", .None => "" }
+    "${u.scheme}://${std.text.ascii_lower_str(u.host)}$port/${trimmed_repo(u.path)}"
+}
+
+priv fn trimmed_repo(path: str) -> str {
+    let s = without_slashes(path)
+    while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    if std.text.ascii_lower_str(s).ends_with(".git") { s[0..s.len() - 4].clone() } else { s }
+}
+
+/// The extensions a plugin declares that are missing or, with `is_loading`, do not start in a host of their own: (entry, message).
+/// Loading runs code of the plugin.
+pub fn extension_failures(x: Plugin, p: omp.prompt.Place, is_loading: bool) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out: Vec<(str, str)> = []
+    let files: Vec<str> = []
+    let named: Vec<str> = []
+    for e in entries(x, "extensions") {
+        match e.path {
+            .None => out.push((e.named.clone(), "Extension entry \"${e.named}\" not found")),
+            .Some(path) => if !files.contains(path) { files.push(path.clone()); named.push(e.named.clone()) },
+        }
+    }
+    if !is_loading || files.is_empty() { return out }
+    let facts = omp.core.Obj.new()
+    facts.text("cwd", p.cwd)
+    facts.text("mode", "print")
+    facts.flag("hasUI", false)
+    provide {
+        Host.Live(HostOptions { cache: host_cache(), cwd: p.cwd.clone() }), App.None, omp.core.Front.Silent, omp.core.Session.None, omp.core.Settings.None
+    } {
+        for e in load(Load { extensions: files.clone() }, omp.core.Obj.done(move facts)) {
+            out.push((match files.find_index({ f => f == e.path }) { .Some(i) => named[i].clone(), .None => e.path.clone() }, "${e.path}: ${e.message}"))
+        }
+    }
+    out
+}
+
+/// Where the host's own files are laid out.
+pub fn host_cache() -> str needs { std.sys.Env } { std.path.join(omp.core.config_root(), "cache/extension-host") }
+
+/// What an upgrade did.
+pub struct Upgrade {
+    pub from: Option<str>
+    pub plugin: Plugin
+    /// Also true for a new commit under the same version.
+    pub is_changed: bool
+}
+
+/// Refuses the upgrade of a plugin that is not installed or comes from a folder.
+pub fn check_upgrade(name: str) needs { std.sys.Fs, std.sys.Env } fails { PluginFault } { let _ = upgrade_source(name)? }
+
+priv fn upgrade_source(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { PluginFault } {
+    check_package_name(name)?
+    let root = plugins_dir()
+    let recorded = omp.core.text_at(deps_of(root)?, name)
+    let .Some(at) = recorded else {
+        if Lock.read(root).state(name) is .Some(_) { fail PluginFault { message: "$name is linked from a local path; there is nothing to upgrade" } }
+        fail PluginFault { message: "$name is not installed" }
+    }
+    let low = std.text.ascii_lower_str(at)
+    if ["file:", "link:", "workspace:", "portal:"].any({ s => low.starts_with(s) }) { fail PluginFault { message: "$name is installed from a local path ($at); there is nothing to upgrade" } }
+    at.clone()
+}
+
+/// Installs a package again from where it came from. Its state and features stay.
+pub fn upgrade(name: str, p: omp.prompt.Place) -> Upgrade needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { PluginFault } {
+    let recorded = upgrade_source(name)?
+    let root = plugins_dir()
+    let old = Lock.read(root).state(name)
+    let from: Option<str> = match omp.core.text_at(json_in(std.path.join(module_of(root, name), "package.json"))?, "version") {
+        .Some(v) => .Some(v.clone()),
+        .None => match old { .Some(s) => .Some(s.version.clone()), .None => .None },
+    }
+    let revision = resolution_of(root, name)
+    let plugin = install(if git_source(recorded) is .Some(_) { recorded } else { name.clone() }, p, InstallOptions { keep: old })?
+    let is_changed = from != .Some(plugin.version.clone()) || revision != resolution_of(root, name)
+    Upgrade { from, plugin, is_changed }
+}
+
+/// What `bun.lock` pins a package to, e.g. `x@github:u/x#1f3a`.
+priv fn resolution_of(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let v = (try omp.util.parse_jsonc(bun_lock_of(root) ?? return .None)).ok() ?? return .None
+    let row = omp.core.items_at(object_at(v, "packages"), name)
+    if row.is_empty() { .None } else { row[0].as_str().map({ move s => s.clone() }) }
+}
+
+/// Removes an installed or linked package with its state and settings.
+pub fn uninstall(name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PluginFault } {
+    check_package_name(name)?
+    let root = plugins_dir()
+    ensure_package_json(root)?
+    // Without the package among the dependencies there is nothing for bun to do, so a link can go without it.
+    if omp.core.at(deps_of(root)?, name) is .Some(_) { if run_bun(["uninstall", name.clone()], root)?.code != 0 { fail PluginFault { message: "npm uninstall failed for $name" } } }
+    clear(module_of(root, name))?
+    let lock = Lock.read(root)
+    lock.forget(name)
+    lock.save()?
+}
+
+/// Links a folder, so that changes in it count at the next start.
+pub fn link(path: str, p: omp.prompt.Place) -> Plugin needs { std.sys.Fs, std.sys.Env } fails { PluginFault } {
+    let dir = std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(p.cwd, path) })
+    let pkg = json_in(std.path.join(dir, "package.json"))?
+    if pkg is .Null { fail PluginFault { message: "package.json not found at $dir" } }
+    let name = omp.core.text_or(pkg, "name", "")
+    if name.is_empty() { fail fault("package.json must have a name field") }
+    check_package_name(name)?
+    let root = plugins_dir()
+    link_folder(dir, module_of(root, name))?
+    let version = omp.core.text_or(pkg, "version", "")
+    let lock = Lock.read(root)
+    lock.set(name, State { version: version.clone() })
+    lock.save()?
+    Plugin { name, version, path: dir, level: .User, manifest: full_manifest(pkg) }
+}
+
+/// Switches a package of the user on or off.
+pub fn set_enabled(name: str, is_enabled: bool) needs { std.sys.Fs, std.sys.Env } fails { PluginFault } {
+    let (lock, state) = known_state(name)?
+    state.is_enabled = is_enabled
+    lock.set(name, state)
+    lock.save()?
+}
+
+priv fn known_state(name: str) -> (Lock, State) needs { std.sys.Fs, std.sys.Env } fails { PluginFault } {
+    let lock = Lock.read(plugins_dir())
+    match lock.state(name) { .Some(s) => (lock, s.clone()), .None => fail PluginFault { message: "Plugin $name not found in runtime config" } }
+}
+
+/// The features switched on for a package, `.None` for its defaults.
+pub fn features_of(name: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env } { match Lock.read(plugins_dir()).state(name) { .Some(s) => s.features.clone(), .None => .None } }
+
+pub fn set_features(name: str, features: Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { PluginFault } {
+    let (lock, state) = known_state(name)?
+    if plugin_at(name, module_of(plugins_dir(), name), lock, .Null)? is .Some(x) { if omp.core.at(x.manifest, "features") is .Some(_) { check_features(features, x.manifest, name)? } }
+    state.features = .Some(features.clone())
+    lock.set(name, state)
+    lock.save()?
+}
