@@ -167,7 +167,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-105 (P1) The viewport is clipped to the screen height from the top; the hardware cursor follows the frame's cursor row/column, clamped to the width, and is hidden when the frame has none. packages/tui/src/driver/output/writer.ts:784
 - [x] TUI-106 (P1) On start the frame begins at the current cursor row (after a newline if the column is not 0), so the shell's output above is kept. packages/tui/src/driver/output/writer.ts:414
 - [x] TUI-107 (P1) On stop the last pending frame is flushed, the alternate screen left, the cursor moved below the last content line, autowrap and cursor restored. packages/tui/src/driver/output/writer.ts:631
-- [ ] TUI-108 (P1) Display reset (`alt+l`) clears the screen and scrollback and replays the whole transcript. packages/tui/src/driver/output/writer.ts:517
+- [x] TUI-108 (P1) Display reset (`alt+l`) clears the screen and scrollback and replays the whole transcript. packages/tui/src/driver/output/writer.ts:517
 - [ ] TUI-109 (P2) Under tmux a synchronized update larger than 16 KiB renews the sync begin at line breaks. packages/tui/src/driver/output/writer.ts:1639
 - [ ] TUI-110 (P2) A replayed history larger than one screen and one budget (4–64 KiB, adapted to measured speed, 8 ms slices) is painted newest screen first, then older rows are streamed into scrollback in chunks between frames; an image is never split across chunks. packages/tui/src/driver/output/writer.ts:1077
 
@@ -326,7 +326,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-222 (P1) Built-in themes are `dark`, `light` and the 100 palettes of defaults.json (default slots `theme.dark`=`titanium`, `theme.light`=`light`); they are embedded and not validated at runtime. packages/tui/src/theme/loader.ts:1
 - [x] TUI-223 (P1) Color depth is truecolor, 256 or 16 from terminal capabilities (`COLORTERM`, `WT_SESSION`, `TERM`, probe replies); hex quantizes to 256, and at 16 to the nearest hue by OKLCH (chroma<0.04 = gray by lightness, L>=0.6 = bright). packages/tui/src/theme/color.ts:17
 - [x] TUI-224 (P1) The slot followed is dark or light by terminal appearance (OSC 11 / mode 2031 / `COLORFGBG`), switching live; choosing a theme sets the slot for the current appearance, preview is temporary and restored on cancel. packages/tui/src/theme/runtime.ts:1
-- [ ] TUI-225 (P1) Changing theme, symbol preset or appearance repaints everything on screen, including already rendered transcript blocks that are redrawn. packages/tui/src/theme/runtime.ts:1
+- [x] TUI-225 (P1) Changing theme, symbol preset or appearance repaints everything on screen, including already rendered transcript blocks that are redrawn. packages/tui/src/theme/runtime.ts:1
 - [ ] TUI-226 (P2) Custom themes are `<agentDir>/themes/<name>.json` (`~/.omp/agent/themes`, `PI_CODING_AGENT_DIR`, profile dirs); built-ins win name collisions; the list is the sorted union; names with `/` or `\` give `Theme not found: <name>`. packages/tui/src/theme/loader.ts:1
 - [ ] TUI-227 (P2) Theme errors: `Theme not found: <name>`, `Failed to parse theme <name>: <error>`, schema errors with all missing color tokens grouped; a configured theme that fails to load falls back to `dark` with a UI warning naming it. packages/tui/src/theme/schema.ts:1
 - [ ] TUI-228 (P2) Colors are `#rrggbb`, 256-color index, `vars` reference (recursive; `Circular variable reference detected: a -> b`, `Variable reference not found: x`) or `""` = terminal default. packages/tui/src/theme/theme.ts:1
@@ -354,7 +354,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Welcome banner
 
-- [ ] TUI-244 (P1) Startup shows the `omp` logo (5-row block art with a pink→violet→cyan gradient; 7-step 256 ramp at lower depth), wordmark, `v<version>` and one tip line. packages/coding-agent/src/ui/welcome/logo.ts:1
+- [x] TUI-244 (P1) Startup shows the `omp` logo (5-row block art with a pink→violet→cyan gradient; 7-step 256 ramp at lower depth), wordmark, `v<version>` and one tip line. packages/coding-agent/src/ui/welcome/logo.ts:1
 - [ ] TUI-245 (P2) First-run intro animates the logo for 3000 ms (2.5 gradient sweeps, 3 shine passes, cubic ease-out); it is skipped on native surfaces and when the start suppresses it. packages/coding-agent/src/ui/welcome/logo.ts:91
 - [ ] TUI-246 (P2) One random tip from tips.txt; `[NEW]` tips weigh 4× and show a shimmering `New`; `[NO-TERN]` prefix is stripped outside Tern; with the unicode preset 10% of starts show `Please use nerdfont 😭.`. packages/coding-agent/src/ui/welcome/tips.ts:1
 - [ ] TUI-247 (P2) Tip placeholders `{key:…}`, `{keys:a,b}`, `{tap:left}`, `{action:…}` render as key labels and `[text](url)` as hyperlinks. packages/coding-agent/src/ui/welcome/tips.ts:65
@@ -362,7 +362,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Status line: segments
 
-- [ ] TUI-249 (P1) `statusLine.preset` `default` = left pi, vim, model, mode, collab, stream, path, git, pr, context_pct, cost; right session_name; separator powerline-thin. packages/coding-agent/src/modes/view-model/status-line/presets.ts:1
+- [x] TUI-249 (P1) `statusLine.preset` `default` = left pi, vim, model, mode, collab, stream, path, git, pr, context_pct, cost; right session_name; separator powerline-thin. packages/coding-agent/src/modes/view-model/status-line/presets.ts:1
 - [ ] TUI-250 (P1) `model` segment: model name without leading `Claude `, `no-model` when none, optional `id`/`full` display, provider prefix and maxLength, then thinking level (` · high`, `auto`, `off`; compact mode leads with the level glyph), advisor glyph by status, fast/ultrafast mark and slow-mode label. packages/coding-agent/src/ui/status/segments.ts:225
 - [ ] TUI-251 (P1) `path` segment: cwd with scratch roots (tmp, ~/tmp, /var/tmp) and ~/Projects, ~/repos, /work prefixes stripped, home shortened, cut from the start with `…` at maxLength 40; worktrees show `project/worktree`; `↳ <repo>` for an active nested repo; it is a file hyperlink. packages/coding-agent/src/ui/status/segments.ts:407
 - [ ] TUI-252 (P1) `git` segment: branch, `*unstaged`, `+staged`, `?untracked` (dirty colour), each switchable; `pr` shows `#N` as a link; hidden outside a repo. packages/coding-agent/src/ui/status/segments.ts:444
@@ -394,7 +394,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-272 (P1) Working row: spinner or shimmering label (tool intent or `Working…`), `(<interrupt key> to cancel)` on retry/compaction, idle tok/s trailer docked right; at most one status row. packages/coding-agent/src/ui/dock/working.tsx:115
 - [ ] TUI-273 (P1) Retry row: `Retrying (2/5) in 3s · <reason>` with countdown; when waiting on a quota reset the reason adds `resets in …`; idle after a failure shows `<f5> to retry`. packages/coding-agent/src/ui/dock/working.tsx:100
 - [ ] TUI-274 (P1) Todo HUD: `TODO` header, stages with `name · done/total`, checkbox rows (completed struck green, abandoned struck red, in progress accent, `⁺n` notes), windowed to 5 active tasks and 4 following stages with `n more stages`; collapses to one line `TODO 3/7 · <task>` on short terminals (18 rows). packages/coding-agent/src/ui/dock/todo.tsx:33
-- [ ] TUI-275 (P1) Queued messages show as `Steering · n` and `After yield · n` groups, numbered one-line previews, with `<alt+up> to edit`. packages/coding-agent/src/ui/styles/dock/queue.ts:1
+- [x] TUI-275 (P1) Queued messages show as `Steering · n` and `After yield · n` groups, numbered one-line previews, with `<alt+up> to edit`. packages/coding-agent/src/ui/styles/dock/queue.ts:1
 - [ ] TUI-276 (P2) Job lines: up to 2 running/queued jobs with mark, name, `▸ last output` (at least 8 cells) and elapsed time right; `+n more`; tree joiners under the working row; click opens `/jobs`. packages/coding-agent/src/ui/dock/jobs.tsx:41
 - [ ] TUI-277 (P2) Subagents HUD: `Subagents · n running` with hub key, tree of up to 3 (`… n more — expand`/`… show less`), each `● model id [type]: description`, elapsed after 5 s and the current tool call. packages/coding-agent/src/ui/dock/subagents.tsx:78
 - [ ] TUI-278 (P2) Progress rows (above the working row): right-aligned label, 18-cell bar and `12/40 · $0.031 · 2 failed` or byte counts; downloads appear after 150 ms and stay 1.5 s when done, 10 s when failed. packages/coding-agent/src/ui/dock/progress.tsx:31
@@ -435,7 +435,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-302 (P1) Widget keys default: up, down, pageUp, pageDown, enter (confirm), escape (cancel); overrides come from the `tui.select.*`/`tui.editor.*` keybindings. packages/tui/src/term/keymap.ts:1
 - [x] TUI-303 (P1) Picker: rounded sheet with title, `> query` search row, `❯` pointer, label column 32 wide with muted detail, max 10 rows with scrollbar, preview, notes and key-hint row; up/down wrap, page by rows, home/end, Enter activates, action keys run; empty `No items` (`Loading…` while loading). packages/tui/src/term/painters/picker.ts:1
-- [ ] TUI-304 (P1) Settings window: fullscreen frame with page tabs (shrink to icons), sections, sidebar when wide, value column, hint block, footer; ↑/↓ rows, PgUp/PgDn sections, Enter/Space toggle/cycle/open, ←/→ pages, Esc closes editor then window; `No settings available`/`No matching settings`. packages/tui/src/term/painters/prefs.ts:1
+- [x] TUI-304 (P1) Settings window: fullscreen frame with page tabs (shrink to icons), sections, sidebar when wide, value column, hint block, footer; ↑/↓ rows, PgUp/PgDn sections, Enter/Space toggle/cycle/open, ←/→ pages, Esc closes editor then window; `No settings available`/`No matching settings`. packages/tui/src/term/painters/prefs.ts:1
 - [x] TUI-305 (P2) Picker mouse: press selects (again activates), wheel moves selection, motion hovers. packages/tui/src/term/widgets/picker.ts:1
 - [x] TUI-306 (P2) Menu: Enter/Space/↓ open, ↑/↓ move over choosable rows, Enter/Space choose (toggling check/radio), Esc closes; rows with headers, separators, shortcuts, muted detail, disabled dim. packages/tui/src/term/widgets/menu.ts:1
 - [ ] TUI-307 (P2) Settings option menus show 10 rows (multi-select 12; Space/Enter toggle, ←/→ and 1–9 reorder ordered lists), `No matches` while filtering. packages/tui/src/term/widgets/prefs.ts:1
