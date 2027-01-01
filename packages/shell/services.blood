@@ -1,0 +1,464 @@
+/// Services: named programs that run beside the conversation, such as a development server.
+///
+/// `bash` with a `name` starts one on a terminal of its own (`pty: false`: on pipes), `ready` waits until it can be used.
+/// Each has a thread that reads it, like a command has; `proc://<name>` shows, feeds and ends it. They end with the
+/// [[omp.shell.Shells]] layer: services that outlive omp (`launch.persist`) need upstream's daemon, which is not ported.
+namespace omp.shell
+
+@derive(Copy, Eq, Show)
+pub enum ServiceState { Starting, Running, Ready, Stopping, Exited, Failed }
+
+pub fn ServiceState.name(s: ServiceState) -> str {
+    match s { .Starting => "starting", .Running => "running", .Ready => "ready", .Stopping => "stopping", .Exited => "exited", .Failed => "failed" }
+}
+
+pub fn ServiceState.is_over(s: ServiceState) -> bool { s == .Exited || s == .Failed }
+
+/// What tells that a service can be used. All that is given must hold.
+pub struct Readiness {
+    /// A pattern its output matches.
+    pub log: str = ""
+    pub port: u64 = 0
+    /// Empty: this machine, `127.0.0.1` or `::1`.
+    pub host: str = ""
+    pub timeout_ms: u64 = 30_000
+}
+
+pub struct Service {
+    pub name: str
+    /// The session or subagent that hears of it, as [[omp.shell.owner_of]] writes it.
+    pub owner: str
+    pub command: str
+    pub cwd: str
+    pub on_terminal: bool
+    pub ready: Option<Readiness> = .None
+    pub state: ServiceState
+    pub pid: u64 = 0
+    pub started_ms: u64
+    pub ready_ms: Option<u64> = .None
+    pub ended_ms: u64 = 0
+    pub code: Option<i64> = .None
+    /// The end of what it printed, as it came.
+    priv output: std.bytes.Bytes
+    priv pattern: Option<regex.Matcher> = .None
+    priv reader: LineReader
+    /// The last finished lines, where `pattern` is looked for.
+    priv recent: str = ""
+    priv port_open: bool = false
+    /// At most one.
+    priv watches: Vec<Watch> = []
+    /// Bytes for its input that wait for its thread.
+    priv input: str = ""
+    priv stop: bool = false
+    /// Whether the owner was told how it ended, or needs no telling.
+    priv told: bool = false
+}
+
+/// A service and the thread that attends it.
+priv linear struct Kept {
+    name: str
+    service: std.sync.Shared<std.sync.Mutex<Service>>
+    thread: std.sys.Thread<()>
+}
+
+/// The program of a service: a shell with the session's variables, functions and aliases.
+priv const SERVICE_PROGRAM: str = r#"[ -t 2 ] || exec 2>&1; __omp_c=$2; shopt -s expand_aliases; if [ -f "$1" ]; then . "$1" 2>/dev/null; fi; set --; eval "$__omp_c""#
+
+/// Tries to connect ten times a second until someone listens; with `once`, a single time.
+priv const PROBE: str = r#"while :; do for h in "${@:3}"; do if (exec 3<>"/dev/tcp/$h/$1") 2>/dev/null; then echo "$h"; exit 0; fi; done; if [ "$2" = once ]; then exit 1; fi; sleep 0.1; done"#
+
+priv const SERVICE_COLS: u64 = 120
+priv const SERVICE_ROWS: u64 = 40
+/// How much of a service's output is kept.
+priv const SERVICE_BYTES: u64 = 1024 * 1024
+priv const RECENT_BYTES: u64 = 65_536
+/// How long a service gets to end by itself.
+priv const SERVICE_GRACE_MS: u64 = 5000
+
+priv fn hosts_of(r: Readiness) -> Vec<str> { if r.host.is_empty() { ["127.0.0.1", "::1"] } else { [r.host.clone()] } }
+
+priv fn start_probe(r: Readiness, once: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", PROBE.clone(), "bash", "${r.port}", if once { "once" } else { "wait" }]
+    for h in hosts_of(r) { cmd.args.push(h.clone()) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+/// Who listens on the port already, before the service is there.
+priv fn busy_host(r: Readiness) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Ok(probe) = (try start_probe(r, true)) else { return .None }
+    let found = match (try probe.wait_within(500_000_000)) {
+        .Ok(.Some(.Code { code })) => {
+            let out = std.bytes.Bytes.new()
+            let _ = probe.read_stdout_within(mut out, 100_000_000) ?? 0
+            if code == 0 { Option<str>.Some(std.text.from_utf8_lossy(out.view_of()).trim()) } else { Option<str>.None }
+        },
+        _ => Option<str>.None,
+    }
+    end_probe(move probe)
+    found
+}
+
+priv fn end_probe(move probe: std.sys.IoChild) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if (try probe.try_wait()) is .Ok(.None) { end_family(probe.pid().to_u64(), 100) }
+    probe.abort()
+}
+
+/// Takes in what it printed.
+priv fn Service.hear(mut s: Service, piece: [u8], now: u64) {
+    s.output.push_bytes(piece)
+    if s.output.len() > SERVICE_BYTES * 2 {
+        let kept = std.bytes.Bytes.new()
+        kept.push_bytes(s.output.view_of()[s.output.len() - SERVICE_BYTES..s.output.len()])
+        s.output = kept
+    }
+    for i in 0..s.watches.len() { s.watches[i].hear(piece, now) }
+    if s.state == .Starting && s.pattern is .Some(p) {
+        for line in s.reader.read(piece) { s.recent.push("$line\n") }
+        if s.recent.len() > RECENT_BYTES { s.recent = tail_bytes(s.recent, RECENT_BYTES) }
+        if p.is_match_bytes_at(std.bytes.of_str("${s.recent}${s.reader.rest()}"), 0) { s.pattern = .None }
+    }
+    s.look_if_ready(now)
+}
+
+priv fn Service.look_if_ready(mut s: Service, now: u64) {
+    if s.state != .Starting || s.pattern is .Some || !s.port_open { return }
+    s.state = .Ready
+    s.ready_ms = .Some(now)
+}
+
+/// `code` is `.None` when it could not be learned.
+priv fn Service.end(mut s: Service, code: Option<i64>, now: u64) {
+    for i in 0..s.watches.len() { if s.stop { s.watches[i].stop() } else { s.watches[i].finish(now) } }
+    s.state = if !s.stop && (code ?? 0) != 0 { .Failed } else { .Exited }
+    s.told = s.told || s.stop
+    s.code = code
+    s.pid = 0
+    s.ended_ms = now
+}
+
+/// What a terminal shows of the output: lines that were drawn anew once, in their last form.
+pub fn Service.log(s: Service, lines: u64) -> str {
+    let screen = vt.Terminal.new(SERVICE_ROWS, SERVICE_COLS)
+    if s.on_terminal { screen.feed(s.output.view_of()) } else { screen.feed_str(std.text.from_utf8_lossy(s.output.view_of()).replace("\n", "\r\n")) }
+    let all: Vec<str> = []
+    for line in screen.format_plain(1_000_000).split("\n") { all.push(line.trim_end()) }
+    while !all.is_empty() && all[all.len() - 1].is_empty() { let _ = all.pop() ?? "" }
+    std.text.join(all[all.len().saturating_sub(lines)..all.len()].to_vec(), "\n")
+}
+
+/// What the thread takes along.
+priv linear struct Attended {
+    service: std.sync.Shared<std.sync.Mutex<Service>>
+    link: Link
+}
+
+/// How the service is connected.
+priv linear enum Link { Terminal(pty.Pty), Pipes(std.sys.IoChild) }
+
+priv fn Link.pid(l: Link) -> u64 {
+    match l { .Terminal(term) => pty.ProcessId.raw(pty.Pty.process_id(term)).to_u64(), .Pipes(child) => child.pid().to_u64() }
+}
+
+/// What its thread should do next.
+priv struct Wish { stop: bool, input: str }
+
+priv fn take_wish(service: std.sync.Shared<std.sync.Mutex<Service>>) -> Wish {
+    std.sync.Shared.with_mutex(service) { mut s =>
+        let wish = Wish { stop: s.stop, input: s.input.clone() }
+        s.input = ""
+        wish
+    }
+}
+
+priv fn heard(service: std.sync.Shared<std.sync.Mutex<Service>>, piece: std.bytes.Bytes) needs { std.sys.Clock } {
+    let now = wall_ms()
+    if !piece.is_empty() { std.sync.Shared.with_mutex(service) { mut s => s.hear(piece.view_of(), now) } }
+}
+
+priv fn attend_service(move a: Attended) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Attended { service, link } = move a
+    defer std.sync.Shared.release_mutex(move service)
+    let ready = std.sync.Shared.with_mutex(service) { mut s => s.ready.clone() }
+    let probes = Vec.new_linear<std.sys.IoChild>()
+    if ready is .Some(r) && r.port > 0 { if (try start_probe(r, false)) is .Ok(p) { probes.push_linear(move p) } }
+    let code = match move link {
+        .Terminal(term) => attend_terminal(service, move term, mut probes),
+        .Pipes(child) => attend_pipes(service, move child, mut probes),
+    }
+    probes.drain_with(|move p| end_probe(move p))
+    let now = wall_ms()
+    std.sync.Shared.with_mutex(service) { mut s => s.end(code, now) }
+}
+
+/// Learns from the probe whether the port is open.
+priv fn look_at_port(service: std.sync.Shared<std.sync.Mutex<Service>>, mut probes: Vec<std.sys.IoChild>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Ok(probe) = (try probes.pop_linear()) else { return }
+    match (try probe.try_wait()) {
+        .Ok(.Some(.Code { code })) => {
+            let now = wall_ms()
+            if code == 0 {
+                std.sync.Shared.with_mutex(service) { mut s =>
+                    s.port_open = true
+                    s.look_if_ready(now)
+                }
+            }
+            end_probe(move probe)
+        },
+        _ => probes.push_linear(move probe),
+    }
+}
+
+priv fn attend_terminal(service: std.sync.Shared<std.sync.Mutex<Service>>, move term: pty.Pty, mut probes: Vec<std.sys.IoChild>) -> Option<i64>
+    needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let pid = pty.ProcessId.raw(pty.Pty.process_id(term)).to_u64()
+    let timer = std.time.Timer.start()
+    let asked = ""
+    let status: Option<pty.ExitStatus> = .None
+    let ended = 0u64
+    loop {
+        let piece = std.bytes.Bytes.new()
+        if pty.Pty.is_eof(term) { std.sys.Clock.sleep(std.time.millis(10)) } else { let _ = pty.Pty.read_within(mut term, mut piece, std.time.millis(15)) ?? 0 }
+        let quiet = piece.is_empty()
+        // Nobody sits at the terminal, so its questions are answered here.
+        let reply = terminal_replies(mut asked, std.text.from_utf8_lossy(piece.view_of()))
+        if !reply.is_empty() { pty.Pty.write_all(mut term, std.bytes.of_str(reply)) ?? () }
+        heard(service, piece)
+        look_at_port(service, mut probes)
+        if status is .Some {
+            if quiet && (pty.Pty.is_eof(term) || timer.elapsed_ms() - ended > HELD_MS) { break }
+            continue
+        }
+        let wish = take_wish(service)
+        if !wish.input.is_empty() { pty.Pty.write_all(mut term, std.bytes.of_str(wish.input)) ?? () }
+        if wish.stop { end_family(pid, SERVICE_GRACE_MS) }
+        status = pty.Pty.try_wait(mut term)
+        ended = timer.elapsed_ms()
+    }
+    let last = pty.Pty.kill_and_close(move term)
+    .Some(status_number(status ?? last))
+}
+
+priv fn attend_pipes(service: std.sync.Shared<std.sync.Mutex<Service>>, move child: std.sys.IoChild, mut probes: Vec<std.sys.IoChild>) -> Option<i64>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let pid = child.pid().to_u64()
+    let timer = std.time.Timer.start()
+    let exit: Option<std.sys.Exit> = .None
+    let ended = 0u64
+    let open = true
+    loop {
+        let piece = std.bytes.Bytes.new()
+        if open { open = !(heard_from(try child.read_stdout_within(mut piece, 15_000_000)) is .Some(false)) } else { std.sys.Clock.sleep(std.time.millis(15)) }
+        let quiet = piece.is_empty()
+        heard(service, piece)
+        look_at_port(service, mut probes)
+        if exit is .Some {
+            if quiet && (!open || timer.elapsed_ms() - ended > HELD_MS) { break }
+            continue
+        }
+        let wish = take_wish(service)
+        if !wish.input.is_empty() { child.write_all(std.bytes.of_str(wish.input)) ?? () }
+        if wish.stop { end_family(pid, SERVICE_GRACE_MS) }
+        exit = child.try_wait() ?? .Some(.Unknown)
+        ended = timer.elapsed_ms()
+    }
+    child.abort()
+    if exit is .Some(e) { .Some(exit_number(e)) } else { .None }
+}
+
+priv fn let_go_service(move k: Kept) {
+    let Kept { name: _, service, thread } = move k
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move service)
+}
+
+/// Works on the record of a service. `.None` when there is none of that name.
+pub fn with_service<R>(name: str, f: (mut Service) -> R) -> Option<R> needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let found: Option<std.sync.Shared<std.sync.Mutex<Service>>> = at_desk { mut d =>
+        for k in d.services.view_linear() { if k.name == name { return .Some(std.sync.Shared.share(k.service)) } }
+        .None
+    }
+    match move found {
+        .None => .None,
+        .Some(service) => {
+            defer std.sync.Shared.release_mutex(move service)
+            .Some(std.sync.Shared.with_mutex(service, f))
+        },
+    }
+}
+
+priv fn Service.rank(s: Service) -> u64 { if s.state.is_over() { std.u64.MAX - s.ended_ms } else { s.started_ms } }
+
+/// All services: those that run in the order they were started, then the others, the last one to end first.
+pub fn all_services() -> Vec<Service> needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let names = at_desk { mut d =>
+        let out: Vec<str> = []
+        for k in d.services.view_linear() { out.push(k.name.clone()) }
+        out
+    }
+    let all: Vec<Service> = []
+    for name in names { if with_service(name, { mut s => s.clone() }) is .Some(s) { all.push(s) } }
+    all.sort_by({ (a: Service, b: Service) -> std.Ordering => if a.rank() < b.rank() { .Less } else if a.rank() > b.rank() { .Greater } else { .Equal } })
+    all
+}
+
+pub fn find_service(name: str) -> Option<Service> needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } { with_service(name, { mut s => s.clone() }) }
+
+/// Ends a service and waits until it is gone.
+pub fn stop_service(name: str) needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = with_service(name, { mut s => s.stop = true })
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < SERVICE_GRACE_MS + 1000 {
+        if with_service(name, { mut s => s.state.is_over() }) ?? true { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// `web [service] — ready — up 3.3s — pid 106`
+pub fn service_line(s: Service, now: u64) -> str {
+    let age = duration_text((if s.state.is_over() { s.ended_ms } else { now }).saturating_sub(s.started_ms))
+    "${s.name} [service] — ${s.state.name()} — up $age${if s.pid > 0 { " — pid ${s.pid}" } else { "" }}"
+}
+
+/// What a service should be.
+pub struct ServiceOrder {
+    pub name: str
+    pub command: str
+    pub cwd: str
+    pub owner: str
+    /// Over the session's environment.
+    pub env: Vec<str> = []
+    pub on_terminal: bool = true
+    pub ready: Option<Readiness> = .None
+    /// Lines its owner wants to hear about.
+    pub notify: str = ""
+    /// Whether the owner hears how it ends.
+    pub tells: bool = true
+}
+
+/// Starts a service, in place of the one that had its name. Fails with upstream's words.
+pub fn start_service(order: ServiceOrder) -> Result<(), str>
+    needs {
+        Shells, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads
+    }
+{
+    let pattern: Option<regex.Matcher> = .None
+    if order.ready is .Some(r) {
+        if r.port > 65_535 { return .Err("ready.port must be an integer from 1 to 65535") }
+        if !r.log.is_empty() {
+            match (try regex.Matcher.compile("(?m)${r.log}", regex.CompileOptions { budget: .Runtime })) {
+                .Ok(m) => pattern = .Some(m),
+                .Err(e) => return .Err("Invalid readiness regex: Invalid regular expression: ${e.why}"),
+            }
+        }
+    }
+    let now = wall_ms()
+    let watches: Vec<Watch> = []
+    if !order.notify.is_empty() {
+        match watch_for(order.notify, false, false, now) { .Ok(w) => watches.push(w), .Err(e) => return .Err("Invalid notify regex: $e") }
+    }
+    if find_service(order.name) is .Some(old) && !old.state.is_over() { stop_service(order.name) }
+    if order.ready is .Some(r) && r.port > 0 && busy_host(r) is .Some(host) {
+        return .Err("Port ${r.port} already accepts connections on $host before ${order.name} started; another process holds it, so ready.port cannot tell when ${order.name} is ready. Stop that process or use another port.")
+    }
+    let link = match move (try open_link(order)) { .Ok(l) => move l, .Err(e) => return .Err("Service launch failed: ${e.kind}") }
+    let port_open = if order.ready is .Some(r) { r.port == 0 } else { true }
+    let service = Service {
+        name: order.name.clone(), owner: order.owner.clone(), command: order.command.clone(), cwd: order.cwd.clone(), on_terminal: order.on_terminal
+        ready: order.ready.clone(), state: if order.ready is .Some { .Starting } else { .Running }, pid: link.pid(), started_ms: wall_ms()
+        output: std.bytes.Bytes.new(), pattern, reader: LineReader.new(), port_open, watches, told: !order.tells
+    }
+    let shared = std.sync.Shared.new_mutex(move service)
+    let work = Attended { service: std.sync.Shared.share(shared), link: move link }
+    match std.sys.Thread.spawn(move work, std.sys.Thread.Options { name: .Some("omp-service") }, { move a => attend_service(move a) }) {
+        .Ok(thread) => {
+            keep_service(Kept { name: order.name.clone(), service: move shared, thread: move thread })
+            .Ok(())
+        },
+        .Err(std.sys.Thread.SpawnError { arg, error }) => {
+            let Attended { service, link } = move arg
+            match move link { .Terminal(term) => { let _ = pty.Pty.kill_and_close(move term) }, .Pipes(child) => child.abort() }
+            std.sync.Shared.release_mutex(move service)
+            std.sync.Shared.release_mutex(move shared)
+            .Err("Service launch failed: ${error.kind}")
+        },
+    }
+}
+
+/// Puts a service on the desk, in place of the one of its name that is over.
+priv fn keep_service(move kept: Kept) needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let gone = Vec.new_linear<Kept>()
+    let desk = Shells.desk()
+    defer let_go_desk(move desk)
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        let rest = Vec.new_linear<Kept>()
+        while (try d.services.pop_linear()) is .Ok(k) { if k.name == kept.name { gone.push_linear(move k) } else { rest.push_linear(move k) } }
+        while (try rest.pop_linear()) is .Ok(k) { d.services.push_linear(move k) }
+        rest.drain_with(|move k| let_go_service(move k))
+        d.services.push_linear(move kept)
+    }
+    gone.drain_with(|move k| let_go_service(move k))
+}
+
+priv fn open_link(order: ServiceOrder) -> Link
+    needs { Shells, pty.PtySys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError }
+{
+    let base = at_desk { mut d => d.env.clone() }
+    let fixed = command_env(base)
+    overlay_env(mut fixed, order.env)
+    let env = base.clone()
+    overlay_env(mut env, fixed)
+    let shell = open_shell(order.owner, fixed, base)?
+    // A later command changes the session's state; the service keeps what there was.
+    let state = "${shell.folder}/service.${order.name}"
+    std.sys.Fs.write(state, std.sys.Fs.read("${shell.folder}/state") ?? [])?
+    let args: Vec<str> = ["--norc", "--noprofile", "-c", SERVICE_PROGRAM.clone(), "bash", state, order.command.clone()]
+    if order.on_terminal {
+        let options = pty.SpawnOptions { cwd: order.cwd.clone(), env: .Clear(env_pairs(env)), size: terminal_size(SERVICE_COLS, SERVICE_ROWS) }
+        let term = pty.Pty.spawn(shell_path(base), args, options)?
+        return .Terminal(move term)
+    }
+    let cmd = std.sys.command(shell_path(base))
+    cmd.args = args
+    cmd.cwd = order.cwd.clone()
+    cmd.env = .Some(env)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+    .Pipes(move child)
+}
+
+/// Services of `owner` that ended by themselves, each once.
+priv fn take_ended_services(owner: str) -> Vec<Service> needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<Service> = []
+    for s in all_services() {
+        if s.owner != owner || !s.state.is_over() || s.told { continue }
+        let _ = with_service(s.name, { mut r => r.told = true })
+        out.push(s.clone())
+    }
+    out
+}
+
+/// The message that says how services ended (upstream's `launch-completion`).
+pub fn services_message(ended: Vec<Service>, now_ms: i64) -> omp.core.Message {
+    let lines: Vec<str> = []
+    let rows: Vec<std.json.Value> = []
+    for s in ended {
+        lines.push("Supervised process ${s.name} ${s.state.name()} ${if s.code is .Some(c) { "with exit code $c" } else { "without an exit code" }}.")
+        let row = omp.core.Obj.new()
+        row.text("kind", "proc")
+        row.text("key", s.name)
+        row.text("label", s.name)
+        row.text("state", s.state.name())
+        row.list("pids", [])
+        row.uint("startedAt", s.started_ms)
+        row.uint("exitedAt", s.ended_ms)
+        if s.code is .Some(c) { row.int("exitCode", c) }
+        row.text("command", s.command)
+        row.text("cwd", s.cwd)
+        rows.push(omp.core.Obj.done(move row))
+    }
+    let details = omp.core.Obj.new()
+    details.list("daemons", move rows)
+    notice_message("launch-completion", std.text.join(lines, "\n"), omp.core.Obj.done(move details), now_ms)
+}

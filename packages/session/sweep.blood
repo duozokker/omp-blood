@@ -1,0 +1,245 @@
+/// The part of `omp gc` that deletes: blobs no transcript names, notes about sessions that are gone, old reports.
+namespace omp.session
+
+/// The regular files below `root`, also those links lead to. A folder that cannot be read is a failure; a missing
+/// `root` is empty.
+priv fn all_below(root: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(root)? { return }
+    for e in std.sys.Fs.list(root)? {
+        let path = std.path.join(root, e.name)
+        if e.kind is .Dir { all_below(path, mut out)? } else { out.push(path) }
+    }
+}
+
+priv fn is_transcript_name(path: str) -> bool {
+    path.ends_with(".jsonl") || path.ends_with(".jsonl.gz") || (path.ends_with(".bak") && path.contains(".jsonl."))
+}
+
+/// What a half-finished atomic write was meant to become: `.<name>.<16 hex>.tmp`, `<name>.<number>.tmp` or
+/// `.<name>.blood-tmp-<…>`.
+priv fn staged_for(name: str) -> Option<str> {
+    if name.starts_with(".") {
+        if (try name.find(".blood-tmp-")) is .Ok(at) { return .Some(name[1..at].clone()) }
+    }
+    if !name.ends_with(".tmp") { return .None }
+    let rest = name[0..name.len() - 4]
+    let .Ok(at) = try rest.rfind(".") else { return .None }
+    let mark = rest[at + 1..rest.len()]
+    if name.starts_with(".") {
+        let hex = mark.len() == 16 && std.bytes.of_str(mark).view_of().all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') })
+        return if hex && at > 1 { .Some(rest[1..at].clone()) } else { .None }
+    }
+    if mark.is_empty() || !std.bytes.of_str(mark).view_of().all({ c => c >= '0' && c <= '9' }) { return .None }
+    .Some(rest[0..at].clone())
+}
+
+/// `<hash>` or `<hash>.<extension>`.
+priv fn hash_in_name(name: str) -> Option<str> {
+    if name.len() < 64 || !name.is_char_boundary(64) || (name.len() > 64 && !name[64..name.len()].starts_with(".")) { return .None }
+    blob_hash("$BLOB_PREFIX${name[0..64]}")
+}
+
+/// The texts of a folder of small notes.
+priv fn notes_in(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, str)> = []
+    if !std.sys.Fs.exists(dir)? { return out }
+    for e in std.sys.Fs.list(dir)? {
+        if !(e.kind is .File) { continue }
+        let path = std.path.join(dir, e.name)
+        let bytes = std.sys.Fs.read(path) catch { err => if err.kind is .NotFound { continue } else { fail err } }
+        out.push((path, std.text.from_utf8_lossy(bytes.view_of())))
+    }
+    out
+}
+
+priv fn markers(agent: str) -> str { std.path.join(agent, "custom-session-files") }
+
+priv fn crumbs(agent: str) -> str { std.path.join(agent, "terminal-sessions") }
+
+/// Session files outside `sessions/`, whether they exist or not.
+priv fn marked_files(agent: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for (_, text) in notes_in(markers(agent))? { if !text.trim().is_empty() { out.push(text.trim().clone()) } }
+    out
+}
+
+/// The session a terminal's note names.
+priv fn crumb_target(c: Crumb) -> str {
+    let (cwd, file) = (c.cwd.trim().clone(), c.file.trim().clone())
+    if cwd.is_empty() || file.is_empty() { return "" }
+    std.path.normalize(if file.starts_with("/") { file } else { std.path.join(cwd, file) })
+}
+
+priv fn crumb_files(agent: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for (_, text) in notes_in(crumbs(agent))? { if parse_crumb(text) is .Some(c) { if !crumb_target(c).is_empty() { out.push(crumb_target(c)) } } }
+    out
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { match (try std.sys.Fs.stat(path)) { .Ok(st) => st.kind is .File, .Err(_) => false } }
+
+// ─── blobs ───
+
+/// Hashes that any transcript, archive or backup names. Fails when one of them cannot be read to its end.
+priv fn named_blobs(agent: str) -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError, CleanError } {
+    let files: Vec<str> = []
+    all_below(sessions_root(agent), mut files)?
+    all_below(std.path.join(agent, "archive/sessions"), mut files)?
+    files = files.filter({ f => is_transcript_name(f) })
+    files.append_move(marked_files(agent)?)
+    files.append_move(crumb_files(agent)?)
+    let out: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    for f in files {
+        if !seen.insert(f.clone()) { continue }
+        let bytes = std.sys.Fs.read(f) catch { e => if e.kind is .NotFound { continue } else { fail e } }
+        if f.ends_with(".gz") { bytes = unzipped(f, bytes)? }
+        let found: Vec<str> = []
+        add_hashes(std.text.from_utf8_lossy(bytes.view_of()), mut found)
+        for h in found { let _ = out.insert(h.clone()) }
+    }
+    out
+}
+
+priv fn unzipped(file: str, bytes: Vec<u8>) -> Vec<u8> fails { CleanError } {
+    std.compress.gzip.decompress(bytes.view_of(), 4294967296) catch { e => fail CleanError { message: "$file: $e" } }
+}
+
+/// Files of one hash: the blob and its names with an extension.
+struct BlobFiles { files: Vec<str> = [], bytes: u64 = 0, newest: i64 = 0 }
+
+priv fn clean_blobs(agent: str, c: Clean) -> Tally needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, CleanError } {
+    let dir = std.path.join(agent, "blobs")
+    let r = report_of(["referenced", "candidates", "wouldDelete", "deleted", "bytes"])
+    let named = named_blobs(agent)?
+    r.add("referenced", named.len())
+    let blobs: Map<str, BlobFiles> = Map.new()
+    let limit = (now_ms() - WRITE_GRACE) * 1000000
+    for e in if std.sys.Fs.exists(dir)? { std.sys.Fs.list(dir)? } else { [] } {
+        let path = std.path.join(dir, e.name)
+        let .Ok(st) = try std.sys.Fs.lstat(path) else { continue }
+        if !(st.kind is .File) { continue }
+        if hash_in_name(e.name) is .Some(hash) {
+            let b = blobs.lookup(hash) ?? BlobFiles {}
+            b.files.push(path)
+            b.bytes += st.len
+            if st.modified.ns > b.newest { b.newest = st.modified.ns }
+            blobs.insert(hash, b)
+            continue
+        }
+        // A running write gives its file the right name within milliseconds.
+        if staged_for(e.name) is .Some(name) {
+            if hash_in_name(name) is .None || st.modified.ns > limit { continue }
+            r.add("wouldDelete", 1)
+            r.add("bytes", st.len)
+            if c.apply { remove_counted(path, mut r) }
+        }
+    }
+    r.add("candidates", blobs.len())
+    for (hash, b) in blobs.entries() {
+        if named.contains(hash) || b.newest > limit { continue }
+        if c.apply && !delete_blob(std.path.join(dir, hash), b.files, limit, mut r) { continue }
+        r.add("wouldDelete", b.files.len())
+        r.add("bytes", b.bytes)
+    }
+    r
+}
+
+priv fn remove_counted(path: str, mut r: Tally) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => r.add("deleted", 1),
+        .Err(e) => if !(e.kind is .NotFound) { r.errors.push("$path: $e") },
+    }
+}
+
+/// Deletes a blob unless a session has just stored the same content again: that gives the file a new time before its
+/// name reaches a transcript. So the file is put aside first and looked at once more.
+priv fn delete_blob(path: str, files: Vec<str>, limit: i64, mut r: Tally) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let rest = files.filter({ f => f != path })
+    if rest.len() < files.len() {
+        let aside = std.path.join(std.path.parent(path) ?? "", ".${std.path.file_name(path) ?? ""}.${entry_id({ _ => false })}${entry_id({ _ => false })}.tmp")
+        match (try std.sys.Fs.rename(path, aside)) {
+            .Ok(_) => (),
+            .Err(e) => if !(e.kind is .NotFound) {
+                r.errors.push("$path: $e")
+                return false
+            },
+        }
+        if (try std.sys.Fs.stat(aside)) is .Ok(st) {
+            if st.modified.ns > limit {
+                if (try std.sys.Fs.rename(aside, path)) is .Err(e) { r.errors.push("$path: failed to restore reused blob: $e") }
+                return false
+            }
+            rest.push(aside)
+        }
+    }
+    for f in rest { remove_counted(f, mut r) }
+    true
+}
+
+// ─── notes, reports, replicas ───
+
+/// One thing to take away: the files that go together, the first of them names it.
+struct Waste { kind: str, paths: Vec<str>, bytes: u64 }
+
+/// Notes older than a day whose session file is gone. A session writes its note before its file, so young ones stay.
+priv fn dangling(dir: str, kind: str, target: str -> str, mut out: Vec<Waste>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for (path, text) in notes_in(dir)? {
+        let .Ok(st) = try std.sys.Fs.stat(path) else { continue }
+        let file = target(text)
+        if file.is_empty() || st.modified.ns > (now_ms() - CLEAN_DAY) * 1000000 { continue }
+        let gone = match (try std.sys.Fs.stat(file)) { .Ok(s) => !(s.kind is .File), .Err(e) => e.kind is .NotFound || e.kind is .NotDir }
+        if gone { out.push(Waste { kind: kind.clone(), paths: [path.clone()], bytes: st.len }) }
+    }
+}
+
+/// Files beyond the newest ones that are also old.
+priv fn expired(dir: str, suffix: str, c: Clean) -> Vec<(str, u64)> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let all: Vec<(str, std.sys.Stat)> = []
+    for e in if std.sys.Fs.exists(dir)? { std.sys.Fs.list(dir)? } else { [] } {
+        if !(e.kind is .File) || !e.name.ends_with(suffix) { continue }
+        let path = std.path.join(dir, e.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(st) { all.push((path, st)) }
+    }
+    all.sort_by({ a, b => b.1.modified.ns.cmp(a.1.modified.ns) })
+    let age = c.stale_days.to_i64() * CLEAN_DAY
+    let limit = (now_ms() - if age > WRITE_GRACE { age } else { WRITE_GRACE }) * 1000000
+    let out: Vec<(str, u64)> = []
+    for i in 0..all.len() { if i >= c.stale_keep && all[i].1.modified.ns < limit { out.push((all[i].0.clone(), all[i].1.len)) } }
+    out
+}
+
+priv fn clean_stale(agent: str, c: Clean) -> Tally needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let waste: Vec<Waste> = []
+    dangling(markers(agent), "danglingMarkers", { text => text.trim().clone() }, mut waste)?
+    // A fresh note stands for a new session that has no file yet.
+    dangling(crumbs(agent), "staleBreadcrumbs", { text => match parse_crumb(text) { .Some(k) if !k.fresh => crumb_target(k), _ => "" } }, mut waste)?
+    // Reports and replicas lie beside the agent folder, in a config folder that is ours only when it is called `agent`.
+    if (std.path.file_name(agent) ?? "") == "agent" {
+        let root = std.path.parent(agent) ?? "/"
+        for (file, bytes) in expired(std.path.join(root, "reports"), ".tar.gz", c)? { waste.push(Waste { kind: "expiredReports", paths: [file.clone()], bytes: bytes.clone() }) }
+        let resumable = crumb_files(agent)?
+        for (file, bytes) in expired(std.path.join(root, "collab"), ".jsonl", c)? {
+            if resumable.contains(file) { continue }
+            waste.push(Waste { kind: "expiredReplicas", paths: [file.clone(), artifacts_dir(file), std.path.join(markers(agent), hash_path(file))], bytes: bytes.clone() })
+        }
+    }
+    let r = report_of(["danglingMarkers", "staleBreadcrumbs", "expiredReports", "expiredReplicas", "wouldDelete", "deleted", "bytes"])
+    for w in waste {
+        r.add(w.kind, 1)
+        r.add("wouldDelete", 1)
+        r.add("bytes", w.bytes)
+        if !c.apply { continue }
+        let failed = false
+        for p in w.paths {
+            if (try std.sys.Fs.remove_tree(p)) is .Err(e) {
+                if e.kind is .NotFound { continue }
+                r.errors.push("${w.paths[0]}: $e")
+                failed = true
+                break
+            }
+        }
+        if !failed { r.add("deleted", 1) }
+    }
+    r
+}

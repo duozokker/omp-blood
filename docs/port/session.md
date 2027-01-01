@@ -156,7 +156,7 @@ Copy verbatim (sizes in bytes):
 ### New, clear, drop, rename
 
 - [x] SESS-085 (P1) `/new` flushes the current session and starts one with a new id; it is written immediately unless dropping; `/drop` deletes the current session file, artifacts, backups and database rows, then starts anew. packages/coding-agent/src/session/session-manager.ts:3403, packages/coding-agent/src/session/session-storage.ts:1173
-- [ ] SESS-086 (P1) Deleting a session removes the JSONL, its artifacts directory, `<file>.<x>.bak` leftovers, its rows in history (rebuilding FTS), recaps, titles, prediction offers, and its stats rows including nested subagent files. packages/coding-agent/src/session/session-storage.ts:1173, packages/coding-agent/src/session/session-db-purge.ts:73, packages/coding-agent/src/session/session-db-purge.ts:132
+- [x] SESS-086 (P1) Deleting a session removes the JSONL, its artifacts directory, `<file>.<x>.bak` leftovers, its rows in history (rebuilding FTS), recaps, titles, prediction offers, and its stats rows including nested subagent files. packages/coding-agent/src/session/session-storage.ts:1173, packages/coding-agent/src/session/session-db-purge.ts:73, packages/coding-agent/src/session/session-db-purge.ts:132
 - [x] SESS-087 (P1) `/clear` appends `reset_boundary`: the model context and the collapsed transcript start after it, the file keeps the earlier history. packages/coding-agent/src/session/session-entries.ts:397, packages/coding-agent/src/session/session-manager.ts:5034
 - [ ] SESS-088 (P2) A session left empty by a `/move` is deleted afterwards. packages/coding-agent/src/session/session-manager.ts:6329
 
@@ -297,25 +297,25 @@ Copy verbatim (sizes in bytes):
 
 ### Maintenance (`omp gc`)
 
-- [ ] SESS-188 (P2) `omp gc` is a dry run unless `--apply`; flags `--blobs --archive --wal --stale --compress --strip` select actions, none selected uses `gc.*` (blobs, archive, wal on; stale, compress, strip off); `--json`, `--agent-dir`. packages/coding-agent/src/commands/gc.ts:14, packages/coding-agent/src/cli/gc-cli.ts:315
-- [ ] SESS-189 (P2) Only one gc runs: `<agent dir>/gc.lock` holds pid and time, a dead owner's lock is broken, else `GC already running: <path>`. packages/coding-agent/src/cli/gc-cli.ts:2416
-- [ ] SESS-190 (P2) Blob sweep deletes blobs older than 5 minutes that no transcript, archive, backup, registered or breadcrumbed session references, plus old staging files; a blob reused during the sweep is restored. packages/coding-agent/src/cli/gc-cli.ts:648, packages/coding-agent/src/cli/gc-cli.ts:602
+- [x] SESS-188 (P2) `omp gc` is a dry run unless `--apply`; flags `--blobs --archive --wal --stale --compress --strip` select actions, none selected uses `gc.*` (blobs, archive, wal on; stale, compress, strip off); `--json`, `--agent-dir`. packages/coding-agent/src/commands/gc.ts:14, packages/coding-agent/src/cli/gc-cli.ts:315
+- [x] SESS-189 (P2) Only one gc runs: `<agent dir>/gc.lock` holds pid and time, a dead owner's lock is broken, else `GC already running: <path>`. packages/coding-agent/src/cli/gc-cli.ts:2416
+- [x] SESS-190 (P2) Blob sweep deletes blobs older than 5 minutes that no transcript, archive, backup, registered or breadcrumbed session references, plus old staging files; a blob reused during the sweep is restored. packages/coding-agent/src/cli/gc-cli.ts:648, packages/coding-agent/src/cli/gc-cli.ts:602
 - [ ] SESS-191 (P2) Archive moves sessions older than 30 days (beyond newest 20 overall and 10 per directory, not active, not leased, no newer subagent) to `archive/sessions/<dir>/<file>.jsonl.gz` with artifacts, rolling back on failure. packages/coding-agent/src/cli/gc-cli.ts:1825, packages/coding-agent/src/cli/gc-cli.ts:1075
-- [ ] SESS-192 (P2) Archiving also removes the sessions' prompt-history and stats rows (rebuilding FTS) and old `.jsonl.*.tmp` staging files. packages/coding-agent/src/cli/gc-cli.ts:1123, packages/coding-agent/src/cli/gc-cli.ts:1698
-- [ ] SESS-193 (P2) WAL action runs `wal_checkpoint(TRUNCATE)` on history and model databases, failing if busy after 5 s. packages/coding-agent/src/cli/gc-cli.ts:2221
-- [ ] SESS-194 (P3) Stale sweep removes day-old dangling session markers and breadcrumbs, and debug reports and collab replicas beyond the newest 20 older than 30 days. packages/coding-agent/src/cli/gc-cli.ts:777
+- [x] SESS-192 (P2) Archiving also removes the sessions' prompt-history and stats rows (rebuilding FTS) and old `.jsonl.*.tmp` staging files. packages/coding-agent/src/cli/gc-cli.ts:1123, packages/coding-agent/src/cli/gc-cli.ts:1698
+- [x] SESS-193 (P2) WAL action runs `wal_checkpoint(TRUNCATE)` on history and model databases, failing if busy after 5 s. packages/coding-agent/src/cli/gc-cli.ts:2221
+- [x] SESS-194 (P3) Stale sweep removes day-old dangling session markers and breadcrumbs, and debug reports and collab replicas beyond the newest 20 older than 30 days. packages/coding-agent/src/cli/gc-cli.ts:777
 - [ ] SESS-195 (P3) Compress uses filesystem compression (APFS, NTFS only) on sessions idle 7 days; `gc.autoCompress` starts it in the background at most daily, logging to `gc-auto-compress.log`. packages/coding-agent/src/cli/gc-compress.ts:72, packages/coding-agent/src/cli/gc-auto-compress.ts:39
-- [ ] SESS-196 (P3) Strip removes signatures, encrypted reasoning and provider response caches from sessions idle 30 days, keeping the conversation replayable. packages/coding-agent/src/cli/gc-strip.ts:236
+- [x] SESS-196 (P3) Strip removes signatures, encrypted reasoning and provider response caches from sessions idle 30 days, keeping the conversation replayable. packages/coding-agent/src/cli/gc-strip.ts:236
 
 ### Usage stats (`omp stats`)
 
 - [ ] SESS-197 (P2) `omp stats` syncs session files and serves a web dashboard at `http://127.0.0.1:3847` (`-p`, `--host`), opening a browser; ctrl+c stops it. packages/coding-agent/src/commands/stats.ts:10, packages/coding-agent/src/cli/stats-cli.ts:105
-- [ ] SESS-198 (P2) `-s/--summary` prints overall requests, errors, tokens, cache rate and savings, cost estimate, premium requests, AI credits, duration, TTFT, tokens/s, then per model and folder; `-j/--json` prints the dashboard JSON. packages/stats/src/index.ts:68
+- [x] SESS-198 (P2) `-s/--summary` prints overall requests, errors, tokens, cache rate and savings, cost estimate, premium requests, AI credits, duration, TTFT, tokens/s, then per model and folder; `-j/--json` prints the dashboard JSON. packages/stats/src/index.ts:68
 - [ ] SESS-199 (P2) `/stats [--port p] [--host h]` launches the same dashboard from a session; `/trace` opens `#/traces?s=<session file>` (`No session file yet — send a message first.`). packages/coding-agent/src/slash-commands/builtin-session.ts:614, packages/coding-agent/src/slash-commands/builtin-collaboration.ts:230
 - [ ] SESS-200 (P2) Sync parses every transcript under the sessions tree (subagents and advisors too, not `local`, `node_modules` or compression scratch) incrementally from stored file offsets, into `stats.db` rows for assistant messages, user messages and tool calls. packages/stats/src/parser.ts:836, packages/stats/src/parser.ts:1064
-- [ ] SESS-201 (P2) Each row carries folder (decoded from the directory name), agent type (main, subagent, advisor by path), model, provider, usage, cost, duration, TTFT, stop reason and service tier. packages/stats/src/parser.ts:58, packages/stats/src/parser.ts:73
-- [ ] SESS-202 (P2) Turns copied by fork or `/tan` are not counted twice. packages/stats/src/parser.ts:680, packages/stats/src/parser.ts:734
-- [ ] SESS-203 (P2) Sync runs under a lock per database, so concurrent processes do not ingest twice. packages/stats/src/aggregator.ts:80
+- [x] SESS-201 (P2) Each row carries folder (decoded from the directory name), agent type (main, subagent, advisor by path), model, provider, usage, cost, duration, TTFT, stop reason and service tier. packages/stats/src/parser.ts:58, packages/stats/src/parser.ts:73
+- [x] SESS-202 (P2) Turns copied by fork or `/tan` are not counted twice. packages/stats/src/parser.ts:680, packages/stats/src/parser.ts:734
+- [x] SESS-203 (P2) Sync runs under a lock per database, so concurrent processes do not ingest twice. packages/stats/src/aggregator.ts:80
 - [ ] SESS-204 (P2) Versioned rollup tables kept current by triggers and dirty buckets serve range queries. packages/stats/src/rollup.ts:60, packages/stats/src/rollup.ts:240
 - [ ] SESS-205 (P2) JSON API: `/api/stats` plus `overview, model-dashboard, costs, frustration, tools, provider-windows, providers, recent, errors, models, folders, timeseries, gain, spotlight`, `/api/status`, `/api/request/<id>`, `/api/sync`, `/api/sessions`, `/api/session/trace|entry`, `/api/close`; ranges filter by time. packages/stats/src/server.ts:220, packages/stats/src/aggregator.ts:555
 - [ ] SESS-206 (P2) The dashboard serves at once while sync runs behind it: a directory watcher re-syncs changed files (800 ms debounce, 5 s maximum wait) and pushes status on `/api/events` (SSE, 15 s heartbeat). packages/stats/src/live.ts:40, packages/stats/src/server.ts:533
