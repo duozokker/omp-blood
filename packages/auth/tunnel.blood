@@ -1,0 +1,387 @@
+/// `GET /v1/tunnel`: one WebSocket that carries a session's requests as changes to the one before, see `tunnel_frame.blood`.
+///
+/// The listener lets a caller in and hands the connection to `tunnels_serve`, which runs one task per socket. Every request is answered by
+/// the gateway's own routes as if it had been posted, and the caller's token is looked up again for each. What a socket remembers is one
+/// body and the end of one answer; both are wiped when it goes. Bodies and sums are never logged.
+namespace omp.auth
+
+/// What a request may be for.
+priv const TUNNEL_PATHS: str = "/v1/chat/completions|/v1/messages|/v1/responses|/v1/pi/stream"
+/// What the caller said of itself when the socket opened, and what one request may say. Nothing else gets through.
+priv const TUNNEL_CALLER: str = "authorization|x-api-key|user-agent|x-stencil-client|x-omp-install-id|x-omp-hostname|x-omp-app"
+priv const TUNNEL_TURN: str = "content-type|accept|anthropic-version|anthropic-beta|x-session-id|idempotency-key|x-stencil-speed"
+/// What a packed body may have beyond the largest body.
+priv const TUNNEL_SLACK: u64 = 1_048_576
+priv const TUNNEL_SEND_MS: i64 = 30_000
+/// A quiet socket is asked for a sign of life this often, or proxies drop it.
+priv const TUNNEL_PING_MS: i64 = 30_000
+
+/// Why a socket closes, in upstream's numbers.
+priv const AWAY: u64 = 4000
+priv const NOT_KNOWN: u64 = 4001
+priv const IDLE: u64 = 4008
+priv const TOO_BIG: u64 = 4009
+priv const PROTOCOL: u64 = 4010
+priv const TOO_OLD: u64 = 4060
+
+priv struct TunnelCall { fd: i32 = -1, early: Vec<u8> = [], ask: GatewayAsk }
+priv struct TunnelHallState { asks: Vec<(u64, GatewayAsk)> = [], waiting: Vec<TunnelCall> = [], claimed: u64 = 0, count: u64 = 0, is_closing: bool = false }
+/// Sockets on their way from the listener to their task. `unpacking` bounds how many bodies are unpacked at once.
+priv struct TunnelHall {
+    state: std.sync.Shared<std.sync.Mutex<TunnelHallState>>
+    work: std.sync.Shared<std.sync.Semaphore>
+    unpacking: std.sync.Shared<std.sync.Semaphore>
+    limits: TunnelLimits
+}
+
+priv fn hall_new(limits: TunnelLimits) -> TunnelHall {
+    TunnelHall { state: std.sync.Shared.new_mutex(TunnelHallState {}), work: std.sync.Shared.new(std.sync.Semaphore.new(0)), unpacking: std.sync.Shared.new(std.sync.Semaphore.new(4)), limits: limits.clone() }
+}
+priv fn hall_release(move h: TunnelHall) {
+    let TunnelHall { state, work, unpacking, .. } = move h
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release(move work)
+    std.sync.Shared.release(move unpacking)
+}
+priv fn hall_ring(h: TunnelHall) { std.sync.Shared.with(h.work) { w => w.release(1) } }
+priv fn hall_close(h: TunnelHall) {
+    std.sync.Shared.with_mutex(h.state) { mut s => s.is_closing = true }
+    hall_ring(h)
+}
+
+/// Answers the request that opens a socket. Its caller has been let in already.
+priv fn tunnel_opening(h: TunnelHall, a: GatewayAsk) -> http.Outcome {
+    let is_ours = (gateway_header(a, "sec-websocket-protocol") ?? "").split(",").any({ p => p.trim() == TUNNEL_NAME })
+    if !is_ours || std.text.ascii_lower_str(gateway_header(a, "upgrade") ?? "") != "websocket" { return .Reply(reply_error(426, "WebSocket upgrade to $TUNNEL_NAME required")) }
+    let key = http.websocket_accept_key(gateway_header(a, "sec-websocket-key") ?? "")
+    if key.is_empty() { return .Reply(reply_error(400, "WebSocket upgrade failed")) }
+    let head = http.ResponseHead.new(101)
+    for (name, value) in [("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Sec-WebSocket-Accept", key), ("Sec-WebSocket-Protocol", TUNNEL_NAME)] { head.headers.set(name, value) ?? () }
+    let own = GatewayAsk { method: "POST", path: "", token: a.token.clone(), peer: a.peer.clone(), headers: a.headers.filter({ x => TUNNEL_CALLER.split("|").contains(x.0) }) }
+    let number = std.sync.Shared.with_mutex(h.state) { mut s =>
+        s.count += 1
+        // A client that goes away before the upgrade is done leaves its note, so only the last ones stay.
+        while s.asks.len() >= 1024 { let _ = try s.asks.remove(0) }
+        s.asks.push((s.count, own.clone()))
+        s.count
+    }
+    .Upgrade { head, flight: http.FlightId.new(number) }
+}
+
+/// The listener has let go of the connection.
+priv fn hall_admit(h: TunnelHall, number: u64, fd: i32, early: Vec<u8>) {
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        for (n, ask) in s.asks { if n == number { s.waiting.push(TunnelCall { fd, early: early.clone(), ask: ask.clone() }) } }
+        s.asks = s.asks.filter({ x => x.0 != number })
+    }
+    hall_ring(h)
+}
+
+/// How many sockets need a task, and whether this is the end.
+priv fn hall_claim(h: TunnelHall) -> (u64, bool) {
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let fresh = s.waiting.len() - s.claimed
+        s.claimed += fresh
+        (fresh, s.is_closing)
+    }
+}
+priv fn hall_take(h: TunnelHall) -> Option<TunnelCall> {
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        s.claimed -= 1
+        (try s.waiting.remove(0)).ok()
+    }
+}
+
+/// Serves the sockets until `hall_close`, which each of them learns from its desk.
+priv fn tunnels_serve(h: TunnelHall, site: GatewaySite, desk: GatewayDesk)
+    needs { omp.core.Llm, Book, GatewayModels, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks }
+{
+    scope {
+        let open = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            std.sync.Shared.with(h.work) { w => w.acquire(1) }
+            let (fresh, closes) = hall_claim(h)
+            for _ in 0..fresh { open.push_linear(fork { tunnel_serve(h, site, desk) }) }
+            open = still_running(move open)
+            if closes { break }
+        }
+        Vec.drain_with(move open) { move t => t.join_ok() }
+    }
+}
+
+priv struct TunnelJob { seq: u64, head: TunnelHead, payload: Vec<u8> }
+priv struct TunnelState {
+    job: Option<TunnelJob> = .None
+    /// The request being answered or about to be, and whether its client has given it up.
+    busy: u64 = 0
+    is_cancelled: bool = false
+    /// Why the socket closes. 0 while it does not.
+    code: u64 = 0
+    reason: str = ""
+    is_gone: bool = false
+}
+priv struct TunnelSocket { state: std.sync.Shared<std.sync.Mutex<TunnelState>>, bell: std.sync.Shared<std.sync.Semaphore> }
+
+priv fn socket_ring(s: TunnelSocket) { std.sync.Shared.with(s.bell) { b => b.release(1) } }
+priv fn socket_end(s: TunnelSocket, code: u64, reason: str) {
+    std.sync.Shared.with_mutex(s.state) { mut x => if x.code == 0 { x.code = code; x.reason = reason.clone() } }
+    socket_ring(s)
+}
+priv fn socket_gone(s: TunnelSocket) {
+    std.sync.Shared.with_mutex(s.state) { mut x => x.is_gone = true }
+    socket_ring(s)
+}
+/// The next request may come. Called before the last frame of an answer goes out, as the client may ask again the moment it reads it.
+priv fn socket_free(s: TunnelSocket) { std.sync.Shared.with_mutex(s.state) { mut x => x.busy = 0 } }
+priv fn socket_is_gone(s: TunnelSocket) -> bool { std.sync.Shared.with_mutex(s.state) { mut x => x.is_gone } }
+/// Whether nobody waits for the answer under way any more.
+priv fn is_cut(s: TunnelSocket, desk: GatewayDesk) -> bool { std.sync.Shared.with_mutex(s.state) { mut x => x.is_gone || x.is_cancelled || x.code != 0 } || is_closing(desk) }
+
+priv fn tunnel_send(s: TunnelSocket, fd: std.os.Fd, turn: std.sync.Semaphore, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    turn.acquire(1)
+    defer turn.release(1)
+    let frame = http.ws_encode_frame(true, opcode, payload, .None)
+    let sent = try { with_timeout(std.time.millis(TUNNEL_SEND_MS)) { (try std.sys.Net.send(fd, frame.view_of())) is .Ok(_) } }
+    if sent == .Ok(true) { return true }
+    socket_gone(s)
+    false
+}
+
+priv fn tunnel_serve(h: TunnelHall, site: GatewaySite, desk: GatewayDesk)
+    needs { omp.core.Llm, Book, GatewayModels, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks }
+{
+    let .Some(c) = hall_take(h) else { return }
+    let fd = std.os.from_raw(c.fd)
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, false) ?? ()
+    let s = TunnelSocket { state: std.sync.Shared.new_mutex(TunnelState {}), bell: std.sync.Shared.new(std.sync.Semaphore.new(0)) }
+    defer {
+        let TunnelSocket { state, bell } = move s
+        std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.release(move bell)
+    }
+    // Pongs come from the reader, pings from a task of their own, everything else from here.
+    let turn = std.sync.Semaphore.new(1)
+    scope {
+        let reader = fork { tunnel_read(s, h.limits, fd, turn, c.early); socket_gone(s) }
+        let pulse = fork {
+            while (try std.tasks.sleep(std.time.millis(TUNNEL_PING_MS))) is .Ok(_) && !socket_is_gone(s) { let _ = tunnel_send(s, fd, turn, http.WS_OPCODE_PING, []) }
+        }
+        tunnel_talk(h, site, desk, c.ask, s, fd, turn)
+        // The client reads the reason before the connection goes.
+        for _ in 0..20 { if !socket_is_gone(s) { let _ = try std.tasks.sleep(std.time.millis(50)) } }
+        reader.cancel()
+        pulse.cancel()
+    }
+}
+
+/// Reads until the client goes or breaks the protocol.
+priv fn tunnel_read(s: TunnelSocket, limits: TunnelLimits, fd: std.os.Fd, turn: std.sync.Semaphore, early: Vec<u8>) needs { std.sys.Net, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.with_capacity(65_536)
+    buf.push_bytes(early.view_of())
+    let message: Vec<u8> = []
+    let last: u64 = 0
+    let coming: Option<TunnelJob> = .None
+    loop {
+        match http.ws_decode_frame(buf.view_of(), limits.max_frame) {
+            .Incomplete => if (std.sys.Net.recv_upto(fd, mut buf, 65_536) ?? 0) == 0 { return },
+            .TooLarge { .. } => return socket_end(s, TOO_BIG, "frame too large"),
+            .Malformed => return,
+            .Frame { frame, consumed } => {
+                buf.consume(consumed)
+                if !frame.masked { return }
+                match frame.opcode {
+                    http.WS_OPCODE_PING => if !tunnel_send(s, fd, turn, http.WS_OPCODE_PONG, frame.payload) { return },
+                    http.WS_OPCODE_PONG => {},
+                    http.WS_OPCODE_CLOSE => return,
+                    http.WS_OPCODE_TEXT => return socket_end(s, PROTOCOL, "text message"),
+                    _ => {
+                        if message.len() + frame.payload.len() > limits.max_frame { return socket_end(s, TOO_BIG, "frame too large") }
+                        message.push_bytes(frame.payload)
+                        if !frame.fin { continue }
+                        let whole = message.clone()
+                        message.clear()
+                        let (why, code) = tunnel_take(s, limits, fd, turn, whole, mut last, mut coming)
+                        if !why.is_empty() { return socket_end(s, code, why) }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Takes one message of the client. Answers why the socket must close, if it must.
+priv fn tunnel_take(s: TunnelSocket, limits: TunnelLimits, fd: std.os.Fd, turn: std.sync.Semaphore, message: Vec<u8>, mut last: u64, mut coming: Option<TunnelJob>) -> (str, u64) needs { std.sys.Net, std.tasks.Tasks } {
+    let .Some(f) = tunnel_frame(message) else { return ("bad frame", PROTOCOL) }
+    match f {
+        .Ask { seq, head, chunk } => {
+            if seq <= last || last == 0 && seq != 1 || coming is .Some(_) { return ("bad seq", PROTOCOL) }
+            last = seq
+            if head.payload > limits.max_body + TUNNEL_SLACK { return ("payload too large", TOO_BIG) }
+            coming = .Some(TunnelJob { seq, head, payload: chunk })
+        },
+        .More { seq, chunk } => {
+            let .Some(j) = coming else { return ("stray chunk", PROTOCOL) }
+            if j.seq != seq { return ("stray chunk", PROTOCOL) }
+            let more = j.clone()
+            more.payload.push_bytes(chunk.view_of())
+            coming = .Some(more)
+        },
+        .Cancel { seq } => {
+            if coming is .Some(j) && j.seq == seq {
+                coming = .None
+                let _ = tunnel_send(s, fd, turn, http.WS_OPCODE_BINARY, refused_frame(seq, "cancelled").view_of())
+            } else { std.sync.Shared.with_mutex(s.state) { mut x => if x.busy == seq { x.is_cancelled = true } } }
+            return ("", 0)
+        },
+        .Stray => return ("unexpected frame", PROTOCOL),
+    }
+    let .Some(j) = coming.clone() else { return ("", 0) }
+    if j.payload.len() > j.head.payload { return ("payload overrun", PROTOCOL) }
+    if j.payload.len() < j.head.payload { return ("", 0) }
+    coming = .None
+    // One that overlaps an answer goes another way, and one that comes too late to a new socket.
+    let refusal = std.sync.Shared.with_mutex(s.state) { mut x =>
+        if x.code != 0 { "draining" } else if x.busy != 0 { "busy" } else {
+            x.busy = j.seq
+            x.is_cancelled = false
+            x.job = .Some(j.clone())
+            ""
+        }
+    }
+    if refusal.is_empty() { socket_ring(s) } else { let _ = tunnel_send(s, fd, turn, http.WS_OPCODE_BINARY, refused_frame(j.seq, refusal).view_of()) }
+    ("", 0)
+}
+
+/// Answers one request after the other until the socket is done.
+priv fn tunnel_talk(h: TunnelHall, site: GatewaySite, desk: GatewayDesk, caller: GatewayAsk, s: TunnelSocket, fd: std.os.Fd, turn: std.sync.Semaphore)
+    needs { omp.core.Llm, Book, GatewayModels, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks }
+{
+    let begun = now_ms()
+    let quiet = begun
+    let was_cut = false
+    let anchor: Option<TunnelAnchor> = .None
+    defer { if anchor is .Some(a) { wipe_anchor(a) } }
+    if !tunnel_send(s, fd, turn, http.WS_OPCODE_BINARY, hello_frame(h.limits).view_of()) { return }
+    loop {
+        let job: Option<TunnelJob> = std.sync.Shared.with_mutex(s.state) { mut x => let j = x.job.clone(); x.job = .None; j }
+        if job is .Some(j) {
+            anchor = tunnel_turn(h, site, desk, caller, j, anchor, s, fd, turn)
+            was_cut = is_closing(desk)
+            quiet = now_ms()
+            continue
+        }
+        let (code, reason, is_gone) = std.sync.Shared.with_mutex(s.state) { mut x => (x.code, x.reason.clone(), x.is_gone) }
+        // The reason first: the reader is gone as soon as it has found one.
+        if code != 0 {
+            let bye: Vec<u8> = [(code / 256).to_u8(), (code % 256).to_u8()]
+            bye.push_bytes(std.bytes.of_str(reason))
+            let _ = tunnel_send(s, fd, turn, http.WS_OPCODE_CLOSE, bye.view_of())
+            return
+        }
+        if is_gone { return }
+        let now = now_ms()
+        let (why, number): (str, u64) = if is_closing(desk) { ("drain", AWAY) } else if now - begun >= h.limits.lifetime_ms { ("lifetime", TOO_OLD) } else if now - quiet >= h.limits.idle_ms { ("idle", IDLE) } else { ("", 0) }
+        if why.is_empty() { let _ = std.sync.Shared.with(s.bell) { b => b.acquire_timeout(1, std.time.millis(200)) }; continue }
+        let _ = tunnel_send(s, fd, turn, http.WS_OPCODE_BINARY, goaway_frame(why).view_of())
+        // 4000 promises that nothing was asked of a model; an answer that was cut must not carry it.
+        if was_cut && why == "drain" { socket_end(s, 1001, "shutdown") } else { socket_end(s, number, why) }
+    }
+}
+
+priv fn wipe_anchor(move a: TunnelAnchor) {
+    a.body.zeroize()
+    a.answer.zeroize()
+}
+
+/// The response's own headers, without those that describe the way it came.
+priv fn told_headers(r: http.Response) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !r.content_type.is_empty() { out.push(("content-type", r.content_type.clone())) }
+    for line in r.headers.split("\n") {
+        let .Ok(p) = try line.split_once(":") else { continue }
+        let name = std.text.ascii_lower_str(p.before.trim())
+        if !"connection|content-encoding|content-length|keep-alive|transfer-encoding".split("|").contains(name) { out.push((name, p.after.trim().clone())) }
+    }
+    out
+}
+
+/// Rebuilds one request, has it answered, and sends the answer. Answers what the next request may refer to.
+priv fn tunnel_turn(h: TunnelHall, site: GatewaySite, desk: GatewayDesk, caller: GatewayAsk, j: TunnelJob, before: Option<TunnelAnchor>, s: TunnelSocket, fd: std.os.Fd, turn: std.sync.Semaphore) -> Option<TunnelAnchor>
+    needs { omp.core.Llm, Book, GatewayModels, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks }
+{
+    let parts = j.head.path.split("?")
+    let refusal = if !TUNNEL_PATHS.split("|").contains(parts[0]) { "unsupported_path" } else if j.head.len > h.limits.max_body { "too_large" } else if is_closing(desk) { "draining" } else { "" }
+    let kept = before.clone()
+    let body: Vec<u8> = []
+    if refusal.is_empty() {
+        // Looked up before anything is unpacked: whoever was taken off the list gets no work done.
+        if !is_owner(site, caller) && !is_client(desk, caller.token) { socket_end(s, NOT_KNOWN, "unauthorized"); return .None }
+        std.sync.Shared.with(h.unpacking) { w => w.acquire(1) }
+        let done = rebuilt_body(j.head, j.payload, before)
+        std.sync.Shared.with(h.unpacking) { w => w.release(1) }
+        match done { .Ok(b) => body = b, .Err(code) => { refusal = code; if kept is .Some(a) { wipe_anchor(a) }; kept = .None } }
+        if refusal.is_empty() && is_cut(s, desk) { refusal = "cancelled" }
+    }
+    if !refusal.is_empty() {
+        std.Log.log(.Debug, "", "auth-gateway tunnel refused", [.Str("peer", caller.peer), .Str("code", refusal), .Int("wireBytes", j.payload.len().to_i64())])
+        socket_free(s)
+        let _ = tunnel_send(s, fd, turn, http.WS_OPCODE_BINARY, refused_frame(j.seq, refusal).view_of())
+        return kept
+    }
+    if kept is .Some(a) { wipe_anchor(a) }
+    let anchor = TunnelAnchor { seq: j.seq, body: body.clone() }
+    let headers = caller.headers.clone()
+    for (name, value) in j.head.headers { if TUNNEL_TURN.split("|").contains(name) { headers.push((name.clone(), value.clone())) } }
+    let a = GatewayAsk { path: parts[0].clone(), query: if parts.len() > 1 { parts[1].clone() } else { "" }, headers, body, ..caller.clone() }
+    let sent: u64 = 0
+    match move worker_answer(site, desk, a, { => is_cut(s, desk) }) {
+        .Whole { response } => {
+            let text = response.body.as_bytes()
+            let _ = tunnel_send(s, fd, turn, http.WS_OPCODE_BINARY, head_frame(j.seq, response.status.to_u64(), told_headers(response)).view_of())
+            if !text.is_empty() { tunnel_pieces(h, s, fd, turn, j.seq, std.compress.zstd.compress(text)) }
+            sent = text.len()
+            anchor.answer = answer_tail(text)
+        },
+        .Stream { turn: t } => {
+            let _ = tunnel_send(s, fd, turn, http.WS_OPCODE_BINARY, head_frame(j.seq, 200, stream_headers(t)).view_of())
+            let pack = std.compress.zstd.Encoder.new()
+            let said: Vec<u8> = []
+            streamed_answer(t, { => false }) { text =>
+                if !text.is_empty() {
+                    sent += text.len()
+                    said.push_bytes(std.bytes.of_str(text))
+                    if said.len() > 2 * TUNNEL_TAIL { said = answer_tail(said.view_of()) }
+                    let out: Vec<u8> = []
+                    pack.push(std.bytes.of_str(text), mut out)
+                    pack.flush(mut out)
+                    tunnel_pieces(h, s, fd, turn, j.seq, out)
+                }
+                !is_cut(s, desk)
+            }
+            finish_turn(t, desk)
+            if !is_cut(s, desk) {
+                let out: Vec<u8> = []
+                pack.finish_reuse(mut out) ?? ()
+                if sent > 0 { tunnel_pieces(h, s, fd, turn, j.seq, out) }
+                anchor.answer = answer_tail(said.view_of())
+            }
+        },
+    }
+    let is_complete = !is_cut(s, desk)
+    if !is_complete { anchor.answer = [] }
+    socket_free(s)
+    let _ = tunnel_send(s, fd, turn, http.WS_OPCODE_BINARY, end_frame(j.seq, is_complete, sent).view_of())
+    std.Log.log(.Debug, "", "auth-gateway tunnel turn", [.Str("peer", caller.peer), .Int("wireBytes", j.payload.len().to_i64()), .Int("rebuiltBytes", j.head.len.to_i64()), .Int("responseBytes", sent.to_i64()), .Bool("complete", is_complete)])
+    .Some(anchor)
+}
+
+/// Sends packed bytes of an answer in frames the client takes.
+priv fn tunnel_pieces(h: TunnelHall, s: TunnelSocket, fd: std.os.Fd, turn: std.sync.Semaphore, seq: u64, packed: Vec<u8>) needs { std.sys.Net, std.tasks.Tasks } {
+    let at: u64 = 0
+    while at < packed.len() {
+        let end = std.num.min(at + h.limits.max_frame - 16, packed.len())
+        if !tunnel_send(s, fd, turn, http.WS_OPCODE_BINARY, data_frame(seq, packed[at..end]).view_of()) { return }
+        at = end
+    }
+}

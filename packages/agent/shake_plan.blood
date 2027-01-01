@@ -1,0 +1,529 @@
+/// What `shake` takes out of the model's view: results that are of no more use first, then the oldest and least telling parts,
+/// shortened before they go. Nothing here reads or writes; `shake.blood` stores the plan.
+namespace omp.agent
+
+/// A result shorter than the note in its place stays.
+const NOTE_TOKENS: u64 = 16
+/// What a collapsed exchange still costs: the empty call and the note in its result.
+const STUB_TOKENS: u64 = omp.core.CALL_STUB_TOKENS + 18
+const MIN_BLOCK: u64 = 400
+const MIN_PROSE: u64 = 600
+const MIN_INPUT: u64 = 200
+/// From this score on a part counts as worth keeping.
+const WORTHY: f64 = 0.55
+
+/// How hard to shake.
+priv struct ShakeGrip {
+    /// The newest tokens of the conversation that stay as they are.
+    protect: u64
+    /// Nothing happens when less than this comes free.
+    least: u64 = 0
+    /// Go on until the conversation is no larger than this.
+    target: Option<u64> = .None
+    /// Shorten before taking out whole.
+    shorten: bool = true
+    /// Keep what the model read back from a kept output: taking that out would only make the next one.
+    keep_recovered: bool = false
+    results_only: bool = false
+}
+
+const AUTO_GRIP: ShakeGrip = ShakeGrip { protect: 16_000, least: 4_000, keep_recovered: true }
+const HARD_GRIP: ShakeGrip = ShakeGrip { protect: 4_000 }
+const RESCUE_GRIP: ShakeGrip = ShakeGrip { protect: 0, shorten: false, keep_recovered: true }
+
+@derive(Copy, Eq, Show)
+priv enum PieceKind { Result, Exchange, Fenced, Prose, Thinking }
+
+priv struct Piece {
+    sort: PieceKind
+    /// The entry, and for an exchange the one with the call.
+    at: u64
+    asked_at: u64 = 0
+    /// Among the protected newest tokens.
+    fresh: bool
+    tokens: u64
+    text: str
+    label: str
+    call: str = ""
+    tool: str = ""
+    failed: bool = false
+    useless: bool = false
+    replaced: bool = false
+    /// The block the part stands in; `.None` for a plain text.
+    block: Option<u64> = .None
+    start: u64 = 0
+    end: u64 = 0
+    call_tokens: u64 = 0
+    /// Thinking blocks that go together.
+    thoughts: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum ShakeLevel { Short, Gone, Collapsed }
+
+priv struct Fate { level: ShakeLevel, saved: u64 }
+
+priv struct Shed { part: Piece, level: ShakeLevel, text: str, tokens: u64 }
+
+struct ShakePlan {
+    steps: Vec<Shed> = []
+    before: u64 = 0
+    freed: u64 = 0
+}
+
+/// An entry as the plan sees it.
+priv struct ShakeLine { row: Option<omp.core.Message>, tokens: u64 }
+
+/// The message an entry holds, if the plan looks at it.
+priv fn shake_row(e: omp.core.Entry) -> Option<omp.core.Message> {
+    if e.kind == "message" { return omp.core.Message.from_json(omp.core.at(e.body, "message") ?? .Null) }
+    if e.kind != "custom_message" { return .None }
+    let o = omp.core.Obj.new()
+    o.text("role", "custom")
+    for key in ["customType", "content"] { if omp.core.at(e.body, key) is .Some(v) { o.put(key, v.clone()) } }
+    omp.core.Message.from_json(omp.core.Obj.done(move o))
+}
+
+priv fn line_of(e: omp.core.Entry, model: omp.core.Model) -> ShakeLine needs { omp.util.tokens.TokenCount } {
+    let row = shake_row(e)
+    let tokens = match row { .Some(x) => if e.kind == "message" { message_tokens(x, model) } else { said_tokens(x, model) }, .None => 0 }
+    ShakeLine { row, tokens }
+}
+
+priv fn said_tokens(m: omp.core.Message, model: omp.core.Model) -> u64 needs { omp.util.tokens.TokenCount } {
+    let sum: u64 = 0
+    for b in m.content { if b is .Text { text, .. } { sum += text_tokens(model, text) } }
+    sum
+}
+
+/// The branch with what can be shaken out of it.
+priv struct ShakeShelf { total: u64 = 0, parts: Vec<Piece> = [], last_answer: Option<u64> = .None, last_prompt: Option<u64> = .None }
+
+/// The tokens the next request no longer carries when this answer loses its thinking. `.None` when the provider gets the answer
+/// back in its own form, thinking included.
+priv fn thinking_cost(m: omp.core.Message, model: omp.core.Model) -> Option<u64> needs { omp.util.tokens.TokenCount } {
+    if m.extra("providerPayload") is .Some(p) && m.api == model.api && m.model == model.id {
+        let by = omp.core.text_or(p, "provider", m.provider)
+        if omp.core.text_or(p, "type", "") == "openaiResponsesHistory" && by == model.provider && !omp.core.items_at(p, "items").is_empty() { return .None }
+    }
+    let bare = omp.core.Message { content: m.content.filter({ b => !is_thinking(b) }), ..m.clone() }
+    let before: u64 = 0
+    // Most thinking of an answer that was broken off is not sent again anyway.
+    if m.stop == .Aborted { for x in for_model([m.clone()].to_vec()) { before += message_tokens(x, model) } } else { before = message_tokens(m, model) }
+    .Some(before.saturating_sub(message_tokens(bare, model)))
+}
+
+priv fn is_thinking(b: omp.core.Block) -> bool {
+    match b { .Thinking { .. } => true, .Other(v) => omp.core.text_at(v, "type") == .Some("redactedThinking"), _ => false }
+}
+
+/// Reads and edits name their file up to the first colon, whatever part of it they meant.
+priv fn base_path(path: str) -> str {
+    let p = path.trim().clone()
+    let at = (try p.find(":")).ok() ?? return p
+    if at == 0 { return p }
+    if p[at..p.len()].starts_with("://") || (at == 1 && std.text.is_ascii_alpha(p.byte(0))) {
+        let from = std.num.min(at + 3, p.len())
+        return match (try p[from..p.len()].find(":")) { .Ok(i) => p[0..from + i].clone(), .Err(_) => p.clone() }
+    }
+    p[0..at].clone()
+}
+
+priv fn changed_by(c: omp.core.ToolCall) -> Vec<str> {
+    let path = omp.core.text_or(c.arguments, "path", "").trim().clone()
+    if !path.is_empty() { return [path] }
+    if c.name != "edit" { return [] }
+    let input = omp.core.text_or(c.arguments, "input", "")
+    let out = omp.files.edit.declared_paths(input)
+    if input.contains("*** Begin Patch") {
+        for line in input.split("\n") {
+            for head in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "] {
+                if line.starts_with(head) { out.push(line[head.len()..line.len()].trim().clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// The results of reads that a later read of the same part repeats, or a later change of the file makes old.
+priv fn outdated(lines: Vec<ShakeLine>, start: u64, calls: Map<str, omp.core.ToolCall>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (read, changed): (Vec<str>, Vec<str>) = ([], [])
+    let i = lines.len()
+    while i > start {
+        i -= 1
+        let .Some(m) = lines[i].row else { continue }
+        if m.role != .ToolResult || m.is_error || is_collapsed(m) { continue }
+        let .Ok(c) = try calls.get(m.call_id) else { continue }
+        if c.name == "edit" || c.name == "write" {
+            for p in changed_by(c) { changed.push(base_path(p)) }
+        } else if c.name == "read" {
+            let path = omp.core.text_or(c.arguments, "path", "").trim().clone()
+            if path.is_empty() { continue }
+            if read.contains(path) || changed.contains(base_path(path)) { out.push(i) } else { read.push(path) }
+        }
+    }
+    out
+}
+
+priv fn is_collapsed(m: omp.core.Message) -> bool { m.extra("collapsedAt") is .Some(_) || m.extra("collapsedStub") is .Some(_) }
+
+priv fn is_spill(path: str) -> bool {
+    let p = path.trim().lower()
+    if !p.starts_with("local://") { return false }
+    let end = std.text.skip_bytes(p, 8, { b => b >= '0' && b <= '9' })
+    end > 8 && p[end..p.len()].starts_with(".log") && (end + 4 == p.len() || p.byte(end + 4) == ':')
+}
+
+/// Loaded skills, the plan and a person's answers stay: a model that loses an answer asks again.
+priv fn is_guarded(m: omp.core.Message, call: Option<omp.core.ToolCall>, keep_recovered: bool) -> bool {
+    if m.tool == "skill" || m.tool == "ask" { return true }
+    let path = match call { .Some(c) => if m.tool == "read" && c.name == "read" { omp.core.text_or(c.arguments, "path", "") } else { "" }, .None => "" }
+    if path.starts_with("skill://") || path.lower() == "local://plan.md" || path.lower().starts_with("local://plan.md:") { return true }
+    if !keep_recovered { return false }
+    let source = omp.core.at(omp.core.at(m.details.clone() ?? .Null, "meta") ?? .Null, "source") ?? .Null
+    is_spill(path) || (omp.core.text_at(source, "type") == .Some("internal") && is_spill(omp.core.text_or(source, "value", "")))
+}
+
+priv fn has_long_input(c: omp.core.ToolCall, model: omp.core.Model) -> bool needs { omp.util.tokens.TokenCount } {
+    let long = false
+    omp.core.each_field(c.arguments) { _, v => if v is .Str(s) { if text_tokens(model, s) >= MIN_INPUT { long = true } } }
+    long
+}
+
+/// Every part that may go. With a target the protected end and long prose are in it too, marked as such.
+priv fn shelf_of(entries: Vec<omp.core.Entry>, model: omp.core.Model, grip: ShakeGrip) -> ShakeShelf needs { omp.util.tokens.TokenCount } {
+    let start = first_sent(entries)
+    let lines = entries.map({ e => line_of(e, model) })
+    let n = lines.len()
+    let out = ShakeShelf {}
+    let calls: Map<str, omp.core.ToolCall> = Map.new()
+    let owners: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let .Some(m) = lines[i].row else { continue }
+        if entries[i].kind != "message" { continue }
+        if m.role == .User { out.last_prompt = .Some(i) }
+        if m.role != .Assistant { continue }
+        out.last_answer = .Some(i)
+        for c in m.calls() {
+            calls.insert(c.id.clone(), c.clone())
+            if i >= start { owners.insert(c.id.clone(), i) }
+        }
+    }
+    let old = outdated(lines, start, calls)
+    let behind: Vec<u64> = entries.map({ _ => 0u64 })
+    let k = n
+    while k > start {
+        k -= 1
+        behind[k] = out.total
+        out.total += lines[k].tokens
+    }
+    let all = grip.target is .Some(_)
+    for i in start..n {
+        let .Some(m) = lines[i].row else { continue }
+        let fresh = behind[i] < grip.protect
+        let is_result = entries[i].kind == "message" && m.role == .ToolResult
+        let useless = is_result && !m.is_error && (m.extra("useless") ?? .Null).as_bool() == .Some(true)
+        if fresh && !all && !useless { continue }
+        if !is_result {
+            if !grip.results_only { add_texts(mut out.parts, entries[i], m, i, fresh, model, all) }
+            continue
+        }
+        let call: Option<omp.core.ToolCall> = match (try calls.get(m.call_id)) { .Ok(c) => .Some(c.clone()), .Err(_) => .None }
+        if is_collapsed(m) || is_guarded(m, call, grip.keep_recovered) { continue }
+        let texts: Vec<str> = []
+        let only_text = true
+        for b in m.content { if b is .Text { text, .. } { if !text.is_empty() { texts.push(text.clone()) } } else { only_text = false } }
+        let text = std.text.join(texts, "\n")
+        let tokens = said_tokens(m, model)
+        let whole = Piece { sort: .Result, at: i, fresh, tokens, text: text.clone(), label: m.tool.clone(), call: m.call_id.clone(), tool: m.tool.clone(), failed: m.is_error, useless, replaced: old.contains(i) }
+        if m.extra("prunedAt") is .None && tokens > NOTE_TOKENS { out.parts.push(whole.clone()) }
+        let wanted = !grip.results_only && only_text && (all || grip.shorten)
+        let .Some(c) = call else { continue }
+        let .Ok(owner) = try owners.get(m.call_id) else { continue }
+        let bound = match lines[owner].row { .Some(a) => a.extra("providerPayload") is .Some(_), .None => true }
+        if !wanted || bound || !(all || has_long_input(c, model)) { continue }
+        let shown = "${c.name}(${c.arguments.encode()})"
+        let call_tokens = text_tokens(model, shown) + 14
+        let both = call_tokens + lines[i].tokens
+        if both > STUB_TOKENS { out.parts.push(Piece { sort: .Exchange, asked_at: owner, tokens: both, text: "$shown\n---\n$text", label: "${m.tool} exchange", call_tokens, ..whole }) }
+    }
+    out
+}
+
+/// Thinking, large blocks and, when `prose` is wanted, whole long texts of one message.
+priv fn add_texts(mut out: Vec<Piece>, e: omp.core.Entry, m: omp.core.Message, at: u64, fresh: bool, model: omp.core.Model, prose: bool) needs { omp.util.tokens.TokenCount } {
+    let is_custom = e.kind == "custom_message"
+    if !is_custom && m.role != .User && m.role != .Developer && m.role != .Assistant { return }
+    let label = if is_custom { text_extra(m, "customType") } else { m.role.name().clone() }
+    if m.role == .Assistant {
+        let texts: Vec<str> = []
+        let thoughts: u64 = 0
+        for b in m.content {
+            if !is_thinking(b) { continue }
+            thoughts += 1
+            match b { .Thinking { text, .. } => if !text.is_empty() { texts.push(text.clone()) }, _ => texts.push("[redacted thinking]") }
+        }
+        if thoughts > 0 && thinking_cost(m, model) is .Some(tokens) { out.push(Piece { sort: .Thinking, at, fresh, tokens, text: std.text.join(texts, "\n\n"), label: "thinking", thoughts }) }
+    }
+    for i in 0..m.content.len() {
+        let .Text { text, .. } = m.content[i] else { continue }
+        let block: Option<u64> = if m.plain { .None } else { .Some(i) }
+        for (start, end) in block_ranges(text) {
+            let part = text[start..end].clone()
+            let tokens = text_tokens(model, part)
+            if tokens >= MIN_BLOCK { out.push(Piece { sort: .Fenced, at, fresh, tokens, text: part, label: label.clone(), block, start, end }) }
+        }
+        let tokens = text_tokens(model, text)
+        if prose && !is_custom && m.role != .Developer && tokens >= MIN_PROSE { out.push(Piece { sort: .Prose, at, fresh, tokens, text: text.clone(), label: label.clone(), block, end: text.len() }) }
+    }
+}
+
+/// Whether it may go before the protected end does; a result of no use may always.
+priv fn Piece.is_loose(r: Piece) -> bool { r.sort != .Prose && r.sort != .Exchange && (!r.fresh || (r.useless && !r.failed)) }
+
+priv fn ShakeShelf.is_last(s: ShakeShelf, at: u64) -> bool { s.last_answer == .Some(at) || s.last_prompt == .Some(at) }
+
+priv fn is_dead(r: Piece) -> bool { (r.sort == .Result || r.sort == .Exchange) && ((r.useless && !r.failed) || r.replaced) }
+
+/// How much a part is worth, 0 to 1: the newer the more, failures, changes and a person's words more than the rest.
+priv fn worth(r: Piece, entries: u64) -> f64 {
+    let is_call = r.sort == .Result || r.sort == .Exchange
+    if is_call && r.useless && !r.failed { return 0.0 }
+    if is_call && r.replaced { return 0.05 }
+    let age = std.num.min(1.0, r.at.to_f64() / std.num.max(1, entries.saturating_sub(1)).to_f64())
+    let bonus = match r.sort {
+        .Result | .Exchange => if r.failed { 0.25 } else if r.tool == "edit" || r.tool == "write" { 0.15 } else { 0.0 },
+        .Fenced => if r.label == "user" { 0.14 } else { 0.06 },
+        .Prose => if r.label == "user" { 0.18 } else { 0.12 },
+        .Thinking => 0.0,
+    }
+    std.num.min(1.0, std.num.max(0.06, 0.1 + 0.65 * age + bonus))
+}
+
+/// The plan while it is made: what happens to which part, and what the conversation weighs then.
+priv struct Shaking { parts: Vec<Piece>, scores: Vec<f64>, chosen: Vec<Option<Fate>>, size: u64, grip: ShakeGrip, kept: str, model: omp.core.Model }
+
+priv fn Shaking.before(s: Shaking, a: u64, b: u64) -> std.Ordering {
+    let d = s.scores[a] - s.scores[b]
+    if d > 0.000001 { return .Greater }
+    if d < -0.000001 { return .Less }
+    if s.parts[a].tokens > s.parts[b].tokens { .Less } else if s.parts[a].tokens < s.parts[b].tokens { .Greater } else { .Equal }
+}
+
+/// Worth per size: one giant part goes before many small ones.
+priv fn Shaking.density(s: Shaking, a: u64) -> f64 {
+    s.scores[a] / std.num.max(1.0, std.f64.log2(std.num.max(256, s.parts[a].tokens).to_f64() / 128.0))
+}
+
+priv fn Shaking.pick(s: Shaking, want: |u64| -> bool, dense: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.parts.len() { if want(i) { out.push(i) } }
+    out.sort_by({ a, b =>
+        let d = if dense { s.density(a) - s.density(b) } else { 0.0 }
+        if d > 0.000001 { .Greater } else if d < -0.000001 { .Less } else { s.before(a, b) }
+    })
+    out
+}
+
+priv fn Shaking.is_full(s: Shaking) -> bool { match s.grip.target { .Some(t) => s.size > t, .None => true } }
+
+priv fn Shaking.saved(s: Shaking, i: u64) -> u64 { match s.chosen[i] { .Some(c) => c.saved, .None => 0 } }
+
+/// A whole text takes the place of what was decided for its parts, a collapsed exchange that of its result.
+priv fn Shaking.choose(mut s: Shaking, i: u64, level: ShakeLevel, saved: u64) {
+    let r = s.parts[i].clone()
+    s.size += s.saved(i)
+    for k in 0..s.parts.len() {
+        let is_block = r.sort == .Prose && s.parts[k].sort == .Fenced && s.parts[k].at == r.at && s.parts[k].block == r.block
+        let inside = is_block || (r.sort == .Exchange && s.parts[k].sort == .Result && s.parts[k].call == r.call)
+        if inside && s.chosen[k] is .Some(_) {
+            s.size += s.saved(k)
+            s.chosen[k] = .None
+        }
+    }
+    s.chosen[i] = .Some(Fate { level, saved })
+    s.size = s.size.saturating_sub(saved)
+}
+
+priv fn Shaking.in_collapsed(s: Shaking, i: u64) -> bool {
+    if s.parts[i].sort != .Result { return false }
+    for k in 0..s.parts.len() { if s.parts[k].sort == .Exchange && s.chosen[k] is .Some(_) && s.parts[k].call == s.parts[i].call { return true } }
+    false
+}
+
+priv fn note_for(r: Piece, number: u64, kept: str) -> str { if r.sort == .Thinking { "" } else { shaken_note(r.tokens, number, kept) } }
+
+priv fn Shaking.take_out(mut s: Shaking, i: u64) needs { omp.util.tokens.TokenCount } {
+    let r = s.parts[i].clone()
+    if r.sort == .Exchange || s.in_collapsed(i) { return }
+    if s.chosen[i] is .Some(c) && c.level == .Gone { return }
+    let saved = r.tokens.saturating_sub(text_tokens(s.model, note_for(r, 1, s.kept)))
+    if (s.chosen[i] is .Some(_) || s.grip.target is .Some(_)) && saved <= s.saved(i) { return }
+    s.choose(i, .Gone, saved)
+}
+
+priv fn Shaking.shorten(mut s: Shaking, i: u64) -> bool needs { omp.util.tokens.TokenCount } {
+    let r = s.parts[i].clone()
+    if !s.grip.shorten || s.chosen[i] is .Some(_) || r.sort == .Exchange || r.sort == .Thinking || s.in_collapsed(i) { return false }
+    let .Some(short) = short_text(r.text, r.tokens, 1, s.kept) else { return false }
+    let saved = r.tokens.saturating_sub(text_tokens(s.model, short))
+    if saved < 48 || saved.to_f64() / std.num.max(1, r.tokens).to_f64() < 0.35 { return false }
+    s.choose(i, .Short, saved)
+    true
+}
+
+priv fn Shaking.collapse(mut s: Shaking, i: u64) {
+    if s.chosen[i] is .Some(_) { return }
+    let prior: u64 = 0
+    for k in 0..s.parts.len() { if s.parts[k].sort == .Result && s.parts[k].call == s.parts[i].call { prior += s.saved(k) } }
+    for k in 0..s.parts.len() { if s.parts[k].sort == .Exchange && s.parts[k].call == s.parts[i].call && s.chosen[k] is .Some(_) { return } }
+    let saved = s.parts[i].tokens.saturating_sub(STUB_TOKENS)
+    if saved > prior { s.choose(i, .Collapsed, saved) }
+}
+
+/// Shortens the parts one by one, then takes them out, until the conversation fits.
+priv fn Shaking.squeeze(mut s: Shaking, parts: Vec<u64>) needs { omp.util.tokens.TokenCount } {
+    for i in parts { if s.is_full() { let _ = s.shorten(i) } }
+    for i in parts { if s.is_full() { s.take_out(i) } }
+}
+
+priv fn Shaking.to_target(mut s: Shaking, list: Vec<Piece>, shelf: ShakeShelf) needs { omp.util.tokens.TokenCount } {
+    let thoughts = s.pick({ i => list[i].is_loose() && list[i].sort == .Thinking && list[i].tokens > 0 }, false)
+    for i in thoughts { if s.is_full() { s.take_out(i) } }
+    let scores = s.scores.clone()
+    for worthy in [false, true] {
+        let parts = s.pick({ i => list[i].is_loose() && list[i].sort != .Thinking && !is_dead(list[i]) && (scores[i] >= WORTHY) == worthy }, worthy)
+        s.squeeze(parts)
+        let exchanges = s.pick({ i => list[i].sort == .Exchange && !list[i].fresh && (scores[i] >= WORTHY) == worthy }, worthy)
+        for i in exchanges { if s.is_full() { s.collapse(i) } }
+    }
+    let prose = s.pick({ i => list[i].sort == .Prose && !list[i].fresh && !shelf.is_last(list[i].at) }, false)
+    s.squeeze(prose)
+    // The protected end gives way last; the newest prompt and answer never do.
+    let chosen = s.chosen.clone()
+    let tail = s.pick({ i => list[i].fresh && list[i].sort != .Prose && list[i].sort != .Exchange && !shelf.is_last(list[i].at) && chosen[i] is .None }, false)
+    for i in tail { if s.is_full() && list[i].sort == .Thinking { s.take_out(i) } }
+    s.squeeze(tail)
+    let last = s.pick({ i => list[i].sort == .Exchange && list[i].fresh && shelf.last_answer != .Some(list[i].asked_at) && shelf.last_prompt != .Some(list[i].at) }, false)
+    for i in last { if s.is_full() { s.collapse(i) } }
+}
+
+/// Without a target: everything of no use and all thinking goes, of the rest the better third is only shortened.
+priv fn Shaking.by_rank(mut s: Shaking, list: Vec<Piece>) needs { omp.util.tokens.TokenCount } {
+    for i in s.pick({ i => list[i].is_loose() && list[i].sort == .Thinking && list[i].tokens > 0 }, false) { s.take_out(i) }
+    let ranked = s.pick({ i => (list[i].sort == .Exchange && !list[i].fresh) || (list[i].is_loose() && list[i].sort != .Thinking && !is_dead(list[i])) }, false)
+    let better: u64 = if s.grip.shorten && ranked.len() >= 3 { std.num.max(1, (ranked.len() * 3 + 5) / 10) } else { 0 }
+    for k in 0..ranked.len() {
+        let i = ranked[k]
+        if k < ranked.len() - better {
+            if list[i].sort == .Exchange { s.collapse(i) } else { s.take_out(i) }
+        } else if list[i].sort != .Exchange && !s.shorten(i) { s.take_out(i) }
+    }
+}
+
+/// What goes and what comes in its place. `kept` names the kept output with the originals, if there is one.
+priv fn plan_shake(entries: Vec<omp.core.Entry>, model: omp.core.Model, grip: ShakeGrip, kept: str) -> ShakePlan needs { omp.util.tokens.TokenCount } {
+    let shelf = shelf_of(entries, model, grip)
+    let list = shelf.parts.clone()
+    let none = ShakePlan { before: shelf.total }
+    if list.is_empty() { return none }
+    let scores = list.map({ r => worth(r, entries.len()) })
+    let blank: Vec<Option<Fate>> = []
+    for _ in list { blank.push(.None) }
+    let s = Shaking { parts: list.clone(), scores, chosen: move blank, size: shelf.total, grip: grip.clone(), kept: kept.clone(), model: model.clone() }
+    for i in s.pick({ i => list[i].is_loose() && is_dead(list[i]) }, false) { s.take_out(i) }
+    if grip.target is .Some(_) { s.to_target(list, shelf) } else { s.by_rank(list) }
+    // A signature may cover the whole answer: one that is changed elsewhere loses its thinking as well.
+    let changed: Vec<u64> = []
+    for i in 0..list.len() {
+        if s.chosen[i] is .None { continue }
+        if list[i].sort == .Exchange { changed.push(list[i].asked_at) } else if list[i].sort == .Fenced || list[i].sort == .Prose { changed.push(list[i].at) }
+    }
+    for i in 0..list.len() { if list[i].sort == .Thinking && s.chosen[i] is .None && changed.contains(list[i].at) { s.chosen[i] = .Some(Fate { level: .Gone, saved: list[i].tokens }) } }
+    let out = none
+    for i in 0..list.len() {
+        let .Some(c) = s.chosen[i] else { continue }
+        out.steps.push(shed(list[i], c.level, out.steps.len() + 1, kept, model))
+    }
+    for x in out.steps { out.freed += x.part.tokens.saturating_sub(x.tokens) }
+    if out.steps.is_empty() || out.freed < grip.least { ShakePlan { before: shelf.total } } else { out }
+}
+
+priv fn shed(r: Piece, level: ShakeLevel, number: u64, kept: str, model: omp.core.Model) -> Shed needs { omp.util.tokens.TokenCount } {
+    let (done, text) = match level {
+        .Short => match short_text(r.text, r.tokens, number, kept) { .Some(t) => (ShakeLevel.Short, t.clone()), .None => (ShakeLevel.Gone, note_for(r, number, kept)) },
+        _ => (level, note_for(r, number, kept)),
+    }
+    Shed { part: r.clone(), level: done, tokens: if done == .Collapsed { STUB_TOKENS } else { text_tokens(model, text) }, text }
+}
+
+/// The same plan with the name under which the originals were kept.
+fn ShakePlan.kept_as(p: ShakePlan, kept: str, model: omp.core.Model) -> ShakePlan needs { omp.util.tokens.TokenCount } {
+    let out = ShakePlan { before: p.before }
+    for i in 0..p.steps.len() {
+        let x = shed(p.steps[i].part, p.steps[i].level, i + 1, kept, model)
+        out.freed += x.part.tokens.saturating_sub(x.tokens)
+        out.steps.push(x)
+    }
+    out
+}
+
+/// The originals, numbered like the notes that point at them.
+fn ShakePlan.originals(p: ShakePlan) -> str {
+    let out: Vec<str> = []
+    for i in 0..p.steps.len() {
+        let r = p.steps[i].part.clone()
+        out.append_move(["### region ${i + 1} (${r.label}, ~${r.tokens} tok)".clone(), "", r.text, ""].to_vec())
+    }
+    std.text.join(out, "\n")
+}
+
+/// The plan as the session file keeps it.
+fn ShakePlan.ops(p: ShakePlan, entries: Vec<omp.core.Entry>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for x in p.steps {
+        let r = x.part.clone()
+        let id = entries[r.at].id.clone()
+        if r.sort == .Thinking {
+            out.push(json_of([("kind", .Str("thinking")), ("entryId", .Str(id))]))
+            continue
+        }
+        let level = match x.level { .Short => "compact", .Gone => "elide", .Collapsed => "collapse" }
+        let o: Vec<(str, std.json.Value)> = [("entryId", .Str(id)), ("level", .Str(level.clone())), ("replacement", .Str(x.text.clone())), ("replacementTokens", number(x.tokens))]
+        match r.sort {
+            .Result => {
+                let blocks = omp.core.items_at(omp.core.at(entries[r.at].body, "message") ?? .Null, "content")
+                let more: Vec<(str, std.json.Value)> = [("kind", .Str("toolResult")), ("toolCallId", .Str(r.call.clone())), ("digest", .Str(omp.core.result_digest(blocks, false)))]
+                o.append_move(more)
+                if blocks.any({ b => omp.core.units(omp.core.text_or(b, "text", "")) > omp.core.MOST_STORED }) { o.push(("persistedDigest", .Str(omp.core.result_digest(blocks, true)))) }
+            },
+            .Exchange => {
+                let more: Vec<(str, std.json.Value)> = [
+                    ("kind", .Str("toolExchange")), ("toolCallId", .Str(r.call.clone())), ("toolName", .Str(r.tool.clone())), ("callTokens", number(r.call_tokens))
+                    ("assistantId", .Str(entries[r.asked_at].id.clone())),
+                ]
+                o.append_move(more)
+            },
+            _ => {
+                let whole = ""
+                if shake_row(entries[r.at]) is .Some(m) { if m.content[r.block ?? 0] is .Text { text, .. } { whole = text.clone() } }
+                let at: std.json.Value = match r.block { .Some(i) => number(i), .None => std.json.Value.from_i64(-1) }
+                let more: Vec<(str, std.json.Value)> = [
+                    ("kind", .Str(if r.sort == .Prose { "prose" } else { "block" })), ("blockIndex", at), ("start", number(omp.core.units(whole[0..r.start]))), ("end", number(omp.core.units(whole[0..r.end])))
+                    ("tokens", number(r.tokens)), ("digest", .Str(omp.core.text_digest(r.text))),
+                ]
+                o.append_move(more)
+                let cut = omp.core.stored_end(whole)
+                if r.start < cut && r.end > cut {
+                    let notice = if r.end == whole.len() { omp.core.STORED_NOTICE } else { "" }
+                    o.push(("persisted", json_of([
+                        ("end", number(omp.core.units(whole[0..cut]) + omp.core.units(notice))), ("digest", .Str(omp.core.text_digest("${whole[r.start..cut]}$notice"))),
+                    ])))
+                }
+            },
+        }
+        out.push(json_of(o))
+    }
+    out
+}

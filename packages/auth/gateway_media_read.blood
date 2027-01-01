@@ -1,0 +1,403 @@
+/// What clients of the gateway send to its routes for vectors, ranking, pictures, speech, recordings and films
+/// (`providers/{embeddings,rerank,images,speech,transcriptions,video}-server.ts`).
+namespace omp.auth
+
+priv enum MediaAsk {
+    Vectors(omp.llm.wire.EmbeddingAsk), Ranks(omp.llm.wire.RerankAsk), Pictures(omp.llm.wire.ImageAsk), Speech(omp.llm.wire.SpeechAsk), Recording(omp.llm.wire.TranscriptionAsk)
+    /// The fields of upstream's `VideoGenerationRequest`.
+    Film(std.json.Value)
+    /// The provider's own name of a job.
+    FilmState(str), FilmContent(str)
+}
+priv struct MediaAsked { name: str, ask: MediaAsk }
+
+/// A field that is there and not null.
+priv fn given(v: std.json.Value, key: str) -> Option<std.json.Value> { match omp.core.at(v, key) { .Some(.Null) => .None, x => x.clone() } }
+
+/// An object with these fields, or what is wrong with it behind the name of the route.
+priv fn must_fit(route: str, shape: str, v: std.json.Value) fails { GatewayRefusal } {
+    if !(v is .Object { .. }) && !(v is .List(_)) { fail bad_ask("$route: must be an object (was ${type_words(v)})") }
+    let faults: Vec<str> = []
+    check_shape(shape, v, "", true, mut faults)
+    if !faults.is_empty() { fail bad_ask("$route: ${std.text.join(faults, "\n")}") }
+}
+
+priv fn whole_from_one(v: std.json.Value) -> Option<u64> { match v.as_i64() { .Some(n) if n > 0 => .Some(n.to_u64()), _ => .None } }
+priv fn is_filled(v: std.json.Value) -> bool { match v { .Str(s) => !s.is_empty(), _ => false } }
+
+/// The body of a route that takes JSON of at most `most` bytes and says so.
+priv fn small_json(a: GatewayAsk, most: u64) -> std.json.Value fails { GatewayRefusal } {
+    if !std.text.ascii_lower_str(gateway_header(a, "content-type") ?? "").starts_with("application/json") { fail bad_ask("Content-Type must be application/json") }
+    if a.body.len() > most { fail GatewayRefusal { status: 413, kind: "invalid_request_error", message: "Request payload exceeds the ${most / 1_048_576} MiB limit" } }
+    std.json.Value.parse(body_text(a)) catch { _ => fail bad_ask("Invalid JSON body") }
+}
+
+// Vectors and ranking
+
+priv fn are_numbers(l: buf<std.json.Value>) -> bool { for i in 0..l.len() { if l.get(i).as_f64() is .None { return false } }; l.len() > 0 }
+
+priv fn read_vectors(v: std.json.Value) -> MediaAsked fails { GatewayRefusal } {
+    must_fit("embeddings", "model:text input:unknown", v)?
+    let dimensions: Option<u64> = .None
+    if omp.core.at(v, "dimensions") is .Some(n) { dimensions = .Some(whole_from_one(n) ?? fail bad_ask("embeddings: dimensions must be a positive integer")) }
+    let encoding = match omp.core.at(v, "encoding_format") { .None => "float", .Some(.Str(s)) if s == "float" || s == "base64" => s.clone(), .Some(.Null) => "float", _ => fail bad_ask("embeddings: encoding_format must be \"float\" or \"base64\"") }
+    if omp.core.at(v, "user") is .Some(u) && !is_filled(u) { fail bad_ask("embeddings: user must be a non-empty string") }
+    let input = omp.core.at(v, "input") ?? .Null
+    match input {
+        .Str(s) => if s.is_empty() { fail bad_ask("embeddings: input must not be empty") },
+        .List(_) if !omp.core.items_at(v, "input").is_empty() => {
+            let all = omp.core.items_at(v, "input")
+            let are_tokens = all.all({ x => x is .List(l) && are_numbers(l) })
+            if !all.all({ x => is_filled(x) }) && !all.all({ x => x.as_f64() is .Some(_) }) && !are_tokens { fail bad_ask("embeddings: input arrays must contain non-empty strings, finite numbers, or non-empty arrays of finite numbers") }
+        },
+        _ => fail bad_ask("embeddings: input must be a non-empty string or array"),
+    }
+    MediaAsked { name: omp.core.text_or(v, "model", ""), ask: .Vectors(omp.llm.wire.EmbeddingAsk { input, encoding, dimensions, user: omp.core.text_at(v, "user") }) }
+}
+
+priv fn read_ranks(v: std.json.Value) -> MediaAsked fails { GatewayRefusal } {
+    must_fit("rerank", "model:text query:string documents:list", v)?
+    let documents: Vec<str> = []
+    for d in omp.core.items_at(v, "documents") {
+        let text: Option<str> = match d { .Str(s) => .Some(s.clone()), _ => omp.core.text_at(d, "text") }
+        documents.push(text ?? fail bad_ask("rerank: documents[${documents.len()}] must be a string or an object with a text string"))
+    }
+    if documents.is_empty() { fail bad_ask("rerank: documents must contain at least one document") }
+    let top: Option<u64> = .None
+    if given(v, "top_n") is .Some(n) { top = .Some(whole_from_one(n) ?? fail bad_ask("rerank: top_n must be a positive integer")) }
+    if given(v, "return_documents") is .Some(b) && !(b is .Bool(_)) { fail bad_ask("rerank: return_documents must be a boolean") }
+    MediaAsked { name: omp.core.text_or(v, "model", ""), ask: .Ranks(omp.llm.wire.RerankAsk { query: omp.core.text_or(v, "query", ""), documents, top, returns_documents: omp.core.flag_at(v, "return_documents") }) }
+}
+
+// Pictures
+
+priv fn is_base64_text(s: str) -> bool {
+    let bare = s.clone()
+    for _ in 0..2 { if bare.ends_with("=") { bare = bare[0..bare.len() - 1].clone() } }
+    for i in 0..bare.len() { let c = bare.byte(i); if !std.text.is_ascii_alnum(c) && c != '+' && c != '/' { return false } }
+    true
+}
+
+/// A picture as base64 or a data URL, bare or in the objects programs wrap it in.
+priv fn sent_picture(v: std.json.Value) -> omp.llm.wire.Picture fails { GatewayRefusal } {
+    let raw = v.clone()
+    if v is .Object { .. } { raw = match omp.core.at(v, "url") { .Some(u) => u, .None => match omp.core.at(v, "image_url") { .Some(u) => omp.core.at(u, "url") ?? u, .None => .Null } } }
+    if !is_filled(raw) { fail bad_ask("images: input image must be base64 or a data URL") }
+    let text = raw.as_str() ?? ""
+    if text.starts_with("data:") && (try text[5..text.len()].split_once(";base64,")) is .Ok(p) && !p.before.is_empty() && !p.before.contains(";") && !p.after.is_empty() {
+        if p.before.contains("#") { fail bad_ask("images: data URL MIME type must not contain a '#' fragment marker") }
+        return omp.llm.wire.Picture { data: p.after.clone(), mime: p.before.clone() }
+    }
+    if text != "=" && text != "==" && is_base64_text(text) { return omp.llm.wire.Picture { data: text.clone(), mime: "image/png" } }
+    fail bad_ask("images: input image URLs are not supported; send a data URL or base64 bytes")
+}
+
+priv fn read_pictures(v: std.json.Value, edits: bool) -> MediaAsked fails { GatewayRefusal } {
+    must_fit("images", "model:text prompt:text", v)?
+    if omp.core.flag_at(v, "stream") == .Some(true) { fail bad_ask("images: streaming image responses are not supported") }
+    if omp.core.at(v, "response_format") is .Some(f) && f.as_str() != .Some("b64_json") { fail bad_ask("images: response_format must be \"b64_json\"; URL responses are not supported") }
+    let sent: Vec<std.json.Value> = []
+    for key in ["input_references", "images", "image"] {
+        let .Some(x) = given(v, key) else { continue }
+        sent = if x is .List(_) { omp.core.items_at(v, key) } else { [x] }
+        break
+    }
+    if edits && sent.is_empty() { fail bad_ask("images: image edit requires at least one input image") }
+    if given(v, "aspect_ratio") is .Some(x) && !is_filled(x) { fail bad_ask("images: aspect_ratio must be a non-empty string") }
+    let size = given(v, "image_size") ?? given(v, "size") ?? .Null
+    if size != .Null && !is_filled(size) { fail bad_ask("images: ${if omp.core.at(v, "image_size") is .None { "size" } else { "image_size" }} must be a non-empty string") }
+    let count: Option<u64> = .None
+    if given(v, "n") is .Some(n) { count = .Some(whole_from_one(n) ?? fail bad_ask("images: n must be a positive integer")) }
+    let from: Vec<omp.llm.wire.Picture> = []
+    for x in sent { from.push(sent_picture(x)?) }
+    MediaAsked { name: omp.core.text_or(v, "model", ""), ask: .Pictures(omp.llm.wire.ImageAsk { prompt: omp.core.text_or(v, "prompt", ""), from, aspect_ratio: omp.core.text_at(v, "aspect_ratio"), size: match size { .Str(s) => .Some(s.clone()), _ => .None }, count }) }
+}
+
+// Forms
+
+/// A field of a form. `file` is the name of a file, which a plain field has not.
+priv struct SentPart { name: str, bytes: Vec<u8>, file: Option<str> = .None, mime: str = "" }
+
+priv fn SentPart.text(p: SentPart) -> str { std.text.from_utf8_lossy(p.bytes) }
+
+/// `name="value"` or `name=value` in a header.
+priv fn header_word(line: str, name: str) -> Option<str> {
+    for piece in line.split(";") {
+        let .Ok(p) = try piece.split_once("=") else { continue }
+        if std.text.ascii_lower_str(p.before.trim()) != name { continue }
+        let v = p.after.trim().clone()
+        if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { v = v[1..v.len() - 1].clone() }
+        return .Some(v.replace("%22", "\"").replace("%0D", "\r").replace("%0A", "\n"))
+    }
+    .None
+}
+
+/// Nothing when it is no form.
+priv fn form_parts(a: GatewayAsk) -> Option<Vec<SentPart>> {
+    let mark = header_word(gateway_header(a, "content-type") ?? "", "boundary") ?? ""
+    if mark.is_empty() { return .None }
+    let all = a.body.view_of()
+    let fence = std.bytes.of_str("\r\n--$mark")
+    let out: Vec<SentPart> = []
+    // The first line of the fence may open the body.
+    let i = if all.len() >= fence.len() - 2 && std.bytes.find(all, 0, fence.len() - 2, fence.view_of()[2..fence.len()]) == 0 { fence.len() - 2 } else { std.bytes.find(all, 0, all.len(), fence.view_of()) + fence.len() }
+    loop {
+        if i + 2 > all.len() { return .None }
+        if all[i] == '-' && all[i + 1] == '-' { return .Some(out) }
+        let head = std.bytes.find(all, i, all.len(), b"\r\n")
+        let body = std.bytes.find(all, i, all.len(), b"\r\n\r\n")
+        if body == all.len() { return .None }
+        let end = std.bytes.find(all, body + 2, all.len(), fence.view_of())
+        if end == all.len() { return .None }
+        let part = SentPart { name: "", bytes: [] }
+        if body > head {
+            for line in std.text.from_utf8_lossy(all[head + 2..body]).split("\r\n") {
+                let .Ok(p) = try line.split_once(":") else { continue }
+                match std.text.ascii_lower_str(p.before.trim()) {
+                    "content-disposition" => { part.name = header_word(p.after, "name") ?? ""; part.file = header_word(p.after, "filename") },
+                    "content-type" => part.mime = p.after.trim().clone(),
+                    _ => {},
+                }
+            }
+        }
+        // An empty part ends where its head does.
+        if end > body + 4 { part.bytes = all[body + 4..end].to_vec() }
+        out.push(part)
+        i = end + fence.len()
+    }
+}
+
+priv fn field_sent(parts: Vec<SentPart>, name: str) -> Option<SentPart> { for p in parts { if p.name == name { return .Some(p.clone()) } }; .None }
+/// A field that is no file.
+priv fn plain_field(parts: Vec<SentPart>, name: str) -> Option<str> { match field_sent(parts, name) { .Some(p) if p.file is .None => .Some(p.text()), _ => .None } }
+priv fn is_digits(s: str) -> bool { for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }; !s.is_empty() }
+
+priv fn read_picture_form(parts: Vec<SentPart>) -> MediaAsked fails { GatewayRefusal } {
+    let name = plain_field(parts, "model") ?? ""
+    let prompt = plain_field(parts, "prompt") ?? ""
+    if name.is_empty() { fail bad_ask("images: model must be a non-empty string") }
+    if prompt.is_empty() { fail bad_ask("images: prompt must be a non-empty string") }
+    if field_sent(parts, "response_format") is .Some(_) && plain_field(parts, "response_format") != .Some("b64_json") { fail bad_ask("images: response_format must be \"b64_json\"; URL responses are not supported") }
+    if plain_field(parts, "stream") == .Some("true") { fail bad_ask("images: streaming image responses are not supported") }
+    let from: Vec<omp.llm.wire.Picture> = []
+    for key in ["image", "image[]"] {
+        for p in parts {
+            if p.name != key { continue }
+            if p.file is .None { fail bad_ask("images: image must be a file part") }
+            from.push(omp.llm.wire.Picture { data: std.enc.base64_str(p.bytes, .Standard), mime: if p.mime.is_empty() { "image/png" } else { p.mime.clone() } })
+        }
+    }
+    if from.is_empty() { fail bad_ask("images: image edit requires at least one image file") }
+    let count: Option<u64> = .None
+    if field_sent(parts, "n") is .Some(_) {
+        let n = plain_field(parts, "n") ?? ""
+        count = if is_digits(n) { (try std.text.parse_u64(n)).ok() } else { .None }
+        if count is .None || count == .Some(0) { fail bad_ask("images: n must be a positive integer") }
+    }
+    if field_sent(parts, "size") is .Some(_) && plain_field(parts, "size") is .None { fail bad_ask("images: size must be a string") }
+    let size = plain_field(parts, "size") ?? ""
+    MediaAsked { name, ask: .Pictures(omp.llm.wire.ImageAsk { prompt, from, size: if size.is_empty() { .None } else { .Some(size) }, count }) }
+}
+
+// Speech and recordings
+
+priv const SPEECH_FORMATS: [str; 6] = ["mp3", "wav", "pcm", "opus", "aac", "flac"]
+
+priv fn read_speech(v: std.json.Value) -> MediaAsked fails { GatewayRefusal } {
+    let faults: Vec<str> = []
+    if !(v is .Object { .. }) && !(v is .List(_)) { fail bad_ask("speech: must be an object (was ${type_words(v)})") }
+    check_shape("model:text input:text voice?:text", v, "", true, mut faults)
+    let format = "mp3"
+    if omp.core.at(v, "response_format") is .Some(x) {
+        format = x.as_str() ?? ""
+        if !SPEECH_FORMATS.any({ f => f == format }) { faults.push("response_format must be \"mp3\", \"wav\", \"pcm\", \"opus\", \"aac\" or \"flac\" (was ${x.encode()})") }
+    }
+    check_shape("speed?:number instructions?:string", v, "", true, mut faults)
+    if !faults.is_empty() { fail bad_ask("speech: ${std.text.join(faults, "\n")}") }
+    let speed: Option<f64> = match omp.core.at(v, "speed") { .Some(x) => x.as_f64(), .None => .None }
+    MediaAsked { name: omp.core.text_or(v, "model", ""), ask: .Speech(omp.llm.wire.SpeechAsk { text: omp.core.text_or(v, "input", ""), format, voice: omp.core.text_at(v, "voice"), speed, instructions: omp.core.text_at(v, "instructions") }) }
+}
+
+priv fn mime_of_audio(format: str) -> str {
+    let f = std.text.ascii_lower_str(format.trim())
+    if f.starts_with(".") { f = f[1..f.len()].clone() }
+    match f { "wav" | "wave" => "audio/wav", "mp3" | "mpeg" => "audio/mpeg", "flac" => "audio/flac", "m4a" | "mp4" => "audio/mp4", "ogg" | "opus" => "audio/ogg", "webm" => "audio/webm", "aac" => "audio/aac", _ => "application/octet-stream" }
+}
+
+/// Fills in what forms and JSON share, and checks it.
+priv fn recording_wishes(mut r: omp.llm.wire.TranscriptionAsk, format: Option<str>, stamps: Vec<str>) fails { GatewayRefusal } {
+    r.format = match format { .Some(f) => f.clone(), .None => "json" }
+    if r.format != "json" && r.format != "verbose_json" { fail bad_ask("Unsupported response_format: ${r.format}") }
+    for s in stamps {
+        if s != "word" && s != "segment" { fail bad_ask("Unsupported timestamp granularity: $s") }
+        if !r.timestamps.contains(s) { r.timestamps.push(s.clone()) }
+    }
+}
+
+priv const RECORDING_MAX: u64 = 26_214_400
+
+priv fn read_recording(a: GatewayAsk) -> MediaAsked fails { GatewayRefusal } {
+    if a.body.len() > RECORDING_MAX { fail GatewayRefusal { status: 413, kind: "invalid_request_error", message: "Request payload exceeds the 25 MB limit" } }
+    let kind = std.text.ascii_lower_str((gateway_header(a, "content-type") ?? "").trim())
+    if kind.starts_with("multipart/form-data") { return read_recording_form(form_parts(a) ?? fail bad_ask("Invalid multipart/form-data body"))? }
+    if !kind.starts_with("application/json") { fail bad_ask("Content-Type must be multipart/form-data or application/json") }
+    let v = std.json.Value.parse(body_text(a)) catch { _ => fail bad_ask("Invalid JSON body") }
+    must_fit("transcriptions", "model:text input_audio:object", v)?
+    let sound = omp.core.at(v, "input_audio") ?? .Null
+    let faults: Vec<str> = []
+    check_shape("data:text format:text", sound, "input_audio", true, mut faults)
+    check_shape("language?:string prompt?:string temperature?:number response_format?:string timestamp_granularities?:list", v, "", true, mut faults)
+    if !faults.is_empty() { fail bad_ask("transcriptions: ${std.text.join(faults, "\n")}") }
+    let data = omp.core.text_or(sound, "data", "")
+    let bad = bad_ask("input_audio.data must be valid base64")
+    if !is_base64_text(data) { fail bad }
+    while data.ends_with("=") { data = data[0..data.len() - 1].clone() }
+    if data.is_empty() || data.len() % 4 == 1 { fail bad }
+    data.push(std.text.repeat("=", (4 - data.len() % 4) % 4))
+    let audio = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) catch { _ => fail bad }
+    let format = std.text.ascii_lower_str(omp.core.text_or(sound, "format", "").trim())
+    if format.starts_with(".") { format = format[1..format.len()].clone() }
+    if format.is_empty() { fail bad_ask("input_audio.format must not be empty") }
+    let warmth: Option<f64> = match omp.core.at(v, "temperature") { .Some(t) => t.as_f64(), .None => .None }
+    let r = omp.llm.wire.TranscriptionAsk { audio, mime: mime_of_audio(format), file_name: "audio.$format", language: omp.core.text_at(v, "language"), prompt: omp.core.text_at(v, "prompt"), temperature: warmth }
+    recording_wishes(mut r, omp.core.text_at(v, "response_format"), omp.core.items_at(v, "timestamp_granularities").map({ x => x.as_str() ?? "" }))?
+    MediaAsked { name: omp.core.text_or(v, "model", ""), ask: .Recording(r) }
+}
+
+priv fn read_recording_form(parts: Vec<SentPart>) -> MediaAsked fails { GatewayRefusal } {
+    let file = field_sent(parts, "file") ?? fail bad_ask("file must be an audio upload")
+    let .Some(called) = file.file.clone() else { fail bad_ask("file must be an audio upload") }
+    for p in parts { if p.file is .Some(_) && ["model", "language", "prompt", "temperature", "response_format"].to_vec().contains(p.name) { fail bad_ask("${p.name} must be a string") } }
+    let name = (plain_field(parts, "model") ?? "").trim().clone()
+    if name.is_empty() { fail bad_ask("model must be a non-empty string") }
+    let mime = file.mime.clone()
+    if mime.is_empty() || mime == "application/octet-stream" { mime = if called.contains(".") { let ends = called.split("."); mime_of_audio(ends[ends.len() - 1]) } else { "application/octet-stream" } }
+    let r = omp.llm.wire.TranscriptionAsk { audio: file.bytes.clone(), mime, file_name: called, language: plain_field(parts, "language"), prompt: plain_field(parts, "prompt") }
+    let stamps: Vec<str> = []
+    for key in ["timestamp_granularities[]", "timestamp_granularities"] { for p in parts { if p.name == key { stamps.push(p.text()) } } }
+    recording_wishes(mut r, plain_field(parts, "response_format"), stamps)?
+    if plain_field(parts, "temperature") is .Some(t) { r.temperature = .Some(if t.trim().is_empty() { 0.0 } else { std.num.parse_f64(t.trim()) catch { _ => fail bad_ask("temperature must be a finite number") } }) }
+    MediaAsked { name, ask: .Recording(r) }
+}
+
+// Films
+
+priv const FILM_SIZES: str = "360p, 480p, 720p, 768p, 1080p, 1K, 2K, 4K"
+priv const FILM_SHAPES: str = "16:9, 9:16, 1:1, 4:3, 3:4, 3:2, 2:3, 21:9, 9:21"
+/// What a field must be, its name here and the one `omp.llm` knows it by. `text256` is a text of at most so many characters.
+priv const FILM_FIELDS: str = "text prompt prompt|from1 duration duration|size resolution resolution|shape aspect_ratio aspectRatio|https callback_url callbackUrl|provider provider provider|text previous_job_id previousJobId|text256 session_id sessionId|text256 user user|text size size|frames frame_images frameImages|sources input_references inputReferences|flag generate_audio generateAudio|whole seed seed|table trace trace|whole creativity creativity|above0 upscale_factor upscaleFactor"
+
+priv fn bad_film(why: str) -> GatewayRefusal { bad_ask("videos: $why") }
+
+/// `{url}` under `key` of an entry, without what else stands there.
+priv fn film_source(entry: std.json.Value, key: str, at: str) -> std.json.Value fails { GatewayRefusal } {
+    if omp.core.at(entry, key) is .Some(x) && !(x is .Object { .. }) { fail bad_film("$at.$key must be an object") }
+    let url = omp.core.text_or(omp.core.at(entry, key) ?? .Null, "url", "")
+    if url.is_empty() { fail bad_film("$at.$key.url must be a non-empty string") }
+    let o = omp.core.Obj.new()
+    o.text("url", url)
+    omp.core.Obj.done(move o)
+}
+
+priv fn film_entries(v: std.json.Value, name: str, is_frames: bool) -> std.json.Value fails { GatewayRefusal } {
+    if !(omp.core.at(v, name) is .Some(.List(_))) { fail bad_film("$name must be an array") }
+    let out: Vec<std.json.Value> = []
+    for entry in omp.core.items_at(v, name) {
+        let at = "$name[${out.len()}]"
+        if !(entry is .Object { .. }) { fail bad_film("$at must be an object") }
+        let kind = omp.core.text_or(entry, "type", "")
+        let o = omp.core.Obj.new()
+        o.text("type", kind)
+        if is_frames {
+            if kind != "image_url" { fail bad_film("$at.type must be image_url") }
+            let place = omp.core.text_or(entry, "frame_type", "")
+            if place != "first_frame" && place != "last_frame" { fail bad_film("$at.frame_type must be first_frame or last_frame") }
+            o.put("imageUrl", film_source(entry, kind, at)?)
+            o.text("frameType", place)
+        } else {
+            let key = match kind { "image_url" => "imageUrl", "audio_url" => "audioUrl", "video_url" => "videoUrl", _ => fail bad_film("$at.type must be image_url, audio_url, or video_url") }
+            o.put(key, film_source(entry, kind, at)?)
+        }
+        out.push(omp.core.Obj.done(move o))
+    }
+    omp.core.list(out)
+}
+
+priv fn film_field(v: std.json.Value, x: std.json.Value, kind: str, name: str) -> std.json.Value fails { GatewayRefusal } {
+    let number = x.as_f64()
+    match kind {
+        "text" | "text256" | "size" | "shape" | "https" => {
+            if !is_filled(x) { fail bad_film("$name must be a non-empty string") }
+            let s = x.as_str() ?? ""
+            if kind == "text256" && s.char_count() > 256 { fail bad_film("$name must not exceed 256 characters") }
+            let allowed = match kind { "size" => FILM_SIZES, "shape" => FILM_SHAPES, _ => "" }
+            if !allowed.is_empty() && !allowed.split(", ").contains(s) { fail bad_film("$name must be one of $allowed") }
+            if kind == "https" && !(s.starts_with("https://") && s.len() > 8) { fail bad_film("$name must be a valid HTTPS URL") }
+        },
+        "from1" => if whole_from_one(x) is .None { fail bad_film("$name must be an integer >= 1") },
+        "whole" => if x.as_i64() is .None { fail bad_film("$name must be an integer") },
+        "above0" => if (number ?? 0.0) <= 0.0 { fail bad_film("$name must be a finite number > 0") },
+        "flag" => if !(x is .Bool(_)) { fail bad_film("$name must be a boolean") },
+        "frames" | "sources" => return film_entries(v, name, kind == "frames")?,
+        _ => {
+            if !(x is .Object { .. }) { fail bad_film("$name must be an object") }
+            if kind == "provider" {
+                let o = omp.core.Obj.new()
+                if omp.core.at(x, "options") is .Some(y) { if y is .Object { .. } { o.put("options", y) } else { fail bad_film("provider.options must be an object") } }
+                return omp.core.Obj.done(move o)
+            }
+        },
+    }
+    x.clone()
+}
+
+priv fn read_film(v: std.json.Value) -> MediaAsked fails { GatewayRefusal } {
+    must_fit("videos", "model:text", v)?
+    let o = omp.core.Obj.new()
+    for field in FILM_FIELDS.split("|") {
+        let w = field.split(" ")
+        if omp.core.at(v, w[1]) is .Some(x) { o.put(w[2], film_field(v, x, w[0], w[1])?) }
+    }
+    MediaAsked { name: omp.core.text_or(v, "model", ""), ask: .Film(omp.core.Obj.done(move o)) }
+}
+
+/// A job's name here says where it runs, so that the gateway need not remember it.
+priv fn film_name(m: omp.core.Model, id: str) -> str {
+    let o = omp.core.Obj.new()
+    o.text("provider", m.provider)
+    o.text("modelId", m.id)
+    o.text("upstreamId", id)
+    let text = std.enc.base64_str(std.bytes.of_str(omp.core.Obj.encode(move o)), .Url)
+    while text.ends_with("=") { text = text[0..text.len() - 1].clone() }
+    text
+}
+
+/// The model and the provider's own name of a job.
+priv fn film_behind(name: str) -> (str, str) fails { GatewayRefusal } {
+    let bad = bad_film("invalid video job id")
+    let v: std.json.Value = match try std.enc.base64_decode_vec_with(std.bytes.of_str(name), .Url, .Lenient) { .Ok(b) => std.json.Value.parse(std.text.from_utf8_lossy(b)) ?? .Null, .Err(_) => fail bad }
+    let faults: Vec<str> = []
+    if !(v is .Object { .. }) { fail bad }
+    check_shape("provider:text modelId:text upstreamId:text", v, "", true, mut faults)
+    if !faults.is_empty() { fail bad }
+    ("${omp.core.text_or(v, "provider", "")}/${omp.core.text_or(v, "modelId", "")}", omp.core.text_or(v, "upstreamId", ""))
+}
+
+/// What a media route was asked.
+priv fn read_media(a: GatewayAsk) -> MediaAsked fails { GatewayRefusal } {
+    if a.method == "GET" {
+        let id = loosely_decoded(a.path.replace("/v1/videos/", ""))
+        let is_content = id.ends_with("/content")
+        let (name, job) = film_behind(if is_content { id[0..id.len() - 8].clone() } else { id.clone() })?
+        return MediaAsked { name, ask: if is_content { .FilmContent(job) } else { .FilmState(job) } }
+    }
+    match a.path {
+        "/v1/embeddings" => return read_vectors(small_json(a, 8_388_608)?)?,
+        "/v1/rerank" => return read_ranks(small_json(a, 8_388_608)?)?,
+        "/v1/audio/transcriptions" => return read_recording(a)?,
+        "/v1/images/edits" if (gateway_header(a, "content-type") ?? "").contains("multipart/form-data") => return read_picture_form(form_parts(a) ?? fail bad_ask("Invalid request body: it is no form"))?,
+        _ => {},
+    }
+    let v = std.json.Value.parse(body_text(a)) catch { e => fail bad_ask(match a.path { "/v1/videos" => "$e", "/v1/audio/speech" => "Invalid JSON body: $e", _ => "Invalid request body: $e" }) }
+    match a.path { "/v1/audio/speech" => read_speech(v)?, "/v1/videos" => read_film(v)?, p => read_pictures(v, p == "/v1/images/edits")? }
+}

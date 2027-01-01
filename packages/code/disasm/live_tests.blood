@@ -1,0 +1,159 @@
+/// `dsm` on a real daemon and a stand-in for a disassembler's worker (upstream's, see `packages/daemon/testdata`). No real
+/// disassembler takes part.
+namespace omp.code.disasm
+
+priv layer Machine = { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks }
+
+/// Runs `job` beside a daemon in `$dir/d` that has the stand-in for every disassembler.
+@inline
+priv fn beside_daemon(dir: str, job: || -> () from { job })
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let place = omp.daemon.Place { dir: "$dir/d" }
+    omp.collab.private_dir(place.dir)?
+    let worker = std.sys.Fs.read_text("packages/daemon/testdata/assets/fake-disasm-worker.py") ?? ""
+    let over = std.sync.Shared.new_mutex<bool>(false)
+    let up = std.sync.Shared.new_mutex<bool>(false)
+    defer over.release_mutex()
+    defer up.release_mutex()
+    scope {
+        let a = fork {
+            let s = omp.daemon.Settings { build: "t", place: omp.daemon.Place { dir: "$dir/d" }, idle_exit_ms: .None, lease_grace_ms: 400, workers: [("ida", worker.clone()), ("binja", worker.clone())], home: "" }
+            (try omp.daemon.serve(s, || std.sync.Shared.with_mutex(up, { mut u => u = true }), || std.sync.Shared.with_mutex(over, { mut o => o }))) is .Ok(_)
+        }
+        for _ in 0..1000u64 {
+            if std.sync.Shared.with_mutex(up, { mut u => u }) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        job()
+        std.sync.Shared.with_mutex(over) { mut o => o = true }
+        assert std.tasks.Task.join_ok(move a)
+    }
+}
+
+priv fn seat_in(dir: str) -> Seat { Seat { place: omp.daemon.Place { dir: "$dir/d" }, caller: omp.daemon.Caller { build: "t", program: [] }, env: ["HOME=$dir", "PI_CODING_AGENT_DIR=$dir/agent", "PATH=/usr/bin:/bin"] } }
+
+/// An IDA without anything in it, and a Python that passes for one that knows it. `more` are variables for the worker.
+priv fn lay_ida(dir: str, more: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all("$dir/ida")?
+    std.sys.write_text("$dir/ida/libidalib.so", "")?
+    let python = if std.sys.Fs.exists("/usr/bin/python3") ?? false { "/usr/bin/python3" } else { "/usr/local/bin/python3" }
+    std.sys.write_text("$dir/py", "#!/bin/sh\necho \"$$IDADIR\" >> $dir/asked\n[ \"$$1\" = -c ] && exit 0\nexport FAKE_DISASM_ORPHAN_S=20 FAKE_DISASM_JOURNAL=$dir/journal $more\nexec $python \"$$@\"\n")?
+    let _ = std.sys.Process.run(std.sys.argv_command(["chmod", "+x", "$dir/py"]))?
+}
+
+priv fn ida_settings(dir: str) -> Vec<(str, std.json.Value)> { [("disassembler.backend", .Str("ida")), ("ida.installDir", .Str("$dir/ida")), ("ida.python", .Str("$dir/py"))] }
+
+/// What the worker wrote down, each with its tag or whether it saved.
+priv fn events(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for line in (std.sys.Fs.read_text("$dir/journal") ?? "").split("\n") {
+        let v = std.json.Value.parse(line) ?? continue
+        out.push("${omp.core.text_or(v, "event", "")}${match omp.core.flag_at(v, "save") { .Some(s) => ":$s", .None => "" }}")
+    }
+    out
+}
+
+priv fn on_lease(opened: std.json.Value, more: str) -> std.json.Value { asked("{\"lease\":\"${omp.core.text_or(opened, "lease", "")}\",\"backend\":\"ida\",$more}") }
+
+test "two sessions share a database until the last one lets go" {
+    provide { Machine } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.path()
+        lay_program(dir, "elf")?
+        lay_ida(dir, "")?
+        beside_daemon(dir, || {
+            provide { omp.core.Settings.Of(ida_settings(dir)), Databases.Live(seat_in(dir)) } {
+                assert answer(asked(r#"{"action":"list"}"#), dir, "a") == "[]" && answer(asked(r#"{"action":"get"}"#), dir, "a") == EXPIRED
+                let one = dsm_call(asked(r#"{"action":"open","path":"elf"}"#), dir, "a") catch { e => std.json.Value.Str(e.message) }
+                let id = omp.core.text_or(one, "id", one.encode())
+                assert id.ends_with("-elf") && omp.core.text_or(one, "ref", "") == "$dir/elf" && omp.core.uint_at(one, "references") == .Some(1)
+                assert omp.core.text_or(omp.core.at(one, "info") ?? .Null, "format", "") == "ELF64" && omp.core.text_or(one, "path", "").starts_with("$dir/agent/idbs/$id/")
+                let handle = omp.core.text_or(one, "handle", "")
+                let o = omp.core.Obj.new()
+                o.text("action", "open")
+                o.text("path", handle)
+                let two = dsm_call(omp.core.Obj.done(move o), dir, "b") catch { e => std.json.Value.Str(e.message) }
+                assert omp.core.uint_at(two, "references") == .Some(2) && omp.core.text_or(two, "handle", "") == handle && omp.core.text_or(two, "lease", "") != omp.core.text_or(one, "lease", "")
+                assert answer(asked(r#"{"action":"list"}"#), dir, "b").contains("\"references\":2")
+                let _ = answer(on_lease(one, r#""action":"rename","target":"main","name":"start""#), dir, "a")
+                assert answer(on_lease(two, r#""action":"save""#), dir, "b").starts_with("{\"path\":") && events(dir).contains("save")
+                assert answer(on_lease(one, r#""action":"close""#), dir, "a") == "null" && !events(dir).contains("close:true")
+                assert answer(on_lease(one, r#""action":"save""#), dir, "a") == EXPIRED
+                release_others({ s => s != "b" })
+                assert events(dir).filter({ e => e == "close:true" }).len() == 1 && events(dir).filter({ e => e == "open" }).len() == 1
+                assert answer(asked(r#"{"action":"list"}"#), dir, "a") == "[]" && answer(on_lease(two, r#""action":"save""#), dir, "b") == EXPIRED
+                // The interpreter was asked once and then remembered: a probe and two workers would be three.
+                let again = dsm_call(asked(r#"{"action":"open","path":"elf"}"#), dir, "b") catch { e => std.json.Value.Str(e.message) }
+                assert omp.core.text_or(again, "handle", "") != handle && (std.sys.Fs.read_text("$dir/asked") ?? "") == "$dir/ida\n$dir/ida\n$dir/ida\n"
+            }
+        })?
+    }
+}
+
+test "an open that fails says why, and the next try starts anew" {
+    provide { Machine } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.path()
+        lay_program(dir, "elf")?
+        lay_ida(dir, "")?
+        let broken = ida_settings(dir)
+        broken[2] = ("ida.python", .Str("/bin/false"))
+        beside_daemon(dir, || {
+            provide { Databases.Live(seat_in(dir)) } {
+                let open = asked(r#"{"action":"open","path":"elf"}"#)
+                provide { omp.core.Settings.Of(broken) } {
+                    assert answer(open, dir, "a") == "IDA unavailable: no Python interpreter can import ida_domain and idapro (tried: /bin/false). Install ida-domain into the Python targeted by IDA's idapyswitch, or set ida.python."
+                }
+                provide { omp.core.Settings.Of(ida_settings(dir)) } { assert answer(open, dir, "a").contains("\"lease\":\"") }
+            }
+            // Without the session's program its hold is gone as well, and the database closes.
+            provide { omp.core.Settings.Of(ida_settings(dir)), Databases.Live(seat_in(dir)) } {
+                let n: u64 = 0
+                while n < 500 && !events(dir).contains("close:true") && answer(asked(r#"{"action":"list"}"#), dir, "a").contains("\"references\":1") {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    n += 1
+                }
+                assert !answer(asked(r#"{"action":"list"}"#), dir, "a").contains("\"references\":1")
+            }
+        })?
+    }
+}
+
+test "a long analysis goes on without its caller, and ends with the session that began it" {
+    provide { Machine } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.path()
+        lay_program(dir, "elf")?
+        std.sys.Fs.write("$dir/other", [0x7f, 'E', 'L', 'F', 1, 1, 1, 0])?
+        lay_ida(dir, "FAKE_DISASM_OPEN_S=3")?
+        beside_daemon(dir, || {
+            provide { omp.core.Settings.Of(ida_settings(dir)), Databases.Live(Seat { wait_ms: 1500, ..seat_in(dir) }) } {
+                let open = asked(r#"{"action":"open","path":"elf"}"#)
+                let said = answer(open, dir, "a")
+                assert said.starts_with("IDA is still analyzing $dir/elf (opening for 0m); the analysis continues in unit `") && said.contains("`. Retry later, or stop it with `omp ps stop ")
+                let n: u64 = 0
+                while n < 5 && !said.contains("\"lease\"") {
+                    said = answer(open, dir, "a")
+                    n += 1
+                }
+                assert said.contains("\"lease\"") && events(dir).filter({ e => e == "opening" }).len() == 1
+                assert answer(asked(r#"{"action":"open","path":"other"}"#), dir, "b").contains(" still analyzing ")
+                release_others({ s => s != "b" })
+                std.sys.Clock.sleep(std.time.millis(4000))
+                assert events(dir).filter({ e => e == "opening" }).len() == 2 && events(dir).filter({ e => e == "open" }).len() == 1
+            }
+        })?
+    }
+}
+
+test "a worker's environment has what its disassembler needs and never a licence" {
+    let own: Vec<str> = ["IDAUSR=/u", "BN_USER_DIRECTORY=/b", "BN_LICENSE=secret"]
+    let env: Vec<str> = ["PATH=/bin", "bn_license=secret", "PYTHONPATH=/p"]
+    assert worker_env(.Ida, "/ida", own, env) == ["PATH=/bin", "PYTHONPATH=/p", "PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "IDADIR=/ida", "IDAUSR=/u"]
+    let binja = worker_env(.Binja, "/bn", own, env)
+    assert omp.shell.env_value(binja, "PYTHONPATH") == .Some("${binja_python("/bn")}:/p") && omp.shell.env_value(binja, "BN_USER_DIRECTORY") == .Some("/b") && !std.text.join(binja, "\n").contains("secret")
+}
