@@ -60,7 +60,7 @@ priv fn exchange(l: Login, why: Why) -> std.json.Value needs { std.sys.Env, std.
     }
 }
 
-/// The same in a task of its own, where the real environment cannot go.
+/// The same where the real environment cannot go, such as next to a task.
 priv fn exchange_with(vars: Vec<(str, str)>, l: Login, why: Why) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { AuthError } {
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, vars) ?? fail AuthError.of("The environment has a name that cannot be used")) } { exchange(l, why)? }
 }
@@ -169,24 +169,49 @@ pub fn renew(login: Login, refused: str) -> Login needs { Book, std.sys.Env, std
     renew_as(login, Wish { refused: refused.clone(), why: if refused.is_empty() { .Expiry } else { .Refused } })?
 }
 
+/// `renew` for a login whose provider has no policy, such as that of an MCP server. A token that runs out within `window_ms` is renewed.
+///
+/// `ask` gets the login as it stands in the store under the lease and answers its new fields; one that is `null` is removed. It has
+/// to end within a minute by itself. Lease, a stalled holder, saving again and taking a dead login out of use
+/// are as in `renew`: whether an error of `ask` ends the login is for its `definitive` to say, or else for its text.
+pub fn renew_by(login: Login, refused: str, window_ms: i64, ask: |Login| -> Result<std.json.Value, AuthError>) -> Login needs { Book, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { AuthError } {
+    renewed_as(login, Wish { refused: refused.clone(), why: if refused.is_empty() { .Expiry } else { .Refused } }, window_ms, ask)?
+}
+
 pub fn renew_as(login: Login, wish: Wish) -> Login needs { Book, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { AuthError } {
+    let why = wish.why
+    let vars = std.sys.Env.vars()
+    renewed_as(login, wish, renewal_window(login.provider), { l => try exchange_with(vars, l, why) })?
+}
+
+priv fn renewed_as(login: Login, wish: Wish, window_ms: i64, ask: |Login| -> Result<std.json.Value, AuthError>) -> Login needs { Book, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { AuthError } {
     if disabled_reason(login.provider) is .Some(why) { fail AuthError.of("${login.provider} is turned off: $why") }
     let refused = wish.refused.clone()
     let owner = "${std.Uuid.v4() ?? fail AuthError.of("No random numbers")}"
     let provider = login.provider.clone()
     let deadline = now_ms().to_i64() + wish.wait_ms
-    let took_over = false
+    let took_over: Option<LeaseHolder> = .None
     let l = login.clone()
     loop {
         l = find_login(provider, login.id) ?? fail AuthError { message: "The $provider login was removed", code: "renewal-removed", definitive: .Some(true) }
-        let is_fresh = real_expiry(l) > now_ms().to_i64() + renewal_window(provider)
+        let is_fresh = real_expiry(l) > now_ms().to_i64() + window_ms
         if is_fresh && l.access() != refused { return l }
         if refused.is_empty() && real_expiry(l) > now_ms().to_i64() && is_held_back(l) { return l }
         let reason = if wish.keeps_dead { "usage-probe" } else if refused.is_empty() { "" } else { "auth-recovery" }
         match try Book.renewed_far(l, reason) { .Ok(.Some(next)) => return next, .Ok(.None) => {}, .Err(e) => return spared(l, refused, e)? }
+        if is_borrowed(l) {
+            if refused.is_empty() && real_expiry(l) > now_ms().to_i64() { return l }
+            fail AuthError { message: borrowed_text(provider), code: "renewal-borrowed", definitive: .Some(false) }
+        }
+        // The one who stalled may still save the next token. Sending the spent one again would only be refused again.
+        if waits_for_stalled(l) {
+            if now_ms().to_i64() >= deadline { return spared(l, refused, AuthError { message: "OAuth token refresh timed out for provider: $provider", code: "renewal-timeout" })? }
+            std.tasks.sleep(std.time.millis(50)) ?? fail AuthError { message: "credential refresh aborted", code: "renewal-aborted" }
+            continue
+        }
         match Book.lease(l.id, owner, now_ms().to_i64() + LEASE_MS) {
             .Refused => {},
-            .Taken { stalled } => { took_over = stalled; break },
+            .Taken { stalled } => { took_over = stalled.clone(); break },
         }
         if now_ms().to_i64() >= deadline { return spared(l, refused, AuthError { message: "OAuth token refresh timed out for provider: $provider", code: "renewal-timeout" })? }
         std.tasks.sleep(std.time.millis(50)) ?? fail AuthError { message: "credential refresh aborted", code: "renewal-aborted" }
@@ -195,28 +220,45 @@ pub fn renew_as(login: Login, wish: Wish) -> Login needs { Book, std.sys.Env, st
     // rest runs in a `defer`, which no cancel reaches.
     let done: Option<Result<Login, AuthError>> = .None
     {
-        defer { done = .Some(try renewed_under_lease(l, wish, owner, took_over)) }
+        defer { done = .Some(try renewed_under_lease(l, wish, window_ms, owner, took_over, ask)) }
     }
     match done { .Some(.Ok(next)) => next.clone(), .Some(.Err(e)) => fail e.clone(), .None => fail AuthError.of("credential refresh aborted") }
 }
 
+priv fn borrowed_text(provider: str) -> str {
+    "The $provider login belongs to another omp's store, which cannot be written right now, so only that omp may renew it. Close it and start this one again, or run /login $provider for a login of its own here."
+}
+
+/// Whether the login still has the refresh token that was refused while a stalled process may be saving the next.
+priv fn waits_for_stalled(l: Login) -> bool needs { Book, std.sys.Clock } {
+    let id = "${l.id}"
+    let mark = ""
+    Book.memory({ mut m => mark = m.stalled.get(id) ?? "" })
+    let .Ok(p) = try mark.split_once(" ") else { return false }
+    if p.after == l.refresh() && (std.text.parse_i64(p.before) ?? 0) > now_ms().to_i64() { return true }
+    Book.memory({ mut m => let _ = m.stalled.remove(id) })
+    false
+}
+
+/// Takes the lease again and again until it is cancelled.
+priv fn kept_alive(id: i64, owner: str) -> Result<std.json.Value, AuthError> needs { Book, std.sys.Clock, std.tasks.Tasks } {
+    while (try std.tasks.sleep(std.time.millis(LEASE_MS / 3))) is .Ok(_) { let _ = Book.lease(id, owner, now_ms().to_i64() + LEASE_MS) }
+    .Err(AuthError.of("credential refresh aborted"))
+}
+
 /// The renewal itself, from the lease to the saved login.
-priv fn renewed_under_lease(held: Login, wish: Wish, owner: str, took_over: bool) -> Login needs { Book, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { AuthError } {
-    defer Book.release(held.id, owner)
+priv fn renewed_under_lease(held: Login, wish: Wish, window_ms: i64, owner: str, took_over: Option<LeaseHolder>, ask: |Login| -> Result<std.json.Value, AuthError>) -> Login needs { Book, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { AuthError } {
+    let is_handed_back = false
+    defer { if !is_handed_back { Book.release(held.id, owner) } }
     let refused = wish.refused.clone()
     let l = held.clone()
     let provider = l.provider.clone()
     // Somebody may have renewed it between the look and the lease.
     let now = find_login(provider, l.id) ?? fail AuthError { message: "The $provider login was removed", code: "renewal-removed", definitive: .Some(true) }
-    if now.access() != l.access() && real_expiry(now) > now_ms().to_i64() + renewal_window(provider) { return now }
+    if now.access() != l.access() && real_expiry(now) > now_ms().to_i64() + window_ms { return now }
     l = now
-    let why = wish.why
-    let vars = std.sys.Env.vars()
-    let answer = omp.core.beside({ => try exchange_with(vars, l, why) }, { =>
-        let _ = try std.tasks.sleep(std.time.millis(200))
-        let _ = Book.lease(l.id, owner, now_ms().to_i64() + LEASE_MS)
-        .None
-    })
+    // The request stays with the caller, for `ask` cannot go into a task. What goes there keeps the lease until the answer is here.
+    let answer = omp.core.beside({ => kept_alive(l.id, owner) }, { => .Some(ask(l)) })
     match answer {
         .Ok(data) => {
             let next = l.clone()
@@ -232,12 +274,19 @@ priv fn renewed_under_lease(held: Login, wish: Wish, owner: str, took_over: bool
         .Err(e) => {
             if !is_over(e) { return spared(l, refused, e)? }
             // The one who held the lease before may have spent this token and still be saving the next.
-            if took_over { return spared(l, refused, AuthError { message: "OAuth refresh for $provider waits for a stalled refresher that may still save its token", code: "renewal-stalled" })? }
+            if took_over is .Some(before) {
+                let mark = "${before.until_ms + STALLED_MS} ${l.refresh()}"
+                Book.memory({ mut m => m.stalled.insert("${l.id}", mark.clone()) })
+                Book.hand_back(l.id, owner, before)
+                is_handed_back = true
+                return spared(l, refused, AuthError { message: "OAuth refresh for $provider waits for a stalled refresher that may still save its token", code: "renewal-stalled" })?
+            }
             if wish.keeps_dead { fail e }
             if Book.disable(l.id, "oauth refresh failed: ${e.message}", l.data, owner) { note_sign_out(l, "oauth refresh failed: ${e.message}"); fail AuthError { definitive: .Some(true), ..e } }
             let other = find_login(provider, l.id) ?? fail AuthError { definitive: .Some(true), ..e }
             if other.access() != l.access() { return other }
-            fail e
+            // The login is still in use, somebody has changed it meanwhile.
+            fail AuthError { definitive: .Some(false), ..e }
         },
     }
 }
@@ -288,7 +337,7 @@ priv fn save_renewed(old: Login, data: std.json.Value, owner: str) -> bool needs
 
 /// After a renewal that failed for now, a token that still works goes on. A refused one does not.
 priv fn spared(l: Login, refused: str, e: AuthError) -> Login needs { Book, std.sys.Clock } fails { AuthError } {
-    if !refused.is_empty() || real_expiry(l) <= now_ms().to_i64() { fail e.clone() }
+    if !refused.is_empty() || real_expiry(l) <= now_ms().to_i64() { fail AuthError { definitive: .Some(false), ..e.clone() } }
     let id = "${l.id}"
     let mark = "${now_ms().to_i64() + RETRY_MS} ${l.access()}"
     Book.memory({ mut m => m.held_back.insert(id.clone(), mark.clone()) })
