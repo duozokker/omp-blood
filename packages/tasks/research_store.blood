@@ -1,0 +1,317 @@
+/// What autoresearch keeps between turns and sessions: one SQLite file per repository, in the format of upstream.
+namespace omp.tasks
+
+priv const RESEARCH_SCHEMA: str = r#"
+CREATE TABLE IF NOT EXISTS sessions (
+	id INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	goal TEXT,
+	primary_metric TEXT NOT NULL,
+	metric_unit TEXT NOT NULL DEFAULT '',
+	direction TEXT NOT NULL DEFAULT 'lower',
+	preferred_command TEXT,
+	branch TEXT,
+	baseline_commit TEXT,
+	current_segment INTEGER NOT NULL DEFAULT 0,
+	max_iterations INTEGER,
+	scope_paths_json TEXT NOT NULL DEFAULT '[]',
+	off_limits_json TEXT NOT NULL DEFAULT '[]',
+	constraints_json TEXT NOT NULL DEFAULT '[]',
+	secondary_metrics_json TEXT NOT NULL DEFAULT '[]',
+	notes TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	closed_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS runs (
+	id INTEGER PRIMARY KEY,
+	session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	segment INTEGER NOT NULL,
+	command TEXT NOT NULL,
+	started_at INTEGER NOT NULL,
+	completed_at INTEGER,
+	duration_ms INTEGER,
+	exit_code INTEGER,
+	timed_out INTEGER NOT NULL DEFAULT 0,
+	parsed_primary REAL,
+	parsed_metrics_json TEXT,
+	parsed_asi_json TEXT,
+	pre_run_dirty_paths_json TEXT NOT NULL DEFAULT '[]',
+	log_path TEXT NOT NULL,
+	status TEXT,
+	description TEXT,
+	metric REAL,
+	metrics_json TEXT,
+	asi_json TEXT,
+	commit_hash TEXT,
+	confidence REAL,
+	modified_paths_json TEXT,
+	scope_deviations_json TEXT,
+	justification TEXT,
+	flagged INTEGER NOT NULL DEFAULT 0,
+	flagged_reason TEXT,
+	logged_at INTEGER,
+	abandoned_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS runs_session_segment_idx ON runs(session_id, segment);
+CREATE INDEX IF NOT EXISTS runs_pending_idx ON runs(session_id, status, abandoned_at);
+PRAGMA user_version = 1;
+"#
+
+/// What is optimised in one repository, and how.
+pub struct Study {
+    /// 0 until it is saved.
+    pub id: i64 = 0
+    pub name: str
+    pub goal: Option<str> = .None
+    pub metric: str
+    pub unit: str = ""
+    pub higher: bool = false
+    pub branch: Option<str> = .None
+    /// The commit a cleared study goes back to.
+    pub baseline: Option<str> = .None
+    /// Runs are compared within a segment only.
+    pub segment: i64 = 0
+    pub max: Option<i64> = .None
+    pub scope: Vec<str> = []
+    pub off_limits: Vec<str> = []
+    pub constraints: Vec<str> = []
+    pub secondary: Vec<str> = []
+    pub notes: str = ""
+}
+
+/// One run of the benchmark.
+pub struct Trial {
+    pub id: i64 = 0
+    pub study: i64
+    pub segment: i64
+    pub started_ms: i64
+    /// Nothing while it runs.
+    pub completed_ms: Option<i64> = .None
+    pub duration_ms: Option<i64> = .None
+    pub code: Option<i64> = .None
+    pub timed_out: bool = false
+    /// What its output said.
+    pub parsed: Option<f64> = .None
+    pub parsed_metrics: Vec<(str, f64)> = []
+    pub parsed_asi: Option<std.json.Value> = .None
+    /// Files that were changed before it.
+    pub dirty: Vec<str> = []
+    pub log: str = ""
+    /// `keep`, `discard`, `crash`, `checks_failed`; empty until it is logged.
+    pub status: str = ""
+    pub description: str = ""
+    pub value: f64 = 0.0
+    pub metrics: Vec<(str, f64)> = []
+    pub asi: Option<std.json.Value> = .None
+    pub commit: Option<str> = .None
+    pub confidence: Option<f64> = .None
+    pub modified: Vec<str> = []
+    /// Of those, the ones outside the scope or off limits.
+    pub deviations: Vec<str> = []
+    pub justification: Option<str> = .None
+    pub flagged: bool = false
+    pub flag_reason: Option<str> = .None
+    pub logged_ms: i64 = 0
+}
+
+pub const BENCHMARK: str = "bash autoresearch.sh"
+
+/// The database of a repository and the folder for what its runs print.
+pub struct Bench { pub db: str, pub dir: str }
+
+pub fn bench_of(cwd: str) -> Bench needs { std.sys.Fs, std.sys.Env } {
+    let root = match omp.git.find(cwd) { .Some(r) => r.root, .None => cwd.clone() }
+    let at = if root.starts_with("/") { root[1..root.len()].clone() } else { root }
+    let base = std.sys.Env.var("OMP_AUTORESEARCH_DB_DIR") ?? std.path.join(omp.core.config_root(), "autoresearch")
+    let dir = std.path.join(base, "--${at.replace("/", "-").replace("\\", "-").replace(":", "-")}--")
+    Bench { db: "$dir.db", dir }
+}
+
+pub fn Bench.exists(b: Bench) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(b.db) ?? false }
+
+/// Runs `job` on the open database, in one transaction, and closes it whatever happens.
+priv fn on_bench<T>(b: Bench, job: |mut bsqlite.Database| -> T from { job } fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    let db = open_db(b.db, "runs_pending_idx", RESEARCH_SCHEMA)?
+    defer bsqlite.Database.close(move db)
+    in_write(mut db, job)?
+}
+
+priv fn a_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn a_text_or_null(s: Option<str>) -> bsqlite.OwnedVal { match s { .Some(t) => a_text(t), .None => .Null } }
+priv fn an_int_or_null(n: Option<i64>) -> bsqlite.OwnedVal { match n { .Some(i) => .Int(i), .None => .Null } }
+priv fn a_real_or_null(x: Option<f64>) -> bsqlite.OwnedVal { match x { .Some(f) => .Real(f), .None => .Null } }
+priv fn a_list(items: Vec<str>) -> bsqlite.OwnedVal { a_text(omp.core.list(omp.core.texts(items)).encode()) }
+priv fn a_json_or_null(v: Option<std.json.Value>) -> bsqlite.OwnedVal { match v { .Some(j) => a_text(j.encode()), .None => .Null } }
+
+priv fn some_int(r: bsqlite.OutRow, i: u64) -> Option<i64> { if r.vals[i] is .Null { .None } else { .Some(int_col(r, i)) } }
+priv fn some_real(r: bsqlite.OutRow, i: u64) -> Option<f64> { if r.vals[i] is .Null { .None } else { .Some(real_col(r, i)) } }
+priv fn some_json(r: bsqlite.OutRow, i: u64) -> Option<std.json.Value> {
+    match std.json.Value.parse(some_text(r, i)?) ?? .Null { .Null => .None, v => .Some(v) }
+}
+
+priv fn strings_col(r: bsqlite.OutRow, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let wrapped = std.json.Value.parse("{\"v\":${some_text(r, i) ?? "[]"}}") ?? .Null
+    for v in omp.core.items_at(wrapped, "v") { if v is .Str(s) { out.push(s.clone()) } }
+    out
+}
+
+priv fn numbers_col(r: bsqlite.OutRow, i: u64) -> Vec<(str, f64)> { numbers_of(some_json(r, i) ?? .Null) }
+
+/// Names an object of JavaScript would not hold as data.
+priv fn is_denied_key(key: str) -> bool { key == "__proto__" || key == "constructor" || key == "prototype" }
+
+/// The numbers of an object, in its order.
+priv fn numbers_of(v: std.json.Value) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    omp.core.each_field(v, { key, x =>
+        if x is .Number(_) && !is_denied_key(key) && x.as_f64() is .Some(n) && n.is_finite() { put_number(mut out, key, n) }
+    })
+    out
+}
+
+priv fn put_number(mut list: Vec<(str, f64)>, key: str, value: f64) {
+    for i in 0..list.len() { if list[i].0 == key { list[i] = (key.clone(), value); return } }
+    list.push((key.clone(), value))
+}
+
+priv fn number_named(list: Vec<(str, f64)>, key: str) -> Option<f64> {
+    for (k, v) in list { if k == key { return .Some(v) } }
+    .None
+}
+
+priv fn numbers_json(list: Vec<(str, f64)>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    for (k, v) in list { o.float(k, v) }
+    omp.core.Obj.done(move o)
+}
+
+priv const STUDY_COLUMNS: str = "id, name, goal, primary_metric, metric_unit, direction, branch, baseline_commit, current_segment, max_iterations, scope_paths_json, off_limits_json, constraints_json, secondary_metrics_json, notes"
+
+priv fn find_study(mut db: bsqlite.Database, rest: str, args: Vec<bsqlite.OwnedVal>) -> Option<Study> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT $STUDY_COLUMNS FROM sessions WHERE $rest ORDER BY id DESC LIMIT 1", args.view_of())?.rows
+    if rows.is_empty() { return .None }
+    let r = rows[0].clone()
+    .Some(Study {
+        id: int_col(r, 0), name: text_col(r, 1), goal: some_text(r, 2), metric: text_col(r, 3)
+        unit: text_col(r, 4), higher: text_col(r, 5) == "higher", branch: some_text(r, 6), baseline: some_text(r, 7)
+        segment: int_col(r, 8), max: some_int(r, 9), scope: strings_col(r, 10), off_limits: strings_col(r, 11), constraints: strings_col(r, 12)
+        secondary: strings_col(r, 13), notes: text_col(r, 14)
+    })
+}
+
+/// The open study of a branch; without a repository that of no branch. A missing database stays missing.
+pub fn study_on(b: Bench, branch: Option<str>) -> Option<Study> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !b.exists() { return .None }
+    on_bench(b, { mut db =>
+        match branch {
+            .Some(name) => find_study(mut db, "closed_at IS NULL AND branch = ?", [a_text(name)])?,
+            .None => find_study(mut db, "closed_at IS NULL AND branch IS NULL", [])?,
+        }
+    })?
+}
+
+/// The open study that was begun last, on whichever branch.
+pub fn newest_study(b: Bench) -> Option<Study> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    on_bench(b, { mut db => find_study(mut db, "closed_at IS NULL", [])? })?
+}
+
+/// Writes a study down, a new one under a new id, and answers it.
+pub fn save_study(b: Bench, s: Study) -> Study needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = now_ms()
+    on_bench(b, { mut db =>
+        let out = s.clone()
+        if s.id == 0 {
+            let first: Vec<bsqlite.OwnedVal> = [a_text(s.name), a_text(s.metric), a_text(BENCHMARK), .Int(now)]
+            let _ = db.exec_params("INSERT INTO sessions (name, primary_metric, preferred_command, created_at) VALUES (?, ?, ?, ?)", first.view_of())?
+            out.id = int_col(db.query("SELECT MAX(id) FROM sessions")?.rows[0], 0)
+        }
+        let args: Vec<bsqlite.OwnedVal> = [
+            a_text_or_null(s.goal), a_text(s.metric), a_text(s.unit), a_text(if s.higher { "higher" } else { "lower" }), a_text_or_null(s.branch), a_text_or_null(s.baseline)
+            .Int(s.segment), an_int_or_null(s.max), a_list(s.scope), a_list(s.off_limits), a_list(s.constraints), a_list(s.secondary), a_text(s.notes), .Int(out.id)
+        ]
+        let _ = db.exec_params("UPDATE sessions SET goal = ?, primary_metric = ?, metric_unit = ?, direction = ?, branch = ?, baseline_commit = ?, current_segment = ?, max_iterations = ?, scope_paths_json = ?, off_limits_json = ?, constraints_json = ?, secondary_metrics_json = ?, notes = ? WHERE id = ?", args.view_of())?
+        out
+    })?
+}
+
+pub fn close_study(b: Bench, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [.Int(now_ms()), .Int(id)]
+    on_bench(b, { mut db => let _ = db.exec_params("UPDATE sessions SET closed_at = ? WHERE id = ?", args.view_of())? })?
+}
+
+priv const TRIAL_COLUMNS: str = "id, session_id, segment, started_at, completed_at, duration_ms, exit_code, timed_out, parsed_primary, parsed_metrics_json, parsed_asi_json, pre_run_dirty_paths_json, log_path, status, description, metric, metrics_json, asi_json, commit_hash, confidence, modified_paths_json, scope_deviations_json, justification, flagged, flagged_reason, logged_at"
+
+priv fn trials_where(b: Bench, rest: str, study: i64) -> Vec<Trial> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [.Int(study)]
+    let rows = on_bench(b, { mut db => db.query_params("SELECT $TRIAL_COLUMNS FROM runs WHERE session_id = ? AND $rest", args.view_of())?.rows })?
+    rows.map({ r => trial_of(r) })
+}
+
+priv fn trial_of(r: bsqlite.OutRow) -> Trial {
+    let status = text_col(r, 13)
+    Trial {
+        id: int_col(r, 0), study: int_col(r, 1), segment: int_col(r, 2), started_ms: int_col(r, 3)
+        completed_ms: some_int(r, 4), duration_ms: some_int(r, 5), code: some_int(r, 6), timed_out: int_col(r, 7) != 0, parsed: some_real(r, 8)
+        parsed_metrics: numbers_col(r, 9), parsed_asi: some_json(r, 10), dirty: strings_col(r, 11), log: text_col(r, 12), status
+        description: text_col(r, 14), value: real_col(r, 15), metrics: numbers_col(r, 16), asi: some_json(r, 17)
+        commit: some_text(r, 18), confidence: some_real(r, 19), modified: strings_col(r, 20), deviations: strings_col(r, 21)
+        justification: some_text(r, 22), flagged: int_col(r, 23) != 0, flag_reason: some_text(r, 24)
+        logged_ms: int_col(r, 25)
+    }
+}
+
+pub fn logged_trials(b: Bench, study: i64) -> Vec<Trial> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    trials_where(b, "status IN ('keep', 'discard', 'crash', 'checks_failed') ORDER BY id", study)?
+}
+
+/// The run that still has to be logged. It may have been cut short.
+pub fn pending_trial(b: Bench, study: i64) -> Option<Trial> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let found = trials_where(b, "status IS NULL AND abandoned_at IS NULL ORDER BY id DESC LIMIT 1", study)?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// Gives up the runs nobody logged and answers how many there were.
+pub fn abandon_trials(b: Bench, study: i64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let n = trials_where(b, "status IS NULL AND abandoned_at IS NULL", study)?.len()
+    let args: Vec<bsqlite.OwnedVal> = [.Int(now_ms()), .Int(study)]
+    on_bench(b, { mut db => let _ = db.exec_params("UPDATE runs SET abandoned_at = ? WHERE session_id = ? AND status IS NULL AND abandoned_at IS NULL", args.view_of())? })?
+    n
+}
+
+pub fn start_trial(b: Bench, t: Trial) -> Trial needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [.Int(t.study), .Int(t.segment), a_text(BENCHMARK), .Int(t.started_ms), a_text(t.log), a_list(t.dirty)]
+    let out = t.clone()
+    out.id = on_bench(b, { mut db =>
+        let _ = db.exec_params("INSERT INTO runs (session_id, segment, command, started_at, log_path, pre_run_dirty_paths_json) VALUES (?, ?, ?, ?, ?, ?)", args.view_of())?
+        int_col(db.query("SELECT MAX(id) FROM runs")?.rows[0], 0)
+    })?
+    out
+}
+
+/// Writes down how a run ended.
+pub fn save_ending(b: Bench, t: Trial) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let metrics: Option<std.json.Value> = if t.parsed_metrics.is_empty() { .None } else { .Some(numbers_json(t.parsed_metrics)) }
+    let args: Vec<bsqlite.OwnedVal> = [
+        an_int_or_null(t.completed_ms), an_int_or_null(t.duration_ms), an_int_or_null(t.code), .Int(if t.timed_out { 1 } else { 0 }), a_real_or_null(t.parsed)
+        a_json_or_null(metrics), a_json_or_null(t.parsed_asi), a_text(t.log), .Int(t.id)
+    ]
+    on_bench(b, { mut db => let _ = db.exec_params("UPDATE runs SET completed_at = ?, duration_ms = ?, exit_code = ?, timed_out = ?, parsed_primary = ?, parsed_metrics_json = ?, parsed_asi_json = ?, log_path = ? WHERE id = ?", args.view_of())? })?
+}
+
+/// Writes down what was made of a run.
+pub fn save_verdict(b: Bench, t: Trial) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [
+        a_text(t.status), a_text(t.description), .Real(t.value), a_text(numbers_json(t.metrics).encode()), a_json_or_null(t.asi), a_text_or_null(t.commit), a_real_or_null(t.confidence)
+        a_list(t.modified), a_list(t.deviations), a_text_or_null(t.justification), .Int(t.logged_ms), .Int(t.id)
+    ]
+    on_bench(b, { mut db => let _ = db.exec_params("UPDATE runs SET status = ?, description = ?, metric = ?, metrics_json = ?, asi_json = ?, commit_hash = ?, confidence = ?, modified_paths_json = ?, scope_deviations_json = ?, justification = ?, logged_at = ? WHERE id = ?", args.view_of())? })?
+}
+
+/// Marks a run as suspect. False when the study has no such run.
+pub fn flag_trial(b: Bench, study: i64, id: i64, reason: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if trials_where(b, "id = $id", study)?.is_empty() { return false }
+    let args: Vec<bsqlite.OwnedVal> = [a_text(reason), .Int(id)]
+    on_bench(b, { mut db => let _ = db.exec_params("UPDATE runs SET flagged = 1, flagged_reason = ? WHERE id = ?", args.view_of())? })?
+    true
+}

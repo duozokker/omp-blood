@@ -2,7 +2,7 @@
 namespace omp.modes
 
 /// Puts a prompt behind those of its session. One that comes while the agent runs stops the running one, like a cancel before it.
-priv fn queue_prompt(l: AcpLink, lanes: AcpLanes, call: AcpCall) needs { AcpHost } {
+priv fn queue_prompt(l: AcpLink, call: AcpCall) {
     let id = omp.core.text_or(call.params, "sessionId", "")
     let input = prompt_input(omp.core.items_at(call.params, "prompt"))
     let (found, interrupts, wake): (bool, bool, bool) = std.sync.Shared.with_mutex(l.desk) { mut d =>
@@ -17,29 +17,29 @@ priv fn queue_prompt(l: AcpLink, lanes: AcpLanes, call: AcpCall) needs { AcpHost
     }
     if !found { acp_send(l, [acp_error(call.id, no_session(id))]) }
     if interrupts { stop_turn(l, id, false) }
-    if wake { let _ = lanes.prompts.send(id) }
+    if wake { add_job(l, .Prompts { session: id.clone() }) }
 }
 
-priv fn serve_prompts(l: AcpLink, lane: std.sync.Channel<str>) needs { AcpHost, std.sys.Clock } {
+/// Works through the prompts of a session.
+priv fn serve_prompts(l: AcpLink, id: str) needs { AcpHost, std.sys.Clock } {
     loop {
-        let id = try { lane.recv()? } catch { std.sync.ChannelClosed {} => return }
-        loop {
-            let next: Option<AcpPrompt> = std.sync.Shared.with_mutex(l.desk) { mut d =>
-                let .Some(i) = session_at(d, id) else { return .None }
-                let .Ok(p) = try d.sessions[i].prompts.remove(0) else {
-                    d.sessions[i].served = false
-                    return .None
-                }
-                d.sessions[i].live = .Some(p.id.clone())
-                d.sessions[i].stop = p.cancelled
-                d.sessions[i].last = .None
-                .Some(p)
+        let next: Option<AcpPrompt> = std.sync.Shared.with_mutex(l.desk) { mut d =>
+            let .Some(i) = session_at(d, id) else { return .None }
+            d.sessions[i].working = false
+            let .Ok(p) = try d.sessions[i].prompts.remove(0) else {
+                d.sessions[i].served = false
+                return .None
             }
-            let .Some(p) = next else { break }
-            let before = AcpHost.spent(id).usage
-            std.sync.Shared.with_mutex(l.desk) { mut d => if session_at(d, id) is .Some(i) { d.sessions[i].before = before } }
-            answer_prompt(l, id, p)
+            d.sessions[i].live = .Some(p.id.clone())
+            d.sessions[i].stop = p.cancelled
+            d.sessions[i].last = .None
+            d.sessions[i].used = omp.core.Usage {}
+            d.sessions[i].working = true
+            d.sessions[i].turn += 1
+            .Some(p)
         }
+        let .Some(p) = next else { return }
+        answer_prompt(l, id, p)
     }
 }
 
@@ -71,11 +71,7 @@ priv fn answer_prompt(l: AcpLink, id: str, p: AcpPrompt) needs { AcpHost, std.sy
 }
 
 priv fn set_running(l: AcpLink, id: str, on: bool) {
-    std.sync.Shared.with_mutex(l.desk) { mut d =>
-        let .Some(i) = session_at(d, id) else { return }
-        d.sessions[i].running = on
-        if on { d.sessions[i].turn += 1 }
-    }
+    std.sync.Shared.with_mutex(l.desk) { mut d => if session_at(d, id) is .Some(i) { d.sessions[i].running = on } }
 }
 
 priv fn everything_queued(l: AcpLink, id: str) -> Vec<omp.core.Message> {
@@ -154,30 +150,25 @@ priv fn run_failure(m: omp.core.Message) -> AcpRefusal {
     AcpRefusal { code: -32603, message: "Internal error: $what${if why.is_empty() { "" } else { ": $why" }}", data: omp.core.Obj.done(move data) }
 }
 
-priv fn since(before: u64, after: u64) -> u64 { if after > before { after - before } else { 0 } }
-
 /// What a turn used, or none when it asked no model.
-priv fn turn_usage(before: omp.core.Usage, after: omp.core.Usage) -> Option<std.json.Value> {
-    let total = since(before.total, after.total)
-    if total == 0 { return .None }
+priv fn turn_usage(used: omp.core.Usage) -> Option<std.json.Value> {
+    if used.total == 0 { return .None }
     let o = omp.core.Obj.new()
-    o.uint("inputTokens", since(before.input, after.input))
-    o.uint("outputTokens", since(before.output, after.output))
-    o.uint("totalTokens", total)
-    let (read, written) = (since(before.cache_read, after.cache_read), since(before.cache_write, after.cache_write))
-    if read > 0 { o.uint("cachedReadTokens", read) }
-    if written > 0 { o.uint("cachedWriteTokens", written) }
+    o.uint("inputTokens", used.input)
+    o.uint("outputTokens", used.output)
+    o.uint("totalTokens", used.total)
+    if used.cache_read > 0 { o.uint("cachedReadTokens", used.cache_read) }
+    if used.cache_write > 0 { o.uint("cachedWriteTokens", used.cache_write) }
     .Some(omp.core.Obj.done(move o))
 }
 
 /// Answers the open prompt, unless a cancel already did.
 priv fn settle_prompt(l: AcpLink, id: str, how: Result<str, AcpRefusal>) needs { AcpHost } {
     tell_changes(l, id)
-    let after = AcpHost.spent(id).usage
-    std.sync.Shared.with_mutex(l.desk) { mut d => close_prompt(l, mut d, id, how, after) }
+    std.sync.Shared.with_mutex(l.desk) { mut d => close_prompt(l, mut d, id, how) }
 }
 
-priv fn close_prompt(l: AcpLink, mut d: AcpDesk, id: str, how: Result<str, AcpRefusal>, after: omp.core.Usage) {
+priv fn close_prompt(l: AcpLink, mut d: AcpDesk, id: str, how: Result<str, AcpRefusal>) {
     let .Some(i) = session_at(d, id) else { return }
     let .Some(prompt) = d.sessions[i].live.clone() else { return }
     d.sessions[i].live = .None
@@ -188,7 +179,7 @@ priv fn close_prompt(l: AcpLink, mut d: AcpDesk, id: str, how: Result<str, AcpRe
         .Ok(reason) => {
             let o = omp.core.Obj.new()
             o.text("stopReason", reason)
-            if turn_usage(d.sessions[i].before, after) is .Some(u) { o.put("usage", u) }
+            if turn_usage(d.sessions[i].used) is .Some(u) { o.put("usage", u) }
             acp_answer(prompt, omp.core.Obj.done(move o))
         },
         .Err(why) => acp_error(prompt, why),
@@ -197,8 +188,8 @@ priv fn close_prompt(l: AcpLink, mut d: AcpDesk, id: str, how: Result<str, AcpRe
 }
 
 /// Stops the running prompt and answers it at once; its run ends on its own. `all`: nothing that was sent before begins either.
-priv fn stop_turn(l: AcpLink, id: str, all: bool) needs { AcpHost } {
-    let after = AcpHost.spent(id).usage
+/// The reader calls this, so it asks the host nothing: a session that compacts would keep everybody's requests waiting.
+priv fn stop_turn(l: AcpLink, id: str, all: bool) {
     std.sync.Shared.with_mutex(l.desk) { mut d =>
         let .Some(i) = session_at(d, id) else { return }
         if all { for k in 0..d.sessions[i].prompts.len() { d.sessions[i].prompts[k].cancelled = true } }
@@ -207,8 +198,8 @@ priv fn stop_turn(l: AcpLink, id: str, all: bool) needs { AcpHost } {
         drop_steering(mut d.sessions[i])
         acp_send(l, session_updates(id, fail_cards(mut d.sessions[i].teller)))
         acp_send(l, stop_asking(mut d, id, false))
-        close_prompt(l, mut d, id, .Ok("cancelled"), after)
-        if d.sessions[i].running { d.stopping.push((id.clone(), d.sessions[i].turn)) }
+        close_prompt(l, mut d, id, .Ok("cancelled"))
+        if d.sessions[i].working { d.stopping.push((id.clone(), d.sessions[i].turn)) }
     }
 }
 
@@ -224,7 +215,7 @@ priv fn drop_steering(mut s: AcpSession) {
     s.follow_up = of_jobs(s.follow_up)
 }
 
-priv fn cancel_session(l: AcpLink, id: str) needs { AcpHost } { if is_known(l, id) { stop_turn(l, id, true) } }
+priv fn cancel_session(l: AcpLink, id: str) { if is_known(l, id) { stop_turn(l, id, true) } }
 
 /// `_session/steering`: words for the turn that runs. A client whose words find no turn sends them as a prompt.
 priv fn steer_session(l: AcpLink, params: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { HostError } {
@@ -268,12 +259,12 @@ priv fn close_session(l: AcpLink, id: str, discard: bool) needs { AcpHost, std.s
     stop_turn(l, id, false)
     refuse_waiting(l, id)
     let begun = wall_ms()
-    while is_running_session(l, id) && wall_ms() - begun < CANCEL_MS { std.sys.Clock.sleep(std.time.millis(4)) }
+    while is_working_session(l, id) && wall_ms() - begun < CANCEL_MS { std.sys.Clock.sleep(std.time.millis(4)) }
     drop_session(l, id, discard)
 }
 
-priv fn is_running_session(l: AcpLink, id: str) -> bool {
-    std.sync.Shared.with_mutex(l.desk) { mut d => match session_at(d, id) { .Some(i) => d.sessions[i].running, .None => false } }
+priv fn is_working_session(l: AcpLink, id: str) -> bool {
+    std.sync.Shared.with_mutex(l.desk) { mut d => match session_at(d, id) { .Some(i) => d.sessions[i].working, .None => false } }
 }
 
 priv fn refuse_waiting(l: AcpLink, id: str) {
@@ -285,7 +276,15 @@ priv fn refuse_waiting(l: AcpLink, id: str) {
 }
 
 priv fn drop_session(l: AcpLink, id: str, discard: bool) needs { AcpHost } {
-    refuse_waiting(l, id)
-    std.sync.Shared.with_mutex(l.desk) { mut d => if session_at(d, id) is .Some(i) { let _ = try d.sessions.remove(i) } }
+    forget_session(l, id)
     AcpHost.close(id, discard)
+}
+
+/// Takes a session from the client. The host still has it.
+priv fn forget_session(l: AcpLink, id: str) {
+    refuse_waiting(l, id)
+    std.sync.Shared.with_mutex(l.desk) { mut d =>
+        close_prompt(l, mut d, id, .Ok("cancelled"))
+        if session_at(d, id) is .Some(i) { let _ = try d.sessions.remove(i) }
+    }
 }
