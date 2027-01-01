@@ -1,0 +1,366 @@
+/// One chat request of a client of the gateway, whatever format it speaks (`auth-gateway/{server,dispatch,caller-options}.ts`).
+namespace omp.auth
+
+/// The formats clients speak. Each has a file of its own that reads its requests and writes its answers.
+@derive(Copy, Eq)
+priv enum GatewayWire { Chat, Messages, Responses }
+
+priv fn GatewayWire.label(w: GatewayWire) -> str { match w { .Chat => "openai-chat", .Messages => "anthropic-messages", .Responses => "openai-responses" } }
+/// The api whose models come first when several providers have one of this name.
+priv fn GatewayWire.api(w: GatewayWire) -> str { match w { .Chat => "openai-completions", .Messages => "anthropic-messages", .Responses => "openai-responses" } }
+
+/// A request as it was understood.
+priv struct GatewayAsked {
+    req: omp.core.ModelRequest
+    /// The model as the client called it, which the answer repeats.
+    name: str
+    is_stream: bool = false
+    wants_usage: bool = false
+    /// What the client calls its conversation, or `""`.
+    key: str = ""
+    /// The structure the answer must have, as chat completions word it.
+    format: Option<std.json.Value> = .None
+    /// Tokens the client gives the model to think, whatever the effort.
+    budget: Option<std.json.Value> = .None
+    /// Wants to hear what was changed in its history.
+    tells_changes: bool = false
+    /// Wishes no provider is told.
+    dropped: Vec<str> = []
+}
+
+/// A request that can be sent.
+priv struct GatewayTurn {
+    wire: GatewayWire
+    asked: GatewayAsked
+    /// Under which its login is chosen.
+    session: str
+    /// Nothing for a provider that needs no key.
+    credential: Option<omp.core.Credential>
+    visit: Option<Visit>
+    /// The install, host and program the tokens are counted for.
+    burner: (str, Option<str>, str)
+    request_id: str
+    started_ms: i64
+    peer: str
+}
+
+/// An answer without a model, as status, kind and text.
+@derive(std.Eq, std.Show)
+priv struct GatewayRefusal { status: u16, kind: str, message: str, retry_s: u64 = 0 }
+
+priv fn bad_ask(message: str) -> GatewayRefusal { GatewayRefusal { status: 400, kind: "invalid_request_error", message: message.clone() } }
+
+priv fn refusal_reply(r: GatewayRefusal, wire: GatewayWire) -> http.Response {
+    let answer = reply_json(r.status, match wire { .Chat | .Responses => chat_error(r.kind, r.message), .Messages => messages_error(r.kind, r.message) })
+    if r.retry_s > 0 { answer.with_header("Retry-After", "${r.retry_s}") } else { answer }
+}
+
+priv fn gateway_header(a: GatewayAsk, name: str) -> Option<str> {
+    for (k, v) in a.headers { if k == name && !v.is_empty() { return .Some(v.clone()) } }
+    .None
+}
+
+// Whose conversation it is
+
+priv const KEY_HEADERS: [str; 9] = ["x-prompt-cache-key", "x-claude-code-session-id", "x-session-affinity", "session-id", "session_id", "thread-id", "conversation_id", "x-session-id", "x-conversation-id"]
+
+/// The session in the `user_id` of Claude Code, which was `user_<hash>_account_<id>_session_<id>` once and is JSON now.
+priv fn claude_session(user_id: str) -> str {
+    if user_id.starts_with("{") { return omp.core.text_or(std.json.Value.parse(user_id) ?? .Null, "session_id", "") }
+    if !user_id.starts_with("user_") { return "" }
+    let parts = user_id.split("_session_")
+    if parts.len() == 2 && is_uuid(parts[1]) { parts[1].clone() } else { "" }
+}
+
+/// What the client calls its conversation: a field of the body first, then a header.
+priv fn conversation_key(body: std.json.Value, a: GatewayAsk) -> str {
+    let meta = omp.core.at(body, "metadata") ?? .Null
+    for found in [omp.core.text_or(body, "prompt_cache_key", ""), omp.core.text_or(meta, "prompt_cache_key", ""), omp.core.text_or(meta, "session_id", ""),
+        omp.core.text_or(meta, "conversation_id", ""), claude_session(omp.core.text_or(meta, "user_id", ""))] { if !found.is_empty() { return found.clone() } }
+    for name in KEY_HEADERS { if gateway_header(a, name) is .Some(v) { return v } }
+    ""
+}
+
+/// The same for every turn of a conversation: made of what stays, the model, the system prompt, the tools and the first message.
+priv fn derived_conversation(asked: GatewayAsked) -> str {
+    let parts: Vec<str> = [asked.name.clone()]
+    if !asked.req.system.is_empty() { parts.push(std.text.join(asked.req.system, "\n\n")) }
+    if !asked.req.tools.is_empty() {
+        parts.push(omp.core.list(asked.req.tools.map({ t =>
+            let o = omp.core.Obj.new()
+            o.text("name", t.name)
+            o.text("description", t.description)
+            o.put("parameters", t.parameters.clone())
+            if t.strict { o.flag("strict", true) }
+            omp.core.Obj.done(move o)
+        })).encode())
+    }
+    if asked.req.messages.len() > 0 {
+        let first = asked.req.messages[0].to_json()
+        let o = omp.core.Obj.new()
+        o.text("role", omp.core.text_or(first, "role", ""))
+        o.put("content", omp.core.at(first, "content") ?? .Null)
+        parts.push(omp.core.Obj.encode(move o))
+    }
+    let h = std.enc.hex_str(std.crypto.sha256(std.text.join(parts, "\0")))
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+// What the model can take
+
+priv const DEPTHS: [str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"]
+
+priv fn has_field(v: Option<std.json.Value>, key: str) -> bool { match v { .Some(x) => omp.core.at(x, key) is .Some(_), .None => false } }
+
+/// The effort nearest to the wished one that the model has. A wish it knows by another name stays.
+priv fn served_effort(m: omp.core.Model, wish: omp.core.Effort) -> Option<omp.core.Effort> {
+    let thinking = omp.core.at(m.raw, "thinking") ?? .Null
+    let served = omp.core.items_at(thinking, "efforts").map({ e => e.as_str() ?? "" })
+    let is_named = has_field(omp.core.at(thinking, "effortMap"), wish.name()) || has_field(omp.core.at(omp.core.at(m.raw, "compat") ?? .Null, "reasoningEffortMap"), wish.name())
+    if !m.reasoning || served.is_empty() || served.contains(wish.name()) || is_named { return .Some(wish) }
+    if wish == .Persistent {
+        let usual = omp.core.text_or(thinking, "defaultLevel", "")
+        return if served.contains(usual) { omp.core.Effort.parse(usual) } else { .Some(wish) }
+    }
+    let lowest: Option<str> = .None
+    let best: Option<str> = .None
+    let is_past = false
+    for d in DEPTHS {
+        if served.contains(d) {
+            if lowest is .None { lowest = .Some(d.clone()) }
+            if !is_past { best = .Some(d.clone()) }
+        }
+        if d == wish.name() { is_past = true }
+    }
+    omp.core.Effort.parse(best ?? lowest ?? wish.name())
+}
+
+priv const SAMPLING: [str; 5] = ["topK", "minP", "presencePenalty", "frequencyPenalty", "repetitionPenalty"]
+/// Who the request is from, who pays and how it travels: for the gateway's own token only.
+priv const OWNER_OPTIONS: [str; 9] = ["userId", "betas", "openrouterVariant", "storeResponses", "preferWebsockets", "maxHttpAttempts", "clientMetadata", "cachedContent", "anthropicCacheKeepalive"]
+
+/// Asks for the structure in the words of the model's api. `false` when that api has none.
+priv fn ask_format(mut req: omp.core.ModelRequest, format: std.json.Value) -> bool {
+    match req.model.api {
+        "openai-completions" => req.options.push(("response_format", format.clone())),
+        "openai-responses" | "azure-openai-responses" | "openai-codex-responses" => {
+            let inner = format.clone()
+            if omp.core.at(format, "json_schema") is .Some(s) && s is .Object { .. } { inner = with_fields(s, [("type", omp.core.at(format, "type") ?? .Null)]) }
+            let o = omp.core.Obj.new()
+            o.put("format", inner)
+            req.options.push(("text", omp.core.Obj.done(move o)))
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Takes out what the model would refuse and what this client may not decide, and adds what the gateway decides.
+priv fn fit_to_model(mut asked: GatewayAsked, a: GatewayAsk, is_owner: bool) fails { GatewayRefusal } {
+    let m = asked.req.model.clone()
+    if omp.core.flag_at(omp.core.at(m.raw, "compat") ?? .Null, "supportsSamplingParams") == .Some(false) {
+        asked.req.temperature = .None
+        asked.req.top_p = .None
+        asked.req.stop = []
+        asked.req.options = asked.req.options.filter({ o => !SAMPLING.any({ s => s == o.0 }) })
+    }
+    if asked.req.effort is .Some(e) { asked.req.effort = served_effort(m, e) }
+    if asked.budget is .Some(n) && asked.req.effort != .Some(.Persistent) {
+        let effort = asked.req.effort ?? .High
+        let o = omp.core.Obj.new()
+        o.put(effort.name(), n.clone())
+        asked.req.options.push(("thinkingBudgets", omp.core.Obj.done(move o)))
+        asked.req.effort = .Some(effort)
+    }
+    if asked.format is .Some(f) && omp.core.text_or(f, "type", "") != "text" {
+        if !ask_format(mut asked.req, f) { fail bad_ask("structured output (response_format / text.format) is not supported by ${m.key()} (${m.api}); put the schema in the prompt or force a tool call instead") }
+    }
+    if is_owner {
+        let passed = PASSED_HEADERS.split("|")
+        let sent = a.headers.filter({ h => !h.1.is_empty() && !["x-forwarded-for", "x-real-ip", "forwarded"].to_vec().contains(h.0) && (passed.contains(h.0) || h.0.starts_with("x-stainless-")) })
+        for h in asked.req.headers { sent = sent.filter({ s => s.0 != h.0 }); sent.push(h.clone()) }
+        asked.req.headers = sent
+    } else {
+        asked.req.headers = []
+        asked.req.service_tier = .None
+        asked.req.cache = ""
+        asked.req.options = asked.req.options.filter({ o => !OWNER_OPTIONS.any({ s => s == o.0 }) })
+    }
+    if asked.key.trim().is_empty() { asked.key = derived_conversation(asked) }
+    asked.req.session_id = asked.key.clone()
+    asked.req.options.push(("promptCacheKey", .Str(asked.key.clone())))
+}
+
+/// The service tier a header asks Stencil for. No field of the body selects what costs more.
+priv fn stencil_tier(m: omp.core.Model, a: GatewayAsk, is_owner: bool) -> Option<str> fails { GatewayRefusal } {
+    let speed = ""
+    let is_sent = false
+    for (k, v) in a.headers { if k == "x-stencil-speed" { speed = v.clone(); is_sent = true } }
+    if !is_sent { return .None }
+    if !is_owner { fail GatewayRefusal { status: 403, kind: "permission_error", message: "This client cannot select a Stencil speed" } }
+    let tier = match speed { "fast" => "priority", "ultrafast" => "ultrafast", _ => "" }
+    if tier.is_empty() || !omp.core.items_at(m.raw, "serviceTiers").any({ t => t.as_str() == .Some(tier.clone()) }) { fail bad_ask("Unsupported Stencil speed for this model") }
+    .Some(tier.clone())
+}
+
+priv fn route_of_kind(kind: str) -> str {
+    match kind {
+        "judge" => "POST /v1/systemone", "image" => "POST /v1/images/generations", "tts" => "POST /v1/audio/speech", "stt" => "POST /v1/audio/transcriptions"
+        "embedding" => "POST /v1/embeddings", "rerank" => "POST /v1/rerank", "video" => "POST /v1/videos", _ => "",
+    }
+}
+
+/// The chat model of this name, the first one the client may use.
+priv fn asked_model(name: str, api: str, visit: Option<Visit>) -> omp.core.Model needs { GatewayModels } fails { GatewayRefusal } {
+    for m in GatewayModels.find(name, api) {
+        if visit is .Some(v) && !v.client.allows(m.provider, m.id) { continue }
+        let kind = omp.core.text_or(m.raw, "kind", "chat")
+        let route = route_of_kind(kind)
+        if !route.is_empty() { fail bad_ask("Model ${m.key()} is a $kind model; use $route") }
+        return m.clone()
+    }
+    fail GatewayRefusal { status: 404, kind: "invalid_request_error", message: "Unknown model: $name" }
+}
+
+/// Who used the tokens. Programs that do not say so count as this gateway.
+priv fn burner_of(a: GatewayAsk) -> (str, Option<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let app = gateway_header(a, "x-omp-app") ?? "gateway"
+    match gateway_header(a, "x-omp-install-id") { .Some(id) => (id, gateway_header(a, "x-omp-hostname"), app), .None => (install_id(), .Some(kernel("hostname")), app) }
+}
+
+priv fn tier_wish(req: omp.core.ModelRequest) -> TierWish { TierWish { tier: match req.service_tier { .Some(t) => t.clone(), .None => "" } } }
+
+/// Reads and checks a chat request and chooses its login. The turn holds the client's accounts until `finish_turn`.
+priv fn begin_turn(wire: GatewayWire, a: GatewayAsk, visit: Option<Visit>) -> GatewayTurn
+    needs { Book, GatewayModels, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { GatewayRefusal }
+{
+    let started_ms = now_ms().to_i64()
+    let body = std.json.Value.parse(a.body) catch { e => fail bad_ask("Invalid JSON body: $e") }
+    let name = omp.core.text_or(body, "model", "")
+    if name.is_empty() { fail bad_ask("Missing top-level `model` field") }
+    let m = asked_model(name, wire.api(), visit)?
+    let asked = match wire { .Chat => read_chat(body, m, started_ms)?, .Messages => read_messages(body, m, started_ms)?, .Responses => read_responses(body, m, started_ms)? }
+    asked.key = conversation_key(body, a)
+    let betas = (gateway_header(a, "anthropic-beta") ?? "").split(",").map({ b => b.trim().clone() }).filter({ b => !b.is_empty() })
+    asked.tells_changes = betas.contains(BINDING_BETA)
+    // The wire puts its own betas into that header, and these with them.
+    if !betas.is_empty() { asked.req.options.push(("betas", omp.core.list(betas.map({ b => std.json.Value.Str(b.clone()) })))) }
+    let is_owner = visit is .None
+    if m.provider == "stencil" { asked.req.service_tier = stencil_tier(m, a, is_owner)? }
+    fit_to_model(mut asked, a, is_owner)?
+    if !asked.dropped.is_empty() { std.Log.log(.Debug, "", "auth-gateway dropped unsupported typed options", [.Str("api", m.api), .Str("options", std.text.join(asked.dropped, ", "))]) }
+    let found: Result<(str, Option<omp.core.Credential>), AuthError> = try {
+        let session = match visit { .Some(v) => visit_session(v, m.provider, asked.key)?, .None => asked.key.clone() }
+        let c = credential_at_tier(m.provider, session, m.id, tier_wish(asked.req))?
+        (session, c)
+    }
+    let (session, credential) = match found {
+        .Ok(x) => x,
+        .Err(e) => {
+            tell(.Warn, "auth-gateway getApiKey threw", a.peer, [("provider", m.provider.clone()), ("error", e.message.clone())])
+            fail refusal_of_text(e.message)
+        },
+    }
+    let needs_none = match policy(m.provider) { .Some(p) => p.flag("allowsMissingApiKey"), .None => false }
+    if credential is .None && !needs_none { fail GatewayRefusal { status: 401, kind: "authentication_error", message: "No credential available for provider ${m.provider}" } }
+    let request_id = random_uuid() catch { e => fail GatewayRefusal { status: 500, kind: "server_error", message: e.message.clone() } }
+    let client = match visit { .Some(v) => v.client.name.clone(), .None => "" }
+    let login = match credential { .Some(c) => match c.id { .Some(n) => "$n", .None => "" }, .None => "" }
+    info("auth-gateway request", a.peer, [("requestId", request_id.clone()), ("format", wire.label()), ("model", name.clone()), ("resolvedProvider", m.provider.clone()),
+        ("resolvedModel", m.id.clone()), ("stream", "${asked.is_stream}"), ("client", client), ("credentialId", login)])
+    GatewayTurn { wire, asked, session, credential, visit: visit.clone(), burner: burner_of(a), request_id, started_ms, peer: a.peer.clone() }
+}
+
+priv fn ask_once(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool, mut has_begun: bool) -> omp.core.Reply needs { omp.core.Llm } {
+    let begins = false
+    let reply = omp.core.Llm.stream(req) { e => match e { .Start | .Retry { .. } => {}, _ => begins = true }; on(e) }
+    has_begun = has_begun || begins
+    reply
+}
+
+/// Asks the model, with one login after the other until something of an answer has come.
+priv fn ask_model(t: GatewayTurn, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { omp.core.Llm, Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let has_begun = false
+    let req = omp.core.ModelRequest { credential: t.credential.clone(), ..t.asked.req.clone() }
+    let reply = ask_once(req, on, mut has_begun)
+    if t.credential is .Some(first) {
+        let tries = Attempts.start(first)
+        tries.wish = tier_wish(req)
+        let used = first.clone()
+        while !has_begun && (match reply.failure { .Some(f) => f.kind != .Aborted, .None => false }) {
+            let .Some(next) = tries.again(used, reply, req.model, t.session) else { break }
+            std.Log.log(.Debug, "", "auth-gateway rotated credential after provider error", [.Str("format", t.wire.label()), .Str("provider", req.model.provider), .Str("modelId", req.model.id)])
+            used = next
+            req.credential = .Some(used.clone())
+            reply = ask_once(req, on, mut has_begun)
+        }
+        reply = tries.reported(reply)
+    }
+    let u = reply.message.usage
+    if u.input + u.output + u.cache_read + u.cache_write > 0 {
+        let (install, host, app) = t.burner.clone()
+        Book.burn(install, host, .None, [Burn { at: now_ms().to_i64(), app, provider: req.model.provider.clone(), model: req.model.id.clone(), requests: 1, input: u.input.to_i64(), output: u.output.to_i64(), cache_read: u.cache_read.to_i64(), cache_write: u.cache_write.to_i64(), cost: u.cost.total }])
+    }
+    reply
+}
+
+/// Lets go of the client's accounts.
+priv fn finish_turn(t: GatewayTurn, desk: GatewayDesk) needs { Book } { if t.visit is .Some(v) { end_visit(desk, v) } }
+
+/// The headers by which programs know gateways: the request, the model and, once it is known, what it took.
+priv fn turn_headers(t: GatewayTurn, cost: Option<f64>) -> Vec<(str, str)> needs { std.sys.Clock } {
+    let m = t.asked.req.model.clone()
+    let out: Vec<(str, str)> = [("x-request-id", t.request_id.clone()), ("request-id", t.request_id.clone()), ("x-litellm-model-id", m.id.clone())]
+    if !m.base_url.is_empty() { out.push(("x-litellm-model-api-base", m.base_url.clone())) }
+    if cost is .Some(c) {
+        let took = "${now_ms().to_i64() - t.started_ms}"
+        out.push(("x-litellm-response-cost", omp.core.number(c).encode()))
+        out.push(("x-litellm-response-duration-ms", took.clone()))
+        out.push(("openai-processing-ms", took))
+    }
+    out
+}
+
+/// Runs a turn whose answer goes out in one piece.
+priv fn whole_answer(t: GatewayTurn, has_left: || -> bool) -> http.Response
+    needs { omp.core.Llm, Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let reply = ask_model(t, { _ => !has_left() })
+    if reply.message.stop == .Error || reply.message.stop == .Aborted {
+        let r = refusal_of_reply(reply)
+        tell(.Warn, "auth-gateway non-streaming failed", t.peer, [("format", t.wire.label()), ("reason", reply.message.stop.name()), ("error", r.message.clone())])
+        return refusal_reply(r, t.wire)
+    }
+    let answer = reply_json(200, match t.wire { .Chat => chat_answer(reply.message, t.asked.name), .Messages => messages_answer(reply.message, t.asked.name), .Responses => responses_answer(reply.message, t.asked.name) })
+    for (k, v) in turn_headers(t, .Some(reply.message.usage.cost.total)) { answer = answer.with_header(k, v) }
+    answer
+}
+
+/// Runs a turn whose answer goes out as it comes. `write` answers `false` once nobody reads any more.
+priv fn streamed_answer(t: GatewayTurn, write: str -> bool)
+    needs { omp.core.Llm, Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    match t.wire {
+        .Chat => {
+            let s = ChatStream { id: chat_id(), created: epoch(), name: t.asked.name.clone(), wants_usage: t.asked.wants_usage }
+            if !write(chat_opening(s)) { return }
+            let reply = ask_model(t, { e => write(chat_step(mut s, e)) })
+            let _ = write(chat_ending(s, reply.message))
+        },
+        .Messages => {
+            let m = t.asked.req.model.clone()
+            let signs = m.api.starts_with("anthropic") || m.api.starts_with("bedrock") || m.api == "google-generative-ai" || m.api == "google-vertex"
+            let s = MessagesStream { id: message_id(), name: t.asked.name.clone(), tells_changes: t.asked.tells_changes, is_signed: signs }
+            let reply = ask_model(t, { e => write(messages_step(mut s, e, .None)) })
+            let _ = write(messages_ending(mut s, reply.message))
+        },
+        .Responses => {
+            let req = t.asked.req.clone()
+            let s = ResponsesStream { id: item_id("resp"), name: t.asked.name.clone(), created: epoch(), functions: req.tools.map({ x => x.name.clone() }), splits_texts: req.model.api.ends_with("responses") }
+            let reply = ask_model(t, { e => write(responses_step(mut s, e)) })
+            let _ = write(responses_ending(mut s, reply.message))
+        },
+    }
+}

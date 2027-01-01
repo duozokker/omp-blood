@@ -1,0 +1,135 @@
+/// Pictures a chat model draws with OpenAI's hosted `image_generation` tool: the Responses endpoint, and Codex as a stream.
+namespace omp.llm.wire
+
+priv const DRAWING_ORDER: str = "You are an AI image generator. Generate images based on user descriptions. Focus on creating high-quality, visually appealing images that match the user's request."
+priv const HOSTED_FAILED: str = "OpenAI image request failed"
+
+/// Codex ignores the size of its tool and shapes the picture after the words alone, so they name the shape.
+priv fn prompt_with_format(ask: ImageAsk) -> str {
+    let sign = if ask.size is .Some(_) { "x" } else { ":" }
+    let text = (ask.size ?? ask.aspect_ratio ?? "").clone()
+    let parts = text.split(sign)
+    if parts.len() != 2 { return ask.prompt.clone() }
+    let (w, h) = (std.num.parse_u64(parts[0]) ?? return ask.prompt.clone(), std.num.parse_u64(parts[1]) ?? return ask.prompt.clone())
+    let shape = if w == h { "square" } else if w > h { "landscape" } else { "portrait" }
+    "${ask.prompt}\n\nOutput format: $shape image, ${if sign == "x" { "${w}x$h pixels" } else { "$w:$h aspect ratio" }}."
+}
+
+priv fn hosted_body(m: omp.core.Model, carrier: omp.core.Model, ask: ImageAsk) -> str fails { omp.llm.Trouble } {
+    let is_codex = carrier.api == "openai-codex-responses"
+    let words = omp.core.Obj.new()
+    words.text("type", "input_text")
+    words.text("text", if is_codex { prompt_with_format(ask) } else { ask.prompt.clone() })
+    let content = [omp.core.Obj.done(move words)].to_vec()
+    for p in ask.from {
+        let o = omp.core.Obj.new()
+        o.text("type", "input_image")
+        o.text("detail", "auto")
+        o.text("image_url", image_picture_url(p)?)
+        content.push(omp.core.Obj.done(move o))
+    }
+    let tool = omp.core.Obj.new()
+    tool.text("type", "image_generation")
+    tool.text("action", if ask.from.is_empty() { "generate" } else { "edit" })
+    tool.text("output_format", "webp")
+    tool.text_opt("size", image_size_for(ask))
+    // A chat model that draws on its own lets the host pick the picture model.
+    if m.api == "openai-responses" && omp.core.text_or(m.raw, "kind", "") == "image" { tool.text("model", wire_id(m)) }
+    let turn = omp.core.Obj.new()
+    turn.text("role", "user")
+    turn.list("content", content)
+    let o = omp.core.Obj.new()
+    o.text("model", wire_id(carrier))
+    o.list("input", [omp.core.Obj.done(move turn)])
+    o.list("tools", [omp.core.Obj.done(move tool)])
+    o.put("tool_choice", only("type", .Str("image_generation")))
+    o.flag("store", false)
+    if is_codex { o.text("instructions", DRAWING_ORDER); o.flag("stream", true) }
+    o.encode()
+}
+
+priv fn MediaCall.hosted_headers(c: MediaCall, carrier: omp.core.Model) -> omp.llm.Headers {
+    let own = MediaCall { model: carrier.clone(), credential: c.credential.clone(), session_id: c.session_id.clone() }
+    let h = own.headers([("Content-Type", "application/json")])
+    let by_session = omp.llm.quirk_text(carrier, "sessionHeader")
+    if !by_session.is_empty() && !c.session_id.is_empty() { h.set_missing(by_session, c.session_id) }
+    if !is_codex_host(carrier) { return h }
+    h.drop("x-api-key")
+    let account = codex_account(c.key())
+    if !account.is_empty() { h.set("chatgpt-account-id", account) }
+    let home = codex_residency(c.key())
+    if !home.is_empty() { h.set_missing("x-openai-internal-codex-residency", home) }
+    h.set("originator", "omp")
+    h.set("User-Agent", "omp/${omp.core.VERSION}")
+    if !c.session_id.is_empty() { h.set("session-id", c.session_id) }
+    h
+}
+
+priv fn is_codex_host(m: omp.core.Model) -> bool { m.api == "openai-codex-responses" || m.provider == "openai-codex" }
+
+priv fn hosted_words(r: Refusal) -> omp.llm.Trouble {
+    let t = r.trouble.clone()
+    if t.failure.status == 0 { return t }
+    let v = std.json.Value.parse(r.body) ?? .Null
+    t.message = "$HOSTED_FAILED (${t.failure.status}): ${omp.core.text_at(v, "detail") ?? omp.core.text_at(omp.core.at(v, "error") ?? .Null, "message") ?? r.body}"
+    t
+}
+
+fn MediaCall.hosted_images(c: MediaCall, ask: ImageAsk) -> Pictures needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble } {
+    let carrier = c.carrier ?? fail bad_request("Hosted image generation requires an explicit carrier model")
+    if !["openai-responses", "openai-codex-responses"].to_vec().contains(carrier.api) { fail bad_request("Hosted image carrier API ${carrier.api} is unsupported") }
+    let url = if is_codex_host(carrier) { codex_url(carrier.base_url) } else { "${media_without_slashes(first_of(carrier.base_url, "https://api.openai.com/v1"))}/responses" }
+    let request = omp.llm.json_post(url, c.hosted_headers(carrier).rows, hosted_body(c.model, carrier, ask)?)?
+    let s = match (try ByteEvents.ask(request, omp.llm.Patience { first_ms: 0, idle_ms: 0 })) { .Ok(s) => s, .Err(r) => fail hosted_words(r) }
+    if carrier.api == "openai-codex-responses" || (s.header("content-type") ?? "").contains("text/event-stream") {
+        let told = try hosted_events(mut s)
+        s.close()
+        return hosted_pictures(told?)
+    }
+    let bytes = try s.rest()
+    s.close()
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(bytes?.view_of())) ?? fail bad_answer("$HOSTED_FAILED")
+    if omp.core.at(v, "error") is .Some(e) { if !e.is_null() { fail bad_answer(omp.core.text_or(e, "message", HOSTED_FAILED)) } }
+    if !(omp.core.at(v, "output") is .Some(.List(_))) { fail bad_answer("OpenAI image request returned a malformed response") }
+    hosted_pictures(v)
+}
+
+/// The finished response of a stream; its items alone, when the last event leaves them out.
+priv fn hosted_events(mut s: ByteEvents) -> std.json.Value needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble } {
+    let (items, last): (Vec<std.json.Value>, std.json.Value) = ([], .Null)
+    while s.next()? is .Some(event) {
+        if event.data == "[DONE]" { break }
+        let v = std.json.Value.parse(event.data) ?? continue
+        let response = omp.core.at(v, "response") ?? .Null
+        match omp.core.text_or(v, "type", "") {
+            "error" => fail bad_answer(omp.core.text_at(omp.core.at(v, "error") ?? .Null, "message") ?? omp.core.text_or(v, "message", HOSTED_FAILED)),
+            "response.failed" => fail bad_answer(omp.core.text_or(omp.core.at(response, "error") ?? .Null, "message", HOSTED_FAILED)),
+            "response.output_item.done" => if omp.core.at(v, "item") is .Some(item) { items.push(item) },
+            "response.completed" | "response.done" => if !response.is_null() { last = response },
+            _ => {},
+        }
+    }
+    if !omp.core.items_at(last, "output").is_empty() { return last }
+    let o = omp.core.Obj.new()
+    o.list("output", items)
+    o.put("usage", omp.core.at(last, "usage") ?? .Null)
+    omp.core.Obj.done(move o)
+}
+
+priv fn hosted_pictures(v: std.json.Value) -> Pictures {
+    let out = Pictures { images: [], usage: image_usage(omp.core.at(v, "usage") ?? .Null) }
+    let texts: Vec<str> = []
+    for item in omp.core.items_at(v, "output") {
+        let data = omp.core.text_or(item, "result", "")
+        match omp.core.text_or(item, "type", "") {
+            "image_generation_call" => if !data.is_empty() { out.images.push(Picture { mime: image_picture_mime(data), data }) },
+            "message" => for part in omp.core.items_at(item, "content") {
+                let said = match omp.core.text_or(part, "type", "") { "output_text" => omp.core.text_or(part, "text", ""), "refusal" => omp.core.text_or(part, "refusal", ""), _ => "" }
+                if !said.is_empty() { texts.push(said) }
+            },
+            _ => {},
+        }
+    }
+    out.text = std.text.join(texts, "\n").trim().clone()
+    out
+}

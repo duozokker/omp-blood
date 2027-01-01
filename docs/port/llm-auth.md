@@ -383,19 +383,19 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-273 (P3) OPTIONS is answered 204 with CORS headers without auth; GET /healthz returns {ok,version}; a bad bearer is 401 {"error":"unauthorized"}; a gateway token appearing outside Authorization is 400 `gateway bearer token outside Authorization` packages/ai/src/auth-gateway/server.ts:1118
 - [x] AUTH-274 (P3) --clients file maps name to {tokenSha256, models?, accounts?}; any unknown field or malformed entry rejects the whole file, errors never echo values packages/ai/src/auth-gateway/clients.ts:1
 - [x] AUTH-275 (P3) The clients file is re-read on a timer; a rejected new file refuses every client token until fixed (logged error) packages/coding-agent/src/cli/auth-gateway-cli.ts:157
-- [ ] AUTH-276 (P3) A scoped client may call only granted models (exact provider/id or provider/*; [] none), and `accounts` pins per-provider OAuth accounts with no sibling or API-key fallback and doubles as a provider allow-list packages/ai/src/auth-gateway/clients.ts:1
-- [ ] AUTH-277 (P3) Scoped clients get 403 on gateway-wide routes /v1/usage and /v1/credentials/check, and their chat requests lose attribution, billing, transport options and upstream headers packages/ai/src/auth-gateway/server.ts:995
+- [x] AUTH-276 (P3) A scoped client may call only granted models (exact provider/id or provider/*; [] none), and `accounts` pins per-provider OAuth accounts with no sibling or API-key fallback and doubles as a provider allow-list packages/ai/src/auth-gateway/clients.ts:1
+- [x] AUTH-277 (P3) Scoped clients get 403 on gateway-wide routes /v1/usage and /v1/credentials/check, and their chat requests lose attribution, billing, transport options and upstream headers packages/ai/src/auth-gateway/server.ts:995
 - [ ] AUTH-278 (P3) A removed client is refused on its next request or tunnel turn; requests already admitted keep their restriction until they finish packages/ai/src/auth-gateway/clients.ts:1
 - [ ] AUTH-279 (P3) Server idle timeout is 255s; client disconnects answer 499 `request_aborted` `client closed request` packages/ai/src/auth-gateway/server.ts:1180
 
 ### Auth gateway: routes
 
-- [ ] AUTH-280 (P3) POST /v1/chat/completions, /v1/messages and /v1/responses accept OpenAI Chat, Anthropic Messages and OpenAI Responses bodies and reply in the same wire format including errors, streaming included packages/ai/src/auth-gateway/server.ts:107
-- [ ] AUTH-281 (P3) A missing model is 400 `Missing top-level \`model\` field`, unknown 404 `Unknown model: <id>`, non-chat model on a chat route 400; unsupported response format 400 packages/ai/src/auth-gateway/server.ts:516
-- [ ] AUTH-282 (P3) No credential for a provider is 401 `No credential available for provider <p>` unless the provider allows a missing key packages/ai/src/auth-gateway/dispatch.ts:160
-- [ ] AUTH-283 (P3) Upstream auth and usage-limit failures before the first byte rotate credentials by the local retry policy and retry on the same sticky session packages/ai/src/auth-gateway/dispatch.ts:185
-- [ ] AUTH-284 (P3) Unsupported options (parallelToolCalls, previousResponseId, seed, logitBias, user) are dropped with a debug log packages/ai/src/auth-gateway/server.ts:295
-- [ ] AUTH-285 (P3) Stencil speed header selects fast/ultrafast service tier only for unscoped callers: 403 `This client cannot select a Stencil speed`, 400 `Unsupported Stencil speed for this model` packages/ai/src/auth-gateway/server.ts:542
+- [x] AUTH-280 (P3) POST /v1/chat/completions, /v1/messages and /v1/responses accept OpenAI Chat, Anthropic Messages and OpenAI Responses bodies and reply in the same wire format including errors, streaming included packages/ai/src/auth-gateway/server.ts:107
+- [x] AUTH-281 (P3) A missing model is 400 `Missing top-level \`model\` field`, unknown 404 `Unknown model: <id>`, non-chat model on a chat route 400; unsupported response format 400 packages/ai/src/auth-gateway/server.ts:516
+- [x] AUTH-282 (P3) No credential for a provider is 401 `No credential available for provider <p>` unless the provider allows a missing key packages/ai/src/auth-gateway/dispatch.ts:160
+- [x] AUTH-283 (P3) Upstream auth and usage-limit failures before the first byte rotate credentials by the local retry policy and retry on the same sticky session packages/ai/src/auth-gateway/dispatch.ts:185
+- [x] AUTH-284 (P3) Unsupported options (parallelToolCalls, previousResponseId, seed, logitBias, user) are dropped with a debug log packages/ai/src/auth-gateway/server.ts:295
+- [x] AUTH-285 (P3) Stencil speed header selects fast/ultrafast service tier only for unscoped callers: 403 `This client cannot select a Stencil speed`, 400 `Unsupported Stencil speed for this model` packages/ai/src/auth-gateway/server.ts:542
 - [ ] AUTH-286 (P3) POST /v1/pi/stream carries omp's native request and event stream; GET /v1/pi/models returns the served catalog as specs packages/ai/src/auth-gateway/server.ts:1015
 - [x] AUTH-287 (P3) GET /v1/models lists each served model once as provider/id with owned_by, api, display_name, context_length, max_output_tokens, input_modalities (no video), supports_tools only when false, kind when not chat packages/ai/src/auth-gateway/server.ts:838
 - [x] AUTH-288 (P3) GET /v1/usage and /v1/credentials/check expose usage reports and per-credential health packages/ai/src/auth-gateway/server.ts:994

@@ -106,7 +106,7 @@ Paths are below upstream `packages/catalog/src`.
 
 - [x] CAT-045 (P1) `enabledModels` (path-scoped) restricts usable models to its matches; if non-empty and nothing matches, there is no usable model (no fallback to all). packages/coding-agent/src/config/model-resolver.ts:2301
 - [x] CAT-046 (P1) `--models`/scope patterns: globs (`* ? [`) match `provider/id` or bare id and may carry `:level`; plain patterns use the matcher; `@role` contributes its one resolved model; duplicates collapse in pattern order. packages/coding-agent/src/config/model-resolver.ts:2186
-- [ ] CAT-047 (P1) `cycleOrder` defaults to `["smol","default","slow"]` for role cycling; the `default` slot is the active model itself (upstream pin kept). packages/coding-agent/src/config/model-settings.ts:52
+- [x] CAT-047 (P1) `cycleOrder` defaults to `["smol","default","slow"]` for role cycling; the `default` slot is the active model itself (upstream pin kept). packages/coding-agent/src/config/model-settings.ts:52
 - [x] CAT-048 (P2) A pattern matching nothing logs `No models match pattern "<p>"`, silently (debug) when it names a non-chat model; scope is chat-only; `:auto` in a scope entry is dropped. packages/coding-agent/src/config/model-resolver.ts:2186
 - [x] CAT-049 (P2) A glob ending `:max` first matches literal ids ending `:max`, only then is read as a thinking level. packages/coding-agent/src/config/model-resolver.ts:137
 - [x] CAT-050 (P2) `disabledProviders` (path-scoped) makes a provider unreachable by listing, role or explicit id. packages/coding-agent/src/config/model-resolver.ts:1952
@@ -124,8 +124,8 @@ Paths are below upstream `packages/catalog/src`.
 - [ ] CAT-056 (P1) `/switch` changes the model for this session only (`Session-only model: <provider>/<id>.`), accepting fuzzy id, `provider/id`, `@role`, `:level`, `:speed`; alt+p opens the temporary picker. packages/coding-agent/src/slash-commands/builtin-modes.ts:596
 - [ ] CAT-057 (P1) Setting a model needs configured auth (`No API key for <provider>/<id>`), appends a `model_change` session entry (role, or `temporary`), records model usage and, if persisting, writes the role keeping its existing `:level`. packages/coding-agent/src/session/model-controls.ts:280
 - [ ] CAT-058 (P1) After a model switch the current thinking level (or `auto`) carries over, clamped to the new model; the model's default level applies only when none is set. packages/coding-agent/src/session/model-controls.ts:760
-- [ ] CAT-059 (P1) Ctrl+P / shift variant cycles the `cycleOrder` roles forward/backward; roles without an available model are skipped; with fewer than two: `Unset cycle roles: <list>.` or `Need at least two role models to cycle.` followed by ` Open /model → Roles.`; a chip track shows the active role. packages/coding-agent/src/modes/controllers/input-controller.ts:4410
-- [ ] CAT-060 (P1) Shift+Tab cycles thinking: `off` (only if the model can turn thinking off), `auto`, then the model's efforts; nothing for non-reasoning models. packages/coding-agent/src/session/model-controls.ts:640
+- [x] CAT-059 (P1) Ctrl+P / shift variant cycles the `cycleOrder` roles forward/backward; roles without an available model are skipped; with fewer than two: `Unset cycle roles: <list>.` or `Need at least two role models to cycle.` followed by ` Open /model → Roles.`; a chip track shows the active role. packages/coding-agent/src/modes/controllers/input-controller.ts:4410
+- [x] CAT-060 (P1) Shift+Tab cycles thinking: `off` (only if the model can turn thinking off), `auto`, then the model's efforts; nothing for non-reasoning models. packages/coding-agent/src/session/model-controls.ts:640
 - [ ] CAT-061 (P2) An unresolved `--model` with no `--provider`, or with a known provider, is retried after extensions register; unknown `--provider` exits with the resolver error; a disabled-provider pin exits immediately. packages/coding-agent/src/main.ts:1626
 - [ ] CAT-062 (P2) `--smol`, `--slow`, `--plan` (env `PI_SMOL_MODEL`, `PI_SLOW_MODEL`, `PI_PLAN_MODEL`) override those roles for this run only. packages/coding-agent/src/main.ts:1971
 - [ ] CAT-063 (P2) Without `--model` and not resuming, a non-empty scope starts on the remembered `default` role when it is inside the scope, else the first scoped model; a settings-derived scope with an unresolved default defers to after extensions load. packages/coding-agent/src/main.ts:1451
@@ -332,7 +332,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-225 (P1) OpenAI-compatible discovery sends GET <base>/models (one trailing slash trimmed) with Bearer key if present, 10 s timeout; accepts an array or data/models/result/items; drops entries without id, dedupes and sorts by id. packages/catalog/src/discovery/openai-compatible.ts:147
 - [ ] CAT-226 (P2) Its errors read `<host>: GET /models returned HTTP <n>`, `GET /models timed out`, `returned invalid JSON`, `returned no model list` or `Could not reach /models`. packages/catalog/src/discovery/openai-compatible.ts:151
 - [ ] CAT-227 (P2) Ollama Cloud discovery uses /api/tags then /api/show per model for capabilities and context length; base URL defaults to https://ollama.com; DeepSeek V4 output is capped at 65536; decision-capable models become judge rows. packages/catalog/src/provider-models/ollama.ts:135
-- [ ] CAT-228 (P3) Where a catalog is public, a 401 with a key is retried without the key. packages/catalog/src/discovery/openai-compatible.ts:187
+- [x] CAT-228 (P3) Where a catalog is public, a 401 with a key is retried without the key. packages/catalog/src/discovery/openai-compatible.ts:187
 
 ### Built-in provider discovery
 
@@ -354,15 +354,15 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-244 (P2) cerebras: api.cerebras.ai/v1 list with provider-specific metadata mapping. packages/catalog/src/provider-models/openai-compat.ts:1054
 - [x] CAT-245 (P2) mistral: api.mistral.ai/v1 list. packages/catalog/src/provider-models/openai-compat.ts:2244
 - [x] CAT-246 (P2) zai: coding-plan list, each model routed to the Anthropic (api.z.ai/api/anthropic) or OpenAI (api.z.ai/api/coding/paas/v4) endpoint. packages/catalog/src/provider-models/openai-compat.ts:5468
-- [ ] CAT-247 (P2) kimi-code and kimi-code-global: list with per-family output caps (default 32000); a successful list replaces the bundled rows; cache per key. packages/catalog/src/provider-models/openai-compat.ts:2967
-- [ ] CAT-248 (P2) moonshot: api.moonshot.ai/v1 or MOONSHOT_BASE_URL. packages/catalog/src/provider-models/openai-compat.ts:3540
+- [x] CAT-247 (P2) kimi-code and kimi-code-global: list with per-family output caps (default 32000); a successful list replaces the bundled rows; cache per key. packages/catalog/src/provider-models/openai-compat.ts:2967
+- [x] CAT-248 (P2) moonshot: api.moonshot.ai/v1 or MOONSHOT_BASE_URL. packages/catalog/src/provider-models/openai-compat.ts:3540
 - [ ] CAT-249 (P2) opencode-zen and opencode-go: models.dev-backed list at opencode.ai/inference[/go], each id routed to its api (Anthropic, Responses, Google, completions, judge), with seeded judge rows; authoritative and cached per key. packages/catalog/src/provider-models/openai-compat.ts:2318
-- [ ] CAT-250 (P2) vercel-ai-gateway: only models tagged tool-use, over anthropic-messages. packages/catalog/src/provider-models/openai-compat.ts:2900
+- [x] CAT-250 (P2) vercel-ai-gateway: only models tagged tool-use, over anthropic-messages. packages/catalog/src/provider-models/openai-compat.ts:2900
 - [x] CAT-251 (P2) kilo: api.kilo.ai/api/gateway list. packages/catalog/src/provider-models/openai-compat.ts:2816
 - [x] CAT-252 (P2) together: api.together.xyz/v1 list. packages/catalog/src/provider-models/openai-compat.ts:3333
 - [x] CAT-253 (P2) nvidia: integrate.api.nvidia.com/v1 list. packages/catalog/src/provider-models/openai-compat.ts:1157
 - [x] CAT-254 (P2) huggingface: router.huggingface.co/v1 list. packages/catalog/src/provider-models/openai-compat.ts:1111
-- [ ] CAT-255 (P2) synthetic: api.synthetic.new/openai/v1; effort ladders from reasoning_effort values (none backs minimal), output 8192 when unadvertised; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3210
+- [x] CAT-255 (P2) synthetic: api.synthetic.new/openai/v1; effort ladders from reasoning_effort values (none backs minimal), output 8192 when unadvertised; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3210
 - [ ] CAT-256 (P2) amazon-bedrock: discovery of foundation models and inference profiles for the configured region. packages/catalog/src/provider-models/amazon-bedrock.ts:209
 - [ ] CAT-257 (P2) cursor: three parallel protobuf calls (usable, available, default), 5 s limit (2 s for available); a list is authoritative only if one of the two lists decoded; fallbacks context 200000, output 64000. packages/catalog/src/discovery/cursor.ts:113
 - [ ] CAT-258 (P2) devin: protobuf roster with 15 s limit; fallbacks context 200000, output 64000; authoritative with a key. packages/catalog/src/discovery/devin.ts:314
@@ -371,59 +371,59 @@ Paths are below upstream `packages/catalog/src`.
 - [ ] CAT-261 (P2) stencil: models from its own catalog service with account-aware pricing. packages/catalog/src/provider-models/stencil.ts:204
 - [ ] CAT-262 (P2) A reasoning model without a known ladder takes the published one from the shared catalog (same host first, then an unambiguous same-id entry). packages/catalog/src/provider-models/openai-compat.ts:373
 - [ ] CAT-263 (P2) Discovery caches are separate per credential or endpoint where rosters differ (Copilot, Cursor, OpenRouter, LiteLLM, Kiro, OpenCode, Kimi and others), per base URL for Ollama and Codex, and per client version for Codex; secrets enter the key only as hashes. packages/catalog/src/provider-models/cache-provider-id.ts:184
-- [ ] CAT-264 (P2) Base URL defaults for discovery honour LITELLM_BASE_URL (http://localhost:4000/v1), OTARI_BASE_URL, BIFROST_BASE_URL (http://localhost:8080/v1), MODAL_BASE_URL; ollama 11434 and vllm 8000 are local. packages/catalog/src/provider-models/cache-provider-id.ts:118
+- [x] CAT-264 (P2) Base URL defaults for discovery honour LITELLM_BASE_URL (http://localhost:4000/v1), OTARI_BASE_URL, BIFROST_BASE_URL (http://localhost:8080/v1), MODAL_BASE_URL; ollama 11434 and vllm 8000 are local. packages/catalog/src/provider-models/cache-provider-id.ts:118
 - [ ] CAT-265 (P2) Bedrock discovery (only with AWS auth) unions on-demand foundation models and system inference profiles that stream text only, non-legacy, minus excluded ids, borrowing limits and prices from bundled rows. packages/catalog/src/provider-models/amazon-bedrock.ts:199
 - [ ] CAT-266 (P2) When a bare id exists on several providers, the default provider order is openai-codex, anthropic, openai, google, google-vertex, …, openrouter, …, github-copilot, with modelProviderOrder placed first. packages/catalog/src/identity/priority.ts:1
 - [ ] CAT-267 (P3) google-vertex has no discovery; cached gemini-3.7/3.8-flash rows are dropped when the bundled data changes. packages/catalog/src/provider-models/google.ts:44
 - [x] CAT-268 (P3) venice: api.venice.ai/api/v1 list. packages/catalog/src/provider-models/openai-compat.ts:3272
-- [ ] CAT-269 (P3) baseten: inference.baseten.co/v1; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3294
+- [x] CAT-269 (P3) baseten: inference.baseten.co/v1; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3294
 - [x] CAT-270 (P3) chutes: llm.chutes.ai/v1 with live reasoning and input flags authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3337
 - [x] CAT-271 (P3) inception: api.inceptionlabs.ai/v1; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3373
-- [ ] CAT-272 (P3) coreweave: api.inference.wandb.ai/v1 with the project header from the environment. packages/catalog/src/provider-models/openai-compat.ts:3398
+- [x] CAT-272 (P3) coreweave: api.inference.wandb.ai/v1 with the project header from the environment. packages/catalog/src/provider-models/openai-compat.ts:3398
 - [ ] CAT-273 (P3) bedrock-mantle: regional {region} endpoints for anthropic, completions and responses apis; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3472
-- [ ] CAT-274 (P3) meta and muse-code: Responses-api lists with excluded ids removed; muse-code is authoritative and cached separately. packages/catalog/src/provider-models/openai-compat.ts:3496
-- [ ] CAT-275 (P3) sakana: api.sakana.ai/v1 or SAKANA_BASE_URL/FUGU_BASE_URL. packages/catalog/src/provider-models/openai-compat.ts:3606
-- [ ] CAT-276 (P3) abliteration: api.abliteration.ai/v1 Responses list. packages/catalog/src/provider-models/openai-compat.ts:3624
-- [ ] CAT-277 (P3) aiand: api.aiand.com/v1 or AIAND_BASE_URL; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3682
-- [ ] CAT-278 (P3) refuseless: live reasoning and input flags are authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3734
-- [ ] CAT-279 (P3) yolo-auto: yolo-auto.com/v1; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3789
+- [x] CAT-274 (P3) meta and muse-code: Responses-api lists with excluded ids removed; muse-code is authoritative and cached separately. packages/catalog/src/provider-models/openai-compat.ts:3496
+- [x] CAT-275 (P3) sakana: api.sakana.ai/v1 or SAKANA_BASE_URL/FUGU_BASE_URL. packages/catalog/src/provider-models/openai-compat.ts:3606
+- [x] CAT-276 (P3) abliteration: api.abliteration.ai/v1 Responses list. packages/catalog/src/provider-models/openai-compat.ts:3624
+- [x] CAT-277 (P3) aiand: api.aiand.com/v1 or AIAND_BASE_URL; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3682
+- [x] CAT-278 (P3) refuseless: live reasoning and input flags are authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3734
+- [x] CAT-279 (P3) yolo-auto: yolo-auto.com/v1; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3789
 - [x] CAT-280 (P3) stepfun, stepfun-cn, stepfun-plan, stepfun-plan-cn: chat models only; live flags authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:3854
 - [x] CAT-281 (P3) qwen-portal (portal.qwen.ai/v1) and qianfan (qianfan.baidubce.com/v2) plain lists. packages/catalog/src/provider-models/openai-compat.ts:3873
 - [x] CAT-282 (P3) cloudflare-ai-gateway: gateway.ai.cloudflare.com/v1/<account>/<gateway>/anthropic. packages/catalog/src/provider-models/openai-compat.ts:3881
-- [ ] CAT-283 (P3) xiaomi and xiaomi-token-plan-{sgp,ams,cn}: api.xiaomimimo.com/v1 or the regional token-plan host, excluded ids removed. packages/catalog/src/provider-models/openai-compat.ts:3907
-- [ ] CAT-284 (P3) umans: /v1/models/info metadata over anthropic-messages; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:940
-- [ ] CAT-285 (P3) gmi-cloud: api.gmi-serving.com/v1. packages/catalog/src/provider-models/openai-compat.ts:1031
+- [x] CAT-283 (P3) xiaomi and xiaomi-token-plan-{sgp,ams,cn}: api.xiaomimimo.com/v1 or the regional token-plan host, excluded ids removed. packages/catalog/src/provider-models/openai-compat.ts:3907
+- [x] CAT-284 (P3) umans: /v1/models/info metadata over anthropic-messages; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:940
+- [x] CAT-285 (P3) gmi-cloud: api.gmi-serving.com/v1. packages/catalog/src/provider-models/openai-compat.ts:1031
 - [x] CAT-286 (P3) sambanova: excluded ids removed; live prices authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1090
-- [ ] CAT-287 (P3) helmcode: api.helmcode.com/v1; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1129
+- [x] CAT-287 (P3) helmcode: api.helmcode.com/v1; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1129
 - [x] CAT-288 (P3) novita: api.novita.ai/openai/v1, chat-capable entries only; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1167
-- [ ] CAT-289 (P3) deepinfra: api.deepinfra.com/v1/openai with metadata tags; live input modalities authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1292
-- [ ] CAT-290 (P3) coralbricks and coralbricks-subscription: inference.coralbricks.ai/v1; live reasoning, input and prices authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1388
-- [ ] CAT-291 (P3) aimlapi: api.aimlapi.com/v1 chat-like ids only; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1552
+- [x] CAT-289 (P3) deepinfra: api.deepinfra.com/v1/openai with metadata tags; live input modalities authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1292
+- [x] CAT-290 (P3) coralbricks and coralbricks-subscription: inference.coralbricks.ai/v1; live reasoning, input and prices authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1388
+- [x] CAT-291 (P3) aimlapi: api.aimlapi.com/v1 chat-like ids only; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1552
 - [ ] CAT-292 (P3) siliconflow and siliconflow-cn (.com/.cn /v1), filtered to chat models; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1569
 - [x] CAT-293 (P3) zhipu-coding-plan: open.bigmodel.cn/api/coding/paas/v4; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1621
 - [ ] CAT-294 (P3) fireworks: account model list with fast-lane seeds; firepass is bundled rows only. packages/catalog/src/provider-models/openai-compat.ts:1805
-- [ ] CAT-295 (P3) fireworks-nexus: /v1/serverless listing, cache per key; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1922
+- [x] CAT-295 (P3) fireworks-nexus: /v1/serverless listing, cache per key; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:1922
 - [ ] CAT-296 (P3) cline-pass: limits and prices borrowed from openrouter.ai listing, else 128000/8192; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:2164
-- [ ] CAT-297 (P3) wafer-serverless: pass.wafer.ai/v1. packages/catalog/src/provider-models/openai-compat.ts:2192
-- [ ] CAT-298 (P3) alibaba-coding-plan (coding-intl.dashscope…/v1) and alibaba-token-plan (filtered, authoritative). packages/catalog/src/provider-models/openai-compat.ts:2852
-- [ ] CAT-299 (P3) zenmux: models routed to zenmux.ai/api/v1 or /api/anthropic. packages/catalog/src/provider-models/openai-compat.ts:2771
-- [ ] CAT-300 (P3) nanogpt: nano-gpt.com/api/v1 with model filtering. packages/catalog/src/provider-models/openai-compat.ts:4718
-- [ ] CAT-301 (P3) commandcode: api.commandcode.ai/provider list plus seed rows; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:5815
-- [ ] CAT-302 (P3) charm-hyper: effort ladders from the listing; cache per base URL; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:5866
-- [ ] CAT-303 (P3) singularityapi-dev and -tech: capabilities pick chat or image rows; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:5947
+- [x] CAT-297 (P3) wafer-serverless: pass.wafer.ai/v1. packages/catalog/src/provider-models/openai-compat.ts:2192
+- [x] CAT-298 (P3) alibaba-coding-plan (coding-intl.dashscope…/v1) and alibaba-token-plan (filtered, authoritative). packages/catalog/src/provider-models/openai-compat.ts:2852
+- [x] CAT-299 (P3) zenmux: models routed to zenmux.ai/api/v1 or /api/anthropic. packages/catalog/src/provider-models/openai-compat.ts:2771
+- [x] CAT-300 (P3) nanogpt: nano-gpt.com/api/v1 with model filtering. packages/catalog/src/provider-models/openai-compat.ts:4718
+- [x] CAT-301 (P3) commandcode: api.commandcode.ai/provider list plus seed rows; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:5815
+- [x] CAT-302 (P3) charm-hyper: effort ladders from the listing; cache per base URL; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:5866
+- [x] CAT-303 (P3) singularityapi-dev and -tech: capabilities pick chat or image rows; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:5947
 - [x] CAT-304 (P3) scaleway: api.scaleway.ai/v1, excluded ids removed; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:5990
-- [ ] CAT-305 (P3) verda: authoritative list cached per key and base URL. packages/catalog/src/provider-models/openai-compat.ts:6004
-- [ ] CAT-306 (P3) otari: base URL may come from the credential; live prices authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:6022
-- [ ] CAT-307 (P3) modal: MODAL_BASE_URL or configured endpoint; filtered; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:6080
-- [ ] CAT-308 (P3) bifrost: api picked from supported endpoints (/v1/messages, /v1/decisions, /v1/systemone); a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:6143
-- [ ] CAT-309 (P3) neuralwatt and arkanecloud: live price, input and reasoning authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:6327
-- [ ] CAT-310 (P3) sarvam: live input modalities authoritative; filtered; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:6406
+- [x] CAT-305 (P3) verda: authoritative list cached per key and base URL. packages/catalog/src/provider-models/openai-compat.ts:6004
+- [x] CAT-306 (P3) otari: base URL may come from the credential; live prices authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:6022
+- [x] CAT-307 (P3) modal: MODAL_BASE_URL or configured endpoint; filtered; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:6080
+- [x] CAT-308 (P3) bifrost: api picked from supported endpoints (/v1/messages, /v1/decisions, /v1/systemone); a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:6143
+- [x] CAT-309 (P3) neuralwatt and arkanecloud: live price, input and reasoning authoritative; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:6327
+- [x] CAT-310 (P3) sarvam: live input modalities authoritative; filtered; a successful list replaces the bundled rows. packages/catalog/src/provider-models/openai-compat.ts:6406
 - [ ] CAT-311 (P3) gitlab-duo-agent: namespace and models discovered over GraphQL/REST from gitlab.com or the configured host (context 200000), with a fallback row; cache scoped by key, namespace, project and directory. packages/catalog/src/provider-models/special.ts:316
 - [ ] CAT-312 (P3) gitlab-duo: fixed model list routed to the cloud.gitlab.com Anthropic or OpenAI proxy. packages/catalog/src/provider-models/special.ts:274
 - [ ] CAT-313 (P3) subq and typesafe: judge and chat rows from their own listings (typesafe default https://api.typesafe.ai, seeded rows kept). packages/catalog/src/provider-models/special.ts:484
 - [ ] CAT-314 (P3) local, web, cloudflare-workers-ai, liquid and nace are fixed seed rows without discovery. packages/catalog/src/provider-models/special.ts:402
-- [ ] CAT-315 (P3) Proxy ids are matched to bundled references by their model-like segments, ignoring bracketed affixes such as "[tag]". packages/catalog/src/identity/id.ts:84
-- [ ] CAT-316 (P3) Bare-id references are borrowed only from first-party-like providers, preferring the larger context, then output, then openai; gateway metadata never leaks across providers. packages/catalog/src/provider-models/bundled-references.ts:36
+- [x] CAT-315 (P3) Proxy ids are matched to bundled references by their model-like segments, ignoring bracketed affixes such as "[tag]". packages/catalog/src/identity/id.ts:84
+- [x] CAT-316 (P3) Bare-id references are borrowed only from first-party-like providers, preferring the larger context, then output, then openai; gateway metadata never leaks across providers. packages/catalog/src/provider-models/bundled-references.ts:36
 
 ### Runtime rules, endpoint detection and probes
 
