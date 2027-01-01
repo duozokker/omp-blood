@@ -1,0 +1,238 @@
+/// What a cell may ask of omp while it runs: session tools, and the helpers `write`, `sh` and `budget`.
+namespace omp.code.eval
+
+/// More of a command's output is not handed to the cell.
+priv const SHELL_MAX: u64 = 16 * 1024 * 1024
+/// How much of a text an event shows.
+priv const PREVIEW: u64 = 500
+
+priv fn event(op: str) -> omp.core.Obj {
+    let o = omp.core.Obj.new()
+    o.text("op", op)
+    o
+}
+
+priv fn put_known(mut o: omp.core.Obj, key: str, from: std.json.Value, source: str) { if omp.core.at(from, source) is .Some(v) { o.put(key, v.clone()) } }
+
+priv fn text_of(r: omp.core.ToolResult) -> str {
+    let out = ""
+    for b in r.content { if b is .Text { text, .. } { out.push(text) } }
+    out
+}
+
+/// Background jobs a `bash` call left.
+priv fn job_ids(details: std.json.Value) -> Vec<str> {
+    let ids: Vec<str> = []
+    for job in omp.core.items_at(details, "backgroundJobs") { if omp.core.text_at(job, "id") is .Some(id) { ids.push(id) } }
+    let own = omp.core.at(details, "async") ?? .Null
+    if omp.core.text_or(own, "state", "") == "running" { if omp.core.text_at(own, "jobId") is .Some(id) { ids.push(id) } }
+    ids
+}
+
+/// The line the person sees for a tool the cell called.
+priv fn tool_event(name: str, args: std.json.Value, r: omp.core.ToolResult, text: str) -> std.json.Value {
+    let details = r.details ?? .Null
+    let o = event(if name == "bash" { "run" } else { name })
+    match name {
+        "read" => {
+            put_known(mut o, "path", args, "path")
+            o.uint("chars", text.len())
+            o.text("preview", omp.core.clip(text, PREVIEW))
+        },
+        "write" => {
+            put_known(mut o, "path", args, "path")
+            o.uint("chars", omp.core.text_or(args, "content", "").len())
+        },
+        "grep" => {
+            put_known(mut o, "pattern", args, "pattern")
+            put_known(mut o, "path", args, "path")
+            put_known(mut o, "count", details, "matchCount")
+        },
+        "glob" => {
+            put_known(mut o, "pattern", args, "pattern")
+            put_known(mut o, "count", details, "fileCount")
+            let files = omp.core.items_at(details, "files")
+            if !files.is_empty() {
+                files.truncate(20)
+                o.list("matches", move files)
+            }
+        },
+        "bash" => {
+            put_known(mut o, "cmd", args, "command")
+            put_known(mut o, "code", details, "exitCode")
+            o.text("output", omp.core.clip(text, PREVIEW))
+            let ids = job_ids(details)
+            if !ids.is_empty() { o.list("backgroundJobIds", omp.core.texts(ids)) }
+        },
+        _ => {
+            o.uint("chars", text.len())
+            if name == "todo" { o.flag("committed", !r.is_error && omp.core.at(details, "phases") is .Some(_)) }
+        },
+    }
+    if r.is_error {
+        o.flag("hasError", true)
+        o.text("error", omp.core.clip(text, PREVIEW))
+    }
+    omp.core.Obj.done(move o)
+}
+
+/// What the cell gets: the plain text, or an object when there is more to a result than that.
+priv fn tool_value(r: omp.core.ToolResult, text: str) -> std.json.Value {
+    let images: Vec<std.json.Value> = []
+    for b in r.content {
+        if b is .Image { data, mime, carry } {
+            let i = omp.core.Obj.new()
+            i.text("data", data)
+            i.text("mimeType", mime)
+            for (k, v) in carry { i.put(k, v.clone()) }
+            images.push(omp.core.Obj.done(move i))
+        }
+    }
+    if r.details is .None && images.is_empty() && !r.is_error { return .Str(text.clone()) }
+    let o = omp.core.Obj.new()
+    o.text("text", text)
+    if r.details is .Some(d) { o.put("details", d.clone()) }
+    if !images.is_empty() { o.list("images", move images) }
+    if r.is_error { o.flag("isError", true) }
+    omp.core.Obj.done(move o)
+}
+
+/// Checkpoints and a subagent's answer only work as calls of the model itself.
+priv fn is_callable(name: str) -> bool { name != "checkpoint" && name != "rewind" && name != "yield" }
+
+priv fn call_tool(name: str, args: std.json.Value, mut c: Cell, bridge: (omp.core.ToolCall) -> Option<omp.core.ToolResult>) -> Served needs { std.sys.Random } {
+    if !is_callable(name) { return Served { value: .Err("`$name` cannot run through the eval bridge; call the direct `$name` tool.") } }
+    // An MCP server may never answer, so the cell pays for it.
+    let is_own_time = !name.starts_with("mcp__")
+    let call = omp.core.ToolCall { id: "js-$name-${random_mark()}", name: name.clone(), arguments: args.clone() }
+    let .Some(r) = bridge(call) else { return Served { value: .Err("Unknown tool from js runtime: $name") } }
+    let text = text_of(r)
+    // A tool that could not do its work at all raises; one that did and reports a failure is a value.
+    if r.is_error && r.details is .None {
+        let o = event(name)
+        o.text("error", text)
+        c.note(omp.core.Obj.done(move o))
+        return Served { value: .Err(text), is_own_time }
+    }
+    c.note(tool_event(name, args, r, text))
+    Served { value: .Ok(tool_value(r, text)), is_own_time }
+}
+
+/// The helpers that need more than this package has, such as `__agent__`. The program answers them in `details`.
+priv fn call_helper(name: str, args: std.json.Value, bridge: (omp.core.ToolCall) -> Option<omp.core.ToolResult>) -> Served needs { std.sys.Random } {
+    let call = omp.core.ToolCall { id: "js-$name-${random_mark()}", name: name.clone(), arguments: args.clone() }
+    let .Some(r) = bridge(call) else { return Served { value: .Err("not ported yet: ${helper_name(name)}()") } }
+    if r.is_error { return Served { value: .Err(text_of(r)), is_own_time: true } }
+    let value: std.json.Value = .Str(text_of(r))
+    if r.details is .Some(d) { value = d.clone() }
+    Served { value: .Ok(value), is_own_time: true }
+}
+
+/// `__agent__` as the cell wrote it: `agent`.
+priv fn helper_name(name: str) -> str {
+    if name.len() > 4 && name.starts_with("__") && name.ends_with("__") { name[2..name.len() - 2].clone() } else { "tool.$name" }
+}
+
+priv fn write_file(args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let path = omp.core.text_at(args, "path") ?? return .Err("write() expects a path and string content")
+    let content = omp.core.text_at(args, "content") ?? return .Err("write() expects a path and string content")
+    if !path.starts_with("/") { return .Err("write() bridge expects an absolute path: $path") }
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")
+    match (try std.sys.Fs.write(path, std.bytes.of_str(content))) {
+        .Ok(_) => .Ok(.Str(path)),
+        .Err(e) => .Err("${e.kind}: cannot write $path"),
+    }
+}
+
+priv fn shell_value(output: str, code: Option<i64>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("output", output)
+    if code is .Some(n) { o.int("exitCode", n) } else { o.flag("timedOut", true) }
+    omp.core.Obj.done(move o)
+}
+
+/// `sh()`: the command runs to its end in a shell of the session's cells, apart from the one of the `bash` tool. `left_ms` is what the
+/// cell's own deadline allows; a deadline of the command takes its place.
+priv fn run_shell(args: std.json.Value, ctx: omp.core.ToolContext, left_ms: Option<u64>, parent: str, tools: Vec<str>, mut c: Cell, is_stopped: () -> bool) -> Served
+    needs {
+        omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads
+    }
+{
+    let command = omp.core.text_at(args, "command") ?? return Served { value: .Err("sh() expects a command string") }
+    let asked: f64 = 0.0
+    if omp.core.at(args, "timeout") is .Some(v) {
+        asked = v.as_f64() ?? -1.0
+        if !(asked >= 0.0) { return Served { value: .Err("sh() timeout must be a non-negative number of seconds") } }
+    }
+    let e = event("run")
+    e.text("cmd", command)
+    if omp.shell.interception(command, "", tools) is .Some(why) {
+        e.uint("code", 1)
+        e.text("output", why)
+        e.flag("hasError", true)
+        c.note(omp.core.Obj.done(move e))
+        return Served { value: .Ok(shell_value(why, .Some(1))) }
+    }
+    let cap = omp.core.setting_uint("tools.maxTimeout", 0).to_f64()
+    let seconds = if cap > 0.0 { if asked > 0.0 && asked < cap { asked } else { cap } } else { asked }
+    let is_own_time = asked > 0.0
+    let env: Vec<str> = ["PI_SESSION_ID=${ctx.session_id}", "PI_TOOL_CALL_ID=$parent"]
+    let order = omp.shell.Order {
+        command, cwd: ctx.cwd.clone(), owner: "eval:${omp.shell.owner_of(ctx)}", env, whole_timeout: true
+        timeout_ms: if seconds > 0.0 { .Some((seconds * 1000.0).to_u64()) } else { .None }
+    }
+    let started = match (try omp.shell.start_run(order)) { .Ok(s) => s, .Err(x) => return Served { value: .Err("sh() could not be started: ${x.kind}") } }
+    let until: Option<u64> = if is_own_time { .None } else if left_ms is .Some(ms) { .Some(omp.code.now_ms() + ms) } else { .None }
+    while !(omp.shell.with_run(started.number, { mut r => r.settled }) ?? true) {
+        let is_late = until is .Some(at) && omp.code.now_ms() >= at
+        if is_late || is_stopped() {
+            c.during = "shell()"
+            let _ = omp.shell.with_run(started.number, { mut r => r.cancel() })
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let .Some(run) = omp.shell.with_run(started.number, { mut r => r.clone() }) else { return Served { value: .Err("sh() command failed: missing exit status") } }
+    omp.shell.forget_run(started.number)
+    let output = run.output.text()
+    if output.len() > SHELL_MAX { output = "${omp.core.clip(output, SHELL_MAX)}\n[output truncated: sh() keeps the first $SHELL_MAX characters]\n" }
+    let shown = omp.core.clip(output, PREVIEW)
+    match run.ending {
+        .Cancelled => Served { value: .Err("bridge call \"__shell__\" aborted: eval cell was interrupted") },
+        .TimedOut => {
+            e.text("output", shown)
+            e.flag("hasError", true)
+            e.text("error", "timed out")
+            c.note(omp.core.Obj.done(move e))
+            Served { value: .Ok(shell_value(output, .None)), is_own_time }
+        },
+        .Exited => {
+            e.int("code", run.code ?? 0)
+            e.text("output", shown)
+            c.note(omp.core.Obj.done(move e))
+            Served { value: .Ok(shell_value(output, .Some(run.code ?? 0))), is_own_time }
+        },
+    }
+}
+
+/// Answers one call of a cell. `is_stopped` says that nobody wants it any more.
+pub fn serve(name: str, args: std.json.Value, left_ms: Option<u64>, call: omp.core.ToolCall, ctx: omp.core.ToolContext, tools: Vec<str>, mut c: Cell, bridge: (omp.core.ToolCall) -> Option<omp.core.ToolResult>, is_stopped: () -> bool) -> Served
+    needs {
+        omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads
+    }
+{
+    match name {
+        "__write__" => Served { value: write_file(args) },
+        "__shell__" => run_shell(args, ctx, left_ms, call.id, tools, mut c, is_stopped),
+        _ => if name.starts_with("__") { call_helper(name, args, bridge) } else { call_tool(name, args, mut c, bridge) },
+    }
+}
+
+test "a result is plain text unless there is more to it" {
+    assert tool_value(omp.core.ToolResult.text("a"), "a").encode() == "\"a\""
+    let r = omp.core.ToolResult { content: [omp.core.Block.text("t"), .Image { data: "QQ==", mime: "image/png", carry: [] }], details: .Some(.Bool(true)), is_error: true }
+    assert tool_value(r, "t").encode() == r#"{"text":"t","details":true,"images":[{"data":"QQ==","mimeType":"image/png"}],"isError":true}"#
+}
+
+test "helpers are named as the cell wrote them" {
+    assert helper_name("__judge_batch__") == "judge_batch" && helper_name("read") == "tool.read"
+}
