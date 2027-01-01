@@ -994,7 +994,7 @@ Copy verbatim. Sizes in bytes.
 
 - [x] FILE-651 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
 - [x] FILE-652 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
-- [ ] FILE-653 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
+- [x] FILE-653 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
 - [x] FILE-654 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
 
 ### approval: remembered answers
@@ -1014,7 +1014,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-664 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
 - [ ] FILE-665 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
 - [ ] FILE-666 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
-- [ ] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
+- [x] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
 - [ ] FILE-668 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
 - [x] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
 
