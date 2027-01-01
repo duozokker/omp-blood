@@ -49,7 +49,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-005 (P1) The call's own deadline fails with "LSP <action> timed out after <N>s on <server>. The server may still be indexing; try again or pass timeout=<larger>."; a user cancel stays an abort. packages/coding-agent/src/lsp/tool.ts:455
 - [x] CODE-006 (P1) Every action but `reload` without `file` (and without the workspace form) fails with "Error: file parameter required. Use `*` for workspace scope where supported.". packages/coding-agent/src/lsp/tool.ts:1352
 - [ ] CODE-007 (P1) `--no-lsp` removes the tool and all write/edit LSP work for the run; an untrusted project never enables LSP. packages/coding-agent/src/main.ts:1769, packages/coding-agent/src/sdk.ts:2937
-- [ ] CODE-008 (P2) A call waits for earlier calls of the same batch that change files, so it sees their results. packages/coding-agent/src/lsp/tool.ts:430
+- [x] CODE-008 (P2) A call waits for earlier calls of the same batch that change files, so it sees their results. packages/coding-agent/src/lsp/tool.ts:430
 - [ ] CODE-009 (P2) In a read-only LSP session any write action fails with "LSP action <a> is disabled in this read-only session". packages/coding-agent/src/lsp/tool.ts:446
 - [x] CODE-010 (P2) A result with `details.success=false` is marked as a tool error. packages/coding-agent/src/lsp/tool.ts:435
 
@@ -69,7 +69,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-022 (P2) For a file outside the session directory servers come from its nearest marker folder, from PATH only (no project-local binaries). packages/coding-agent/src/lsp/config.ts:633
 - [x] CODE-023 (P2) `$PID` in omnisharp args is the omp process id. packages/coding-agent/src/lsp/config.ts:190
 - [ ] CODE-024 (P2) A rustup proxy rust-analyzer is resolved to the active toolchain's binary before spawning. packages/coding-agent/src/lsp/client.ts:1796
-- [ ] CODE-025 (P2) A project virtual environment overlays the server's environment (`virtualEnvOverlay`). packages/coding-agent/src/lsp/client.ts:1818
+- [x] CODE-025 (P2) A project virtual environment overlays the server's environment (`virtualEnvOverlay`). packages/coding-agent/src/lsp/client.ts:1818
 - [ ] CODE-026 (P3) Windows also tries `.exe`, `.cmd`, `.bat` for project-local binaries. packages/coding-agent/src/lsp/config.ts:291
 
 ### lsp: client lifecycle and protocol
@@ -104,7 +104,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-051 (P1) Locations print as `path:line:col` (relative to cwd, 1-indexed); definition/type_definition/implementation show one context line each side as "    N: text". packages/coding-agent/src/lsp/utils.ts:236, packages/coding-agent/src/lsp/diagnostics.ts:200
 - [x] CODE-052 (P1) Each single-file action goes to the first server (rank order) that advertises it; if none does, the first that started is still asked; when nothing can, "No configured language server for <ext> supports <action>:" plus "<name>: does not implement <method>" or "failed to start (…)". packages/coding-agent/src/lsp/tool.ts:268
 - [x] CODE-053 (P1) Other server errors come back as "LSP error: <message>". packages/coding-agent/src/lsp/tool.ts:2110
-- [ ] CODE-054 (P2) While progress is active, cross-file results end "note: <server> is still indexing; results may be incomplete". packages/coding-agent/src/lsp/tool.ts:2076
+- [x] CODE-054 (P2) While progress is active, cross-file results end "note: <server> is still indexing; results may be incomplete". packages/coding-agent/src/lsp/tool.ts:2076
 
 ### lsp: definition, references, hover, symbols
 
@@ -114,10 +114,10 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-058 (P1) `hover` returns the joined hover text (strings, `{value}`, arrays joined by a blank line) or "No hover information". packages/coding-agent/src/lsp/tool.ts:1791, packages/coding-agent/src/lsp/utils.ts:573
 - [x] CODE-059 (P1) `symbols` with a file lists "Symbols in <path>:" (hierarchy indented, kind icon, detail, "@ line N"); `query` filters names case-insensitively, shows "(in A.B)" containers; "No symbols found" / `No symbols matching "q" in <path>`. packages/coding-agent/src/lsp/tool.ts:1962, packages/coding-agent/src/lsp/utils.ts:341
 - [x] CODE-060 (P1) `symbols` with `file:"*"` or no file needs `query` ("Error: query parameter required for workspace symbol search"), asks all servers, filters on name/container/path, dedupes, shows 200 then "[…N symbols elided…]", lists "Server failures:". packages/coding-agent/src/lsp/tool.ts:1366
-- [ ] CODE-061 (P2) A project-aware `references` answer that is empty or only the queried declaration is retried twice, 250 ms apart, after project load. packages/coding-agent/src/lsp/tool.ts:1731
-- [ ] CODE-062 (P2) Results lines that do not contain the symbol add "⚠ N location(s) do not mention <name> (a, b, c)", with "; clangd has no compile_commands.json and is parsing with fallback flags" when true. packages/coding-agent/src/lsp/tool.ts:298
-- [ ] CODE-063 (P2) A text search (same extension, 3 s, 2000 matches) adds "⚠ N textual occurrence(s) of <name> in M file(s) are not in the result (comments and strings included; the server's index may be incomplete): <5 examples>". packages/coding-agent/src/lsp/completeness.ts:1
-- [ ] CODE-064 (P2) rust-analyzer empty lookups on a file in no crate add "note: rust-analyzer loaded no crate that contains this file, so it cannot resolve its symbols; check `cargo metadata` in its checkout and whether a `mod` declares the file". packages/coding-agent/src/lsp/tool.ts:2078
+- [x] CODE-061 (P2) A project-aware `references` answer that is empty or only the queried declaration is retried twice, 250 ms apart, after project load. packages/coding-agent/src/lsp/tool.ts:1731
+- [x] CODE-062 (P2) Results lines that do not contain the symbol add "⚠ N location(s) do not mention <name> (a, b, c)", with "; clangd has no compile_commands.json and is parsing with fallback flags" when true. packages/coding-agent/src/lsp/tool.ts:298
+- [x] CODE-063 (P2) A text search (same extension, 3 s, 2000 matches) adds "⚠ N textual occurrence(s) of <name> in M file(s) are not in the result (comments and strings included; the server's index may be incomplete): <5 examples>". packages/coding-agent/src/lsp/completeness.ts:1
+- [x] CODE-064 (P2) rust-analyzer empty lookups on a file in no crate add "note: rust-analyzer loaded no crate that contains this file, so it cannot resolve its symbols; check `cargo metadata` in its checkout and whether a `mod` declares the file". packages/coding-agent/src/lsp/tool.ts:2078
 - [ ] CODE-065 (P2) Project-aware queries wait for project load first (rust-analyzer: workspace ready, 5 s, settle 2 s). packages/coding-agent/src/lsp/client.ts:1578, packages/coding-agent/src/lsp/tool.ts:1640
 
 ### lsp: rename, rename_file, code_actions
@@ -145,10 +145,10 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-083 (P1) Waiting: pull (`textDocument/diagnostic`) when supported, else publish matching the document version or quiet for 250 ms; single-file servers get 3 s, project-aware ones the wait budget after project load; an empty unversioned publish from a server younger than 12 s is not trusted. packages/coding-agent/src/lsp/diagnostics.ts:42, packages/coding-agent/src/lsp/diagnostics.ts:328
 - [ ] CODE-084 (P2) Pull errors -32801, or -32802 without `retriggerRequest:false`, are retried; a `null` report ends the wait one settle window later; a failed pull with no publish is an error, not "OK". packages/coding-agent/src/lsp/diagnostics.ts:277
 - [ ] CODE-085 (P2) Files are re-synced before diagnosing: pull servers from disk, build-status servers by `rebuild`, version-publishing ones by reopen. packages/coding-agent/src/lsp/tool.ts:620
-- [ ] CODE-086 (P2) Past the deadline in a multi-file run: "Deadline reached; unverified: <files>". packages/coding-agent/src/lsp/tool.ts:580
+- [x] CODE-086 (P2) Past the deadline in a multi-file run: "Deadline reached; unverified: <files>". packages/coding-agent/src/lsp/tool.ts:580
 - [ ] CODE-087 (P2) `file:"*"` runs project checkers in cwd, two at a time: `cargo check --message-format=short`, `tsc --noEmit`, `go build ./...` (go.work modules), `pyright`; header "Workspace diagnostics (Rust (cargo check) + …):", sections "=== d ===", 50 lines then "[…Nln elided…]". packages/coding-agent/src/lsp/workspace-diagnostics.ts:1
 - [x] CODE-088 (P2) Workspace texts: "No issues found"; "Failed to run <cmd>: the checker exited with code N without reporting anything, so the workspace was not verified"; "Cannot detect project type. Supported: …"; "TypeScript check skipped: no `tsc` …". packages/coding-agent/src/lsp/workspace-diagnostics.ts:20
-- [ ] CODE-089 (P2) `lsp.workspaceDiagnostics=false` (operator layers only) answers 'Workspace diagnostics are disabled (lsp.workspaceDiagnostics). Pass a file path or glob instead of "*".'. packages/coding-agent/src/lsp/tool.ts:540
+- [x] CODE-089 (P2) `lsp.workspaceDiagnostics=false` (operator layers only) answers 'Workspace diagnostics are disabled (lsp.workspaceDiagnostics). Pass a file path or glob instead of "*".'. packages/coding-agent/src/lsp/tool.ts:540
 
 ### lsp: status, reload, capabilities, request
 
@@ -169,8 +169,8 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-101 (P2) Multi-file edits are batched: files are written at once and format/diagnostics run when the last one flushes, merged into one result. packages/coding-agent/src/lsp/writethrough.ts:180
 - [ ] CODE-102 (P2) TypeScript codes 1375, 1378, 2307, 2580, 2591, 2792, 2867 are dropped for files with no project root marker above them. packages/coding-agent/src/lsp/diagnostics.ts:130
 - [x] CODE-103 (P2) Creating a file makes typescript-language-server run `reloadProjects` through `typescript.tsserverRequest`. packages/coding-agent/src/lsp/writethrough.ts:40
-- [ ] CODE-104 (P2) `biome` is run as a CLI (`lint --reporter=json`, `format --write`) instead of LSP, severity error/warning/info/hint mapped. packages/coding-agent/src/lsp/clients/biome-client.ts:1
-- [ ] CODE-105 (P2) `swiftlint` runs `lint --quiet --reporter json` for diagnostics and does not format. packages/coding-agent/src/lsp/clients/swiftlint-client.ts:1
+- [x] CODE-104 (P2) `biome` is run as a CLI (`lint --reporter=json`, `format --write`) instead of LSP, severity error/warning/info/hint mapped. packages/coding-agent/src/lsp/clients/biome-client.ts:1
+- [x] CODE-105 (P2) `swiftlint` runs `lint --quiet --reporter json` for diagnostics and does not format. packages/coding-agent/src/lsp/clients/swiftlint-client.ts:1
 
 ### debug: tool shape and errors
 
@@ -409,7 +409,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-287 (P2) Settings `sharpshooter.model` (empty = smol), `minPromptLength` 16, `intervalMinutes` 5, `injectionTokenLimit` 15000. packages/coding-agent/src/sharpshooter/settings.ts:8
 - [ ] CODE-288 (P2) Each user message of minPromptLength graphemes (floor 2) not starting with "/" starts one extraction (none while one runs) with previous human text (400 chars) and assistant context (800), code fences replaced "[code omitted]". packages/coding-agent/src/sharpshooter/extract.ts:199
 - [ ] CODE-289 (P2) Extraction requires tool `record_deltas` (2048 tokens, low reasoning); a delta needs kind (architecture_decision, product_decision, style_decision, constraint, rejected_approach, correction), source, three friction booleans and evidence that is a verbatim substring of the prompt. packages/coding-agent/src/sharpshooter/extract.ts:49
-- [ ] CODE-290 (P2) Non-empty memory files are injected into the system prompt under "Project decision memory (sharpshooter). These are friction-earned decisions; follow them unless the user overrides.", cut at the token limit. packages/coding-agent/src/sharpshooter/backend.ts:126
+- [x] CODE-290 (P2) Non-empty memory files are injected into the system prompt under "Project decision memory (sharpshooter). These are friction-earned decisions; follow them unless the user overrides.", cut at the token limit. packages/coding-agent/src/sharpshooter/backend.ts:126
 - [ ] CODE-291 (P2) Offline mode only uses the active session's provider, otherwise skips. packages/coding-agent/src/sharpshooter/extract.ts:173
 
 ### sharpshooter: consolidation
