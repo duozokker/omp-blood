@@ -1,0 +1,524 @@
+/// Codex: rollouts below `~/.codex`, indexed by `state_<n>.sqlite` and, before that, `session_index.jsonl`.
+namespace omp.session
+
+/// Codex writes seconds in some places and milliseconds in others.
+priv fn codex_ms(v: Option<std.json.Value>, fallback: f64) -> f64 {
+    if v is .Some(x) { if x.as_f64() is .Some(n) { if std.f64.is_finite(n) { return if n < 10000000000.0 { n * 1000.0 } else { n } } } }
+    foreign_ms(v, fallback)
+}
+
+/// The newest state file of Codex.
+priv fn codex_state(root: str) -> Option<str> needs { std.sys.Fs } {
+    let best: Option<(u64, str)> = .None
+    for e in std.sys.Fs.list(root) ?? [] {
+        if !e.name.starts_with("state_") || !e.name.ends_with(".sqlite") { continue }
+        let .Some(n) = (try std.num.parse_u64(e.name[6..e.name.len() - 7])).ok() else { continue }
+        if best is .Some((m, _)) { if m >= n { continue } }
+        best = .Some((n, std.path.join(root, e.name)))
+    }
+    match best { .Some((_, path)) => .Some(path), .None => .None }
+}
+
+priv fn codex_threads(path: str, root: str) -> Vec<Foreign> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let rows = rows_of(path, "SELECT id, rollout_path, created_at, updated_at, cwd, title, first_user_message FROM threads")?
+    let out: Vec<Foreign> = []
+    for r in rows {
+        let (id, file, cwd) = (text_col(r, 0), text_col(r, 1), text_col(r, 4))
+        if id.is_empty() || file.is_empty() || cwd.is_empty() { continue }
+        let modified = codex_ms(.Some(std.json.Value.from_i64(int_col(r, 3))), 0.0)
+        let made = int_col(r, 2)
+        out.push(Foreign {
+            source: .Codex, id, path: if file.starts_with("/") { file.clone() } else { std.path.join(root, file) }, cwd, title: some_text(r, 5), first: some_text(r, 6)
+            created: if made == 0 { modified } else { codex_ms(.Some(std.json.Value.from_i64(made)), modified) }, modified
+        })
+    }
+    out
+}
+
+priv fn rollouts(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir { rollouts(path, mut out) }
+        if !(e.kind is .File) { continue }
+        // A compressed copy beside its plain rollout says nothing new.
+        let plain = if e.name.ends_with(".zst") { e.name[0..e.name.len() - 4].clone() } else { "" }
+        if e.name.ends_with(".jsonl") || (plain.ends_with(".jsonl") && !entries.any({ o => o.name == plain })) { out.push(path) }
+    }
+}
+
+/// The UUID at the end of a rollout's name, or the name.
+priv fn rollout_id(path: str) -> str {
+    let name = (std.path.file_name(path) ?? path.clone()).replace(".jsonl.zst", "").replace(".jsonl", "")
+    if name.len() >= 36 {
+        let tail = name[name.len() - 36..name.len()].clone()
+        if is_session_id(std.text.ascii_lower_str(tail)) { return tail }
+    }
+    name
+}
+
+/// The sessions below `root`, newest first.
+pub fn codex_sessions(root: str) -> Vec<Foreign> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if codex_state(root) is .Some(state) {
+        let found = (try codex_threads(state, root)).ok() ?? []
+        newest_foreign(mut found)
+        if !found.is_empty() { return found }
+    }
+    let names: Map<str, (str, f64)> = Map.new()
+    for r in foreign_records(std.path.join(root, "session_index.jsonl")) ?? [] {
+        let (.Some(id), .Some(name), .Some(_)) = (filled_at(r.value, "id"), filled_at(r.value, "thread_name"), filled_at(r.value, "updated_at")) else { continue }
+        names.insert(id, (name, codex_ms(omp.core.at(r.value, "updated_at"), 0.0)))
+    }
+    let files: Vec<str> = []
+    for box in ["sessions", ".sessions", "archived_sessions"] { rollouts(std.path.join(root, box), mut files) }
+    let out: Vec<Foreign> = []
+    for path in files {
+        let records = foreign_records(path) ?? []
+        if records.is_empty() || omp.core.text_at(records[0].value, "type") != .Some("session_meta") { continue }
+        let meta = omp.core.at(records[0].value, "payload") ?? .Null
+        let .Some(cwd) = filled_at(meta, "cwd") else { continue }
+        let id = omp.core.text_at(meta, "id") ?? rollout_id(path)
+        let changed = modified_ms(path)
+        let f = Foreign { source: .Codex, id: id.clone(), path: path.clone(), cwd, created: codex_ms(omp.core.at(meta, "timestamp"), changed), modified: changed }
+        if names.lookup(id) is .Some((name, at)) {
+            f.title = .Some(name.clone())
+            if at > 0.0 { f.modified = at }
+        }
+        out.push(f)
+    }
+    newest_foreign(mut out)
+    out
+}
+
+// ─── contents ───
+
+priv fn codex_image(v: std.json.Value) -> Option<std.json.Value> {
+    let url = omp.core.text_or(v, "image_url", "")
+    if !url.starts_with("data:") { return .None }
+    let .Ok(at) = try url.find(";base64,") else { return .None }
+    let mime = url[5..at].clone()
+    let data = url[at + 8..url.len()].clone()
+    if mime.is_empty() || mime.contains(",") || data.is_empty() { return .None }
+    let fields: Vec<(str, std.json.Value)> = [("type", .Str("image")), ("mimeType", .Str(mime)), ("data", .Str(data))]
+    let detail = omp.core.text_or(v, "detail", "")
+    if ["auto", "low", "high", "original"].any({ d => d == detail }) { fields.push(("detail", .Str(detail))) }
+    .Some(object(fields))
+}
+
+priv fn codex_content(v: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in values_of(v ?? .Null) {
+        let kind = omp.core.text_or(b, "type", "")
+        if kind == "input_text" || kind == "output_text" || kind == "text" {
+            if omp.core.text_at(b, "text") is .Some(t) { out.push(text_block(t)) }
+        } else if kind == "input_image" {
+            if codex_image(b) is .Some(i) { out.push(i.clone()) }
+        }
+    }
+    out
+}
+
+priv fn codex_text(v: Option<std.json.Value>) -> str {
+    let out = ""
+    for b in codex_content(v) { out.push(omp.core.text_or(b, "text", "")) }
+    out
+}
+
+priv fn codex_args(v: Option<std.json.Value>) -> std.json.Value {
+    let .Some(x) = v else { return object([]) }
+    if x is .Object { .. } { return x.clone() }
+    let .Some(s) = x.as_str() else { return object([]) }
+    let parsed = std.json.Value.parse(s) ?? .Null
+    if parsed is .Object { .. } { return parsed }
+    // Custom tools take input that is no JSON.
+    object([("input", .Str(s.clone()))])
+}
+
+priv fn codex_output(v: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let blocks = codex_content(v)
+    if !blocks.is_empty() { return blocks }
+    let .Some(x) = v else { return [] }
+    [text_block(match x.as_str() { .Some(s) => s.clone(), .None => x.encode() })]
+}
+
+priv fn codex_thoughts(p: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for key in ["summary", "content"] { for v in omp.core.items_at(p, key) { if filled_at(v, "text") is .Some(t) { out.push(thought(t)) } } }
+    out
+}
+
+pub fn thought(text: str) -> std.json.Value { object([("type", .Str("thinking")), ("thinking", .Str(text.clone()))]) }
+
+/// Text parts of a turn item in one.
+priv fn item_text(item: std.json.Value) -> Option<str> {
+    let out = ""
+    for p in omp.core.items_at(item, "content") {
+        let kind = omp.core.text_or(p, "type", "")
+        if kind == "text" || kind == "Text" { out.push(omp.core.text_or(p, "text", "")) }
+    }
+    some_unless_empty(out)
+}
+
+// ─── records ───
+
+/// What one record becomes.
+enum CodexStep {
+    Message(std.json.Value)
+    /// Context Codex sent in the person's name.
+    Context(Vec<std.json.Value>)
+    Model(str)
+    /// So many turns were taken back.
+    Back(u64)
+    Title(str)
+    Compaction(str, Option<std.json.Value>)
+}
+
+/// What the response items, the history the model saw, hold already: an event that repeats it adds nothing.
+struct Canon {
+    users: Set<str> = Set.new()
+    answers: Set<str> = Set.new()
+    calls: Set<str> = Set.new()
+    items: Set<str> = Set.new()
+    /// What the person typed, where the rollout notes it.
+    prompts: Set<str> = Set.new()
+}
+
+priv fn payload_of(r: Record) -> std.json.Value { omp.core.at(r.value, "payload") ?? .Null }
+
+priv fn canon_of(records: Vec<Record>) -> Canon {
+    let c = Canon {}
+    for r in records {
+        let p = payload_of(r)
+        let kind = omp.core.text_or(p, "type", "")
+        if omp.core.text_at(r.value, "type") == .Some("event_msg") {
+            let typed: Option<str> = if kind == "user_message" { filled_at(p, "message") } else { .None }
+            let item = omp.core.at(p, "item") ?? .Null
+            if kind == "item_completed" && omp.core.text_at(item, "type") == .Some("UserMessage") { typed = item_text(item) }
+            if typed is .Some(t) { let _ = c.prompts.insert(t.clone()) }
+            continue
+        }
+        if omp.core.text_at(r.value, "type") != .Some("response_item") { continue }
+        let id = omp.core.text_or(p, "id", "")
+        if !id.is_empty() { let _ = c.items.insert(id.clone()) }
+        let call = omp.core.text_at(p, "call_id") ?? id
+        if !call.is_empty() && kind.contains("call") { let _ = c.calls.insert(call) }
+        if kind == "message" {
+            let text = codex_text(omp.core.at(p, "content"))
+            let role = omp.core.text_or(p, "role", "")
+            if text.is_empty() { continue }
+            if role == "user" { let _ = c.users.insert(text) } else if role == "assistant" { let _ = c.answers.insert(text) }
+        } else if kind == "reasoning" {
+            for t in codex_thoughts(p) { let _ = c.answers.insert(omp.core.text_or(t, "thinking", "")) }
+        }
+    }
+    c
+}
+
+/// Turns records into steps, one after the other.
+struct CodexReader {
+    canon: Canon
+    model: str = "codex"
+    /// Tool names by call id.
+    names: Map<str, str> = Map.new()
+    at: f64
+    steps: Vec<(f64, CodexStep)> = []
+}
+
+priv fn CodexReader.answer(r: CodexReader, content: Vec<std.json.Value>, stop: str) -> std.json.Value {
+    object([
+        ("role", .Str("assistant")), ("content", omp.core.list(content.clone())), ("api", .Str("openai-codex-responses")), ("provider", .Str("openai-codex")),
+        ("model", .Str(r.model.clone())), ("usage", no_usage()), ("stopReason", .Str(stop.clone())), ("timestamp", js_number(r.at)),
+    ])
+}
+
+priv fn CodexReader.add(mut r: CodexReader, move s: CodexStep) { r.steps.push((r.at, move s)) }
+
+priv fn CodexReader.say(mut r: CodexReader, content: Vec<std.json.Value>) { if !content.is_empty() { r.add(.Message(r.answer(content, "stop"))) } }
+
+priv fn CodexReader.call(mut r: CodexReader, id: str, name: str, args: std.json.Value, is_custom: bool) {
+    r.names.insert(id.clone(), name.clone())
+    let block = tool_call(id, name, args)
+    if is_custom { block = with_field(block, "customWireName", .Str(name.clone())) }
+    r.add(.Message(r.answer([block], "toolUse")))
+}
+
+priv fn CodexReader.result(mut r: CodexReader, id: str, fallback: str, content: Vec<std.json.Value>, is_error: bool) {
+    r.add(.Message(tool_result(id, r.names.lookup(id) ?? fallback.clone(), content, is_error, r.at)))
+}
+
+/// A response item: the history as the model saw it.
+priv fn CodexReader.item(mut r: CodexReader, p: std.json.Value) {
+    let kind = omp.core.text_or(p, "type", "")
+    let call_id = omp.core.text_at(p, "call_id") ?? omp.core.text_or(p, "id", "")
+    match kind {
+        "message" => {
+            let content = codex_content(omp.core.at(p, "content"))
+            if content.is_empty() { return }
+            match omp.core.text_or(p, "role", "") {
+                "user" => {
+                    let text = codex_text(omp.core.at(p, "content"))
+                    // Where the rollout notes what was typed, any other text was put there by Codex.
+                    if r.canon.prompts.len() > 0 && !text.is_empty() && !r.canon.prompts.contains(text) { r.add(.Context(content)) }
+                    else { r.add(.Message(user_message(omp.core.list(content), r.at))) }
+                },
+                "assistant" => r.say(content),
+                _ => (),
+            }
+        },
+        "reasoning" => r.say(codex_thoughts(p)),
+        "function_call" | "custom_tool_call" => {
+            let name = omp.core.text_or(p, "name", "")
+            let is_custom = kind == "custom_tool_call"
+            if !call_id.is_empty() && !name.is_empty() { r.call(call_id, name, codex_args(omp.core.at(p, if is_custom { "input" } else { "arguments" })), is_custom) }
+        },
+        "function_call_output" | "custom_tool_call_output" => {
+            if filled_at(p, "call_id") is .Some(id) { r.result(id, "unknown", codex_output(omp.core.at(p, "output")), false) }
+        },
+        "local_shell_call" => if omp.core.at(p, "action") is .Some(a) { if !call_id.is_empty() && a is .Object { .. } { r.call(call_id, "local_shell", a, false) } },
+        "web_search_call" => if !call_id.is_empty() { r.call(call_id, "web_search", codex_args(omp.core.at(p, "action")), false) },
+        "tool_search_call" => if !call_id.is_empty() { r.call(call_id, "tool_search", codex_args(omp.core.at(p, "arguments")), false) },
+        "tool_search_output" => {
+            if filled_at(p, "call_id") is .Some(id) { r.result(id, "tool_search", codex_output(omp.core.at(p, "tools")), omp.core.text_at(p, "status") == .Some("failed")) }
+        },
+        _ => (),
+    }
+}
+
+/// What a turn said, unless the response items hold it.
+priv fn CodexReader.turn_item(mut r: CodexReader, item: std.json.Value) {
+    if filled_at(item, "id") is .Some(id) { if r.canon.items.contains(id) { return } }
+    match omp.core.text_or(item, "type", "") {
+        "UserMessage" => if item_text(item) is .Some(t) { r.typed(t) },
+        "AgentMessage" => if item_text(item) is .Some(t) { r.said(t, text_block(t)) },
+        "Reasoning" => {
+            let content: Vec<std.json.Value> = []
+            for key in ["summary_text", "raw_content"] {
+                for v in omp.core.items_at(item, key) { if v.as_str() is .Some(s) { if !s.is_empty() && !r.canon.answers.contains(s) { content.push(thought(s)) } } }
+            }
+            r.say(content)
+        },
+        _ => (),
+    }
+}
+
+priv fn CodexReader.typed(mut r: CodexReader, text: str) { if !text.is_empty() && !r.canon.users.contains(text) { r.add(.Message(user_message(.Str(text.clone()), r.at))) } }
+
+priv fn CodexReader.said(mut r: CodexReader, text: str, block: std.json.Value) { if !text.is_empty() && !r.canon.answers.contains(text) { r.say([block.clone()]) } }
+
+/// An event of Codex's own protocol.
+priv fn CodexReader.event(mut r: CodexReader, p: std.json.Value) {
+    let call_id = omp.core.text_or(p, "call_id", "")
+    match omp.core.text_or(p, "type", "") {
+        "item_completed" => r.turn_item(omp.core.at(p, "item") ?? .Null),
+        "user_message" => r.typed(omp.core.text_or(p, "message", "")),
+        "agent_message" => {
+            let t = omp.core.text_or(p, "message", "")
+            r.said(t, text_block(t))
+        },
+        "agent_reasoning" => {
+            let t = omp.core.text_or(p, "text", "")
+            r.said(t, thought(t))
+        },
+        "dynamic_tool_call_request" => {
+            let id = omp.core.text_at(p, "callId") ?? call_id
+            let name = omp.core.text_or(p, "tool", "")
+            if !id.is_empty() && !name.is_empty() && !r.canon.calls.contains(id) { r.call(id, name, codex_args(omp.core.at(p, "arguments")), false) }
+        },
+        "dynamic_tool_call_response" => {
+            let id = omp.core.text_at(p, "call_id") ?? omp.core.text_or(p, "callId", "")
+            if id.is_empty() || r.canon.calls.contains(id) { return }
+            let error = omp.core.text_at(p, "error")
+            let content: Vec<std.json.Value> = match error { .Some(e) if !e.is_empty() => [text_block(e)], _ => codex_output(omp.core.at(p, "content_items")) }
+            r.result(id, omp.core.text_or(p, "tool", "unknown"), content, error is .Some(_) || omp.core.flag_at(p, "success") == .Some(false))
+        },
+        "web_search_end" => {
+            if call_id.is_empty() { return }
+            let results = present(p, "results")
+            if results is .None { results = present(p, "query") }
+            if !r.canon.calls.contains(call_id) && !r.names.contains(call_id) {
+                let action = present(p, "action")
+                if action is .None { action = present(p, "query") }
+                r.call(call_id, "web_search", codex_args(action), false)
+            }
+            r.result(call_id, "web_search", codex_output(results), false)
+        },
+        "mcp_tool_call_end" => r.mcp_call(call_id, p),
+        "thread_name_updated" => if filled_at(p, "thread_name") is .Some(t) { r.add(.Title(t)) },
+        "thread_rolled_back" => r.add(.Back((number_at(p, "num_turns") ?? 0.0).to_u64())),
+        _ => (),
+    }
+}
+
+/// A field that is there and not null.
+priv fn present(v: std.json.Value, key: str) -> Option<std.json.Value> { match omp.core.at(v, key) { .Some(x) => if x is .Null { .None } else { .Some(x.clone()) }, .None => .None } }
+
+priv fn CodexReader.mcp_call(mut r: CodexReader, id: str, p: std.json.Value) {
+    if id.is_empty() || r.canon.calls.contains(id) { return }
+    let what = omp.core.at(p, "invocation") ?? .Null
+    let (.Some(server), .Some(tool)) = (filled_at(what, "server"), filled_at(what, "tool")) else { return }
+    r.call(id, "$server/$tool", codex_args(omp.core.at(what, "arguments")), false)
+    let whole = omp.core.at(p, "result")
+    let error = omp.core.text_at(whole ?? .Null, "Err")
+    let good = omp.core.at(whole ?? .Null, "Ok") ?? .Null
+    let inner: Option<std.json.Value> = if good is .Object { .. } { .Some(good) } else { whole }
+    let is_object = match inner { .Some(.Object { .. }) => true, _ => false }
+    let content: Vec<std.json.Value> = match error {
+        .Some(e) if !e.is_empty() => [text_block(e)],
+        _ => codex_output(if is_object { omp.core.at(inner ?? .Null, "content") } else { inner }),
+    }
+    r.result(id, "$server/$tool", content, error is .Some(_) || (is_object && omp.core.flag_at(inner ?? .Null, "isError") == .Some(true)))
+}
+
+/// `compacted`: the summary and, for Codex's own compaction, the history that replaced the old one.
+priv fn CodexReader.compacted(mut r: CodexReader, p: std.json.Value) {
+    let summary = omp.core.text_or(p, "message", "").trim().clone()
+    let history: Option<std.json.Value> = match omp.core.at(p, "replacement_history") {
+        .Some(h) => if h is .List { .. } && values_of(h).filter({ v => !(v is .Object { .. }) }).is_empty() { .Some(h.clone()) } else { .None },
+        .None => .None,
+    }
+    if summary.is_empty() && history is .None { return }
+    let keep: Option<std.json.Value> = .None
+    if history is .Some(h) {
+        let fields: Vec<(str, std.json.Value)> = [("provider", .Str("openai-codex")), ("replacementHistory", h.clone())]
+        let last: Option<std.json.Value> = .None
+        for v in values_of(h) {
+            let kind = omp.core.text_or(v, "type", "")
+            if kind == "compaction_summary" || (kind == "compaction" && omp.core.text_at(v, "encrypted_content") is .Some(_)) { last = .Some(v.clone()) }
+        }
+        if last is .Some(item) { fields.push(("compactionItem", item.clone())) }
+        keep = .Some(object([("openaiRemoteCompaction", object(fields))]))
+    }
+    r.add(.Compaction(if summary.is_empty() { "Context compacted by Codex." } else { summary }, keep))
+}
+
+priv fn take_back(mut steps: Vec<(f64, CodexStep)>, turns: u64) {
+    for _ in 0..turns {
+        let at = steps.len()
+        while at > 0 && !(match steps[at - 1].1 { .Message(m) => omp.core.text_at(m, "role") == .Some("user"), _ => false }) { at -= 1 }
+        if at == 0 { return }
+        steps.truncate(at - 1)
+    }
+}
+
+/// What calls did besides their output, by call id: the changes of a patch, and what a script of the code mode did
+/// through Codex's tools while it ran.
+priv fn codex_extras(records: Vec<Record>) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    // Calls without an output yet, oldest first; what is noted belongs to the newest.
+    let running: Vec<(str, str)> = []
+    for r in records {
+        let p = payload_of(r)
+        let kind = omp.core.text_or(p, "type", "")
+        let id = omp.core.text_or(p, "call_id", "")
+        if omp.core.text_at(r.value, "type") == .Some("response_item") {
+            if id.is_empty() { continue }
+            if kind == "function_call" || kind == "custom_tool_call" || kind == "local_shell_call" { running.push((id, omp.core.text_or(p, "name", ""))) }
+            else if kind == "function_call_output" || kind == "custom_tool_call_output" {
+                for i in 0..running.len() { if running[i].0 == id {
+                    let _ = try running.remove(i)
+                    break
+                } }
+            }
+            continue
+        }
+        if omp.core.text_at(r.value, "type") != .Some("event_msg") { continue }
+        if kind == "patch_apply_end" {
+            if !id.is_empty() { out.insert(id, omp.core.at(p, "changes") ?? .Null) }
+            continue
+        }
+        let item = omp.core.at(p, "item") ?? .Null
+        if kind != "item_completed" || running.is_empty() || !(item is .Object { .. }) { continue }
+        let (call, name) = running[running.len() - 1].clone()
+        if name == "exec" {
+            let items = values_of(out.lookup(call) ?? .Null)
+            items.push(item)
+            out.insert(call, omp.core.list(items))
+        } else if name == "apply_patch" && omp.core.text_at(item, "type") == .Some("FileChange") {
+            out.insert(call, omp.core.at(item, "changes") ?? .Null)
+        }
+    }
+    out
+}
+
+/// Turns the records of a rollout into omp's entries.
+pub fn convert_codex(records: Vec<Record>, f: Foreign) -> Converted {
+    let out = Converted { cwd: f.cwd.clone(), title: f.title.clone(), title_trigger: "codex-import" }
+    for r in records {
+        if omp.core.text_at(r.value, "type") != .Some("session_meta") || !(payload_of(r) is .Object { .. }) { continue }
+        out.own_cwd = omp.core.text_at(payload_of(r), "cwd")
+        out.cwd = out.own_cwd.clone() ?? f.cwd.clone()
+        break
+    }
+    let reader = CodexReader { canon: canon_of(records), at: f.created }
+    let fallback = f.created
+    for r in records {
+        reader.at = codex_ms(omp.core.at(r.value, "timestamp"), fallback)
+        fallback = std.num.max(fallback + 1.0, reader.at)
+        let p = payload_of(r)
+        if !(p is .Object { .. }) { continue }
+        match omp.core.text_or(r.value, "type", "") {
+            "turn_context" => {
+                let model = omp.core.text_or(p, "model", "")
+                if !model.is_empty() && model != reader.model {
+                    reader.model = model.clone()
+                    reader.add(.Model(model))
+                }
+            },
+            "response_item" => reader.item(p),
+            "event_msg" => reader.event(p),
+            "compacted" => reader.compacted(p),
+            _ => (),
+        }
+        let n = reader.steps.len()
+        if n == 0 { continue }
+        let last: Option<CodexStep> = match reader.steps[n - 1].1 { .Back(k) => .Some(.Back(k)), .Title(t) => .Some(.Title(t.clone())), _ => .None }
+        if last is .Some(s) {
+            reader.steps.truncate(n - 1)
+            match s { .Back(k) => take_back(mut reader.steps, k), .Title(t) => { out.title = .Some(t.clone()) }, _ => () }
+        }
+    }
+    let tools = translator(.Codex)
+    let extras = codex_extras(records)
+    let parent: Option<str> = .None
+    for (at, s) in reader.steps {
+        let id = "codex-${base36(out.entries.len() + 1)}"
+        out.entries.push(s.entry(id, parent, iso_ms(at), mut tools, extras))
+        parent = .Some(id)
+    }
+    out
+}
+
+priv fn base36(n: u64) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    let rest = n
+    loop {
+        let d = rest % 36
+        out = "${digits[d..d + 1]}$out"
+        rest = rest / 36
+        if rest == 0 { return out }
+    }
+}
+
+priv fn CodexStep.entry(s: CodexStep, id: str, parent: Option<str>, time: str, mut tools: Translator, extras: Map<str, std.json.Value>) -> omp.core.Entry {
+    match s {
+        .Message(m) => foreign_entry("message", id, parent, time, [("message", tools.message(m, extras.lookup(omp.core.text_or(m, "toolCallId", "")) ?? .Null))]),
+        .Context(content) => hidden_entry(id, parent, time, "codex-context", content),
+        .Model(model) => foreign_entry("model_change", id, parent, time, [("model", .Str("openai-codex/$model"))]),
+        .Compaction(summary, keep) => {
+            let fields: Vec<(str, std.json.Value)> = [("summary", .Str(summary.clone())), ("shortSummary", .Str("Imported Codex compaction")), ("firstKeptEntryId", .Str(id.clone())), ("tokensBefore", std.json.Value.from_u64(0))]
+            if keep is .Some(k) { fields.push(("preserveData", k.clone())) }
+            foreign_entry("compaction", id, parent, time, fields)
+        },
+        .Back(_) | .Title(_) => foreign_entry("custom", id, parent, time, []),
+    }
+}
+
+/// Reads and converts one rollout. Codex's index keeps the plain name of a rollout it has compressed.
+pub fn read_codex(f: Foreign) -> Converted needs { std.sys.Fs } fails { ImportError } {
+    let found = try foreign_records(f.path)
+    if found is .Err(_) && !f.path.ends_with(".zst") { found = try foreign_records("${f.path}.zst") }
+    let .Ok(records) = found else { fail ImportError { message: "Unable to read Codex session ${f.id} at ${f.path}" } }
+    if records.is_empty() { fail ImportError { message: "Codex session ${f.id} at ${f.path} is empty or malformed" } }
+    convert_codex(records, f)
+}

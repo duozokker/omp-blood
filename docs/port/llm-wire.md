@@ -103,7 +103,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-040 (P1) Time the consumer spends on local work the provider waits for (tool bridges) does not count as provider silence. packages/ai/src/utils/event-stream.ts:207
 - [ ] WIRE-041 (P1) A caller abort yields an `error` event with `stopReason: "aborted"`, message = the abort reason text or `Request was aborted`, zero usage and the Abort flag. packages/ai/src/providers/register-builtins.ts:175
 - [ ] WIRE-042 (P1) Aborting `stallSignal` ends the request as a retryable stream-timeout error, not a caller abort. packages/ai/src/providers/register-builtins.ts:106
-- [ ] WIRE-043 (P2) Google Interactions uses 300000 ms for both timeouts. packages/ai/src/providers/register-builtins.ts:81
+- [x] WIRE-043 (P2) Google Interactions uses 300000 ms for both timeouts. packages/ai/src/providers/register-builtins.ts:81
 - [ ] WIRE-044 (P2) `onProviderRetry` receives `{at, attempt, maxAttempts?, status?, reason (first line, 200 chars), delayMs}`; observer errors are ignored. packages/ai/src/utils/retry-wait.ts:15
 - [ ] WIRE-045 (P3) Extensions can register custom API streams and replace the Bedrock/Cursor implementation; `createAssistantMessageEventStream()` is public. packages/ai/src/providers/register-builtins.ts:30
 
@@ -467,7 +467,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-344 (P2) Vertex with an API key uses the express endpoint `publishers/google/models/<id>`; otherwise project and location are required (`Vertex AI requires a project ID. …`, `Vertex AI requires a location. …`) and a Bearer token is used. packages/ai/src/providers/google-vertex.ts:130
 - [x] WIRE-345 (P2) Application Default Credentials: GOOGLE_CLOUD_ACCESS_TOKEN, GOOGLE_APPLICATION_CREDENTIALS (missing file is an error) or the gcloud file; service account, user refresh and impersonation types; none says to run `gcloud auth application-default login`. packages/ai/src/providers/google-auth.ts:318
 - [x] WIRE-346 (P2) Access tokens are cached and refreshed 60 s before expiry (GOOGLE_VERTEX_REFRESH_SKEW_MS). packages/ai/src/providers/google-auth.ts:11
-- [ ] WIRE-347 (P3) Gemini interactions transport (`/interactions:createPerUserQuota`, store false) for the AI Ultra plan; non-subscribers get the upgrade message; a non-completed status fails with `Gemini interaction ended with status <status>`. packages/ai/src/providers/google-interactions.ts:78
+- [x] WIRE-347 (P3) Gemini interactions transport (`/interactions:createPerUserQuota`, store false) for the AI Ultra plan; non-subscribers get the upgrade message; a non-completed status fails with `Gemini interaction ended with status <status>`. packages/ai/src/providers/google-interactions.ts:78
 - [x] WIRE-348 (P3) Partial streamed function-call arguments are assembled by path, and contradictory fragments are errors. packages/ai/src/providers/google-partial-args.ts:96
 
 ### Ollama

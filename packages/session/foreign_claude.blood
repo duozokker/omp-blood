@@ -1,0 +1,500 @@
+/// Claude Code: `projects/<folder>/<id>.jsonl` below its folder, prompts and folders in `history.jsonl`.
+namespace omp.session
+
+/// What `history.jsonl` knows of a session.
+struct Known {
+    first: Option<str>
+    cwd: Option<str>
+    created: f64
+    modified: f64
+    count: u64
+}
+
+priv fn claude_history(path: str) -> Map<str, Known> needs { std.sys.Fs } {
+    let out: Map<str, Known> = Map.new()
+    for r in foreign_records(path) ?? [] {
+        let v = r.value.clone()
+        let id = filled_at(v, "sessionId") ?? omp.core.text_or(v, "session_id", "")
+        let at = foreign_ms(omp.core.at(v, "timestamp"), foreign_ms(omp.core.at(v, "ts"), 0.0))
+        if id.is_empty() || at <= 0.0 { continue }
+        let text = some_unless_empty(one_blank(filled_at(v, "display") ?? omp.core.text_or(v, "text", "")))
+        let cwd = filled_at(v, "project")
+        let .Some(k) = out.lookup(id) else {
+            out.insert(id, Known { first: text, cwd, created: at, modified: at, count: 1 })
+            continue
+        }
+        if at < k.created {
+            k.created = at
+            if text is .Some(_) { k.first = text.clone() }
+        }
+        k.modified = std.num.max(k.modified, at)
+        if k.first is .None { k.first = text }
+        if k.cwd is .None { k.cwd = cwd }
+        k.count += 1
+        out.insert(id, k)
+    }
+    out
+}
+
+/// Every run of white space as one space.
+priv fn one_blank(text: str) -> str { std.text.join(text.split_whitespace(), " ") }
+
+/// The title of `/rename`, kept beside the transcript.
+priv fn claude_title(transcript: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(std.path.parent(transcript) ?? "/", id), "custom-title.json")
+    let .Ok(v) = try std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") else { return .None }
+    some_unless_empty(one_blank(one_line(filled_at(v, "customTitle") ?? "")))
+}
+
+/// Claude names a project's folder by its path, every character but letters and digits a `-`.
+priv fn claude_folder(project: str) -> str {
+    let out = ""
+    for c in project.chars() {
+        let kept = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if kept { out.push_char(std.text.Char(c)) } else { out.push(if c >= 0x10000 { "--" } else { "-" }) }
+    }
+    out
+}
+
+priv fn claude_projects(config: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(v) = try std.json.Value.parse(std.sys.Fs.read_text(config) ?? "") else { return [] }
+    fields_of(omp.core.at(v, "projects") ?? .Null).map({ f => f.0.clone() }).filter({ p => p.starts_with("/") })
+}
+
+/// The working folder the transcript names within its first 64 KiB.
+priv fn recorded_cwd(path: str) -> Option<str> needs { std.sys.Fs } {
+    for r in parse_records(std.bytes.of_str(read_part(path, 0, 65536) ?? "")) { if filled_at(r.value, "cwd") is .Some(c) { return .Some(c.clone()) } }
+    .None
+}
+
+/// The sessions below `root`, newest first. `config` is Claude's `.claude.json`.
+pub fn claude_sessions(root: str, config: str) -> Vec<Foreign> needs { std.sys.Fs } {
+    let known = claude_history(std.path.join(root, "history.jsonl"))
+    let projects = claude_projects(config)
+    let out: Vec<Foreign> = []
+    for box in ["projects", ".projects"] {
+        for p in std.sys.Fs.list(std.path.join(root, box)) ?? [] {
+            if !(p.kind is .Dir) { continue }
+            let dir = std.path.join(std.path.join(root, box), p.name)
+            for e in std.sys.Fs.list(dir) ?? [] {
+                if !(e.kind is .File) || !e.name.ends_with(".jsonl") { continue }
+                let path = std.path.join(dir, e.name)
+                let id = e.name[0..e.name.len() - 6].clone()
+                let changed = modified_ms(path)
+                let f = Foreign { source: .Claude, id: id.clone(), path: path.clone(), cwd: "", created: changed, modified: changed, title: claude_title(path, id) }
+                if known.lookup(id) is .Some(k) {
+                    f.cwd = k.cwd.clone() ?? ""
+                    f.first = k.first.clone()
+                    f.messages = .Some(k.count)
+                    f.created = k.created
+                    f.modified = std.num.max(changed, k.modified)
+                }
+                if f.cwd.is_empty() { f.cwd = recorded_cwd(path) ?? folder_cwd(p.name, projects) }
+                out.push(f)
+            }
+        }
+    }
+    newest_foreign(mut out)
+    out
+}
+
+priv fn folder_cwd(name: str, projects: Vec<str>) -> str {
+    for p in projects { if claude_folder(p) == name { return p.clone() } }
+    if name.starts_with("-") { name.replace("-", "/") } else { name.clone() }
+}
+
+// ─── one record ───
+
+/// What one record becomes.
+enum Piece {
+    Message(std.json.Value)
+    /// Text Claude added to a turn itself: the model keeps it, the person does not see it.
+    Hidden(Vec<std.json.Value>)
+    /// A `!` command, and what one printed.
+    Command(str)
+    Printed(str, str)
+}
+
+struct Fragment {
+    piece: Piece
+    suffix: str
+    extra: std.json.Value = .Null
+}
+
+priv fn between(text: str, open: str, close: str) -> Option<str> {
+    let t = text.trim().clone()
+    if t.starts_with(open) && t.ends_with(close) && t.len() >= open.len() + close.len() { .Some(t[open.len()..t.len() - close.len()].clone()) } else { .None }
+}
+
+/// Claude writes a `!` command and its output into records of their own.
+priv fn bang(text: str) -> Option<Piece> {
+    if !text.trim_start().starts_with("<bash-") { return .None }
+    if between(text, "<bash-input>", "</bash-input>") is .Some(c) { return .Some(.Command(c.clone())) }
+    let t = text.trim().clone()
+    if t.starts_with("<bash-stdout>") {
+        let from: u64 = 13
+        while (try t.find_from("</bash-stdout>", from)) is .Ok(at) {
+            let out = t[13..at].clone()
+            let rest = t[at + 14..t.len()].clone()
+            if rest.is_empty() { return .Some(.Printed(out, text.clone())) }
+            if between(rest, "<bash-stderr>", "</bash-stderr>") is .Some(err) {
+                let gap = if !out.is_empty() && !err.is_empty() && !out.ends_with("\n") && !err.starts_with("\n") { "\n" } else { "" }
+                return .Some(.Printed("$out$gap$err", text.clone()))
+            }
+            from = at + 14
+        }
+    }
+    match between(text, "<bash-stderr>", "</bash-stderr>") { .Some(err) => .Some(.Printed(err, text.clone())), .None => .None }
+}
+
+priv fn claude_image(v: std.json.Value) -> Option<std.json.Value> {
+    if omp.core.text_at(v, "type") != .Some("image") { return .None }
+    let source = omp.core.at(v, "source") ?? .Null
+    let (.Some(data), .Some(mime)) = (filled_at(source, "data"), filled_at(source, "media_type")) else { return .None }
+    .Some(object([("type", .Str("image")), ("data", .Str(data)), ("mimeType", .Str(mime))]))
+}
+
+priv fn claude_part(v: std.json.Value) -> Option<std.json.Value> {
+    if omp.core.text_at(v, "type") == .Some("text") { if omp.core.text_at(v, "text") is .Some(t) { return .Some(text_block(t)) } }
+    claude_image(v)
+}
+
+priv fn claude_parts(blocks: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in blocks { if claude_part(b) is .Some(p) { out.push(p.clone()) } }
+    out
+}
+
+/// Text or blocks as blocks.
+priv fn claude_blocks(v: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let .Some(x) = v else { return [] }
+    if x.as_str() is .Some(s) { return [text_block(s)] }
+    claude_parts(values_of(x))
+}
+
+/// Whether the text is nothing but blocks in tags Claude Code wraps around what it adds. A person's own text that quotes
+/// such a tag is not.
+priv fn is_added(text: str) -> bool {
+    let tags = ["system-reminder", "command-name", "command-message", "command-args", "local-command-stdout", "local-command-stderr", "local-command-caveat", "task-notification", "user-prompt-submit-hook", "ide_opened_file", "ide_selection"]
+    let rest = text.trim().clone()
+    if rest.is_empty() { return false }
+    while !rest.is_empty() {
+        let found = false
+        for tag in tags {
+            if !rest.starts_with("<$tag>") { continue }
+            let .Ok(at) = try rest.find("</$tag>") else { return false }
+            rest = rest[at + tag.len() + 3..rest.len()].trim_start().clone()
+            found = true
+            break
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn inside(text: str, tag: str) -> str {
+    let .Ok(from) = try text.find("<$tag>") else { return "" }
+    let start = from + tag.len() + 2
+    let .Ok(to) = try text.find_from("</$tag>", start) else { return "" }
+    text[start..to].trim().clone()
+}
+
+/// The person's own words, a slash command with arguments as typed, or nothing for text Claude Code added.
+priv fn typed(text: str) -> Option<str> {
+    if !is_added(text) { return .Some(text.clone()) }
+    let name = inside(text, "command-name")
+    let args = inside(text, "command-args")
+    if name.is_empty() || args.is_empty() || name.contains("<") { return .None }
+    .Some(if name.starts_with("/") { "$name $args" } else { "/$name $args" })
+}
+
+priv fn claude_answer(content: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in values_of(content ?? .Null) {
+        match omp.core.text_or(b, "type", "") {
+            "text" => if omp.core.text_at(b, "text") is .Some(t) { out.push(text_block(t)) },
+            "thinking" => if omp.core.text_at(b, "thinking") is .Some(t) {
+                let fields: Vec<(str, std.json.Value)> = [("type", .Str("thinking")), ("thinking", .Str(t.clone()))]
+                if omp.core.text_at(b, "signature") is .Some(s) { fields.push(("thinkingSignature", .Str(s.clone()))) }
+                out.push(object(fields))
+            },
+            "tool_use" => {
+                let (.Some(id), .Some(name)) = (filled_at(b, "id"), filled_at(b, "name")) else { continue }
+                out.push(tool_call(id, name, omp.core.at(b, "input") ?? .Null))
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// A `toolCall` block; arguments that are no object count as none.
+pub fn tool_call(id: str, name: str, args: std.json.Value) -> std.json.Value {
+    let own = if args is .Object { .. } { args.clone() } else { object([]) }
+    object([("type", .Str("toolCall")), ("id", .Str(id.clone())), ("name", .Str(name.clone())), ("arguments", own)])
+}
+
+/// A `toolResult` message; the translator names the tool.
+pub fn tool_result(id: str, name: str, content: Vec<std.json.Value>, is_error: bool, at: f64) -> std.json.Value {
+    object([("role", .Str("toolResult")), ("toolCallId", .Str(id.clone())), ("toolName", .Str(name.clone())), ("content", omp.core.list(content.clone())), ("isError", .Bool(is_error)), ("timestamp", js_number(at))])
+}
+
+pub fn user_message(content: std.json.Value, at: f64) -> std.json.Value { object([("role", .Str("user")), ("content", content.clone()), ("timestamp", js_number(at))]) }
+
+priv fn claude_stop(r: std.json.Value, m: std.json.Value) -> str {
+    if omp.core.flag_at(r, "isApiErrorMessage") == .Some(true) { return "error" }
+    let reason = omp.core.at(m, "stop_reason") ?? .Null
+    if reason is .Null { return "stop" }
+    match reason.as_str() ?? "" { "tool_use" => "toolUse", "max_tokens" => "length", "end_turn" | "stop_sequence" | "pause_turn" => "stop", _ => "error" }
+}
+
+priv fn from_assistant(r: std.json.Value, m: std.json.Value, at: f64) -> Vec<Fragment> {
+    let content = claude_answer(omp.core.at(m, "content"))
+    let error = filled_at(r, "error")
+    if content.is_empty() && error is .None { return [] }
+    let u = omp.core.at(m, "usage") ?? .Null
+    let keys: Vec<str> = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+    let counts = keys.map({ k => number_at(u, k) ?? 0.0 })
+    let fields: Vec<(str, std.json.Value)> = [
+        ("role", .Str("assistant")), ("content", omp.core.list(content)), ("api", .Str("anthropic-messages")), ("provider", .Str("anthropic")),
+        ("model", .Str(filled_at(m, "model") ?? "unknown")), ("usage", usage_of(counts)), ("stopReason", .Str(claude_stop(r, m))), ("timestamp", js_number(at)),
+    ]
+    if filled_at(m, "id") is .Some(id) { fields.push(("responseId", .Str(id.clone()))) }
+    if error is .Some(e) { fields.push(("errorMessage", .Str(e.clone()))) }
+    if number_at(r, "apiErrorStatus") is .Some(n) { fields.push(("errorStatus", js_number(n))) }
+    [Fragment { piece: .Message(object(fields)), suffix: "message" }]
+}
+
+/// Neighbouring texts and images of a turn, all of them the person's or all of them Claude's.
+struct Stretch {
+    start: u64 = 0
+    hidden: bool = false
+    content: Vec<std.json.Value> = []
+}
+
+priv fn Stretch.end(mut s: Stretch, at: f64, mut out: Vec<Fragment>) {
+    if s.content.is_empty() { return }
+    if s.hidden {
+        out.push(Fragment { piece: .Hidden(s.content.clone()), suffix: "context-${s.start}" })
+    } else {
+        out.push(Fragment { piece: .Message(user_message(omp.core.list(s.content.clone()), at)), suffix: "user-${s.start}" })
+    }
+    s.content = []
+}
+
+priv fn from_blocks(r: std.json.Value, blocks: Vec<std.json.Value>, at: f64) -> Vec<Fragment> {
+    let out: Vec<Fragment> = []
+    let open = Stretch {}
+    // `toolUseResult` tells about the one result of the record; beside several it says not which.
+    let results = blocks.filter({ b => omp.core.text_at(b, "type") == .Some("tool_result") }).len()
+    let extra = if results == 1 { omp.core.at(r, "toolUseResult") ?? .Null } else { std.json.Value.Null }
+    for i in 0..blocks.len() {
+        if claude_part(blocks[i]) is .Some(part) {
+            let shown = part.clone()
+            let hidden = false
+            if omp.core.text_at(part, "type") == .Some("text") {
+                let text = omp.core.text_or(part, "text", "")
+                if bang(text) is .Some(p) {
+                    open.end(at, mut out)
+                    out.push(Fragment { piece: p.clone(), suffix: "bash-$i" })
+                    continue
+                }
+                match typed(text) { .Some(t) => { shown = text_block(t) }, .None => { hidden = true } }
+            }
+            if hidden != open.hidden { open.end(at, mut out) }
+            if open.content.is_empty() {
+                open.start = i
+                open.hidden = hidden
+            }
+            open.content.push(shown)
+            continue
+        }
+        if omp.core.text_at(blocks[i], "type") != .Some("tool_result") { continue }
+        let .Some(id) = filled_at(blocks[i], "tool_use_id") else { continue }
+        open.end(at, mut out)
+        let answer = tool_result(id, "unknown", claude_blocks(omp.core.at(blocks[i], "content")), omp.core.flag_at(blocks[i], "is_error") ?? false, at)
+        out.push(Fragment { piece: .Message(answer), suffix: "tool-$i", extra: extra.clone() })
+    }
+    open.end(at, mut out)
+    out
+}
+
+priv fn claude_pieces(r: std.json.Value, fallback: f64) -> Vec<Fragment> {
+    let kind = omp.core.text_or(r, "type", "")
+    let is_meta = omp.core.flag_at(r, "isMeta") ?? false
+    if (kind != "user" && kind != "assistant") || (omp.core.flag_at(r, "isSidechain") ?? false) || (is_meta && kind != "user") { return [] }
+    let .Some(m) = omp.core.at(r, "message") else { return [] }
+    if !(m is .Object { .. }) { return [] }
+    let at = foreign_ms(omp.core.at(r, "timestamp"), fallback)
+    if kind == "assistant" { return from_assistant(r, m, at) }
+    let content = omp.core.at(m, "content") ?? .Null
+    if content.as_str() == .Some("") { return [] }
+    // An expanded command, a caveat, a reminder: it reached the model, but nobody typed it.
+    if is_meta {
+        let blocks = claude_blocks(.Some(content))
+        return if blocks.is_empty() { [] } else { [Fragment { piece: .Hidden(blocks), suffix: "meta" }] }
+    }
+    let .Some(text) = content.as_str() else { return from_blocks(r, values_of(content), at) }
+    if bang(text) is .Some(p) { return [Fragment { piece: p.clone(), suffix: "bash" }] }
+    match typed(text) {
+        .Some(t) => [Fragment { piece: .Message(user_message(.Str(t), at)), suffix: "message" }],
+        .None => [Fragment { piece: .Hidden([text_block(text)]), suffix: "context" }],
+    }
+}
+
+// ─── the transcript ───
+
+/// A `!` command that waits for its output.
+struct Waiting {
+    message: std.json.Value
+    parent: Option<str>
+    /// Its output took its place on one branch.
+    folded: bool = false
+    /// Another entry follows the bare command.
+    referenced: bool = false
+}
+
+struct ClaudeTree {
+    parents: Map<str, str> = Map.new()
+    /// The last entry made of each record.
+    tails: Map<str, str> = Map.new()
+    used: Set<str> = Set.new()
+    waiting: Map<str, Waiting> = Map.new()
+    entries: Vec<omp.core.Entry> = []
+}
+
+priv fn ClaudeTree.free_id(mut t: ClaudeTree, base: str) -> str {
+    let id = base.clone()
+    let n: u64 = 2
+    while !t.used.insert(id.clone()) {
+        id = "$base-$n"
+        n += 1
+    }
+    id
+}
+
+/// The nearest record above that became an entry.
+priv fn ClaudeTree.parent_of(t: ClaudeTree, uuid: Option<str>) -> Option<str> {
+    let seen: Set<str> = Set.new()
+    let next = uuid.clone()
+    while next is .Some(id) {
+        if !seen.insert(id.clone()) { break }
+        if t.tails.lookup(id) is .Some(found) { return .Some(found.clone()) }
+        next = t.parents.lookup(id)
+    }
+    .None
+}
+
+priv fn ClaudeTree.add(mut t: ClaudeTree, e: omp.core.Entry) {
+    if e.parent is .Some(p) {
+        if t.waiting.lookup(p) is .Some(w) {
+            w.referenced = true
+            t.waiting.insert(p.clone(), w.clone())
+        }
+    }
+    t.entries.push(e.clone())
+}
+
+priv fn hidden_entry(id: str, parent: Option<str>, time: str, kind: str, content: Vec<std.json.Value>) -> omp.core.Entry {
+    foreign_entry("custom_message", id, parent, time, [("customType", .Str(kind.clone())), ("content", omp.core.list(content.clone())), ("display", .Bool(false))])
+}
+
+priv fn bash_message(command: str, at: f64) -> std.json.Value {
+    object([("role", .Str("bashExecution")), ("command", .Str(command.clone())), ("output", .Str("")), ("cancelled", .Bool(false)), ("truncated", .Bool(false)), ("timestamp", js_number(at))])
+}
+
+priv fn is_interruption(message: std.json.Value) -> bool {
+    if omp.core.text_at(message, "role") != .Some("user") { return false }
+    let content = omp.core.at(message, "content") ?? .Null
+    let blocks = values_of(content)
+    let text = if blocks.len() == 1 { omp.core.text_or(blocks[0], "text", "") } else { content.as_str().clone() ?? "" }
+    text == "[Request interrupted by user]"
+}
+
+/// The entry of one piece. A command and its output become one; output without a command is context.
+priv fn ClaudeTree.piece(mut t: ClaudeTree, p: Fragment, id: str, parent: Option<str>, time: str, at: f64, mut tools: Translator) -> omp.core.Entry {
+    let above: Option<Waiting> = match parent { .Some(up) => t.waiting.lookup(up), .None => .None }
+    let output: Option<(str, bool)> = match p.piece { .Printed(out, _) => .Some((out.clone(), false)), .Message(m) => if is_interruption(m) { .Some(("", true)) } else { .None }, _ => .None }
+    if above is .Some(w) {
+        if output is .Some((out, cancelled)) {
+            w.folded = true
+            t.waiting.insert(parent.clone() ?? "", w.clone())
+            let whole = with_field(with_field(w.message, "output", .Str(out.clone())), "cancelled", .Bool(cancelled))
+            return foreign_entry("message", id, w.parent, time, [("message", whole)])
+        }
+    }
+    match p.piece {
+        .Command(command) => {
+            let message = bash_message(command, at)
+            t.waiting.insert(id.clone(), Waiting { message: message.clone(), parent: parent.clone() })
+            foreign_entry("message", id, parent, time, [("message", message)])
+        },
+        .Message(m) => foreign_entry("message", id, parent, time, [("message", tools.message(m, p.extra))]),
+        .Hidden(content) => hidden_entry(id, parent, time, "claude-context", content),
+        .Printed(_, raw) => hidden_entry(id, parent, time, "claude-context", [text_block(raw)]),
+    }
+}
+
+/// Turns the records of a transcript into omp's entries, keeping its tree and times. `changed` stands in for missing times.
+pub fn convert_claude(records: Vec<Record>, cwd: str, title: Option<str>, changed: f64) -> Converted {
+    let t = ClaudeTree {}
+    let out = Converted { cwd: cwd.clone() }
+    let custom: Option<str> = title.clone()
+    let name: Option<str> = .None
+    let guess: Option<str> = .None
+    for r in records {
+        if filled_at(r.value, "uuid") is .Some(id) { if filled_at(r.value, "parentUuid") is .Some(up) { t.parents.insert(id.clone(), up.clone()) } }
+        if out.own_cwd is .None { out.own_cwd = filled_at(r.value, "cwd") }
+        match omp.core.text_or(r.value, "type", "") {
+            "custom-title" => if filled_at(r.value, "customTitle") is .Some(s) { name = .Some(s.clone()) },
+            "ai-title" => if filled_at(r.value, "aiTitle") is .Some(s) { guess = .Some(s.clone()) },
+            _ => (),
+        }
+    }
+    // The file of `/rename` is written each time, so it is newer than titles in the transcript.
+    if custom is .None { custom = name }
+    if custom is .Some(_) { out.title_source = "user" }
+    out.title = if custom is .Some(_) { custom } else { guess }
+    out.cwd = out.own_cwd.clone() ?? cwd.clone()
+    let tools = translator(.Claude)
+    let model = ""
+    let count: u64 = 0
+    for r in records {
+        let pieces = claude_pieces(r.value, changed)
+        if pieces.is_empty() { continue }
+        let uuid = filled_at(r.value, "uuid") ?? "line-${r.line}"
+        let parent = t.parent_of(filled_at(r.value, "parentUuid"))
+        let at = foreign_ms(omp.core.at(r.value, "timestamp"), changed)
+        let time = iso_ms(at)
+        if omp.core.text_at(r.value, "type") == .Some("assistant") {
+            let now = omp.core.text_or(omp.core.at(r.value, "message") ?? .Null, "model", "")
+            if !now.is_empty() && now != "<synthetic>" && now != model {
+                let id = t.free_id("claude-$uuid-model")
+                t.add(foreign_entry("model_change", id, parent, time, [("model", .Str("anthropic/$now"))]))
+                parent = .Some(id)
+                model = now
+            }
+        }
+        for p in pieces {
+            count += 1
+            let id = t.free_id("claude-$uuid-${p.suffix}-$count")
+            let e = t.piece(p, id, parent, time, at, mut tools)
+            t.add(e)
+            parent = .Some(id)
+        }
+        if parent is .Some(last) { t.tails.insert(uuid, last.clone()) }
+    }
+    // A command whose output took its place goes, unless another branch goes on from it.
+    out.entries = t.entries.filter({ e => match t.waiting.lookup(e.id) { .Some(w) => !w.folded || w.referenced, .None => true } })
+    out
+}
+
+/// Reads and converts one transcript.
+pub fn read_claude(path: str, cwd: str, title: Option<str>) -> Converted needs { std.sys.Fs } fails { ImportError } {
+    let records: Vec<Record> = match (try foreign_records(path)) {
+        .Ok(found) => found,
+        .Err(e) => fail ImportError { message: "Unable to read Claude transcript $path: $e" },
+    }
+    if records.is_empty() && (std.sys.Fs.read(path) ?? []).len() > 0 { fail ImportError { message: "Claude transcript $path contains no readable records" } }
+    convert_claude(records, cwd, title, modified_ms(path))
+}
