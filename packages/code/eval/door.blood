@@ -1,0 +1,143 @@
+/// The way from a running cell back into omp: HTTP on 127.0.0.1, one request per call, as upstream's preludes speak it.
+namespace omp.code.eval
+
+/// A request has this long to arrive whole.
+priv const ARRIVAL_MS: u64 = 10_000
+priv const HEAD_MAX: u64 = 65_536
+priv const BODY_MAX: u64 = 256 * 1024 * 1024
+
+pub struct Door {
+    priv fd: std.os.Fd
+    pub port: u16
+    /// Only who knows it gets an answer. Every program of the machine can reach the port.
+    pub token: str
+}
+
+/// A call that waits for [[omp.code.eval.Ask.answer]].
+pub struct Ask {
+    priv fd: std.os.Fd
+    pub session: str
+    pub run: str
+    pub name: str
+    pub args: std.json.Value
+}
+
+/// 128 random bits as text.
+pub fn random_mark() -> str needs { std.sys.Random } {
+    let mark = ""
+    for b in std.sys.Random.bytes(16) ?? [] { mark.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    mark
+}
+
+pub fn Door.open() -> Door needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    let token = random_mark()
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128, v6_only: .None })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    Door { fd: move fd, port, token }
+}
+
+pub fn Door.url(d: Door) -> str { "http://127.0.0.1:${d.port}" }
+
+pub fn Door.close(move d: Door) needs { std.sys.Net } {
+    let Door { fd, .. } = move d
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv struct Request { line: str, token: str, body: str }
+
+/// The header's value in the lines of a request.
+priv fn header(head: str, name: str) -> str {
+    for line in head.split("\r\n") {
+        let .Ok(parts) = (try line.split_once(":")) else { continue }
+        if std.text.ascii_lower_str(parts.before) == name { return parts.after.trim().clone() }
+    }
+    ""
+}
+
+priv fn read_request(fd: std.os.Fd) -> Option<Request> needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let until = omp.code.now_ms() + ARRIVAL_MS
+    let body_at: Option<u64> = .None
+    let wanted = HEAD_MAX
+    while got.len() < wanted {
+        match (try std.sys.Net.recv_upto(fd, mut got, 65_536)) {
+            .Ok(n) => if n == 0 { return .None },
+            .Err(_) => {
+                if omp.code.now_ms() > until { return .None }
+                std.sys.Clock.sleep(std.time.nanos(200_000))
+            },
+        }
+        if body_at is .Some(_) { continue }
+        let end = std.bytes.find(got.view_of(), 0, got.len(), "\r\n\r\n")
+        if end >= got.len() { continue }
+        let length = std.text.parse_u64(header(std.text.from_utf8_lossy(got.view_of()[0..end]), "content-length")) ?? 0
+        if length > BODY_MAX { return .None }
+        body_at = .Some(end + 4)
+        wanted = end + 4 + length
+    }
+    let .Some(from) = body_at else { return .None }
+    let head = std.text.from_utf8_lossy(got.view_of()[0..from])
+    .Some(Request { line: head.split("\r\n")[0].clone(), token: header(head, "authorization"), body: std.text.from_utf8_lossy(got.view_of()[from..wanted]) })
+}
+
+priv fn reply(move fd: std.os.Fd, status: str, kind: str, body: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    let head = "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    // Who asked may be gone.
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("$head$body").view_of())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn refusal(why: str) -> str {
+    let o = omp.core.Obj.new()
+    o.flag("ok", false)
+    o.text("error", why)
+    omp.core.Obj.encode(move o)
+}
+
+/// The next call, when one has come. Whatever is no call is answered here.
+pub fn Door.knock(d: Door) -> Option<Ask> needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(fd) = move (try std.sys.Net.accept_nonblocking(d.fd)) else { return .None }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let .Some(r) = read_request(fd) else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    if !r.line.starts_with("POST /v1/tool ") {
+        reply(move fd, "404 Not Found", "text/plain", "Not Found")
+        return .None
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(r.token).view_of(), std.bytes.of_str("Bearer ${d.token}").view_of()) {
+        reply(move fd, "403 Forbidden", "text/plain", "Forbidden")
+        return .None
+    }
+    let .Ok(body) = (try std.json.Value.parse(r.body)) else {
+        reply(move fd, "400 Bad Request", "application/json", refusal("Invalid JSON body"))
+        return .None
+    }
+    let session = omp.core.text_or(body, "session", "")
+    let run = omp.core.text_or(body, "run", "")
+    let name = omp.core.text_or(body, "name", "")
+    if session.is_empty() || run.is_empty() || name.is_empty() {
+        reply(move fd, "400 Bad Request", "application/json", refusal("Missing session/run/name"))
+        return .None
+    }
+    .Some(Ask { fd: move fd, session, run, name, args: omp.core.at(body, "args") ?? .Null })
+}
+
+/// `.Err` raises in the cell.
+pub fn Ask.answer(move a: Ask, value: Result<std.json.Value, str>) needs { std.sys.Net } {
+    let Ask { fd, .. } = move a
+    let body = match value {
+        .Ok(v) => {
+            let o = omp.core.Obj.new()
+            o.flag("ok", true)
+            o.put("value", v.clone())
+            omp.core.Obj.encode(move o)
+        },
+        .Err(why) => refusal(why),
+    }
+    reply(move fd, "200 OK", "application/json", body)
+}
