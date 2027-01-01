@@ -1,0 +1,292 @@
+/// Counts tokens as Claude does. Its tokenizer is not public: the vocabulary and the rules were measured against `count_tokens`
+/// (Sander Land's ctok) and are taken over from upstream's `utok/claude`. There are counts only, no tokens.
+///
+/// Text is cut into runs of one class, words get marks for their beginning, end and case, and the vocabulary's pieces cover what comes out.
+namespace omp.util.tokens
+
+priv const BEGIN: u8 = 1
+priv const END: u8 = 2
+/// The word begins with a capital; the rest is small.
+priv const TITLE: u8 = 4
+priv const CAPITALS: u8 = 5
+/// A class of its own beside those of `claude_class.blood`: marks without a letter.
+priv const LONE_MARKS: u16 = 5
+
+struct Claude {
+    priv words: ClaudeWords
+    priv bits: Vec<u16>
+    priv nfc: Nfc
+    /// The frame of a message ends in the beginning of a word.
+    priv frame_begins: bool
+    /// Line breaks at the end count; else the frame takes all white space there.
+    priv keeps_breaks: bool
+    /// How many line breaks the frame adds behind the text.
+    priv added_breaks: u64
+}
+
+@derive(Copy)
+priv struct Run { class: u16, from: u64, to: u64 }
+
+fn Claude.named(name: str) -> Option<Claude> {
+    let is_old = name == "claude-v3"
+    let (begins, keeps, added): (bool, bool, u64) = match name {
+        "claude-v3" | "claude-v47" => (true, true, 2)
+        "claude-v5" => (false, false, 2)
+        "claude-v5-sonnet" => (false, true, 0)
+        _ => return .None
+    }
+    let words = ClaudeWords.unpack(if is_old { CTOK_V3 } else { CTOK_V4_7 }) ?? return .None
+    .Some(Claude { words, bits: claude_bits(), nfc: Nfc.load(), frame_begins: begins, keeps_breaks: keeps, added_breaks: added })
+}
+
+/// The tokens of `text` inside a message, without the message's frame.
+fn Claude.count(c: Claude, text: str) -> u64 {
+    let raw = std.bytes.of_str(text)
+    let end = raw.len()
+    if !c.keeps_breaks { while end > 0 && (raw[end - 1] >= 9 && raw[end - 1] <= 13 || raw[end - 1] == ' ') { end -= 1 } }
+    let plain = c.normal(raw[0..end])
+    let size = plain.len()
+    if c.keeps_breaks { while size > 0 && plain[size - 1] == '\n' { size -= 1 } }
+    let breaks = plain.len() - size
+    // The frame's beginning of a word is the one blank in front of it.
+    let from: u64 = if c.frame_begins && raw.len() > 0 && raw[0] == ' ' && size > 0 && plain[0] == ' ' && !(size > 1 && plain[1] == ' ') { 1 } else { 0 }
+    c.words.fewest(c.marked(plain.view_of()[from..size]).view_of()) + c.words.last_breaks(breaks, c.added_breaks)
+}
+
+/// The text composed, without control characters and private ones, all blanks alike, and quotes straight where the generation has them so.
+priv fn Claude.normal(c: Claude, raw: [u8]) -> Vec<u8> {
+    let is_ascii = true
+    let is_clean = true
+    for b in raw {
+        if b >= 0x80 { is_ascii = false }
+        if b < 0x20 && b != '\t' && b != '\n' || b == 0x7f { is_clean = false }
+    }
+    if is_ascii && is_clean { return raw.to_vec() }
+    let composed = if !is_ascii && c.is_touchy(raw) { c.nfc.compose(raw) } else { raw.to_vec() }
+    let text = composed.view_of()
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let s = scalar_at(text, at)
+        let x = s.code
+        let n = out.len()
+        if x == 0 { out.push(' ') }
+        else if x < 0x20 && x != 9 && x != 10 || x >= 0x7f && x < 0xa0 || x >= 0xe000 && x <= 0xf8ff {}
+        // Thai SARA AM in two parts is one letter, which NFC leaves as it is.
+        else if x == 0xe32 && n >= 3 && out[n - 3] == 0xe0 && out[n - 2] == 0xb9 && out[n - 1] == 0x8d {
+            out.truncate(n - 3)
+            put_scalar(mut out, 0xe33)
+        }
+        else if x == 0xa0 || x == 0x1680 || x >= 0x2000 && x <= 0x200a || x == 0x2028 || x == 0x2029 || x == 0x202f || x == 0x205f { out.push(' ') }
+        else if c.words.folds_quotes && (x == 0x2018 || x == 0x2019) { out.push('\'') }
+        else if c.words.folds_quotes && (x == 0x201c || x == 0x201d) { out.push('"') }
+        else { out.push_bytes(text[at..at + s.size]) }
+        at += s.size
+    }
+    out
+}
+
+priv fn Claude.is_touchy(c: Claude, text: [u8]) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let s = scalar_at(text, at)
+        if s.code >= 0x300 && c.bits[s.code.to_u64()] & TOUCHY != 0 { return true }
+        at += s.size
+    }
+    false
+}
+
+/// What the rules ask about one character.
+@derive(Copy)
+priv struct Trait { bits: u16, code: u32, size: u64 }
+
+@inline
+priv fn Claude.at(c: Claude, text: [u8], at: u64) -> Trait {
+    let s = scalar_at(text, at)
+    Trait { bits: c.bits[s.code.to_u64()], code: s.code, size: s.size }
+}
+
+priv fn Claude.last_of(c: Claude, text: [u8], r: Run) -> Trait {
+    let at = r.to - 1
+    while text[at] & 0xc0 == 0x80 { at -= 1 }
+    c.at(text, at)
+}
+
+priv fn Trait.is_selector(t: Trait) -> bool { t.code >= 0xfe00 && t.code <= 0xfe0f }
+
+/// A number other than an ASCII digit has marks at its borders; those beyond the first plane have none.
+priv fn Trait.is_bordered_number(t: Trait) -> bool { (t.bits & OTHER_NUMBER != 0 || t.bits & DECIMAL != 0 && t.code >= 0x80) && t.code < 0x10000 }
+
+priv fn Trait.is_bordered_sign(t: Trait) -> bool { t.is_selector() || t.bits & PUNCT_LIKE != 0 }
+
+priv fn Trait.hard_kind(t: Trait) -> u8 { if t.bits & PUNCT_LIKE != 0 { 1 } else if t.is_bordered_number() { 2 } else { 0 } }
+
+/// Runs of one class as long as they go. Signs, numbers and letters among the hard ones are runs of their own.
+priv fn Claude.runs(c: Claude, text: [u8]) -> Vec<Run> {
+    let out: Vec<Run> = []
+    if text.len() == 0 { return out }
+    let first = c.at(text, 0)
+    let class = first.bits & CLASS
+    if class == WORDY && first.bits & STRAY != 0 { class = LONE_MARKS }
+    let kind = first.hard_kind()
+    let from: u64 = 0
+    let at = first.size
+    while at < text.len() {
+        let t = c.at(text, at)
+        let now = t.bits & CLASS
+        let is_mark = now == WORDY && t.bits & STRAY != 0
+        if now == class && now != HARD || class == LONE_MARKS && is_mark {
+            at += t.size
+            continue
+        }
+        if now == HARD && class == HARD && (t.is_selector() || t.hard_kind() == kind) {
+            at += t.size
+            continue
+        }
+        out.push(Run { class, from, to: at })
+        class = if is_mark && class != WORDY { LONE_MARKS } else { now }
+        kind = t.hard_kind()
+        from = at
+        at += t.size
+    }
+    out.push(Run { class, from, to: text.len() })
+    out
+}
+
+/// Whether all characters are decimal digits, or all other numbers.
+priv fn Claude.is_number(c: Claude, text: [u8], r: Run) -> bool {
+    let kind = c.at(text, r.from).bits & (DECIMAL | OTHER_NUMBER)
+    if kind == 0 { return false }
+    let at = r.from
+    while at < r.to {
+        let t = c.at(text, at)
+        if t.bits & (DECIMAL | OTHER_NUMBER) != kind { return false }
+        at += t.size
+    }
+    true
+}
+
+priv fn is_quote(text: [u8], r: Run) -> bool { r.class == PUNCT && r.to - r.from == 1 && text[r.from] == '\'' }
+
+/// An apostrophe alone in front of a word belongs to it.
+priv fn opens_word(text: [u8], runs: Vec<Run>, i: u64) -> bool { is_quote(text, runs[i]) && i + 1 < runs.len() && (runs[i + 1].class == WORDY || runs[i + 1].class == LONE_MARKS) }
+
+priv fn Claude.ends_marked(c: Claude, text: [u8], r: Run) -> bool {
+    let last = c.last_of(text, r)
+    r.class == PUNCT || last.is_bordered_sign() || (r.class == DIGIT || r.class == HARD) && last.is_bordered_number() && c.is_number(text, r)
+}
+
+/// `it's` has one beginning of a word, not two, unless what stands before the apostrophe ends with a mark.
+priv fn Claude.is_contraction(c: Claude, text: [u8], runs: Vec<Run>, i: u64) -> bool {
+    if i == 0 || !is_quote(text, runs[i - 1]) { return false }
+    let r = runs[i]
+    let a = text[r.from]
+    let is_suffix = if r.to - r.from == 1 { a == 's' || a == 't' || a == 'd' || a == 'm' } else if r.to - r.from == 2 {
+        let b = text[r.from + 1]
+        a == 'l' && b == 'l' || (a == 'r' || a == 'v') && b == 'e'
+    } else { false }
+    is_suffix && (i == 1 || !c.ends_marked(text, runs[i - 2]))
+}
+
+/// How a word is written: 0 as it stands, or `TITLE` or `CAPITALS` in front of its small letters. A dotted capital I stays what it is.
+priv fn Claude.case_of(c: Claude, text: [u8], r: Run) -> u8 {
+    let first = c.at(text, r.from)
+    let letters: u64 = 0
+    let capitals: u64 = 0
+    let dotted: u64 = 0
+    let has_small = false
+    let has_caseless = false
+    let at = r.from
+    while at < r.to {
+        let t = c.at(text, at)
+        at += t.size
+        letters += 1
+        // The capital sharp s keeps every word as it is.
+        if t.code == 0x1e9e { return 0 }
+        if t.code == 0x130 { dotted += 1 }
+        if t.bits & CAPITAL != 0 { capitals += 1 } else if t.bits & SMALL != 0 { has_small = true }
+        if t.bits & CASELESS != 0 { has_caseless = true }
+    }
+    let starts_big = first.bits & CAPITAL != 0
+    if dotted > 0 { return if starts_big && first.code != 0x130 && capitals == dotted + 1 { TITLE } else { 0 } }
+    if c.words.capitals_from > 0 && letters >= c.words.capitals_from && capitals > 0 && !has_small && !has_caseless { return CAPITALS }
+    if starts_big && first.bits & IS_SMALL_FORM == 0 && capitals == 1 { TITLE } else { 0 }
+}
+
+/// The text under construction.
+priv struct Marked {
+    out: Vec<u8>
+    /// Behind the last beginning of a word that took a blank away.
+    guard: u64 = 0
+}
+
+/// The blank between the end of a word and this beginning is not written: the two marks say it. Case marks stand in front of the beginning.
+priv fn Marked.begin(mut m: Marked) {
+    let at = m.out.len()
+    while at > 0 && (m.out[at - 1] == TITLE || m.out[at - 1] == CAPITALS) { at -= 1 }
+    let joins = at >= 3 && m.out[at - 1] == ' ' && m.out[at - 2] == END
+    if joins {
+        let before = at - 3
+        while m.out[before] & 0xc0 == 0x80 { before -= 1 }
+        joins = before >= m.guard
+    }
+    if joins { let _ = m.out.remove(at - 1) ?? 0 }
+    m.out.push(BEGIN)
+    if joins { m.guard = m.out.len() }
+}
+
+priv fn Marked.small(mut m: Marked, text: [u8], r: Run) {
+    let at = r.from
+    while at < r.to {
+        let s = scalar_at(text, at)
+        put_scalar(mut m.out, match s.code { 0x130 => 0x130, 0x1c89 => 0x1c8a, 0xa7cb => 0x264, x => std.text.lower_char(std.text.Char(x)) })
+        at += s.size
+    }
+}
+
+/// The text with its marks.
+priv fn Claude.marked(c: Claude, text: [u8]) -> Vec<u8> {
+    let m = Marked { out: Vec.with_capacity(text.len() + text.len() / 2 + 16) }
+    let runs = c.runs(text)
+    if runs.is_empty() {
+        if c.frame_begins { m.out.push(BEGIN) }
+        return m.out
+    }
+    let r = runs[0]
+    let first = c.at(text, 0)
+    let is_quoted = opens_word(text, runs, 0)
+    let begins = !is_quoted && (r.class == WORDY || r.class == PUNCT || r.class == LONE_MARKS || first.is_bordered_sign()
+        || (r.class == DIGIT || r.class == HARD) && first.is_bordered_number() && c.is_number(text, r) || r.class == SPACES && text[0] == ' ')
+    if !begins && c.frame_begins { m.out.push(if is_quoted { ' ' } else { BEGIN }) }
+    for i in 0..runs.len() { c.mark_run(text, runs, i, mut m) }
+    m.out
+}
+
+priv fn Claude.mark_run(c: Claude, text: [u8], runs: Vec<Run>, i: u64, mut m: Marked) {
+    let r = runs[i]
+    if r.class == WORDY {
+        let goes_on = i > 0 && runs[i - 1].class == LONE_MARKS
+        let case = if goes_on { 0 } else { c.case_of(text, r) }
+        if case > 0 { m.out.push(case) }
+        if !goes_on && !c.is_contraction(text, runs, i) { m.begin() }
+        if case > 0 { m.small(text, r) } else { m.out.push_bytes(text[r.from..r.to]) }
+        m.out.push(END)
+        return
+    }
+    if r.class == LONE_MARKS {
+        m.begin()
+        m.out.push_bytes(text[r.from..r.to])
+        if !(i + 1 < runs.len() && runs[i + 1].class == WORDY) { m.out.push(END) }
+        return
+    }
+    let first = c.at(text, r.from)
+    let last = c.last_of(text, r)
+    let is_sign = r.class == PUNCT || first.is_bordered_sign() || last.is_bordered_sign()
+    let is_number = !is_sign && (r.class == DIGIT || r.class == HARD) && (first.is_bordered_number() || last.is_bordered_number()) && c.is_number(text, r)
+    // Signs and numbers are marked on the side where a blank is, the frame's in front counted, and behind only a single one.
+    let takes_begin = if is_sign { (r.class == PUNCT || first.is_bordered_sign()) && !opens_word(text, runs, i) } else { is_number && first.is_bordered_number() }
+    if takes_begin && (if i == 0 { c.frame_begins } else { runs[i - 1].class == SPACES && text[r.from - 1] == ' ' }) { m.begin() }
+    m.out.push_bytes(text[r.from..r.to])
+    let takes_end = if is_sign { r.class == PUNCT || last.is_bordered_sign() } else { is_number && last.is_bordered_number() }
+    if takes_end && i + 1 < runs.len() && runs[i + 1].class == SPACES && text[r.to] == ' ' && !(r.to + 1 < runs[i + 1].to && text[r.to + 1] == ' ') { m.out.push(END) }
+}
