@@ -364,7 +364,27 @@ async function toolSession({ event }) {
 	}
 }
 
+// Keep the callback in its owning module. Only the returned model definitions cross the pipe.
+async function providerModels({ name, path }) {
+	const provider = extensions.find(extension => extension.path === path)?.providers.get(name);
+	if (!provider?.fetchDynamicModels) throw new Error(`No model discovery for ${name}`);
+	const key = provider.apiKey;
+	// Listing must not run a key command or refresh credentials.
+	const token = typeof key === "string" && !key.startsWith("!") ? process.env[key] ?? key : undefined;
+	let timer;
+	try {
+		const deadline = new Promise((_, reject) => {
+			timer = setTimeout(() => reject(new Error("model discovery timed out after 15000ms")), 15000);
+		});
+		const models = await Promise.race([provider.fetchDynamicModels(token), deadline]);
+		return { models };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 const JOBS = {
+	providerModels,
 	load: async request => ({ ...(await load(request)), registry: describe() }),
 	arrange: async request => ({ ...(await arrange(request)), registry: describe() }),
 	reload: async request => ({ ...(await reload(request)), registry: describe() }),

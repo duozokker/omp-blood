@@ -65,7 +65,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-021 (P2) An overlay that is the global config file itself stays writable: saves refresh the overlay layer too. packages/coding-agent/src/config/settings.ts:3310
 - [x] EXT-022 (P2) `PI_CONFIG_DIR` renames the config root (default `.omp` under home); `PI_CODING_AGENT_DIR` relocates the agent dir. packages/utils/src/dirs.ts:131
 - [x] EXT-023 (P2) `OMP_PROFILE`/`PI_PROFILE` select `~/.omp/profiles/<name>/agent`; an empty `OMP_PROFILE` selects the default; invalid name: `Invalid OMP profile "<x>". Profile names must match …`. packages/utils/src/dirs.ts:73
-- [ ] EXT-024 (P2) Untrusted project (`OMP_UNTRUSTED_PROJECT=1`, inherited by children): no project settings, prompts, extensions, tools or servers are read, and relative user-config paths resolve against the agent dir. packages/utils/src/project-trust.ts:1
+- [x] EXT-024 (P2) Untrusted project (`OMP_UNTRUSTED_PROJECT=1`, inherited by children): no project settings, prompts, extensions, tools or servers are read, and relative user-config paths resolve against the agent dir. packages/utils/src/project-trust.ts:1
 - [x] EXT-025 (P2) A project settings entry that is a scalar where a whole group exists (e.g. `tui: "x"`) is dropped with `Settings: ignoring project setting that would shadow a settings group`. packages/coding-agent/src/config/settings.ts:447
 - [x] EXT-026 (P2) `enabledModels`, `disabledProviders` and object rule lists accept `{path|paths|pathPrefix|pathPrefixes, values|items|<key>}` entries applying only when cwd is under a prefix (`~` expanded); object lists holding only scoped entries add to the built-in default, any unscoped entry replaces it. packages/coding-agent/src/config/settings.ts:667
 - [x] EXT-027 (P2) Project `modelRoles` with a cleared (`null`) role fall back to the global role. packages/coding-agent/src/config/settings.ts:331
@@ -261,7 +261,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-205 (P2) `prewalk.autoTarget` (string; default "@smol"): Model or role (default '@smol') auto-prewalk hands off to at the first edit/write. '@initial' (Escalate only) hands back to the model and thinking level the task started on. packages/coding-agent/src/session/settings.ts:177
 - [x] EXT-206 (P2) `prewalk.escalateTimeoutMs` (number; default 1_000): Milliseconds (default 1000) Auto Prewalk's Escalate mode waits for the judge before setup; a slower answer leaves the task on the active model. Raise it for a judge that routinely answers in more than a second. packages/coding-agent/src/session/settings.ts:191
 - [x] EXT-207 (P2) `providers.maxInFlightRequests` (record; default {}): per-provider cap of concurrent LLM requests shared by all omp processes of the config root; may lower an auth-rule cap, never raise it. packages/coding-agent/src/session/settings.ts:244
-- [x] EXT-208 (P2) `images.describeForTextModels` (boolean; default true): When an image is attached to a model without vision support, save it under local:// and inject a description from a vision-capable model instead of dropping it. packages/coding-agent/src/session/settings.ts:266
+- [ ] EXT-208 (P2) `images.describeForTextModels` (boolean; default true): When an image is attached to a model without vision support, save it under local:// and inject a description from a vision-capable model instead of dropping it. packages/coding-agent/src/session/settings.ts:266 (A description that takes longer than 21 s is given up and asked for again with the next request; upstream lets it finish beside the turn.)
 - [ ] EXT-209 (P2) `expandThinkingBlocks` (boolean; default false): Keep finished thinking blocks expanded instead of collapsing them when the turn ends. packages/coding-agent/src/session/settings.ts:310
 - [ ] EXT-210 (P2) `proseOnlyThinking` (boolean; default true): Omit code blocks from thinking summaries and replace them with an ellipsis. packages/coding-agent/src/session/settings.ts:323
 - [x] EXT-211 (P2) `omitThinking` (boolean; default false): Instruct upstream providers to completely omit thinking summaries from responses (where supported). packages/coding-agent/src/session/settings.ts:335
@@ -443,8 +443,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 - [x] EXT-367 (P2) `autolearn.enabled` (boolean; default false): After the agent stops, nudge it to capture lessons to memory and create/enhance isolated managed skills. packages/coding-agent/src/autolearn/settings.ts:10
 - [ ] EXT-368 (P2) `autolearn.autoContinue` (boolean; default false): When on, auto-run one private capture turn at stop (uses extra tokens). When off, only standing auto-learn guidance remains. packages/coding-agent/src/autolearn/settings.ts:23
-- [ ] EXT-369 (P2) `autolearn.minToolCalls` (number; default 5): fewest tool calls in a run before the capture nudge fires. packages/coding-agent/src/autolearn/settings.ts:38
-- [ ] EXT-370 (P2) `autolearn.maxTurns` (number; default 10): model requests allowed to one detached capture run. packages/coding-agent/src/autolearn/settings.ts:40
+- [x] EXT-369 (P2) `autolearn.minToolCalls` (number; default 5): fewest tool calls in a run before the capture nudge fires. packages/coding-agent/src/autolearn/settings.ts:38
+- [x] EXT-370 (P2) `autolearn.maxTurns` (number; default 10): model requests allowed to one detached capture run. packages/coding-agent/src/autolearn/settings.ts:40
 
 ### Settings keys: mnemopi
 
@@ -455,8 +455,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-375 (P3) `mnemopi.autoRecall` (boolean; default true): Recall local memories into the first turn of each session. packages/coding-agent/src/mnemopi/settings.ts:94
 - [ ] EXT-376 (P3) `mnemopi.recallRelevance` (enum {"auto", "on", "off"}; default "off"): Ask the judge model role whether each automatically recalled memory is relevant to the task before injecting it. packages/coding-agent/src/mnemopi/settings.ts:107
 - [x] EXT-377 (P3) `mnemopi.autoRetain` (boolean; default true): Retain completed conversation turns into local Mnemopi memory. packages/coding-agent/src/mnemopi/settings.ts:136
-- [ ] EXT-378 (P3) `mnemopi.polyphonicRecall` (boolean; default false): Fuse recall with graph, fact, vector and temporal voices so linked memories surface without a keyword match. packages/coding-agent/src/mnemopi/settings.ts:149
-- [ ] EXT-379 (P3) `mnemopi.enhancedRecall` (boolean; default false): Cache recall results for repeated and similar queries with identical options; any memory write clears it. packages/coding-agent/src/mnemopi/settings.ts:163
+- [x] EXT-378 (P3) `mnemopi.polyphonicRecall` (boolean; default false): Fuse recall with graph, fact, vector and temporal voices so linked memories surface without a keyword match. packages/coding-agent/src/mnemopi/settings.ts:149
+- [x] EXT-379 (P3) `mnemopi.enhancedRecall` (boolean; default false): Cache recall results for repeated and similar queries with identical options; any memory write clears it. packages/coding-agent/src/mnemopi/settings.ts:163
 - [ ] EXT-380 (P3) `mnemopi.proactiveLinking` (boolean; default false): Ingest new memories into the episodic graph as they are stored, linking them to related entities and memories. packages/coding-agent/src/mnemopi/settings.ts:177
 - [x] EXT-381 (P3) `mnemopi.noEmbeddings` (boolean; default false): Force deterministic FTS-only recall instead of vector embeddings. packages/coding-agent/src/mnemopi/settings.ts:191
 - [x] EXT-382 (P3) `mnemopi.embeddingModel` (string; default unset; env MNEMOPI_EMBEDDING_MODEL (fallback only)): Advanced: explicit embedding model id that overrides the variant. Leave empty to use mnemopi.embeddingVariant. packages/coding-agent/src/mnemopi/settings.ts:204
@@ -635,7 +635,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Settings keys: ssh
 
-- [ ] EXT-543 (P2) `ssh.multiplexing` (boolean; default true; env PI_SSH_MULTIPLEXING (overrides all layers)): Share one OpenSSH ControlMaster connection per host for ssh:// reads, writes and probes. Disable to pass no ControlMaster/ControlPath/ControlPersist options, so ssh_config (or an ssh wrapper) applies unmodified and every call opens its own connection. packages/coding-agent/src/ssh/settings.ts:7
+- [x] EXT-543 (P2) `ssh.multiplexing` (boolean; default true; env PI_SSH_MULTIPLEXING (overrides all layers)): Share one OpenSSH ControlMaster connection per host for ssh:// reads, writes and probes. Disable to pass no ControlMaster/ControlPath/ControlPersist options, so ssh_config (or an ssh wrapper) applies unmodified and every call opens its own connection. packages/coding-agent/src/ssh/settings.ts:7
 
 ### Settings keys: lsp
 
@@ -837,7 +837,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 - [ ] EXT-698 (P3) `images.urls.enabled` (boolean; default false): Publish outgoing images through the configured backend chain and send URL-fetching providers short URLs instead of inline base64. Falls back to inline automatically when every backend or a provider fetch fails. packages/coding-agent/src/blob-broker/settings.ts:25
 - [ ] EXT-699 (P3) `images.urls.backends` (array; default ["provider-files", "tailscale", "cloudflared", "litterbox"]): Ordered destinations tried when publishing images for provider access. packages/coding-agent/src/blob-broker/settings.ts:38
-- [ ] EXT-700 (P3) `images.urls.options` (record; default {}): per-backend options of the image URL broker. packages/coding-agent/src/blob-broker/settings.ts:52
+- [x] EXT-700 (P3) `images.urls.options` (record; default {}): per-backend options of the image URL broker. packages/coding-agent/src/blob-broker/settings.ts:52
 - [ ] EXT-701 (P3) `images.urls.credentials` (record; default {}; credential, redacted): per-backend credentials of the image URL broker. packages/coding-agent/src/blob-broker/settings.ts:58
 - [ ] EXT-702 (P3) `images.urls.command` (string; default unset): Argv template for the command backend; {file} is the image path, {mime}/{ext} optional. The last URL printed on stdout is used (e.g. pasta -b -f {file}). packages/coding-agent/src/blob-broker/settings.ts:65
 - [ ] EXT-703 (P3) `images.urls.publicBaseUrl` (string; default unset): Externally reachable base URL fronting the blob server (required for ssh, optional for direct). packages/coding-agent/src/blob-broker/settings.ts:78
@@ -903,14 +903,14 @@ Under `packages/coding-agent/src/` unless said otherwise.
 ### Settings keys: spotlight
 
 - [x] EXT-741 (P3) `spotlight.experiment.enabled` (boolean; default false; env PI_SPOTLIGHT_EXPERIMENT (overrides all layers)): Shape tool output, rank find results, and compact context with Stencil Spotlight, logging each shaped result to the session. Off, nothing calls Spotlight. packages/coding-agent/src/spotlight/settings.ts:13
-- [ ] EXT-742 (P3) `spotlight.experiment.find` (boolean; default true; env PI_SPOTLIGHT_FIND (overrides all layers)): Whether `find` ranks candidate files with Spotlight when the experiment is on. packages/coding-agent/src/spotlight/settings.ts:28
+- [x] EXT-742 (P3) `spotlight.experiment.find` (boolean; default true; env PI_SPOTLIGHT_FIND (overrides all layers)): Whether `find` ranks candidate files with Spotlight when the experiment is on. packages/coding-agent/src/spotlight/settings.ts:28
 - [x] EXT-743 (P3) `spotlight.experiment.holdout` (number; default 0.05; env PI_SPOTLIGHT_HOLDOUT (overrides all layers)): Share of would-be cuts held out at random: the model gets the unshaped (plain) result instead, and the trace records the cut it would have made, as the counterfactual for the cuts applied. packages/coding-agent/src/spotlight/settings.ts:39
 - [x] EXT-744 (P3) `spotlight.experiment.scoreFree` (number; default 0.15; env PI_SPOTLIGHT_SCORE_FREE (overrides all layers)): Share of the results not held out that are shaped without Spotlight: the no-score fallback rules decide the cut, so score-free cuts against scored ones measure what Spotlight's ranking adds. packages/coding-agent/src/spotlight/settings.ts:51
 - [x] EXT-745 (P3) `spotlight.experiment.tools` (array; default [ALL_TOOLS] as readonly string[]; env PI_SPOTLIGHT_TOOLS (overrides all layers)): The tools whose results the experiment shapes and journals, by name (`*`: every tool). A tool left out returns its plain result and is not journaled. packages/coding-agent/src/spotlight/settings.ts:63
-- [ ] EXT-746 (P3) `spotlight.url` (string; default Stencil cloud URL + /v1/spotlight; env STENCIL_SPOTLIGHT_URL_ENV (overrides all layers)): Spotlight service endpoint. packages/coding-agent/src/spotlight/settings.ts:92
-- [ ] EXT-747 (P3) `spotlight.model` (string; default "whiskers-latest"): Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model. packages/coding-agent/src/spotlight/settings.ts:100
-- [ ] EXT-748 (P3) `spotlight.thinking` (enum {"low", "med", "high", "max"}; default "med"): thinking option of Spotlight requests. packages/coding-agent/src/spotlight/settings.ts:114
-- [ ] EXT-749 (P3) `spotlight.timeoutMs` (number; default 5000): Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. packages/coding-agent/src/spotlight/settings.ts:122
+- [x] EXT-746 (P3) `spotlight.url` (string; default Stencil cloud URL + /v1/spotlight; env STENCIL_SPOTLIGHT_URL_ENV (overrides all layers)): Spotlight service endpoint. packages/coding-agent/src/spotlight/settings.ts:92
+- [x] EXT-747 (P3) `spotlight.model` (string; default "whiskers-latest"): Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model. packages/coding-agent/src/spotlight/settings.ts:100
+- [x] EXT-748 (P3) `spotlight.thinking` (enum {"low", "med", "high", "max"}; default "med"): thinking option of Spotlight requests. packages/coding-agent/src/spotlight/settings.ts:114
+- [x] EXT-749 (P3) `spotlight.timeoutMs` (number; default 5000): Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. packages/coding-agent/src/spotlight/settings.ts:122
 
 ### Settings keys: perf
 
@@ -921,7 +921,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 ### Settings keys: auxiliary models
 
 - [x] EXT-753 (P2) `models.noJudge` (boolean; default false): Restrict judge calls to the active session's provider. packages/coding-agent/src/config/auxiliary-model-policy.ts:4
-- [ ] EXT-754 (P2) `models.noSpotlight` (boolean; default false): Restrict Spotlight calls to the active session's provider. packages/coding-agent/src/config/auxiliary-model-policy.ts:7
+- [x] EXT-754 (P2) `models.noSpotlight` (boolean; default false): Restrict Spotlight calls to the active session's provider. packages/coding-agent/src/config/auxiliary-model-policy.ts:7
 - [x] EXT-755 (P2) `models.offline` (boolean; default false): Apply both auxiliary-model provider restrictions. packages/coding-agent/src/config/auxiliary-model-policy.ts:10
 
 ### Settings keys: live
@@ -1086,8 +1086,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-880 (P2) A non-interrupting tool match delivers `ttsr-tool-reminder.md` as a developer message after the call's result (tool output unchanged); bundled rules say the model should check, user rules say it must comply. packages/coding-agent/src/session/ttsr-coordinator.ts:66
 - [ ] EXT-881 (P2) A non-interrupting text/thinking match queues a `ttsr-prose-notice.md` follow-up after a successful message and continues after 1ms. packages/coding-agent/src/session/ttsr-coordinator.ts:202
 - [ ] EXT-882 (P2) `ttsr.repeatMode=once` (default) fires a rule once per session, surviving `/clear` and compaction; `/new` resets. packages/coding-agent/src/export/ttsr.ts:1204
-- [ ] EXT-883 (P2) `after-gap` re-arms after `ttsr.repeatGap` (10) completed turns; rule frontmatter `repeatMode: always` means once per turn. packages/coding-agent/src/export/ttsr.ts:611
-- [ ] EXT-884 (P2) Fired rule names persist as `ttsr_injection` session entries and are restored on resume at turn age 0. packages/coding-agent/src/session/session-manager.ts:5170
+- [x] EXT-883 (P2) `after-gap` re-arms after `ttsr.repeatGap` (10) completed turns; rule frontmatter `repeatMode: always` means once per turn. packages/coding-agent/src/export/ttsr.ts:611
+- [x] EXT-884 (P2) Fired rule names persist as `ttsr_injection` session entries and are restored on resume at turn age 0. packages/coding-agent/src/session/session-manager.ts:5170
 - [ ] EXT-885 (P2) `question` rules are judged by model role `judge` after each output (text, thinking, each tool call), one request per output, content cut to 32000 Jev tokens, fire at probability ≥0.7. packages/coding-agent/src/export/ttsr.ts:104
 - [ ] EXT-886 (P2) A judged hit sends `ttsr-warning.md` as an aside (joins the run without interrupting, starts a turn when idle). docs/ttsr-injection-lifecycle.md:324
 - [ ] EXT-887 (P2) The TUI hides the aborted stop as a failure and shows a rule notification; `ttsr_triggered` reaches extensions, hooks and custom-tool `onSession`. docs/ttsr-injection-lifecycle.md:251
@@ -1152,7 +1152,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-937 (P2) `ctx.startAsyncJob(label,run)` creates a background job (label cut to 120 chars, progress keeps 50 KB / 3000 lines, throws at `async.maxJobs`). docs/extensions.md:555 The tests in packages/tasks/extension_jobs_tests.blood and packages/ext/around_tests.blood cover capacity, progress, shutdown and cancellation. The ext58-progress.mjs host check covers UTF-8 byte and line limits.
 - [ ] EXT-938 (P2) `ctx.startAgent(spec,run)` shows an externally driven agent as a subagent with transcript, follow-ups, kill; duplicate id throws `Agent id "<id>" is already registered.`. packages/coding-agent/src/extensibility/extensions/agent-run.ts:156
 - [ ] EXT-939 (P2) `ctx.sessionModes` (TUI) gets/sets plan, vibe, goal, loop modes, refusing with `busy|conflict|disabled|invalid_request`; `extensionHandlers.modeControl=false` refuses `set`. packages/coding-agent/src/extensibility/extensions/types.ts:1870
-- [ ] EXT-940 (P2) `ctx.getContextUsage`/`getContextBreakdown`, `getAsyncJobSnapshot`/`cancelAsyncJob`, `getApprovalMode`, `resolveToolApproval`, `resolvePlanReview`, `openPlanReview`. packages/coding-agent/src/extensibility/extensions/types.ts:705
+- [ ] EXT-940 (P2) `ctx.getContextUsage`/`getContextBreakdown`, `getAsyncJobSnapshot`/`cancelAsyncJob`, `getApprovalMode`, `resolveToolApproval`, `resolvePlanReview`, `openPlanReview`. packages/coding-agent/src/extensibility/extensions/types.ts:705 Screen approvals and plan reviews now take answers from extensions. The tests in app/extension_calls_tests.blood, packages/ui/extension_approval_tests.blood and packages/ui/panels/plan_board_tests.blood cover offered choices, a previous answer and a stale review. packages/tasks/extension_jobs_tests.blood covers eval snapshots and delivery. Still to compare against the running port: ext60-ctx, ext60-delivery, ext60-approval and ext60-plan. Headless refusals bypass the screen approval hook.
 - [ ] EXT-941 (P2) `ctx.memory` (status/search/save) and `ctx.annotations` (submit/open; LLM review diffs over 50000 chars or 20 files rejected). docs/extensions.md:508
 - [ ] EXT-942 (P2) `registerTodoBackend({id,replace,apply?})`: `replace` gets the whole list after each change; `apply` may refuse a `todo` call (`Todo backend "<id>" did not accept this change: <reason>`), waited about 10s. packages/coding-agent/src/extensibility/extensions/runner.ts:2043 — built and tested in ext, nothing calls it yet.
 - [ ] EXT-943 (P2) A custom/extension tool's `approval` and render hooks take part in the approval dialog and the transcript; a throwing renderer falls back to the generic card. packages/coding-agent/src/extensibility/extensions/wrapper.ts:101
@@ -1223,13 +1223,13 @@ Under `packages/coding-agent/src/` unless said otherwise.
 ### Themes
 
 - [x] EXT-992 (P1) `theme.dark` (titanium) and `theme.light` (light) are picked by the terminal background (OSC 11, else COLORFGBG, else dark). packages/coding-agent/src/ui/theme/service.ts:198
-- [ ] EXT-993 (P2) Custom themes are `<agentDir>/themes/<name>.json` with `name`, `colors`, optional `vars`, `export`, `terminal`, `symbols`; built-in names win. packages/tui/src/theme/loader.ts:2
-- [ ] EXT-994 (P2) All color tokens are required except `thinkingMax`, `btwMode`, `assistantMessageText`, `mdExtensionLink`, `subagent1-6`; missing ones give a grouped error. packages/tui/src/theme/schema.ts:107
-- [ ] EXT-995 (P2) Color values: `#RRGGBB`, 256 index, `vars` reference (nested; missing or circular throws), `""` terminal default. packages/tui/src/theme/loader.ts:1
-- [ ] EXT-996 (P2) A theme that fails to load falls back to `dark` with a warning naming theme and error; `Theme not found: <name>`. packages/coding-agent/src/ui/theme/service.ts:253
-- [ ] EXT-997 (P2) The active custom theme file is watched and reloaded on change, keeping the last good one. packages/tui/src/theme/runtime.ts:251
-- [ ] EXT-998 (P2) `symbolPreset` overrides theme `symbols.preset` (unicode|nerd|ascii); `symbols.overrides` and `spinnerFrames` apply, unknown keys ignored. packages/tui/src/theme/symbols.ts:63
-- [ ] EXT-999 (P3) `colorBlindMode` shifts only `toolDiffAdded` toward blue. packages/tui/src/theme/theme.ts:35
+- [x] EXT-993 (P2) Custom themes are `<agentDir>/themes/<name>.json` with `name`, `colors`, optional `vars`, `export`, `terminal`, `symbols`; built-in names win. packages/tui/src/theme/loader.ts:2. packages/tui/theme_tests.blood loads mine.json beside a broken dark.json and keeps the built-in dark.
+- [x] EXT-994 (P2) All color tokens are required except `thinkingMax`, `thinkingPersistent`, `btwMode`, `assistantMessageText`, `mdExtensionLink`, `subagent1-6`; missing ones give a grouped error. packages/tui/src/theme/schema.ts:107. packages/tui/theme_tests.blood checks all eleven omissions in schema.ts:110–122 and the grouped missing-accent error.
+- [x] EXT-995 (P2) Color values: `#RRGGBB`, 256 index, `vars` reference (nested; missing or circular throws), `""` terminal default. packages/tui/src/theme/loader.ts:1. packages/tui/theme_tests.blood checks chained references, index 42, terminal default and missing and cyclic variables.
+- [x] EXT-996 (P2) A theme that fails to load falls back to `dark` with a warning naming theme and error; `Theme not found: <name>`. packages/coding-agent/src/ui/theme/service.ts:253. packages/tui/theme_choice_tests.blood asserts dark and the full missing-theme warning used by app/screen.blood.
+- [x] EXT-997 (P2) The active custom theme file is watched and reloaded on change, keeping the last good one. packages/tui/src/theme/runtime.ts:251. packages/tui/theme_choice_tests.blood rewrites a file, breaks it, restores it and changes a symlink target.
+- [x] EXT-998 (P2) `symbolPreset` overrides theme `symbols.preset` (unicode|nerd|ascii); `symbols.overrides` and `spinnerFrames` apply, unknown keys ignored. packages/tui/src/theme/symbols.ts:63. packages/tui/theme_tests.blood and theme_choice_tests.blood cover preset precedence, unknown glyphs and custom frames.
+- [x] EXT-999 (P3) `colorBlindMode` shifts only `toolDiffAdded` toward blue. packages/tui/src/theme/theme.ts:35. packages/tui/theme_tests.blood compares every foreground and background token and preserves indexed additions.
 
 ### MCP config
 
@@ -1265,7 +1265,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-1026 (P2) Tool approval policies are written against the `mcp__` registry names, also for namespaced members. packages/coding-agent/src/mcp/tool-bridge.ts:879
 - [x] EXT-1027 (P2) A call to a server still connecting answers `MCP server "s" is still connecting; tool "t" is not yet available. Retry after the MCP connection completes.`. packages/coding-agent/src/sdk.ts:680
 - [ ] EXT-1028 (P2) Print/json mode waits for every server to list tools up to `OMP_MCP_TIMEOUT_MS` (30s); stragglers are named on stderr, `OMP_MCP_REQUIRE_READY=1` exits 1. docs/mcp-config.md:117
-- [ ] EXT-1029 (P2) Timeouts: `OMP_MCP_TIMEOUT_MS` over server `timeout`, default 10 min for tool calls (at least the tool's own timeout arg + 30s), 30s otherwise; progress restarts the deadline up to 1h. docs/mcp-protocol-transports.md:48
+- [x] EXT-1029 (P2) Timeouts: `OMP_MCP_TIMEOUT_MS` over server `timeout`, default 10 min for tool calls (at least the tool's own timeout arg + 30s), 30s otherwise; progress restarts the deadline up to 1h. docs/mcp-protocol-transports.md:48
 - [x] EXT-1030 (P2) Cancel or deadline sends `notifications/cancelled` and fails the call at once. docs/mcp-protocol-transports.md:48
 - [x] EXT-1031 (P2) A retryable failure (connect, reset, closed, HTTP 404/502/503, expired session) reconnects and retries once; a request that may have reached the server is never replayed. packages/coding-agent/src/mcp/tool-bridge.ts:88
 - [x] EXT-1032 (P2) List-changed notifications refresh tools, resources and prompts live. packages/coding-agent/src/mcp/manager.ts:704
@@ -1278,7 +1278,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 - [ ] EXT-1037 (P2) Resources and templates are read with `read mcp://<uri>`; the prompt lists them. packages/coding-agent/src/sdk.ts:665
 - [ ] EXT-1038 (P2) With `mcp.notifications` on, resource subscriptions are opened and updates are injected into the session (`server="…" uri=…`, hint to read). packages/coding-agent/src/sdk.ts:7547
-- [ ] EXT-1039 (P2) Each server prompt becomes the slash command `/<server>:<prompt>`; arguments positional or `name=value`, missing required ones throw `Missing required argument(s) for /s:p: … — usage: …`. packages/coding-agent/src/sdk.ts:1813
+- [x] EXT-1039 (P2) Each server prompt becomes the slash command `/<server>:<prompt>`; arguments positional or `name=value`, missing required ones throw `Missing required argument(s) for /s:p: … — usage: …`. packages/coding-agent/src/sdk.ts:1813
 
 ### MCP transports and protocol
 
