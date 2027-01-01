@@ -229,7 +229,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-176 (P2) `startup.showSplash` (boolean; default false): Show the full animated setup splash on normal interactive startup without rerunning setup. Quiet Startup and reduced or no Motion still suppress it. packages/coding-agent/src/modes/settings.ts:1797
 - [ ] EXT-177 (P2) `update.channel` (enum {"stable", "canary"}; default "stable"): Update channel used by omp update and the startup update check. packages/coding-agent/src/modes/settings.ts:1834
 - [ ] EXT-178 (P2) `update.auto` (boolean; default false): Install omp updates in the background on startup; the next launch runs the new version. packages/coding-agent/src/modes/settings.ts:1857
-- [x] EXT-179 (P2) `marketplace.autoUpdate` (enum {"off", "notify", "auto"}; default "notify"): Check for plugin updates on startup. packages/coding-agent/src/modes/settings.ts:1869
+- [ ] EXT-179 (P2) `marketplace.autoUpdate` (enum {"off", "notify", "auto"}; default "notify"): Check for plugin updates on startup. packages/coding-agent/src/modes/settings.ts:1869
 - [x] EXT-180 (P2) `startup.changelogMode` (enum {"summary", "expanded", "hidden"}; default "summary"): Choose whether update notes start as a summary, full details, or stay hidden. packages/coding-agent/src/modes/settings.ts:1887
 - [x] EXT-181 (P2) `magicKeywords.ultrathink` (boolean; default true): Standalone "ultrathink" requests maximum automatic thinking and appends its hidden notice. packages/coding-agent/src/modes/settings.ts:1933
 - [x] EXT-182 (P2) `magicKeywords.chillax` (boolean; default true): Standalone "chillax" appends its hidden notice (see session/magic-keywords.ts for the word-boundary rule). packages/coding-agent/src/modes/settings.ts:1933
