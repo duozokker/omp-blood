@@ -1,0 +1,200 @@
+/// The broker on the network: who may ask, the stream of changes, and the rounds that renew logins.
+namespace omp.auth
+
+/// One open stream: what was told of each login last.
+priv struct Hearer { peer: str, knows_meters: bool, opened_at: i64, kept_at: i64, generation: i64 = 0, told: Vec<(i64, str)> = [] }
+
+priv fn event_text(kind: str, v: std.json.Value) -> str { "event: $kind\ndata: ${v.encode()}\n\n" }
+
+/// What a stream has to hear now, or `""`. The first time that is everything.
+priv fn news_for(mut h: Hearer, site: BrokerSite, desk: BrokerDesk) -> str needs { Book, std.Log, std.sys.Clock } {
+    let now = now_ms().to_i64()
+    if h.generation == generation_at(desk, false) {
+        if now - h.kept_at < site.keepalive_ms { return "" }
+        h.kept_at = now
+        return ": keepalive\n\n"
+    }
+    let s = take_shot(site, desk, h.knows_meters)
+    let fresh: Vec<(i64, str)> = s.entries.map({ e => (e.0, e.1.encode()) })
+    let out = ""
+    if h.generation == 0 {
+        h.kept_at = now
+        out = event_text("snapshot", shot_json(s, "snapshot"))
+    } else {
+        for i in 0..fresh.len() {
+            if h.told.any({ x => x.0 == fresh[i].0 && x.1 == fresh[i].1 }) { continue }
+            let o = shot_head(s, "entry")
+            o.put("entry", s.entries[i].1.clone())
+            out = "$out${event_text("entry", omp.core.Obj.done(move o))}"
+        }
+        for x in h.told {
+            if fresh.any({ f => f.0 == x.0 }) { continue }
+            let o = shot_head(s, "removed")
+            o.int("id", x.0)
+            out = "$out${event_text("removed", omp.core.Obj.done(move o))}"
+        }
+    }
+    h.generation = s.generation
+    h.told = fresh
+    out
+}
+
+priv layer BrokerExchange(site: BrokerSite, desk: BrokerDesk): http.Exchange needs { Book, std.Log, std.sys.Clock } {
+    let hearers: std.sync.Mutex<Map<u64, Hearer>> = std.sync.Mutex.new<Map<u64, Hearer>>(Map.new())
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/v1/snapshot/stream", 0)?
+        let id: u32 = 1
+        for line in BROKER_ROUTES.split("|") {
+            let words = line.split(" ")
+            let method: http.Method = match words[0] { "GET" => .Get, "POST" => .Post, _ => .Delete }
+            b.add_with_plan(method, words[1].replace("#", "{id}"), id, .Worker {})?
+            id += 1
+        }
+    }
+    /// No body is read before the token is checked.
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let path = std.text.from_utf8_lossy(req.path())
+        if path == "/v1/healthz" && req.method() == .Get {
+            let o = omp.core.Obj.new()
+            o.flag("ok", true)
+            if !site.version.is_empty() { o.text("version", site.version) }
+            return .Reply(reply_json(200, omp.core.Obj.done(move o)))
+        }
+        if may_ask(site.token, req.header("Authorization") ?? "") { return .Proceed }
+        info("auth-broker request unauthorized", "unknown", [("method", req.method().name().clone()), ("path", told_path(path))])
+        .Reply(reply_error(401, "unauthorized"))
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let a = ask_in(site, req)
+        if a.method != "GET" || a.path != "/v1/snapshot/stream" { return .Reply(reply_error(404, "No route: ${a.method} ${a.path}")) }
+        let now = now_ms().to_i64()
+        std.sync.Mutex.with(hearers) { mut all => all.insert(meta.request_id, Hearer { peer: a.peer.clone(), knows_meters: a.knows_meters, opened_at: now, kept_at: now }) }
+        info("auth-broker stream opened", a.peer, [("clientVersion", a.version.clone())])
+        let head = http.ResponseHead.ok()
+        for (name, value) in [("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no"), ("Vary", CAPS_HEADER)] { head.headers.set(name, value) ?? () }
+        .Pull { head }
+    }
+    /// Clients see from every answer when the broker is of another version.
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) { if !site.version.is_empty() { head.headers.set(VERSION_HEADER, site.version) ?? () } }
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if is_over_at(desk) { return .Done }
+        let held = std.sync.Mutex.with(hearers) { mut all => all.remove(meta.request_id) }
+        let .Some(h) = held else { return .Done }
+        let hearer = h.clone()
+        out.push_bytes(std.bytes.of_str(news_for(mut hearer, site, desk)))
+        std.sync.Mutex.with(hearers) { mut all => all.insert(meta.request_id, hearer.clone()) }
+        .Wait
+    }
+    fn on_close(meta: http.RequestMeta, _why: http.StreamCloseReason) {
+        let left = std.sync.Mutex.with(hearers) { mut all => all.remove(meta.request_id) }
+        if left is .Some(h) {
+            info("auth-broker stream closed", h.peer, [("durationMs", "${now_ms().to_i64() - h.opened_at}")])
+        }
+    }
+}
+
+priv layer BrokerWorker(site: BrokerSite, desk: BrokerDesk, env: std.sys.EnvMap): http.WorkerHandler
+    needs { Book, http.Client, std.Log, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(provide { std.sys.Env.Fixed(env.clone()) } { broker_answer(site, desk, ask_in(site, req)) })
+    }
+}
+
+priv layer BrokerTicker(desk: BrokerDesk): http.Ticker {
+    fn on_tick(_now: u64) -> http.TickAction { if is_over_at(desk) || std.tasks.scope_cancelled() { .Stop } else { .Continue } }
+}
+
+/// For a task of its own, which cannot take the environment along.
+priv fn renew_apart(vars: std.sys.EnvMap, id: i64) -> Login needs { Book, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthError } { provide { std.sys.Env.Fixed(vars.clone()) } { renew_by_id(id, "")? } }
+
+/// Renews every login that runs out within five minutes, all at the same time.
+priv fn sweep(site: BrokerSite) needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let limit = now_ms().to_i64() + SKEW_MS
+    let due = served_logins().filter({ l => l.kind == .OAuth && !l.refresh().is_empty() && omp.core.at(l.data, "expires") is .Some(_) && l.expires() <= limit })
+    let vars = std.sys.Env.snapshot()
+    std.tasks.parallel_for(due.len()) { i =>
+        let id = due[i].id
+        if (try renew_apart(vars, id)) is .Err(e) {
+            if e.definitive == .Some(true) || is_over(e) {
+                std.Log.log(.Warn, "", "auth-broker refresh failed definitively", [.Int("id", id), .Str("error", e.message)])
+            } else {
+                let left = match find_login(due[i].provider, id) { .Some(l) => l.expires() - now_ms().to_i64(), .None => NEVER_SWEPT }
+                // Requests with this login fail from its end until a later round succeeds.
+                let (level, text): (std.log.Level, str) = if left <= site.sweep_ms { (.Warn, "auth-broker refresh failed (transient); access token expires before the next retry") } else { (.Debug, "auth-broker refresh failed (transient)") }
+                std.Log.log(level, "", text, [.Int("id", id), .Str("error", e.message)])
+            }
+        }
+    }
+}
+
+/// Goes its rounds until the desk closes. A round that has begun is finished, so no new token gets lost.
+priv fn keep_fresh(site: BrokerSite, desk: BrokerDesk) needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    while !is_over_at(desk) {
+        let now = now_ms().to_i64()
+        let is_due = std.sync.Shared.with_mutex(desk.state) { mut s => s.next_sweep <= now }
+        if is_due {
+            sweep(site)
+            let next = now_ms().to_i64() + site.sweep_ms
+            std.sync.Shared.with_mutex(desk.state) { mut s => s.next_sweep = next }
+        }
+        let .Ok(_) = try std.tasks.sleep(std.time.millis(100)) else { return }
+    }
+}
+
+priv fn is_number_text(x: str) -> bool { !x.is_empty() && leading_digits(x) == x }
+
+/// `host:port` or a port of this machine.
+pub fn parse_bind(raw: str) -> (str, u16) fails { AuthError } {
+    let s = raw.trim()
+    if s.is_empty() { fail AuthError.of("Invalid bind; expected 'host:port' or 'port'.") }
+    let parts = s.split(":")
+    let last = parts[parts.len() - 1].clone()
+    let host = if parts.len() == 1 && is_number_text(s) { "127.0.0.1" } else { s[0..s.len() - std.num.min(s.len(), last.len() + 1)].clone() }
+    if parts.len() == 1 && !is_number_text(s) { fail AuthError.of("Invalid bind '$raw'; expected 'host:port' or 'port'.") }
+    if host.is_empty() { fail AuthError.of("Invalid bind '$raw'; host must not be empty.") }
+    if !is_number_text(last) { fail AuthError.of("Invalid bind '$raw'; port must be an integer.") }
+    let port = std.text.parse_u64(last) ?? 65_536
+    if port > 65_535 { fail AuthError.of("Invalid bind '$raw'; port out of range.") }
+    (host, port.to_u16())
+}
+
+priv fn listen_on_bind(raw: str) -> (std.os.Fd, str) needs { std.sys.Net } fails { AuthError } {
+    let (host, port) = parse_bind(raw)?
+    let plain = host.replace("[", "").replace("]", "")
+    let address = std.sys.IpAddr.parse(if plain == "localhost" { "127.0.0.1" } else { plain }) ?? fail AuthError.of("Not an address: $host")
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.from_ip(address, port), std.sys.ListenOptions {}) catch { e => fail AuthError.of("Cannot listen on $raw: $e") }
+    let url = "http://$host:${std.sys.Net.local_port(fd) ?? port}"
+    (move fd, url)
+}
+
+/// Serves the logins of `Book` until `BrokerDesk.stop`. `ready` hears the address once clients can come.
+pub fn serve_broker(site: BrokerSite, desk: BrokerDesk, ready: |str| -> ())
+    needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { AuthError }
+{
+    let (listener, url) = listen_on_bind(site.bind)?
+    defer std.sys.Net.close_quiet(move listener)
+    let env = std.sys.Env.snapshot()
+    // A client that waits for news holds a worker.
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 512 }, workers: std.num.min(http.WorkerPool.max_workers(), 32) }) catch { _ => fail AuthError.of("This machine cannot run the broker's workers") }
+    defer pool.release()
+    let fault = provide { http.SseHub.None, BrokerWorker(site, desk, env.clone()) } {
+        scope {
+            let rounds = fork { provide { std.sys.Env.Fixed(env.clone()) } { if site.sweeps { keep_fresh(site, desk) } } }
+            let workers = fork { pool.run() }
+            ready(url)
+            let config = http.Config { max_body: 16_777_216, idle_ms: 255_000 }
+            let ended = provide { http.WorkerLane.FromPool(pool) } {
+                provide { BrokerExchange(site, desk), BrokerTicker(desk), http.PipeLane.None } {
+                    try { http.serve_exchange_on(listener, http.ServeOptions { config, tick_ms: .Some(100), drain_ms: 5000 })?; "" } catch { std.sys.IoError { kind, .. } => "$kind", _ => "two routes conflict" }
+                }
+            }
+            desk.stop()
+            pool.close()
+            workers.join_ok()
+            rounds.join_ok()
+            ended
+        }
+    }
+    if !fault.is_empty() { fail AuthError.of("The auth broker stopped: $fault") }
+}

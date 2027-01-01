@@ -1,0 +1,257 @@
+/// `omp auth-broker`: the server of this machine's logins, its token, and the sign-ins on its host.
+namespace omp.auth
+
+/// The command line after `omp auth-broker`. `action` is `serve`, `token`, `login`, `logout`, `list`, `status` or `import`.
+pub struct BrokerCommand {
+    pub action: str
+    pub provider: str = ""
+    pub is_json: bool = false
+    pub bind: str = ""
+    pub trusts_proxy: bool = false
+    pub regenerates: bool = false
+    /// Sign in on this host over ssh, such as `user@host`.
+    pub via: str = ""
+    pub is_dry: bool = false
+    /// `import`: the file or folder to read, and whether logins marked as disabled come along.
+    pub source: str = ""
+    pub cwd: str = "/"
+    pub takes_disabled: bool = false
+    pub no_extensions: bool = false
+}
+
+/// Carries out `omp auth-broker` on `Book`, which must be this machine's own store, and answers the exit code.
+pub fn run_auth_broker(c: BrokerCommand, rules: UsageRules = UsageRules {}) -> u8
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+{
+    let done = try {
+        match c.action {
+            "serve" => serve_here(c, rules)?,
+            "token" => show_token(c, broker_token_path())?,
+            "login" => if c.via.is_empty() { sign_in_here(c.provider)? } else { sign_in_there(c)? },
+            "logout" => sign_out_here(c.provider)?,
+            "list" => list_choices(c.is_json),
+            "status" => show_broker(c)?,
+            "import" => import_proxy(c)?,
+            other => fail AuthError.of("not ported yet: omp auth-broker $other"),
+        }
+    }
+    match done { .Ok(code) => code, .Err(e) => { complain(e.message); 1 } }
+}
+
+/// `token`, the same for the broker and the gateway.
+priv fn show_token(c: BrokerCommand, path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { AuthError } {
+    let token = server_token(path, c.regenerates)?
+    if !c.is_json { say("$token\n"); return 0 }
+    let o = omp.core.Obj.new()
+    o.text("token", token)
+    o.text("path", path)
+    say("${omp.core.Obj.encode(move o)}\n")
+    0
+}
+
+priv fn list_choices(is_json: bool) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let all = login_choices()
+    if !is_json {
+        say("Available providers:\n\n")
+        for c in all { say("  ${c.id}${" ".repeat(20 - std.num.min(20, c.id.len()))} ${c.name}\n") }
+        return 0
+    }
+    let rows: Vec<std.json.Value> = []
+    for c in all {
+        let o = omp.core.Obj.new()
+        o.text("id", c.id)
+        o.text("name", c.name)
+        rows.push(omp.core.Obj.done(move o))
+    }
+    say("${omp.core.list(move rows).encode()}\n")
+    0
+}
+
+/// Asks with the numbered list of `labels`.
+priv fn picked(title: str, labels: Vec<str>) -> u64
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } fails { AuthError }
+{
+    let keys = keys_on()
+    let got = provide { SignIn.Terminal(false, false, keys is .Some(_)) } { try pick(title, labels) }
+    keys_off(keys)
+    got?
+}
+
+/// The provider to sign in to: the one named, which also may be one the list does not show, or the one picked.
+priv fn named_provider(provider: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } fails { AuthError } {
+    if provider.is_empty() {
+        let all = login_choices()
+        if all.is_empty() { fail AuthError.of("No OAuth providers registered") }
+        return all[picked("Select a provider:", all.map({ c => c.name.clone() }))?].id.clone()
+    }
+    let ids = policy_ids().filter({ id => match policy(id) { .Some(p) => omp.core.at(p.rule, "login") is .Some(_), .None => false } })
+    let on = ids.filter({ id => disabled_reason(id) is .None })
+    if !on.contains(provider) {
+        on.sort()
+        fail AuthError.of("Unknown OAuth provider '$provider'. Known: ${std.text.join(on, ", ")}")
+    }
+    provider.clone()
+}
+
+/// A broker host mostly has no browser, so the address is only shown.
+priv fn sign_in_here(provider: str) -> u8
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll, std.tasks.Tasks } fails { AuthError }
+{
+    let id = named_provider(provider)?
+    let pastes = match policy(id) { .Some(p) => p.flag("pasteCode"), .None => false }
+    let keys = keys_on()
+    let done = provide { SignIn.Terminal(pastes, false, keys is .Some(_)) } { try login(id) }
+    keys_off(keys)
+    let _ = done?
+    say("\nCredentials saved to ${store_path()}\n")
+    0
+}
+
+/// What ssh has to do so that the browser here reaches the sign-in there.
+priv fn tunnel_args(provider: str, via: str, no_extensions: bool) -> Vec<str> needs { std.sys.Env } fails { AuthError } {
+    let rule: std.json.Value = match policy(provider) { .Some(p) => p.rule.clone(), .None => .Null }
+    let back = if scalar(dig(rule, "login.kind")) == "oauth-code" { dig(rule, "login.callback") } else { std.json.Value.Null }
+    let own = omp.core.text_or(back, "portEnv", "")
+    let port = if own.is_empty() { omp.core.uint_at(rule, "callbackPort") ?? 0 } else {
+        match port_in(own, 0)? { .Some(p) => p.to_u64(), .None => omp.core.uint_at(back, "port") ?? 0 }
+    }
+    if port == 0 && !own.is_empty() { fail AuthError.of("$own=0 cannot be forwarded over SSH; choose a fixed port or unset it.") }
+    if port == 0 { fail AuthError.of("No known OAuth callback port for '$provider'. Use device-code flow on the broker host directly.") }
+    let more = if no_extensions { " --no-extensions" } else { "" }
+    ["-L", "$port:127.0.0.1:$port", "-o", "ExitOnForwardFailure=yes", via.clone(), "env OMP_AUTH_BROKER_CALLBACK_PORT=$port omp auth-broker login $provider$more"]
+}
+
+priv fn sign_in_there(c: BrokerCommand) -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } fails { AuthError } {
+    if c.provider.is_empty() { fail AuthError.of("Usage: omp auth-broker login <provider> --via=user@host (provider required for remote login)") }
+    let args = tunnel_args(named_provider(c.provider)?, c.via, c.no_extensions)?
+    if c.is_dry {
+        say("ssh ${std.text.join(args.map({ a => if a.contains(" ") { "'$a'" } else { a.clone() } }), " ")}\n")
+        return 0
+    }
+    let argv: Vec<std.bytes.Bytes> = []
+    args.insert(0, "ssh") ?? ()
+    for word in args {
+        let b = std.bytes.Bytes.new()
+        b.push_str(word)
+        argv.push(move b)
+    }
+    let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    match try std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), how) {
+        .Ok(.Code { code: 0 }) => 0,
+        .Ok(.Code { code }) => fail AuthError.of("ssh exited with code $code"),
+        .Ok(other) => fail AuthError.of("ssh ended: $other"),
+        .Err(e) => fail AuthError.of(if e.kind is .NotFound { "ssh binary not found in PATH" } else { "ssh did not start: ${e.kind}" }),
+    }
+}
+
+priv fn sign_out_here(provider: str) -> u8 needs { Book, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } fails { AuthError } {
+    let id = provider.clone()
+    if id.is_empty() {
+        let stored: Vec<str> = []
+        for l in Book.logins("", false) { if !stored.contains(l.provider) { stored.push(l.provider.clone()) } }
+        if stored.is_empty() { say("No credentials stored.\n"); return 0 }
+        stored.sort()
+        id = stored[picked("Select a provider to logout:", stored)?].clone()
+    }
+    for l in Book.logins(id, false) { let _ = Book.disable(l.id, "logged out by user", .Null, "") }
+    say("Logged out of $id\n")
+    0
+}
+
+/// `status`: whether the broker this machine is to use answers, and of which version it is.
+priv fn show_broker(c: BrokerCommand) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AuthError } {
+    let color = has_colors()
+    let o = omp.core.Obj.new()
+    let .Some(link) = broker_link()? else {
+        if c.is_json { say("{\"ok\":false,\"reason\":\"not_configured\"}\n") } else { say("${tinted("No auth-broker configured (set OMP_AUTH_BROKER_URL to enable).", .Yellow, color)}\n") }
+        return 0
+    }
+    match try ask_broker(link, BrokerCall { method: .Get, path: "/v1/healthz", shape: "ok:boolean version?:string", is_open: true }) {
+        .Ok(a) => {
+            let version = omp.core.text_at(a.body, "version") ?? ""
+            if c.is_json {
+                o.text("url", link.url)
+                omp.core.each_field(a.body) { k, v => o.put(k, v.clone()) }
+                o.text("clientVersion", omp.core.VERSION)
+                say("${omp.core.Obj.encode(move o)}\n")
+                return 0
+            }
+            let skew = if version.is_empty() || version == omp.core.VERSION { "" } else { " ${tinted("differs from this omp (${omp.core.VERSION})", .Yellow, color)}" }
+            say("${tinted("OK", .Green, color)} ${link.url} (version=${if version.is_empty() { "unknown" } else { version }})$skew\n")
+            0
+        },
+        .Err(e) => {
+            if c.is_json {
+                o.flag("ok", false)
+                o.text("url", link.url)
+                o.text("error", e.message)
+                say("${omp.core.Obj.encode(move o)}\n")
+            } else { say("${tinted("FAILED", .Red, color)} ${link.url}: ${e.message}\n") }
+            1
+        },
+    }
+}
+
+/// Serves until SIGINT or SIGTERM. A supervisor that stops the broker sees exit code 0 once every renewal under way is saved.
+priv fn serve_here(c: BrokerCommand, rules: UsageRules) -> u8
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { AuthError }
+{
+    // Before any other thread starts: each takes over which signals are held back.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail AuthError.of("Cannot wait for signals: ${e.kind}") }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let site = BrokerSite { token: server_token(broker_token_path(), false)?, version: omp.core.VERSION, trusts_proxy: c.trusts_proxy, rules: rules.clone() }
+    if !c.bind.is_empty() { site.bind = c.bind.clone() }
+    let desk = BrokerDesk.new()
+    defer desk.release()
+    let vars = std.sys.Env.snapshot()
+    let token_path = broker_token_path()
+    provide { std.Log.Console } {
+        let ended = scope {
+            let server = fork {
+                let r = provide { std.sys.Env.Fixed(vars.clone()) } {
+                    try serve_broker(site, desk, { url =>
+                        std.Log.log(.Info, "", "auth-broker listening", [.Str("url", url)])
+                        std.Log.log(.Info, "", "auth-broker bearer token loaded", [.Str("path", token_path), .Str("mode", "0600")])
+                    })
+                }
+                desk.stop()
+                r
+            }
+            while !is_over_at(desk) {
+                let came = std.sys.Signals.try_recv(signals) ?? .None
+                if came is .Some(s) {
+                    std.Log.log(.Info, "", "auth-broker shutting down", [.Str("signal", if s is .Int { "SIGINT" } else { "SIGTERM" })])
+                    desk.stop()
+                } else { std.sys.Clock.sleep(std.time.millis(50)) }
+            }
+            server.join_ok()
+        }
+        ended?
+    }
+    0
+}
+
+/// The records of a server that a supervisor keeps: one JSON object a line on standard output, as the log files have them.
+pub layer std.Log.Console: std.Log needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let o = omp.core.Obj.new()
+        o.text("timestamp", std.time.format_rfc3339(std.sys.Clock.wall()))
+        o.text("level", level.as_str())
+        o.uint("pid", std.sys.Process.pid().to_u64())
+        o.text("message", msg)
+        for f in fields {
+            let key = f.key().to_owned()
+            match f {
+                .Str(_, v) => o.text(key, v.to_owned()),
+                .Int(_, v) => o.int(key, v),
+                .Uint(_, v) => o.uint(key, v),
+                .Float(_, v) => o.put(key, json_number(v)),
+                .Bool(_, v) => o.flag(key, v),
+            }
+        }
+        say("${omp.core.Obj.encode(move o)}\n")
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
