@@ -987,7 +987,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-646 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
 - [x] FILE-647 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
 - [x] FILE-648 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
-- [ ] FILE-649 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
+- [x] FILE-649 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
 - [ ] FILE-650 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
 
 ### approval: restricted folders
@@ -999,11 +999,11 @@ Copy verbatim. Sizes in bytes.
 
 ### approval: remembered answers
 
-- [ ] FILE-655 (P2) In `always-ask-cached` a call runs when all its targets were approved before, by file or folder and for the same or a higher tier; a new target asks with `target not yet approved`; reads without targets run. packages/coding-agent/src/tools/approval.ts:241, packages/coding-agent/src/tools/approval.ts:253
+- [x] FILE-655 (P2) In `always-ask-cached` a call runs when all its targets were approved before, by file or folder and for the same or a higher tier; a new target asks with `target not yet approved`; reads without targets run. packages/coding-agent/src/tools/approval.ts:241, packages/coding-agent/src/tools/approval.ts:253
 - [x] FILE-656 (P2) "Always" answers are kept in `approval-cache.db` in the agent folder, table `grants(key, tool, approved_at)`, key `<tier>\0<path>`; others live until the session ends. packages/coding-agent/src/tools/approval-cache.ts:8, packages/coding-agent/src/tools/approval-cache.ts:20, packages/coding-agent/src/tools/approval-cache.ts:69
 - [x] FILE-657 (P2) A folder answer covers its direct files only; a recursive search is remembered as its own kind of key. packages/coding-agent/src/tools/approval.ts:229, packages/coding-agent/src/tools/approval-targets.ts:26
 - [x] FILE-658 (P2) Public web URLs are not asked per target; localhost, private, link-local and shared address ranges and names without a dot are. packages/coding-agent/src/tools/approval-targets.ts:36
-- [ ] FILE-659 (P2) Clearing the approvals empties the database and all sessions of that agent folder. packages/coding-agent/src/tools/approval-cache.ts:153
+- [x] FILE-659 (P2) Clearing the approvals empties the database and all sessions of that agent folder. packages/coding-agent/src/tools/approval-cache.ts:153
 
 ### approval: the question
 
@@ -1016,7 +1016,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-666 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
 - [ ] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
 - [ ] FILE-668 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
-- [ ] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
+- [x] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
 
 ## Gaps
 
