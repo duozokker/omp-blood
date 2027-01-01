@@ -32,10 +32,18 @@ priv struct Unit {
     busy: u32 = 0
     /// A background job whose shell is gone.
     orphan: bool = false
+    /// `nohup` or `setsid`: only a signal meant for it ends it.
+    detached: bool = false
+    /// The units of `timeout` around it.
+    limits: Vec<u64> = []
 }
 
+/// How a command stands to the shell that starts it: on its own, or under a `timeout`.
+pub enum Placement { Detached, Limited }
+
 /// A program that was started and what became of it.
-priv struct Child { pid: i32, unit: u64, status: Option<u8> = .None, signal: i32 = 0 }
+/// Under a `timeout` it stays a zombie after its end, so that the group it led can still be named safely.
+priv struct Child { pid: i32, unit: u64, status: Option<u8> = .None, signal: i32 = 0, detached: bool = false, limits: Vec<u64> = [], held: bool = false }
 
 /// How a program ended; `signal` is 0 when it ended by itself.
 @derive(Copy)
@@ -62,8 +70,11 @@ pub fn Control.new() -> Control {
 pub fn Control.of(c: Control, unit: u64) -> Control { Control { world: std.sync.Shared.share(c.world), unit } }
 
 /// Waits until everything that was told to end has done so. For the owner of the session, before its last [[Control.drop]]:
-/// a unit cannot join itself.
+/// a unit cannot join itself. Detached programs run on.
 pub fn Control.finish(c: Control) needs { Machine } {
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for i in 0..w.units.len() { if w.units[i].detached { w.stop_at(i, KILL) } }
+    }
     let some = true
     while some {
         let mine = std.sync.Shared.with_mutex(c.world) { mut w => std.mem.replace(mut w.threads, Vec.new_linear()) }
@@ -72,10 +83,11 @@ pub fn Control.finish(c: Control) needs { Machine } {
     }
     let left = std.sync.Shared.with_mutex(c.world) { mut w =>
         let pids: Vec<i32> = []
-        for ch in w.children { if ch.status is .None { pids.push(ch.pid) } }
+        for ch in w.children { if ch.status is .None && !ch.detached { pids.push(ch.pid) } }
         pids
     }
     for pid in left { let _ = c.wait(pid) }
+    std.sync.Shared.with_mutex(c.world) { mut w => w.let_go(0) }
 }
 
 /// Puts the hand down; the last one ends the world.
@@ -97,9 +109,14 @@ pub fn Control.open(c: Control) -> u64 {
     std.sync.Shared.with_mutex(c.world) { mut w =>
         let id = w.next
         w.next += 1
-        let stop = 0i32
-        for u in w.units { if u.id == parent { stop = u.stop } }
-        w.units.push(Unit { id, parent, stop })
+        let u = Unit { id, parent }
+        for p in w.units {
+            if p.id != parent { continue }
+            u.stop = p.stop
+            u.detached = p.detached
+            u.limits = p.limits.clone()
+        }
+        w.units.push(move u)
         id
     }
 }
@@ -213,15 +230,76 @@ pub fn Control.signal_unit(c: Control, unit: u64, signal: i32) -> bool needs { M
     }
 }
 
-/// Stops units and the programs they wait for.
-priv fn World.end(mut w: World, ids: Vec<u64>, signal: i32) needs { Machine } {
+priv fn World.stop_at(mut w: World, i: u64, signal: i32) needs { std.os.Libc } {
+    w.units[i].stop = signal
+    std.sys.close_raw(w.units[i].bell.write)
+    w.units[i].bell.write = -1
+}
+
+/// Stops units and the programs they wait for. What is detached is spared, unless the first of them is so itself.
+priv fn World.end(mut w: World, ids: Vec<u64>, signal: i32, group: bool = true) needs { Machine } {
+    let spare = true
+    for u in w.units { if u.id == ids[0] && u.detached { spare = false } }
     for i in 0..w.units.len() {
-        if !ids.contains(w.units[i].id) || w.units[i].status is .Some(_) { continue }
-        w.units[i].stop = signal
-        std.sys.close_raw(w.units[i].bell.write)
-        w.units[i].bell.write = -1
+        if ids.contains(w.units[i].id) && w.units[i].status is .None && !(spare && w.units[i].detached) { w.stop_at(i, signal) }
     }
-    for ch in w.children { if ids.contains(ch.unit) && ch.status is .None { let _ = w.send(ch.pid, signal, true) } }
+    for ch in w.children { if ids.contains(ch.unit) && ch.status is .None && !(spare && ch.detached) { let _ = w.send(ch.pid, signal, group) } }
+}
+
+/// Says how the unit stands before it starts anything.
+pub fn Control.place(c: Control, unit: u64, how: Placement) {
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        for i in 0..w.units.len() {
+            if w.units[i].id != unit { continue }
+            match how { .Detached => w.units[i].detached = true, .Limited => w.units[i].limits.push(unit) }
+        }
+    }
+}
+
+priv fn World.limited(w: World, limit: u64) -> Vec<u64> {
+    let ids: Vec<u64> = [limit]
+    for u in w.units { if u.limits.contains(limit) && u.id != limit { ids.push(u.id) } }
+    ids
+}
+
+/// Signals all that runs under a `timeout`.
+pub fn Control.signal_limited(c: Control, limit: u64, signal: i32, group: bool) needs { Machine } {
+    std.sync.Shared.with_mutex(c.world) { mut w => w.end(w.limited(limit), signal, group) }
+}
+
+/// Whether programs under a `timeout` still run.
+pub fn Control.any_left(c: Control, limit: u64) -> bool needs { Machine } {
+    let pids = std.sync.Shared.with_mutex(c.world) { mut w =>
+        let pids: Vec<i32> = []
+        for ch in w.children { if ch.limits.contains(limit) && !ch.detached && ch.status is .None { pids.push(ch.pid) } }
+        pids
+    }
+    for pid in pids { if c.reap(pid) is .None { return true } }
+    false
+}
+
+/// Ends what a command under `timeout` left running, also in the groups of programs that have ended already.
+pub fn Control.sweep(c: Control, limit: u64, kill: bool) needs { Machine } {
+    std.sync.Shared.with_mutex(c.world) { mut w =>
+        if kill {
+            w.end(w.limited(limit), KILL)
+            // A held program is a zombie: its id, and so that of its group, is still its own.
+            for ch in w.children { if ch.held && ch.pid > 1 && !ch.detached && ch.limits.contains(limit) { let _ = std.sys.ProcSys.kill(-ch.pid, KILL) } }
+        }
+        w.let_go(limit)
+    }
+}
+
+/// Reaps what was held for a `timeout`; 0 for all. An outer one goes on holding its programs.
+priv fn World.let_go(mut w: World, limit: u64) needs { Machine } {
+    for i in 0..w.children.len() {
+        if limit != 0 { w.children[i].limits.retain { l => l != limit } }
+        if !w.children[i].held || limit != 0 && !w.children[i].limits.is_empty() { continue }
+        let status = std.sys.SpawnStatus { value: 0 }
+        let _ = try std.sys.ProcSys.wait(w.children[i].pid, mut status, std.sys.WNOHANG)
+        w.children[i].held = false
+    }
+    w.children.retain { ch => ch.held || ch.status is .None }
 }
 
 /// The shell of this background job has ended, so nobody can reach the job any more. It goes on while it only waits for
@@ -261,12 +339,10 @@ pub fn Control.cancel(c: Control, signal: i32) needs { Machine } {
     std.sync.Shared.with_mutex(c.world) { mut w =>
         let since = w.since
         for i in 0..w.units.len() {
-            if w.units[i].id != SELF && w.units[i].id < since || w.units[i].status is .Some(_) && w.units[i].id != SELF { continue }
-            w.units[i].stop = signal
-            std.sys.close_raw(w.units[i].bell.write)
-            w.units[i].bell.write = -1
+            if w.units[i].id != SELF && w.units[i].id < since || w.units[i].status is .Some(_) && w.units[i].id != SELF || w.units[i].detached { continue }
+            w.stop_at(i, signal)
         }
-        for ch in w.children { if (ch.unit == SELF || ch.unit >= since) && ch.status is .None { let _ = w.send(ch.pid, signal, true) } }
+        for ch in w.children { if (ch.unit == SELF || ch.unit >= since) && ch.status is .None && !ch.detached { let _ = w.send(ch.pid, signal, true) } }
     }
 }
 
@@ -277,7 +353,7 @@ pub fn Control.settle(c: Control) needs { Machine } {
         let left = std.sync.Shared.with_mutex(c.world) { mut w =>
             let since = w.since
             let ids: Vec<i32> = []
-            for ch in w.children { if (ch.unit == SELF || ch.unit >= since) && ch.status is .None { ids.push(ch.pid) } }
+            for ch in w.children { if (ch.unit == SELF || ch.unit >= since) && ch.status is .None && !ch.detached { ids.push(ch.pid) } }
             ids
         }
         let still = false
@@ -334,12 +410,25 @@ pub fn Control.bell(c: Control) -> i32 needs { Machine } {
     }
 }
 
-priv fn World.launch(mut w: World, unit: u64, l: Launch, acts: std.sys.SpawnActions, attrs: std.sys.SpawnAttrs) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
-    for u in w.units { if u.id == unit && u.stop != 0 { fail std.os.Errno { code: std.os.ECANCELED } } }
+priv fn World.launch(mut w: World, unit: u64, l: Launch, acts: std.sys.SpawnActions, attrs: std.sys.SpawnAttrs) -> i32 needs { Machine } fails { std.os.Errno } {
+    let child = Child { pid: 0, unit }
+    for u in w.units {
+        if u.id != unit { continue }
+        if u.stop != 0 { fail std.os.Errno { code: std.os.ECANCELED } }
+        child.detached = u.detached
+        child.limits = u.limits.clone()
+    }
     let pid = std.sys.SpawnPid { value: 0 }
     let code = std.sys.ProcSys.spawn_attrs(mut pid, l.program, .Some(acts), .Some(attrs), l.argv, l.env)?
     if code != 0 { fail std.os.Errno { code } }
-    w.children.push(Child { pid: pid.value, unit })
+    child.pid = pid.value
+    w.children.push(move child)
+    // When memory runs out the kernel shall take a program before the process of this shell. What the program starts
+    // inherits the score; it has hardly begun when this is written.
+    if std.os.linux() && (try open_raw("/proc/${pid.value}/oom_score_adj", std.os.O_WRONLY, 0)) is .Ok(raw) {
+        let _ = try std.os.Libc.write(raw, bytes_of("1000"))
+        std.sys.close_raw(raw)
+    }
     pid.value
 }
 
@@ -390,7 +479,18 @@ priv fn status_number(bits: i32) -> u8 {
 pub fn Control.wait(c: Control, pid: i32) -> Ended needs { Machine } {
     if pid <= 1 { return Ended { status: 127 } }
     // It stays a zombie until the lock is held, so its id cannot go to a stranger while somebody signals it.
-    let _ = try std.sys.wait_no_reap(std.sys.P_PID, pid, false)
+    let detached = std.sync.Shared.with_mutex(c.world) { mut w =>
+        for ch in w.children { if ch.pid == pid { return ch.detached } }
+        false
+    }
+    // Nobody ends a detached program when this unit has to stop, so the unit does not wait for its end either.
+    let nap = 1i64
+    while detached && c.reap(pid) is .None {
+        if c.stopped() != 0 { return Ended { status: (128 + c.stopped()).to_u8() } }
+        std.time.sleep(std.time.millis(nap))
+        if nap < 10 { nap += 1 }
+    }
+    if !detached { let _ = try std.sys.wait_no_reap(std.sys.P_PID, pid, false) }
     let status = c.reap(pid) ?? 127
     let signal = std.sync.Shared.with_mutex(c.world) { mut w =>
         for ch in w.children { if ch.pid == pid { return ch.signal } }
@@ -407,6 +507,26 @@ pub fn Control.reap(c: Control, pid: i32) -> Option<u8> needs { Machine } {
         for i in 0..w.children.len() {
             if w.children[i].pid != pid { continue }
             if w.children[i].status is .Some(s) { return .Some(s) }
+            if !w.children[i].limits.is_empty() {
+                let info = match (try std.sys.wait_no_reap(std.sys.P_PID, pid, true)) {
+                    .Ok(.Some(x)) => x,
+                    .Ok(.None) => return .None,
+                    .Err(_) => {
+                        w.children[i].status = .Some(127)
+                        return .Some(127)
+                    },
+                }
+                match info.exit {
+                    .Code { code } => w.children[i].status = .Some(code),
+                    .Signal { number } => {
+                        w.children[i].status = .Some(128 + number)
+                        w.children[i].signal = number.to_i32()
+                    },
+                    _ => w.children[i].status = .Some(127),
+                }
+                w.children[i].held = true
+                return w.children[i].status
+            }
             let status = std.sys.SpawnStatus { value: 0 }
             match (try std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)) {
                 .Ok(got) => if got == pid {
@@ -422,7 +542,7 @@ pub fn Control.reap(c: Control, pid: i32) -> Option<u8> needs { Machine } {
 }
 
 pub fn Control.forget_child(c: Control, pid: i32) {
-    std.sync.Shared.with_mutex(c.world) { mut w => w.children.retain { ch => ch.pid != pid || ch.status is .None } }
+    std.sync.Shared.with_mutex(c.world) { mut w => w.children.retain { ch => ch.pid != pid || ch.status is .None || ch.held } }
 }
 
 /// Moves a descriptor out of the way of the script's numbers.

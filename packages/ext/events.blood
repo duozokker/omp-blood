@@ -1,0 +1,222 @@
+/// What happens in the agent, handed to the extensions, and what they make of it.
+namespace omp.ext
+
+/// Milliseconds an extension's handler gets; the host enforces it, omp only notices a host that hangs.
+priv const HANDLER_MS: u64 = 30_000
+
+/// Whether any extension handles the event. Nothing is sent for the others.
+pub fn listens(event: str) -> bool needs { Host } { Host.listeners(event) > 0 }
+
+/// The data of an event with its `type` in front.
+priv fn event_of(kind: str, data: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", kind)
+    omp.core.each_field(data) { k, v => o.put(k, v.clone()) }
+    omp.core.Obj.done(move o)
+}
+
+/// Delivers an event and waits for what its handlers decided together; `.Null` when they said nothing. For events whose answer
+/// counts and that have no function of their own here: `session_before_switch|branch|compact|tree|shutdown`, `session.compacting`,
+/// `session_stop`, `user_bash`, `user_python`, `before_provider_request`, `before_subagent_spawn`, `resources_discover`,
+/// `tool_call_final`, `assistant_message`, and `session_start` or `session_shutdown`, which omp waits for.
+pub fn ask_event(kind: str, data: std.json.Value) -> std.json.Value needs { Host, App, omp.core.Front, omp.core.Session, std.sys.Clock } fails { HostFault } {
+    let count = Host.listeners(kind)
+    if count == 0 { return .Null }
+    request("emit", [("event", event_of(kind, data))], HANDLER_MS * count, { _ => () })?
+}
+
+/// Delivers an event nobody waits for. Each extension still gets its events in order.
+pub fn tell_event(kind: str, data: std.json.Value) needs { Host } { if listens(kind) { post("emit", [("event", event_of(kind, data))]) } }
+
+/// Passes on one event of the running session, in upstream's shape. `turn` counts the turns since the last `agent_start`, from 0.
+pub fn mirror(event: omp.core.Event, turn: u64) needs { Host, std.sys.Clock } {
+    let (kind, more): (str, Vec<(str, std.json.Value)>) = match event {
+        .AgentStart => ("agent_start", []),
+        .AgentEnd { .. } => ("agent_end", []),
+        .TurnStart => ("turn_start", [("turnIndex", std.json.Value.from_u64(turn)), ("timestamp", std.json.Value.from_i64(std.sys.Clock.wall().ns / 1_000_000))]),
+        .TurnEnd { .. } => ("turn_end", [("turnIndex", std.json.Value.from_u64(turn))]),
+        .MessageStart { .. } => ("message_start", []),
+        .MessageUpdate { .. } => ("message_update", []),
+        .MessageEnd { .. } => ("message_end", []),
+        .ToolStart { .. } => ("tool_execution_start", []),
+        .ToolUpdate { .. } => ("tool_execution_update", []),
+        .ToolEnd { .. } => ("tool_execution_end", []),
+        .Other { kind, .. } => (kind.clone(), []),
+        _ => return,
+    }
+    if !listens(kind) || (event is .Other { .. } && !MIRRORED.any({ k => k == kind })) { return }
+    let o = omp.core.Obj.new()
+    omp.core.each_field(event.to_json()) { k, v => o.put(k, v.clone()) }
+    for (k, v) in more { o.put(k, v.clone()) }
+    post("emit", [("event", omp.core.Obj.done(move o))])
+}
+
+/// The other session events that extensions see.
+priv const MIRRORED: [str; 9] = [
+    "auto_compaction_start", "auto_compaction_end", "auto_retry_start", "auto_retry_end", "retry_fallback_applied"
+    "retry_fallback_succeeded", "ttsr_triggered", "todo_reminder", "goal_updated"
+]
+
+// ── Tool calls ───────────────────────────────────────────────────────────────
+
+/// What the extensions decided about a call before it runs.
+pub struct Gate {
+    /// Why the call must not run; the model reads it.
+    pub block: Option<str> = .None
+    /// The arguments to approve and run; check them against the schema again when `is_changed`.
+    pub arguments: std.json.Value
+    pub is_changed: bool = false
+    /// Text for the model, delivered after the results only if the call succeeds.
+    pub context: str = ""
+}
+
+priv fn call_event(c: omp.core.ToolCall) -> omp.core.Obj {
+    let o = omp.core.Obj.new()
+    o.text("toolName", c.name)
+    o.text("toolCallId", c.id)
+    o.put("input", with_targets(c))
+    o
+}
+
+/// Shows a call to the extensions before approval. Everything that goes wrong on the way blocks it.
+pub fn before_call(c: omp.core.ToolCall) -> Gate needs { Host, App, omp.core.Front, omp.core.Session, std.sys.Clock } {
+    let open = Gate { arguments: c.arguments.clone() }
+    if !listens("tool_call") { return open }
+    match (try ask_event("tool_call", omp.core.Obj.done(call_event(c)))) {
+        .Err(f) => Gate { block: .Some("Extension failed, blocking execution: ${f.message}"), arguments: c.arguments.clone() },
+        .Ok(v) => {
+            if omp.core.flag_at(v, "block") == .Some(true) {
+                return Gate { block: .Some(filled(omp.core.text_or(v, "reason", ""), "Tool execution was blocked by an extension")), arguments: c.arguments.clone() }
+            }
+            open.context = omp.core.text_or(v, "additionalContext", "")
+            if omp.core.at(v, "input") is .Some(input) {
+                open.arguments = input.clone()
+                open.is_changed = true
+            }
+            open
+        },
+    }
+}
+
+/// The last look at a call, after approval. An answer is the reason not to run it.
+pub fn last_check(c: omp.core.ToolCall) -> Option<str> needs { Host, App, omp.core.Front, omp.core.Session, std.sys.Clock } {
+    if !listens("tool_call_final") { return .None }
+    match (try ask_event("tool_call_final", omp.core.Obj.done(call_event(c)))) {
+        .Err(f) => .Some("Extension failed, blocking execution: ${f.message}"),
+        .Ok(v) => if omp.core.flag_at(v, "block") == .Some(true) { .Some(filled(omp.core.text_or(v, "reason", ""), "Final tool check refused execution")) } else { .None },
+    }
+}
+
+priv fn filled(text: str, fallback: str) -> str { if text.is_empty() { fallback.clone() } else { text.clone() } }
+
+/// Shows a result to the extensions, which may change it. The text is for the model, after the results of this answer and before
+/// the next request; put `Gate.context` behind it when the result is no error.
+pub fn after_call(c: omp.core.ToolCall, r: omp.core.ToolResult) -> (omp.core.ToolResult, str) needs { Host, App, omp.core.Front, omp.core.Session, std.sys.Clock } {
+    if !listens("tool_result") { return (r.clone(), "") }
+    let o = call_event(c)
+    let shown = r.to_json()
+    o.put("content", omp.core.at(shown, "content") ?? .Null)
+    if r.details is .Some(d) { o.put("details", d.clone()) }
+    o.flag("isError", r.is_error)
+    let v = (try ask_event("tool_result", omp.core.Obj.done(move o))).ok() ?? .Null
+    let out = r.clone()
+    if omp.core.at(v, "content") is .Some(.List { .. }) {
+        out.content = []
+        for b in omp.core.items_at(v, "content") { out.content.push(omp.core.Block.from_json(b)) }
+        if omp.core.at(v, "details") is .Some(d) { out.details = .Some(d.clone()) }
+        out.is_error = omp.core.flag_at(v, "isError") ?? r.is_error
+    }
+    (out, omp.core.text_or(v, "additionalContext", ""))
+}
+
+// ── Requests ─────────────────────────────────────────────────────────────────
+
+/// The messages of the next request as the extensions want them. Not stored.
+pub fn rewrite_context(messages: Vec<omp.core.Message>) -> Vec<omp.core.Message> needs { Host, App, omp.core.Front, omp.core.Session, std.sys.Clock } {
+    if !listens("context") { return messages.clone() }
+    let rows: Vec<std.json.Value> = []
+    for m in messages { rows.push(m.to_json()) }
+    let o = omp.core.Obj.new()
+    o.list("messages", move rows)
+    let v = (try ask_event("context", omp.core.Obj.done(move o))).ok() ?? .Null
+    if !(omp.core.at(v, "messages") is .Some(.List { .. })) { return messages.clone() }
+    let out: Vec<omp.core.Message> = []
+    for m in omp.core.items_at(v, "messages") { if omp.core.Message.from_json(m) is .Some(x) { out.push(x.clone()) } }
+    out
+}
+
+/// What the extensions add before the agent starts on a prompt.
+pub struct Start {
+    /// Counts for the next request and its continuations.
+    pub system: Vec<str>
+    /// Custom messages to store behind the prompt.
+    pub messages: Vec<omp.core.Message> = []
+}
+
+pub fn before_start(prompt: omp.core.Message, system: Vec<str>) -> Start needs { Host, App, omp.core.Front, omp.core.Session, std.sys.Clock } {
+    let out = Start { system: system.clone() }
+    if !listens("before_agent_start") { return out }
+    let o = omp.core.Obj.new()
+    o.text("reason", "prompt")
+    o.text("prompt", prompt.text())
+    let images = images_of(prompt)
+    if !images.is_empty() { o.list("images", images) }
+    o.list("systemPrompt", omp.core.texts(system))
+    let v = (try ask_event("before_agent_start", omp.core.Obj.done(move o))).ok() ?? .Null
+    if omp.core.at(v, "systemPrompt") is .Some(.List { .. }) {
+        out.system = []
+        for part in omp.core.items_at(v, "systemPrompt") { if part is .Str(s) { out.system.push(s.clone()) } }
+    }
+    for m in omp.core.items_at(v, "messages") { if custom_message(m, "user") is .Some(x) { out.messages.push(x.clone()) } }
+    out
+}
+
+priv fn images_of(m: omp.core.Message) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in m.content { if b is .Image { .. } { out.push(b.to_json()) } }
+    out
+}
+
+/// A message as an extension writes it (`customType`, `content`, `display`, `details`, `attribution`), ready for the session.
+pub fn custom_message(v: std.json.Value, attribution: str) -> Option<omp.core.Message> needs { std.sys.Clock } {
+    if !(v is .Object { .. }) { return .None }
+    let o = omp.core.Obj.new()
+    o.text("role", "custom")
+    o.text("customType", filled(omp.core.text_or(v, "customType", ""), "extension"))
+    o.put("content", omp.core.at(v, "content") ?? .Str(""))
+    o.flag("display", omp.core.flag_at(v, "display") ?? true)
+    if omp.core.at(v, "details") is .Some(d) { o.put("details", d.clone()) }
+    let given = omp.core.text_or(v, "attribution", "")
+    o.text("attribution", if given == "user" || given == "agent" { given } else { attribution.clone() })
+    if omp.core.flag_at(v, "excludeFromContext") == .Some(true) { o.flag("excludeFromContext", true) }
+    o.int("timestamp", std.sys.Clock.wall().ns / 1_000_000)
+    omp.core.Message.from_json(omp.core.Obj.done(move o))
+}
+
+/// What became of something the person sent.
+pub struct Typed {
+    /// An extension took care of it; nothing goes to the model.
+    pub is_handled: bool = false
+    pub text: str
+    pub images: Vec<omp.core.Block> = []
+}
+
+/// Shows what was typed to the extensions before anything else happens with it. `source` is `interactive`, `rpc` or `extension`.
+pub fn on_input(text: str, images: Vec<omp.core.Block>, source: str) -> Typed needs { Host, App, omp.core.Front, omp.core.Session, std.sys.Clock } {
+    let out = Typed { text: text.clone(), images: images.clone() }
+    if !listens("input") { return out }
+    let o = omp.core.Obj.new()
+    o.text("text", text)
+    let shown: Vec<std.json.Value> = []
+    for b in images { shown.push(b.to_json()) }
+    if !shown.is_empty() { o.list("images", move shown) }
+    o.text("source", source)
+    let v = (try ask_event("input", omp.core.Obj.done(move o))).ok() ?? .Null
+    out.is_handled = omp.core.flag_at(v, "handled") ?? false
+    out.text = omp.core.text_or(v, "text", text)
+    if omp.core.at(v, "images") is .Some(.List { .. }) {
+        out.images = []
+        for b in omp.core.items_at(v, "images") { out.images.push(omp.core.Block.from_json(b)) }
+    }
+    out
+}

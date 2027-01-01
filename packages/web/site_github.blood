@@ -1,0 +1,205 @@
+/// GitHub: repositories, files, folders, commits, issues, pull requests and workflow runs, read through its API.
+namespace omp.web
+
+/// The token of the environment, which raises GitHub's limits and opens private repositories.
+priv fn github_headers(accept: str = "application/vnd.github.v3+json") -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = [("Accept", accept.clone())]
+    if either(env("GITHUB_TOKEN"), env("GH_TOKEN")) is .Some(t) { out.push(bearer(t)) }
+    out
+}
+
+priv fn github_json(v: Visit, endpoint: str) -> Option<std.json.Value> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random } { v.json("https://api.github.com$endpoint", github_headers()) }
+
+priv const VIA_GITHUB: str = "Fetched via GitHub API"
+
+priv fn read_github(v: Visit) -> Option<Found> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    if v.parts.len() < 2 { return .None }
+    let name = "${v.part(0)}/${v.part(1)}"
+    let repo = "/repos/$name"
+    match v.part(2) {
+        "" => github_repo(v, repo),
+        "blob" => {
+            if v.part(3).is_empty() { return .None }
+            let file = "https://raw.githubusercontent.com/$name/${v.rest(3)}"
+            let p = v.get(file)
+            if p.is_good() { .Some(Found { content: p.text(), method: "github-raw", notes: ["Fetched raw: $file"], url: file, truncated: p.truncated }) } else { .None }
+        },
+        "tree" => github_tree(v, name),
+        "commit" => if v.part(3).is_empty() { .None } else { github_commit(v, repo, v.part(3)) },
+        "pulls" => github_list(v, name, true),
+        "issues" | "pull" => {
+            let is_pull = v.part(2) == "pull"
+            if v.part(3).is_empty() { return github_list(v, name, is_pull) }
+            if whole_number(v.part(3)) is .Some(n) { return github_issue(v, repo, n, is_pull) }
+            let p = v.part(3).split(".")
+            if !is_pull || p.len() != 2 || (p[1] != "diff" && p[1] != "patch") { return .None }
+            let n = whole_number(p[0]) ?? return .None
+            let d = v.ask(PageReq { url: "https://api.github.com$repo/pulls/$n", headers: github_headers("application/vnd.github.${p[1]}") })
+            if d.is_good() { .Some(Found { content: d.text(), method: "github-pr-diff", notes: [VIA_GITHUB], truncated: d.truncated }) } else { .None }
+        },
+        "actions" => {
+            if v.part(3) != "runs" { return .None }
+            let run = whole_number(v.part(4)) ?? return .None
+            if v.part(5) == "job" || v.part(5) == "jobs" { if whole_number(v.part(6)) is .Some(job) { return github_job(v, name, run, job) } }
+            github_run(v, name, run)
+        },
+        _ => .None,
+    }
+}
+
+priv fn whole_number(text: str) -> Option<u64> {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return .None } }
+    (try std.num.parse_u64(text)).ok()
+}
+
+priv fn github_repo(v: Visit, repo: str) -> Option<Found> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let r = github_json(v, repo) ?? return .None
+    let name = trimmed_at(r, "full_name")
+    if name.is_empty() { return .None }
+    let md = "# $name\n\n"
+    let about = trimmed_at(r, "description")
+    if !about.is_empty() { md.push("$about\n\n") }
+    md.push("Stars: ${count_at(r, "stargazers_count")} · Forks: ${count_at(r, "forks_count")} · Issues: ${count_at(r, "open_issues_count")}\n")
+    for (label, value) in [("Language", trimmed_at(r, "language")), ("License", trimmed_at(deep(r, "license"), "name"))] { if !value.is_empty() { md.push("$label: $value\n") } }
+    md.push("\n---\n\n")
+    let tree = github_json(v, "$repo/git/trees/HEAD?recursive=1") ?? .Null
+    if omp.core.at(tree, "tree") is .Some(.List { .. }) {
+        let files = omp.core.items_at(tree, "tree")
+        md.push("## Files\n\n```\n")
+        for f in first_of(files, 100) { md.push("${if trimmed_at(f, "type") == "tree" { "[dir] " } else { "      " }}${trimmed_at(f, "path")}\n") }
+        if files.len() > 100 { md.push("[…${files.len() - 100} files elided…]\n") }
+        md.push("```\n\n")
+    }
+    let readme = github_json(v, "$repo/readme") ?? .Null
+    if trimmed_at(readme, "encoding") == "base64" {
+        let packed = omp.core.text_or(readme, "content", "").replace("\n", "").replace("\r", "").replace(" ", "")
+        if (try std.enc.base64_decode_vec(packed, .Standard)) is .Ok(bytes) { md.push("## README\n\n${std.text.from_utf8_lossy(bytes.view_of())}") }
+    }
+    found(md, "github-repo", VIA_GITHUB)
+}
+
+/// A folder. The address does not say where the name of a branch ends, so that a missing folder moves one part over to the branch.
+priv fn github_tree(v: Visit, name: str) -> Option<Found> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let r = github_json(v, "/repos/$name") ?? return .None
+    let branch = or_else(v.part(3), trimmed_at(r, "default_branch"))
+    if branch.is_empty() { return .None }
+    let from: u64 = 4
+    loop {
+        let path = v.rest(from)
+        let p = v.ask(PageReq { url: "https://api.github.com/repos/$name/contents/$path?ref=${encoded(branch)}", headers: github_headers() })
+        if p.status == 404 && !path.is_empty() { branch = "$branch/${v.part(from)}"; from += 1; continue }
+        let listing = json_of(p) ?? return .None
+        let raw = "https://raw.githubusercontent.com/$name/$branch/$path"
+        if listing is .List { .. } { return github_folder(v, trimmed_at(r, "full_name"), branch, path, items_of(listing), raw) }
+        let file = v.get(raw)
+        return if file.is_good() { .Some(Found { content: file.text(), method: "github-tree", notes: [VIA_GITHUB], truncated: file.truncated }) } else { .None }
+    }
+}
+
+priv fn github_folder(v: Visit, name: str, branch: str, path: str, move items: Vec<std.json.Value>, raw: str) -> Option<Found> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    items.sort_by({ (a: std.json.Value, b: std.json.Value) -> Ordering =>
+        let (x, y) = (trimmed_at(a, "type") == "dir", trimmed_at(b, "type") == "dir")
+        if x != y { if x { .Less } else { .Greater } } else { trimmed_at(a, "name").lower().cmp(trimmed_at(b, "name").lower()) }
+    })
+    let md = "# $name/${or_else(path, "(root)")}\n\n**Branch:** $branch\n\n## Contents\n\n```\n"
+    let readme = ""
+    for x in items {
+        let file = trimmed_at(x, "name")
+        let is_file = trimmed_at(x, "type") == "file"
+        let size = count_at(x, "size")
+        md.push("${if trimmed_at(x, "type") == "dir" { "[dir] " } else { "      " }}$file${if is_file && size > 0 { " ($size bytes)" } else { "" }}\n")
+        if is_file && readme.is_empty() && file.lower() == "readme.md" { readme = file }
+    }
+    md.push("```\n\n")
+    if readme.is_empty() { return found(md, "github-tree", VIA_GITHUB) }
+    let p = v.get("$raw${if path.is_empty() { "" } else { "/" }}$readme")
+    if p.is_good() { md.push("---\n\n## README\n\n${p.text()}") }
+    .Some(Found { content: md, method: "github-tree", notes: [VIA_GITHUB], truncated: p.is_good() && p.truncated })
+}
+
+priv fn short_sha(sha: str, n: u64) -> str { sha[0..std.num.min(n, sha.len())].clone() }
+
+priv fn github_commit(v: Visit, repo: str, reference: str) -> Option<Found> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let c = github_json(v, "$repo/commits/$reference") ?? return .None
+    let sha = trimmed_at(c, "sha")
+    let message = omp.core.text_or(deep(c, "commit"), "message", "").split("\n")
+    let author = deep(c, "commit.author")
+    if sha.is_empty() || deep(c, "commit") is .Null { return .None }
+    let login = trimmed_at(deep(c, "author"), "login")
+    let md = "# ${or_else(message[0], short_sha(sha, 7))}\n\n**${short_sha(sha, 12)}** · authored by ${if login.is_empty() { or_else(trimmed_at(author, "name"), "unknown") } else { "@$login" }}"
+    let date = trimmed_at(author, "date")
+    md.push("${if date.is_empty() { "" } else { " · $date" }}\n")
+    let files = omp.core.items_at(c, "files")
+    let stats = deep(c, "stats")
+    if is_object(stats) { md.push("${files.len()} file${if files.len() == 1 { "" } else { "s" }} changed · +${count_at(stats, "additions")} −${count_at(stats, "deletions")}\n") }
+    let parents = each_text(c, "parents", "sha").map({ p => short_sha(p, 12) })
+    if !parents.is_empty() { md.push("Parents: ${std.text.join(parents, ", ")}\n") }
+    let body = std.text.join(message[1..message.len()].to_vec(), "\n").trim()
+    if !body.is_empty() { md.push("\n$body\n") }
+    if !files.is_empty() { md.push("\n---\n\n## Files (${files.len()})\n\n") }
+    for f in files {
+        let before = trimmed_at(f, "previous_filename")
+        md.push("### ${if before.is_empty() { "" } else { "$before → " }}${trimmed_at(f, "filename")}\n\n${trimmed_at(f, "status")} · +${count_at(f, "additions")} −${count_at(f, "deletions")}\n\n")
+        let patch = omp.core.text_or(f, "patch", "")
+        md.push(if patch.is_empty() { "*No textual diff (binary or too large).*\n\n" } else { "```diff\n$patch\n```\n\n" })
+    }
+    found(md, "github-commit", VIA_GITHUB)
+}
+
+priv fn github_login(x: std.json.Value) -> str { or_else(trimmed_at(deep(x, "user"), "login"), "ghost") }
+
+priv fn github_issue(v: Visit, repo: str, n: u64, is_pull: bool) -> Option<Found> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let x = github_json(v, "$repo/${if is_pull { "pulls" } else { "issues" }}/$n") ?? return .None
+    let method = if is_pull { "github-pr" } else { "github-issue" }
+    let title = trimmed_at(x, "title")
+    let state = if is_pull && is_true(x, "merged") { "merged" } else { trimmed_at(x, "state") }
+    if title.is_empty() || state.is_empty() { return .None }
+    let md = "# $title\n\n**#${count_at(x, "number")}** · $state · opened by @${github_login(x)}\nCreated: ${trimmed_at(x, "created_at")} · Updated: ${trimmed_at(x, "updated_at")}\n"
+    let labels = each_text(x, "labels", "name")
+    if !labels.is_empty() { md.push("Labels: ${std.text.join(labels, ", ")}\n") }
+    md.push("\n---\n\n${or_else(omp.core.text_or(x, "body", ""), "*No description provided.*")}\n\n---\n\n")
+    let expected = count_at(x, "comments").to_u64()
+    let said: Vec<str> = []
+    let page: u64 = 1
+    while said.len() < expected {
+        let list = items_of(github_json(v, "$repo/issues/$n/comments?per_page=100&page=$page") ?? .Null)
+        for c in list { said.push("### @${github_login(c)} · ${trimmed_at(c, "created_at")}\n\n${omp.core.text_or(c, "body", "")}\n\n---\n\n") }
+        if list.len() < 100 { break }
+        page += 1
+    }
+    if !said.is_empty() { md.push("## Comments (${said.len()}${if said.len() < expected { " of $expected" } else { "" }})\n\n${std.text.join(said, "")}") }
+    found(md, method, VIA_GITHUB)
+}
+
+/// `sort:created-asc` as field and order.
+priv fn sort_words(word: str) -> Option<(str, str)> {
+    if !word.lower().starts_with("sort:") { return .None }
+    let rest = word[5..word.len()].clone()
+    let dash = rest.rfind("-") ?? return .None
+    let order = rest[dash + 1..rest.len()].lower()
+    if dash == 0 || (order != "asc" && order != "desc") { .None } else { .Some((rest[0..dash].lower(), order)) }
+}
+
+priv fn github_list(v: Visit, name: str, is_pull: bool) -> Option<Found> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let words: Vec<str> = []
+    let sort: Option<(str, str)> = .None
+    for w in or_else(v.param("q").trim(), "is:open").split_whitespace() { if sort_words(w) is .Some(s) { sort = .Some((s.0.clone(), s.1.clone())) } else { words.push(w.clone()) } }
+    let has_repo = words.any({ w => w.lower().starts_with("repo:") })
+    let has_kind = words.any({ w => " is:issue is:pr is:pull-request ".contains(" ${w.lower()} ") })
+    if !has_kind { words.insert(0, if is_pull { "is:pr" } else { "is:issue" }) ?? () }
+    if !has_repo { words.insert(0, "repo:$name") ?? () }
+    let query = std.text.join(words, " ")
+    let page = std.num.max(1, whole_number(v.param("page").trim()) ?? 1)
+    let fields: Vec<(str, str)> = [("q", query.clone()), ("per_page", "30"), ("page", "$page")]
+    if sort is .Some(s) { fields.push(("sort", s.0.clone())); fields.push(("order", s.1.clone())) }
+    let data = github_json(v, with_params("/search/issues", fields)) ?? return .None
+    if !(omp.core.at(data, "items") is .Some(.List { .. })) { return .None }
+    let md = "# $name - ${if is_pull { "Pull requests" } else { "Issues" }}: $query\n\n"
+    if int_at(data, "total_count") is .Some(n) { md.push("$n result${if n == 1 { "" } else { "s" }}; page $page\n\n") }
+    for x in omp.core.items_at(data, "items") {
+        let labels = each_text(x, "labels", "name")
+        md.push("- **#${count_at(x, "number")}** (${trimmed_at(x, "state")}) ${trimmed_at(x, "title")}${if labels.is_empty() { "" } else { " [${std.text.join(labels, ", ")}]" }}\n")
+        md.push("  by @${github_login(x)} · ${count_at(x, "comments")} comments · ${trimmed_at(x, "created_at")}\n\n")
+    }
+    found(md, "github-issues", VIA_GITHUB)
+}
