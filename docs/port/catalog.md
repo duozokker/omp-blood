@@ -136,7 +136,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-068 (P2) `/fast [on|off]` and `/ultrafast` toggle the active family's service tier with `<Tier> mode enabled.`/`disabled.`, `<Tier> is unavailable for <model>.` (+ ` Use /fast on.` / ` Fast is already on.`), or `Ultrafast is unavailable on <id>; fell back to Fast.`; `/fast ultra` means ultrafast. packages/coding-agent/src/slash-commands/builtin-modes.ts:199
 - [ ] CAT-069 (P2) Service tier values per family: OpenAI `none auto default flex scale priority ultrafast`, Anthropic `none priority`, Google `none flex priority`, Devin `none priority`; `--service-tier` overrides the OpenAI tier; subagent values add `inherit` and broadcast `priority`/`flex` only to families that realize them. packages/coding-agent/src/config/service-tier.ts:23
 - [x] CAT-070 (P3) Fireworks and fireworks-nexus priority comes only from the Fireworks Tier setting, never for `-fast` ids. packages/coding-agent/src/session/model-controls.ts:118
-- [ ] CAT-071 (P3) An invalid `task.agentServiceTierOverrides` shape or value errors naming the expected values. packages/coding-agent/src/config/service-tier.ts:103
+- [x] CAT-071 (P3) An invalid `task.agentServiceTierOverrides` shape or value errors naming the expected values. packages/coding-agent/src/config/service-tier.ts:103
 
 ### Thinking level policy
 
@@ -429,7 +429,7 @@ Paths are below upstream `packages/catalog/src`.
 
 - [x] CAT-317 (P1) Rules, not code, exclude undrivable model ids and discovery modes per provider and drop retired providers. packages/catalog/src/compat/behavior.ts:144
 - [x] CAT-318 (P2) Rules choose the api per model on multi-protocol hosts and default context and output limits where the host reports none. packages/catalog/src/compat/behavior.ts:99
-- [ ] CAT-319 (P2) Each role has a rule-owned default model chain used when the role is unconfigured. packages/catalog/src/compat/behavior.ts:198
+- [x] CAT-319 (P2) Each role has a rule-owned default model chain used when the role is unconfigured. packages/catalog/src/compat/behavior.ts:198
 - [ ] CAT-320 (P2) Rules supply quota tier and its labels, plan requirements, pricing peers and the retry-reset timezone per provider. packages/catalog/src/compat/behavior.ts:48
 - [ ] CAT-321 (P2) Endpoint type (gateway kind) of a configured or extension provider is probed from /models and a few root URLs with a 3 s limit each, cached in models.db per provider and base URL, never for disabled providers, and applied to its models. packages/coding-agent/src/config/model-registry.ts:1349
 - [x] CAT-322 (P2) Each model gets a tokenizer by id and provider for token counting, unless its spec names one. packages/catalog/src/model-tokenizer.ts:89

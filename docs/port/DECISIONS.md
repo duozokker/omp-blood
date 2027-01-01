@@ -113,6 +113,14 @@ Upstream draws a remembered composer (`cache/composer.db`) to bridge the 3.3 to 
 `styles` takes a list of properties. Upstream fails with `t.map is not a function` when it gets a single word, as in
 `tab.styles("#a", "display")`. Here that counts as no list, and the usual properties come back.
 
+## Where new versions come from
+
+omp-blood looks for its own versions only: the GitHub releases of its repository, never upstream's releases or npm, because both number theirs in the same
+line. `stable` is the newest release, `canary` the newest prerelease. A release carries the bare programs under upstream's names (`omp-linux-x64`), its build
+sets `VERSION` to its tag and `IS_RELEASE`. A build without `IS_RELEASE` is a source build and never asks. A file counts only with the size and SHA-256 that
+GitHub names for it. `omp update` replaces the program that runs, not the first `omp` on the PATH, which may be upstream's. bun, npm, Homebrew and mise do not
+have omp-blood, so their routes are left out. Upstream's patches between builds and its signed manifest belong to its own build service and are left out too.
+
 ## A trusted extension that does not load
 
 When a module given with `--trusted-extension` is missing or fails to load, upstream ends with exit code 1 and the runtime's own dump of the error:
