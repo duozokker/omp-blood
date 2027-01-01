@@ -116,7 +116,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-050 (P1) Retry delay hints: the largest of `retry-after-ms`, `retry-after` (seconds or HTTP date), `x-ratelimit-reset-ms`, `x-ratelimit-reset` (epoch or delta) is used, and appended to the message as ` retry-after-ms=N`. packages/ai/src/utils/retry-after.ts:45
 - [x] WIRE-051 (P1) A server delay above `maxRetryDelayMs` (default 60000, 0 = no cap) fails at once with the delay in the error so the caller handles it. packages/ai/src/types.ts:794
 - [ ] WIRE-052 (P2) `maxHttpAttempts` caps HTTP attempts for chat completions, Responses SSE and Anthropic. packages/ai/src/types.ts:746
-- [ ] WIRE-053 (P2) A `x-ratelimit-limit-*: 0` header is reported as `(<header>: 0 — this plan grants no allowance for the model; switch models or upgrade the plan)`. packages/ai/src/error/rate-limit.ts:155
+- [x] WIRE-053 (P2) A `x-ratelimit-limit-*: 0` header is reported as `(<header>: 0 — this plan grants no allowance for the model; switch models or upgrade the plan)`. packages/ai/src/error/rate-limit.ts:155
 
 ### Error classification and messages
 
@@ -137,7 +137,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-068 (P1) HTML error pages are summarized to the `<title>` (or stripped text, max 200 chars; `HTTP <n> HTML error page`). packages/ai/src/error/html-body.ts:43
 - [x] WIRE-069 (P1) Errors delivered inside a 200 stream are turned into HTTP-like errors: known codes map to 429/503, message `<status> <detail> (<code>)`, detail stripped of tags/control chars and capped at 4096; quota/invalid-request/context codes are not retryable. packages/ai/src/error/body-error.ts:275
 - [ ] WIRE-070 (P2) Account-policy denials (Codex `cyber_policy` / ChatGPT-account model refusal, Cursor plan, Anthropic `oauth_not_allowed_for_organization`/`permission_error`, Google AI plan required, Gemini verification) flag AccountPolicy so another account is tried. packages/ai/src/error/flags.ts:267
-- [ ] WIRE-071 (P2) Strict-tool/grammar rejections, fast-mode-unsupported and `cache_control` rejections get their own flags so the provider drops that feature and retries. packages/ai/src/error/flags.ts:418
+- [x] WIRE-071 (P2) Strict-tool/grammar rejections, fast-mode-unsupported and `cache_control` rejections get their own flags so the provider drops that feature and retries. packages/ai/src/error/flags.ts:418
 - [x] WIRE-072 (P2) Model-entitlement denials (including `Unknown model ID: X`, per-user quota model refusal) rotate credentials only when the named model matches the requested one. packages/ai/src/error/flags.ts:1154
 - [x] WIRE-073 (P2) A limit worded "limit for this model" blocks only that model on the credential (`errorModelScoped`). packages/ai/src/error/rate-limit.ts:635
 - [ ] WIRE-074 (P2) OAuth refresh failures are definitive on `invalid_grant|invalid_token|unauthorized_client|revoked|refresh token expired` or a non-transient 401. packages/ai/src/error/flags.ts:510
@@ -166,7 +166,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-091 (P1) Trailing CR/LF is trimmed from `path, paths, file, file_path, filePath, filepath, url, uri, title, label`, never inside `content, input, body, text, command, code, payload`. packages/ai/src/utils/validation.ts:1029
 - [x] WIRE-092 (P1) A tool with one required string parameter adopts the only other string field when the model misnamed it (not when ambiguous). packages/ai/src/utils/validation.ts:1364
 - [x] WIRE-093 (P1) Double-JSON-encoded keys (`"\"op\""`) are unwrapped (depth 3) and enum strings are whitespace-trimmed to match. packages/ai/src/utils/validation.ts:1134
-- [ ] WIRE-094 (P2) Flattened keys like `questions[0].id` are rebuilt into arrays/objects (index limit 100000). packages/ai/src/utils/validation.ts:1408
+- [x] WIRE-094 (P2) Flattened keys like `questions[0].id` are rebuilt into arrays/objects (index limit 100000). packages/ai/src/utils/validation.ts:1408
 - [x] WIRE-095 (P2) A JSON-stringified array for a `string | string[]` field is decoded. packages/ai/src/utils/validation.ts:1278
 - [ ] WIRE-096 (P2) A custom-format tool called as a JSON function has its `input` read through the custom format. packages/ai/src/utils/validation.ts:2037
 - [x] WIRE-097 (P2) Leaked `<arg_key>/<arg_value>` markup inside a string argument is split back into the separate arguments when validation fails. packages/ai/src/utils/validation.ts:1941
@@ -594,7 +594,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-446 (P2) Reply parsing for choices and yes/no is tolerant and returns nothing when unparseable, which triggers the retry prompt. packages/ai/src/judgment/text.ts:175
 - [ ] WIRE-447 (P2) Native judgment posts questions to the model's judgment endpoint: 10 s timeout, 3 attempts, backoff 500 ms to 5 s, errors `<label> API error (<status>): …`. packages/ai/src/judgment/native.ts:276
 - [ ] WIRE-448 (P3) TypeSafe is the default native provider (model `jev-latest`, base URL and model overridable). packages/ai/src/judgment/native.ts:75
-- [ ] WIRE-449 (P3) Wire forms per backend: TypeSafe, OpenRouter, Stencil, Workers AI, Liquid, NACE, Ollama, SubQ, OpenAI Decisions and Gemini Decisions (no box questions). packages/ai/src/judgment/systemone.ts:163
+- [x] WIRE-449 (P3) Wire forms per backend: TypeSafe, OpenRouter, Stencil, Workers AI, Liquid, NACE, Ollama, SubQ, OpenAI Decisions and Gemini Decisions (no box questions). packages/ai/src/judgment/systemone.ts:163
 - [ ] WIRE-450 (P3) Image and box inputs are validated against what the backend accepts, with named errors. packages/ai/src/judgment/native.ts:157
 
 ### Mid-conversation tools, Cursor queries and blobs
