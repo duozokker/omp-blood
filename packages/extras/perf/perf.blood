@@ -1,0 +1,244 @@
+/// `/perf`: what the processor did while agents ran, from `<agent folder>/perf/perf.db`.
+///
+///     match parse_days(args) { .Some(days) => read_report(agent, days)?, .None => say(USAGE) }
+///
+/// The original fills that database (`dev.perfSampling`); this program samples nothing yet, it reads what is there. Time counts for the
+/// innermost function of the program's own code on the stack, whatever library it was in.
+namespace omp.extras.perf
+
+pub const USAGE: str = "Usage: /perf [days]  (1-30, default 7)"
+priv const DAY_MS: i64 = 86_400_000
+priv const FREEZE_MS: f64 = 1000.0
+priv const BUCKETS: [u64; 6] = [50, 100, 250, 500, 1000, 2500]
+/// Name of the row that sums up the lightest stacks.
+priv const OTHER_STACK: str = "(other)"
+
+priv struct Lane { name: str, windows: u64, sampled: f64, busy: f64 }
+priv fn Lane.share(l: Lane) -> f64 { if l.sampled > 0.0 { std.num.min(l.busy / l.sampled, 1.0) } else { 0.0 } }
+
+@derive(Copy, Eq)
+priv enum Tier { Own, Library, Runtime }
+
+priv struct Spot { lane: str, frame: str, tier: Tier, file: str, token: str, own: f64 = 0.0, total: f64 = 0.0, leaves: Vec<(str, f64)> = [] }
+priv struct Sum { lane: str, name: str, ms: f64 }
+priv struct Stall { at: i64, lane: str, ms: f64, cause: str }
+
+pub struct Report {
+    days: u64
+    lanes: Vec<Lane> = []
+    eaters: Vec<Spot> = []
+    files: Vec<Sum> = []
+    paths: Vec<Sum> = []
+    worst: Vec<Stall> = []
+    /// How long each stall lasted, shortest first.
+    lengths: Vec<f64> = []
+}
+
+/// Days from the words behind `/perf`; none when they are not 1 to 30.
+pub fn parse_days(args: str) -> Option<u64> {
+    let text = args.trim().clone()
+    if text.is_empty() { return .Some(7) }
+    if !std.bytes.of_str(text).all({ b => b >= 48 && b <= 57 }) { return .None }
+    let n = std.num.parse_u64(text) ?? return .None
+    if n >= 1 && n <= 30 { .Some(n) } else { .None }
+}
+
+/// What is said before anything was recorded.
+pub fn nothing_yet(is_on: bool) -> str {
+    if is_on { "No CPU samples recorded yet: windows are taken while an agent run is active and aggregated by the daemon." } else { "No CPU samples recorded. Enable `dev.perfSampling` to sample CPU while agent runs are active." }
+}
+
+priv fn is_source(file: str) -> bool { [".js", ".jsx", ".ts", ".tsx", ".cjs", ".cjsx", ".cts", ".ctsx", ".mjs", ".mjsx", ".mts", ".mtsx"].any({ e => file.ends_with(e) }) }
+
+/// `name (place:line)` of a stack; a bare name is native code.
+priv fn spot(lane: str, frame: str) -> Spot {
+    let s = Spot { lane: lane.clone(), frame: frame.clone(), tier: .Runtime, file: "(runtime)", token: frame.clone() }
+    let open = match (try std.text.rfind(frame, " (")) { .Ok(i) => i, .Err(_) => return s }
+    if !frame.ends_with(")") { return s }
+    let place = frame[open + 2..frame.len() - 1].clone()
+    let file = place.clone()
+    if (try std.text.rfind(place, ":")) is .Ok(i) { if i + 1 < place.len() && std.bytes.of_str(place[i + 1..place.len()]).all({ b => b >= 48 && b <= 57 }) { file = place[0..i].clone() } }
+    let name = frame[0..open].clone()
+    s.token = if name == "(anonymous)" { place[(std.text.rfind(place, "/") ?? 0) + (if place.contains("/") { 1 } else { 0 })..place.len()].clone() } else { name }
+    if file.starts_with("node_modules/") {
+        let parts = file.split("/")
+        s.tier = .Library
+        s.file = "node_modules/${parts[1]}${if parts[1].starts_with("@") && parts.len() > 2 { "/${parts[2]}" } else { "" }}"
+        return s
+    }
+    if ["node:", "internal:", "bun:", "native:"].any({ p => file.starts_with(p) }) || (!file.contains("/") && !is_source(file)) { return s }
+    s.tier = .Own
+    s.file = file
+    s
+}
+
+priv fn downwards(a: f64, b: f64) -> std.Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+priv fn add_to(mut sums: Vec<Sum>, mut index: Map<str, u64>, lane: str, name: str, ms: f64) {
+    let key = "$lane\0$name"
+    if (try index.get(key)) is .Ok(i) { sums[i].ms += ms } else {
+        index.insert(key, sums.len())
+        sums.push(Sum { lane: lane.clone(), name: name.clone(), ms })
+    }
+}
+
+priv fn heaviest(mut all: Vec<Sum>, most: u64) -> Vec<Sum> {
+    all.sort_by({ a, b => downwards(a.ms, b.ms) })
+    all.slice(0, std.num.min(most, all.len()))
+}
+
+/// Gives the time of the stacks (thread, stack, microseconds) to functions, files and call paths.
+priv fn Report.count(mut r: Report, stacks: Vec<(str, str, i64)>) {
+    let spots: Vec<Spot> = []
+    let index: Map<str, u64> = Map.new()
+    let paths: Vec<Sum> = []
+    let path_index: Map<str, u64> = Map.new()
+    for (lane, stack, us) in stacks {
+        if us <= 0 { continue }
+        let ms = us.to_f64() / 1000.0
+        let chain: Vec<u64> = []
+        for frame in stack.split(";") {
+            if frame.is_empty() || frame == "…" { continue }
+            let key = "$lane\0$frame"
+            chain.push(index.get(key) ?? {
+                index.insert(key, spots.len())
+                spots.push(spot(lane, frame))
+                spots.len() - 1
+            })
+        }
+        if chain.is_empty() { continue }
+        let leaf = chain[chain.len() - 1]
+        let own: Option<u64> = .None
+        let library: Option<u64> = .None
+        for i in chain { match spots[i].tier { .Own => own = .Some(i), .Library => library = .Some(i), .Runtime => {} } }
+        let owner = own ?? (library ?? leaf)
+        spots[owner].own += ms
+        let via = if spots[leaf].tier == .Library { spots[leaf].file["node_modules/".len()..spots[leaf].file.len()].clone() } else { spots[leaf].token.clone() }
+        if owner != leaf {
+            let at: Option<u64> = .None
+            for i in 0..spots[owner].leaves.len() { if spots[owner].leaves[i].0 == via { at = .Some(i) } }
+            if at is .Some(i) { spots[owner].leaves[i].1 += ms } else { spots[owner].leaves.push((via.clone(), ms)) }
+        }
+        let seen: Vec<u64> = []
+        let tokens: Vec<str> = []
+        let before: Option<u64> = .None
+        for i in chain {
+            // A call of itself counts once.
+            if !seen.contains(i) { seen.push(i); spots[i].total += ms }
+            if own is .Some(_) && spots[i].tier != .Own { continue }
+            if before != .Some(i) { tokens.push(spots[i].token.clone()) }
+            before = .Some(i)
+        }
+        if tokens.len() > 4 { let n = tokens.len(); tokens = [tokens[0].clone(), "…", tokens[n - 3].clone(), tokens[n - 2].clone(), tokens[n - 1].clone()].to_vec() }
+        let path = std.text.join(tokens, " → ")
+        if own is .Some(o) && o != leaf { path.push(" → $via") }
+        add_to(mut paths, mut path_index, lane, path, ms)
+    }
+    spots.sort_by({ a, b => downwards(a.own, b.own) })
+    let files: Vec<Sum> = []
+    let file_index: Map<str, u64> = Map.new()
+    for s in spots { if s.own > 0.0 { add_to(mut files, mut file_index, s.lane, s.file, s.own) } }
+    r.files = heaviest(mut files, 8)
+    r.paths = heaviest(mut paths, 5)
+    for s in spots.slice(0, std.num.min(15, spots.len())) { if s.own >= 1.0 { r.eaters.push(s.clone()) } }
+}
+
+/// What the library below did mostly, when that was a quarter of the time or more.
+priv fn Spot.via(s: Spot) -> str {
+    let (out, most) = ("—", 0.0f64)
+    for (name, ms) in s.leaves { if ms > most && ms >= s.own * 0.25 { out = name.clone(); most = ms } }
+    out
+}
+
+priv fn float_col(r: bsqlite.OutRow, i: u64) -> f64 { r.vals[i].as_f64() ?? omp.session.int_col(r, i).to_f64() }
+
+/// The days of `now` (milliseconds) and before it; none without a sample. Days are those of UTC, as the stacks are stored.
+pub fn report_of(mut db: bsqlite.Database, days: u64, now: i64) -> Option<Report> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let since = (now / DAY_MS - days.to_i64() + 1) * DAY_MS
+    let from: Vec<bsqlite.OwnedVal> = [.Int(since)]
+    let r = Report { days }
+    for row in db.query_params("SELECT thread, count(*), sum(wall_ms), sum(busy_ms) AS busy FROM windows WHERE at >= ? GROUP BY thread ORDER BY busy DESC", from.view_of())?.rows {
+        r.lanes.push(Lane { name: omp.session.text_col(row, 0), windows: omp.session.int_col(row, 1).to_u64(), sampled: float_col(row, 2), busy: float_col(row, 3) })
+    }
+    if r.lanes.is_empty() { return .None }
+    let first = std.time.format_rfc3339(std.time.Timestamp { ns: since * 1_000_000 })[0..10].clone()
+    let day: Vec<bsqlite.OwnedVal> = [omp.session.text_val(first), omp.session.text_val(OTHER_STACK)]
+    let stacks: Vec<(str, str, i64)> = []
+    for row in db.query_params("SELECT thread, stack, sum(self_us) FROM stacks WHERE day >= ? AND stack != ? GROUP BY thread, stack", day.view_of())?.rows {
+        stacks.push((omp.session.text_col(row, 0), omp.session.text_col(row, 1), omp.session.int_col(row, 2)))
+    }
+    r.count(stacks)
+    for row in db.query_params("SELECT ms FROM stalls WHERE at >= ? ORDER BY ms", from.view_of())?.rows { r.lengths.push(float_col(row, 0)) }
+    for row in db.query_params("SELECT at, thread, ms, cause FROM stalls WHERE at >= ? ORDER BY ms DESC LIMIT 12", from.view_of())?.rows {
+        r.worst.push(Stall { at: omp.session.int_col(row, 0), lane: omp.session.text_col(row, 1), ms: float_col(row, 2), cause: omp.session.text_col(row, 3) })
+    }
+    .Some(r)
+}
+
+/// The report of an agent folder.
+pub fn read_report(agent: str, days: u64) -> Option<Report> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let path = std.path.join(agent, "perf/perf.db")
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(2))
+    report_of(mut db, days, std.sys.Clock.wall().ns / 1_000_000)?
+}
+
+priv fn took(ms: f64) -> str { omp.util.format_duration(if ms > 0.0 { ms.to_u64() } else { 0 }) }
+priv fn Report.busy(r: Report, lane: str, ms: f64) -> str {
+    for l in r.lanes { if l.name == lane { return omp.util.format_percent(if l.busy > 0.0 { ms / l.busy } else { 0.0 }) } }
+    omp.util.format_percent(0.0)
+}
+
+/// Sampled time, load of the main thread and stalls in one line.
+pub fn Report.summary(r: Report) -> str {
+    let sampled = 0.0
+    let main: Option<Lane> = .None
+    for l in r.lanes { sampled = std.num.max(sampled, l.sampled); if l.name == "main" { main = .Some(l.clone()) } }
+    let parts: Vec<str> = []
+    parts.push("${took(if main is .Some(m) { m.sampled } else { sampled })} sampled over ${r.days} UTC day${if r.days == 1 { "" } else { "s" }}")
+    if main is .Some(m) { parts.push("main thread ${omp.util.format_percent(m.share())} busy") }
+    let freezes = r.lengths.filter({ ms => ms >= FREEZE_MS }).len()
+    parts.push("${r.lengths.len()} stalls${if freezes > 0 { " ($freezes freezes ≥ ${took(FREEZE_MS)})" } else { "" }}")
+    if !r.lengths.is_empty() {
+        let n = r.lengths.len()
+        parts.push("p95 ${took(r.lengths[(n * 95 + 99) / 100 - 1])}")
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn cell(text: str) -> str { text.replace("|", "\\|") }
+
+/// The tables, in Markdown. `offset` is how far the local time is ahead of UTC, in nanoseconds.
+pub fn Report.markdown(r: Report, offset: i64) -> str {
+    let out: Vec<str> = ["**CPU sampling** · ${r.summary()}", "", "### Threads", "", "| Thread | Windows | Sampled | Busy |", "|---|---:|---:|---:|"]
+    for l in r.lanes { out.push("| ${l.name} | ${l.windows} | ${took(l.sampled)} | ${omp.util.format_percent(l.share())} |") }
+    for line in ["", "### Top CPU eaters (attributed)", ""] { out.push(line.clone()) }
+    if r.eaters.is_empty() { out.push("_No CPU time recorded._") } else {
+        for line in ["| Callsite | Via | Thread | Own | Total | Share |", "|---|---|---|---:|---:|---:|"] { out.push(line.clone()) }
+        for s in r.eaters { out.push("| ${cell(s.frame)} | ${cell(s.via())} | ${s.lane} | ${took(s.own)} | ${took(s.total)} | ${r.busy(s.lane, s.own)} |") }
+    }
+    for (title, head, sums) in [("### By file", "| File | Thread | Own | Share |", r.files.clone()), ("### Hot paths", "| Path | Thread | Time | Share |", r.paths.clone())] {
+        if sums.is_empty() { continue }
+        for line in ["", title.clone(), "", head.clone(), "|---|---|---:|---:|"] { out.push(line.clone()) }
+        for s in sums { out.push("| ${cell(s.name)} | ${s.lane} | ${took(s.ms)} | ${r.busy(s.lane, s.ms)} |") }
+    }
+    for line in ["", "### Worst stalls", ""] { out.push(line.clone()) }
+    if r.worst.is_empty() { out.push("_No stalls recorded._") } else {
+        for line in ["| When | Thread | Duration | Cause |", "|---|---|---:|---|"] { out.push(line.clone()) }
+        for s in r.worst {
+            let when = std.time.format_rfc3339(std.time.Timestamp { ns: s.at * 1_000_000 + offset })
+            out.push("| ${when[5..10]} ${when[11..16]} | ${s.lane} | ${took(s.ms)} | ${cell(s.cause)} |")
+        }
+        let bars: Vec<str> = []
+        for i in 0..BUCKETS.len() {
+            let least = BUCKETS[i].to_f64()
+            let n = r.lengths.filter({ ms => (i == 0 || ms >= least) && (i + 1 == BUCKETS.len() || ms < BUCKETS[i + 1].to_f64()) }).len()
+            bars.push("${took(least)}${if i + 1 == BUCKETS.len() { "+" } else { "" }} $n")
+        }
+        out.push("")
+        out.push("Stall durations: ${std.text.join(bars, " · ")}")
+    }
+    std.text.join(out, "\n")
+}
