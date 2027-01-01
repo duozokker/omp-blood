@@ -5,7 +5,7 @@ import { OmpErrors } from "./arktype.mjs";
 import { emit } from "./dispatch.mjs";
 import { arrange, isNative, load, reload, unload } from "./loading.mjs";
 import { hookImports } from "./resolve.mjs";
-import { stopJob } from "./running.mjs";
+import { agentLetter, stopJob } from "./running.mjs";
 import { logger } from "./sdk.mjs";
 import { todoApply, todoList } from "./todo.mjs";
 import { captureConsole, exitThroughOmp, listen, send, tell } from "./wire.mjs";
@@ -409,6 +409,7 @@ const JOBS = {
 	present,
 	composerChrome,
 	fileFallback,
+	agentLetter,
 	stopJob,
 	flags: ({ values }) => Object.entries(values).forEach(([name, value]) => flagValues.set(name, value)),
 	live: () => void api.goLive(),
