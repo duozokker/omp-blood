@@ -167,9 +167,9 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Slash command completion and hints
 
-- [ ] APP-107 (P1) Typing a subcommand prefix lists matching subcommands; the selected one shows its remaining letters plus usage as ghost text, and accepting inserts the name and a space. packages/coding-agent/src/slash-commands/builtin-completions.ts:36, packages/coding-agent/src/slash-commands/builtin-completions.ts:27
+- [x] APP-107 (P1) Typing a subcommand prefix lists matching subcommands; the selected one shows its remaining letters plus usage as ghost text, and accepting inserts the name and a space. packages/coding-agent/src/slash-commands/builtin-completions.ts:36, packages/coding-agent/src/slash-commands/builtin-completions.ts:27
 - [ ] APP-108 (P1) A command whose bare form is complete (`/fork`, `/schedule`, `/secrets`, `/sampling`) offers no completion until a letter is typed, so Enter runs it; its ghost text lists `[a|b|c]`. packages/coding-agent/src/slash-commands/builtin-completions.ts:41, packages/coding-agent/src/slash-commands/builtin-completions.ts:239
-- [x] APP-109 (P1) Usage ghost text shrinks word by word as arguments are typed. packages/coding-agent/src/slash-commands/builtin-completions.ts:256
+- [ ] APP-109 (P1) Usage ghost text shrinks word by word as arguments are typed. packages/coding-agent/src/slash-commands/builtin-completions.ts:256
 - [x] APP-110 (P1) `/effort` completes only the levels of the current model and marks the active one with `(current)`. packages/coding-agent/src/slash-commands/builtin-completions.ts:60
 - [ ] APP-111 (P2) `/model @…` completes configured role aliases, roles of the cycle order first, and keeps a typed `:suffix`. packages/coding-agent/src/slash-commands/builtin-completions.ts:278
 - [ ] APP-112 (P2) `/move` completes directories only (symlinks to directories included, `.git` left out, sorted); `..`, `~` and `foo/.` first complete the slash; the typed prefix style (`~/`, `./`, absolute, relative) is kept. packages/coding-agent/src/slash-commands/builtin-completions.ts:309, packages/coding-agent/src/slash-commands/builtin-completions.ts:381
@@ -199,7 +199,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Autocomplete: commands, paths, prompt actions
 
-- [ ] APP-133 (P1) Typing `/` at the start of a prompt (leading spaces allowed) lists commands; ranking is exact 1000, prefix 900, then weaker name and description matches, ties keep registry order (`/set` gives `settings` before `setup`), usage frequency raises equal scores. packages/coding-agent/src/autocomplete/autocomplete.ts:320, packages/coding-agent/src/autocomplete/autocomplete.ts:331
+- [x] APP-133 (P1) Typing `/` at the start of a prompt (leading spaces allowed) lists commands; ranking is exact 1000, prefix 900, then weaker name and description matches, ties keep registry order (`/set` gives `settings` before `setup`), usage frequency raises equal scores. packages/coding-agent/src/autocomplete/autocomplete.ts:320, packages/coding-agent/src/autocomplete/autocomplete.ts:331
 - [x] APP-134 (P1) A command found only through its description does not run on Enter; the typed text is submitted unless the user moved the selection onto it. packages/coding-agent/src/autocomplete/autocomplete.ts:141
 - [x] APP-135 (P1) Skills collapse into one `/skill:` row with `<n> skills` until the namespace is typed; choosing it inserts `/skill:` without a space so completion goes on. packages/coding-agent/src/autocomplete/autocomplete.ts:417, packages/coding-agent/src/autocomplete/autocomplete.ts:769
 - [x] APP-136 (P1) A skill can be found by the start of its bare name or any hyphen part (`/hum` → `skill:humanizer`), but never ranks above a command that starts with the query. packages/coding-agent/src/autocomplete/autocomplete.ts:456
@@ -391,7 +391,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [x] APP-292 (P1) A submitted plan opens the review `Plan mode - next step` with Approve and execute, Approve and compact context, Approve and keep context, Refine plan and Save. packages/coding-agent/src/modes/interactive-mode.ts:6426, packages/coding-agent/src/modes/interactive-mode.ts:6573
 - [ ] APP-293 (P1) Approve and execute starts a fresh context with only the plan; compact first summarizes; keep continues the conversation and is disabled above 95 % context (`Context is over 95% full`). packages/coding-agent/src/modes/interactive-mode.ts:693, packages/coding-agent/src/modes/interactive-mode.ts:5361, packages/coding-agent/src/modes/interactive-mode.ts:6433
 - [x] APP-294 (P1) Refine is offered once the plan has annotations and sends them back as feedback; the plan stays the same file. packages/coding-agent/src/modes/interactive-mode.ts:6665, packages/coding-agent/src/modes/interactive-mode.ts:1539
-- [ ] APP-295 (P1) Edits made in the review are written to the plan file and are what is executed. packages/coding-agent/src/modes/interactive-mode.ts:6626
+- [x] APP-295 (P1) Edits made in the review are written to the plan file and are what is executed. packages/coding-agent/src/modes/interactive-mode.ts:6626
 - [ ] APP-296 (P2) A slider in the review picks the role model that executes the plan (`continue with`), starts at `default` and hides when there is one tier. packages/coding-agent/src/modes/interactive-mode.ts:6396
 - [ ] APP-297 (P2) Save writes the plan under a generated or chosen file name and leaves the review open: `Saved plan to <path>`. packages/coding-agent/src/modes/interactive-mode.ts:6470, packages/coding-agent/src/modes/interactive-mode.ts:5535
 - [ ] APP-298 (P2) A cancelled compaction after approval does not start work: `Plan approved, but compaction was cancelled — execution not dispatched. Submit a turn to continue.` packages/coding-agent/src/modes/interactive-mode.ts:5725
@@ -597,7 +597,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 - [x] APP-457 (P1) The login picker lists providers with search and credential state; signed-in ones show the account source, unavailable ones `Provider unavailable in this environment`. packages/coding-agent/src/ui/overlays/pickers/oauth-selector.tsx:2, packages/coding-agent/src/ui/overlays/pickers/oauth-selector.tsx:273
 - [ ] APP-458 (P1) The login dialog shows address and copy key, a code when the provider gives one, a field for pasted codes, progress, and `Waiting for you to finish in the browser…`. packages/coding-agent/src/ui/overlays/panels/login-dialog.tsx:2, packages/coding-agent/src/ui/overlays/panels/login-dialog.tsx:38
-- [ ] APP-459 (P1) A pasted value without a usable code is asked for again with an explanation; earlier answers stay listed with secrets masked. packages/coding-agent/src/ui/overlays/panels/login-dialog.tsx:36, packages/coding-agent/src/ui/overlays/panels/login-dialog.tsx:238
+- [x] APP-459 (P1) A pasted value without a usable code is asked for again with an explanation; earlier answers stay listed with secrets masked. packages/coding-agent/src/ui/overlays/panels/login-dialog.tsx:36, packages/coding-agent/src/ui/overlays/panels/login-dialog.tsx:238
 - [x] APP-460 (P1) The thinking picker shows only the levels the model offers, with a depth mark each. packages/coding-agent/src/ui/overlays/pickers/thinking-selector.tsx:2
 - [ ] APP-461 (P1) Extension selectors show title, options with description, numbers as shortcuts, optional check boxes, a timeout countdown restarted by every key, and a search once they outgrow the view (12 rows). packages/coding-agent/src/ui/overlays/pickers/hook-selector.tsx:2, packages/coding-agent/src/ui/overlays/pickers/hook-selector.tsx:71, packages/coding-agent/src/ui/overlays/pickers/hook-selector.tsx:170
 - [ ] APP-462 (P2) Extension text prompts have a one-line form (optional secret and timeout) and a multi-line form with `@` path completion, image paste, external editor and Vim keys. packages/coding-agent/src/ui/overlays/panels/hook-dialogs.tsx:2, packages/coding-agent/src/ui/overlays/panels/hook-dialogs.tsx:349
@@ -832,7 +832,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Dialogs of extensions and questions
 
-- [ ] APP-631 (P1) One dialog at a time takes the composer's place; the next waits, and an aborted one never appears. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:213, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:2015
+- [x] APP-631 (P1) One dialog at a time takes the composer's place; the next waits, and an aborted one never appears. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:213, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:2015
 - [x] APP-632 (P1) While a question stands above the composer, sending a plain message skips it, after the notice `Sending your message skips these questions`. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:130, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:905
 - [x] APP-633 (P2) A dialog is mirrored to collab guests; the first answer wins and closes the other. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:804
 - [ ] APP-634 (P2) Before a pay-per-use or reserved account is used it asks `Coding-plan reserve reached`; No keeps the current plan. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:379
