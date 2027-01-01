@@ -1,0 +1,148 @@
+/// A child process that speaks JSON behind `Content-Length` headers: language servers and debug adapters.
+///
+/// Nothing here waits. `queue` keeps what the process has not taken yet, `pump` moves what the pipes give and take, so a
+/// process that stops reading or answering never holds its caller up.
+namespace omp.code
+
+/// The end of the process's stderr that is kept.
+priv const STDERR_TAIL: u64 = 65_536
+/// More than one `pump` reads at most, so that a flood cannot hold it.
+priv const READS_MAX: u64 = 256
+
+pub struct Link {
+    priv io: std.sys.IoChild
+    priv unread: std.bytes.Bytes
+    priv unsent: std.bytes.Bytes
+    priv stderr: std.bytes.Bytes
+    priv is_open: bool
+}
+
+/// Starts the process in a group of its own. `env` is its whole environment.
+pub fn Link.start(command: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str) -> Link needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(command)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    let lines: Vec<str> = []
+    for (k, v) in env { lines.push("$k=$v") }
+    cmd.env = .Some(lines)
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    Link { io: move io, unread: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new(), is_open: true }
+}
+
+pub fn Link.pid(l: Link) -> u32 { l.io.pid() }
+
+/// Whether the process still takes its time with something queued earlier.
+pub fn Link.is_behind(l: Link) -> bool { !l.unsent.is_empty() }
+
+pub fn Link.queue(mut l: Link, body: str) { l.unsent.push_str("Content-Length: ${body.len()}\r\n\r\n$body") }
+
+/// Writes and reads what the pipes allow right now. `false` once the process has closed its output or ended.
+pub fn Link.pump(mut l: Link) -> bool {
+    l.push_out()
+    // Asked before reading, so that the last words of an ended process are read.
+    let has_ended = match (try l.io.try_wait()) { .Ok(.None) => false, _ => true }
+    for _ in 0..READS_MAX {
+        match (try l.io.read_stdout_within(mut l.unread, 0)) {
+            .Ok(n) => if n == 0 { l.is_open = false; break },
+            .Err(e) => { if !(e.kind is .TimedOut) { l.is_open = false }; break },
+        }
+    }
+    l.keep_stderr()
+    if has_ended { l.is_open = false }
+    l.is_open
+}
+
+priv fn Link.push_out(mut l: Link) {
+    let sent: u64 = 0
+    while sent < l.unsent.len() {
+        // A process that no longer reads is about to end, and only reading tells.
+        let .Ok(n) = try l.io.write_some(l.unsent.view_of()[sent..l.unsent.len()]) else { break }
+        sent += n
+    }
+    if sent > 0 { l.unsent = rest_of(l.unsent, sent) }
+}
+
+priv fn Link.keep_stderr(mut l: Link) {
+    for _ in 0..64 { if ((try l.io.read_stderr_within(mut l.stderr, 0)).ok() ?? 0) == 0 { break } }
+    if l.stderr.len() > STDERR_TAIL { l.stderr = rest_of(l.stderr, l.stderr.len() - STDERR_TAIL) }
+}
+
+priv fn rest_of(b: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(b.view_of()[from..b.len()])
+    rest
+}
+
+pub fn Link.stderr_text(l: Link) -> str { l.stderr.clone().into_str_lossy() }
+
+/// The complete messages that have arrived.
+pub fn Link.messages(mut l: Link) -> Vec<str> {
+    let out: Vec<str> = []
+    let used = split_messages(l.unread.view_of(), mut out)
+    if used > 0 { l.unread = rest_of(l.unread, used) }
+    out
+}
+
+/// How the process ended, once it has.
+pub fn Link.exit_code(mut l: Link, wait_ms: u64) -> Option<i64> {
+    match (try l.io.wait_within(wait_ms * 1_000_000)) {
+        .Ok(.Some(.Code(n))) => .Some(n.to_i64()),
+        .Ok(.Some(.Signal(n))) => .Some(128 + n.to_i64()),
+        _ => .None,
+    }
+}
+
+/// Ends the process and everything in its group.
+pub fn Link.stop(move l: Link) needs { std.sys.Process } {
+    let Link { io, .. } = move l
+    std.sys.IoChild.abort(move io)
+}
+
+/// Takes the complete messages out of `data` and answers how many bytes they were. A header block without a length is junk that
+/// something else printed; reading goes on behind it.
+priv fn split_messages(data: [u8], mut out: Vec<str>) -> u64 {
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find(data, at, data.len(), "\r\n\r\n")
+        if end >= data.len() { return at }
+        let length = content_length(std.text.from_utf8_lossy(data[at..end]))
+        let .Some(n) = length else { at = end + 4; continue }
+        if data.len() - (end + 4) < n { return at }
+        out.push(std.text.from_utf8_lossy(data[end + 4..end + 4 + n]))
+        at = end + 4 + n
+    }
+}
+
+priv fn content_length(header: str) -> Option<u64> {
+    for line in header.lines() {
+        let low = std.text.ascii_lower_str(line)
+        let .Ok(at) = try low.find("content-length:") else { continue }
+        return (try std.num.parse_u64(low[at + 15..low.len()].trim())).ok()
+    }
+    .None
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+test "messages are cut out of a stream with junk and a half message" {
+    let out: Vec<str> = []
+    let data = std.bytes.of_str("hello\r\n\r\nContent-Type: x\r\ncontent-length: 2\r\n\r\n{}Content-Length: 4\r\n\r\nnull\r\n\r\nContent-Length: 9\r\n\r\n{\"a\"")
+    let used = split_messages(data, mut out)
+    assert out == ["{}", "null"]
+    assert std.text.from_utf8_lossy(data[used..data.len()]).contains("Content-Length: 9")
+}
+
+test "a process echoes messages, and its end and last words are known" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let l = Link.start("/bin/sh", ["-c", "head -c 26; echo bye >&2; exit 3"], [("PATH", "/usr/bin:/bin")], "/")?
+        l.queue("{\"a\"}")
+        let seen: Vec<str> = []
+        let until = now_ms() + 10_000
+        while l.pump() && now_ms() < until { for m in l.messages() { seen.push(m.clone()) } }
+        for m in l.messages() { seen.push(m.clone()) }
+        let code = l.exit_code(5_000)
+        let words = l.stderr_text()
+        Link.stop(move l)
+        assert seen == ["{\"a\"}"] && code == .Some(3) && words == "bye\n"
+    }
+}
