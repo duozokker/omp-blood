@@ -1,0 +1,376 @@
+/// A session moves to another machine: `omp session pack`, `unpack` and `moved`.
+///
+/// The archive is a plain tar with `manifest.json`, `session.jsonl` byte for byte, `artifacts/<path>` and `blobs/<sha256>`.
+/// Moves are noted in the conversation, so the model knows; a copy that says it moved away is stale and is forked when
+/// somebody resumes it.
+namespace omp.session
+
+pub const ARCHIVE_VERSION: u64 = 1
+priv const TRANSFER: str = "session-transfer"
+priv const ARCHIVE_MAX: u64 = 2147483648
+
+pub struct TransferError { pub message: str }
+
+pub struct Packed {
+    pub path: str
+    pub id: str
+    /// Hashes the transcripts name but this machine no longer has; the archive lacks them.
+    pub missing: Vec<str> = []
+}
+
+/// `replaced`: the local copies were older states of the same conversation. `forked`: one of them went on by itself, so
+/// what came became a session of its own.
+@derive(Show, Eq, Copy)
+pub enum Arrival { Created, Replaced, Forked }
+
+pub struct Unpacked {
+    pub path: str
+    pub id: str
+    pub arrival: Arrival
+}
+
+// ─── notes in the conversation ───
+
+/// Kind and other fields of a transfer note.
+priv fn transfer_of(e: omp.core.Entry) -> std.json.Value {
+    if e.kind != "custom_message" || omp.core.text_at(e.body, "customType") != .Some(TRANSFER) { return .Null }
+    let d = omp.core.at(e.body, "details") ?? .Null
+    let needed: Vec<str> = match omp.core.text_or(d, "kind", "") { "arrived" => ["fromCwd", "cwd"], "departed" => ["to"], "forked" => ["source", "to"], _ => return .Null }
+    for k in needed { if omp.core.text_at(d, k) is .None { return .Null } }
+    d
+}
+
+priv fn Log.note_transfer(mut l: Log, text: str, details: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    l.force()
+    let _ = l.append("custom_message", [("customType", .Str(TRANSFER)), ("content", .Str(text.clone())), ("display", .Bool(true)), ("details", details.clone())])
+}
+
+priv fn arrived_text(from: str, cwd: str) -> str {
+    "This session was moved here from another machine. It ran in `$from` there; its working directory is now `$cwd`. Paths from earlier turns under `$from` now live under `$cwd`. Running processes, shell state, and files outside the working directory did not move with it."
+}
+
+/// Where the session went, when its last note says that it left.
+pub fn Log.moved_to(l: Log) -> Option<str> {
+    let i = l.entries.len()
+    while i > 0 {
+        i -= 1
+        let d = transfer_of(l.entries[i])
+        if d is .Null { continue }
+        return if omp.core.text_at(d, "kind") == .Some("departed") { omp.core.text_at(d, "to") } else { .None }
+    }
+    .None
+}
+
+/// `omp session moved <file> --to <label>`: notes that the session goes on elsewhere.
+pub fn mark_moved(file: str, label: str, agent: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TransferError } {
+    let to = label.trim().clone()
+    if to.is_empty() { fail TransferError { message: "The move label must not be empty." } }
+    let _ = session_id_of(file)?
+    let l = opened(file, agent)?
+    l.note_transfer("This session was moved to $to and continues there. This copy stops here.", object([("kind", .Str("departed")), ("to", .Str(to))]))
+    if !l.failure.is_empty() { fail TransferError { message: l.failure.clone() } }
+}
+
+priv fn opened(file: str, agent: str) -> Log needs { std.sys.Fs, std.sys.Random } fails { TransferError } {
+    match (try open(file, "/", agent)) { .Ok(l) => l, .Err(e) => fail TransferError { message: e.message() } }
+}
+
+/// Call it after opening a session: one that moved away goes on as a fork in `dir`, its file untouched.
+pub fn stay_or_fork(l: Log, dir: str, agent: str) -> Log needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TransferError } {
+    let .Some(to) = l.moved_to() else { return l.clone() }
+    if l.file.is_empty() { return l.clone() }
+    let source = l.file.clone()
+    let made = match (try fork_from(source, l.cwd, dir, agent, "transfer")) { .Ok(f) => f, .Err(e) => fail TransferError { message: e.message() } }
+    made.note_transfer(
+        "This session had moved to $to when it was resumed here, so it continues as a fork of the stale local copy `$source`. Work done on $to after the move is not part of this conversation.",
+        object([("kind", .Str("forked")), ("source", .Str(source)), ("to", .Str(to))])
+    )
+    made
+}
+
+// ─── packing ───
+
+/// The id in the header of a session file.
+priv fn session_id_of(file: str) -> str needs { std.sys.Fs } fails { TransferError } {
+    match (try std.sys.Fs.stat(file)) {
+        .Err(_) => fail TransferError { message: "Session file not found: $file" },
+        .Ok(st) => if !(st.kind is .File) { fail TransferError { message: "Session file is not a file: $file" } },
+    }
+    match omp.core.text_at(read_header(file), "id") { .Some(id) => id, .None => fail TransferError { message: "Not an omp session file (no session header): $file" } }
+}
+
+priv fn add_hashes(text: str, mut into: Vec<str>) {
+    let from: u64 = 0
+    while (try text.find_from(BLOB_PREFIX, from)) is .Ok(at) {
+        from = at + BLOB_PREFIX.len()
+        if from + 64 > text.len() || !text.is_char_boundary(from + 64) { continue }
+        if blob_hash(text[at..from + 64]) is .Some(h) { if !into.contains(h) { into.push(h.clone()) } }
+    }
+}
+
+/// Every file below `dir` by its path from there, sorted; links are left out.
+priv fn files_below(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    entries.sort_by({ a, b => a.name.cmp(b.name) })
+    for e in entries {
+        if e.kind is .Dir { files_below(std.path.join(dir, e.name), "$prefix${e.name}/", mut out) }
+        if e.kind is .File { out.push("$prefix${e.name}") }
+    }
+}
+
+priv fn tar_of(members: Vec<(str, Vec<u8>)>, at: i64) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    for i in 0..members.len() {
+        let h = tar.Header.file(members[i].0, members[i].1.len())
+        h.mtime = at
+        w.write_entry(h, members[i].1.view_of(), mut out)?
+    }
+    w.finish(mut out)?
+    out
+}
+
+/// Packs a session file with its artifacts and the blobs it names into the tar `target`.
+pub fn pack(file: str, target: str, agent: str) -> Packed needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TransferError, std.sys.IoError } {
+    let id = session_id_of(file)?
+    if is_dir(target) { fail TransferError { message: "Output path is a directory: $target" } }
+    let journal = std.sys.Fs.read(file)?
+    let manifest = object([("version", std.json.Value.from_u64(ARCHIVE_VERSION)), ("id", .Str(id.clone())), ("cwd", .Str(omp.core.text_or(read_header(file), "cwd", ""))), ("omp", .Str(omp.core.VERSION))])
+    let members: Vec<(str, Vec<u8>)> = [("manifest.json", std.bytes.of_str("${std.json.encode_pretty(manifest)}\n")), ("session.jsonl", journal.clone())]
+    let hashes: Vec<str> = []
+    add_hashes(std.text.from_utf8_lossy(journal.view_of()), mut hashes)
+    let dir = artifacts_dir(std.sys.Fs.resolve(file) ?? file.clone())
+    let names: Vec<str> = []
+    if !dir.is_empty() { files_below(dir, "", mut names) }
+    for name in names {
+        let bytes = std.sys.Fs.read(std.path.join(dir, name))?
+        if name.ends_with(".jsonl") { add_hashes(std.text.from_utf8_lossy(bytes.view_of()), mut hashes) }
+        members.push(("artifacts/$name", bytes))
+    }
+    let out = Packed { path: target.clone(), id }
+    hashes.sort()
+    for h in hashes {
+        match get_blob(std.path.join(agent, "blobs"), h) { .Some(bytes) => members.push(("blobs/$h", bytes)), .None => out.missing.push(h.clone()) }
+    }
+    let bytes = match (try tar_of(members, now_ms() / 1000)) { .Ok(b) => b, .Err(e) => fail TransferError { message: "Cannot pack $file: $e" } }
+    write_private_bytes(target, bytes.view_of())?
+    out
+}
+
+// ─── unpacking ───
+
+struct Contents {
+    journal: Vec<u8> = []
+    header: std.json.Value = .Null
+    entries: Vec<omp.core.Entry> = []
+    cwd: str = ""
+    artifacts: Vec<(str, Vec<u8>)> = []
+    blobs: Vec<(str, Vec<u8>)> = []
+}
+
+priv fn bad(archive: str, why: str) -> TransferError { TransferError { message: "Bad session archive $archive: $why" } }
+
+priv fn members_of(bytes: Vec<u8>) -> Vec<(str, Vec<u8>)> fails { tar.Error } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let r = tar.Reader.new()
+    r.push(bytes.view_of())
+    r.finish()
+    let name = ""
+    let body: Vec<u8> = []
+    let is_file = false
+    loop {
+        match r.next()? {
+            .Entry { header } => {
+                name = header.path.clone()
+                is_file = header.kind is .Regular
+                body = []
+            },
+            .Data { at, len } => body.push_bytes(r.buffer()[at..at + len]),
+            .EntryEnd => { if is_file { out.push((name.clone(), body.clone())) } },
+            .End | .NeedMore => return out,
+        }
+    }
+}
+
+priv fn is_safe_path(path: str) -> bool {
+    !path.contains("\\") && path.split("/").filter({ part => part.is_empty() || part == "." || part == ".." }).is_empty()
+}
+
+/// Id and folder of `manifest.json`.
+priv fn read_manifest(bytes: Vec<u8>, archive: str) -> (str, str) fails { TransferError } {
+    let .Ok(v) = try std.json.Value.parse(std.text.from_utf8_lossy(bytes.view_of())) else { fail bad(archive, "manifest.json is not valid JSON.") }
+    if !(v is .Object { .. }) { fail bad(archive, "manifest.json is not an object.") }
+    let .Some(version) = number_at(v, "version") else { fail bad(archive, "manifest.json has no version.") }
+    if version != ARCHIVE_VERSION.to_f64() {
+        let hint = if version > ARCHIVE_VERSION.to_f64() { " Update omp on this machine." } else { "" }
+        fail TransferError { message: "Unsupported session archive version ${js_number(version).encode()} in $archive: omp ${omp.core.VERSION} reads version $ARCHIVE_VERSION.$hint" }
+    }
+    let (.Some(id), .Some(cwd), .Some(_)) = (omp.core.text_at(v, "id"), omp.core.text_at(v, "cwd"), omp.core.text_at(v, "omp")) else {
+        fail bad(archive, "manifest.json needs string id, cwd, and omp.")
+    }
+    (id, cwd)
+}
+
+priv fn is_archive_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for c in id.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false } }
+    true
+}
+
+/// Reads and checks the whole archive before anything is written.
+priv fn read_archive(archive: str) -> Contents needs { std.sys.Fs, std.sys.Random } fails { TransferError, std.sys.IoError } {
+    match (try std.sys.Fs.stat(archive)) {
+        .Err(_) => fail TransferError { message: "Archive not found: $archive" },
+        .Ok(st) => {
+            if !(st.kind is .File) { fail TransferError { message: "Archive is not a file: $archive" } }
+            if st.len > ARCHIVE_MAX { fail bad(archive, "it is larger than 2 GiB.") }
+        },
+    }
+    let members = match (try members_of(std.sys.Fs.read(archive)?)) { .Ok(m) => m, .Err(e) => fail bad(archive, "$e") }
+    let c = Contents {}
+    let manifest: Option<Vec<u8>> = .None
+    let has_journal = false
+    for (name, bytes) in members {
+        if name == "manifest.json" {
+            manifest = .Some(bytes.clone())
+        } else if name == "session.jsonl" {
+            c.journal = bytes.clone()
+            has_journal = true
+        } else if name.starts_with("artifacts/") && is_safe_path(name) {
+            c.artifacts.push((name[10..name.len()].clone(), bytes.clone()))
+        } else if name.starts_with("blobs/") && blob_hash("$BLOB_PREFIX${name[6..name.len()]}") is .Some(_) {
+            c.blobs.push((name[6..name.len()].clone(), bytes.clone()))
+        } else {
+            fail bad(archive, "unexpected member \"$name\".")
+        }
+    }
+    let .Some(m) = manifest else { fail bad(archive, "no manifest.json.") }
+    let (id, cwd) = read_manifest(m, archive)?
+    if !has_journal { fail bad(archive, "no session.jsonl.") }
+    let loaded = parse_file(c.journal.clone())
+    let own = omp.core.text_or(loaded.header, "id", "")
+    if loaded.header is .Null { fail bad(archive, "session.jsonl has no session header.") }
+    if own != id { fail bad(archive, "manifest id $id does not match session id $own.") }
+    if !is_archive_id(own) { fail bad(archive, "invalid session id.") }
+    for (hash, bytes) in c.blobs {
+        let actual = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+        if actual != hash { fail bad(archive, "blob $hash fails its sha256 check (content hashes to $actual). Nothing was unpacked.") }
+    }
+    c.header = loaded.header
+    c.entries = loaded.entries
+    c.cwd = some_unless_empty(omp.core.text_or(c.header, "cwd", "")) ?? cwd
+    c
+}
+
+/// Whether `local` is an earlier state of `incoming`. Notes that it departed came after it was packed.
+priv fn is_earlier(local: Vec<omp.core.Entry>, incoming: Vec<omp.core.Entry>) -> bool {
+    let next: u64 = 0
+    for e in local {
+        if next < incoming.len() && incoming[next].id == e.id {
+            next += 1
+        } else if omp.core.text_at(transfer_of(e), "kind") != .Some("departed") {
+            return false
+        }
+    }
+    true
+}
+
+/// The files of session `id` in every project and in `dir`, each once however many names lead to it.
+priv fn local_copies(id: str, dir: str, agent: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = all_files(sessions_root(agent))
+    all.append_move(session_files(dir))
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for f in all {
+        if !f.ends_with("_$id.jsonl") || !seen.insert(std.sys.Fs.resolve(f) ?? f.clone()) { continue }
+        if omp.core.text_at(read_header(f), "id") == .Some(id.clone()) { out.push(f.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Puts files and their artifacts out of the way: what they were called and are called now. All or none.
+priv fn set_aside(files: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let moved: Vec<(str, str)> = []
+    for f in files {
+        let suffix = ".unpack-${entry_id({ _ => false })}.bak"
+        for path in [f.clone(), artifacts_dir(f)] {
+            if path != f && !is_dir(path) { continue }
+            if (try std.sys.Fs.rename(path, "$path$suffix")) is .Err(e) {
+                put_back(moved)
+                fail e
+            }
+            moved.push((path.clone(), "$path$suffix"))
+        }
+    }
+    moved
+}
+
+priv fn put_back(moved: Vec<(str, str)>) needs { std.sys.Fs } {
+    let i = moved.len()
+    while i > 0 {
+        i -= 1
+        std.sys.Fs.rename(moved[i].1, moved[i].0) ?? ()
+    }
+}
+
+/// Writes journal and artifacts as `file`.
+priv fn lay_down(c: Contents, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_private_bytes(file, c.journal.view_of())?
+    for (name, bytes) in c.artifacts {
+        let path = std.path.join(artifacts_dir(file), name)
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        write_private_bytes(path, bytes.view_of())?
+    }
+}
+
+priv fn remove_session(file: str) needs { std.sys.Fs } { delete_file(file) ?? () }
+
+/// Unpacks an archive so that its session goes on in the existing folder `cwd`, its file in `dir`.
+pub fn unpack(archive: str, cwd: str, dir: str, agent: str) -> Unpacked needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { TransferError, std.sys.IoError } {
+    match (try std.sys.Fs.stat(cwd)) {
+        .Err(_) => fail TransferError { message: "Directory not found: $cwd" },
+        .Ok(st) => if !(st.kind is .Dir) { fail TransferError { message: "Not a directory: $cwd" } },
+    }
+    let c = read_archive(archive)?
+    let id = omp.core.text_or(c.header, "id", "")
+    for (_, bytes) in c.blobs { let _ = put_blob(std.path.join(agent, "blobs"), bytes, "")? }
+    let copies = local_copies(id, dir, agent)
+    let diverged = false
+    for f in copies { if !is_earlier(read_file(f)?.entries, c.entries) { diverged = true } }
+    let name = "${file_stamp(omp.core.text_or(c.header, "timestamp", ""))}_$id.jsonl"
+    let note = object([("kind", .Str("arrived")), ("fromCwd", .Str(c.cwd.clone())), ("cwd", .Str(cwd.clone()))])
+    if diverged {
+        let staging = std.path.join(temp_root(), "omp-session-unpack-${entry_id({ _ => false })}")
+        std.sys.Fs.create_dir_mode(staging, 0o700)?
+        defer std.sys.Fs.remove_tree(staging) ?? ()
+        lay_down(c, std.path.join(staging, name))?
+        let l = match (try fork_from(std.path.join(staging, name), cwd, dir, agent, "transfer")) { .Ok(f) => f, .Err(e) => fail TransferError { message: e.message() } }
+        l.note_transfer(arrived_text(c.cwd, cwd), note)
+        if !l.failure.is_empty() {
+            remove_session(l.file)
+            fail TransferError { message: l.failure.clone() }
+        }
+        return Unpacked { path: l.file.clone(), id: l.id(), arrival: .Forked }
+    }
+    let aside = set_aside(copies)?
+    let file = std.path.join(dir, name)
+    if (try place_copy(c, file, cwd, agent, note)) is .Err(e) {
+        remove_session(file)
+        put_back(aside)
+        fail e
+    }
+    for (_, old) in aside { std.sys.Fs.remove_tree(old) ?? () }
+    Unpacked { path: file, id, arrival: if copies.is_empty() { .Created } else { .Replaced } }
+}
+
+priv fn place_copy(c: Contents, file: str, cwd: str, agent: str, note: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TransferError } {
+    if (try std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")) is .Err(e) { fail TransferError { message: "$e" } }
+    if (try lay_down(c, file)) is .Err(e) { fail TransferError { message: "$e" } }
+    let l = opened(file, agent)?
+    l.cwd = cwd.clone()
+    l.header = with_field(l.header, "cwd", .Str(cwd.clone()))
+    l.changed()
+    l.note_transfer(arrived_text(c.cwd, cwd), note)
+    if !l.failure.is_empty() { fail TransferError { message: l.failure.clone() } }
+}
