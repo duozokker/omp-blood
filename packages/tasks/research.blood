@@ -1,0 +1,295 @@
+/// Autoresearch: the loop that changes code, measures it with `./autoresearch.sh`, and keeps what helps.
+///
+/// - `research_command(words, ctx)` is `/autoresearch`.
+/// - `research_prompt(base, ctx)` is the system prompt of a turn while the mode is on.
+/// - `research_resume(ctx)` is what goes on with the loop after a turn that ended with nobody waiting.
+namespace omp.tasks
+
+pub const RESEARCH_TOOLS: [str; 4] = ["init_experiment", "run_experiment", "log_experiment", "update_notes"]
+
+priv const RESEARCH_BRANCHES: str = "autoresearch/"
+
+/// What `/autoresearch` tells the user, and the message it sends in their name; empty for none.
+pub struct ResearchAnswer { pub notices: Vec<(omp.core.Level, str)> = [], pub prompt: str = "" }
+
+priv fn on_research_branch(branch: Option<str>) -> bool { (branch ?? "").starts_with(RESEARCH_BRANCHES) }
+
+priv fn branch_here(cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } { omp.git.find(cwd)?.branch() }
+
+/// The last word on the mode in this session: whether it is on and with which goal.
+priv fn research_switch() -> (bool, Option<str>) needs { omp.core.Session } {
+    let on = false
+    let goal: Option<str> = .None
+    for e in omp.core.Session.branch() {
+        if e.kind != "custom" || omp.core.text_or(e.body, "customType", "") != "autoresearch-control" { continue }
+        let data = omp.core.at(e.body, "data") ?? .Null
+        let mode = omp.core.text_or(data, "mode", "")
+        if mode != "on" && mode != "off" && mode != "clear" { continue }
+        on = mode == "on"
+        let said = omp.core.text_or(data, "goal", "")
+        if mode == "clear" { goal = .None } else if !said.trim().is_empty() { goal = .Some(said) }
+    }
+    (on, goal)
+}
+
+priv fn switch_research(mode: str, goal: Option<str>) needs { Crew, omp.core.Session } {
+    let data: Vec<(str, std.json.Value)> = [("mode", .Str(mode.clone()))]
+    if goal is .Some(g) && !g.is_empty() { data.push(("goal", .Str(g.clone()))) }
+    let _ = omp.core.Session.append("custom", [("customType", .Str("autoresearch-control")), ("data", json_of(data))])
+    at_table { mut t =>
+        t.research_armed = false
+        t.research_resumed = 0
+    }
+}
+
+/// Whether the mode is on. Subagents have no part in it.
+pub fn researching(ctx: omp.core.ToolContext) -> bool needs { omp.core.Session } { ctx.depth == 0 && research_switch().0 }
+
+/// The goal the loop works for: that of the study, else the one the mode was switched on with.
+priv fn research_goal(study: Option<Study>, said: Option<str>) -> Option<str> { match study { .Some(s) => s.goal.clone(), .None => said.clone() } }
+
+pub fn research_command(words: str, ctx: omp.core.ToolContext) -> ResearchAnswer
+    needs { Crew, omp.core.Session, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+{
+    match (try research_command_here(words.trim(), ctx)) {
+        .Ok(a) => a,
+        .Err(e) => ResearchAnswer { notices: [(.Error, std.text.show(e))] },
+    }
+}
+
+priv fn research_command_here(words: str, ctx: omp.core.ToolContext) -> ResearchAnswer
+    needs { Crew, omp.core.Session, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error }
+{
+    let b = bench_of(ctx.cwd)
+    let said = research_switch().1
+    if words == "off" || (words.is_empty() && researching(ctx)) {
+        switch_research("off", research_goal(study_on(b, branch_here(ctx.cwd))?, said))
+        return ResearchAnswer { notices: [(.Info, "Autoresearch mode disabled")] }
+    }
+    if words == "clear" || words.starts_with("clear ") { return clear_research(b, words, ctx)? }
+    let goal: Option<str> = if words.is_empty() { .None } else { .Some(words.clone()) }
+    let study = study_on(b, branch_here(ctx.cwd))?
+    let (branch, created, notice) = match research_branch(ctx.cwd, if goal is .Some(_) { goal.clone() } else { research_goal(study, said) }) {
+        .Ok(found) => found,
+        .Err(why) => return ResearchAnswer { notices: [(.Error, why)] },
+    }
+    let out = ResearchAnswer {}
+    if !notice.is_empty() { out.notices.push((.Warning, notice)) }
+    if study_on(b, branch)? is .Some(old) {
+        let s = old.clone()
+        if goal is .Some(_) { s.goal = goal }
+        let _ = save_study(b, s)?
+        switch_research("on", s.goal)
+        let line = match branch {
+            .Some(name) if created => "Created and checked out dedicated git branch `$name` before resuming.",
+            .Some(name) => "Using dedicated git branch `$name`.",
+            .None => "Continuing on the current branch — no autoresearch branch was created.",
+        }
+        out.prompt = research_words("command-resume.md", [("branch_status_line", .Str(line)), ("has_resume_context", .Bool(!words.is_empty())), ("resume_context", .Str(words.clone()))])
+        return out
+    }
+    switch_research("on", goal)
+    if goal is .Some(g) { out.prompt = g.clone() } else { out.notices.push((.Info, "Autoresearch enabled—describe what to optimize in your next message.")) }
+    out
+}
+
+priv fn research_words(name: str, vars: Vec<(str, std.json.Value)>) -> str { omp.util.render(research_text(name), json_of(vars)) ?? "" }
+
+/// Makes sure the folder is on a branch of ours: the branch, whether it is new, and a warning. Without git there is none.
+priv fn research_branch(cwd: str, goal: Option<str>) -> Result<(Option<str>, bool, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if omp.git.is_pure_jj(cwd) {
+        return .Err("Autoresearch needs a Git checkout for branch isolation and baseline commits, but this workspace is pure Jujutsu (`.jj/` without a colocated `.git/`). Run `jj git init --colocate` to add a Git checkout before starting autoresearch.")
+    }
+    let .Some(r) = omp.git.find(cwd) else {
+        return .Ok((.None, false, "Not in a git repository — autoresearch will run without branch isolation, baseline reset, or auto-commits."))
+    }
+    let here = r.branch()
+    if on_research_branch(here) { return .Ok((here, false, "")) }
+    let dirty = match (try r.status(.All, [], true)) { .Ok(raw) => changed_files(raw, r.prefix_of(cwd) ?? "", true), .Err(e) => return .Err("Unable to inspect git status before starting autoresearch: ${e.message()}") }
+    if !dirty.is_empty() {
+        let shown: Vec<str> = []
+        for d in dirty { if shown.len() < 5 { shown.push(d.path.clone()) } }
+        let more = if dirty.len() > 5 { " (+${dirty.len() - 5} more)" } else { "" }
+        return .Err("Worktree is dirty (${std.text.join(shown, ", ")}$more). Commit or stash these changes before starting autoresearch — a fresh autoresearch/* branch needs a clean baseline.")
+    }
+    let slug = omp.util.slugify(goal ?? "", .Some(48))
+    let base = "$RESEARCH_BRANCHES${if slug.is_empty() { "session" } else { slug }}-${day_stamp()}"
+    let name = base.clone()
+    let n: u64 = 2
+    while r.has_ref("refs/heads/$name") ?? false {
+        name = "$base-$n"
+        n += 1
+    }
+    match (try r.checkout_new(name)) { .Ok(_) => .Ok((.Some(name), true, "")), .Err(e) => .Err("Failed to create autoresearch branch $name: ${e.message()}") }
+}
+
+/// `20270131`, where the user is.
+priv fn day_stamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    now.ns += (std.sys.Clock.zone_offset(now) ?? 0) * 1_000_000_000
+    let text = std.time.format_rfc3339(now)
+    "${text[0..4]}${text[5..7]}${text[8..10]}"
+}
+
+/// A file git calls changed, seen from the folder of the work.
+priv struct ChangedFile { path: str, untracked: bool }
+
+/// The entries of `git status --porcelain -z`, a moved file with both its names. Files outside the folder are left out, or
+/// with `outside` named from the root.
+priv fn changed_files(raw: str, prefix: str, outside: bool = false) -> Vec<ChangedFile> {
+    let out: Vec<ChangedFile> = []
+    let second = false
+    for entry in raw.split("\0") {
+        let (path, untracked) = if second { (entry.clone(), false) } else {
+            if entry.len() < 4 { continue }
+            (entry[3..entry.len()].clone(), entry.starts_with("??"))
+        }
+        second = !second && !untracked && (entry.starts_with("R") || entry.starts_with("C") || entry.starts_with(" R") || entry.starts_with(" C"))
+        let inside = path.starts_with(prefix)
+        if !inside && !outside { continue }
+        let name = plain_path(if inside { path[prefix.len()..path.len()].clone() } else { path })
+        if !out.any({ c => c.path == name }) { out.push(ChangedFile { path: name, untracked }) }
+    }
+    out
+}
+
+/// A path as a person may write it, without `./` in front and `/` behind; `.` for the folder itself.
+priv fn plain_path(path: str) -> str {
+    let p = path.trim().replace("\\", "/")
+    while p.starts_with("./") { p = p[std.text.skip_bytes(p, 2, { b => b == '/' })..p.len()].clone() }
+    p = p[0..std.text.rskip_bytes(p, p.len(), { b => b == '/' })].clone()
+    if p.is_empty() { "." } else { p }
+}
+
+/// Every uncommitted file of the folder; nothing where git cannot tell.
+priv fn changes_here(cwd: str) -> Vec<ChangedFile> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(r) = omp.git.find(cwd) else { return [] }
+    changed_files(r.status(.All, [], true) ?? "", r.prefix_of(cwd) ?? "")
+}
+
+/// Takes the whole worktree to a commit and deletes what git does not know. Only on a branch of ours, unless the user said so.
+priv fn reset_research(r: omp.git.Repo, target: str, forced: bool) needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    if !forced && !on_research_branch(r.branch()) { fail omp.git.Trouble { kind: .Refused, err: "refused to reset ${r.root}: it is not on an autoresearch/* branch" } }
+    r.reset(.Hard, target)?
+    r.clean(omp.git.Clean {})?
+}
+
+/// What earlier versions left in the folder, and the benchmark.
+priv const RESEARCH_LEFTOVERS: [str; 8] = [
+    "autoresearch.md", "autoresearch.sh", "autoresearch.checks.sh", "autoresearch.program.md", "autoresearch.ideas.md", "autoresearch.jsonl"
+    "autoresearch.config.json", ".autoresearch"
+]
+
+priv fn clear_research(b: Bench, words: str, ctx: omp.core.ToolContext) -> ResearchAnswer
+    needs { Crew, omp.core.Session, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error }
+{
+    let out = ResearchAnswer {}
+    let study = newest_study(b)?
+    let here = branch_here(ctx.cwd)
+    let forced = words.contains("--reset-tree")
+    if !words.contains("--keep-tree") && (forced || on_research_branch(here)) {
+        // The baseline of a study on another branch is not this branch's.
+        let base: Option<str> = match study { .Some(s) if forced || s.branch == here => s.baseline, _ => .None }
+        match base {
+            .Some(commit) => {
+                let done = try {
+                    reset_research(omp.git.require(ctx.cwd)?, commit, forced)?
+                    (omp.core.Level.Info, "Reset worktree to baseline ${omp.core.clip(commit, 12)}.")
+                } catch { e => (omp.core.Level.Error, "Failed to reset worktree to baseline: ${e.message()}") }
+                out.notices.push(done)
+            },
+            .None => out.notices.push((.Warning, "No baseline commit recorded — skipped worktree reset.")),
+        }
+    }
+    for name in RESEARCH_LEFTOVERS { std.sys.Fs.remove_tree(std.path.join(ctx.cwd, name)) ?? () }
+    if study is .Some(s) { close_study(b, s.id)? }
+    switch_research("clear", .None)
+    out.notices.push((.Info, "Autoresearch session cleared."))
+    out
+}
+
+/// The run that ended and waits to be logged.
+priv fn waiting_trial(b: Bench, study: i64) -> Option<Trial> needs { std.sys.Fs, std.sys.Clock } {
+    let t = (pending_trial(b, study) ?? .None)?
+    if t.completed_ms is .Some(_) { .Some(t) } else { .None }
+}
+
+/// The message that keeps the loop going after a turn, when nothing else waits. Each step of the loop earns one.
+pub fn research_resume(ctx: omp.core.ToolContext) -> Option<omp.core.Message> needs { Crew, omp.core.Session, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !researching(ctx) { return .None }
+    let b = bench_of(ctx.cwd)
+    let waiting: Option<Trial> = match study_on(b, branch_here(ctx.cwd)) ?? .None { .Some(s) => waiting_trial(b, s.id), .None => .None }
+    let id = if waiting is .Some(t) { t.id } else { 0 }
+    let goes = at_table { mut t =>
+        let yes = t.research_armed || (id != 0 && t.research_resumed != id)
+        if yes {
+            t.research_armed = false
+            t.research_resumed = id
+        }
+        yes
+    }
+    if !goes { return .None }
+    .Some(note("autoresearch-resume", research_words("resume-message.md", [("has_pending_run", .Bool(id != 0))]), .None, now_ms()))
+}
+
+/// The system prompt of this turn around `base`; `.None` while the mode is off.
+pub fn research_prompt(base: str, ctx: omp.core.ToolContext) -> Option<str> needs { omp.core.Session, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !researching(ctx) { return .None }
+    let said = research_switch().1
+    let b = bench_of(ctx.cwd)
+    let here = branch_here(ctx.cwd)
+    let vars: Vec<(str, std.json.Value)> = [("base_system_prompt", .Str(base.clone())), ("working_dir", .Str(ctx.cwd.clone()))]
+    let .Some(s) = study_on(b, here) ?? .None else {
+        let warning = if on_research_branch(here) { "" } else {
+            "Heads up: you are not on a dedicated `autoresearch/*` branch. `log_experiment discard` will only revert run-modified files, not reset to baseline — so harness files written before `init_experiment` may not survive a discard. Clean the worktree and re-run `/autoresearch` if you want full revert safety."
+        }
+        vars.push(("goal", .Str(said ?? "")))
+        vars.push(("branch", .Str(here ?? "")))
+        vars.push(("baseline_warning", .Str(warning)))
+        return .Some(research_words("prompt-setup.md", vars))
+    }
+    let f = Findings { study: s.clone(), runs: logged_trials(b, s.id) ?? [] }
+    let goal = s.goal ?? s.name
+    vars.push(("goal", .Str(goal.clone())))
+    vars.push(("metric_name", .Str(s.metric.clone())))
+    vars.push(("branch", .Str((here ?? "").clone())))
+    vars.push(("baseline_commit", .Str(omp.core.clip(s.baseline ?? "", 12))))
+    vars.push(("notes", .Str(s.notes.clone())))
+    vars.push(("current_segment", std.json.Value.from_i64(s.segment + 1)))
+    let present = f.present()
+    vars.push(("current_segment_run_count", std.json.Value.from_u64(present.len())))
+    if f.baseline() is .Some(t) { vars.push(("baseline_metric_display", .Str(metric_text(t.value, s.unit)))) }
+    if f.best() is .Some(t) {
+        vars.push(("best_metric_display", .Str(metric_text(t.value, s.unit))))
+        vars.push(("best_run_number", std.json.Value.from_i64(t.id)))
+    }
+    vars.push(("recent_results", omp.core.list(last_three(present).map({ t => recent_json(t, s.unit) }))))
+    let loose = present.filter({ t => t.status == "keep" && !t.flagged && !t.deviations.is_empty() && t.justification is .None })
+    vars.push(("unjustified_runs", omp.core.list(last_three(loose).map({ t =>
+        json_of([("run_number", std.json.Value.from_i64(t.id)), ("paths", .Str(std.text.join(t.deviations, ", ")))])
+    }))))
+    if waiting_trial(b, s.id) is .Some(t) {
+        vars.push(("pending_run_number", std.json.Value.from_i64(t.id)))
+        vars.push(("pending_run_command", .Str(BENCHMARK)))
+        vars.push(("pending_run_passed", .Bool(t.code == .Some(0) && !t.timed_out)))
+        if t.parsed is .Some(v) { vars.push(("pending_run_metric_display", .Str(metric_text(v, s.unit)))) }
+    }
+    .Some(research_words("prompt.md", vars))
+}
+
+priv fn last_three(list: Vec<Trial>) -> Vec<Trial> { list[list.len().saturating_sub(3)..list.len()].to_vec() }
+
+priv fn recent_json(t: Trial, unit: str) -> std.json.Value {
+    let learned: Vec<str> = []
+    for key in ["hypothesis", "rollback_reason", "next_action_hint"] {
+        let said = omp.core.text_or(t.asi ?? .Null, key, "").trim()
+        if !said.is_empty() { learned.push(said.clone()) }
+    }
+    let reason = t.flag_reason ?? ""
+    json_of([
+        ("asi_summary", .Str(omp.util.utf16_prefix(std.text.join(learned, " | "), 220))), ("description", .Str(t.description.clone()))
+        ("metric_display", .Str(metric_text(t.value, unit))), ("run_number", std.json.Value.from_i64(t.id)), ("status", .Str(t.status.clone()))
+        ("deviations", .Str(std.text.join(t.deviations, ", "))), ("justified", .Bool(t.justification is .Some(_)))
+        ("flagged", .Bool(t.flagged)), ("flagged_reason", .Str(reason.clone()))
+    ])
+}
