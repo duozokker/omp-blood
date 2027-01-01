@@ -1,0 +1,477 @@
+/// `omp mv`: a folder gets another name or place, and everything omp keeps about it goes along: sessions, prompts, recaps, the
+/// notes of terminals. The words of a conversation stay as they were said. Either all of it happens or nothing.
+///
+/// New texts are first written beside the old files. Then, while the databases are locked, everything takes its new name; what
+/// fails there is taken back. `.project-move-incomplete.json` tells where the originals are, should the process die in between.
+namespace omp.session
+
+/// What the one who moves tells those who write the sessions, in this order; `Thaw` also after a failure.
+pub enum MoveStep {
+    /// Answers `{"owners": […]}` with those who write, or null when there is nobody to ask.
+    Begin { profile: str },
+    Freeze { ids: Vec<str> },
+    Publish,
+    Moved { paths: Vec<Rename> },
+    Thaw,
+}
+
+priv enum Undo {
+    Rename { from: str, to: str },
+    Remove { file: str },
+    MakeDir { dir: str },
+}
+
+priv fn Undo.run(u: Undo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match u {
+        .Rename { from, to } => std.sys.Fs.rename(from, to)?,
+        .Remove { file } => std.sys.Fs.remove(file)?,
+        .MakeDir { dir } => std.sys.Fs.create_dir_mode(dir, 0o700)?,
+    }
+}
+
+/// A new text that waits in a folder of its own beside the file, where the original will be kept too.
+priv struct Staged { file: str, target: str, next: str, backup: str, stat: std.sys.Stat }
+
+/// A header that grew moves what the search index has read by `delta` bytes.
+priv struct Shift { end: u64, delta: u64 }
+
+priv struct MoveWork {
+    place: Place
+    is_virtual: bool
+    plan: ProjectPlan = ProjectPlan {}
+    edits: Vec<Staged> = []
+    shifts: Map<str, Shift> = Map.new()
+    scratch: Vec<str> = []
+    undo: Vec<Undo> = []
+    /// What gets the name of the destination: the folder itself, or its copy on the other file system.
+    tree: str
+    has_marker: bool = false
+    keeps_originals: bool = false
+    is_done: bool = false
+    /// Nobody may write again before it is known where the sessions are.
+    may_thaw: bool = true
+}
+
+priv fn marker_of(agent: str) -> str { std.path.join(sessions_root(agent), ".project-move-incomplete.json") }
+
+/// The writers in the answer to `MoveStep.Begin`.
+fn writers_in(answer: std.json.Value) -> Vec<Writer> {
+    let out: Vec<Writer> = []
+    for w in omp.core.items_at(answer, "owners") { out.push(Writer { id: omp.core.text_or(w, "id", ""), file: omp.core.text_or(w, "file", ""), cwd: omp.core.text_or(w, "cwd", ""), dirs: [d.as_str() ?? "" for d in omp.core.items_at(w, "directories")] }) }
+    out
+}
+
+/// Moves the folder `source` and what the profile of `p` keeps about it to `destination`, and answers its full new name. Both are
+/// absolute. `is_virtual`: the person has moved the folder already. `ask` speaks with the daemon.
+pub fn move_project(p: Place, source: str, destination: str, is_virtual: bool, ask: |MoveStep| -> Result<std.json.Value, RelocateError> from { ask }) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { RelocateError }
+{
+    let (a, is_copied) = survey(p, source, destination, is_virtual) catch { RelocateError { message, is_refusal } => fail RelocateError { message, is_refusal }, e => fail broken("$e") }
+    let to = a.roots[0].to.clone()
+    std.sys.Fs.make_dir_all(sessions_root(p.agent)) catch { e => fail broken("$e") }
+    let answer = ask(.Begin { profile: sessions_root(p.agent) })?
+    let w = MoveWork { place: p.clone(), is_virtual, tree: a.roots[0].from.clone() }
+    let me = become_owner(p.agent)
+    let result = try { w.carry_out(mut a, me, answer, is_copied, ask)? } catch {
+        RelocateError { message, is_refusal } => .Err(RelocateError { message, is_refusal }),
+        e => .Err(if is_other_device(e) { no_move("Source and destination are on different mounts; move the directory yourself, then run `omp mv --virtual`") } else { broken("$e") }),
+    }
+    if result is .Err(_) && !w.is_done { if w.take_back() is .Some(why) { result = .Err(broken("${said_of(result)}. $why")) } }
+    w.tidy(mut a)
+    retire_owner(p.agent, me)
+    if w.may_thaw && !answer.is_null() {
+        if ask(.Thaw) is .Err(e) {
+            let why = "Thaw was not confirmed: ${e.message}"
+            result = .Err(if result is .Err(first) { RelocateError { message: "${first.message}. $why", is_refusal: first.is_refusal } } else { no_move("Moved to $to. $why. Do not repeat the move.") })
+        }
+    }
+    result?
+    to
+}
+
+priv fn said_of(r: Result<(), RelocateError>) -> str { match r { .Err(e) => e.message.clone(), .Ok(_) => "" } }
+
+priv fn broken(why: str) -> RelocateError { RelocateError { message: why.clone(), is_refusal: false } }
+
+/// Looks whether the move is possible at all, before anybody is stopped for it. Answers the names, and whether the folder has to
+/// be copied to another file system.
+priv fn survey(p: Place, source: str, destination: str, is_virtual: bool) -> (Atlas, bool) needs { std.sys.Fs } fails { RelocateError, std.sys.IoError } {
+    let given = std.path.normalize(source)
+    let found = (try std.sys.Fs.stat(given)).ok()
+    let is_dir = match found { .Some(st) => st.kind is .Dir, .None => is_virtual }
+    if !is_dir { fail no_move("Source is not a directory: $given") }
+    let from = if found is .Some(_) { std.sys.Fs.resolve(given)? } else { given.clone() }
+    let wished = std.path.normalize(destination)
+    let parent = std.sys.Fs.resolve(std.path.parent(wished) ?? "/")?
+    let to = std.path.join(parent, std.path.file_name(wished) ?? "")
+    if !is_virtual { must_be_free(to)? }
+    if below(from, to) is .Some(_) { fail no_move("Cannot move a directory into itself") }
+    let is_copied = match found { .Some(st) => !is_virtual && stat_of(parent)?.dev != st.dev, .None => false }
+    let a = Atlas { roots: [Rename { from: from.clone(), to: to.clone() }] }
+    if given != from { a.roots.push(Rename { from: given, to }) }
+    let own = [sessions_root(p.agent), std.path.join(p.agent, "terminal-sessions"), std.path.join(p.agent, "custom-session-files")].to_vec()
+    for name in STORES { own.push(std.path.join(p.agent, name)) }
+    for path in own {
+        let real = a.real_path(path)
+        if a.place(real) != real { fail no_move("Cannot move the active OMP profile directory") }
+    }
+    (a, is_copied)
+}
+
+priv fn MoveWork.carry_out(mut w: MoveWork, mut a: Atlas, me: str, answer: std.json.Value, is_copied: bool, ask: |MoveStep| -> Result<std.json.Value, RelocateError> from { ask }) -> Result<(), RelocateError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { RelocateError, std.sys.IoError }
+{
+    let marker = marker_of(w.place.agent)
+    if stands_at(marker)? { fail no_move("A previous OMP project move was interrupted; inspect $marker before retrying") }
+    let (from, to) = (a.roots[0].from.clone(), a.roots[0].to.clone())
+    let writers = writers_in(answer)
+    w.plan = plan_move(w.place, mut a, w.is_virtual, writers)?
+    let paths: Vec<Rename> = []
+    if !answer.is_null() { paths = w.stop_writers(mut a, writers, ask)? }
+    // Writers of this program that no daemon knows leave a note.
+    if !me.is_empty() && take_notes(w.place.agent, [id.clone() for id in w.plan.ids if !stands_by(w.place.agent, id)], me) is .None {
+        let held = [id.clone() for id in w.plan.ids if is_written_elsewhere(w.place.agent, id, me) && !stands_by(w.place.agent, id)]
+        fail no_move("No cooperating journal owner for: ${std.text.join(held, ", ")}")
+    }
+    for r in a.buckets { note_rename(mut paths, r.from, r.to) }
+    for r in a.roots { note_rename(mut paths, r.from, r.to) }
+    w.stage_all(mut a)?
+    let index = std.path.join(w.place.agent, "transcripts.db")
+    let lock: Option<std.os.Fd> = if stands_at(index)? { .Some(take_lock("$index.sync", 1) catch { _ => fail no_move("OMP transcript indexing is in progress; retry shortly") }) } else { .None }
+    defer let_go(move lock)
+    if is_copied {
+        w.tree = std.path.join(w.scratch_beside(to)?, "tree")
+        copy_tree(from, w.tree)?
+    }
+    if !answer.is_null() { let _ = ask(.Publish)? }
+    w.publish_in_stores(mut a, 0) catch {
+        RelocateError { message, is_refusal } => fail RelocateError { message, is_refusal },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        e => fail broken(bsqlite.error_text(e)),
+    }
+    w.is_done = true
+    if !answer.is_null() {
+        w.may_thaw = false
+        if ask(.Moved { paths }) is .Err(e) {
+            w.keeps_originals = true
+            fail no_move("Moved to $to, but live sessions have not confirmed the new paths: ${e.message}. Inspect $marker; do not repeat the move.")
+        }
+        w.may_thaw = true
+    }
+    if is_copied { std.sys.Fs.remove_tree(from) catch { e => fail no_move("Moved to $to, but could not remove $from: $e") } }
+    .Ok(())
+}
+
+/// Has every writer the move concerns stand still, and answers which of their paths change. What one wrote last may concern
+/// further sessions, so it looks again until nobody new is found.
+priv fn MoveWork.stop_writers(mut w: MoveWork, mut a: Atlas, writers: Vec<Writer>, ask: |MoveStep| -> Result<std.json.Value, RelocateError> from { ask }) -> Vec<Rename>
+    needs { std.sys.Fs } fails { RelocateError, std.sys.IoError }
+{
+    let still: Set<str> = Set.new()
+    loop {
+        for o in writers { if w.plan.concerns(mut a, o) && !w.plan.ids.contains(o.id) { w.plan.ids.push(o.id.clone()) } }
+        let next = [id.clone() for id in w.plan.ids if !still.contains(id)]
+        if next.is_empty() { break }
+        let _ = ask(.Freeze { ids: next.clone() })?
+        for id in next { let _ = still.insert(id.clone()) }
+        if !writers.any({ o => next.contains(o.id) }) { break }
+        w.plan = plan_move(w.place, mut a, w.is_virtual, writers)?
+    }
+    let out: Vec<Rename> = []
+    for o in writers {
+        if !still.contains(o.id) { continue }
+        let dirs = o.dirs.clone()
+        if !o.cwd.is_empty() { dirs.push(o.cwd.clone()) }
+        for d in dirs { note_rename(mut out, d, a.place(d)) }
+        // A session without an answer knows its file already, though the folder for it is not there yet.
+        let bucket = if o.cwd.is_empty() { "" } else { w.place.folder_for(o.cwd) }
+        if !bucket.is_empty() && below(bucket, o.file) is .Some(_) { note_rename(mut out, bucket, w.place.folder_for(a.place(o.cwd))) }
+        note_rename(mut out, o.file, a.file(o.file))
+    }
+    out
+}
+
+priv fn note_rename(mut all: Vec<Rename>, from: str, to: str) { if from != to && !all.any({ r => r.from == from }) { all.push(Rename { from: from.clone(), to: to.clone() }) } }
+
+/// A new hidden folder beside `path`. It goes at the end.
+priv fn MoveWork.scratch_beside(mut w: MoveWork, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.parent(path) ?? "/", ".omp-mv-${mint_id()}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    w.scratch.push(dir.clone())
+    dir
+}
+
+/// Names the file a new text goes to, which the caller writes before anything is published.
+priv fn MoveWork.stage(mut w: MoveWork, file: str, target: str, stat: std.sys.Stat) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let dir = w.scratch_beside(file)?
+    let next = std.path.join(dir, "new")
+    w.edits.push(Staged { file: file.clone(), target: target.clone(), next: next.clone(), backup: std.path.join(dir, "original"), stat: stat.clone() })
+    next
+}
+
+priv fn MoveWork.stage_text(mut w: MoveWork, r: Rewrite) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let next = w.stage(r.file, r.target, r.stat)?
+    write_parts(next, r.stat) { fd => try { std.sys.Fs.write_all(fd, std.bytes.of_str(r.text).view_of())? } }?
+}
+
+/// Writes a new file with the mode and the time of an old one.
+priv fn write_parts(path: str, like: std.sys.Stat, write: |std.os.Fd| -> Result<(), std.sys.IoError>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, like.mode.to_u32() & 0o777)?
+    let done = write(fd)
+    std.sys.Fs.close_quiet(move fd)
+    done?
+    std.sys.Fs.set_times(path, .Omit, .At { value: like.modified })?
+}
+
+priv fn MoveWork.stage_all(mut w: MoveWork, mut a: Atlas) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { RelocateError, std.sys.IoError } {
+    let plan = w.plan.clone()
+    for (file, known) in plan.sessions.entries() {
+        // It may have grown since it was found, but must still be the same session.
+        let stat = std.sys.Fs.stat(file)?
+        let found = header_in_file(file)
+        let .Some(h) = found else { fail no_move("Session changed during the move: $file; retry") }
+        if omp.core.text_or(h.header, "id", "") != omp.core.text_or(known.header, "id", "") { fail no_move("Session changed during the move: $file; retry") }
+        w.stage_session(mut a, h, stat)?
+    }
+    for n in plan.notes { w.stage_text(n)? }
+    for file in plan.change_files.items_view() {
+        let stat = std.sys.Fs.stat(file)?
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(file)?.view_of())
+        let changed = std.text.join(text.split("\n").map({ l => change_line(mut a, l) }), "\n")
+        if changed != text { w.stage_text(Rewrite { file: file.clone(), target: file.clone(), text: changed, stat })? }
+    }
+}
+
+/// A line of `changes.jsonl` with the new name of its file.
+priv fn change_line(mut a: Atlas, line: str) -> str needs { std.sys.Fs } {
+    let v = json_line(line) ?? .Null
+    if omp.core.text_at(v, "type") != .Some("change") { return line.clone() }
+    let .Some(path) = omp.core.text_at(v, "path") else { return line.clone() }
+    let moved = a.place(path)
+    if moved == path { line.clone() } else { with_field(v, "path", .Str(moved)).encode() }
+}
+
+/// The header with new names, or nothing when it has none to change.
+priv fn moved_header(mut a: Atlas, header: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let cwd = omp.core.text_at(header, "cwd")?
+    let out = with_field(header, "cwd", .Str(a.place(cwd)))
+    if omp.core.text_at(header, "parentSession") is .Some(parent) { out = with_field(out, "parentSession", .Str(a.file(parent))) }
+    if omp.core.at(header, "additionalDirectories") is .Some(.List(_)) {
+        let moved: Vec<std.json.Value> = []
+        for d in omp.core.items_at(header, "additionalDirectories") { moved.push(match d { .Str(s) => .Str(a.place(s)), _ => d.clone() }) }
+        out = with_field(out, "additionalDirectories", omp.core.list(move moved))
+    }
+    if out.encode() == header.encode() { .None } else { .Some(out) }
+}
+
+priv const COPY_PART: u64 = 1048576
+
+/// A header that became shorter is filled up with spaces: what stands behind it keeps its place for the search index.
+priv fn MoveWork.stage_session(mut w: MoveWork, mut a: Atlas, h: HeaderPlace, stat: std.sys.Stat) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let .Some(header) = moved_header(mut a, h.header) else { return }
+    let text = header.encode()
+    let room = h.end - h.start
+    if text.len() < room { text.push(" ".repeat(room - text.len())) }
+    w.shifts.insert(h.file.clone(), Shift { end: h.end, delta: text.len() - room })
+    let next = w.stage(h.file, h.file, stat)?
+    let source = std.sys.Fs.open(h.file, .Read)?
+    let done = try write_parts(next, stat) { fd =>
+        try {
+            copy_bytes(source, fd, 0, h.start)?
+            std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+            copy_bytes(source, fd, h.end, stat.len)?
+        }
+    }
+    std.sys.Fs.close_quiet(move source)
+    done?
+}
+
+priv fn copy_bytes(source: std.os.Fd, into: std.os.Fd, from: u64, to: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = from
+    while at < to {
+        let part = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(source, at, std.num.min(COPY_PART, to - at), mut part)?
+        if n == 0 { return }
+        std.sys.Fs.write_all(into, part.view_of())?
+        at += n
+    }
+}
+
+/// Copies a folder as it is: links stay links, and files keep their mode and time.
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let like = std.sys.Fs.stat(from)?
+    std.sys.Fs.create_dir_mode(to, 0o700)?
+    for e in std.sys.Fs.list(from)? {
+        let (source, target) = (std.path.join(from, e.name), std.path.join(to, e.name))
+        match e.kind {
+            .Dir => copy_tree(source, target)?,
+            .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(source)?, target)?,
+            .File => copy_file_as(source, target)?,
+            _ => fail std.sys.io_of(std.os.EINVAL, source),
+        }
+    }
+    let fd = std.sys.Fs.open(to, .Read)?
+    let done = try std.sys.set_file_mode(fd, like.mode.to_u32())
+    std.sys.Fs.close_quiet(move fd)
+    done?
+    std.sys.Fs.set_times(to, .Omit, .At { value: like.modified })?
+}
+
+priv fn copy_file_as(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let like = std.sys.Fs.stat(from)?
+    let _ = std.sys.Fs.copy_file(from, to)?
+    std.sys.Fs.set_times(to, .Omit, .At { value: like.modified })?
+}
+
+/// The databases that name folders and sessions.
+priv const STORES: [str; 3] = ["history.db", "transcripts.db", "cache/composer.db"]
+
+/// Rewrites the rows of the databases from number `at` on, publishes the files while all of them are locked, and keeps the rows.
+priv fn MoveWork.publish_in_stores(mut w: MoveWork, mut a: Atlas, at: u64) needs { std.sys.Fs } fails { RelocateError, std.sys.IoError, bsqlite.Error } {
+    if at == STORES.len() {
+        w.publish(mut a)?
+        return
+    }
+    let path = std.path.join(w.place.agent, STORES[at])
+    if !stands_at(path)? {
+        w.publish_in_stores(mut a, at + 1)?
+        return
+    }
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(1))
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    defer { if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") } }
+    for name in ["history", "session_recaps"] { if at == 0 && has_table(mut db, name)? { move_rows(mut db, name, "cwd", { v => a.place(v) })? } }
+    if at == 0 && has_table(mut db, "composer_prediction_offers")? { move_rows(mut db, "composer_prediction_offers", "session_path", { v => a.file(v) })? }
+    if at == 1 && has_table(mut db, "files")? { w.move_index(mut db, mut a)? }
+    if at == 2 && has_table(mut db, "entries")? {
+        // A guess the destination already has comes from its own last start, and wins.
+        for old in move_rows(mut db, "entries", "project", { v => a.place(v) }, "OR IGNORE ")? {
+            let args: Vec<bsqlite.OwnedVal> = [text_val(old)]
+            let _ = db.exec_params("DELETE FROM entries WHERE project = ?", args.view_of())?
+        }
+    }
+    w.publish_in_stores(mut a, at + 1)?
+    let _ = db.exec("COMMIT")?
+}
+
+/// Gives every path in a column its new name, and answers the old ones that changed.
+priv fn move_rows(mut db: bsqlite.Database, table: str, column: str, moved: |str| -> str, how: str = "") -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    for r in db.query("SELECT DISTINCT $column FROM $table WHERE $column IS NOT NULL")?.rows {
+        let old = text_col(r, 0)
+        let new = moved(old)
+        if new == old { continue }
+        let args: Vec<bsqlite.OwnedVal> = [text_val(new), text_val(old)]
+        let _ = db.exec_params("UPDATE $how$table SET $column = ? WHERE $column = ?", args.view_of())?
+        out.push(old)
+    }
+    out
+}
+
+/// The search index knows for each session how far it has read it.
+priv fn MoveWork.move_index(w: MoveWork, mut db: bsqlite.Database, mut a: Atlas) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for r in db.query("SELECT id, path, cwd FROM files")?.rows {
+        let (old, old_cwd) = (text_col(r, 1), text_col(r, 2))
+        let (path, cwd) = (a.file(old), a.place(old_cwd))
+        let shift = match w.shifts.lookup(old) { .Some(s) => s.clone(), .None => Shift { end: 0, delta: 0 } }
+        if path == old && cwd == old_cwd && shift.delta == 0 { continue }
+        let args: Vec<bsqlite.OwnedVal> = [text_val(path), text_val(cwd), .Int(shift.end.to_i64()), .Int(shift.delta.to_i64()), .Int(int_col(r, 0))]
+        let _ = db.exec_params("UPDATE files SET path = ?, cwd = ?, indexed = indexed + CASE WHEN indexed >= ? THEN ? ELSE 0 END WHERE id = ?", args.view_of())?
+    }
+}
+
+/// Everything takes its new name.
+priv fn MoveWork.publish(mut w: MoveWork, mut a: Atlas) needs { std.sys.Fs } fails { RelocateError, std.sys.IoError } {
+    w.leave_marker(a)?
+    let to = a.roots[0].to.clone()
+    for e in w.edits.clone() { w.publish_edit(e)? }
+    if w.tree != a.roots[0].from {
+        // The copy was made before the edits that lie in the folder itself.
+        for e in w.edits {
+            let inside = below(to, a.place(e.target)) ?? continue
+            let copy = std.path.join(w.tree, inside)
+            std.sys.Fs.remove(copy)?
+            copy_file_as(e.target, copy)?
+        }
+    }
+    for r in w.plan.renames.clone() { w.rename(r.from, r.to)? }
+    for m in w.plan.merges.clone() {
+        for e in std.sys.Fs.list(m.from)? { w.rename(std.path.join(m.from, e.name), std.path.join(m.to, e.name))? }
+        std.sys.Fs.remove(m.from)?
+        w.undo.push(.MakeDir { dir: m.from.clone() })
+    }
+    if !w.is_virtual { w.rename(w.tree.clone(), to)? }
+}
+
+priv fn MoveWork.rename(mut w: MoveWork, from: str, to: str) needs { std.sys.Fs } fails { RelocateError, std.sys.IoError } {
+    must_be_free(to)?
+    std.sys.Fs.rename(from, to)?
+    w.undo.push(.Rename { from: to.clone(), to: from.clone() })
+}
+
+priv fn MoveWork.publish_edit(mut w: MoveWork, e: Staged) needs { std.sys.Fs } fails { RelocateError, std.sys.IoError } {
+    let now = std.sys.Fs.stat(e.file)?
+    if now.dev != e.stat.dev || now.inode != e.stat.inode || now.len != e.stat.len || now.modified.ns != e.stat.modified.ns { fail no_move("Changed during the move: ${e.file}; retry") }
+    if e.file != e.target { must_be_free(e.target)? }
+    // The file keeps its name until the new one is there.
+    std.sys.Fs.link_os(std.path.OsPath.from_str(e.file), std.path.OsPath.from_str(e.backup))?
+    std.sys.Fs.rename(e.next, e.target)?
+    if e.file != e.target {
+        w.undo.push(.Remove { file: e.target.clone() })
+        std.sys.Fs.remove(e.file)?
+    }
+    w.undo.push(.Rename { from: e.backup.clone(), to: e.file.clone() })
+}
+
+priv fn renames_json(all: Vec<Rename>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for r in all {
+        let o = omp.core.Obj.new()
+        o.text("from", r.from)
+        o.text("to", r.to)
+        out.push(omp.core.Obj.done(move o))
+    }
+    out
+}
+
+priv fn MoveWork.leave_marker(mut w: MoveWork, a: Atlas) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let edits: Vec<std.json.Value> = []
+    for e in w.edits {
+        let o = omp.core.Obj.new()
+        o.text("file", e.file)
+        o.text("target", e.target)
+        o.text("backup", e.backup)
+        edits.push(omp.core.Obj.done(move o))
+    }
+    let o = omp.core.Obj.new()
+    o.list("roots", renames_json(a.roots))
+    if w.tree != a.roots[0].from { o.text("copy", w.tree) }
+    o.list("buckets", renames_json(w.plan.renames))
+    o.list("merges", renames_json(w.plan.merges))
+    o.list("edits", move edits)
+    let text = omp.core.Obj.encode(move o)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(marker_of(w.place.agent)), .CreateNew, 0o600)?
+    w.has_marker = true
+    let done = try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())
+    std.sys.Fs.close_quiet(move fd)
+    done?
+}
+
+/// Undoes what was published, the last first. Answers what to tell when that failed.
+priv fn MoveWork.take_back(mut w: MoveWork) -> Option<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    while (try w.undo.pop()) is .Ok(u) { if (try u.run()) is .Err(e) { errors.push("$e") } }
+    if errors.is_empty() { return .None }
+    w.keeps_originals = true
+    w.may_thaw = false
+    .Some("Move could not be rolled back; originals remain in ${std.text.join(w.scratch, ", ")}: ${std.text.join(errors, "; ")}")
+}
+
+/// Removes the folders with the originals, which may have moved along.
+priv fn MoveWork.tidy(w: MoveWork, mut a: Atlas) needs { std.sys.Fs } {
+    if w.keeps_originals { return }
+    for dir in w.scratch { std.sys.Fs.remove_tree(if w.is_done { a.file(dir) } else { dir.clone() }) ?? () }
+    if w.has_marker { std.sys.Fs.remove(marker_of(w.place.agent)) ?? () }
+}
