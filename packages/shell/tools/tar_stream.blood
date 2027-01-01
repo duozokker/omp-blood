@@ -1,0 +1,150 @@
+/// The bytes of an archive on their way out and in, packed or not.
+namespace omp.shell.tools
+
+@derive(Copy, Eq)
+priv enum Packing { Plain, Gzip, Bzip2, Xz, Zstd }
+
+/// What `-a` takes from the end of a file name.
+priv fn packing_named(name: str) -> Packing {
+    for (end, kind) in [
+        (".gz", Packing.Gzip), (".tgz", Packing.Gzip), (".taz", Packing.Gzip), (".bz2", Packing.Bzip2), (".tz2", Packing.Bzip2), (".tbz2", Packing.Bzip2), (".tbz", Packing.Bzip2)
+        (".xz", Packing.Xz), (".txz", Packing.Xz), (".zst", Packing.Zstd), (".tzst", Packing.Zstd)
+    ] { if name.ends_with(end) { return kind } }
+    .Plain
+}
+
+/// What the first bytes of a stream tell.
+priv fn packing_of(head: [u8]) -> Packing {
+    for (start, kind) in [(b"\x1f\x8b".to_vec(), Packing.Gzip), (b"BZh".to_vec(), Packing.Bzip2), (b"\xfd7zXZ\0".to_vec(), Packing.Xz), (b"\x28\xb5\x2f\xfd".to_vec(), Packing.Zstd)] {
+        if head.len >= start.len() && head[0..start.len()] == start.view_of() { return kind }
+    }
+    .Plain
+}
+
+/// So much is packed at once; each piece is a stream of its own, and readers put them together again.
+priv const PACKED_PIECE: u64 = 4_194_304
+priv const PLAIN_PIECE: u64 = 65_536
+
+/// Where the archive goes. Below zero: the output of the utility.
+struct TarOut { fd: i32, packing: Packing, held: Vec<u8> = [], written: u64 = 0, failed: str = "" }
+
+fn TarOut.push(mut o: TarOut, mut h: Host, bytes: [u8]) needs { Machine } {
+    o.held.push_bytes(bytes)
+    o.written += bytes.len
+    if o.held.len() >= (if o.packing == .Plain { PLAIN_PIECE } else { PACKED_PIECE }) { o.flush(mut h) }
+}
+
+fn TarOut.flush(mut o: TarOut, mut h: Host) needs { Machine } {
+    if o.held.is_empty() || o.failed != "" { return }
+    let plain = std.mem.take(mut o.held)
+    let out = match o.packing {
+        .Gzip => std.compress.gzip.compress(plain.view_of())
+        .Zstd => std.compress.zstd.compress(plain.view_of())
+        .Xz => xz.compress(plain.view_of())
+        _ => plain
+    }
+    if o.fd < 0 { h.put(out.view_of()) } else if (try write_fd(o.fd, out.view_of(), h.io.cancel)) is .Err(e) { o.failed = errno_text(e) }
+}
+
+/// Zeros up to the end of the record behind two empty blocks.
+fn TarOut.finish(mut o: TarOut, mut h: Host) needs { Machine } {
+    let zeros: [u8; 512] = [0; 512]
+    o.push(mut h, zeros)
+    o.push(mut h, zeros)
+    while o.written % TAR_RECORD != 0 { o.push(mut h, zeros) }
+    o.flush(mut h)
+}
+
+/// Why an archive cannot be read on.
+priv struct TarFault { message: str }
+
+priv fn cut_short() -> TarFault { TarFault { message: "Unexpected EOF in archive" } }
+
+struct TarIn {
+    file: Input, packing: Packing, raw: std.bytes.Bytes, plain: std.bytes.Bytes, at: u64 = 0, is_over: bool = false
+    gzip: std.compress.gzip.Decoder, zstd: std.compress.zstd.Decoder
+}
+
+/// Opens the stream. Without a packing from the command line its first bytes decide.
+fn TarIn.new(move file: Input, packing: Packing) -> TarIn needs { Machine } {
+    let t = TarIn {
+        file: move file, packing, raw: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new()
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+        zstd: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 134_217_728 })
+    }
+    if packing != .Plain { return t }
+    let head = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.new()
+    while head.len() < 6 && t.file.chunk(mut part) { head.push_bytes(part.view_of()) }
+    t.packing = packing_of(head.view_of())
+    t.file.unread(head.view_of())
+    t
+}
+
+/// Unpacks some more. False at the end.
+fn TarIn.fill(mut t: TarIn) -> bool needs { Machine } fails { TarFault } {
+    if t.is_over { return false }
+    if t.at > 0 { t.plain.consume(t.at); t.at = 0 }
+    let out: Vec<u8> = []
+    let more = match t.packing {
+        .Xz | .Bzip2 => false
+        _ => t.file.chunk(mut t.raw)
+    }
+    if more {
+        match t.packing {
+            .Gzip => { let _ = t.gzip.push_bounded(t.raw.view_of(), 0, mut out) catch { e => fail gzip_fault(e) } }
+            .Zstd => t.zstd.push(t.raw.view_of(), mut out) catch { e => fail zstd_fault(e) }
+            _ => t.plain.push_bytes(t.raw.view_of())
+        }
+        t.plain.push_bytes(out.view_of())
+        return true
+    }
+    t.is_over = true
+    match t.packing {
+        .Gzip => { let _ = t.gzip.finish(mut out) catch { e => fail gzip_fault(e) } }
+        .Zstd => { let _ = t.zstd.finish_reuse(mut out) catch { e => fail zstd_fault(e) } }
+        .Xz => {
+            let all = t.file.rest()
+            let _ = xz.decompress_into(all.view_of(), xz.Options { max_out: std.u64.MAX, max_dict: 1_610_612_736, max_blocks: std.u64.MAX }, mut out) catch { e => fail if e == .Truncated { cut_short() } else { TarFault { message: "corrupt xz stream" } } }
+        }
+        .Bzip2 => {
+            let all = t.file.rest()
+            out = omp.files.bunzip(all.view_of(), std.u64.MAX) ?? { fail TarFault { message: "bzip2: bz2 header missing or data corrupt" } }
+        }
+        .Plain => if t.file.failed is .Some(why) { fail TarFault { message: why.clone() } }
+    }
+    t.plain.push_bytes(out.view_of())
+    !out.is_empty()
+}
+
+priv fn gzip_fault(e: std.compress.gzip.Error) -> TarFault { if e == .Truncated { cut_short() } else { TarFault { message: "corrupt gzip stream" } } }
+priv fn zstd_fault(e: std.compress.zstd.Error) -> TarFault { if e == .Truncated { cut_short() } else { TarFault { message: "corrupt zstd stream" } } }
+
+/// The next block. `.None` at the end of the stream.
+fn TarIn.block(mut t: TarIn) -> Option<[u8; 512]> needs { Machine } fails { TarFault } {
+    while t.plain.len() - t.at < TAR_BLOCK { if !t.fill()? { break } }
+    if t.plain.len() == t.at { return .None }
+    if t.plain.len() - t.at < TAR_BLOCK { fail cut_short() }
+    let b: [u8; 512] = [0; 512]
+    let bytes: [u8] = t.plain.view_of()
+    for i in 0..TAR_BLOCK { b[i] = bytes[t.at + i] }
+    t.at += TAR_BLOCK
+    .Some(b)
+}
+
+/// Hands `size` bytes on, piece by piece, and passes what fills up the last block.
+fn TarIn.data(mut t: TarIn, size: u64, take: |[u8]|) needs { Machine } fails { TarFault } {
+    let (left, gap) = (size, tar_gap(size))
+    while left + gap > 0 {
+        if t.plain.len() == t.at && !t.fill()? {
+            if left > 0 { fail cut_short() }
+            return
+        }
+        let n = std.num.min(t.plain.len() - t.at, left + gap)
+        let own = std.num.min(n, left)
+        if own > 0 { take(t.plain.view_range(t.at, t.at + own)) }
+        t.at += n
+        left -= own
+        gap -= n - own
+    }
+}
