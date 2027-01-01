@@ -1,0 +1,565 @@
+/// Antigravity CLI (`agy`), below `<gemini dir>/antigravity-cli`:
+///
+/// - `brain/<id>/.system_generated/logs/transcript_full.jsonl` has one line per step with the text the model got, and is
+///   rolled into `chunks/transcript_full/`; `transcript.jsonl` beside it is cut short, its arguments encoded twice.
+/// - `conversation_summaries.db` lists conversations, details in a protobuf column.
+/// - `conversations/<id>.db` is the raw trajectory, read only for what a compaction covered.
+///
+/// A step is logged when it ends, so lines are not in order. Results name no call: they are the `MODEL` steps after a
+/// planner step, the first one for its first call.
+namespace omp.session
+
+priv const AGY: str = "antigravity-cli"
+priv const CHECKPOINT_STEP: i64 = 23
+priv const SIDE_QUESTION: u64 = 22
+priv const IMAGE_MAX: u64 = 20971520
+
+// ─── protobuf ───
+
+/// The last value of field `no`: a number, or the bytes of a text or message.
+struct Wire {
+    number: u64 = 0
+    bytes: Vec<u8> = []
+}
+
+priv fn varint(b: Vec<u8>, mut i: u64) -> u64 {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while i < b.len() && shift < 64 {
+        let c = b[i].to_u64()
+        i += 1
+        n = n | ((c & 127) << shift)
+        if c < 128 { break }
+        shift += 7
+    }
+    n
+}
+
+priv fn wire_field(b: Vec<u8>, no: u64) -> Option<Wire> {
+    let found: Option<Wire> = .None
+    let i: u64 = 0
+    while i < b.len() {
+        let tag = varint(b, mut i)
+        let w = Wire {}
+        match tag & 7 {
+            0 => { w.number = varint(b, mut i) },
+            1 => { i += 8 },
+            5 => { i += 4 },
+            2 => {
+                let len = varint(b, mut i)
+                if len > b.len() - i { return .None }
+                w.bytes = b.slice(i, i + len)
+                i += len
+            },
+            _ => return .None,
+        }
+        if tag >> 3 == no { found = .Some(w) }
+    }
+    found
+}
+
+/// The message, text or number at the end of a path of fields.
+priv fn wire_at(b: Vec<u8>, path: Vec<u64>) -> Option<Wire> {
+    let w = Wire { bytes: b.clone() }
+    for no in path {
+        let .Some(next) = wire_field(w.bytes, no) else { return .None }
+        w = next
+    }
+    .Some(w)
+}
+
+priv fn wire_flag(b: Vec<u8>, path: Vec<u64>) -> bool { match wire_at(b, path) { .Some(w) => w.number != 0, .None => false } }
+
+priv fn wire_text(b: Vec<u8>, path: Vec<u64>) -> str { match wire_at(b, path) { .Some(w) => std.text.from_utf8_lossy(w.bytes.view_of()), .None => "" } }
+
+// ─── the list ───
+
+struct AgyEntry {
+    title: Option<str> = .None
+    first: Option<str> = .None
+    cwd: Option<str> = .None
+    created: f64 = 0.0
+    modified: f64 = 0.0
+    messages: Option<u64> = .None
+    forked_from: Option<str> = .None
+    hidden: bool = false
+}
+
+/// The path of a `file:` address on this machine.
+priv fn uri_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let rest = uri[7..uri.len()].clone()
+    if rest.starts_with("localhost/") { rest = rest[9..rest.len()].clone() }
+    if rest.starts_with("/") { omp.files.percent_decoded(rest) } else { .None }
+}
+
+priv fn workspace_cwd(uris: str) -> Option<str> {
+    for v in values_of(std.json.Value.parse(uris) ?? .Null) { if uri_path(v.as_str().clone() ?? "") is .Some(p) { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn blob_col(r: bsqlite.OutRow, i: u64) -> Vec<u8> { match r.vals[i] { .Blob(b) => b.clone(), _ => [] } }
+
+/// agy hides subagents, agents of a workflow and side questions; so does the import.
+priv fn agy_index(root: str) -> Map<str, AgyEntry> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let out: Map<str, AgyEntry> = Map.new()
+    let sql = "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id, raw_summary FROM conversation_summaries"
+    for r in (try rows_of(std.path.join(root, "conversation_summaries.db"), sql)).ok() ?? [] {
+        let id = text_col(r, 0)
+        if id.is_empty() { continue }
+        let raw = blob_col(r, 7)
+        let e = AgyEntry { title: some_unless_empty(one_blank(text_col(r, 1))), first: some_unless_empty(one_blank(text_col(r, 2))), cwd: workspace_cwd(text_col(r, 5)) }
+        if wire_at(raw, [7]) is .Some(t) {
+            let seconds: u64 = match wire_field(t.bytes, 1) { .Some(w) => w.number, .None => 0 }
+            let nanos: u64 = match wire_field(t.bytes, 2) { .Some(w) => w.number, .None => 0 }
+            e.created = (seconds * 1000 + nanos / 1000000).to_f64()
+        }
+        e.modified = std.num.max(foreign_ms(.Some(.Str(text_col(r, 4))), 0.0), 0.0)
+        if int_col(r, 3) > 0 { e.messages = .Some(int_col(r, 3).to_u64()) }
+        e.forked_from = some_unless_empty(wire_text(raw, [24]))
+        let kind: u64 = match wire_field(raw, 22) { .Some(w) => w.number, .None => 0 }
+        e.hidden = !text_col(r, 6).is_empty() || wire_flag(raw, [17, 12, 3]) || kind == SIDE_QUESTION
+        out.insert(id, e)
+    }
+    out
+}
+
+/// Whether agy hides a conversation its index does not know yet.
+priv fn is_hidden(root: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let path = std.path.join(std.path.join(root, "conversations"), "$id.db")
+    for r in (try rows_of(path, "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'")).ok() ?? [] {
+        let data = blob_col(r, 0)
+        return !wire_text(data, [5]).is_empty() || wire_flag(data, [12, 3])
+    }
+    false
+}
+
+/// What the person typed fills the gaps of the index.
+priv fn add_prompted(root: str, mut index: Map<str, AgyEntry>) needs { std.sys.Fs } {
+    for r in foreign_records(std.path.join(root, "history.jsonl")) ?? [] {
+        let .Some(id) = filled_at(r.value, "conversationId") else { continue }
+        if omp.core.text_at(r.value, "type") == .Some("slash_command") { continue }
+        let e = index.lookup(id) ?? AgyEntry {}
+        if e.first is .None { e.first = some_unless_empty(one_blank(omp.core.text_or(r.value, "display", ""))) }
+        if e.cwd is .None { e.cwd = filled_at(r.value, "workspace") }
+        e.modified = std.num.max(e.modified, foreign_ms(omp.core.at(r.value, "timestamp"), 0.0))
+        index.insert(id, e)
+    }
+}
+
+/// `title: "…"` of the notes agy keeps per conversation.
+priv fn annotated_title(root: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(std.path.join(root, "annotations"), "$id.pbtxt")) ?? ""
+    for line in text.split("\n") {
+        if !line.starts_with("title:") { continue }
+        let rest = line[6..line.len()].trim().clone()
+        let end = rest.rfind("\"") ?? 0
+        if !rest.starts_with("\"") || end == 0 { continue }
+        let quoted = rest[0..end + 1].clone()
+        let plain = match (try std.json.Value.parse(quoted)) { .Ok(v) => v.as_str().clone() ?? "", .Err(_) => quoted[1..end].clone() }
+        return some_unless_empty(one_blank(plain))
+    }
+    .None
+}
+
+priv fn agy_logs(root: str, id: str) -> str { "$root/brain/$id/.system_generated/logs" }
+
+/// The forms a transcript may have, the fullest first.
+priv fn agy_forms(root: str, id: str) -> Vec<str> {
+    let logs = agy_logs(root, id)
+    ["$logs/transcript_full.jsonl", "$logs/chunks/transcript_full", "$logs/transcript.jsonl"]
+}
+
+/// The files of a transcript: itself, or the pieces in its folder in order.
+priv fn agy_files(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if !is_dir(path) { return if std.sys.Fs.exists(path) ?? false { [path.clone()] } else { [] } }
+    let names = (std.sys.Fs.list(path) ?? []).map({ e => e.name.clone() }).filter({ n => n.ends_with(".jsonl") })
+    names.sort()
+    names.map({ n => std.path.join(path, n) })
+}
+
+priv fn first_step_ms(path: str) -> f64 needs { std.sys.Fs } {
+    for file in agy_files(path) {
+        for r in foreign_records(file) ?? [] { return foreign_ms(omp.core.at(r.value, "created_at"), 0.0) }
+        break
+    }
+    0.0
+}
+
+/// The conversations agy lists, newest first. One without a folder opens in `cwd`.
+pub fn agy_sessions(root: str, cwd: str) -> Vec<Foreign> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let index = agy_index(root)
+    let synced: Set<str> = Set.new()
+    for id in index.keys() { let _ = synced.insert(id.clone()) }
+    add_prompted(root, mut index)
+    for e in std.sys.Fs.list(std.path.join(root, "brain")) ?? [] { if e.kind is .Dir && !index.contains(e.name) { index.insert(e.name.clone(), AgyEntry {}) } }
+    let out: Vec<Foreign> = []
+    for id in index.keys() {
+        let e = index.lookup(id) ?? AgyEntry {}
+        if if synced.contains(id) { e.hidden } else { is_hidden(root, id) } { continue }
+        for path in agy_forms(root, id) {
+            if agy_files(path).is_empty() { continue }
+            let changed = modified_ms(path)
+            let began = if e.created > 0.0 { e.created } else { first_step_ms(path) }
+            let title = e.title.clone()
+            if title is .None { title = annotated_title(root, id) }
+            out.push(Foreign {
+                source: .Agy, id: id.clone(), path: path.clone(), cwd: e.cwd.clone() ?? cwd.clone(), title, created: if began > 0.0 { began } else { changed }
+                modified: std.num.max(e.modified, changed), messages: e.messages, first: e.first.clone(), forked_from: e.forked_from.clone()
+            })
+            break
+        }
+    }
+    newest_foreign(mut out)
+    out
+}
+
+// ─── the steps ───
+
+/// By `step_index` when every step has one, the last line of each index; else as they stand.
+priv fn in_step_order(steps: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let keyed: Vec<(f64, u64, std.json.Value)> = []
+    let latest: Map<str, u64> = Map.new()
+    for i in 0..steps.len() {
+        let .Some(n) = number_at(steps[i], "step_index") else { return steps.clone() }
+        keyed.push((n, i, steps[i].clone()))
+        latest.insert("$n", i)
+    }
+    let kept = keyed.filter({ k => latest.lookup("${k.0}") == .Some(k.1) })
+    kept.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    kept.map({ k => k.2.clone() })
+}
+
+/// The last step each checkpoint summed up, where the trajectory says so.
+priv fn summed_up(root: str, id: str) -> Map<str, f64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let out: Map<str, f64> = Map.new()
+    let path = std.path.join(std.path.join(root, "conversations"), "$id.db")
+    for r in (try rows_of(path, "SELECT idx, step_payload FROM steps WHERE step_type = $CHECKPOINT_STEP AND coalesce(step_format, 0) = 0")).ok() ?? [] {
+        let at = int_col(r, 0)
+        if wire_at(blob_col(r, 1), [30, 12]) is .Some(w) { if w.number.to_i64() < at { out.insert("${at.to_f64()}", w.number.to_f64()) } }
+    }
+    out
+}
+
+priv fn has_at(b: Vec<u8>, from: u64, mark: str) -> bool { from + mark.len() <= b.len() && b.slice(from, from + mark.len()) == std.bytes.of_str(mark) }
+
+/// The type an image's first bytes tell.
+priv fn image_type(b: Vec<u8>) -> str {
+    if b.len() > 4 && b[0] == 0x89 && has_at(b, 1, "PNG\r\n") { return "image/png" }
+    if b.len() > 2 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return "image/jpeg" }
+    if has_at(b, 0, "GIF87a") || has_at(b, 0, "GIF89a") { return "image/gif" }
+    if has_at(b, 0, "RIFF") && has_at(b, 8, "WEBP") { return "image/webp" }
+    ""
+}
+
+/// Images to embed and notes for everything else attached to a step.
+struct Media {
+    images: Vec<std.json.Value> = []
+    notes: Vec<std.json.Value> = []
+}
+
+/// Only an image file that lies directly in agy's own media folder is read.
+priv fn media_of(step: std.json.Value, dir: str) -> Media needs { std.sys.Fs } {
+    let out = Media {}
+    for item in omp.core.items_at(step, "media") {
+        let mime = filled_at(item, "mime_type") ?? "application/octet-stream"
+        let file = match filled_at(item, "uri") { .Some(u) => uri_path(u) ?? "", .None => "" }
+        if file.is_empty() {
+            out.notes.push(text_block("[attachment unavailable: $mime]"))
+            continue
+        }
+        let note = "[attachment: $mime $file]"
+        if mime.starts_with("image/") && !dir.is_empty() {
+            match (try std.sys.Fs.lstat(file)) {
+                .Err(_) => { note = "[attachment unavailable: $mime]" },
+                .Ok(st) => if st.kind is .File && st.len <= IMAGE_MAX {
+                    let real = std.sys.Fs.resolve(file) ?? ""
+                    let bytes = if (std.path.parent(real) ?? "") == dir { std.sys.Fs.read(real) ?? [] } else { [] }
+                    let kind = image_type(bytes)
+                    if !kind.is_empty() {
+                        out.images.push(object([("type", .Str("image")), ("mimeType", .Str(kind)), ("data", .Str(std.enc.base64_str(bytes.view_of(), .Standard)))]))
+                        continue
+                    }
+                },
+            }
+        }
+        out.notes.push(text_block(note))
+    }
+    out
+}
+
+priv fn Media.with_text(m: Media, text: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = if text.is_empty() { [] } else { [text_block(text)] }
+    for n in m.notes { out.push(n.clone()) }
+    for i in m.images { out.push(i.clone()) }
+    out
+}
+
+/// An answer cannot carry images.
+priv fn Media.as_notes(m: Media) -> Vec<std.json.Value> {
+    let out = m.notes.clone()
+    if !m.images.is_empty() { out.push(text_block("[${m.images.len()} image attachment(s) omitted]")) }
+    out
+}
+
+/// What the person typed, out of the tags agy puts around it.
+priv fn request_text(content: str) -> str {
+    let found: Vec<str> = []
+    let from: u64 = 0
+    while (try content.find_from("<USER_REQUEST>", from)) is .Ok(at) {
+        let end = content.find_from("</USER_REQUEST>", at + 14) ?? break
+        let text = content[at + 14..end].clone()
+        if text.starts_with("\n") { text = text[1..text.len()].clone() }
+        if text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+        found.push(text)
+        from = end + 15
+    }
+    if found.is_empty() { content.clone() } else { std.text.join(found, "\n\n") }
+}
+
+/// The output without the step number and times agy puts before it.
+priv fn bare_output(content: str) -> str {
+    let rest = content.clone()
+    let (line, more) = first_row(rest)
+    if line.starts_with("Step Id: ") && whole(line[9..line.len()]) is .Some(_) { rest = more }
+    let (made, after) = first_row(rest)
+    if !made.starts_with("Created At: ") || !rest.contains("\n") { return content.clone() }
+    let (done, output) = first_row(after)
+    if done.starts_with("Completed At: ") && after.contains("\n") { output } else { after }
+}
+
+/// The short transcript has every argument encoded as JSON once more.
+priv fn agy_args(v: Option<std.json.Value>, is_short: bool) -> std.json.Value {
+    let args = v ?? .Null
+    if !is_short || !(args is .Object { .. }) { return args.clone() }
+    let out: Vec<(str, std.json.Value)> = []
+    for (k, x) in fields_of(args) {
+        out.push((k.clone(), match x.as_str() { .Some(s) => match (try std.json.Value.parse(s)) { .Ok(inner) => inner, .Err(_) => x.clone() }, .None => x.clone() }))
+    }
+    object(out)
+}
+
+enum Turn {
+    Message(std.json.Value)
+    /// The model and the effort it runs at.
+    Model(str, str)
+    Context(Vec<std.json.Value>, std.json.Value, bool)
+    /// A summary, and the last step it covers.
+    Compaction(str, Option<f64>)
+}
+
+struct Placed {
+    turn: Turn
+    step: Option<f64> = .None
+    at: f64
+}
+
+struct AgyReader {
+    is_short: bool
+    media_dir: str
+    covered: Map<str, f64>
+    out: Vec<Placed> = []
+    /// Context that came while results were due: each result must follow its call, so it waits.
+    waiting: Vec<Placed> = []
+    /// Id and name of the planner's calls; answered ones are empty.
+    calls: Vec<(str, str)> = []
+    planner: Option<f64> = .None
+    planners: u64 = 0
+    results: u64 = 0
+    label: str = "unknown"
+    model: str = ""
+    effort: str = ""
+}
+
+priv fn AgyReader.pending(r: AgyReader) -> u64 { r.calls.filter({ c => !c.0.is_empty() }).len() }
+
+/// No result is due any more.
+priv fn AgyReader.close(mut r: AgyReader) {
+    r.calls = []
+    for w in r.waiting { r.out.push(w.clone()) }
+    r.waiting = []
+}
+
+priv fn AgyReader.beside(mut r: AgyReader, move p: Placed) { if r.pending() > 0 { r.waiting.push(move p) } else { r.out.push(move p) } }
+
+priv fn agy_answer(content: Vec<std.json.Value>, model: str, stop: str, at: f64, usage: std.json.Value, error: str) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("role", .Str("assistant")), ("content", omp.core.list(content.clone())), ("api", .Str("antigravity-acp")), ("provider", .Str(AGY)),
+        ("model", .Str(model.clone())), ("usage", usage.clone()), ("stopReason", .Str(stop.clone())), ("timestamp", js_number(at)),
+    ]
+    if !error.is_empty() { fields.push(("errorMessage", .Str(error.clone()))) }
+    object(fields)
+}
+
+/// The model and effort a label of agy names, when the catalogue has it. A bare name runs at the model's default: the
+/// effort of an earlier label must not go on.
+priv fn AgyReader.follow_model(mut r: AgyReader, label: str, rules: omp.catalog.Rules, at: f64) needs { omp.catalog.Catalog } {
+    if label.is_empty() || label == r.label { return }
+    r.label = label.clone()
+    let named = rules.collapse_variant(AGY, label)
+    let .Some(m) = omp.catalog.Catalog.find(AGY, named.logical) else { return }
+    let effort = named.effort.clone() ?? omp.core.text_or(omp.core.at(m.raw, "thinking") ?? .Null, "defaultLevel", "")
+    if r.model == named.logical && r.effort == effort { return }
+    r.model = named.logical.clone()
+    r.effort = effort.clone()
+    r.out.push(Placed { turn: .Model(named.logical.clone(), effort), at })
+}
+
+priv fn AgyReader.plan(mut r: AgyReader, step: std.json.Value, text: str, media: Media, index: Option<f64>, at: f64) {
+    r.close()
+    r.planners += 1
+    let key = match index { .Some(n) => js_number(n).encode(), .None => "p${r.planners}" }
+    let blocks: Vec<std.json.Value> = []
+    if filled_at(step, "thinking") is .Some(t) { blocks.push(thought(t)) }
+    if !text.is_empty() { blocks.push(text_block(text)) }
+    blocks.append_move(media.as_notes())
+    for raw in omp.core.items_at(step, "tool_calls") {
+        let id = "agy-$key-${r.calls.len()}"
+        let name = omp.core.text_or(raw, "name", "")
+        r.calls.push(if name.is_empty() { ("", "") } else { (id.clone(), name.clone()) })
+        if !name.is_empty() { blocks.push(tool_call(id, name, agy_args(omp.core.at(raw, "args"), r.is_short))) }
+    }
+    r.planner = index
+    r.results = 0
+    let stop = match omp.core.text_or(step, "status", "") { "ERROR" | "INVALID" => "error", "CANCELED" | "INTERRUPTED" => "aborted", _ => if r.pending() > 0 { "toolUse" } else { "stop" } }
+    // A failed turn is noted even when it said nothing.
+    if blocks.is_empty() && stop == "stop" { return }
+    let error = if stop == "error" { filled_at(step, "error") ?? "Antigravity planner step failed" } else { "" }
+    let usage = usage_of([number_at(step, "input_tokens") ?? 0.0, number_at(step, "output_tokens") ?? 0.0, number_at(step, "cache_read_tokens") ?? 0.0])
+    r.out.push(Placed { turn: .Message(agy_answer(blocks, r.label, stop, at, usage, error)), step: index, at })
+}
+
+/// The result of a call of the planner, if the step is one.
+priv fn AgyReader.take_result(mut r: AgyReader, step: std.json.Value, text: str, media: Media, index: Option<f64>, at: f64) -> bool {
+    let place = match (index, r.planner) { (.Some(i), .Some(p)) => i - p - 1.0, _ => r.results.to_f64() }
+    r.results += 1
+    if place < 0.0 || place >= r.calls.len().to_f64() { return false }
+    let n = place.to_u64()
+    let (id, name) = r.calls[n].clone()
+    if id.is_empty() { return false }
+    r.calls[n] = ("", "")
+    let status = omp.core.text_or(step, "status", "")
+    let output = bare_output(text)
+    if output.is_empty() { output = omp.core.text_or(step, "error", "") }
+    if output.is_empty() && status == "CLEARED" { output = "(output cleared by Antigravity)" }
+    let failed = ["ERROR", "INVALID", "CANCELED", "INTERRUPTED"].any({ s => s == status })
+    r.out.push(Placed { turn: .Message(tool_result(id, name, media.with_text(output), failed, at)), step: index, at })
+    if r.pending() == 0 { r.close() }
+    true
+}
+
+priv fn AgyReader.step(mut r: AgyReader, step: std.json.Value, at: f64, rules: omp.catalog.Rules) needs { std.sys.Fs, omp.catalog.Catalog } {
+    let kind = filled_at(step, "type") ?? "UNSPECIFIED"
+    let source = omp.core.text_or(step, "source", "")
+    let index = number_at(step, "step_index")
+    let text = omp.core.text_or(step, "content", "")
+    let error = omp.core.text_or(step, "error", "")
+    let media = media_of(step, r.media_dir)
+    match kind {
+        "USER_INPUT" => {
+            r.close()
+            let parts = media.with_text(request_text(text))
+            if parts.is_empty() { return }
+            let m = user_message(omp.core.list(parts), at)
+            if source == "USER_IMPLICIT" { m = with_field(m, "synthetic", .Bool(true)) }
+            r.out.push(Placed { turn: .Message(m), step: index, at })
+        },
+        "PLANNER_RESPONSE" => {
+            r.close()
+            r.follow_model(omp.core.text_or(step, "model", ""), rules, at)
+            r.plan(step, text, media, index, at)
+        },
+        "ERROR_MESSAGE" => {
+            let why = if !error.is_empty() { error } else if text.is_empty() { "Antigravity reported an error" } else { text }
+            r.beside(Placed { turn: .Message(agy_answer(media.as_notes(), r.label, "error", at, no_usage(), why)), step: index, at })
+        },
+        "CHECKPOINT" => {
+            r.close()
+            let end: Option<f64> = match index { .Some(n) => r.covered.lookup("$n"), .None => .None }
+            r.out.push(Placed { turn: .Compaction(text, end), step: index, at })
+        },
+        _ => {
+            if source == "MODEL" && r.take_result(step, text, media, index, at) { return }
+            let parts = media.with_text(if text.is_empty() { error } else { text })
+            if parts.is_empty() { return }
+            let details: Vec<(str, std.json.Value)> = [("stepType", .Str(kind.clone()))]
+            for k in ["source", "status"] { if filled_at(step, k) is .Some(s) { details.push((k.clone(), .Str(s.clone()))) } }
+            r.beside(Placed { turn: .Context(parts, object(details), kind != "EPHEMERAL_MESSAGE"), step: index, at })
+        },
+    }
+}
+
+/// Where the history a compaction kept begins: the first later step that is no result, whose call is summed up already.
+priv fn kept_from(all: Vec<Placed>, before: u64, end: Option<f64>) -> Option<u64> {
+    let .Some(last) = end else { return .None }
+    for i in 0..before {
+        let is_result = match all[i].turn { .Message(m) => omp.core.text_at(m, "role") == .Some("toolResult"), _ => false }
+        if all[i].step is .Some(n) { if n > last && !is_result { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn agy_id(i: u64) -> str { "agy-${base36(i + 1)}" }
+
+priv fn agy_entries(all: Vec<Placed>) -> Vec<omp.core.Entry> {
+    let out: Vec<omp.core.Entry> = []
+    let tools = translator(.Agy)
+    let parent: Option<str> = .None
+    for i in 0..all.len() {
+        let id = agy_id(i)
+        let time = iso_ms(all[i].at)
+        let more: Option<omp.core.Entry> = .None
+        out.push(match all[i].turn {
+            .Message(m) => foreign_entry("message", id, parent, time, [("message", tools.message(m, .Null))]),
+            .Model(model, effort) => {
+                if !effort.is_empty() { more = .Some(foreign_entry("thinking_level_change", "$id-thinking", .Some(id.clone()), time, [("thinkingLevel", .Str(effort.clone()))])) }
+                foreign_entry("model_change", id, parent, time, [("model", .Str("$AGY/$model"))])
+            },
+            .Context(content, details, in_context) => {
+                let fields: Vec<(str, std.json.Value)> = [("customType", .Str("agy-system")), ("content", omp.core.list(content.clone())), ("details", details.clone()), ("display", .Bool(true))]
+                if !in_context { fields.push(("excludeFromContext", .Bool(true))) }
+                foreign_entry("custom_message", id, parent, time, fields)
+            },
+            .Compaction(summary, end) => foreign_entry("compaction", id, parent, time, [
+                ("summary", .Str(if summary.is_empty() { "Context compacted by Antigravity." } else { summary.clone() })), ("shortSummary", .Str("Imported Antigravity compaction")),
+                ("firstKeptEntryId", .Str(agy_id(kept_from(all, i, end) ?? i))), ("tokensBefore", std.json.Value.from_u64(0)),
+            ]),
+        })
+        parent = .Some(id)
+        if more is .Some(e) {
+            parent = .Some(e.id.clone())
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// Reads and converts one conversation. `f.path` lies below agy's folder.
+pub fn read_agy(f: Foreign) -> Converted needs { std.sys.Fs, std.sys.Clock, std.sys.Random, omp.catalog.Catalog } fails { ImportError } {
+    let root = match (try f.path.find("/brain/")) { .Ok(at) => f.path[0..at].clone(), .Err(_) => "" }
+    let forms: Vec<str> = [f.path.clone()]
+    for p in agy_forms(root, f.id) { if p != f.path { forms.push(p.clone()) } }
+    let steps: Vec<std.json.Value> = []
+    let source = ""
+    for path in forms {
+        for file in agy_files(path) { for r in foreign_records(file) ?? [] { steps.push(r.value.clone()) } }
+        source = path.clone()
+        if !steps.is_empty() { break }
+    }
+    if steps.is_empty() { fail ImportError { message: "Antigravity session ${f.id} at ${f.path} has no readable steps" } }
+    steps = in_step_order(steps)
+    let has_checkpoint = steps.any({ s => omp.core.text_at(s, "type") == .Some("CHECKPOINT") })
+    let r = AgyReader {
+        is_short: source.ends_with("/transcript.jsonl"), media_dir: std.sys.Fs.resolve("${agy_logs(root, f.id)}/media") ?? ""
+        covered: if has_checkpoint { summed_up(root, f.id) } else { Map.new() }
+    }
+    let rules = omp.catalog.Rules.open()
+    let at = f.created
+    for s in steps {
+        let time = foreign_ms(omp.core.at(s, "created_at"), at)
+        at = std.num.max(at, time)
+        r.step(s, time, rules)
+    }
+    r.close()
+    Converted { cwd: f.cwd.clone(), title: f.title.clone(), title_trigger: "agy-import", entries: agy_entries(r.out) }
+}

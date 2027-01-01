@@ -1,0 +1,369 @@
+/// Devin's chat API (`devin-agent`): sign in with the key, let the router choose a model where there is one, then stream the answer as
+/// protobuf messages in Connect frames.
+namespace omp.llm.wire
+
+priv const DEVIN_URL: str = "https://server.codeium.com"
+priv const DEVIN_SERVICE: str = "/exa.api_server_pb.ApiServerService"
+/// From this size on, a refusal without a reason is taken for a full context.
+priv const DEVIN_LONG_HISTORY: u64 = 524_288
+priv const DEVIN_STOP_LENGTH: i32 = 3
+
+pub struct DevinAnswer {
+    pub draft: omp.llm.Draft
+    priv text: Option<u64> = .None
+    priv thinking: Option<u64> = .None
+    /// Id and place of every call.
+    priv calls: Vec<(str, u64)> = []
+    /// The id of the call that pieces without an id belong to.
+    priv active: str = ""
+    priv signed: DevinSignature
+    priv stop: i32 = 0
+    /// Something was said, so the answer cannot be asked for again unseen.
+    pub is_begun: bool = false
+}
+
+pub fn DevinAnswer.new(model: omp.core.Model, model_uid: str) -> DevinAnswer needs { std.sys.Clock } {
+    DevinAnswer { draft: omp.llm.Draft.new(model), signed: DevinSignature { model_uid: model_uid.clone() } }
+}
+
+/// One message of the answer. Everything in it is a piece of what has been sent before, except the usage.
+pub fn DevinAnswer.push(mut a: DevinAnswer, data: [u8], on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { proto.Error } {
+    let text = ""
+    let thinking = ""
+    let calls: Vec<omp.core.ToolCall> = []
+    let r = connect_reader(data)?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => a.keep_once("responseId", r.string(data, f)?),
+            3 => text = r.string(data, f)?,
+            5 => {
+                let s = r.enum_i32(data, f)?
+                if s != 0 { a.stop = s }
+            },
+            6 => calls.push(devin_call(r.child(data, f)?, data)?),
+            7 => a.draft.message.usage = devin_usage(r.child(data, f)?, data)?,
+            9 => thinking = r.string(data, f)?,
+            10 => a.signed.signature.push(r.string(data, f)?),
+            14 => a.bill("cost", std.json.Value.from_i64(r.int32(data, f)?.to_i64())),
+            18 => a.bill("committedCost", std.json.Value.from_i64(r.int32(data, f)?.to_i64())),
+            21 => a.signed.kind = first_of(r.string(data, f)?, a.signed.kind),
+            22 => a.bill("acuCost", std.json.Value.from_f64(r.double(data, f)?)),
+            23 => {
+                let uid = r.string(data, f)?
+                if !uid.is_empty() { a.draft.message.put_extra("upstreamModel", .Str(uid)) }
+            },
+            _ => {},
+        }
+    }
+    if !thinking.is_empty() {
+        let at = match a.thinking { .Some(at) => at, .None => a.draft.open_thinking(on) }
+        a.thinking = .Some(at)
+        a.draft.add(on, at, thinking)
+    }
+    if !text.is_empty() {
+        a.end_thinking(on)
+        let at = match a.text { .Some(at) => at, .None => a.draft.open_text(on) }
+        a.text = .Some(at)
+        a.draft.add(on, at, text)
+    }
+    if !calls.is_empty() {
+        a.end_text(on)
+        a.end_thinking(on)
+        for c in calls { a.call(c, on) }
+    }
+    if !thinking.is_empty() || !text.is_empty() || !calls.is_empty() { a.is_begun = true }
+}
+
+priv fn DevinAnswer.keep_once(mut a: DevinAnswer, key: str, value: str) {
+    if !value.is_empty() && a.draft.message.extra(key) is .None { a.draft.message.put_extra(key, .Str(value.clone())) }
+}
+
+priv fn DevinAnswer.end_text(mut a: DevinAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if a.text is .Some(at) { a.draft.close(on, at) }
+    a.text = .None
+}
+
+priv fn DevinAnswer.end_thinking(mut a: DevinAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if a.thinking is .Some(at) { a.draft.close(on, at) }
+    a.thinking = .None
+}
+
+/// A piece of a call. Some models behind Devin send all arguments so far each time, others only what is new.
+priv fn DevinAnswer.call(mut a: DevinAnswer, c: omp.core.ToolCall, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let id = first_of(c.id, a.active)
+    if id.is_empty() { return }
+    a.active = id.clone()
+    let known = a.calls.filter({ k => k.0 == id })
+    let at: u64 = if known.is_empty() { a.draft.open_call(on, id, c.name) } else { known[0].1 }
+    if known.is_empty() { a.calls.push((id.clone(), at)) } else if !c.name.is_empty() && a.draft.message.content[at].clone() is .Call(was) {
+        let named = was.clone()
+        named.name = c.name.clone()
+        a.draft.message.content[at] = .Call { call: named }
+    }
+    let piece = if c.arguments is .Str(s) { s.clone() } else { "" }
+    let before = a.draft.raw_arguments(at)
+    a.draft.add(on, at, if piece.starts_with(before) { piece[before.len()..piece.len()].clone() } else { piece })
+}
+
+/// Adds a price in Devin's own units to the usage.
+priv fn DevinAnswer.bill(mut a: DevinAnswer, key: str, amount: std.json.Value) {
+    if amount.as_f64() == .Some(0.0) { return }
+    let credits = omp.core.Obj.new()
+    if omp.core.field(a.draft.message.usage_carry, "credits") is .Some(was) { omp.core.each_field(was) { k, v => if k != key { credits.put(k, v.clone()) } } }
+    credits.put(key, amount.clone())
+    a.draft.message.usage_carry = [("credits", omp.core.Obj.done(move credits))]
+}
+
+/// Call when the connection has ended.
+pub fn DevinAnswer.finish(mut a: DevinAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    a.end_text(on)
+    a.end_thinking(on)
+    if !a.signed.signature.is_empty() {
+        // Gemini signs answers without visible thinking too; the next turn must send that back.
+        let at = a.draft.message.content.len()
+        for i in 0..a.draft.message.content.len() {
+            if a.draft.message.content[i] is .Thinking { .. } {
+                at = i
+                break
+            }
+        }
+        if at == a.draft.message.content.len() {
+            at = a.draft.open_thinking(on)
+            a.draft.close(on, at)
+        }
+        a.draft.sign(at, a.signed.store())
+    }
+    a.draft.close_all(on)
+    a.draft.message.stop = if !a.calls.is_empty() { .ToolUse } else if a.stop == DEVIN_STOP_LENGTH { .Length } else { .Stop }
+}
+
+/// The arguments stay text until they are whole.
+priv fn devin_call(move r: proto.Reader, data: [u8]) -> omp.core.ToolCall fails { proto.Error } {
+    let c = omp.core.ToolCall { id: "", name: "", arguments: .Null }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => c.id = r.string(data, f)?,
+            2 => c.name = r.string(data, f)?,
+            3 => c.arguments = .Str(r.string(data, f)?),
+            _ => {},
+        }
+    }
+    c
+}
+
+priv fn devin_usage(move r: proto.Reader, data: [u8]) -> omp.core.Usage fails { proto.Error } {
+    let u = omp.core.Usage {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 => u.input = r.uint64(data, f)?,
+            3 => u.output = r.uint64(data, f)?,
+            4 => u.cache_write = r.uint64(data, f)?,
+            5 => u.cache_read = r.uint64(data, f)?,
+            _ => {},
+        }
+    }
+    u
+}
+
+pub fn devin_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    let (uid, is_fast) = devin_model_uid(req)
+    let a = DevinAnswer.new(req.model, uid)
+    let end = try a.run(config, req, on)
+    let model = req.model.clone()
+    if is_fast && !is_router(model) {
+        a.draft.message.put_extra("serviceTier", .Str("priority"))
+        model.price = devin_lane_price(model)
+    }
+    match end { .Ok(_) => whole_reply(a.draft.clone(), model, on), .Err(t) => broken_reply(a.draft.clone(), t, model, on) }
+}
+
+priv fn is_router(m: omp.core.Model) -> bool { omp.llm.quirk(m, "modelRouter") }
+
+/// The fast twin has a price of its own.
+priv fn devin_lane_price(m: omp.core.Model) -> omp.core.Price {
+    let card = omp.core.at(omp.core.at(m.raw, "priorityLane") ?? .Null, "cost") ?? .Null
+    omp.core.Price { input: devin_rate(card, "input"), output: devin_rate(card, "output"), cache_read: devin_rate(card, "cacheRead"), cache_write: devin_rate(card, "cacheWrite") }
+}
+
+priv fn devin_rate(card: std.json.Value, key: str) -> f64 { match omp.core.at(card, key) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 } }
+
+priv fn DevinAnswer.run(mut a: DevinAnswer, config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool)
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { omp.llm.Trouble }
+{
+    let patience = omp.llm.Patience { first_ms: config.first_event_ms, idle_ms: config.idle_ms }
+    let turn = DevinTurn { key: secret_of(req), conversation: first_of(req.session_id, ""), model_uid: a.signed.model_uid.clone() }
+    if turn.conversation.is_empty() { turn.conversation = fresh_uuid() }
+    let base = devin_base(req.model.base_url)
+    let (token, own_base) = devin_user_token(devin_ask("auth", "$base/exa.auth_pb.AuthService/GetUserJwt", devin_sign_in(turn.key), patience)?)
+    if token.is_empty() { fail bad_answer("Devin auth error: GetUserJwt returned an empty user JWT") }
+    turn.user_token = token
+    if !own_base.is_empty() { base = devin_base(own_base) }
+
+    let messages = devin_replayable(req)
+    if is_router(req.model) {
+        let (permit, uid) = devin_assignment(devin_ask("AssignModel", "$base$DEVIN_SERVICE/AssignModel", devin_assign(req.model, turn, messages), patience)?)
+        if permit.is_empty() || uid.is_empty() { fail bad_answer("Devin AssignModel error: response carried no assignment JWT and model uid") }
+        turn.assignment = permit
+        turn.model_uid = uid.clone()
+        a.signed.model_uid = uid.clone()
+        a.draft.message.put_extra("upstreamModel", .Str(uid))
+    }
+    turn.execution = fresh_uuid()
+    let history = devin_history(req.model, turn.conversation, messages)
+    let s = match (try ByteStream.ask(devin_chat_request(req, "$base$DEVIN_SERVICE/GetChatMessage", devin_chat(req, turn, history))?, patience)) {
+        .Ok(s) => s,
+        .Err(r) => fail devin_refusal("API", r),
+    }
+    begin(mut a.draft, on)
+    let done = try a.read(mut s, req, history, on)
+    s.close()
+    done?
+    a.finish(on)
+}
+
+priv fn devin_base(url: str) -> str {
+    let base = url.trim().clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base.is_empty() { DEVIN_URL.clone() } else { base }
+}
+
+/// Ids of OpenAI's Responses APIs have two halves of which only the first is known here.
+priv fn devin_replayable(req: omp.core.ModelRequest) -> Vec<omp.core.Message> needs { std.sys.Clock } {
+    let halved: Vec<str> = []
+    for m in req.messages { if omp.llm.is_responses(m.api) { for c in m.calls() { halved.push(c.id.clone()) } } }
+    let out = omp.llm.replayable(req, { id => devin_call_id(if halved.contains(id) { omp.llm.call_half(id) } else { id }) })
+    // A turn that only held another model's thoughts does not count. The place of a turn goes into its id.
+    let thoughts: Vec<i64> = []
+    for m in req.messages {
+        if m.model != req.model.id && m.content.any({ b => match b { .Thinking { text, .. } => !text.trim().is_empty(), _ => false } }) { thoughts.push(m.timestamp) }
+    }
+    out = out.filter({ m => m.role != .Assistant || !m.content.is_empty() || !thoughts.contains(m.timestamp) })
+    for i in 0..out.len() {
+        out[i].call_id = devin_short_id(out[i].call_id)
+        for n in 0..out[i].content.len() {
+            if out[i].content[n].clone() is .Call(was) {
+                let call = was.clone()
+                call.id = devin_short_id(was.id)
+                out[i].content[n] = .Call { call }
+            }
+        }
+    }
+    out
+}
+
+/// Ids used twice got a `_dupN` at their end; the middle goes when that made them too long.
+priv fn devin_short_id(id: str) -> str {
+    let parts = id.split("_dup")
+    let tail = "_dup${parts[parts.len() - 1]}"
+    // Devin's own ids may be longer and go back as they came.
+    if id.len() <= DEVIN_CALL_ID_MOST || parts.len() < 2 || id.len() - tail.len() > DEVIN_CALL_ID_MOST { return id.clone() }
+    "${id[0..DEVIN_CALL_ID_MOST - tail.len()]}$tail"
+}
+
+priv fn devin_post(url: str, move body: Vec<u8>, headers: Vec<(str, str)>) -> http.ClientRequest fails { omp.llm.Trouble } {
+    let r = omp.llm.json_post(url, headers, "")?
+    r.with_bytes_body(move body)
+}
+
+/// One question with one protobuf answer.
+priv fn devin_ask(what: str, url: str, move body: Vec<u8>, patience: omp.llm.Patience) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble } {
+    let request = devin_post(url, move body, [("content-type", "application/proto"), ("connect-protocol-version", "1"), ("accept", "*/*")])?
+    let s = match (try ByteStream.ask(request, patience)) { .Ok(s) => s, .Err(r) => fail devin_refusal(what, r) }
+    let all: Vec<u8> = []
+    let done = try s.read_all(mut all)
+    s.close()
+    done?
+    all
+}
+
+priv fn devin_chat_request(req: omp.core.ModelRequest, url: str, body: Vec<u8>) -> http.ClientRequest fails { omp.llm.Trouble } {
+    let is_zipped = body.len() >= CONNECT_ZIP_LEAST
+    let headers: Vec<(str, str)> = [
+        ("content-type", "application/connect+proto"), ("connect-protocol-version", "1"), ("accept-encoding", "identity"), ("user-agent", "connect-go/1.18.1 (go1.26.3)"), ("connect-accept-encoding", "gzip"),
+    ]
+    if is_zipped { headers.push(("connect-content-encoding", "gzip")) }
+    for h in own_headers(req) { headers.push(h.clone()) }
+    devin_post(url, if is_zipped { connect_frame(std.compress.gzip.compress(body.view_of()).view_of(), 1u8) } else { connect_frame(body.view_of(), 0u8) }, headers)?
+}
+
+/// Two texts of a small answer, fields 1 and 2. Some servers zip the body without saying so; what cannot be read is empty.
+priv fn devin_pair(data: [u8]) -> (str, str) fails { proto.Error } {
+    let first = ""
+    let second = ""
+    let r = connect_reader(data)?
+    while r.next(data)? is .Some(f) {
+        match f.number() { 1 => first = r.string(data, f)?, 2 => second = r.string(data, f)?, _ => {} }
+    }
+    (first, second)
+}
+
+priv fn devin_user_token(data: Vec<u8>) -> (str, str) {
+    if (try devin_pair(data.view_of())) is .Ok(p) { return p }
+    let plain = std.compress.gzip.decompress(data.view_of(), CONNECT_FRAME_MOST) ?? return ("", "")
+    devin_pair(plain.view_of()) ?? ("", "")
+}
+
+priv fn devin_assignment(data: Vec<u8>) -> (str, str) {
+    if (try devin_nested_pair(data.view_of())) is .Ok(p) { return p }
+    let plain = std.compress.gzip.decompress(data.view_of(), CONNECT_FRAME_MOST) ?? return ("", "")
+    devin_nested_pair(plain.view_of()) ?? ("", "")
+}
+
+priv fn devin_nested_pair(data: [u8]) -> (str, str) fails { proto.Error } {
+    let r = connect_reader(data)?
+    while r.next(data)? is .Some(f) { if f.number() == 1 { return devin_pair(r.bytes_view(data, f)?)? } }
+    ("", "")
+}
+
+priv fn DevinAnswer.read(mut a: DevinAnswer, mut s: ByteStream, req: omp.core.ModelRequest, history: Vec<Vec<u8>>, on: omp.core.StreamEvent -> bool)
+    needs { http.Client, std.sys.Clock }
+    fails { omp.llm.Trouble }
+{
+    let frames = ConnectFrames {}
+    while s.next()? is .Some(chunk) {
+        frames.push(chunk)
+        loop {
+            let next = match (try frames.next()) {
+                .Ok(next) => next,
+                .Err(.TooLong { length }) => fail bad_answer("Devin Connect frame length $length exceeds $CONNECT_FRAME_MOST-byte cap"),
+                .Err(.Unreadable) => fail bad_answer("Devin sent a Connect frame that cannot be unpacked"),
+            }
+            let .Some(one) = next else { break }
+            if one.is_last {
+                a.end(std.bytes.to_str(one.payload.view_of()) ?? "", req, history)?
+                continue
+            }
+            if (try a.push(one.payload.view_of(), on)) is .Err(_) { fail bad_answer("Devin sent a message that is not protobuf") }
+            s.progress()
+            if a.draft.is_stopped { fail omp.llm.aborted() }
+        }
+    }
+}
+
+priv fn DevinAnswer.end(a: DevinAnswer, text: str, req: omp.core.ModelRequest, history: Vec<Vec<u8>>) fails { omp.llm.Trouble } {
+    let t = devin_ending(text) ?? return
+    // System prompt and tools do not count: making the conversation shorter would not shrink them.
+    if !a.is_begun && devin_is_opaque(text) && devin_old_bytes(req.messages, history) >= DEVIN_LONG_HISTORY {
+        t.failure.kind = .ContextOverflow
+        t.failure.final = false
+        t.is_transient = false
+    }
+    fail t
+}
+
+/// Size of the conversation without what the user says now.
+priv fn devin_old_bytes(messages: Vec<omp.core.Message>, history: Vec<Vec<u8>>) -> u64 {
+    let now: u64 = 0
+    let n = messages.len()
+    if n > 0 && messages[n - 1].role == .User { now = 1 }
+    // A notice of the harness after the prompt belongs to the prompt.
+    if n > 0 && messages[n - 1].role == .Developer {
+        while now < n && (messages[n - 1 - now].role == .User || messages[n - 1 - now].role == .Developer) { now += 1 }
+    }
+    let size: u64 = 0
+    for i in 0..history.len() { if i + now < history.len() { size += proto.size_ld(3, history[i].len()) } }
+    size
+}

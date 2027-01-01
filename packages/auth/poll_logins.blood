@@ -1,0 +1,161 @@
+/// Sign-ins in the browser whose end is learned by asking the provider again and again.
+namespace omp.auth
+
+priv fn json_of(fields: Vec<(str, str)>) -> Send {
+    let o = omp.core.Obj.new()
+    for (k, v) in fields { o.text(k, v) }
+    .Json { value: omp.core.Obj.done(move o) }
+}
+
+priv fn kilo_look(code: str) -> Look needs { http.Client } fails { AuthError } {
+    let a = call(.Get, "https://api.kilo.ai/api/device-auth/codes/${encoded(code)}", [], .None)?
+    let status = if is_good(a) { omp.core.text_or(a.body, "status", "") } else { "" }
+    if a.status == 202 { return .Pending }
+    if a.status == 403 || status == "denied" { return .Failed { message: "Authorization was denied" } }
+    if a.status == 410 || status == "expired" { return .Failed { message: "Authorization code expired. Please try again." } }
+    if !is_good(a) { return .Failed { message: "Failed to poll device authorization: ${a.status}" } }
+    if status == "approved" && has_text(a.body, "token") { .Done { value: a.body.clone() } } else { .Pending }
+}
+
+priv fn login_kilo() -> std.json.Value needs { SignIn, http.Client, std.sys.Clock, std.tasks.Tasks } fails { AuthError } {
+    let a = call(.Post, "https://api.kilo.ai/api/device-auth/codes", [("Content-Type", "application/json")], .None)?
+    if a.status == 429 { fail AuthError { message: "Too many pending authorization requests. Please try again later.", status: 429 } }
+    if !is_good(a) { fail AuthError { message: "Failed to initiate device authorization: ${a.status}", status: a.status } }
+    let code = omp.core.text_or(a.body, "code", "")
+    let page = omp.core.text_or(a.body, "verificationUrl", "")
+    let expires = number(omp.core.at(a.body, "expiresIn") ?? .Null) ?? 0
+    if code.is_empty() || page.is_empty() || expires <= 0 { fail AuthError.of("Kilo device authorization response missing required fields") }
+    SignIn.show(page, .None, "Enter code: $code")
+    let done = match try poll_until(5.0, expires, { => try kilo_look(code) }) {
+        .Ok(v) => v.clone(),
+        .Err(e) => if e.code == "timeout" { fail AuthError { message: "Authentication timed out. Please try again.", code: "timeout" } } else { fail e },
+    }
+    key_as_login(omp.core.text_or(done, "token", ""), "", now_ms().to_i64() + 31_536_000_000)
+}
+
+priv const CODEX_DEVICE_URL: str = "https://auth.openai.com/api/accounts/deviceauth"
+
+/// ChatGPT without a browser on this machine.
+priv fn login_codex_device() -> std.json.Value needs { SignIn, http.Client, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { AuthError } {
+    let p = policy("openai-codex") ?? fail AuthError.of("Unknown OAuth provider: openai-codex")
+    let client = var_of(client_vars(p)?, "client_id")
+    SignIn.progress("Initiating device authorization…")
+    let a = call(.Post, "$CODEX_DEVICE_URL/usercode", [], json_of([("client_id", client.clone())]), 15_000)?
+    if !is_good(a) { fail AuthError { message: "Device authorization initiation failed: ${a.status}", status: a.status } }
+    let id = omp.core.text_or(a.body, "device_auth_id", "")
+    let code = omp.core.text_or(a.body, "user_code", "")
+    if id.is_empty() || code.is_empty() { fail AuthError.of("Device authorization response missing required fields") }
+    let seconds = std.num.parse_i64(scalar(omp.core.at(a.body, "interval") ?? .Null)) ?? 5
+    let wait = (if seconds <= 0 { 5 } else { seconds }) * 1000 + 3_000
+    SignIn.show("https://auth.openai.com/codex/device", .None, "Enter code: $code")
+    SignIn.progress("Waiting for browser authorization (code: $code)…")
+    for i in 0..120 {
+        pause(if i == 0 { std.num.min(wait, 5_000) } else { wait })?
+        let look = call(.Post, "$CODEX_DEVICE_URL/token", [], json_of([("device_auth_id", id.clone()), ("user_code", code.clone())]), 15_000)?
+        if look.status == 403 || look.status == 404 { continue }
+        if !is_good(look) { fail AuthError { message: "Device token polling failed: ${look.status}", status: look.status } }
+        let grant = omp.core.text_or(look.body, "authorization_code", "")
+        let verifier = omp.core.text_or(look.body, "code_verifier", "")
+        if grant.is_empty() || verifier.is_empty() { fail AuthError.of("Device token response missing authorization_code or code_verifier") }
+        SignIn.progress("Exchanging authorization code for tokens…")
+        let vars = Vars { of: [] }
+        let fields: Vec<(str, str)> = [("grant_type", "authorization_code"), ("client_id", client), ("code", grant), ("code_verifier", verifier), ("redirect_uri", "https://auth.openai.com/deviceauth/callback")]
+        let rule = omp.core.at(p.rule, "login") ?? .Null
+        let got = token_call("openai-codex", omp.core.at(rule, "token") ?? .Null, fields, vars, [], .Null, .Exchange)?
+        let login = login_of("openai-codex", omp.core.at(rule, "credential") ?? .Null, got.body, .Null)?
+        return after_grant("openai-codex-profile", login, got.body, true, .Null)?
+    }
+    fail AuthError { message: "Device authorization timed out — user did not complete login in time", code: "timeout" }
+}
+
+/// Cursor's page and this program meet at a random id; only the holder of the verifier gets the tokens.
+priv fn login_cursor() -> std.json.Value needs { SignIn, http.Client, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { AuthError } {
+    let proof = new_proof()?
+    let id = random_uuid()?
+    SignIn.show("https://cursor.com/loginDeepControl?${form([("challenge", proof.challenge.clone()), ("uuid", id.clone()), ("mode", "login"), ("redirectTarget", "cli")])}", .None, "")
+    SignIn.progress("Waiting for browser authentication...")
+    let wait: f64 = 1000.0
+    let misses: u64 = 0
+    for _ in 0..150 {
+        pause(wait.to_i64())?
+        match move (try call(.Get, "https://api2.cursor.sh/auth/poll?uuid=$id&verifier=${proof.verifier}", [], .None)) {
+            .Ok(a) if a.status == 404 => {
+                misses = 0
+                wait = std.num.min(wait * 1.2, 10_000.0)
+            },
+            .Ok(a) if is_good(a) && a.body.is_object() => return with_cursor_email(cursor_login(omp.core.text_or(a.body, "accessToken", ""), omp.core.text_or(a.body, "refreshToken", ""))),
+            _ => {
+                misses += 1
+                if misses >= 3 { fail AuthError.of("Too many consecutive errors during Cursor auth polling") }
+            },
+        }
+    }
+    fail AuthError { message: "Cursor authentication polling timeout", code: "timeout" }
+}
+
+priv const MISTRAL: str = "https://console.mistral.ai"
+priv const MISTRAL_EXPIRED: str = "Mistral sign-in expired; run /login again"
+
+/// Only addresses of Mistral's console may be opened or asked.
+priv fn mistral_url(url: str, base: str, message: str) -> str fails { AuthError } {
+    let whole = "$MISTRAL$base"
+    if url == whole || url.starts_with("$whole/") || url.starts_with("$whole?") { return url.clone() }
+    fail AuthError.of("$message: unexpected URL $url")
+}
+
+/// What one answer means, or nothing when it is no answer at all.
+priv fn mistral_state(a: Answer) -> Option<Look> {
+    if a.status == 410 { return .Some(.Failed { message: MISTRAL_EXPIRED }) }
+    if a.status == 429 {
+        let after = (a.headers.get("retry-after") ?? "").trim()
+        return .Some(.SlowDown { wait_ms: std.num.min((std.num.parse_i64(after) ?? 0) * 1000, 30_000) })
+    }
+    if !is_good(a) || !has_text(a.body, "status") { return .None }
+    .Some(match omp.core.text_or(a.body, "status", "") {
+        "pending" => .Pending,
+        "completed" => if has_text(a.body, "exchange_token") { .Done { value: a.body.clone() } } else { .Failed { message: "Mistral sign-in completed without an exchange token" } },
+        "expired" => .Failed { message: MISTRAL_EXPIRED },
+        "denied" => .Failed { message: "Mistral sign-in was denied" },
+        "error" => .Failed { message: if has_text(a.body, "message") { omp.core.text_or(a.body, "message", "") } else { "Mistral sign-in failed" } },
+        other => .Failed { message: "Mistral sign-in returned unknown state \"$other\"" },
+    })
+}
+
+/// Vibe Code's sign-in. It ends in an ordinary API key that counts against the plan.
+priv fn login_mistral() -> str needs { SignIn, http.Client, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { AuthError } {
+    let proof = new_proof()?
+    let message = "Failed to start Mistral browser sign-in"
+    let a = call(.Post, "$MISTRAL/api/vibe/sign-in", [], json_of([("code_challenge", proof.challenge.clone()), ("code_challenge_method", "S256")]))?
+    if !is_good(a) { fail AuthError { message: "$message: HTTP ${a.status}", status: a.status } }
+    let id = omp.core.text_or(a.body, "process_id", "")
+    if id.is_empty() { fail AuthError.of("$message: process_id must be non-empty") }
+    let .Ok(ends) = try std.time.parse_rfc3339(omp.core.text_or(a.body, "expires_at", "")) else { fail AuthError.of("$message: invalid expires_at") }
+    let page = mistral_url(omp.core.text_or(a.body, "sign_in_url", ""), "", message)?
+    let poll = mistral_url(omp.core.text_or(a.body, "poll_url", ""), "/api", message)?
+    SignIn.show(page, .None, "Sign in with your Mistral account and approve Mistral Vibe access, then return here.")
+    SignIn.progress("Waiting for Mistral sign-in to complete...")
+    let misses: u64 = 0
+    let left = std.num.max((ends.ns / 1_000_000 - now_ms().to_i64()) / 1000, 0)
+    let done = poll_until(3.0, left, { =>
+        let answer = try call(.Get, poll, [], .None)
+        let state: Option<Look> = match answer { .Ok(x) => mistral_state(x), .Err(_) => .None }
+        match move state {
+            .Some(look) => { misses = 0; .Ok(look) },
+            .None => {
+                misses += 1
+                let why = match answer { .Ok(x) => if is_good(x) { "malformed response" } else { "HTTP ${x.status}" }, .Err(_) => "request failed" }
+                .Ok(if misses < 3 { .Pending } else { .Failed { message: "Mistral sign-in status unavailable: $why" } })
+            },
+        }
+    })?
+    SignIn.progress("Exchanging sign-in for a Mistral API key...")
+    let got = call(.Post, "$MISTRAL/api/vibe/sign-in/${encoded(id)}/exchange", [], json_of([("exchange_token", omp.core.text_or(done, "exchange_token", "")), ("code_verifier", proof.verifier)]))?
+    if got.status == 403 && omp.core.uint_at(got.body, "error_code") == .Some(9004) {
+        fail AuthError { message: "Your Mistral workspace can't be used for Mistral Vibe; run /login again and pick another workspace in the browser, or ask your administrator", status: 403 }
+    }
+    let failed = "Failed to exchange Mistral sign-in for an API key"
+    if !is_good(got) { fail AuthError { message: "$failed: HTTP ${got.status}", status: got.status } }
+    let key = omp.core.text_or(got.body, "api_key", "")
+    if key.is_empty() { fail AuthError.of("$failed: api_key must be non-empty") }
+    key
+}

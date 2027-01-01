@@ -1,0 +1,90 @@
+/// How Codex refuses: over HTTP, and in the middle of an answer.
+namespace omp.llm.wire
+
+priv const CODEX_RETRY_TEXT: str = r"processing your request|retry your request|temporar(?:y|ily)|overloaded|service.?unavailable|internal error|server error"
+/// A gateway written in Python that lost its own connection.
+priv const CODEX_GATEWAY_LOST: str = r"<StreamReset stream_id:\d+, error_code:(?:2|7), remote_reset:True>|peer closed connection without sending complete message body \(incomplete chunked read\)"
+priv const CODEX_EVENT_SHOWN: u64 = 800
+
+priv fn codex_minutes(resets_at: Option<f64>, now_ms: i64) -> str {
+    let .Some(at) = resets_at else { return "" }
+    if at == 0.0 { return "" }
+    let minutes = std.num.max(((at * 1000.0 - now_ms.to_f64()) / 60_000.0 + 0.5).floor(), 0.0)
+    " Try again in ~${minutes.to_i64()} min."
+}
+
+/// When the first number of a header's text is meant.
+priv fn codex_number(headers: http.ClientHeaders, name: str) -> Option<f64> { (try std.num.parse_f64((headers.get(name) ?? "").trim())).ok() }
+
+/// A status outside 2xx. A spent plan and a rate limit are said in words of our own, with the time until it helps to ask again.
+pub fn codex_refusal(t: omp.llm.Trouble, headers: http.ClientHeaders, body: str, now_ms: i64) -> omp.llm.Trouble {
+    let out = t.clone()
+    let status = t.failure.status
+    let v = std.json.Value.parse(body) ?? {
+        out.message = if body.is_empty() { "Request failed" } else { body.clone() }
+        return out
+    }
+    let e = omp.core.at(v, "error") ?? .Null
+    let code = match omp.core.at(e, "code") { .Some(.Str(s)) => s.clone(), .None | .Some(.Null) => omp.core.text_or(e, "type", ""), .Some(other) => other.encode() }
+    let own_reset: Option<f64> = match omp.core.at(e, "resets_at") { .Some(x) => x.as_f64(), .None => .None }
+    let resets: Vec<Option<f64>> = [codex_number(headers, "x-codex-primary-reset-at"), codex_number(headers, "x-codex-secondary-reset-at")]
+    let friendly = ""
+    if omp.llm.says(code, "usage_limit_reached|usage_not_included") {
+        let plan = omp.core.text_or(e, "plan_type", "")
+        let when: Option<f64> = if own_reset is .Some(_) { own_reset } else if resets[0] is .Some(_) { resets[0] } else { resets[1] }
+        friendly = "You have hit your ChatGPT usage limit${if plan.is_empty() { "" } else { " (${std.text.ascii_lower_str(plan)} plan)" }}.${codex_minutes(when, now_ms)}"
+    } else if status == 429 || omp.llm.says(code, "rate_limit_exceeded") {
+        // Only a window that is spent says when it ends; one with room left would announce hours for a pause of seconds.
+        let spent: Option<f64> = .None
+        for i in 0u64..2 {
+            let used = codex_number(headers, if i == 0 { "x-codex-primary-used-percent" } else { "x-codex-secondary-used-percent" }) ?? 0.0
+            if used >= 100.0 && resets[i] is .Some(at) { spent = .Some(std.num.max(spent ?? 0.0, at)) }
+        }
+        friendly = "ChatGPT rate limit exceeded.${codex_minutes(if own_reset is .Some(_) { own_reset } else { spent }, now_ms)}"
+    }
+    let said = omp.core.text_or(e, "message", "")
+    out.message = if !friendly.is_empty() { friendly } else if !said.is_empty() { said } else if body.is_empty() { "Request failed" } else { body.clone() }
+    out.failure.code = code
+    out
+}
+
+/// `error` or `response.failed`. `is_transient` says that the same request may be sent once more.
+pub fn codex_failure(event: std.json.Value, now_ms: i64) -> omp.llm.Trouble {
+    let response = omp.core.at(event, "response") ?? .Null
+    let e = match omp.core.at(event, "error") { .Some(x) if x.is_object() => x, _ => omp.core.at(response, "error") ?? .Null }
+    let code = first_of(first_of(omp.core.text_or(e, "code", ""), omp.core.text_or(e, "type", "")), omp.core.text_or(event, "code", ""))
+    let said = omp.core.text_at(e, "message") ?? omp.core.text_at(event, "message") ?? omp.core.text_or(response, "message", "")
+    let status = omp.core.text_at(response, "status") ?? omp.core.text_or(event, "status", "")
+    let meta: Vec<str> = []
+    if !code.is_empty() { meta.push("code=$code") }
+    if !status.is_empty() { meta.push("status=$status") }
+    let facts = if meta.is_empty() { "" } else { " (${std.text.join(meta, ", ")})" }
+    let kind = if omp.core.text_or(event, "type", "") == "error" { "error event" } else { "response failed" }
+    let text = if !said.is_empty() { "Codex $kind: $said$facts" } else if !meta.is_empty() { "Codex $kind$facts" } else { "Codex $kind: ${codex_shown(event.encode())}" }
+    if code == "usage_limit_reached" && omp.core.at(e, "resets_at") is .Some(at) {
+        let ms = ((at.as_f64() ?? 0.0) * 1000.0).to_i64()
+        if ms > now_ms { text.push(" retry-after=${media_iso_millis(std.time.Timestamp { ns: ms * 1_000_000 })}") }
+    }
+    let t = omp.llm.text_trouble(text, code)
+    let retried = ["model_error", "server_error", "internal_error", "upstream_stream_break", "upstream_stream_truncated", "unsupported_native_inflight_message"]
+    let lower = std.text.ascii_lower_str(code)
+    t.is_transient = retried.any({ c => c == lower }) || !said.is_empty() && (omp.llm.says(said, CODEX_RETRY_TEXT) || omp.llm.says(said, CODEX_GATEWAY_LOST))
+    t.failure.retry_after_ms = codex_asked_wait(e, event, now_ms)
+    t
+}
+
+/// The wait the error's own `headers` ask for, else those of the event.
+priv fn codex_asked_wait(e: std.json.Value, event: std.json.Value, now_ms: i64) -> Option<u64> {
+    for holder in [e.clone(), event.clone()] {
+        let headers = http.ClientHeaders.new()
+        omp.core.each_field(omp.core.at(holder, "headers") ?? .Null) { k, v => if v is .Str(s) { headers.set(k, s) ?? () } }
+        if omp.llm.retry_after_ms(headers, std.time.Timestamp { ns: now_ms * 1_000_000 }) is .Some(ms) { return .Some(ms) }
+    }
+    .None
+}
+
+priv fn codex_shown(json: str) -> str {
+    let n = utf16_len(json)
+    if n <= CODEX_EVENT_SHOWN { return json.clone() }
+    "${utf16_head(json, CODEX_EVENT_SHOWN)}…[truncated ${n - CODEX_EVENT_SHOWN}]"
+}

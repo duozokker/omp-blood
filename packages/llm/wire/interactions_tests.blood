@@ -1,0 +1,86 @@
+/// Plays upstream's recorded turns with Gemini's Interactions API. A script outside this repo wrote `testdata/interactions.json`.
+namespace omp.llm.wire
+
+priv fn interactions_said_by(c: std.json.Value) -> Vec<WireSaid> {
+    omp.core.items_at(c, "answers").map({ a => {
+        let headers: Vec<(str, str)> = [("Content-Type", "text/event-stream")]
+        omp.core.each_field(omp.core.at(a, "headers") ?? .Null) { k, v => if v is .Str(s) { headers.push((k.clone(), s.clone())) } }
+        WireSaid { status: (omp.core.uint_at(a, "status") ?? 0).to_u16(), headers, body: std.bytes.of_str(omp.core.text_or(a, "body", "")) }
+    } })
+}
+
+/// The reply in one line. Ids made up on the way are random upstream.
+priv fn interactions_line(m: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for b in omp.core.items_at(m, "content") {
+        let id = omp.core.text_or(b, "id", "")
+        out.push("${omp.core.text_or(b, "type", "")} ${if id.contains("_") { "new" } else { id }} ${omp.core.text_or(b, "name", "")} ${omp.core.text_or(b, "text", "")}${omp.core.text_or(b, "thinking", "")} ${(omp.core.at(b, "arguments") ?? .Null).encode()} ${omp.core.text_or(b, "thoughtSignature", "")}${omp.core.text_or(b, "thinkingSignature", "")} ${omp.core.flag_at(b, "summary") ?? false}")
+    }
+    let u = omp.core.at(m, "usage") ?? .Null
+    let counts = ["input", "output", "cacheRead", "totalTokens", "reasoningTokens"].to_vec().map({ k => "${omp.core.uint_at(u, k) ?? 0}" })
+    "${omp.core.text_or(m, "stopReason", "")} ${std.text.join(out, "|")} [${std.text.join(counts, " ")}] ${omp.core.text_or(m, "errorMessage", "")}"
+}
+
+test "interactions: requests, answers and refusals equal to upstream's" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        let data = std.json.Value.parse(std.sys.Fs.read_text("packages/llm/wire/testdata/interactions.json")?)?
+        let cases = omp.core.items_at(data, "cases")
+        let wrong: u64 = 0
+        for c in cases {
+            http.ClientStubCtrl.clear_requests()
+            let req = caught_request(omp.core.at(data, "models") ?? .Null, c)
+            let reply = provide { WireServer(interactions_said_by(c)) } { interactions_stream(omp.llm.LlmConfig {}, req, { _ => true }) }
+            let sent = http.ClientStubCtrl.requests()
+            let want = omp.core.items_at(c, "sent")
+            let name = omp.core.text_or(c, "name", "")
+            let ok = sent.len() == want.len()
+            if !ok { std.sys.Stdio.eprintln("$name: ${sent.len()} requests, not ${want.len()}") }
+            if !sent.is_empty() && !want.is_empty() && omp.core.at(want[0], "body") is .Some(body) {
+                let mine = std.json.Value.parse(match sent[0].body { .Json { data } => data.clone(), _ => "" }) ?? .Null
+                if sent[0].url != omp.core.text_or(want[0], "url", "") || !schema_json_same(mine, body) {
+                    ok = false
+                    std.sys.Stdio.eprintln("$name\n  got  ${sent[0].url} ${mine.encode()}\n  want ${body.encode()}")
+                }
+                assert sent[0].headers.get("authorization") == .Some("Bearer k") && (sent[0].headers.get("user-agent") ?? "").starts_with("omp/")
+            }
+            let (got_line, want_line) = (interactions_line(reply.message.to_json()), interactions_line(omp.core.at(c, "result") ?? .Null))
+            if got_line != want_line {
+                ok = false
+                std.sys.Stdio.eprintln("$name\n  got  $got_line\n  want $want_line")
+            }
+            if !ok { wrong += 1 }
+            if wrong > 4 { break }
+        }
+        assert cases.len() > 90 && wrong == 0 && http.ClientStubCtrl.open_body_count() == 0
+    } }
+}
+
+priv fn interactions_play(answers: Vec<(u16, str)>) -> (omp.core.Reply, u64, Vec<u64>) {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let said = answers.map({ a => WireSaid { status: a.0, headers: [("Content-Type", "text/event-stream")], body: std.bytes.of_str(a.1) } })
+        let waits: Vec<u64> = []
+        let req = ask(omp.core.Model { id: "g", name: "g", api: "google-interactions", provider: "google-ai-ultra" })
+        req.headers = [("User-Agent", "spoofed/1.0")]
+        let reply = provide { WireServer(said) } { interactions_stream(omp.llm.LlmConfig {}, req) { e =>
+            if e is .Retry { delay_ms, .. } { waits.push(delay_ms) }
+            true
+        } }
+        for r in http.ClientStubCtrl.requests() { assert (r.headers.get("user-agent") ?? "").starts_with("omp/") }
+        (reply, http.ClientStubCtrl.request_count(), waits)
+    }
+}
+
+test "interactions: what is asked again and what is not" {
+    let fine = "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"17\"}}\n\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n"
+    let busy = r#"{"error":{"message":"The model is overloaded.","code":"unavailable"}}"#
+    let (down, asked, waits) = interactions_play([(503, busy)])
+    assert asked == 3 && waits == [2_000, 4_000] && (down.failure ?? omp.core.Failure { kind: .Aborted }).final
+    let (burst, twice, _) = interactions_play([(429, r#"{"error":{"message":"Too many requests, please slow down.","code":"too_many_requests"}}"#), (200, fine.clone())])
+    assert burst.message.text() == "17" && twice == 2
+    let setup = r#"{"error":{"message":"Grant the role. Propagation of the new permission may take a few minutes.","code":"permission_denied"}}"#
+    let (ready, tries, pauses) = interactions_play([(403, setup.clone()), (403, setup.clone()), (200, fine.clone())])
+    assert ready.message.text() == "17" && tries == 3 && pauses == [2_000, 4_000]
+    // Cut off before anything was shown: once more.
+    let (again, cut, _) = interactions_play([(200, "data: {\"event_type\":\"interaction.created\"}\n\n"), (200, fine.clone())])
+    assert again.message.text() == "17" && cut == 2
+}
