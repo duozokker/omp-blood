@@ -492,16 +492,16 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-362 (P2) One run is a bidirectional Connect/protobuf (`agent.v1`) stream to the Cursor API over HTTP/2, carrying history as content-addressed blobs the server asks for by id. packages/ai/src/providers/cursor.ts:2016
 - [ ] WIRE-363 (P2) Without HTTP/2 (`h2 is not supported`, e.g. a TLS-intercepting proxy) it uses the HTTP/1.1 RunSSE plus BidiAppend transport, remembered for 10 minutes; a transport option can force either. packages/ai/src/providers/cursor.ts:613
 - [ ] WIRE-364 (P2) The server drives tools: read, ls, grep, write, delete, shell (also streaming), diagnostics, MCP calls and resources, and the pi* variants are executed by the host's handlers and answered with typed results, rejections or errors. packages/ai/src/providers/cursor.ts:2241
-- [ ] WIRE-365 (P2) Requests the client does not support are answered `Not implemented by this client`, so the run never hangs. packages/ai/src/providers/cursor.ts:296
+- [x] WIRE-365 (P2) Requests the client does not support are answered `Not implemented by this client`, so the run never hangs. packages/ai/src/providers/cursor.ts:296
 - [ ] WIRE-366 (P2) Server-executed tools show in the transcript as tool calls paired with their results. packages/ai/src/providers/cursor.ts:4082
-- [ ] WIRE-367 (P2) Host tools are advertised as MCP tools; the allowed-tools header and dynamic tools rule tell the server which native tools are bridged. packages/ai/src/providers/cursor.ts:228
-- [ ] WIRE-368 (P2) Caller headers that would override protocol or identity headers are dropped. packages/ai/src/providers/cursor.ts:140
-- [ ] WIRE-369 (P2) Structured errors read `Cursor <NAME>: title: detail` with a status from the code table (401/403/404/413/429, else 503 if retryable or 400); others read `Connect error <code>: <message>`. packages/ai/src/providers/cursor.ts:474
-- [ ] WIRE-370 (P2) Retryable failures retry up to 5 times from 500 ms; unknown model and rejected conversation are told apart. packages/ai/src/providers/cursor.ts:294
+- [x] WIRE-367 (P2) Host tools are advertised as MCP tools; the allowed-tools header and dynamic tools rule tell the server which native tools are bridged. packages/ai/src/providers/cursor.ts:228
+- [x] WIRE-368 (P2) Caller headers that would override protocol or identity headers are dropped. packages/ai/src/providers/cursor.ts:140
+- [x] WIRE-369 (P2) Structured errors read `Cursor <NAME>: title: detail` with a status from the code table (401/403/404/413/429, else 503 if retryable or 400); others read `Connect error <code>: <message>`. packages/ai/src/providers/cursor.ts:474
+- [x] WIRE-370 (P2) Retryable failures retry up to 5 times from 500 ms; unknown model and rejected conversation are told apart. packages/ai/src/providers/cursor.ts:294
 - [ ] WIRE-371 (P2) A run waiting on host tools is parked and resumed with the results on the next step (idle limit 30 minutes). packages/ai/src/providers/cursor.ts:1868
 - [ ] WIRE-372 (P2) Todo updates, turn-ended usage and conversation checkpoints from the server update the todo list, token usage and stored state. packages/ai/src/providers/cursor.ts:4438
-- [ ] WIRE-373 (P2) Max mode and the wire model id are derived from the chosen model and effort. packages/ai/src/providers/cursor.ts:5281
-- [ ] WIRE-374 (P3) pi* tool arguments are mapped onto local tools (path with line ranges, grep skip and limits, shell timeouts) and results report truncation. packages/ai/src/providers/cursor-pi-args.ts:37
+- [x] WIRE-373 (P2) Max mode and the wire model id are derived from the chosen model and effort. packages/ai/src/providers/cursor.ts:5281
+- [x] WIRE-374 (P3) pi* tool arguments are mapped onto local tools (path with line ranges, grep skip and limits, shell timeouts) and results report truncation. packages/ai/src/providers/cursor-pi-args.ts:37
 
 ### GitLab Duo
 - [x] WIRE-375 (P2) GitLab Duo exchanges the GitLab token for a direct-access token (cached 25 minutes) and routes the model through cloud.gitlab.com's Anthropic or OpenAI proxy. packages/ai/src/providers/gitlab-duo.ts:18
@@ -600,7 +600,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 ### Mid-conversation tools, Cursor queries and blobs
 - [ ] WIRE-451 (P2) Tools added or redefined during a conversation are planned per model (carried as additional tools, or redeclared at the head) and recorded on the assistant message so replay matches. packages/ai/src/utils/tool-changes.ts:51
 - [ ] WIRE-452 (P2) Which models can carry additional tools, and whether only new or any tool may be redefined, is decided by the model's compat. packages/ai/src/utils/tool-carry.ts:36
-- [ ] WIRE-453 (P2) Cursor's interaction queries (web search, Exa, web fetch, ask question, switch mode, create plan, VM setup) are each answered so the run continues. packages/ai/src/providers/cursor/interaction-query.ts:107
+- [x] WIRE-453 (P2) Cursor's interaction queries (web search, Exa, web fetch, ask question, switch mode, create plan, VM setup) are each answered so the run continues. packages/ai/src/providers/cursor/interaction-query.ts:107
 - [x] WIRE-454 (P2) Images stored as blob references are not sent as data when unresolved; a placeholder goes instead. packages/ai/src/utils/blob-ref.ts:45
 
 ## Gaps
