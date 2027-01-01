@@ -63,7 +63,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-006 (P1) The default `maxTokens` is `options.maxTokens ?? model.maxTokens`; with `cacheReplay` on a Responses surface it is 16. packages/ai/src/stream.ts:1664
 - [x] WIRE-007 (P1) Sampling options are dropped when `compat.supportsSamplingParams === false` (all seven), and `temperature`/`top_p`/`top_k` individually when the route's allowed list omits them. packages/ai/src/stream.ts:854
 - [x] WIRE-008 (P1) Tool choice mapping: Anthropic/Bedrock `required`→`any`, named → `{type:"tool",name}`; OpenAI `any`→`required`, named → `{type:"function",function:{name}}`; Google `required`→`any`, named → `{mode:"ANY",allowedFunctionNames:[name]}`; `computer` maps to nothing. packages/ai/src/stream.ts:1378
-- [ ] WIRE-009 (P1) A requested effort is clamped/mapped to the model: listed efforts pass, `compat.reasoningEffortMap`/`thinking.effortMap` entries pass, an unsupported one raises the catalog's unsupported-effort error; a model with `reasoning` but no `thinking` metadata sends no effort. packages/ai/src/stream.ts:1472
+- [x] WIRE-009 (P1) A requested effort is clamped/mapped to the model: listed efforts pass, `compat.reasoningEffortMap`/`thinking.effortMap` entries pass, an unsupported one raises the catalog's unsupported-effort error; a model with `reasoning` but no `thinking` metadata sends no effort. packages/ai/src/stream.ts:1472
 - [x] WIRE-010 (P1) Without a requested effort (or with `disableReasoning`/`forceReasoningOff`) unverified thinking controls stay off the wire. packages/ai/src/stream.ts:912
 - [x] WIRE-011 (P1) Models with mandatory reasoning (`thinking.requiresEffort`, not `suppressWhenOff`) clamp "off" to the default/lowest supported effort. packages/ai/src/stream.ts:1517
 - [x] WIRE-012 (P1) Anthropic thinking budgets by effort: minimal 1024, low 4096, medium 8192, high 16384, xhigh 32768, max 32768; `thinkingBudgets[effort]` overrides; a budget <= 0 disables thinking. packages/ai/src/stream.ts:1322
@@ -73,7 +73,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-016 (P1) Google thinking: `google-level` models send a thinking level and grow `maxOutputTokens` by the effort budget; budget models send `thinkingBudget` (custom, catalog, else -1 dynamic), shrink it to `maxTokens-1024`, and turn thinking off if that is <= 0. packages/ai/src/stream.ts:1573
 - [x] WIRE-017 (P1) Thinking off on Google sends budget 0 for budget models that allow it, level `MINIMAL` for suppress-when-off level models. packages/ai/src/stream.ts:1494
 - [x] WIRE-018 (P1) API `openrouter` goes to the Responses adapter unless `PI_OPENROUTER_RESPONSES=0`, which selects chat completions. packages/ai/src/stream.ts:668
-- [ ] WIRE-019 (P1) `resolveHeaders` models resolve their headers before every request, including retries. packages/ai/src/stream.ts:512
+- [x] WIRE-019 (P1) `resolveHeaders` models resolve their headers before every request, including retries. packages/ai/src/stream.ts:512
 - [x] WIRE-020 (P2) Bedrock-Claude budgets: minimal 1024, low 2048, medium 8192, high 16384, xhigh 16384, max 32768; the output cap is raised to budget+1024 when possible, else the budget is cut to cap-1024. packages/ai/src/stream.ts:1359
 - [ ] WIRE-021 (P2) Effort `persistent` is allowed only on Codex models that support it (`Persistent reasoning requires a supported Codex model`); with reasoning disabled it is cleared. packages/ai/src/stream.ts:1461
 - [ ] WIRE-022 (P2) Explicit OpenAI prompt caching on a model without `supportsPromptCacheBreakpoints` fails with `OpenAI explicit prompt caching is unsupported for <provider>/<id>; enable compat.supportsPromptCacheBreakpoints only for a compatible endpoint.` packages/ai/src/stream.ts:1565
@@ -85,8 +85,8 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Credential rotation and auth retry
 
-- [ ] WIRE-028 (P1) Before anything replay-unsafe was emitted (only `start` buffered), a 401, a 403 (not a concurrency cap), a usage limit or a model-entitlement denial asks the key resolver for another credential and re-sends; after the first content event the error is surfaced. packages/ai/src/stream.ts:970
-- [ ] WIRE-029 (P1) Signed-content rejections, "client access disabled" messages and the OpenCode free-tier gate never rotate credentials. packages/ai/src/stream.ts:784
+- [x] WIRE-028 (P1) Before anything replay-unsafe was emitted (only `start` buffered), a 401, a 403 (not a concurrency cap), a usage limit or a model-entitlement denial asks the key resolver for another credential and re-sends; after the first content event the error is surfaced. packages/ai/src/stream.ts:970
+- [x] WIRE-029 (P1) Signed-content rejections, "client access disabled" messages and the OpenCode free-tier gate never rotate credentials. packages/ai/src/stream.ts:784
 - [ ] WIRE-030 (P1) A resolver that throws fails with `Failed to resolve API key for provider <p>: <cause>`; a sealed-credential error passes through unchanged. packages/ai/src/stream.ts:1078
 - [ ] WIRE-031 (P1) When every credential fails, the most informative of the failures is reported and its buffered events are flushed first. packages/ai/src/stream.ts:1115
 - [ ] WIRE-032 (P2) Each attempt's `credentialId` is stamped on the partial and final message; a credential known not to offer the requested service tier has the tier withheld and `disabledFeatures` records it. packages/ai/src/stream.ts:981
@@ -104,7 +104,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-041 (P1) A caller abort yields an `error` event with `stopReason: "aborted"`, message = the abort reason text or `Request was aborted`, zero usage and the Abort flag. packages/ai/src/providers/register-builtins.ts:175
 - [ ] WIRE-042 (P1) Aborting `stallSignal` ends the request as a retryable stream-timeout error, not a caller abort. packages/ai/src/providers/register-builtins.ts:106
 - [x] WIRE-043 (P2) Google Interactions uses 300000 ms for both timeouts. packages/ai/src/providers/register-builtins.ts:81
-- [ ] WIRE-044 (P2) `onProviderRetry` receives `{at, attempt, maxAttempts?, status?, reason (first line, 200 chars), delayMs}`; observer errors are ignored. packages/ai/src/utils/retry-wait.ts:15
+- [x] WIRE-044 (P2) `onProviderRetry` receives `{at, attempt, maxAttempts?, status?, reason (first line, 200 chars), delayMs}`; observer errors are ignored. packages/ai/src/utils/retry-wait.ts:15
 - [ ] WIRE-045 (P3) Extensions can register custom API streams and replace the Bedrock/Cursor implementation; `createAssistantMessageEventStream()` is public. packages/ai/src/providers/register-builtins.ts:30
 
 ### Retry
@@ -138,8 +138,8 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-069 (P1) Errors delivered inside a 200 stream are turned into HTTP-like errors: known codes map to 429/503, message `<status> <detail> (<code>)`, detail stripped of tags/control chars and capped at 4096; quota/invalid-request/context codes are not retryable. packages/ai/src/error/body-error.ts:275
 - [ ] WIRE-070 (P2) Account-policy denials (Codex `cyber_policy` / ChatGPT-account model refusal, Cursor plan, Anthropic `oauth_not_allowed_for_organization`/`permission_error`, Google AI plan required, Gemini verification) flag AccountPolicy so another account is tried. packages/ai/src/error/flags.ts:267
 - [ ] WIRE-071 (P2) Strict-tool/grammar rejections, fast-mode-unsupported and `cache_control` rejections get their own flags so the provider drops that feature and retries. packages/ai/src/error/flags.ts:418
-- [ ] WIRE-072 (P2) Model-entitlement denials (including `Unknown model ID: X`, per-user quota model refusal) rotate credentials only when the named model matches the requested one. packages/ai/src/error/flags.ts:1154
-- [ ] WIRE-073 (P2) A limit worded "limit for this model" blocks only that model on the credential (`errorModelScoped`). packages/ai/src/error/rate-limit.ts:635
+- [x] WIRE-072 (P2) Model-entitlement denials (including `Unknown model ID: X`, per-user quota model refusal) rotate credentials only when the named model matches the requested one. packages/ai/src/error/flags.ts:1154
+- [x] WIRE-073 (P2) A limit worded "limit for this model" blocks only that model on the credential (`errorModelScoped`). packages/ai/src/error/rate-limit.ts:635
 - [ ] WIRE-074 (P2) OAuth refresh failures are definitive on `invalid_grant|invalid_token|unauthorized_client|revoked|refresh token expired` or a non-transient 401. packages/ai/src/error/flags.ts:510
 - [ ] WIRE-075 (P2) Provider-specific error text is rewritten: GitHub Copilot, ClinePass, llama.cpp malformed tool JSON (`Local Ollama model emitted malformed tool-call JSON ...`), OpenCode free-tier gate. packages/ai/src/error/format.ts:41
 - [ ] WIRE-076 (P2) Network failures are labelled offline / unreachable / refused / tls with host and code. packages/ai/src/error/network-cause.ts:14
@@ -147,10 +147,10 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 ### Service tier and premium accounting
 
 - [ ] WIRE-077 (P2) Family of a model: Devin lane models → `devin`; OpenRouter/Stencil by model class; `openai`/`openai-codex` → openai; `anthropic-messages` → anthropic; `google`/`google-vertex` → google; OpenAI models on other relays (not Fireworks, not Copilot) → openai. packages/ai/src/types.ts:244
-- [ ] WIRE-078 (P2) `service_tier` is sent only where realized: never `auto`; OpenAI all; OpenRouter flex/scale/priority; Google flex/priority; Vertex/Fireworks priority; Codex gates `priority`/`scale`/`ultrafast` by the model's advertised list; unsupported `ultrafast` degrades to `priority`. packages/ai/src/types.ts:309
+- [x] WIRE-078 (P2) `service_tier` is sent only where realized: never `auto`; OpenAI all; OpenRouter flex/scale/priority; Google flex/priority; Vertex/Fireworks priority; Codex gates `priority`/`scale`/`ultrafast` by the model's advertised list; unsupported `ultrafast` degrades to `priority`. packages/ai/src/types.ts:309
 - [ ] WIRE-079 (P2) Anthropic `priority` becomes `speed:"fast"` on first-party hosts; fast-mode SKUs always send it; Stencil never. packages/ai/src/types.ts:184
 - [ ] WIRE-080 (P2) A served/realized `priority` (and OpenAI `ultrafast`) counts 1 premium request; cost multiplier is the catalog's `serviceTierCost`, else 0.5 flex / 2 priority for OpenAI. packages/ai/src/types.ts:474
-- [ ] WIRE-081 (P2) Legacy persisted scalar tiers load as family maps: `priority` → openai+anthropic+google, `openai-only`, `claude-only`, other values → openai; echoed `fast` parses as `priority`. packages/ai/src/types.ts:508
+- [x] WIRE-081 (P2) Legacy persisted scalar tiers load as family maps: `priority` → openai+anthropic+google, `openai-only`, `claude-only`, other values → openai; echoed `fast` parses as `priority`. packages/ai/src/types.ts:508
 
 ### Tool argument validation
 
@@ -167,9 +167,9 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-092 (P1) A tool with one required string parameter adopts the only other string field when the model misnamed it (not when ambiguous). packages/ai/src/utils/validation.ts:1364
 - [x] WIRE-093 (P1) Double-JSON-encoded keys (`"\"op\""`) are unwrapped (depth 3) and enum strings are whitespace-trimmed to match. packages/ai/src/utils/validation.ts:1134
 - [ ] WIRE-094 (P2) Flattened keys like `questions[0].id` are rebuilt into arrays/objects (index limit 100000). packages/ai/src/utils/validation.ts:1408
-- [ ] WIRE-095 (P2) A JSON-stringified array for a `string | string[]` field is decoded. packages/ai/src/utils/validation.ts:1278
+- [x] WIRE-095 (P2) A JSON-stringified array for a `string | string[]` field is decoded. packages/ai/src/utils/validation.ts:1278
 - [ ] WIRE-096 (P2) A custom-format tool called as a JSON function has its `input` read through the custom format. packages/ai/src/utils/validation.ts:2037
-- [ ] WIRE-097 (P2) Leaked `<arg_key>/<arg_value>` markup inside a string argument is split back into the separate arguments when validation fails. packages/ai/src/utils/validation.ts:1941
+- [x] WIRE-097 (P2) Leaked `<arg_key>/<arg_value>` markup inside a string argument is split back into the separate arguments when validation fails. packages/ai/src/utils/validation.ts:1941
 
 ### Tool schema normalization
 
@@ -195,7 +195,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-114 (P1) 16 identical tool calls in a row within one reply are cut as a loop. packages/ai/src/utils/thinking-loop.ts:506
 - [x] WIRE-115 (P1) On a cut the request is continued with the reasoning so far plus the `thinking-loop-continuation` (or planning) system interrupt, and usage of both attempts is added. packages/ai/src/utils/thinking-loop.ts:816
 - [x] WIRE-116 (P1) Cross-turn guard: identical tool-call turns (keys sorted, intent `i` ignored), or same text with calls differing only in digits, reach a configured threshold and are reported with tool name, count, result (200) and argument (400) summaries. packages/ai/src/utils/tool-call-loop-guard.ts:130
-- [ ] WIRE-117 (P2) Gemini: 64 consecutive titled planning headers without a tool call cut the reasoning (`loopGuard.toolCallReminder`, default on). packages/ai/src/utils/thinking-loop.ts:445
+- [x] WIRE-117 (P2) Gemini: 64 consecutive titled planning headers without a tool call cut the reasoning (`loopGuard.toolCallReminder`, default on). packages/ai/src/utils/thinking-loop.ts:445
 - [ ] WIRE-118 (P2) Exempt tools reset the count unless the result is `noop` (empty polls count) or `useless`; turns with unresolved calls are counted separately; path and paging arguments keep their digits. packages/ai/src/utils/tool-call-loop-guard.ts:156
 - [ ] WIRE-119 (P2) A tool input that repeats a 1..8-line period >=16 times over >=1024 lines or 64 KiB is detected while streaming. packages/ai/src/utils/tool-input-loop.ts:37
 
@@ -226,9 +226,9 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 ### One-shot requests, probing and side features
 
 - [ ] WIRE-138 (P2) One-shot side requests retry up to 3 times, 500 ms doubling to 8 s (server delay up to 30 s). packages/ai/src/oneshot-retry.ts:98
-- [ ] WIRE-139 (P2) Credential retry is bounded at 64 attempts, then the preferred (most informative) error is shown. packages/ai/src/auth-retry.ts:247
+- [x] WIRE-139 (P2) Credential retry is bounded at 64 attempts, then the preferred (most informative) error is shown. packages/ai/src/auth-retry.ts:247
 - [x] WIRE-140 (P2) Unknown OpenAI-compatible models are probed for thinking controls (45 s, 1024 output tokens; disable probe 128) with the prompt `What is 17 times 23? Answer with only the number.`; the result is cached in the models database. packages/ai/src/thinking-probe.ts:20
-- [ ] WIRE-141 (P2) Image blocks that are unresolved `blob:sha256:` refs are replaced by `[image omitted: unresolved blob reference]`. packages/ai/src/utils/blob-ref.ts:25
+- [x] WIRE-141 (P2) Image blocks that are unresolved `blob:sha256:` refs are replaced by `[image omitted: unresolved blob reference]`. packages/ai/src/utils/blob-ref.ts:25
 - [ ] WIRE-142 (P2) Narration thinking blocks are presented as answer text to users. packages/ai/src/utils/narration.ts:10
 - [ ] WIRE-143 (P3) `/provider` details list provider, API, auth and transport facts. packages/ai/src/provider-details.ts:29
 
@@ -248,7 +248,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-154 (P1) Same model: signed thinking replays natively; on signing Anthropic endpoints unsigned same-model thinking is dropped. packages/ai/src/providers/transform-messages.ts:1409
 - [x] WIRE-155 (P1) Cross-model reasoning is replayed natively only for the same model on another host (non-summary, target has a plaintext slot), else demoted to text in the target's thinking dialect; Claude-to-Claude unsigned reasoning from non-Anthropic wires is dropped (narration becomes text). packages/ai/src/providers/transform-messages.ts:1402
 - [x] WIRE-156 (P1) `redactedThinking` survives only same-model/same-deployment replay; `thoughtSignature` is cleared for another model; assistant images are never replayed. packages/ai/src/providers/transform-messages.ts:1468
-- [ ] WIRE-157 (P1) Signed thinking from another credential, or before a history rewrite on prefix-binding models, is dropped (non-Claude plain reasoning is kept as text). packages/ai/src/providers/transform-messages.ts:1239
+- [x] WIRE-157 (P1) Signed thinking from another credential, or before a history rewrite on prefix-binding models, is dropped (non-Claude plain reasoning is kept as text). packages/ai/src/providers/transform-messages.ts:1239
 - [x] WIRE-158 (P1) Models without vision get `[image omitted: model does not support vision]` (audio/video have the same kind of placeholder; video may fall back to its preview image). packages/ai/src/providers/vision-guard.ts:15
 - [x] WIRE-159 (P2) `server_tool_use`/search results replay only to the same Anthropic provider; `fallback` markers only to Anthropic targets. packages/ai/src/providers/transform-messages.ts:1493
 - [x] WIRE-160 (P2) `splitToolCalls` hosts get one assistant message per call followed by its result. packages/ai/src/providers/transform-messages.ts:1871
@@ -279,7 +279,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-182 (P2) `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` on hosts that honour it removes experimental fields (context management, compaction, strict, deferred, eager streaming, block binding, task budget). packages/ai/src/providers/anthropic.ts:3334
 - [ ] WIRE-183 (P2) `ANTHROPIC_CUSTOM_HEADERS` (newline or comma `Name: value`) is added for non-official or Foundry base URLs. packages/ai/src/providers/anthropic-headers.ts:387
 - [ ] WIRE-184 (P2) The represented Claude Code version is `PI_AI_CLAUDE_CODE_VERSION`, else the version adopted from a `claude_code_version_too_old` rejection, else 2.1.336. packages/ai/src/providers/claude-code-fingerprint.ts:15
-- [ ] WIRE-185 (P2) GitHub Copilot's Anthropic route uses bearer auth and Copilot dynamic headers. packages/ai/src/providers/anthropic.ts:3454
+- [x] WIRE-185 (P2) GitHub Copilot's Anthropic route uses bearer auth and Copilot dynamic headers. packages/ai/src/providers/anthropic.ts:3454 (Without changing the client's name after a refusal: D20.)
 
 ### Anthropic Messages: message and tool encoding
 
@@ -335,13 +335,13 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-230 (P1) Assistant history with tool calls sends `content: null` when there is no text, `tool_calls` with the arguments as a JSON string, followed by one `tool` message per result. packages/ai/src/providers/openai-completions.ts:3262
 - [x] WIRE-231 (P1) Stored thinking is replayed in the field the backend expects (`reasoning_content`, `reasoning`, `reasoning_text`, a thinking content part, or plain text) according to compat; backends that require reasoning on tool-call turns get the stored text, a synthetic fallback or a placeholder rather than nothing. packages/ai/src/providers/openai-completions.ts:3103
 - [x] WIRE-232 (P2) A sampling parameter (temperature, top_p, top_k) is sent only if the model accepts it; min_p and the penalties follow compat; stop sequences go as a string for one and as at most 4 entries otherwise. packages/ai/src/providers/openai-completions.ts:2523
-- [ ] WIRE-233 (P2) When the history holds tool traffic but the caller gave no tool list at all, `tools: []` is still sent. packages/ai/src/providers/openai-completions.ts:2532
+- [x] WIRE-233 (P2) When the history holds tool traffic but the caller gave no tool list at all, `tools: []` is still sent. packages/ai/src/providers/openai-completions.ts:2532
 - [x] WIRE-234 (P2) Forced tool choice degrades by compat: a named choice without named support keeps only that tool and becomes `required`; without forced support it becomes `auto`; a choice naming a tool not in the list, or any forced or `none` choice without tools, is dropped. packages/ai/src/providers/openai-completions.ts:2553
 - [x] WIRE-235 (P2) Compat `cacheControlFormat: anthropic` puts `cache_control: {type: ephemeral}` on the last non-empty text part of the newest user, assistant, developer or tool message. packages/ai/src/providers/openai-completions.ts:2761
 - [x] WIRE-236 (P2) Images go as `image_url` with a data URL (or the given URL) and `detail` unless it is `original`; a model without image input gets a placeholder note instead, an unresolved blob reference gets its own placeholder, and empty user messages are skipped. packages/ai/src/providers/openai-completions.ts:3020
-- [ ] WIRE-237 (P2) Backends that reject a user turn right after tool results get an assistant message `I have processed the tool results.` in between. packages/ai/src/providers/openai-completions.ts:2980
+- [x] WIRE-237 (P2) Backends that reject a user turn right after tool results get an assistant message `I have processed the tool results.` in between. packages/ai/src/providers/openai-completions.ts:2980
 - [x] WIRE-238 (P2) Tool call ids are made unique and backend-safe: empty ids are generated as `call_<hash>`, ids are limited to 40 characters where required, Mistral ids are reshaped, and the matching results are remapped to the same ids. packages/ai/src/providers/openai-completions.ts:188
-- [ ] WIRE-239 (P2) Compat extraBody keys are merged into the request body, and gateway routing preferences (OpenRouter `provider`, Vercel `providerOptions.gateway`) are added from the model's compat. packages/ai/src/providers/openai-shared.ts:875
+- [x] WIRE-239 (P2) Compat extraBody keys are merged into the request body, and gateway routing preferences (OpenRouter `provider`, Vercel `providerOptions.gateway`) are added from the model's compat. packages/ai/src/providers/openai-shared.ts:875
 - [x] WIRE-240 (P3) Gemini behind an OpenAI-compatible endpoint: thought signatures on tool calls and messages are stored and sent back in `extra_content` / `thought_signature`, and encrypted `reasoning_details` are replayed exactly as received. packages/ai/src/providers/openai-completions.ts:399
 - [x] WIRE-241 (P3) LiteLLM `thinking_blocks` with signatures are collected and replayed as `thinking_blocks`. packages/ai/src/providers/openai-completions.ts:461
 
@@ -373,7 +373,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-264 (P2) Models with freeform apply_patch get it as a custom (grammar) tool under its wire name; calls come back as custom_tool_call with the raw input in `arguments.input`, and replay keeps the custom form. packages/ai/src/providers/openai-responses.ts:2240
 - [ ] WIRE-265 (P2) Tools introduced mid-conversation are sent as an `additional_tools` input item (role developer) where supported, so the tool list at the head stays cacheable. packages/ai/src/providers/openai-responses.ts:1986
 - [x] WIRE-266 (P2) textVerbosity is sent as `text.verbosity` only to the official OpenAI endpoint; `include_obfuscation: false` where supported. packages/ai/src/providers/openai-responses.ts:2060
-- [ ] WIRE-267 (P2) Prompt cache breakpoints (for models that support them) are placed on instructions, user and tool-output boundaries instead of using prompt_cache_key. packages/ai/src/providers/openai-responses.ts:1862
+- [x] WIRE-267 (P2) Prompt cache breakpoints (for models that support them) are placed on instructions, user and tool-output boundaries instead of using prompt_cache_key. packages/ai/src/providers/openai-responses.ts:1862
 
 ### OpenAI Responses: streaming, chaining and recovery
 - [x] WIRE-268 (P1) Events created, output_item.added/done, reasoning summary and reasoning text deltas, output_text and refusal deltas, function_call and custom_tool_call argument deltas, completed/incomplete/done build the same message events as other APIs. packages/ai/src/providers/openai-shared.ts:4120
@@ -400,7 +400,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-287 (P1) Effort maps to none/minimal/low/medium/high/xhigh/max through the model's effort map; an invalid mapped value is an error; reasoning summary defaults to `auto` when supported. packages/ai/src/providers/openai-codex/request-transformer.ts:148
 - [x] WIRE-288 (P1) WebSocket is the preferred transport (handshake header `OpenAI-Beta` for responses websockets), turned off by model preferWebsockets false, the websocket env override or option preferWebsockets false, and for the rest of the session after a fallback; otherwise HTTP SSE. packages/ai/src/providers/openai-codex-responses.ts:3734
 - [x] WIRE-289 (P2) Over WebSocket, an append-only follow-up sends only new input with previous_response_id; any other history change sends the full transcript. packages/ai/src/providers/openai-codex-responses.ts:4005
-- [ ] WIRE-290 (P2) WebSocket limits: connect 10 s, ping every 10 s, pong 60 s, idle and first event 300 s, queue 4096, reuse only if idle under 30 s; each overridable by its PI_CODEX_WEBSOCKET_* variable. packages/ai/src/providers/openai-codex-responses.ts:298
+- [ ] WIRE-290 (P2) WebSocket limits: connect 10 s, ping every 10 s, pong 60 s, idle and first event 300 s, queue 4096, reuse only if idle under 30 s; each overridable by its PI_CODEX_WEBSOCKET_* variable. packages/ai/src/providers/openai-codex-responses.ts:298 (Open: the queue limit of 4096 and `PI_CODEX_WEBSOCKET_MESSAGE_QUEUE_CAPACITY`; the other limits are tested.)
 - [x] WIRE-291 (P2) The `x-codex-turn-state` response header is stored and sent back only within the same turn; `x-models-etag` is remembered and sent on later requests. packages/ai/src/providers/openai-codex-responses.ts:1115
 - [x] WIRE-292 (P2) Client metadata and a turn metadata blob (installation, thread, window, turn ids) accompany each request; caller clientMetadata is merged in. packages/ai/src/providers/openai-codex-responses.ts:658
 - [x] WIRE-293 (P2) Responses-lite mode is chosen by the option or PI_CODEX_RESPONSES_LITE and marked by a header (client metadata on WebSocket). packages/ai/src/providers/openai-codex/request-transformer.ts:112
@@ -431,8 +431,9 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-312 (P1) OpenRouter requests send HTTP-Referer, X-OpenRouter-Title, `X-OpenRouter-Categories: cli-agent`, `X-OpenRouter-Cache: true` with TTL 3600 and the omp User-Agent. packages/ai/src/utils/openrouter-headers.ts:3
 - [x] WIRE-313 (P2) The openrouterVariant setting is appended to the model id, and Responses requests carry `session_id` (parent session first, hashed above 256 characters). packages/ai/src/providers/openai-shared.ts:606
 - [x] WIRE-314 (P2) OpenRouter-reported cost overrides computed cost where given. packages/ai/src/providers/openai-shared.ts:496
-- [ ] WIRE-315 (P2) GitHub Copilot requests add the editor headers, `X-Initiator` user or agent from the last message, a vision header when images are present, and count premium requests. packages/ai/src/providers/github-copilot-headers.ts:305
-- [ ] WIRE-316 (P2) Copilot's billed usage (AI units) reported in the stream is recorded on usage. packages/ai/src/providers/github-copilot-billing.ts:26
+- [x] WIRE-315 (P2) GitHub Copilot requests add the editor headers, `X-Initiator` user or agent from the last message, a vision header when images are present, and count premium requests. packages/ai/src/providers/github-copilot-headers.ts:305 (Without changing the client's name after a refusal: D20.)
+- [x] WIRE-316 (P2) Copilot's billed usage (AI units) reported in the stream is recorded on usage. packages/ai/src/providers/github-copilot-billing.ts:26
+- [ ] WIRE-455 (P2) When an organization refuses a Copilot client, the request goes out again under the name of another GitHub client, and the name that got through is remembered. packages/ai/src/providers/github-copilot-headers.ts:191 (Left out on purpose: D20. The refusal names the HTTP status and the organization's policy.)
 
 ### Amazon Bedrock
 - [x] WIRE-317 (P2) Uses the Converse stream over HTTPS at `bedrock-runtime.<region>.amazonaws.com`; region comes from the ARN in the model id, an inference-profile geography, the environment, the guardrail ARN or the base URL, else us-east-1. packages/ai/src/providers/amazon-bedrock.ts:422
@@ -589,8 +590,8 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-444 (P3) Video generation submits to `/videos`, polls `/videos/<id>` and downloads `/videos/<id>/content`; no body is an error. packages/ai/src/video/openrouter-video.ts:164
 
 ### Judgment backends
-- [ ] WIRE-445 (P2) Judgments can run on a chat model: the state and question are rendered as a text prompt (max 4096 tokens) and the reply is parsed to one of the labels. packages/ai/src/judgment/chat.ts:28
-- [ ] WIRE-446 (P2) Reply parsing for choices and yes/no is tolerant and returns nothing when unparseable, which triggers the retry prompt. packages/ai/src/judgment/text.ts:175
+- [x] WIRE-445 (P2) Judgments can run on a chat model: the state and question are rendered as a text prompt (max 4096 tokens) and the reply is parsed to one of the labels. packages/ai/src/judgment/chat.ts:28
+- [x] WIRE-446 (P2) Reply parsing for choices and yes/no is tolerant and returns nothing when unparseable, which triggers the retry prompt. packages/ai/src/judgment/text.ts:175
 - [ ] WIRE-447 (P2) Native judgment posts questions to the model's judgment endpoint: 10 s timeout, 3 attempts, backoff 500 ms to 5 s, errors `<label> API error (<status>): …`. packages/ai/src/judgment/native.ts:276
 - [ ] WIRE-448 (P3) TypeSafe is the default native provider (model `jev-latest`, base URL and model overridable). packages/ai/src/judgment/native.ts:75
 - [ ] WIRE-449 (P3) Wire forms per backend: TypeSafe, OpenRouter, Stencil, Workers AI, Liquid, NACE, Ollama, SubQ, OpenAI Decisions and Gemini Decisions (no box questions). packages/ai/src/judgment/systemone.ts:163
@@ -600,7 +601,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-451 (P2) Tools added or redefined during a conversation are planned per model (carried as additional tools, or redeclared at the head) and recorded on the assistant message so replay matches. packages/ai/src/utils/tool-changes.ts:51
 - [ ] WIRE-452 (P2) Which models can carry additional tools, and whether only new or any tool may be redefined, is decided by the model's compat. packages/ai/src/utils/tool-carry.ts:36
 - [ ] WIRE-453 (P2) Cursor's interaction queries (web search, Exa, web fetch, ask question, switch mode, create plan, VM setup) are each answered so the run continues. packages/ai/src/providers/cursor/interaction-query.ts:107
-- [ ] WIRE-454 (P2) Images stored as blob references are not sent as data when unresolved; a placeholder goes instead. packages/ai/src/utils/blob-ref.ts:45
+- [x] WIRE-454 (P2) Images stored as blob references are not sent as data when unresolved; a placeholder goes instead. packages/ai/src/utils/blob-ref.ts:45
 
 ## Gaps
 
