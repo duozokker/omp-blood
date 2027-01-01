@@ -1,0 +1,546 @@
+/// The browser the model drives.
+///
+/// A tab has a name and stays open between calls; `invoke` takes the JSON that the `browser` object of an eval cell sends:
+///
+///     invoke({action: "open", name: "main", url: "https://blood-lang.org"}, here)
+///     invoke({action: "call", name: "main", chain: [{method: "click", args: ["#docs"]}]}, here)
+///     invoke({action: "close", all: true}, here)
+///
+/// Every tab talks to Chromium over a connection of its own. Tabs on the same kind of browser share one process, which ends with
+/// its last tab. The program keeps them in one `Tabs.Live`; leaving that layer closes everything.
+///
+/// Nothing runs between two calls: what the page does meanwhile is heard at the beginning of the next one. A page whose requests
+/// are routed or kept to some hosts therefore waits with new requests until then.
+namespace omp.web.browser
+
+/// What a tab runs on. Two kinds with the same key share a browser.
+pub enum Ground {
+    Own { headless: bool, insecure: bool },
+    Spawned { path: str, args: Vec<str> },
+    Connected(str),
+}
+
+pub fn Ground.key(k: Ground) -> str {
+    match k {
+        .Own { headless, insecure } => "own:$headless:$insecure",
+        .Spawned { path, args } => "spawned:$path:${std.text.join(args, "\u{1f}")}",
+        .Connected(url) => "connected:$url",
+    }
+}
+
+pub fn Ground.tag(k: Ground) -> str { match k { .Own { .. } => "headless", .Spawned { .. } => "spawned", .Connected(_) => "connected" } }
+
+pub fn Ground.words(k: Ground) -> str {
+    match k {
+        .Own { headless, .. } => "managed Chromium (${if headless { "headless" } else { "in a window" }})",
+        .Spawned { path, .. } => "spawned:$path",
+        .Connected(url) => "connected:$url",
+    }
+}
+
+/// What is known of a tab while a call has it.
+pub struct Seat {
+    pub name: str
+    pub owner: str
+    pub key: str
+    pub kind: Ground
+    pub browser: str
+    pub target: str
+    pub url: str = ""
+    pub title: str = ""
+    pub persist: bool = false
+    pub dialogs: str = ""
+    pub allowed: Vec<str> = []
+    /// What holds the tab now.
+    pub busy: str = ""
+}
+
+pub linear struct Park {
+    pub seats: Vec<Seat>
+    /// The tabs no call has, by the name of their seat.
+    priv tabs: Vec<Parked>
+    priv engines: Vec<Engine>
+}
+
+pub linear struct Parked { name: str, tab: Tab }
+
+/// The one place that keeps the tabs. `f` must be short and call no service.
+pub shareable service Tabs { fn with(f: (mut Park) -> ()); }
+
+pub struct Kept { priv park: std.sync.Shared<std.sync.Mutex<Park>> }
+
+pub fn Kept.new() -> Kept { Kept { park: std.sync.Shared.new_mutex(Park { seats: [], tabs: Vec.new_linear<Parked>(), engines: Vec.new_linear<Engine>() }) } }
+
+pub fn Kept.release(move k: Kept) needs { Lines, std.sys.Process, std.sys.Fs } {
+    let Kept { park } = move k
+    std.sync.Shared.release_mutex_with(move park) { move p =>
+        let Park { tabs, engines, .. } = move p
+        tabs.drain_with({ move t => Parked.leave(move t) })
+        engines.drain_with({ move e => Engine.end(move e) })
+    }
+}
+
+pub fn Parked.leave(move p: Parked) needs { Lines } { let Parked { tab, .. } = move p; Tab.leave(move tab) }
+
+pub layer Tabs.Live: Tabs needs { Lines, std.sys.Process, std.sys.Fs } {
+    let kept: Kept = Kept.new()
+    defer Kept.release(move kept)
+    fn with(f: (mut Park) -> ()) { std.sync.Shared.with_mutex(kept.park) { mut p => f(mut p) } }
+}
+
+pub fn Park.seat(p: Park, name: str) -> Option<u64> { for i in 0..p.seats.len() { if p.seats[i].name == name { return .Some(i) } }; .None }
+pub fn Park.parked(p: Park, name: str) -> Option<u64> { for i in 0..p.tabs.len() { if p.tabs[i].name == name { return .Some(i) } }; .None }
+pub fn Park.engine(p: Park, key: str) -> Option<u64> { for i in 0..p.engines.len() { if p.engines[i].key == key { return .Some(i) } }; .None }
+
+/// Who asks, and where files go.
+pub struct Here {
+    pub cwd: str
+    /// Tells the tabs of one agent from those of another.
+    pub owner: str = ""
+    /// The time of the cell the call comes from.
+    pub cell_ms: Option<u64> = .None
+}
+
+/// What a call answers: text and pictures for the model, `details` for the program and the cell.
+pub struct Done { pub text: str = "", pub shots: Vec<Shot> = [], pub details: std.json.Value }
+
+priv const ACTIONS: str = "open close run call act expect tabs targets chromeDialogs answerChromeDialog allowDownloads"
+priv const TEXTS: str = "name url app target downloads user_agent code fn intent condition fill select dialog button origin"
+priv const FLAGS: str = "insecure headed dry_run all kill persist"
+priv const WORDS: str = "argv allowed_domains init_scripts"
+
+/// Refuses arguments of the wrong shape, in the words the model gets for any tool.
+priv fn checked(p: std.json.Value) -> std.json.Value fails { Fault } {
+    if !p.is_object() { fail fault("browser received invalid arguments: must be an object (was ${kind_of(p)})") }
+    let wrong: Vec<str> = []
+    let action = deep_or_null(p, "action")
+    if !(action is .Str(a) && has_name(ACTIONS, a)) { wrong.push("action must be ${either_of(ACTIONS)} (was ${if action.is_null() { "missing" } else { action.encode() }})") }
+    omp.core.each_field(p, { k, v =>
+        if has_name(TEXTS, k) && !v.is_str() { wrong.push("$k must be a string (was ${kind_of(v)})") }
+        if has_name(FLAGS, k) && !(v is .Bool(_)) { wrong.push("$k must be boolean (was ${kind_of(v)})") }
+        if k == "timeout" && !v.is_number() { wrong.push("$k must be a number (was ${kind_of(v)})") }
+        if has_name(WORDS, k) && !(v.is_array() && items_in(v).all({ x => x.is_str() })) { wrong.push("$k must be an array of strings") }
+        if k == "dialogs" && v != txt("accept") && v != txt("dismiss") { wrong.push("dialogs must be \"accept\" or \"dismiss\" (was ${v.encode()})") }
+        if k == "wait_until" && !(v is .Str(w) && has_name("load domcontentloaded networkidle networkidle0 networkidle2", w)) { wrong.push("wait_until must be ${either_of("domcontentloaded load networkidle networkidle0 networkidle2")} (was ${v.encode()})") }
+    })
+    if !wrong.is_empty() { fail fault("browser received invalid arguments: ${std.text.join(wrong, "\n")}") }
+    p.clone()
+}
+
+priv fn either_of(names: str) -> str {
+    let all = names.split(" ").map({ n => quoted(n) })
+    "${std.text.join(all[0..all.len() - 1].to_vec(), ", ")} or ${all[all.len() - 1]}"
+}
+
+/// An `app` that is an object, as it was before it became one string.
+pub fn with_string_app(p: std.json.Value) -> std.json.Value {
+    let app = deep_or_null(p, "app")
+    if !app.is_object() { return p.clone() }
+    let (relay, tern) = (omp.core.flag_at(app, "relay"), omp.core.flag_at(app, "tern"))
+    let url = either_field(app, "cdp_url", "cdpUrl")
+    let text = if url.is_str() { url } else if deep_or_null(app, "path").is_str() { deep_or_null(app, "path") } else if relay == .Some(true) { txt("relay") } else if tern == .Some(true) { txt("tern") } else if tern == .Some(false) { txt("own") } else if relay == .Some(false) { txt("auto") } else { std.json.Value.Null }
+    let o = omp.core.Obj.new()
+    omp.core.each_field(p, { k, v => if k != "app" { o.put(k, v.clone()) } })
+    if !text.is_null() { o.put("app", text) }
+    let args = either_field(app, "args", "argv")
+    if omp.core.at(p, "argv") is .None && args.is_array() { o.put("argv", args) }
+    if omp.core.at(p, "target") is .None && deep_or_null(app, "target").is_str() { o.put("target", deep_or_null(app, "target")) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn without_slashes(url: str) -> str { let end = url.len(); while end > 0 && url.byte(end - 1) == '/' { end -= 1 }; url[0..end].clone() }
+
+/// Which browser an open drives: the one `app` names, else the address in `browser.cdpUrl`, else one of our own.
+pub fn pick_kind(p: std.json.Value, cwd: str) -> Ground needs { omp.core.Settings } fails { Fault } {
+    let app = omp.core.text_or(p, "app", "")
+    let insecure = omp.core.flag_at(p, "insecure") ?? false
+    let own = Ground.Own { headless: !(omp.core.flag_at(p, "headed") ?? !omp.core.setting_flag("browser.headless", true)), insecure }
+    let is_url = ["http://", "https://", "ws://", "wss://"].to_vec().any({ s => app.lower().starts_with(s) })
+    let is_word = has_name("relay tern webkit chromium own auto", app)
+    let args = omp.core.items_at(p, "argv").map({ a => a.as_str() ?? "" })
+    if !args.is_empty() && (app.is_empty() || is_url || is_word) { fail fault("argv needs `app` to be a browser executable path; no other app takes CLI args.") }
+    if is_url { return .Connected(without_slashes(app)) }
+    if !app.is_empty() && !is_word {
+        if insecure && !args.contains("--ignore-certificate-errors") { args.push("--ignore-certificate-errors") }
+        return .Spawned { path: std.path.join(cwd, app), args }
+    }
+    match app {
+        "relay" => fail fault("not ported yet: the browser relay (app: \"relay\")"),
+        "tern" => fail fault("app: \"tern\" requires running inside a Tern pane (TERN_PANE_SOCKET and TERN_PANE are not set) with PI_BROWSER_TERN not set to 0."),
+        "webkit" => fail fault("not ported yet: omp's WebKit engine (app: \"webkit\")"),
+        "chromium" | "own" => return own,
+        _ => {},
+    }
+    let configured = without_slashes(omp.core.setting_text("browser.cdpUrl", "").trim())
+    if configured.is_empty() { own } else { .Connected(configured) }
+}
+
+/// An address without what may hold a secret: account, query and fragment.
+pub fn shown_url(url: str) -> str {
+    let plain = url.split("#")[0].split("?")[0].clone()
+    let .Ok(p) = try plain.split_once("://") else { return plain }
+    let host = p.after.split("/")[0].clone()
+    if !host.contains("@") { return plain }
+    let parts = host.split("@")
+    "${p.before}://${parts[parts.len() - 1]}${p.after[host.len()..p.after.len()]}"
+}
+
+/// How long the call may take.
+pub fn call_ms(p: std.json.Value, cell_ms: Option<u64>) -> u64 needs { omp.core.Settings } {
+    let action = omp.core.text_or(p, "action", "")
+    let asked = match deep_or_null(p, "timeout").as_f64() {
+        .Some(s) => s,
+        .None => if action == "call" || action == "run" { (seconds_for(steps_of(deep_or_null(p, "chain")), cell_ms) ?? DEFAULT_SECONDS).to_f64() } else { DEFAULT_SECONDS.to_f64() },
+    }
+    let most = (omp.core.Settings.value("tools.maxTimeout") ?? .Null).as_f64() ?? 0.0
+    if most > 0.0 { asked = std.f64.min(asked, most) }
+    (std.f64.max(1.0, std.f64.min(asked, MOST_SECONDS.to_f64())) * 1000.0).to_u64()
+}
+
+/// Runs one call of the `browser` object.
+pub fn invoke(parameters: std.json.Value, here: Here) -> Done
+    needs { Tabs, Lines, http.Client, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
+{
+    let p = checked(with_string_app(parameters))?
+    let action = omp.core.text_or(p, "action", "")
+    let name = omp.core.text_or(p, "name", "main")
+    let ms = call_ms(p, here.cell_ms)
+    match action {
+        "open" => open_tab(name, p, here, ms)?,
+        "close" => close_tabs(name, p, here)?,
+        "tabs" => Done { details: details(action, name, [("value", tab_list())]) },
+        "targets" => list_targets(name, p, here, ms)?,
+        "call" => call_tab(name, steps_of(deep_or_null(p, "chain")), here, ms)?,
+        "run" => {
+            if omp.core.text_or(p, "code", "").trim().is_empty() == omp.core.text_or(p, "fn", "").trim().is_empty() { fail fault("Action 'run' requires exactly one of 'code' or 'fn'.") }
+            fail fault("not ported yet: tab.run(); call the helpers one by one")
+        },
+        "act" => fail fault(if omp.core.text_or(p, "intent", "").is_empty() { "tab.act() needs an intent" } else { "not ported yet: tab.act()" }),
+        "expect" => fail fault(if omp.core.text_or(p, "condition", "").is_empty() { "tab.expect() needs a condition" } else { "not ported yet: tab.expect()" }),
+        "answerChromeDialog" => fail fault(if omp.core.at(p, "dialog") is .None || omp.core.at(p, "button") is .None { "browser.answerChromeDialog() needs a popup id and a button name" } else { "not ported yet: browser.answerChromeDialog()" }),
+        _ => fail fault("not ported yet: browser.$action()"),
+    }
+}
+
+priv fn details(action: str, name: str, move more: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("action", action)
+    o.text("name", name)
+    for (k, v) in more { o.put(k, v.clone()) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn tab_list() -> std.json.Value needs { Tabs } {
+    let out: Vec<std.json.Value> = []
+    Tabs.with { mut p => for s in p.seats { if !s.target.is_empty() { out.push(obj([("name", txt(s.name)), ("url", txt(s.url)), ("title", txt(s.title)), ("targetId", txt(s.target)), ("kind", txt(s.kind.tag())), ("persist", .Bool(s.persist))])) } } }
+    omp.core.list(move out)
+}
+
+// Taking a tab and giving it back
+
+/// Takes the tab of `name` out of the park; nobody else gets it meanwhile.
+priv fn take_tab(name: str, what: str) -> Parked needs { Tabs, Lines } fails { Fault } {
+    let taken = Vec.new_linear<Parked>()
+    let why = "Tab ${quoted(name)} is not open (never opened, or closed since). Open it with await browser.open({ name: ${quoted(name)} }) (Python: await browser.open(name=${quoted(name)})), passing the url and app it was opened with."
+    Tabs.with { mut p =>
+        if p.seat(name) is .Some(i) {
+            if p.parked(name) is .Some(n) {
+                p.seats[i].busy = what.clone()
+                if move (try p.tabs.remove(n)) is .Ok(t) { taken.push_linear(move t) }
+            } else { why = "Tab ${quoted(name)} is busy: ${p.seats[i].busy}" }
+        }
+    }
+    match move (try taken.remove(0)) { .Ok(t) => { taken.drain_with({ move t => Parked.leave(move t) }); move t }, .Err(_) => { taken.drain_with({ move t => Parked.leave(move t) }); fail fault(why) } }
+}
+
+/// Puts a tab back and writes down where it is. A tab whose page or browser is gone is forgotten.
+priv fn put_back(move t: Parked) needs { Tabs, Lines, std.sys.Process, std.sys.Fs } {
+    let (name, url, is_gone) = (t.name.clone(), t.tab.url(), t.tab.is_gone)
+    if is_gone {
+        Parked.leave(move t)
+        end_engines(name, .None)
+        return
+    }
+    let back: Option<Parked> = .Some(move t)
+    Tabs.with { mut p =>
+        if p.seat(name) is .Some(i) {
+            p.seats[i].url = url.clone()
+            p.seats[i].busy = ""
+            if move std.mem.replace<Option<Parked>>(mut back, .None) is .Some(t) { p.tabs.push_linear(move t) }
+        }
+    }
+    if move back is .Some(t) { Parked.leave(move t) }
+}
+
+/// Strikes out the seat `name`, and the browsers that have no tab any more.
+priv fn end_engines(name: str, spare: Option<str>) needs { Tabs, std.sys.Process, std.sys.Fs } {
+    let idle = Vec.new_linear<Engine>()
+    Tabs.with { mut p =>
+        p.seats = p.seats.filter({ s => s.name != name })
+        let i: u64 = 0
+        while i < p.engines.len() {
+            let key = p.engines[i].key.clone()
+            if spare != .Some(key.clone()) && !p.seats.any({ s => s.key == key }) { if move (try p.engines.remove(i)) is .Ok(e) { idle.push_linear(move e) } } else { i += 1 }
+        }
+    }
+    idle.drain_with({ move e => Engine.end(move e) })
+}
+
+// Closing
+
+/// Closes one tab. `false`: there is none of that name.
+priv fn close_tab(name: str) -> bool needs { Tabs, Lines, std.sys.Clock, std.sys.Process, std.sys.Fs, omp.core.Front } fails { Fault } {
+    let is_there = false
+    let is_borrowed = false
+    Tabs.with { mut p => if p.seat(name) is .Some(i) { is_there = true; is_borrowed = p.seats[i].kind is .Connected(_) } }
+    if !is_there { return false }
+    let t = take_tab(name, "closing")?
+    t.tab.begin_call(2_000)
+    t.tab.let_go()
+    // A page of somebody else's browser is left as it is.
+    if !is_borrowed { let _ = try t.tab.ask_in("", "Target.closeTarget", obj([("targetId", txt(t.tab.target))])) }
+    Parked.leave(move t)
+    end_engines(name, .None)
+    true
+}
+
+priv fn close_tabs(name: str, p: std.json.Value, here: Here) -> Done needs { Tabs, Lines, std.sys.Clock, std.sys.Process, std.sys.Fs, omp.core.Front } fails { Fault } {
+    if omp.core.flag_at(p, "all") ?? false {
+        let names: Vec<str> = []
+        Tabs.with { mut k => for s in k.seats { if s.owner == here.owner { names.push(s.name.clone()) } } }
+        let n: u64 = 0
+        for x in names { if (try close_tab(x)) == .Ok(true) { n += 1 } }
+        return Done { text: "Released $n managed tab${if n == 1 { "" } else { "s" }}", details: details("close", name, []) }
+    }
+    Done { text: if close_tab(name)? { "Released managed tab ${quoted(name)}" } else { "No tab named ${quoted(name)}" }, details: details("close", name, []) }
+}
+
+/// Closes the tabs of an agent that has ended, but for those that were to stay.
+pub fn close_all(owner: str) needs { Tabs, Lines, std.sys.Clock, std.sys.Process, std.sys.Fs, omp.core.Front } {
+    let names: Vec<str> = []
+    Tabs.with { mut k => for s in k.seats { if s.owner == owner && !s.persist { names.push(s.name.clone()) } } }
+    for x in names { let _ = try close_tab(x) }
+}
+
+// Opening
+
+priv fn same_hosts(a: Vec<str>, b: Vec<str>) -> bool { let (x, y) = (a.clone(), b.clone()); x.sort(); y.sort(); x == y }
+
+/// What can only be settled when a tab begins; an open tab is closed and opened again for it.
+priv fn needs_new_tab(p: std.json.Value, s: Seat, allowed: Vec<str>) -> bool {
+    !omp.core.items_at(p, "init_scripts").is_empty() || omp.core.at(p, "downloads") is .Some(_) || omp.core.at(p, "user_agent") is .Some(_) || (omp.core.flag_at(p, "insecure") ?? false)
+        || (omp.core.text_at(p, "dialogs") is .Some(d) && d != s.dialogs)
+        || (omp.core.at(p, "allowed_domains") is .Some(_) && !same_hosts(allowed, s.allowed))
+}
+
+priv fn open_tab(name: str, p: std.json.Value, here: Here, ms: u64) -> Done
+    needs { Tabs, Lines, http.Client, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
+{
+    let kind = pick_kind(p, here.cwd)?
+    let (key, began) = (kind.key(), now_ms())
+    let allowed = allowed_hosts(omp.core.items_at(p, "allowed_domains").map({ v => v.as_str() ?? "" }))?
+    let size: Option<Size> = .None
+    if omp.core.at(p, "viewport") is .Some(v) { size = .Some(size_of(v)?) }
+    let held: Option<Seat> = .None
+    Tabs.with { mut k => if k.seat(name) is .Some(i) { held = .Some(k.seats[i].clone()) } }
+    if held is .Some(s) {
+        if s.owner != here.owner { fail fault("Tab ${quoted(name)} is open in another agent; open your own tab under another name.") }
+        if s.key != key { fail fault("Tab ${quoted(name)} is bound to a different browser (${s.kind.words()}, not ${kind.words()}). Close it first, or reopen it with the app and headed it was opened with.") }
+        if needs_new_tab(p, s, allowed) { let _ = close_tab(name)?; held = .None }
+    }
+    let is_new = held is .None
+    if is_new {
+        let browser = match kind { .Own { headless, .. } => if headless { "omp's headless Chromium" } else { "omp's Chromium (in a window)" }, .Spawned { path, .. } => "spawned $path", .Connected(url) => "connected $url" }
+        Tabs.with { mut k => if k.seat(name) is .None { k.seats.push(Seat { name: name.clone(), owner: here.owner.clone(), key: key.clone(), kind: kind.clone(), browser, target: "", busy: "opening" }) } }
+    }
+    let t = if is_new {
+        match move (try new_tab(name, kind, key, size ?? Size {}, p, here, allowed, ms)) {
+            .Ok(tab) => Parked { name: name.clone(), tab: move tab },
+            .Err(f) => {
+                end_engines(name, .None)
+                fail if f.kind == Kind.Timeout { Fault { kind: .Timeout, message: "Browser open timed out after ${ms}ms while launching or connecting to the browser (${kind.words()})" } } else { f }
+            },
+        }
+    } else {
+        let t = take_tab(name, "opening")?
+        t.tab.begin_call(ms)
+        move t
+    }
+    let went = try t.tab.arrive(p, if is_new { .None } else { size }, ms - std.num.min(ms, now_ms() - began))
+    let title = if went.is_ok() { t.tab.title() ?? "" } else { "" }
+    let (url, now_size, target, notes) = (t.tab.url(), t.tab.size, t.tab.target.clone(), t.tab.notes.clone())
+    put_back(move t)
+    let persist = omp.core.flag_at(p, "persist")
+    let browser = ""
+    Tabs.with { mut k => if k.seat(name) is .Some(i) {
+        k.seats[i].target = target
+        k.seats[i].title = title
+        browser = k.seats[i].browser.clone()
+        if is_new { k.seats[i].dialogs = omp.core.text_or(p, "dialogs", ""); k.seats[i].allowed = allowed }
+        if persist is .Some(on) { k.seats[i].persist = on }
+    } }
+    if went is .Err(f) { fail Fault { kind: f.kind, message: "${f.message}\nTab ${quoted(name)} stays open on what loaded; reach it with browser.tab(${quoted(name)})." } }
+    let asked = omp.core.text_or(p, "url", "")
+    let line = "${if is_new { "Opened" } else { "Reused" }} tab ${quoted(name)} on $browser"
+    if asked.is_empty() || !same_address(asked, url) { line.push(", at ${shown_url(url)}") }
+    if !title.is_empty() { line.push(", titled ${quoted(title)}") }
+    for n in notes { line.push("\n$n") }
+    let view = obj([("width", std.json.Value.from_u64(now_size.width)), ("height", std.json.Value.from_u64(now_size.height)), ("deviceScaleFactor", std.json.Value.from_f64(now_size.scale))])
+    Done { text: line, details: details("open", name, [("url", txt(shown_url(url))), ("browser", txt(kind.tag())), ("viewport", view)]) }
+}
+
+/// Goes where an open wants the tab to be. Navigation leaves a little of the time to answer in.
+pub fn Tab.arrive(mut t: Tab, p: std.json.Value, size: Option<Size>, left: u64) needs { Lines, std.sys.Clock, omp.core.Front } fails { Fault } {
+    t.catch_up()?
+    if size is .Some(s) { t.resize(s)? }
+    if omp.core.text_at(p, "url") is .Some(url) && !url.is_empty() {
+        let until = omp.core.text_or(p, "wait_until", "")
+        t.goto(url, if until == "networkidle" { "networkidle0" } else { until }, left - std.num.min(500u64, left / 2))?
+    }
+}
+
+/// The address of the browser for `kind`, started if it does not run yet.
+priv fn endpoint_of(kind: Ground, key: str, size: Size, ms: u64) -> str
+    needs { Tabs, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
+{
+    if kind is .Connected(url) { return if url.lower().starts_with("ws") { url.clone() } else { debugger_of(url, ms)? } }
+    let found = ""
+    Tabs.with { mut k => if k.engine(key) is .Some(i) { found = k.engines[i].endpoint.clone() } }
+    if !found.is_empty() { return found }
+    let e = match kind {
+        .Own { headless, insecure } => launch(key, size, headless, insecure)?,
+        .Spawned { path, args } => launch_program(key, path, args)?,
+        .Connected(_) => fail fault("nothing to start"),
+    }
+    let (endpoint, pid) = (e.endpoint.clone(), e.pid)
+    let fresh: Option<Engine> = .Some(move e)
+    Tabs.with { mut k =>
+        for i in 0..k.seats.len() { if k.seats[i].key == key && kind is .Spawned { path, .. } { k.seats[i].browser = "spawned $path (pid $pid)" } }
+        if move std.mem.replace<Option<Engine>>(mut fresh, .None) is .Some(e) { k.engines.push_linear(move e) }
+    }
+    if move fresh is .Some(e) { Engine.end(move e) }
+    endpoint
+}
+
+/// What the browser at `url` answers under `/json…`.
+priv fn ask_endpoint(url: str, path: str, ms: u64) -> std.json.Value needs { http.Client } fails { Fault } {
+    let wrong = fault("Could not connect to the browser at $url: its $path did not answer. Start it with --remote-debugging-port and pass app: \"http://127.0.0.1:<port>\".")
+    let c = http.ClientRequest.new(.GET, "$url$path").with_timeout(http.ClientTimeout { headers_ms: ms, total_ms: ms, idle_ms: ms }).with_max_response_bytes(4_194_304)
+    let r = http.Client.execute(c) catch { _e => fail wrong }
+    if r.status != 200 { fail wrong }
+    std.json.Value.parse(std.text.from_utf8_lossy(r.bytes())) ?? fail wrong
+}
+
+priv fn debugger_of(url: str, ms: u64) -> str needs { http.Client } fails { Fault } {
+    omp.core.text_at(ask_endpoint(url, "/json/version", ms)?, "webSocketDebuggerUrl") ?? fail fault("The browser at $url names no webSocketDebuggerUrl")
+}
+
+priv fn new_tab(name: str, kind: Ground, key: str, size: Size, p: std.json.Value, here: Here, allowed: Vec<str>, ms: u64) -> Tab
+    needs { Tabs, Lines, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
+{
+    let t = Tab.of(Lines.open(endpoint_of(kind, key, size, ms)?, ms)?, "", size)
+    t.begin_call(ms)
+    t.label = "opening tab ${quoted(name)}"
+    match (try t.set_up(kind, p, here, allowed)) {
+        .Ok(_) => move t,
+        .Err(f) => { Tab.leave(move t); fail f },
+    }
+}
+
+/// Finds or makes the page, listens to it and gives it what an open asks for.
+pub fn Tab.set_up(mut t: Tab, kind: Ground, p: std.json.Value, here: Here, allowed: Vec<str>)
+    needs { Lines, std.sys.Clock, std.sys.Env, std.sys.Fs, omp.core.Front } fails { Fault }
+{
+    let wanted = omp.core.text_or(p, "target", "")
+    t.target = if kind is .Own { .. } { omp.core.text_or(t.ask("Target.createTarget", obj([("url", txt("about:blank"))]))?, "targetId", "") } else { t.adopt(wanted)? }
+    t.session = omp.core.text_or(t.ask("Target.attachToTarget", obj([("targetId", txt(t.target)), ("flatten", .Bool(true))]))?, "sessionId", "")
+    t.dialog_policy = omp.core.text_or(p, "dialogs", "")
+    t.listen(t.session.clone())?
+    let tree = omp.core.at(t.ask("Page.getFrameTree", no_fields())?, "frameTree") ?? .Null
+    t.know_frames(tree)
+    if kind is .Own { headless, .. } && headless { let size = t.size; t.resize(size)? }
+    if omp.core.flag_at(p, "insecure") ?? false { let _ = t.ask("Security.setIgnoreCertificateErrors", obj([("ignore", .Bool(true))]))? }
+    if omp.core.text_at(p, "user_agent") is .Some(agent) { let _ = t.ask("Emulation.setUserAgentOverride", obj([("userAgent", txt(agent))]))? }
+    for s in omp.core.items_at(p, "init_scripts") {
+        let given = s.as_str() ?? ""
+        // An entry that is no file is the script itself.
+        let text = if given.contains("\n") { given.clone() } else { std.sys.Fs.read_text(std.path.join(here.cwd, given)) ?? given }
+        let _ = t.add_script(txt(text))?
+    }
+    if omp.core.text_at(p, "downloads") is .Some(dir) { t.take_downloads(std.path.join(here.cwd, dir))? }
+    if !allowed.is_empty() { t.traffic.allowed = allowed.clone(); t.intercept()? }
+}
+
+pub fn Tab.know_frames(mut t: Tab, tree: std.json.Value) {
+    let session = t.session.clone()
+    t.note_frame(omp.core.at(tree, "frame") ?? .Null, session)
+    for child in omp.core.items_at(tree, "childFrames") { t.know_frames(child) }
+}
+
+/// The page of a running browser that `wanted` names by id, address or title; without it the first ordinary one.
+pub fn Tab.adopt(mut t: Tab, wanted: str) -> str needs { Lines, std.sys.Clock, omp.core.Front } fails { Fault } {
+    let pages: Vec<(str, str, str)> = []
+    for i in omp.core.items_at(t.ask("Target.getTargets", no_fields())?, "targetInfos") {
+        if omp.core.text_or(i, "type", "") == "page" { pages.push((omp.core.text_or(i, "targetId", ""), omp.core.text_or(i, "title", "").trim().clone(), omp.core.text_or(i, "url", ""))) }
+    }
+    if pages.is_empty() { fail fault("No page targets available on the attached browser") }
+    if wanted.is_empty() {
+        for (id, title, url) in pages { if !is_side_page(url) && !is_side_page(title) { return id.clone() } }
+        return pages[0].0.clone()
+    }
+    for (id, title, url) in pages { if id == wanted || url == wanted || title == wanted { return id.clone() } }
+    let low = wanted.lower()
+    for (id, title, url) in pages { if url.lower().contains(low) || title.lower().contains(low) { return id.clone() } }
+    let list = pages.map({ x => "- ${x.0}  ${if x.1.is_empty() { "(untitled)" } else { x.1.clone() }}  ${x.2}" })
+    fail fault("No page target matched ${quoted(wanted)}. Available pages:\n${std.text.join(list, "\n")}")
+}
+
+// Using a tab
+
+priv fn call_tab(name: str, chain: Vec<Step>, here: Here, ms: u64) -> Done
+    needs { Tabs, Lines, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
+{
+    let call = parse_call(chain)?
+    let words = std.text.join(chain.map({ s => "${s.method}()" }), ".")
+    let t = take_tab(name, "tab.$words is running")?
+    t.tab.begin_call(ms)
+    let shots: Vec<Shot> = []
+    let place = Place { tab: name.clone(), cwd: here.cwd.clone(), folder: screenshot_folder(here.cwd) }
+    let got: Result<Option<std.json.Value>, Fault> = try { t.tab.catch_up()?; t.tab.call(call, place, Budget.of(ms), mut shots)? }
+    let (notes, url) = (t.tab.notes.clone(), t.tab.url())
+    put_back(move t)
+    let tag = ""
+    Tabs.with { mut k => if k.seat(name) is .Some(i) { tag = k.seats[i].kind.tag() } }
+    let value = got?
+    let more: Vec<(str, std.json.Value)> = [("url", txt(url)), ("browser", txt(tag))]
+    if !shots.is_empty() { more.push(("screenshots", omp.core.list(shots.map({ s => obj([("dest", txt(s.path)), ("mimeType", txt(s.mime)), ("bytes", std.json.Value.from_u64(s.bytes)), ("width", std.json.Value.from_u64(s.width)), ("height", std.json.Value.from_u64(s.height))]) })))) }
+    if value is .Some(v) { more.push(("value", v)) }
+    Done { text: std.text.join(notes, "\n"), shots: shots.filter({ s => !s.data.is_empty() }), details: details("call", name, move more) }
+}
+
+priv fn screenshot_folder(cwd: str) -> str needs { omp.core.Settings, std.sys.Env } {
+    let dir = omp.core.setting_text("browser.screenshotDir", "")
+    if dir.is_empty() { "" } else if dir == "~" || dir.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${dir[1..dir.len()]}" } else { std.path.join(cwd, dir) }
+}
+
+/// The pages `target` can name.
+priv fn list_targets(name: str, p: std.json.Value, here: Here, ms: u64) -> Done needs { http.Client, omp.core.Settings } fails { Fault } {
+    let kind = pick_kind(p, here.cwd)?
+    let .Connected(url) = kind else { fail fault("No pages to adopt here (the browser would be ${kind.words()}): targets exist only inside a Tern pane (its browser blocks), with the omp relay (app: \"relay\" or the browser.relay setting), or at a CDP endpoint (app: \"http://127.0.0.1:9222\" or the browser.cdpUrl setting).") }
+    let pages: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    for e in items_in(ask_endpoint(url, "/json", ms)?) {
+        if omp.core.text_or(e, "type", "") != "page" { continue }
+        let (title, at) = (omp.core.text_or(e, "title", ""), omp.core.text_or(e, "url", ""))
+        pages.push(obj([("title", txt(title)), ("url", txt(at))]))
+        lines.push("- ${quoted(title)} $at")
+    }
+    let text = if lines.is_empty() { "Pages at $url: none to adopt." } else { "Pages at $url (adopt one with target set to its URL or a title substring):\n${std.text.join(lines, "\n")}" }
+    Done { text, details: details("targets", name, [("browser", txt(kind.tag())), ("value", omp.core.list(move pages))]) }
+}
+
+/// A page that serves an app from behind: its worker, its handler, the developer tools.
+priv fn is_side_page(text: str) -> bool {
+    let low = text.lower().replace(" ", "").replace("-", "").replace("_", "")
+    ["requesthandler", "devtools", "backgroundpage", "backgroundhost", "serviceworker"].to_vec().any({ w => low.contains(w) })
+}
