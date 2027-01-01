@@ -400,18 +400,13 @@ const describeCover = function describeCover(cover) {
     return describe("");
   return describe(`; nearby dialog${nearby.visible ? "" : " (hidden)"} says "${nearby.text}"`, nearby.element);
 };
-const INTERACTIVE_ROLES = new Set(["button","link","textbox","combobox","listbox","option","checkbox","radio","switch","tab","menuitem","menuitemcheckbox","menuitemradio","slider","spinbutton","searchbox","treeitem"]);
 const DEFAULT_STYLES = ["font-family","font-size","font-weight","color","background-color","display","visibility","opacity","position","z-index","width","height","margin","padding"];
 
-const STATE_ROLES_CHECKED = new Set(["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"]);
-const SKIP_TAGS = new Set(["script", "style", "template", "noscript", "head", "meta", "link", "title"]);
 const POINTER_ACTIONS = new Set(["click", "dblclick", "hover", "check", "drag", "upload"]);
 // Keys go wherever focus is, and a modal dialog leaves the page behind it unfocusable, so these refuse an element a
 // modal dialog covers. Under any other layer focus still reaches the element and the keys with it.
 const KEY_ACTIONS = new Set(["type", "fill", "press"]);
-const ENABLED_ACTIONS = new Set(["click", "dblclick", "check", "type", "fill", "press", "upload"]);
-const EDIT_ACTIONS = new Set(["type", "fill"]);
-const SETTER_INPUT_TYPES = new Set(["date", "datetime-local", "month", "week", "time", "color", "range"]);
+const ENABLED_ACTIONS = new Set(["click", "dblclick", "check", "press", "upload"]);
 const UNTYPABLE_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset", "image", "hidden", "file"]);
 const TRIVIAL_VALUE_INPUT_TYPES = new Set(["checkbox", "image", "radio"]);
 const HANDLE_ATTR = "data-omp-tern-handle";
@@ -628,18 +623,6 @@ const hiddenReason = el => {
 };
 const isEnabled = el => !el.matches(":disabled") && el.getAttribute("aria-disabled") !== "true";
 const isChecked = el => (typeof el.checked === "boolean" ? el.checked : el.getAttribute("aria-checked") === "true");
-const isEditable = (el, action) => {
-	const tag = el.localName;
-	if (tag === "textarea") return !el.readOnly;
-	if (tag === "input") {
-		const type = inputType(el);
-		if (UNTYPABLE_INPUT_TYPES.has(type)) return false;
-		if (action === "type" && (type === "color" || type === "range")) return false;
-		return !el.readOnly;
-	}
-	if (tag === "select") return action === "fill";
-	return !!el.isContentEditable;
-};
 const isTextEditable = el => {
 	if (!el) return false;
 	if (el.localName === "textarea") return !el.readOnly && !el.disabled;
@@ -678,199 +661,12 @@ const fileInputOf = el => {
 	}
 	return null;
 };
-const setNativeValue = (el, value) => {
-	let proto = Object.getPrototypeOf(el);
-	let descriptor;
-	while (proto && !(descriptor = Object.getOwnPropertyDescriptor(proto, "value"))) proto = Object.getPrototypeOf(proto);
-	if (descriptor && descriptor.set) descriptor.set.call(el, value);
-	else el.value = value;
-};
-const selectContents = el => {
-	const selection = getSelection();
-	if (!selection) return;
-	const range = document.createRange();
-	range.selectNodeContents(el);
-	selection.removeAllRanges();
-	selection.addRange(range);
-	return range;
-};
 const removeOverlay = id => {
 	for (const el of Array.from(document.querySelectorAll("[" + OVERLAY_ATTR + "]"))) {
 		if (el.getAttribute(OVERLAY_ATTR) === id) el.remove();
 	}
 };
 
-// ---- observe -------------------------------------------------------------------------------
-
-const tristate = value => (value === "true" || value === "false" || value === "mixed" ? value : undefined);
-const observeStates = (el, role, focused) => {
-	const states = [];
-	const tag = el.localName;
-	if (!isEnabled(el)) states.push("disabled");
-	let checked = STATE_ROLES_CHECKED.has(role) ? tristate(el.getAttribute("aria-checked")) : undefined;
-	if (tag === "input" && (inputType(el) === "checkbox" || inputType(el) === "radio")) {
-		checked = el.indeterminate ? "mixed" : String(el.checked);
-	} else if (checked === undefined && STATE_ROLES_CHECKED.has(role)) checked = "false";
-	if (checked !== undefined) states.push("checked=" + checked);
-	const pressed = tristate(el.getAttribute("aria-pressed"));
-	if (pressed !== undefined) states.push("pressed=" + pressed);
-	let selected = tristate(el.getAttribute("aria-selected"));
-	if (tag === "option") selected = String(el.selected);
-	if (selected !== undefined) states.push("selected=" + selected);
-	let expanded = tristate(el.getAttribute("aria-expanded"));
-	if (expanded === undefined && tag === "summary" && el.parentElement && el.parentElement.localName === "details") {
-		expanded = String(el.parentElement.open);
-	}
-	if (expanded !== undefined) states.push("expanded=" + expanded);
-	if (el.required === true || el.getAttribute("aria-required") === "true") states.push("required");
-	if (((tag === "input" || tag === "textarea") && el.readOnly) || el.getAttribute("aria-readonly") === "true") {
-		states.push("readonly");
-	}
-	if ((tag === "select" && el.multiple) || el.getAttribute("aria-multiselectable") === "true") {
-		states.push("multiselectable");
-	}
-	if (tag === "textarea" || el.getAttribute("aria-multiline") === "true" || (role === "textbox" && el.isContentEditable)) {
-		states.push("multiline");
-	}
-	if (el.getAttribute("aria-modal") === "true" || (tag === "dialog" && el.matches(":modal"))) states.push("modal");
-	if (focused) states.push("focused");
-	return states;
-};
-const observeValue = (el, role) => {
-	const tag = el.localName;
-	if (tag === "select" && role === "combobox") {
-		return el.selectedOptions[0] ? normalizeSpace(el.selectedOptions[0].text) : undefined;
-	}
-	if (role === "slider" || role === "spinbutton" || role === "progressbar" || role === "meter") {
-		const raw = el.getAttribute("aria-valuenow") || ((tag === "input" && inputType(el) !== "password") || tag === "progress" || tag === "meter" ? String(el.value) : "");
-		const number = Number(raw);
-		return raw !== "" && Number.isFinite(number) ? number : undefined;
-	}
-	if (tag === "input" && inputType(el) === "password") return el.value ? "\u2022".repeat(String(el.value).length) : undefined;
-	if ((tag === "input" || tag === "textarea") && (role === "textbox" || role === "searchbox" || role === "combobox")) {
-		return el.value ? String(el.value) : undefined;
-	}
-	if (role === "textbox" && el.isContentEditable) return normalizeSpace(el.innerText) || undefined;
-	return undefined;
-};
-const flatChildren = el => {
-	if (el.shadowRoot) return Array.from(el.shadowRoot.children);
-	if (el.localName === "slot" && typeof el.assignedElements === "function") {
-		const assigned = el.assignedElements({ flatten: true });
-		if (assigned.length) return assigned;
-	}
-	return Array.from(el.children);
-};
-// The text an element holds directly, not inside its children.
-const ownText = el => {
-	let out = "";
-	for (let child = el.firstChild; child; child = child.nextSibling) {
-		if (child.nodeType === Node.TEXT_NODE) out += child.nodeValue || "";
-	}
-	return normalizeSpace(out);
-};
-const intersectsViewport = el => {
-	const rect = el.getBoundingClientRect();
-	return rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth && rect.top < innerHeight;
-};
-const observe = opts => {
-	const includeAll = !!opts.includeAll;
-	const viewportOnly = !!opts.viewportOnly;
-	const compact = !!opts.compact;
-	let root = document.body || document.documentElement;
-	if (opts.root) {
-		root = first(opts.root);
-		if (!root) throw new Error("tab.observe: selector " + JSON.stringify(opts.root) + " matched no element");
-	}
-	const focused = deepActiveElement();
-	const rules = roleRules();
-	const collected = [];
-	const visit = (el, inSelect) => {
-		const tag = el.localName;
-		if (SKIP_TAGS.has(tag) || el.getAttribute("aria-hidden") === "true" || el.inert) return false;
-		const style = getComputedStyle(el);
-		if (style.display === "none" && !inSelect) return false;
-		const role = rules.role(el);
-		const rect = el.getBoundingClientRect();
-		const rendered =
-			inSelect || (style.visibility !== "hidden" && style.visibility !== "collapse" && rect.width > 0 && rect.height > 0);
-		let entry = null;
-		let interactive = false;
-		if (rendered && role && role !== "none" && role !== "presentation") {
-			const states = observeStates(el, role, el === focused);
-			interactive =
-				INTERACTIVE_ROLES.has(role) ||
-				states.some(state => /^(checked|pressed|selected|expanded)=/.test(state)) ||
-				el === focused;
-			// The accessible name only, as the Chromium observe reports it, so the entry's role/ selector finds it again.
-			const name = rules.name(el);
-			// With includeAll, a plain container is listed only when something names it.
-			const include =
-				(interactive || (includeAll && (role !== "generic" || !!name))) &&
-				(!viewportOnly || intersectsViewport(inSelect && el.closest("select") ? el.closest("select") : el));
-			if (include) {
-				const description =
-					rules.description(el) ||
-					normalizeSpace(el.getAttribute("aria-description")) ||
-					(name !== normalizeSpace(el.getAttribute("title")) ? normalizeSpace(el.getAttribute("title")) : "");
-				entry = {
-					el,
-					role,
-					name: name || undefined,
-					value: observeValue(el, role),
-					description: description || undefined,
-					keyshortcuts: normalizeSpace(el.getAttribute("aria-keyshortcuts")) || undefined,
-					states,
-					drop: false,
-				};
-				collected.push(entry);
-			}
-		}
-		// With includeAll, text is listed as its own StaticText entry, as the Chromium observe lists it, unless the
-		// element's name already says it. A StaticText entry has no role/ selector.
-		if (includeAll && rendered && (!viewportOnly || intersectsViewport(el))) {
-			const text = ownText(el);
-			if (text && text !== entry?.name) collected.push({ el, role: "StaticText", name: text, states: [], drop: false });
-		}
-		let descendantInteractive = false;
-		const childInSelect = inSelect || tag === "select";
-		for (const child of flatChildren(el)) {
-			if (visit(child, childInSelect)) descendantInteractive = true;
-		}
-		if (entry && compact && !entry.name && !descendantInteractive && ["generic", "none", "group"].includes(entry.role)) {
-			entry.drop = true;
-		}
-		return interactive || descendantInteractive;
-	};
-	visit(root, false);
-	registry = new Map();
-	const elements = [];
-	for (const entry of collected) {
-		if (entry.drop) continue;
-		const id = elements.length + 1;
-		registry.set(id, entry.el);
-		const out = { id, role: entry.role, states: entry.states };
-		for (const key of ["name", "value", "description", "keyshortcuts"]) {
-			if (entry[key] !== undefined) out[key] = entry[key];
-		}
-		elements.push(out);
-	}
-	const doc = document.documentElement;
-	return {
-		url: location.href,
-		title: document.title,
-		viewport: { width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio },
-		scroll: {
-			x: scrollX,
-			y: scrollY,
-			width: innerWidth,
-			height: innerHeight,
-			scrollWidth: doc.scrollWidth,
-			scrollHeight: doc.scrollHeight,
-		},
-		elements,
-	};
-};
 
 // ---- frames --------------------------------------------------------------------------------
 
@@ -986,12 +782,10 @@ const kit = {
 		const el = all[0];
 		if (!el) return { ok: false, reason: "missing", count };
 		const hidden = hiddenReason(el);
-		if (hidden) return { ok: false, reason: "hidden", count, detail: hidden };
+		// Text goes wherever the focus is: a field that cannot take it says so when it is focused.
+		if (hidden && action !== "fill" && action !== "type") return { ok: false, reason: "hidden", count, detail: hidden };
 		if (!fullyInView(el)) el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
 		if (ENABLED_ACTIONS.has(action) && !isEnabled(el)) return { ok: false, reason: "disabled", count };
-		if (EDIT_ACTIONS.has(action) && !isEditable(el, action)) {
-			return { ok: false, reason: "notEditable", count, detail: describeElement(el) };
-		}
 		const pointer = POINTER_ACTIONS.has(action);
 		let rect = el.getBoundingClientRect();
 		if (pointer) {
@@ -1049,56 +843,9 @@ const kit = {
 	focus: sel => {
 		requireFirst(sel).focus({ preventScroll: true });
 	},
-	prepareFill: (sel, value) => {
-		const el = requireFirst(sel);
-		const tag = el.localName;
-		if (tag === "select") {
-			const options = Array.from(el.options);
-			const option =
-				options.find(candidate => candidate.value === value) ||
-				options.find(candidate => candidate.label === value || normalizeSpace(candidate.text) === value);
-			if (!option) throw new Error("No <select> option matches " + JSON.stringify(value));
-			setNativeValue(el, option.value);
-			fireInputChange(el);
-			return { mode: "done" };
-		}
-		if (tag === "input") {
-			const type = inputType(el);
-			if (type === "file") throw new Error("Cannot fill a file input; use tab.uploadFile()");
-			if (SETTER_INPUT_TYPES.has(type)) {
-				setNativeValue(el, value);
-				fireInputChange(el);
-				return { mode: "done" };
-			}
-			if (UNTYPABLE_INPUT_TYPES.has(type)) throw new Error("Cannot fill <input type=\"" + type + "\">");
-		}
-		if (tag === "input" || tag === "textarea") {
-			el.focus({ preventScroll: true });
-			el.select();
-			return { mode: "insert" };
-		}
-		if (el.isContentEditable) {
-			el.focus({ preventScroll: true });
-			selectContents(el);
-			return { mode: "insert" };
-		}
-		throw new Error("tab.fill() requires an input, textarea, select, or contenteditable element; got " + describeElement(el));
-	},
-	caretToEnd: sel => {
-		const el = requireFirst(sel);
-		el.focus({ preventScroll: true });
-		if (el.localName === "input" || el.localName === "textarea") {
-			const end = String(el.value || "").length;
-			try {
-				el.setSelectionRange(end, end);
-			} catch {
-				// Inputs like email/number reject selection APIs; focus already places the caret.
-			}
-			return;
-		}
-		const range = selectContents(el);
-		if (range) range.collapse(false);
-	},
+	// For the helpers of `fields.js`.
+	requireFirst,
+	markElement,
 	checkState: sel => {
 		const el = requireFirst(sel);
 		const type = el.localName === "input" ? inputType(el) : "";
@@ -1205,7 +952,10 @@ const kit = {
 		document.documentElement.append(overlay);
 	},
 	removeOverlay,
-	observe,
+	// Numbers of tab.observe() and their elements.
+	remember: (id, el) => { registry.set(id, el); },
+	remembered: id => registry.get(id),
+	forget: id => { registry.delete(id); },
 	ariaSnapshot: (root, request, urls) => {
 		let rootEl = null;
 		if (root) {

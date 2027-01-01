@@ -1,0 +1,480 @@
+/// `omp ttsr`: lists the stream rules, tries a text on them, and searches files for what they would catch.
+///
+/// A rule is tried as it would work on what the model writes: its streams and paths count. The judge is never asked, so a
+/// rule with a question cannot speak here.
+namespace omp.extras.lookup
+
+pub struct RulesCall {
+    /// `list`, `test` or `scan`.
+    pub action: str = "list"
+    /// The text to try, or the folder to search.
+    pub snippet: Option<str> = .None
+    /// A file with the text, `-` for the input.
+    pub file: str = ""
+    /// A rule file to try alone.
+    pub rule: str = ""
+    /// `text`, `thinking`, `tool`, or empty to tell it from the path.
+    pub source: str = ""
+    pub tool: str = ""
+    pub path: str = ""
+    pub agent: str = ""
+    pub verbose: bool = false
+    pub json: bool = false
+    pub gitignore: bool = true
+    pub max_bytes: Option<i64> = .None
+    pub color: bool = false
+}
+
+priv const RULE_FILE_KINDS: str = "ts tsx js jsx mjs cjs rs py go java kt swift c cc cpp h hpp rb php lua css scss html json yaml yml toml md mdc cs razor cshtml fs fsx vb sh bash sql zig dart scala ex exs proto tf"
+priv const PROBE: u64 = 8192
+priv const SCAN_MOST: i64 = 5_242_880
+priv const AST_WHY: str = "astCondition requires --source tool and a --path with a file extension"
+
+priv struct ToolScope { tool: str = "", glob: str = "" }
+
+/// A rule ready to be tried. Conditions that cannot be read are left out of `patterns`.
+struct Trial {
+    rule: omp.prompt.Rule
+    patterns: Vec<(str, regex.PcreMatcher)> = []
+    shapes: Vec<str> = []
+    text: bool = false
+    thinking: bool = false
+    any_tool: bool = false
+    tools: Vec<ToolScope> = []
+}
+
+/// What is tried: where it would stand, and the names of its file.
+struct Setting { source: str, tool: str = "", paths: Vec<str> = [] }
+
+/// What a rule found. `why` says that its syntax patterns were not tried.
+struct Verdict { rule: omp.prompt.Rule, regex: Vec<str> = [], ast: Vec<str> = [], why: str = "" }
+
+fn trial_of(r: omp.prompt.Rule) -> Trial {
+    let t = Trial { rule: r.clone() }
+    for p in r.condition { if (try regex.compile_pcre_with(p, regex.PcreOptions {})) is .Ok(m) { t.patterns.push((p.clone(), m)) } }
+    for p in r.ast_condition { if !p.trim().is_empty() { t.shapes.push(p.trim().clone()) } }
+    if r.scope.is_empty() {
+        t.text = true
+        t.any_tool = true
+        return t
+    }
+    for raw in r.scope {
+        let token = raw.trim().clone()
+        match std.text.ascii_lower_str(token) {
+            "" => {},
+            "text" => t.text = true,
+            "thinking" => t.thinking = true,
+            "tool" | "toolcall" => t.any_tool = true,
+            _ => if tool_scope(token) is .Some(s) { if s.tool == "" && s.glob == "" { t.any_tool = true } else { t.tools.push(s.clone()) } },
+        }
+    }
+    t
+}
+
+/// `tool`, `tool:name` or `name`, each with an optional `(glob)`.
+priv fn tool_scope(token: str) -> Option<ToolScope> {
+    let (head, glob) = (token.clone(), "")
+    if (try token.find("(")) is .Ok(at) {
+        if !token.ends_with(")") || token.len() < at + 3 { return .None }
+        head = token[0..at].clone()
+        glob = token[at + 1..token.len() - 1].clone()
+        if glob.contains(")") { return .None }
+    }
+    head = std.text.ascii_lower_str(head)
+    let name = if head == "tool" { "" } else if head.starts_with("tool:") { head[5..head.len()].clone() } else { head.clone() }
+    if name == "" && head != "tool" { return .None }
+    for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' && name.byte(i) != '-' { return .None } }
+    .Some(ToolScope { tool: name, glob: glob.trim().clone() })
+}
+
+priv fn last_part(path: str) -> str { std.path.file_name(path) ?? path }
+
+/// The ending with its dot, or nothing.
+priv fn dotted(path: str) -> str { match (try std.path.extension(path)) { .Ok(e) if e != "" => ".$e", _ => "" } }
+
+priv fn fits(glob: str, paths: Vec<str>) -> bool {
+    paths.any({ p =>
+        let plain = p.replace("\\", "/")
+        omp.util.glob_matches(glob, plain) || omp.util.glob_matches(glob, last_part(plain))
+    })
+}
+
+fn Trial.is_usable(t: Trial) -> bool {
+    (!t.patterns.is_empty() || !t.shapes.is_empty() || t.rule.question.trim() != "") && (t.text || t.thinking || t.any_tool || !t.tools.is_empty())
+}
+
+fn Trial.hears(t: Trial, s: Setting) -> bool {
+    let globs = t.rule.globs.filter({ g => g.trim() != "" })
+    if !globs.is_empty() && !globs.any({ g => fits(g.trim(), s.paths) }) { return false }
+    match s.source {
+        "text" => t.text,
+        "thinking" => t.thinking,
+        _ => {
+            let tool = std.text.ascii_lower_str(s.tool.trim())
+            t.any_tool || t.tools.any({ x => (x.tool == "" || x.tool == tool) && (x.glob == "" || fits(x.glob, s.paths)) })
+        },
+    }
+}
+
+/// Whether an edit or a new file at these paths is its business.
+fn Trial.watches_files(t: Trial, paths: Vec<str>) -> bool {
+    if t.rule.scope.is_empty() { return t.hears(Setting { source: "tool", tool: "edit", paths: paths.clone() }) }
+    t.hears(Setting { source: "tool", tool: "edit", paths: paths.clone() }) || t.hears(Setting { source: "tool", tool: "write", paths: paths.clone() })
+}
+
+/// The ending of the first path that has one.
+priv fn ending_of(paths: Vec<str>) -> str {
+    for p in paths {
+        let e = dotted(p.replace("\\", "/"))
+        if e.len() > 1 { return std.text.ascii_lower_str(e[1..e.len()].clone()) }
+    }
+    ""
+}
+
+/// The syntax patterns that are found in `text`.
+priv fn shapes_in(shapes: Vec<str>, text: str, ending: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if shapes.is_empty() || ending == "" { return out }
+    let language = omp.syntax.language_of("x.$ending") ?? (omp.syntax.language_named(ending) ?? return out)
+    let g = omp.syntax.grammar(language) ?? return out
+    let tree = g.parse(text) ?? return out
+    for p in shapes { if g.pattern(p) is .Ok(shape) { if !shape.find(tree, text).is_empty() { out.push(p.clone()) } } }
+    out
+}
+
+fn Trial.verdict(t: Trial, text: str, ending: str) -> Verdict {
+    let v = Verdict { rule: t.rule.clone() }
+    for (p, m) in t.patterns { if m.is_match(text) { v.regex.push(p.clone()) } }
+    v.ast = shapes_in(t.shapes, text, ending)
+    v
+}
+
+/// The rule in one file, whatever the settings say.
+priv fn rule_alone(path: str) -> omp.prompt.Rule needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    let full = std.sys.Fs.resolve(path) ?? path
+    let text = std.sys.Fs.read_text(full) catch { _ => fail omp.extras.Trouble { message: "Rule file not found: $full" } }
+    let base = last_part(full)
+    let name = if base.ends_with(".md") { base[0..base.len() - 3].clone() } else if base.ends_with(".mdc") { base[0..base.len() - 4].clone() } else { base.clone() }
+    let r = omp.prompt.rule_of(name, omp.util.parse_frontmatter(text), full)
+    r.provider = "ttsr-cli"
+    r.level = .Project
+    r
+}
+
+/// The rules that a session here would watch with. No `agent` leaves out none.
+priv fn project_trials(place: omp.prompt.Place, agent: str) -> Vec<Trial> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Settings } {
+    if !omp.core.setting_flag("ttsr.enabled", true) { return [] }
+    let off: Vec<str> = []
+    if omp.core.Settings.value("ttsr.disabledRules") is .Some(v) { for w in omp.prompt.words_of(v) { off.push(w.clone()) } }
+    let bundled = omp.core.setting_flag("ttsr.builtinRules", true)
+    let out: Vec<Trial> = []
+    for f in omp.prompt.find_rules(place).winners() {
+        let r = f.item.clone()
+        if off.contains(r.name) || (!bundled && r.provider == omp.prompt.BUILTIN_RULES) || (agent != "" && !omp.prompt.rule_is_for(r, agent)) { continue }
+        out.push(trial_of(r))
+    }
+    out
+}
+
+priv fn faint(text: str, color: bool) -> str { if color { "\u{1b}[2m$text\u{1b}[22m" } else { text.clone() } }
+priv fn strong(text: str, color: bool) -> str { if color { "\u{1b}[1m$text\u{1b}[22m" } else { text.clone() } }
+
+priv fn texts(list: Vec<str>) -> std.json.Value { omp.core.list([std.json.Value.Str(s.clone()) for s in list]) }
+
+/// A problem that ends the command: as JSON at the output, else in yellow at the other one.
+priv fn refused(why: str, c: RulesCall) -> omp.config.Printed {
+    if !c.json { return omp.config.Printed { err: "${omp.extras.painted(why, "33", c.color)}\n", code: 1 } }
+    let o = omp.core.Obj.new()
+    o.text("error", why)
+    omp.config.Printed { out: "${omp.util.js_json(omp.core.Obj.done(move o))}\n", code: 1 }
+}
+
+pub fn run_rules(c: RulesCall, place: omp.prompt.Place) -> omp.config.Printed
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, omp.core.Settings, omp.core.Front } fails { omp.extras.Trouble } {
+    match c.action {
+        "test" => try_rules(c, place)?
+        "scan" => scan_rules(c, place)?
+        _ => list_rules(c, place)
+    }
+}
+
+priv fn list_rules(c: RulesCall, place: omp.prompt.Place) -> omp.config.Printed needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Settings } {
+    let trials = project_trials(place, "").filter({ t => t.is_usable() })
+    if c.json {
+        let all: Vec<std.json.Value> = []
+        for t in trials {
+            let r = t.rule
+            let o = omp.core.Obj.new()
+            o.text("name", r.name)
+            o.text("path", r.path)
+            o.text("provider", r.provider)
+            o.put("condition", texts(r.condition))
+            o.put("astCondition", texts(r.ast_condition))
+            if r.question != "" { o.text("question", r.question) }
+            o.put("scope", texts(r.scope))
+            o.put("globs", texts(r.globs))
+            o.put("agents", texts(r.agents))
+            if r.description != "" { o.text("description", r.description) }
+            all.push(omp.core.Obj.done(move o))
+        }
+        return omp.config.Printed { out: "${omp.util.js_json(omp.core.list(all))}\n" }
+    }
+    if trials.is_empty() { return omp.config.Printed { out: "${omp.extras.painted("No TTSR rules registered for this project.", "33", c.color)}\n" } }
+    let out = "${strong("TTSR rules (${trials.len()})", c.color)}\n"
+    for t in trials {
+        let r = t.rule.clone()
+        let parts: Vec<str> = []
+        for (name, list) in [("condition", r.condition.clone()), ("astCondition", r.ast_condition.clone()), ("question", if r.question == "" { [] } else { [r.question.clone()] }), ("scope", r.scope.clone()), ("globs", r.globs.clone()), ("agents", r.agents.clone())] {
+            if !list.is_empty() { parts.push("$name: ${std.text.join(list, ", ")}") }
+        }
+        out.push("  ${strong(r.name, c.color)}${faint(" [${r.provider}]", c.color)} ${faint(if parts.is_empty() { "no conditions" } else { std.text.join(parts, "  ") }, c.color)}\n")
+        if r.description != "" { out.push("${faint("    ${r.description}", c.color)}\n") }
+    }
+    omp.config.Printed { out }
+}
+
+priv fn piped() -> str needs { std.sys.Stdio } {
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut got) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// The text to try.
+priv fn snippet_of(c: RulesCall, file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { omp.extras.Trouble } {
+    if file == "-" { return piped() }
+    if file != "" {
+        let full = std.sys.Fs.resolve(file) ?? file
+        return std.sys.Fs.read_text(full) catch { _ => fail omp.extras.Trouble { message: "Snippet file not found: $full" } }
+    }
+    if c.snippet is .Some(s) { return s.clone() }
+    if !std.sys.Stdio.is_tty(0) { return piped() }
+    fail omp.extras.Trouble { message: "No snippet provided. Pass inline text, --file <path>, or pipe via --file -." }
+}
+
+priv fn preview_of(text: str) -> str {
+    let single = std.text.join(std.text.split_whitespace(text), " ")
+    if omp.util.utf16_len(single) > 80 { "${omp.util.utf16_prefix(single, 77)}…" } else { single }
+}
+
+priv fn verdict_json(v: Verdict, full: bool) -> std.json.Value {
+    let matched = omp.core.Obj.new()
+    matched.put("regex", texts(v.regex))
+    matched.put("ast", texts(v.ast))
+    let o = omp.core.Obj.new()
+    o.text("name", v.rule.name)
+    o.text("path", v.rule.path)
+    if full { o.text("sourceProvider", v.rule.provider) }
+    o.put("matched", omp.core.Obj.done(move matched))
+    if !full { return omp.core.Obj.done(move o) }
+    let defined = omp.core.Obj.new()
+    defined.put("regex", texts(v.rule.condition))
+    defined.put("ast", texts(v.rule.ast_condition))
+    o.put("defined", omp.core.Obj.done(move defined))
+    if v.rule.question != "" { o.text("question", v.rule.question) }
+    if !v.rule.agents.is_empty() { o.put("agents", texts(v.rule.agents)) }
+    if v.why != "" { o.text("skippedAst", v.why) }
+    omp.core.Obj.done(move o)
+}
+
+/// One rule in a line: what it found, or all that it looks for when it found nothing.
+priv fn verdict_line(v: Verdict, hit: bool, color: bool) -> str {
+    let (regexes, shapes) = if hit { (v.regex.clone(), v.ast.clone()) } else { (v.rule.condition.clone(), v.rule.ast_condition.clone()) }
+    let parts: Vec<str> = []
+    if !regexes.is_empty() { parts.push("condition: ${std.text.join([omp.extras.painted("/$p/", "33", color) for p in regexes], ", ")}") }
+    if !shapes.is_empty() { parts.push("astCondition: ${std.text.join([omp.extras.painted(p, "35", color) for p in shapes], ", ")}") }
+    if !v.rule.agents.is_empty() { parts.push("agents: ${std.text.join(v.rule.agents, ", ")}") }
+    if v.why != "" { parts.push(faint("astCondition: ${v.why}", color)) }
+    if v.rule.question != "" { parts.push(faint("question (judged at runtime, not tested): ${v.rule.question}", color)) }
+    let what = if parts.is_empty() { faint("no active conditions", color) } else { std.text.join(parts, "  ") }
+    "  ${if hit { omp.extras.painted("✓", "32", color) } else { omp.extras.painted("✗", "31", color) }} ${strong(v.rule.name, color)}  $what${faint(" [${v.rule.provider}]", color)}\n"
+}
+
+priv fn try_rules(c: RulesCall, place: omp.prompt.Place) -> omp.config.Printed
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, omp.core.Settings } fails { omp.extras.Trouble } {
+    // A word that names a file is that file.
+    let file = c.file.clone()
+    if file == "" { if c.snippet is .Some(s) && s != "" && (std.sys.Fs.exists(s) ?? false) { file = s.clone() } }
+    let text = snippet_of(c, file)?
+    let path = if c.path != "" { c.path.clone() } else if file != "" && file != "-" { std.sys.Fs.resolve(file) ?? file.clone() } else { "" }
+    let ext = dotted(path)
+    let known = ext.len() > 1 && RULE_FILE_KINDS.split(" ").contains(std.text.ascii_lower_str(ext[1..ext.len()].clone()))
+    let source = if c.source != "" { c.source.clone() } else if path != "" && known { "tool" } else { "text" }
+    let tool = if c.tool != "" { c.tool.clone() } else if source == "tool" { "edit" } else { "" }
+    let note = if c.source == "" && path != "" && source == "text" {
+        "inferred --source text from '${if ext == "" { path } else { ext }}' (not in the source-file extension set); pass --source tool --tool edit to evaluate tool-scoped rules"
+    } else { "" }
+    let agent = if c.agent.trim() == "" { "main" } else { std.text.lower(c.agent.trim()) }
+    let trials: Vec<Trial> = []
+    if c.rule != "" {
+        let r = rule_alone(c.rule)?
+        if !omp.prompt.rule_is_for(r, agent) {
+            return refused("Rule \"${r.name}\" is scoped to agents [${std.text.join(r.agents, ", ")}] and does not apply to agent \"$agent\". Re-run with --agent <one of those names>.", c)
+        }
+        let t = trial_of(r)
+        if !t.is_usable() {
+            fail omp.extras.Trouble { message: "Rule \"${r.name}\" has no usable TTSR condition. Add a `condition` (regex), `astCondition` (ast-grep pattern), or `question` (judged) to its frontmatter." }
+        }
+        trials.push(t)
+    } else { trials = project_trials(place, agent).filter({ t => t.is_usable() }) }
+    if trials.is_empty() {
+        return refused("No TTSR rules registered for this project as agent \"$agent\". Rules scoped to other agents via `agents` are excluded — run `omp ttsr list` to see every rule, or pass --agent <name>.", c)
+    }
+    let here = Setting { source: source.clone(), tool: tool.clone(), paths: if path == "" { [] } else { [path.clone()] } }
+    let ending = if source == "tool" { ending_of(here.paths) } else { "" }
+    let hit: Vec<Verdict> = []
+    let missed: Vec<Verdict> = []
+    for t in trials {
+        let v = t.verdict(text, ending)
+        if ending == "" && !t.rule.ast_condition.is_empty() { v.why = AST_WHY }
+        if t.rule.question.trim() == "" && t.hears(here) && (!v.regex.is_empty() || !v.ast.is_empty()) { hit.push(v) } else { missed.push(v) }
+    }
+    if c.json {
+        let o = omp.core.Obj.new()
+        o.text("source", source)
+        if tool != "" { o.text("tool", tool) }
+        if path != "" { o.text("filePath", path) }
+        o.text("snippetPreview", preview_of(text))
+        o.uint("snippetBytes", omp.util.utf16_len(text))
+        o.uint("evaluated", trials.len())
+        o.put("triggered", omp.core.list([verdict_json(v, true) for v in hit]))
+        o.put("notTriggered", omp.core.list([verdict_json(v, true) for v in missed]))
+        if note != "" { o.text("inferenceNote", note) }
+        o.text("agent", agent)
+        return omp.config.Printed { out: "${omp.util.js_json(omp.core.Obj.done(move o))}\n" }
+    }
+    let out = "${strong("TTSR test", c.color)} — source=${omp.extras.painted(if source == "tool" { "tool:$tool" } else { source }, "36", c.color)}${if path == "" { "" } else { " path=$path" }} agent=${omp.extras.painted(agent, "36", c.color)} snippet=${faint("${omp.util.utf16_len(text)}b", c.color)}\n"
+    out.push("${faint("  \"${preview_of(text)}\"", c.color)}\n\n")
+    if note != "" { out.push("${omp.extras.painted("note: $note", "33", c.color)}\n\n") }
+    if hit.is_empty() { out.push("${omp.extras.painted("No rules triggered.", "31", c.color)} (evaluated ${trials.len()})\n") } else {
+        out.push("${omp.extras.painted(strong("Triggered (${hit.len()})", c.color), "32", c.color)}\n")
+        for v in hit { out.push(verdict_line(v, true, c.color)) }
+    }
+    if c.verbose && !missed.is_empty() {
+        out.push("\n${faint("Not triggered (${missed.len()})", c.color)}\n")
+        for v in missed { out.push(verdict_line(v, false, c.color)) }
+    }
+    omp.config.Printed { out, code: if c.rule != "" && hit.is_empty() { 1 } else { 0 } }
+}
+
+priv struct Skipped { binary: u64 = 0, large: u64 = 0, unreadable: u64 = 0, nobody: u64 = 0 }
+
+priv fn Skipped.json(s: Skipped) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    for (name, n) in [("binary", s.binary), ("large", s.large), ("unreadable", s.unreadable), ("noRelevantRules", s.nobody)] { o.uint(name, n) }
+    omp.core.Obj.done(move o)
+}
+
+/// The files below `dir`, from its own root.
+priv fn files_below(dir: str, gitignore: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front } {
+    let out: Vec<str> = []
+    let _ = try omp.files.walk_tree(dir, omp.files.WalkOptions { hidden: true, gitignore }, { f =>
+        if f.kind == .File { out.push(f.path.clone()) }
+        omp.files.Step.Enter
+    })
+    out.sort_by { a, b => by_letters(a, b) }
+    out
+}
+
+priv const SIGNS: str = "_-,;:!?./'\"()[]{}@*\\&#%`^+<=>|~$$"
+
+priv fn letter_rank(c: u8) -> u32 {
+    let at = std.bytes.find_byte(SIGNS, 0, SIGNS.len(), c)
+    if at < SIGNS.len() { at.to_u32() } else if c >= 128 { 400 + c.to_u32() } else if std.text.is_ascii_alpha(c) { 200 + (c | 32).to_u32() } else { 100 + c.to_u32() }
+}
+
+/// As people sort names: signs before digits before letters, and only among equals small letters first.
+fn by_letters(a: str, b: str) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let (x, y) = (letter_rank(a.byte(i)), letter_rank(b.byte(i)))
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    if a.len() != b.len() { return if a.len() < b.len() { .Less } else { .Greater } }
+    for i in 0..a.len() { if a.byte(i) != b.byte(i) { return if a.byte(i) > b.byte(i) { .Less } else { .Greater } } }
+    .Equal
+}
+
+priv fn scan_rules(c: RulesCall, place: omp.prompt.Place) -> omp.config.Printed
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Settings, omp.core.Front } fails { omp.extras.Trouble } {
+    let cwd = std.sys.Fs.resolve(".") ?? "/"
+    let dir = if c.snippet is .Some(d) && d != "" { std.sys.Fs.resolve(d) ?? std.path.join(cwd, d) } else { cwd.clone() }
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        if c.json { return refused("Directory not found: $dir", c) }
+        return omp.config.Printed { err: "${omp.extras.painted("error: scan directory not found: $dir", "31", c.color)}\n", code: 1 }
+    }
+    // A hit of a judged rule only opens the question, it is no finding.
+    let rules = (if c.rule != "" { [trial_of(rule_alone(c.rule)?)].to_vec() } else { project_trials(place, "") }).filter({ t => t.rule.question == "" && (!t.rule.condition.is_empty() || !t.rule.ast_condition.is_empty()) })
+    if rules.is_empty() { return refused(if c.rule != "" { "Rule registered but produced no TTSR entry." } else { "No TTSR rules registered for this project." }, c) }
+    let trials = rules.filter({ t => !t.patterns.is_empty() || !t.shapes.is_empty() })
+    if trials.is_empty() { return refused(if c.rule != "" { "Rule registered but produced no usable TTSR condition." } else { "No usable TTSR rules registered for this project." }, c) }
+    let most = std.num.max(0i64, c.max_bytes ?? SCAN_MOST)
+    let files = files_below(dir, c.gitignore)
+    if files.is_empty() && !c.json { return omp.config.Printed { out: "${omp.extras.painted("No files found to scan in $dir", "33", c.color)}\n" } }
+    let skipped = Skipped {}
+    let (scanned, matched, total): (u64, u64, u64) = (0, 0, 0)
+    let found: Vec<(str, Vec<Verdict>)> = []
+    for name in files {
+        let full = std.path.join(dir, name)
+        let shown = std.path.relative(cwd, full)
+        let paths = [full.clone(), shown.clone(), last_part(full)].to_vec()
+        let mine = trials.filter({ t => t.watches_files(paths) })
+        if mine.is_empty() { skipped.nobody += 1; continue }
+        let text = match scan_text(full, most) { .Ok(t) => t, .Err(.Large) => { skipped.large += 1; continue }, .Err(.Binary) => { skipped.binary += 1; continue }, .Err(.Unreadable) => { skipped.unreadable += 1; continue } }
+        scanned += 1
+        let ending = ending_of(paths)
+        let hits: Vec<Verdict> = []
+        for t in mine {
+            let v = t.verdict(text, ending)
+            if !v.regex.is_empty() || !v.ast.is_empty() { hits.push(v) }
+        }
+        if hits.is_empty() { continue }
+        matched += 1
+        total += hits.len()
+        found.push((shown, hits))
+    }
+    let left_out = skipped.binary + skipped.large + skipped.unreadable + skipped.nobody
+    if c.json {
+        let all: Vec<std.json.Value> = []
+        for (name, hits) in found {
+            let o = omp.core.Obj.new()
+            o.text("filePath", name)
+            o.put("matches", omp.core.list([verdict_json(v, false) for v in hits]))
+            all.push(omp.core.Obj.done(move o))
+        }
+        let s = omp.core.Obj.new()
+        for (name, n) in [("totalFiles", files.len()), ("scannedFiles", scanned), ("matchedFiles", matched), ("totalMatches", total), ("evaluatedRules", trials.len()), ("skippedFiles", left_out)] { s.uint(name, n) }
+        s.put("skipped", skipped.json())
+        s.flag("gitignore", c.gitignore)
+        s.uint("maxBytes", most.to_u64())
+        let o = omp.core.Obj.new()
+        o.put("files", omp.core.list(all))
+        o.put("summary", omp.core.Obj.done(move s))
+        return omp.config.Printed { out: "${omp.util.js_json(omp.core.Obj.done(move o))}\n" }
+    }
+    let out = "${strong("TTSR scan", c.color)} — directory=${omp.extras.painted(dir, "36", c.color)}"
+    for (name, value) in [("files", "${files.len()}"), ("scanned", "$scanned"), ("rules", "${trials.len()}"), ("gitignore", if c.gitignore { "on" } else { "off" }), ("max-bytes", if most == 0 { "off" } else { "$most" })] { out.push(" $name=${faint(value, c.color)}") }
+    out.push("\n")
+    if left_out > 0 { out.push("${faint("  skipped: binary=${skipped.binary} large=${skipped.large} unreadable=${skipped.unreadable} no-relevant-rules=${skipped.nobody}", c.color)}\n") }
+    if matched == 0 {
+        out.push("${omp.extras.painted(strong("No rule matches found.", c.color), "32", c.color)} (evaluated ${rules.len()} rules on $scanned/${files.len()} files)\n")
+        return omp.config.Printed { out }
+    }
+    out.push("${omp.extras.painted(strong("Found violations/matches:", c.color), "31", c.color)} ($total matches across $matched files)\n")
+    if !c.verbose { return omp.config.Printed { out: "$out${faint("  rerun with --verbose to list matched files and conditions", c.color)}\n" } }
+    out.push("\n")
+    for (name, hits) in found {
+        out.push("${if c.color { "\u{1b}[1m\u{1b}[4m$name\u{1b}[24m\u{1b}[22m" } else { name }}\n")
+        for v in hits { out.push(verdict_line(v, true, c.color)) }
+        out.push("\n")
+    }
+    omp.config.Printed { out }
+}
+
+priv enum NotRead { Large, Binary, Unreadable }
+
+priv fn scan_text(path: str, most: i64) -> Result<str, NotRead> needs { std.sys.Fs } {
+    let size = match (try std.sys.Fs.stat(path)) { .Ok(m) => m.len, .Err(_) => return .Err(.Unreadable) }
+    if most > 0 && size > most.to_u64() { return .Err(.Large) }
+    let bytes = match (try std.sys.Fs.read(path)) { .Ok(b) => b, .Err(_) => return .Err(.Unreadable) }
+    for i in 0..std.num.min(bytes.len(), PROBE) { if bytes[i] == 0 { return .Err(.Binary) } }
+    .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+}

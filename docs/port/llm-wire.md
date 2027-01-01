@@ -58,7 +58,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-001 (P1) `streamSimple`/`completeSimple` accept `apiKey` as a string or a resolver; with neither a stored nor an environment key (and the provider not `allowsMissingApiKey`, Vertex or Bedrock) they fail with a MissingApiKey error naming the provider. packages/ai/src/stream.ts:623
 - [ ] WIRE-002 (P1) Dispatch order: `transport: "pi-native"` first, then a provider stream hook, then an extension-registered custom API, then Vertex/Bedrock, then keyless providers, then `gitlab-duo`, `gitlab-duo-agent`, Kimi Code endpoint, `synthetic`, else the `model.api` switch. packages/ai/src/stream.ts:1157
 - [x] WIRE-003 (P1) An unknown `model.api` fails with `Unhandled API: <api>` (`Unhandled API in mapOptionsForApi: <api>` from the option mapper). packages/ai/src/stream.ts:750
-- [ ] WIRE-004 (P1) A provider disabled by its auth rules is never called, even with an explicit key. packages/ai/src/stream.ts:596
+- [x] WIRE-004 (P1) A provider disabled by its auth rules is never called, even with an explicit key. packages/ai/src/stream.ts:596
 - [ ] WIRE-005 (P1) Without a `sessionId`, `streamSimple` generates a random UUID for the request. packages/ai/src/stream.ts:840
 - [ ] WIRE-006 (P1) The default `maxTokens` is `options.maxTokens ?? model.maxTokens`; with `cacheReplay` on a Responses surface it is 16. packages/ai/src/stream.ts:1664
 - [x] WIRE-007 (P1) Sampling options are dropped when `compat.supportsSamplingParams === false` (all seven), and `temperature`/`top_p`/`top_k` individually when the route's allowed list omits them. packages/ai/src/stream.ts:854
@@ -96,9 +96,9 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 - [ ] WIRE-034 (P1) Events are delivered in push order; `done`/`error` resolves `result()`; pushes after the terminal event are dropped; ending without a result fails with `Stream ended without a final result`. packages/ai/src/utils/event-stream.ts:19
 - [ ] WIRE-035 (P1) Each thinking block gets `duration` (ms from `thinking_start` to `thinking_end`) on the partial and final message. packages/ai/src/utils/event-stream.ts:240
-- [ ] WIRE-036 (P1) Every error message is classified (`errorId`) as it enters the stream. packages/ai/src/utils/event-stream.ts:243
-- [ ] WIRE-037 (P1) First-event timeout default 900000 ms: `streamFirstEventTimeoutMs`, else `PI_STREAM_FIRST_EVENT_TIMEOUT_MS`; 0 disables; error `Provider stream timed out while waiting for the first event`. packages/ai/src/providers/register-builtins.ts:44
-- [ ] WIRE-038 (P1) Idle timeout default 900000 ms: `streamIdleTimeoutMs`, else `compat.streamIdleTimeoutMs`, else `PI_STREAM_IDLE_TIMEOUT_MS`/`PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`; 0 disables; error `Provider stream stalled while waiting for the next event`; `start` events do not count as progress. packages/ai/src/providers/register-builtins.ts:43
+- [x] WIRE-036 (P1) Every error message is classified (`errorId`) as it enters the stream. packages/ai/src/utils/event-stream.ts:243
+- [x] WIRE-037 (P1) First-event timeout default 900000 ms: `streamFirstEventTimeoutMs`, else `PI_STREAM_FIRST_EVENT_TIMEOUT_MS`; 0 disables; error `Provider stream timed out while waiting for the first event`. packages/ai/src/providers/register-builtins.ts:44
+- [x] WIRE-038 (P1) Idle timeout default 900000 ms: `streamIdleTimeoutMs`, else `compat.streamIdleTimeoutMs`, else `PI_STREAM_IDLE_TIMEOUT_MS`/`PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`; 0 disables; error `Provider stream stalled while waiting for the next event`; `start` events do not count as progress. packages/ai/src/providers/register-builtins.ts:43
 - [x] WIRE-039 (P1) OpenAI-family timeouts: `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` wins, and the first-event budget is never below the idle budget. packages/ai/src/utils/idle-iterator.ts:80
 - [ ] WIRE-040 (P1) Time the consumer spends on local work the provider waits for (tool bridges) does not count as provider silence. packages/ai/src/utils/event-stream.ts:207
 - [x] WIRE-041 (P1) A caller abort yields an `error` event with `stopReason: "aborted"`, message = the abort reason text or `Request was aborted`, zero usage and the Abort flag. packages/ai/src/providers/register-builtins.ts:175
@@ -109,9 +109,9 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Retry
 
-- [ ] WIRE-046 (P1) A provider stop with no text/tool call/image, `usage.output <= 1`, no error and not `pause_turn`/`compaction` is retried up to 2 times with 500 ms, 1000 ms backoff, unless `acceptEmptyResponse`. packages/ai/src/utils/empty-completion-retry.ts:29
-- [ ] WIRE-047 (P1) A replay-safe retry only happens while nothing meaningful (non-empty delta/end or image) was forwarded; earlier events are buffered and dropped with the failed attempt. packages/ai/src/utils/empty-completion-retry.ts:49
-- [ ] WIRE-048 (P1) Discarded attempts that billed tokens are reported through `onDiscardedAttempt(message, "empty-completion"|"provider-error")`. packages/ai/src/utils/empty-completion-retry.ts:234
+- [x] WIRE-046 (P1) A provider stop with no text/tool call/image, `usage.output <= 1`, no error and not `pause_turn`/`compaction` is retried up to 2 times with 500 ms, 1000 ms backoff, unless `acceptEmptyResponse`. packages/ai/src/utils/empty-completion-retry.ts:29
+- [x] WIRE-047 (P1) A replay-safe retry only happens while nothing meaningful (non-empty delta/end or image) was forwarded; earlier events are buffered and dropped with the failed attempt. packages/ai/src/utils/empty-completion-retry.ts:49
+- [x] WIRE-048 (P1) Discarded attempts that billed tokens are reported through `onDiscardedAttempt(message, "empty-completion"|"provider-error")`. packages/ai/src/utils/empty-completion-retry.ts:234
 - [x] WIRE-049 (P1) Provider-retryable = not a usage limit/policy refusal/retries-exhausted/blocked/payload error; `x-should-retry: true|false` decides; other 4xx except 408/429 are final (except the Aliyun multimodal 400); else transient transport, stream-parse, socket-drop, envelope and errno patterns retry. packages/ai/src/error/retryable.ts:55
 - [x] WIRE-050 (P1) Retry delay hints: the largest of `retry-after-ms`, `retry-after` (seconds or HTTP date), `x-ratelimit-reset-ms`, `x-ratelimit-reset` (epoch or delta) is used, and appended to the message as ` retry-after-ms=N`. packages/ai/src/utils/retry-after.ts:45
 - [x] WIRE-051 (P1) A server delay above `maxRetryDelayMs` (default 60000, 0 = no cap) fails at once with the delay in the error so the caller handles it. packages/ai/src/types.ts:794
@@ -126,7 +126,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-057 (P1) Transient: 429, 5xx, errno codes, overload/capacity/rate-limit/network/timeout wording; a terminal 4xx on the outer error keeps wrapped transport phrases non-retryable. packages/ai/src/error/flags.ts:253
 - [x] WIRE-058 (P1) Usage limit: quota/balance/spend/subscription-cap wording (English and Chinese), `usage_limit_reached`, `insufficient_quota`, 402 billing bodies, opaque 429; concurrency caps and TPM/RPM throttles are transient instead. packages/ai/src/error/rate-limit.ts:423
 - [x] WIRE-059 (P1) Rate-limit reasons and backoffs: quota 30 min, rate limit 30 s, concurrency 5 s, capacity 45 s + up to 30 s jitter, server error 20 s, unknown 30 min. packages/ai/src/error/rate-limit.ts:17
-- [ ] WIRE-060 (P1) Google `RESOURCE_EXHAUSTED` bodies are read from `ErrorInfo`/`QuotaFailure`/`RetryInfo` (per-day or zero quota = exhausted; per-minute = rate limit unless the delay is >= 5 min). packages/ai/src/error/rate-limit.ts:182
+- [x] WIRE-060 (P1) Google `RESOURCE_EXHAUSTED` bodies are read from `ErrorInfo`/`QuotaFailure`/`RetryInfo` (per-day or zero quota = exhausted; per-minute = rate limit unless the delay is >= 5 min). packages/ai/src/error/rate-limit.ts:182
 - [x] WIRE-061 (P1) 401/403 are AuthFailed, except a 403 concurrency cap. packages/ai/src/error/flags.ts:255
 - [x] WIRE-062 (P1) HTTP status is taken from `status`/`statusCode`/`errorStatus`/`response.status`/cause (depth 2), else parsed from message text (`status: N`, `HTTP N`, `API error (N)`, ...). packages/ai/src/error/flags.ts:581
 - [x] WIRE-063 (P1) `retriable(id)` is false for content-blocked, payload-rejected, retries-exhausted or replay-unsafe turns; true for transient, usage limit, thinking loop, stale item, provider finish error, empty response, malformed function call. packages/ai/src/error/flags.ts:600
@@ -134,7 +134,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-065 (P1) A blank provider error becomes `<provider> request failed: HTTP <status>, <code>, <cause>` (`... HTTP <status> (no body)` for a usage limit). packages/ai/src/error/finalize.ts:130
 - [x] WIRE-066 (P1) Lost connections read `connection lost after <t>, <n>MB request body, no response received` and `Connection error: <cause>.`/`Request timed out.` packages/ai/src/error/classes.ts:255
 - [x] WIRE-067 (P1) HTTP error detail comes from `error.message` / `error` / `message` of the body, else the raw text; the machine code from `error.code`/`type`. packages/ai/src/error/classes.ts:53
-- [ ] WIRE-068 (P1) HTML error pages are summarized to the `<title>` (or stripped text, max 200 chars; `HTTP <n> HTML error page`). packages/ai/src/error/html-body.ts:43
+- [x] WIRE-068 (P1) HTML error pages are summarized to the `<title>` (or stripped text, max 200 chars; `HTTP <n> HTML error page`). packages/ai/src/error/html-body.ts:43
 - [x] WIRE-069 (P1) Errors delivered inside a 200 stream are turned into HTTP-like errors: known codes map to 429/503, message `<status> <detail> (<code>)`, detail stripped of tags/control chars and capped at 4096; quota/invalid-request/context codes are not retryable. packages/ai/src/error/body-error.ts:275
 - [ ] WIRE-070 (P2) Account-policy denials (Codex `cyber_policy` / ChatGPT-account model refusal, Cursor plan, Anthropic `oauth_not_allowed_for_organization`/`permission_error`, Google AI plan required, Gemini verification) flag AccountPolicy so another account is tried. packages/ai/src/error/flags.ts:267
 - [ ] WIRE-071 (P2) Strict-tool/grammar rejections, fast-mode-unsupported and `cache_control` rejections get their own flags so the provider drops that feature and retries. packages/ai/src/error/flags.ts:418
@@ -154,18 +154,18 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Tool argument validation
 
-- [ ] WIRE-082 (P1) Calling an unknown tool raises the tool-not-found error for that name. packages/ai/src/utils/validation.ts:1972
-- [ ] WIRE-083 (P1) Arguments that did not parse fail with `Validation failed for tool "X": Tool call arguments are not valid JSON.\nParse Error: …\nRaw JSON:\n…` (raw JSON bounded). packages/ai/src/utils/validation.ts:2024
-- [ ] WIRE-084 (P1) Final failure text: `Validation failed for tool "X":\n<issues>` + `\n\nExpected parameters: a (required), b (optional)` (only for missing/unknown root argument) + `\n\nReceived arguments:\n<pretty JSON>`, strings cut at 256 chars with `… [truncated N chars]`; `{original, normalized}` when repairs changed them. packages/ai/src/utils/validation.ts:2168
-- [ ] WIRE-085 (P1) Repair rounds are limited to 5 and run only after the first validation fails (except the always-on normalizations). packages/ai/src/utils/validation.ts:1963
-- [ ] WIRE-086 (P1) Optional fields sent as `null`/`"null"` are removed, optional `""` removed only when the property schema rejects it, and schema defaults are substituted, even for valid calls. packages/ai/src/utils/validation.ts:708
-- [ ] WIRE-087 (P1) Numeric strings become numbers, `true/1/yes/on` and `false/0/no/off` become booleans, booleans become 1/0 where a number is expected, scalars become strings, objects are JSON-stringified when only a string is accepted. packages/ai/src/utils/validation.ts:76
-- [ ] WIRE-088 (P1) JSON-string containers are parsed where an object/array is expected (nesting up to 3); a non-array value where an array is required is wrapped in an array. packages/ai/src/utils/validation.ts:395
-- [ ] WIRE-089 (P1) Nearly-valid JSON strings are healed by deleting or swapping one bracket within the last 7 characters; raw control characters and literal escapes in strings are repaired. packages/ai/src/utils/validation.ts:362
-- [ ] WIRE-090 (P1) Unknown keys in closed schemas are dropped (kept for tools with their own lenient refusal). packages/ai/src/utils/validation.ts:1611
-- [ ] WIRE-091 (P1) Trailing CR/LF is trimmed from `path, paths, file, file_path, filePath, filepath, url, uri, title, label`, never inside `content, input, body, text, command, code, payload`. packages/ai/src/utils/validation.ts:1029
-- [ ] WIRE-092 (P1) A tool with one required string parameter adopts the only other string field when the model misnamed it (not when ambiguous). packages/ai/src/utils/validation.ts:1364
-- [ ] WIRE-093 (P1) Double-JSON-encoded keys (`"\"op\""`) are unwrapped (depth 3) and enum strings are whitespace-trimmed to match. packages/ai/src/utils/validation.ts:1134
+- [x] WIRE-082 (P1) Calling an unknown tool raises the tool-not-found error for that name. packages/ai/src/utils/validation.ts:1972
+- [x] WIRE-083 (P1) Arguments that did not parse fail with `Validation failed for tool "X": Tool call arguments are not valid JSON.\nParse Error: …\nRaw JSON:\n…` (raw JSON bounded). packages/ai/src/utils/validation.ts:2024
+- [x] WIRE-084 (P1) Final failure text: `Validation failed for tool "X":\n<issues>` + `\n\nExpected parameters: a (required), b (optional)` (only for missing/unknown root argument) + `\n\nReceived arguments:\n<pretty JSON>`, strings cut at 256 chars with `… [truncated N chars]`; `{original, normalized}` when repairs changed them. packages/ai/src/utils/validation.ts:2168
+- [x] WIRE-085 (P1) Repair rounds are limited to 5 and run only after the first validation fails (except the always-on normalizations). packages/ai/src/utils/validation.ts:1963
+- [x] WIRE-086 (P1) Optional fields sent as `null`/`"null"` are removed, optional `""` removed only when the property schema rejects it, and schema defaults are substituted, even for valid calls. packages/ai/src/utils/validation.ts:708
+- [x] WIRE-087 (P1) Numeric strings become numbers, `true/1/yes/on` and `false/0/no/off` become booleans, booleans become 1/0 where a number is expected, scalars become strings, objects are JSON-stringified when only a string is accepted. packages/ai/src/utils/validation.ts:76
+- [x] WIRE-088 (P1) JSON-string containers are parsed where an object/array is expected (nesting up to 3); a non-array value where an array is required is wrapped in an array. packages/ai/src/utils/validation.ts:395
+- [x] WIRE-089 (P1) Nearly-valid JSON strings are healed by deleting or swapping one bracket within the last 7 characters; raw control characters and literal escapes in strings are repaired. packages/ai/src/utils/validation.ts:362
+- [x] WIRE-090 (P1) Unknown keys in closed schemas are dropped (kept for tools with their own lenient refusal). packages/ai/src/utils/validation.ts:1611
+- [x] WIRE-091 (P1) Trailing CR/LF is trimmed from `path, paths, file, file_path, filePath, filepath, url, uri, title, label`, never inside `content, input, body, text, command, code, payload`. packages/ai/src/utils/validation.ts:1029
+- [x] WIRE-092 (P1) A tool with one required string parameter adopts the only other string field when the model misnamed it (not when ambiguous). packages/ai/src/utils/validation.ts:1364
+- [x] WIRE-093 (P1) Double-JSON-encoded keys (`"\"op\""`) are unwrapped (depth 3) and enum strings are whitespace-trimmed to match. packages/ai/src/utils/validation.ts:1134
 - [ ] WIRE-094 (P2) Flattened keys like `questions[0].id` are rebuilt into arrays/objects (index limit 100000). packages/ai/src/utils/validation.ts:1408
 - [ ] WIRE-095 (P2) A JSON-stringified array for a `string | string[]` field is decoded. packages/ai/src/utils/validation.ts:1278
 - [ ] WIRE-096 (P2) A custom-format tool called as a JSON function has its `input` read through the custom format. packages/ai/src/utils/validation.ts:2037
@@ -177,7 +177,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-099 (P1) OpenAI strict mode: every object gets `additionalProperties:false` and all keys required; optional ones become nullable (`anyOf` with `{type:"null"}`); validation keywords are stripped and `default` is appended to the description as ` (default: X)`; `const` becomes `enum`. packages/ai/src/utils/schema/normalize.ts:1649
 - [ ] WIRE-100 (P1) A schema that cannot be made strict is sent unchanged with `strict:false`; `strict:true` only when enforcement succeeded; an explicit `tool.strict:false` stays on the wire where the provider allows the key. packages/ai/src/utils/schema/normalize.ts:2073
 - [x] WIRE-101 (P1) `PI_NO_STRICT` disables strict mode everywhere and keeps the `strict` key off the wire. packages/ai/src/utils/schema/adapt.ts:14
-- [ ] WIRE-102 (P1) OpenAI Responses schemas: `oneOf`, unsupported regex lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`) and `unevaluatedItems` are rewritten or removed; unsupported `patternProperties` patterns fall back to `.*`; bare open objects are kept valid. packages/ai/src/utils/schema/normalize.ts:1188
+- [x] WIRE-102 (P1) OpenAI Responses schemas: `oneOf`, unsupported regex lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`) and `unevaluatedItems` are rewritten or removed; unsupported `patternProperties` patterns fall back to `.*`; bare open objects are kept valid. packages/ai/src/utils/schema/normalize.ts:1188
 - [x] WIRE-103 (P1) Google schemas drop the unsupported keyword set, turn `type:["T","null"]` into `nullable`, multi-types into `anyOf`, `const` into `enum`, add `properties:{}` to bare objects, and append dropped constraints to the description as `{key: value}`. packages/ai/src/utils/schema/normalize.ts:858
 - [x] WIRE-104 (P1) `$ref`/`$defs` are inlined locally (cycles kept safe) where a provider needs it. packages/ai/src/utils/schema/dereference.ts:123
 - [ ] WIRE-105 (P1) Tool schemas that fail the strict meta-check report the first violation instead of being sent broken. packages/ai/src/utils/schema/strict-tool-validation.ts:85
@@ -189,12 +189,12 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Loop guards
 
-- [ ] WIRE-111 (P1) The loop guard is on unless `PI_NO_THINKING_LOOP_GUARD=1` or `loopGuard.enabled:false`; it cuts a streaming reply with `Thinking loop detected: the model repeated near-identical content (<detail>). Treating as a stream stall and retrying.` and the ThinkingLoop flag. packages/ai/src/utils/thinking-loop.ts:216
+- [x] WIRE-111 (P1) The loop guard is on unless `PI_NO_THINKING_LOOP_GUARD=1` or `loopGuard.enabled:false`; it cuts a streaming reply with `Thinking loop detected: the model repeated near-identical content (<detail>). Treating as a stream stall and retrying.` and the ThinkingLoop flag. packages/ai/src/utils/thinking-loop.ts:216
 - [x] WIRE-112 (P1) Exact-cycle detection: 4096-char tail, checked every 128 chars, units <=60 need >=180 repeated chars, longer (<=1024) need >=1024. packages/ai/src/utils/thinking-loop.ts:97
 - [x] WIRE-113 (P1) Semantic detection: >=4 near-identical segments (trigram Jaccard 0.8) among the last 16, or a run of 8 low-novelty segments; code, tables and JSON are excluded; `exactOnly` disables this. packages/ai/src/utils/thinking-loop.ts:117
 - [x] WIRE-114 (P1) 16 identical tool calls in a row within one reply are cut as a loop. packages/ai/src/utils/thinking-loop.ts:506
 - [x] WIRE-115 (P1) On a cut the request is continued with the reasoning so far plus the `thinking-loop-continuation` (or planning) system interrupt, and usage of both attempts is added. packages/ai/src/utils/thinking-loop.ts:816
-- [ ] WIRE-116 (P1) Cross-turn guard: identical tool-call turns (keys sorted, intent `i` ignored), or same text with calls differing only in digits, reach a configured threshold and are reported with tool name, count, result (200) and argument (400) summaries. packages/ai/src/utils/tool-call-loop-guard.ts:130
+- [x] WIRE-116 (P1) Cross-turn guard: identical tool-call turns (keys sorted, intent `i` ignored), or same text with calls differing only in digits, reach a configured threshold and are reported with tool name, count, result (200) and argument (400) summaries. packages/ai/src/utils/tool-call-loop-guard.ts:130
 - [ ] WIRE-117 (P2) Gemini: 64 consecutive titled planning headers without a tool call cut the reasoning (`loopGuard.toolCallReminder`, default on). packages/ai/src/utils/thinking-loop.ts:445
 - [ ] WIRE-118 (P2) Exempt tools reset the count unless the result is `noop` (empty polls count) or `useless`; turns with unresolved calls are counted separately; path and paging arguments keep their digits. packages/ai/src/utils/tool-call-loop-guard.ts:156
 - [ ] WIRE-119 (P2) A tool input that repeats a 1..8-line period >=16 times over >=1024 lines or 64 KiB is detected while streaming. packages/ai/src/utils/tool-input-loop.ts:37
@@ -214,11 +214,11 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 - [ ] WIRE-128 (P1) Proxy per provider from `PI_PROXY_<PROVIDER>` (uppercased, non-alphanumerics `_`) or `PI_PROXY`, else `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lowercase). packages/ai/src/utils/proxy.ts:134
 - [ ] WIRE-129 (P1) Loopback, private, link-local, `*.localhost` and metadata hosts never use a proxy; `NO_PROXY` supports `*`, `.suffix`, `host:port`. packages/ai/src/utils/proxy.ts:63
-- [ ] WIRE-130 (P1) OpenAI-style streaming POST makes up to 6 attempts, honoring `x-should-retry:false`, zero-allowance 429, `max_parallel_requests` admission rejections and policy refusals as final. packages/ai/src/utils/openai-http.ts:40
+- [x] WIRE-130 (P1) OpenAI-style streaming POST makes up to 6 attempts, honoring `x-should-retry:false`, zero-allowance 429, `max_parallel_requests` admission rejections and policy refusals as final. packages/ai/src/utils/openai-http.ts:40
 - [x] WIRE-131 (P1) Non-2xx becomes `<status> <detail>` (detail <=4096 chars) or `<status> status code (no body)`; non-JSON non-HTML frames in the stream are checked for in-band errors. packages/ai/src/utils/openai-http.ts:238
 - [ ] WIRE-132 (P2) Request bodies >=1024 bytes are zstd/gzip compressed for hosts whose catalog rule allows it; a 400/403/415 refusal retries plain and remembers the rejected encoding per origin. packages/ai/src/utils/request-compression.ts:143
 - [ ] WIRE-133 (P2) `PI_REQ_DEBUG=1` writes each request and raw response to numbered files with secret headers (`key|token|secret|auth|credential|cookie`) redacted. packages/ai/src/utils/request-debug.ts:6
-- [ ] WIRE-134 (P2) Rejected requests are dumped under `logs/http-400-requests` (7 days, 64 MiB) and the path is mentioned in the error. packages/ai/src/utils/http-inspector.ts:149
+- [x] WIRE-134 (P2) Rejected requests are dumped under `logs/http-400-requests` (7 days, 64 MiB) and the path is mentioned in the error. packages/ai/src/utils/http-inspector.ts:149
 - [ ] WIRE-135 (P2) The delta tunnel (`deltaTunnel`, default off) sends `/messages`, `/responses`, `/chat/completions`, `/pi/stream` requests over a `/v1/tunnel` WebSocket (10 s connect), uploading only the delta. packages/ai/src/utils/tunnel-fetch.ts:7
 - [ ] WIRE-136 (P2) `onSseEvent` observes every raw SSE frame (with comments); `onResponse` observes status/headers/request id; `onPayload` may replace the outgoing body; observer errors never break the stream. packages/ai/src/types.ts:976
 - [ ] WIRE-137 (P3) Extensions register provider hooks and custom APIs by source id and unregister them together. packages/ai/src/api-registry.ts:80
@@ -249,7 +249,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-155 (P1) Cross-model reasoning is replayed natively only for the same model on another host (non-summary, target has a plaintext slot), else demoted to text in the target's thinking dialect; Claude-to-Claude unsigned reasoning from non-Anthropic wires is dropped (narration becomes text). packages/ai/src/providers/transform-messages.ts:1402
 - [x] WIRE-156 (P1) `redactedThinking` survives only same-model/same-deployment replay; `thoughtSignature` is cleared for another model; assistant images are never replayed. packages/ai/src/providers/transform-messages.ts:1468
 - [ ] WIRE-157 (P1) Signed thinking from another credential, or before a history rewrite on prefix-binding models, is dropped (non-Claude plain reasoning is kept as text). packages/ai/src/providers/transform-messages.ts:1239
-- [ ] WIRE-158 (P1) Models without vision get `[image omitted: model does not support vision]` (audio/video have the same kind of placeholder; video may fall back to its preview image). packages/ai/src/providers/vision-guard.ts:15
+- [x] WIRE-158 (P1) Models without vision get `[image omitted: model does not support vision]` (audio/video have the same kind of placeholder; video may fall back to its preview image). packages/ai/src/providers/vision-guard.ts:15
 - [x] WIRE-159 (P2) `server_tool_use`/search results replay only to the same Anthropic provider; `fallback` markers only to Anthropic targets. packages/ai/src/providers/transform-messages.ts:1493
 - [x] WIRE-160 (P2) `splitToolCalls` hosts get one assistant message per call followed by its result. packages/ai/src/providers/transform-messages.ts:1871
 - [x] WIRE-161 (P2) `foldUserAfterToolResult` hosts get following user text appended to the tool result. packages/ai/src/providers/transform-messages.ts:1904
@@ -259,13 +259,13 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 ### Anthropic Messages: request, headers and auth
 
 - [x] WIRE-164 (P1) API-key requests to api.anthropic.com send `x-api-key`, `anthropic-version`, `anthropic-dangerous-direct-browser-access: true`, `x-app: cli`, `Accept: text/event-stream`; other hosts get `Authorization: Bearer` (none for the no-auth sentinel); Cloudflare AI Gateway uses `cf-aig-authorization`. packages/ai/src/providers/anthropic-headers.ts:166
-- [ ] WIRE-165 (P1) OAuth tokens send `Authorization: Bearer`, the `claude-cli/<version> (external, cli)` User-Agent, `X-Stainless-*` headers, `X-Claude-Code-Session-Id`, a fresh `x-client-request-id` and the Claude Code beta list. packages/ai/src/providers/anthropic-headers.ts:245
-- [ ] WIRE-166 (P1) OAuth beta list: `claude-code-20250219` (agent requests), `oauth-2025-04-20`, interleaved-thinking, context-management, prompt-caching-scope, per-capability betas, effort, extended-cache-ttl, cache-diagnosis, fallback-credit; de-duplicated, comma-joined. packages/ai/src/providers/anthropic-headers.ts:124
-- [ ] WIRE-167 (P1) Caller/model headers cannot override enforced headers (auth, version, beta, User-Agent, x-app, stainless), except per the compat override rule on non-official OAuth hosts. packages/ai/src/providers/anthropic-headers.ts:362
-- [ ] WIRE-168 (P1) OAuth requests prepend a billing system block (`cc_version=<v>.<3 hex>; cc_entrypoint=cli; cch=…;`) and the Claude Code identity block; the `cch` value is computed over the sent body. packages/ai/src/providers/anthropic.ts:536
-- [ ] WIRE-169 (P1) `cch` patching rewrites the `cch=00000` placeholder only in the billing system block. packages/ai/src/providers/anthropic.ts:556
-- [ ] WIRE-170 (P1) OAuth requests prefix tool names (`applyClaudeToolPrefix`) and map replies back. packages/ai/src/providers/anthropic.ts:617
-- [ ] WIRE-171 (P1) `metadata.user_id` is the Claude-style JSON id bound to session and account; Kimi Code uses the prompt-cache key. packages/ai/src/providers/anthropic.ts:4476
+- [ ] WIRE-165 (P1) OAuth tokens send `Authorization: Bearer`, the `claude-cli/<version> (external, cli)` User-Agent, `X-Stainless-*` headers, `X-Claude-Code-Session-Id`, a fresh `x-client-request-id` and the Claude Code beta list. packages/ai/src/providers/anthropic-headers.ts:245 (What poses as Claude Code stays out: D19.)
+- [ ] WIRE-166 (P1) OAuth beta list: `claude-code-20250219` (agent requests), `oauth-2025-04-20`, interleaved-thinking, context-management, prompt-caching-scope, per-capability betas, effort, extended-cache-ttl, cache-diagnosis, fallback-credit; de-duplicated, comma-joined. packages/ai/src/providers/anthropic-headers.ts:124 (What poses as Claude Code stays out: D19.)
+- [ ] WIRE-167 (P1) Caller/model headers cannot override enforced headers (auth, version, beta, User-Agent, x-app, stainless), except per the compat override rule on non-official OAuth hosts. packages/ai/src/providers/anthropic-headers.ts:362 (What poses as Claude Code stays out: D19.)
+- [ ] WIRE-168 (P1) OAuth requests prepend a billing system block (`cc_version=<v>.<3 hex>; cc_entrypoint=cli; cch=…;`) and the Claude Code identity block; the `cch` value is computed over the sent body. packages/ai/src/providers/anthropic.ts:536 (What poses as Claude Code stays out: D19.)
+- [ ] WIRE-169 (P1) `cch` patching rewrites the `cch=00000` placeholder only in the billing system block. packages/ai/src/providers/anthropic.ts:556 (What poses as Claude Code stays out: D19.)
+- [ ] WIRE-170 (P1) OAuth requests prefix tool names (`applyClaudeToolPrefix`) and map replies back. packages/ai/src/providers/anthropic.ts:617 (What poses as Claude Code stays out: D19.)
+- [ ] WIRE-171 (P1) `metadata.user_id` is the Claude-style JSON id bound to session and account; Kimi Code uses the prompt-cache key. packages/ai/src/providers/anthropic.ts:4476 (What poses as Claude Code stays out: D19.)
 - [x] WIRE-172 (P1) Body: `model, messages, system, tools, max_tokens = min(model max or 64000, requested), thinking, output_config{effort,task_budget}, context_management, metadata, stream:true`. packages/ai/src/providers/anthropic.ts:4604
 - [x] WIRE-173 (P1) `temperature/top_p/top_k` are sent only when the model supports them and thinking is off. packages/ai/src/providers/anthropic.ts:4634
 - [ ] WIRE-174 (P1) At most 4 `stop_sequences`; extras are dropped with one warning. packages/ai/src/providers/anthropic.ts:378
@@ -273,7 +273,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-176 (P1) Budget thinking raises `max_tokens` to at least budget+4000 within the model cap, else cuts the budget; too small fails with `Anthropic thinking budget requires max_tokens greater than 4000; got N`. packages/ai/src/providers/anthropic.ts:3710
 - [x] WIRE-177 (P1) Thinking requests with context management send `clear_thinking_20251015 keep:"all"` (not on Vertex). packages/ai/src/providers/anthropic.ts:4525
 - [x] WIRE-178 (P1) Cache breakpoints: at most 4 in total; last non-deferred tool, the system prompt anchor, the latest one or two messages, then every 15th user turn further back; per-call context messages are skipped. packages/ai/src/providers/anthropic.ts:3756
-- [ ] WIRE-179 (P1) Cache TTL: `long` (1h) is the default for OAuth on capable hosts, `short` otherwise; `none` sends no `cache_control`; `PI_CACHE_RETENTION` overrides the default. packages/ai/src/providers/anthropic.ts:518
+- [x] WIRE-179 (P1) Cache TTL: `long` (1h) is the default for OAuth on capable hosts, `short` otherwise; `none` sends no `cache_control`; `PI_CACHE_RETENTION` overrides the default. packages/ai/src/providers/anthropic.ts:518
 - [x] WIRE-180 (P1) An empty message list is refused with `anthropic: refusing to send a request with no messages for model …`. packages/ai/src/providers/anthropic.ts:2076
 - [x] WIRE-181 (P2) `speed: "fast"` for priority tier/fast SKUs. packages/ai/src/providers/anthropic.ts:4652
 - [ ] WIRE-182 (P2) `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` on hosts that honour it removes experimental fields (context management, compaction, strict, deferred, eager streaming, block binding, task budget). packages/ai/src/providers/anthropic.ts:3334
@@ -308,8 +308,8 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-205 (P1) A stream ending before `message_start`, or with neither stop reason nor `message_stop`, is an error; a missing `message_stop` after a stop reason is tolerated and open blocks are closed. packages/ai/src/providers/anthropic.ts:2863
 - [x] WIRE-206 (P1) Up to 10 provider retries (`maxHttpAttempts` overrides), backoff 0.5 s doubling to 8 s with 25% jitter, server hints honoured up to `maxRetryDelayMs` (60 s); only while no replay-unsafe content was streamed. packages/ai/src/providers/anthropic.ts:1098
 - [x] WIRE-207 (P1) Errors: `Anthropic stream timed out while waiting for the first event` / `Anthropic stream stalled while waiting for the next event`. packages/ai/src/providers/anthropic.ts:2176
-- [ ] WIRE-208 (P1) Pings count as progress only after real events and only up to 3x the idle timeout; thinking heartbeats at most 60 minutes. packages/ai/src/providers/anthropic.ts:1101
-- [ ] WIRE-209 (P1) Usage: input, output, cache read/write from `message_start` and `message_delta`, plus cache TTL breakdown, server tool counts and cost. packages/ai/src/providers/anthropic.ts:1203
+- [x] WIRE-208 (P1) Pings count as progress only after real events and only up to 3x the idle timeout; thinking heartbeats at most 60 minutes. packages/ai/src/providers/anthropic.ts:1101
+- [x] WIRE-209 (P1) Usage: input, output, cache read/write from `message_start` and `message_delta`, plus cache TTL breakdown, server tool counts and cost. packages/ai/src/providers/anthropic.ts:1203
 - [x] WIRE-210 (P1) Strict-grammar rejection disables strict tools for the session and retries (`disabledFeatures`). packages/ai/src/providers/anthropic.ts:2942
 - [x] WIRE-211 (P1) Invalid thinking signature: retry demoting unsigned thinking, then dropping all thinking; latched for the session. packages/ai/src/providers/anthropic.ts:3077
 - [x] WIRE-212 (P1) A rejected `cache_control` retries without TTL, then without caching (`prompt-cache`, `prompt-cache-retention` disabled features). packages/ai/src/providers/anthropic.ts:3268
