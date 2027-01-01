@@ -64,15 +64,25 @@ priv fn failure_note(l: Loop, lim: Limits) -> str { "compaction failed ${l.o.mod
 priv fn maintain(mut l: Loop, pending: u64, midway: bool) -> Upkeep
     needs { std.Log, omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
-    let lim = limits()
+    let lim = limits(l.o.model)
     let window = l.o.model.context_window
     if !lim.on || window == 0 || omp.core.Front.stopped() { return .Fine }
     let ceiling = trigger_of(lim, window)
     let size = used(l) + pending
     if !midway && pending == 0 { log_size(l, lim, ceiling, size) }
     let failed = failure_note(l, lim)
+    // What was prepared behind a running call replaces the history whatever its size.
+    if midway && !Memo.said(failed) && Memo.ahead() is .Some(a) && a.bridge && a.summary is .Some(_) {
+        if still_good(l, a, size, pending) { return if shrink(mut l, lim, .Threshold, pending) { .Shrunk } else { .Blocked } }
+        let _ = claim(l, lim, size, pending)
+    }
+    let starts = midway || pending > 0 || !is_last_word(l)
     if size <= ceiling {
-        Memo.forget(failed)
+        if Memo.said(failed) {
+            if size > band_of(lim, window) { return .Fine }
+            Memo.forget(failed)
+        }
+        if starts { prepare(l, lim, size) }
         return .Fine
     }
     // The end of the last turn tried and said so.
@@ -81,6 +91,7 @@ priv fn maintain(mut l: Loop, pending: u64, midway: bool) -> Upkeep
         if !lim.order.contains("shake") { return .Blocked }
         lim.order = ["shake"]
     }
+    if !Memo.said(failed) && defers(l, lim, size, starts) { return .Fine }
     if promote(mut l) { return .Fine }
     if l.fixed > band_of(lim, window) {
         if Memo.first("fixed context too large") { warn(FIXED_TOO_LARGE) }
@@ -116,6 +127,21 @@ priv fn after_compaction(mut l: Loop) -> Vec<omp.core.Message> needs { omp.core.
     out
 }
 
+/// What the provider said of the last answer since the last cut, 0 when it said nothing.
+priv fn reported_size(branch: Vec<omp.core.Entry>) -> u64 {
+    let i = branch.len()
+    while i > 0 {
+        i -= 1
+        if branch[i].kind == "compaction" || branch[i].kind == "reset_boundary" { return 0 }
+        if branch[i].kind != "message" { continue }
+        let body = omp.core.at(branch[i].body, "message") ?? .Null
+        if omp.core.at(body, "usage") is .None { continue }
+        let m = omp.core.Message.from_json(body) ?? continue
+        if m.role == .Assistant && m.stop != .Aborted && m.stop != .Error { return answer_tokens(m) }
+    }
+    0
+}
+
 priv fn cancelled_compaction(c: Cut, before: u64, focus: str) -> bool needs { Routes, omp.core.Session } {
     if !Routes.listens("session_before_compact") { return false }
     let prep = omp.core.Obj.new()
@@ -143,18 +169,45 @@ priv fn usable(method: str, cause: Cause, model: omp.core.Model) -> bool needs {
     }
 }
 
+/// The same when nobody asked for it: Spotlight needs to have been granted as well.
+priv fn runs_by_itself(method: str, cause: Cause, model: omp.core.Model) -> bool needs { omp.core.Settings, Routes } {
+    usable(method, cause, model) && (method != "spotlight" || spotlight_available(model))
+}
+
 /// Walks the methods. `true` when the conversation is small enough to go on.
 priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
-    needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.Log, omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let window = l.o.model.context_window
     let retry = cause != .Threshold
     for i in 0..lim.order.len() {
         let method = lim.order[i].clone()
-        if !usable(method, cause, l.o.model) { continue }
-        if method == "spotlight" && !spotlight_available(l.o.model) { continue }
+        if !runs_by_itself(method, cause, l.o.model) || passed_over(l, lim, i, cause) { continue }
         let more = i + 1 < lim.order.len()
+        let size = used(l) + pending
+        let waits = worth_waiting(l, lim, method, size, pending)
+        let ready: Option<Ahead> = if waits { .None } else { claim(l, lim, size, pending) }
+        if method == "smolscan" { ready = .None }
+        if ready is .Some(a) { method = a.method.clone() }
         emit_start(cause.name(), method)
+        if waits {
+            std.Log.log(.Debug, "", "Awaiting in-flight speculative compaction", [.Str("method", method), .Str("reason", cause.name())])
+            if !awaited(l) {
+                emit_end(method, Finish { aborted: true })
+                return false
+            }
+            ready = claim(l, lim, size, pending)
+            if ready is .None && passed_over(l, lim, i, cause) {
+                emit_end(method, Finish { error: "Speculative $method compaction failed; trying the next preferred compaction method." })
+                continue
+            }
+        }
+        if ready is .Some(a) {
+            if a.summary is .Some(s) {
+                std.Log.log(.Debug, "", "Applying armed speculative compaction", [.Str("method", method), .Str("reason", cause.name())])
+                return finish(mut l, lim, a.cut, s, method, cause, pending, std.num.max(a.before, used(l)))
+            }
+        }
         if method == "smolscan" && role_model("smol") is .None {
             let why = "smolscan requires a configured @smol model"
             emit_end(method, Finish { skipped: true, error: "Auto-smolscan failed ($why); trying the next method." })
@@ -185,7 +238,7 @@ priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
             warn(stuck_text("shrink it (e.g. clear large tool output)"))
             return false
         }
-        if cancelled_compaction(c, used(l) + pending, "") {
+        if cancelled_compaction(c, reported_size(branch), "") {
             emit_end(method, Finish { aborted: true })
             return false
         }
@@ -201,7 +254,7 @@ priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
             let most = if retry { budget_of(lim, window) } else { band_of(lim, window).saturating_sub(pending) }
             return used(l) <= most || rescue(mut l, retry, { x => used(x) <= most })
         }
-        let written = if method == "smolscan" { scan_turns(l, c, "") } else if method == "handoff" { hand_off(l, c, HANDOFF_FOCUS) } else { summarize_with(l, lim, c, "", method) }
+        let written = if method == "smolscan" { scan_turns(l, c, "") } else if method == "handoff" { hand_off(request_of(l), c, HANDOFF_FOCUS) } else { summarize_with(l.o, lim, c, "", method) }
         match written {
             .Stopped => {
                 emit_end(method, Finish { aborted: true })
@@ -227,17 +280,27 @@ priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
                     emit_end(method, Finish { skipped: !more, error: text })
                     continue
                 }
-                let result = commit(mut l, c, summary, method, before, after)
-                if retry { drop_last_answer(mut l) }
-                let most = if retry { budget_of(lim, window) } else { band_of(lim, window).saturating_sub(pending) }
-                let fits = used(l) <= most || rescue(mut l, retry, { x => used(x) <= most })
-                emit_end(method, Finish { result: .Some(result), will_retry: retry })
-                if !fits { warn(stuck_text("clear large tool output")) }
-                return fits
+                return finish(mut l, lim, c, summary, method, cause, pending, before)
             },
         }
     }
     false
+}
+
+/// Stores the compaction and says whether the conversation now leaves enough room.
+priv fn finish(mut l: Loop, lim: Limits, c: Cut, s: Summary, method: str, cause: Cause, pending: u64, before: u64) -> bool
+    needs { omp.util.tokens.TokenCount, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, std.sys.Clock }
+{
+    let window = l.o.model.context_window
+    let retry = cause != .Threshold
+    let result = commit(mut l, c, s, method, before, projected(l, c, s))
+    for m in lim.order { Memo.forget(ahead_failure(l.o, m)) }
+    if retry { drop_last_answer(mut l) }
+    let most = if retry { budget_of(lim, window) } else { band_of(lim, window).saturating_sub(pending) }
+    let fits = used(l) <= most || rescue(mut l, retry, { x => used(x) <= most })
+    emit_end(method, Finish { result: .Some(result), will_retry: retry })
+    if !fits { warn(stuck_text("clear large tool output")) }
+    fits
 }
 
 /// The size of the next request after this compaction.
@@ -273,19 +336,19 @@ priv fn commit(mut l: Loop, c: Cut, s: Summary, method: str, before: u64, after:
 }
 
 /// The active model first, then the models of the other roles.
-priv fn writers(l: Loop, lim: Limits, focus: str) -> Vec<Writer> needs { omp.core.Settings, Routes } {
-    let models: Vec<omp.core.Model> = [l.o.model.clone()]
+priv fn writers(o: Options, lim: Limits, focus: str) -> Vec<Writer> needs { omp.core.Settings, Routes } {
+    let models: Vec<omp.core.Model> = [o.model.clone()]
     for role in ["default", "smol", "slow", "vision", "plan", "designer", "commit", "task", "advisor"] {
         let .Some(s) = role_model(role) else { continue }
         if models.any({ m => m.key() == s.key }) { continue }
         let .Some(m) = Routes.find(s.key) else { continue }
-        if !off_limits(m, l.o.model) { models.push(m.clone()) }
+        if !off_limits(m, o.model) { models.push(m.clone()) }
     }
     let out: Vec<Writer> = []
     for m in models {
-        let effort: Option<omp.core.Effort> = if l.o.no_reasoning || !m.reasoning { .None } else { .Some(l.o.effort ?? .High) }
+        let effort: Option<omp.core.Effort> = if o.no_reasoning || !m.reasoning { .None } else { .Some(o.effort ?? .High) }
         out.push(Writer {
-            model: m.clone(), effort, session_id: l.o.sender(), cache: l.o.cache.clone(), reserve: reserve_of(lim, m.context_window), most: lim.summary_tokens
+            model: m.clone(), effort, session_id: o.sender(), cache: o.cache.clone(), reserve: reserve_of(lim, m.context_window), most: lim.summary_tokens
             focus: focus.clone(), method: "soft"
         })
     }
@@ -293,10 +356,10 @@ priv fn writers(l: Loop, lim: Limits, focus: str) -> Vec<Writer> needs { omp.cor
 }
 
 /// A summary by the first model that manages one.
-priv fn summarize_with(l: Loop, lim: Limits, c: Cut, focus: str, method: str = "soft") -> Written
+priv fn summarize_with(o: Options, lim: Limits, c: Cut, focus: str, method: str = "soft") -> Written
     needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
-    let list = writers(l, lim, focus)
+    let list = writers(o, lim, focus)
     if method == "remote" { return summarize(Writer { method: "remote", reserve: lim.reserve ?? RESERVE, ..list[0].clone() }, c) }
     let out: Written = .Failed { why: "Compaction failed: no available model", failure: omp.core.Failure { kind: .ModelNotFound, final: true } }
     let retries = if omp.core.setting_flag("retry.enabled", true) { omp.core.setting_uint("retry.maxRetries", 10) } else { 0 }
@@ -310,8 +373,8 @@ priv fn summarize_with(l: Loop, lim: Limits, c: Cut, focus: str, method: str = "
                 .Stopped => return .Stopped,
                 .Failed { why, failure } => {
                     let error = if failure.kind == .Auth {
-                        let p = l.o.model.provider.clone()
-                        "Compaction requires usable credentials for ${l.o.model.key()}. Configure $p credentials or assign an authenticated fallback role such as modelRoles.smol."
+                        let p = o.model.provider.clone()
+                        "Compaction requires usable credentials for ${o.model.key()}. Configure $p credentials or assign an authenticated fallback role such as modelRoles.smol."
                     } else { why.clone() }
                     out = .Failed { why: error, failure: failure.clone() }
                     let delay = base
@@ -321,7 +384,7 @@ priv fn summarize_with(l: Loop, lim: Limits, c: Cut, focus: str, method: str = "
                     let hopeless = failure.final || failure.kind == .Timeout || !is_transient(failure.kind) || attempt >= retries
                     if hopeless || (most > 0 && delay > most) { break }
                     attempt += 1
-                    if !waited(delay, l.o) { return .Stopped }
+                    if !waited(delay, o) { return .Stopped }
                 },
             }
         }
@@ -330,8 +393,8 @@ priv fn summarize_with(l: Loop, lim: Limits, c: Cut, focus: str, method: str = "
 }
 
 /// The model itself writes down where it stands: one more request on the live conversation, so that the provider's cache serves it.
-priv fn hand_off(l: Loop, c: Cut, focus: str) -> Written needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Purse, std.sys.Clock, std.tasks.Tasks } {
-    let req = request_of(l)
+priv fn hand_off(asked: omp.core.ModelRequest, c: Cut, focus: str) -> Written needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Purse, std.sys.Clock, std.tasks.Tasks } {
+    let req = asked.clone()
     let prompt = handoff_prompt(focus)
     req.messages.push(omp.core.Message { role: .User, content: [omp.core.Block.text(prompt)], timestamp: now_ms(), carry: [("attribution", .Str("agent"))] })
     let window = req.model.context_window

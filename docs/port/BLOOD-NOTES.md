@@ -62,6 +62,13 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - A layer carries the state fields of every layer below it, once per way it is reached. One call may carry 65,536 and nest 64 deep;
   beyond that a full build says "[solve] unsupported generics" while `check` is green. So: few layers, each with few `needs`, and
   toolsets are plain functions (see DECISIONS D3), not layers around layers.
+- The code of a `fork` grows with the SQUARE of the fields its block can reach: each field is stored with the type of the whole packet beside it. At
+  9,000 fields four functions had 1.2 to 2.6 GB of text each and the program no longer built ("translation unit is too large"). What keeps it small:
+  - A block that reaches the session's layers is handed over as a closure parameter, `fn beside(job: || -> ()) { scope { let t = fork { job() } … } }`.
+    Then the packet is one pointer. See `beside_screen` in `app/screen.blood` and `beside_reader` in `packages/modes/rpc.blood`.
+  - A layer that many others need (`omp.ext.App`, `omp.core.Front`) needs next to nothing itself. What it does now and then goes through a channel to
+    one task that has the services; see `run_extension_jobs`.
+  - A layer does not ask a second large service for one function when a service it has already can pass it on (`Panels.compact`, `Panels.limits`).
 - `std.sys.Host` and an Env or Stdio test layer go into separate `provide`s.
 
 - Files named `*_tests.blood` and `*_spec.blood` are left out of builds, and a `test` block in a product file must not use helpers from them (the build loads it). Product code must never carry such a name; `bl check` and `bl test` stay green and only the build fails.
