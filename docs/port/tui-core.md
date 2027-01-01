@@ -65,8 +65,8 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Input tokenizer: sequences, timeouts, paste
 
-- [ ] TUI-024 (P1) Input bytes are decoded as a UTF-8 stream (a character split across reads stays whole) and split into one token per key or sequence: CSI, SS3 (`ESC O x`), ESC+char (Alt), double-ESC meta CSI/SS3, strings (OSC/DCS/APC/PM/SOS ended by BEL or ST), and single characters including surrogate pairs. packages/tui/src/driver/input/tokenizer.ts:355
-- [ ] TUI-025 (P1) A lone ESC is delivered as Escape after 20 ms without further bytes; with the kitty protocol active a lone ESC waits 1000 ms (it is then a split sequence, not a key). packages/tui/src/driver/input/tokenizer.ts:579
+- [x] TUI-024 (P1) Input bytes are decoded as a UTF-8 stream (a character split across reads stays whole) and split into one token per key or sequence: CSI, SS3 (`ESC O x`), ESC+char (Alt), double-ESC meta CSI/SS3, strings (OSC/DCS/APC/PM/SOS ended by BEL or ST), and single characters including surrogate pairs. packages/tui/src/driver/input/tokenizer.ts:355
+- [x] TUI-025 (P1) A lone ESC is delivered as Escape after 20 ms without further bytes; with the kitty protocol active a lone ESC waits 1000 ms (it is then a split sequence, not a key). packages/tui/src/driver/input/tokenizer.ts:579
 - [ ] TUI-026 (P1) Incomplete sequences are flushed after: 100 ms for an ordinary CSI or double-ESC, 1000 ms for reply-shaped CSI (`ESC[?`,`<`,`>`,`=`, in-band size `ESC[48;h;w;`), 20 ms for a bare introducer (`ESC [`, `ESC ]`). packages/tui/src/driver/input/tokenizer.ts:579
 - [x] TUI-027 (P1) `ESC ESC` followed by `[`/`O` sequence is one token (Alt+arrow); `ESC ESC [<…` (mouse/report) delivers Escape and then the report. packages/tui/src/driver/input/tokenizer.ts:370
 - [x] TUI-028 (P1) With bracketed paste, everything between `ESC[200~` and `ESC[201~` is one paste event, also split across reads; escape bytes inside stay in the text and a nested `ESC[200~` is removed. packages/tui/src/driver/input/tokenizer.ts:843
@@ -84,13 +84,13 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 ### Key decoding
 
 - [x] TUI-039 (P1) Key ids are `ctrl+alt+shift+super+<key>` with names escape, enter, tab, backspace, delete, insert, clear, home, end, pageUp, pageDown, up, down, left, right, space, f1–f34; an uppercase letter is `shift+<lower>` with the typed text kept. packages/tui/src/driver/input/keys.ts:35
-- [ ] TUI-040 (P1) Control bytes: 0x0D and 0x0A = enter, 0x09 tab, 0x7F backspace, 0x00 ctrl+space, 1–26 ctrl+letter, 28–31 ctrl+\ ctrl+] ctrl+^ ctrl+_; C1 characters are dropped. packages/tui/src/driver/input/keys.ts:58
+- [x] TUI-040 (P1) Control bytes: 0x0D and 0x0A = enter, 0x09 tab, 0x7F backspace, 0x00 ctrl+space, 1–26 ctrl+letter, 28–31 ctrl+\ ctrl+] ctrl+^ ctrl+_; C1 characters are dropped. packages/tui/src/driver/input/keys.ts:58
 - [x] TUI-041 (P1) ESC+key is Alt: alt+backspace, alt+enter, alt+tab, alt+space, ctrl+alt+letter; without kitty `ESC B`/`ESC F` are alt+left/alt+right. packages/tui/src/driver/input/keys.ts:96
 - [x] TUI-042 (P1) Legacy CSI/SS3 decode arrows, home/end, F1–F12 (`~` numbers 1–34), `CSI Z` = shift+tab, xterm modifier parameter (mask = n−1), lock bits ignored, hyper/meta rejected. packages/tui/src/driver/input/keys.ts:337
-- [ ] TUI-043 (P1) Kitty `CSI code[:shifted[:base]];mods[:event];text u`: event 1 press, 2 repeat, 3 release; associated text wins; Caps Lock uppercases a letter's text; non-ASCII keys with modifiers take the base-layout key; keypad codes type their digit unmodified and navigate when modified; other private-use codes are ignored. packages/tui/src/driver/input/keys.ts:277
+- [x] TUI-043 (P1) Kitty `CSI code[:shifted[:base]];mods[:event];text u`: event 1 press, 2 repeat, 3 release; associated text wins; Caps Lock uppercases a letter's text; non-ASCII keys with modifiers take the base-layout key; keypad codes type their digit unmodified and navigate when modified; other private-use codes are ignored. packages/tui/src/driver/input/keys.ts:277
 - [x] TUI-044 (P1) xterm modifyOtherKeys `CSI 27;mods;code~` decodes like CSI-u. packages/tui/src/driver/input/keys.ts:354
 - [ ] TUI-045 (P1) Terminal replies never reach the editor: DA1, DA2, kitty flags, DECRPM, color scheme 997, DSR, CPR (only while one is pending), XTWINOPS 4/6/8/48, OSC 4/10/11/12 colors, OSC 99, iTerm cell size, XTVERSION, kitty graphics replies; unrecognized sequences are dropped with a debug log. packages/tui/src/driver/input/replies.ts:166
-- [ ] TUI-046 (P1) Mouse: SGR `CSI <b;x;y M/m` (and legacy X10) gives 0-based row/col, left/middle/right/none, press/release/drag/move, wheel up/down/left/right, shift/alt/ctrl. packages/tui/src/driver/input/mouse.ts:23
+- [x] TUI-046 (P1) Mouse: SGR `CSI <b;x;y M/m` (and legacy X10) gives 0-based row/col, left/middle/right/none, press/release/drag/move, wheel up/down/left/right, shift/alt/ctrl. packages/tui/src/driver/input/mouse.ts:23
 - [ ] TUI-047 (P2) Byte 0x08 is `backspace`, or `ctrl+backspace` where the terminal sends it for that chord (Windows Terminal family). packages/tui/src/driver/input/keys.ts:72
 - [ ] TUI-048 (P2) rxvt forms: `CSI a-e` = shift+arrows, `SS3 a-e` = ctrl+arrows, `CSI n$` shift and `CSI n^` ctrl variants; Linux console `ESC[[A-E` = F1–F5; application keypad `SS3 j-y`, `X`, `M` type digits, operators and Enter. packages/tui/src/driver/input/keys.ts:371
 - [ ] TUI-049 (P2) The first key delivered after a paste in the same read is flagged `afterPaste`. packages/tui/src/driver/input/decoder.ts:166
@@ -106,11 +106,11 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-056 (P1) Keyboard: `CSI ?u` is asked first; a reply enables kitty with `CSI >5u` (disambiguate + alternate keys; 1 on ConPTY) keeping the event-type bit 2 if already set; without reply modifyOtherKeys `CSI >4;2m` is enabled (not on the native Windows console or unknown SSH terminals). packages/tui/src/driver/process/terminal-input.ts:1285
 - [ ] TUI-057 (P1) Modes are queried with DECRQM 2026, 2048, 2031, 2004, 1010, 1011, 1007 and 2027 (not inside a multiplexer), plus XTVERSION and `CSI 16t`; iTerm2 cell size, Sixel geometry, OSC 99 support and the Glyph Protocol are asked where relevant. packages/tui/src/driver/process/terminal-input.ts:1032
 - [ ] TUI-058 (P1) DECRPM answers switch features: 2026 synchronized output (env override wins), 2048 in-band resize, 2031 color-scheme reports, 2004 paste re-arm, 2027 grapheme clusters; 1010/1011 scroll-on-output are turned off and restored on exit; 1007 alternate scroll on the alternate screen. packages/tui/src/driver/process/terminal-input.ts:1453
-- [ ] TUI-059 (P1) Terminal size comes from the OS (fallback 80×24) and follows resize events, SIGWINCH and in-band `CSI 48` reports, which also set the cell pixel size. packages/tui/src/driver/process/terminal-input.ts:887
+- [x] TUI-059 (P1) Terminal size comes from the OS (fallback 80×24) and follows resize events, SIGWINCH and in-band `CSI 48` reports, which also set the cell pixel size. packages/tui/src/driver/process/terminal-input.ts:887
 - [ ] TUI-060 (P1) Stop restores, in order: progress, focus and mouse reporting, modifyOtherKeys, win32 mode, in-band resize, color reports, restored modes, paste 2004/5522 off, cursor shape, normal keys, grapheme mode, then kitty pop `CSI <u`, title pop, WezTerm unicode pop; the previous raw state returns. packages/tui/src/driver/process/terminal-input.ts:836
-- [ ] TUI-061 (P1) Restore also runs on process exit; a revoked tty (EIO, EBADF, ENXIO, ENOTTY) on leaving raw mode is ignored. packages/tui/src/driver/process/terminal-input.ts:864
-- [ ] TUI-062 (P1) Before handing the terminal back, pending input is drained: writes flushed, then 50 ms idle (at most 1 s), so late replies do not land in the shell. packages/tui/src/driver/process/terminal-input.ts:547
-- [ ] TUI-063 (P1) stdin end, close or error is reported once as a disconnect (`stdin ended`, `stdin closed`, `stdin failed`). packages/tui/src/driver/process/terminal-input.ts:872
+- [x] TUI-061 (P1) Restore also runs on process exit; a revoked tty (EIO, EBADF, ENXIO, ENOTTY) on leaving raw mode is ignored. packages/tui/src/driver/process/terminal-input.ts:864
+- [x] TUI-062 (P1) Before handing the terminal back, pending input is drained: writes flushed, then 50 ms idle (at most 1 s), so late replies do not land in the shell. packages/tui/src/driver/process/terminal-input.ts:547
+- [x] TUI-063 (P1) stdin end, close or error is reported once as a disconnect (`stdin ended`, `stdin closed`, `stdin failed`). packages/tui/src/driver/process/terminal-input.ts:872
 - [ ] TUI-064 (P2) Inside tmux bracketed paste is re-enabled (`CSI ?2004h`) on the next key, mouse or focus-in after input, never during a paste. packages/tui/src/driver/process/terminal-input.ts:990
 - [ ] TUI-065 (P2) On a Herdr desktop pane an in-band size differing from the pty is replaced by the pty size after 500 ms. packages/tui/src/driver/process/terminal-input.ts:919
 - [ ] TUI-066 (P2) The window title is set with OSC 0 with control characters removed; the previous title is saved (`CSI 22;0t`) on first set and restored on stop. packages/tui/src/driver/process/terminal-input.ts:694
@@ -464,10 +464,10 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Forms and dialogs
 
-- [ ] TUI-327 (P2) Form field frame: bold label, muted description, details, preview, control, error, summary, hint, footer with gap rows. packages/coding-agent/src/ui/forms/field.tsx:30
-- [ ] TUI-328 (P2) Text field: secrets show bullets, `A value is required.` on empty submit when rejected, errors cut to 100 cells on one line. packages/coding-agent/src/ui/forms/models.ts:14
-- [ ] TUI-329 (P2) Select field: `Search: q` or `Type to search` line, fuzzy filter over label and description, `No matching items`/`No items`, confirm hint `Select`; with only a label it is a plain picker. packages/coding-agent/src/ui/forms/field.tsx:150
-- [ ] TUI-330 (P2) A form walks focus across several fields and submits them together. packages/coding-agent/src/ui/forms/models.ts:180
+- [x] TUI-327 (P2) Form field frame: bold label, muted description, details, preview, control, error, summary, hint, footer with gap rows. packages/coding-agent/src/ui/forms/field.tsx:30
+- [x] TUI-328 (P2) Text field: secrets show bullets, `A value is required.` on empty submit when rejected, errors cut to 100 cells on one line. packages/coding-agent/src/ui/forms/models.ts:14
+- [x] TUI-329 (P2) Select field: `Search: q` or `Type to search` line, fuzzy filter over label and description, `No matching items`/`No items`, confirm hint `Select`; with only a label it is a plain picker. packages/coding-agent/src/ui/forms/field.tsx:150
+- [x] TUI-330 (P2) A form walks focus across several fields and submits them together. packages/coding-agent/src/ui/forms/models.ts:180
 - [ ] TUI-331 (P2) HTML ask form (`ask` with a form): one question at a time inside its fieldset group, others folded to answers, title `Ask · N of M answered`, `Other: ` free text, notes, `Submit` always sends what was entered (rule breaks are warnings), `Cancel`; wheel moves 3 rows. packages/coding-agent/src/ui/forms/html-form/model.ts:1
 - [ ] TUI-332 (P2) Ask forms have an idle countdown (when a timeout is set) reset by any key or click; expiry sends what is filled. packages/coding-agent/src/ui/forms/html-form/countdown.ts:19
 - [ ] TUI-333 (P2) Form pictures: inline SVG and `<img>` (http, data:, file:, relative path) drawn as terminal images, cards as character art. packages/coding-agent/src/ui/forms/html-form/media.ts:1
