@@ -1,0 +1,385 @@
+/// The advisors of the person's agent at work: each is an agent of its own beside the conversation, reads along after every turn, and
+/// what it has to say goes back into the conversation. `omp.agent.Counsel` decides, this runs the reviews and carries the words.
+namespace omp
+
+/// How often somebody looks whether there is something to do.
+priv const LOOK_ADVICE_MS: i64 = 20
+
+/// How long a run without a screen waits for the last words of its advisors, and how long after it failed.
+priv const DRAIN_MS: i64 = 600_000
+priv const FAILED_DRAIN_MS: i64 = 30_000
+
+/// What an advisor has read and written so far.
+struct AdvisorCard {
+    slug: str
+    system: Vec<str> = []
+    level: str = ""
+    messages: Vec<omp.core.Message> = []
+}
+
+struct CouncilDesk {
+    /// The advisors were switched on or off, or their files read, and the places are to be given anew.
+    asks: bool = true
+    /// That is being done.
+    seats: bool = false
+    roster: omp.agent.Roster = omp.agent.Roster {}
+    levels: Vec<(str, omp.catalog.Level)> = []
+    cards: Vec<AdvisorCard> = []
+    /// The places somebody works at.
+    taken: Vec<str> = []
+    notices: Vec<str> = []
+    /// The tools an advisor can have.
+    tools: Vec<str> = []
+    /// `/advisor configure` while it is open, and the status line it leaves behind.
+    editor: Option<omp.ui.panels.AdvisorEditor> = .None
+    told: str = ""
+    is_over: bool = false
+}
+
+struct Council { desk: std.sync.Shared<std.sync.Mutex<CouncilDesk>>, counsel: std.sync.Shared<std.sync.Mutex<omp.agent.Counsel>> }
+
+fn Council.new() -> Council { Council { desk: std.sync.Shared.new_mutex<CouncilDesk>(CouncilDesk {}), counsel: std.sync.Shared.new_mutex<omp.agent.Counsel>(omp.agent.Counsel.new()) } }
+fn Council.release(move c: Council) {
+    let Council { desk, counsel } = move c
+    std.sync.Shared.release_mutex(move desk)
+    std.sync.Shared.release_mutex(move counsel)
+}
+fn Council.edit<R: ?Discard>(c: Council, change: (mut CouncilDesk) -> R) -> R { std.sync.Shared.with_mutex(c.desk, change) }
+fn Council.ask<R: ?Discard>(c: Council, change: (mut omp.agent.Counsel) -> R) -> R { std.sync.Shared.with_mutex(c.counsel, change) }
+
+/// The model of an advisor and how deep it thinks; `.None` when there is none for it.
+priv fn advisor_model(finder: omp.catalog.Finder, a: omp.agent.Advisor) -> Option<(omp.core.Model, omp.catalog.Level)> needs {
+    omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.core.Settings,
+} {
+    let pool = pool_of(true)
+    let found: Option<(omp.core.Model, Option<omp.catalog.Level>)> = .None
+    if a.model.is_empty() {
+        for c in finder.chain(pool, "advisor", role_list(), .None) { if found is .None { found = .Some((c.model.clone(), c.level)) } }
+    } else {
+        let p = finder.pick(pool, a.model, role_list())
+        if p.model is .Some(m) { found = .Some((m.clone(), p.level)) }
+    }
+    let (m, level) = found ?? return .None
+    let wanted = match level { .Some(.Inherit) | .None => omp.catalog.Level.At { effort: .Medium }, .Some(.Auto) => match omp.catalog.first_auto(m) { .Some(e) => omp.catalog.Level.At { effort: e }, .None => omp.catalog.Level.Off }, .Some(l) => l }
+    .Some((m, omp.catalog.level_for(m, wanted) ?? .Inherit))
+}
+
+/// Reads who advises, and gives each a place. `from_start`: they read the conversation from its beginning.
+priv fn seat_advisors(s: Stage, g: Gear, c: Council, from_start: bool) needs {
+    omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.core.Settings, omp.core.Tools, omp.core.Session, std.sys.Fs,
+} {
+    let list: Vec<omp.agent.Reviewer> = []
+    let levels: Vec<(str, omp.catalog.Level)> = []
+    let notices: Vec<str> = []
+    let on = omp.core.setting_flag("advisor.enabled", false)
+    let ctx = omp.core.ToolContext { session_id: omp.core.Session.id(), cwd: s.launch.cwd.clone() }
+    let tools = [t.name.clone() for t in omp.core.Tools.specs(ctx)]
+    let roster = if on { omp.agent.load_roster(s.place, tools) } else { omp.agent.Roster {} }
+    if on {
+        let all = if roster.advisors.is_empty() { omp.agent.advisors_for(roster, 0) } else { roster.advisors.filter({ a => a.scope != "subagent" }) }
+        for a in all {
+            if !a.enabled {
+                list.push(omp.agent.Reviewer.of(a, .None, .Paused))
+                continue
+            }
+            match advisor_model(g.finder, a) {
+                .Some((m, level)) => {
+                    list.push(omp.agent.Reviewer.of(a, .Some(m), .Running))
+                    levels.push((a.slug.clone(), level))
+                },
+                .None => {
+                    list.push(omp.agent.Reviewer.of(a, .None, .NoModel))
+                    if !a.model.is_empty() { notices.push("Advisor \"${a.name}\": no model matched \"${a.model}\"") }
+                },
+            }
+        }
+    }
+    let rows = if on { omp.core.Session.messages() } else { [] }
+    c.ask({ mut x => x.seat(list, rows, from_start) })
+    c.edit { mut d =>
+        d.roster = roster.clone()
+        d.tools = tools.clone()
+        d.levels = levels.clone()
+        d.notices.append_cloned(notices)
+        d.cards.retain({ k => list.any({ r => r.who.slug == k.slug }) })
+    }
+}
+
+/// Keeps the advisors at work until [[omp.Council.close]]. Runs beside the conversation, whose front and session it writes to.
+priv fn keep_council(s: Stage, g: Gear, c: Council, fate: Fate) needs {
+    omp.util.tokens.TokenCount, std.Log,
+    omp.mcp.Mcp, omp.config.Secrets, omp.memory.Desk, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Net, std.tasks.Tasks, omp.git.selective.Changes, omp.git.selective.Drafts,
+    http.Client, omp.core.Settings, omp.config.Config, omp.code.lsp.Servers, omp.code.dap.Desks, omp.code.eval.Kernels, omp.auth.Book, omp.llm.Learned, omp.llm.probe.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.web.Access, omp.web.Pauses, omp.web.ForgeMemory, omp.web.Browse, pty.PtySys, std.os.Libc, omp.tasks.Crew, omp.judge.Desk, omp.tasks.Checker, omp.shell.Shells,
+    omp.core.Front, omp.core.Session, omp.agent.Purse, omp.agent.Routes, omp.agent.Sources, omp.llm.Wiretap, omp.web.browser.Tabs, omp.web.browser.Lines, omp.extras.qa.Reports, omp.files.FileState, omp.files.Addresses, omp.agent.Memo,
+} {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let first = true
+        while !c.edit({ mut d => d.is_over }) {
+            let asked = c.edit { mut d =>
+                d.seats = d.asks
+                std.mem.replace(mut d.asks, false)
+            }
+            if asked {
+                provide { omp.core.Front.Veiled, PlanDesk.None } { provide { Toolbox(g.own.clone(), "") } { seat_advisors(s, g, c, first) } }
+                first = false
+                c.edit({ mut d => d.seats = false })
+            }
+            for text in c.edit({ mut d => std.mem.take(mut d.notices) }) { omp.core.Front.emit(.Notice { level: .Warning, text: text.clone(), source: "advisor" }) }
+            show_cards(c)
+            // A fork cannot be given what this loop holds, so each takes its place itself.
+            for _ in 0..c.free_places() { tasks.push_linear(fork { if c.take_place() is .Some(slug) { advise(s, g, c, slug, fate) } }) }
+            std.sys.Clock.sleep(std.time.millis(LOOK_ADVICE_MS))
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+fn Council.close(c: Council) { c.edit({ mut d => d.is_over = true }) }
+
+fn Council.working(c: Council) -> Vec<str> { c.ask({ mut x => [r.who.slug.clone() for r in x.reviewers if r.standing == .Running] }) }
+
+priv fn Council.free_places(c: Council) -> u64 {
+    let all = c.working()
+    c.edit({ mut d => all.filter({ x => !d.taken.contains(x) }).len() })
+}
+
+priv fn Council.take_place(c: Council) -> Option<str> {
+    let all = c.working()
+    c.edit { mut d =>
+        for slug in all { if !d.taken.contains(slug) {
+            d.taken.push(slug.clone())
+            return .Some(slug.clone())
+        } }
+        .None
+    }
+}
+
+/// The place of an advisor in the counsel, as long as it has one and works.
+priv fn Council.place_of(c: Council, slug: str) -> Option<u64> {
+    c.ask { mut x =>
+        for i in 0..x.reviewers.len() { if x.reviewers[i].who.slug == slug && x.reviewers[i].standing == .Running { return .Some(i) } }
+        .None
+    }
+}
+
+/// Puts what only stands there into the conversation.
+fn show_cards(c: Council) needs { omp.core.Front, omp.core.Session } { for m in c.ask({ mut x => x.take_cards() }) { omp.agent.publish(m) } }
+
+/// The front of an advisor: nobody sees it work, and it ends when its review does not count any more.
+layer omp.core.Front.Reviewing(c: Council, slug: str, fate: Fate): omp.core.Front {
+    fn emit(_event: omp.core.Event) {}
+    fn approve(_prompt: omp.core.ApprovalPrompt) -> omp.core.ApprovalAnswer { omp.core.ApprovalAnswer { approval: .Deny } }
+    fn stopped() -> bool {
+        if !fate.signal().is_empty() || c.edit({ mut d => d.is_over }) { return true }
+        match c.place_of(slug) { .Some(i) => c.ask({ mut x => x.gives_up(i) }), .None => true }
+    }
+    fn paused() -> bool { fate.paused_at() is .Some(_) }
+    fn stands(still: bool) { fate.stands("advisor $slug", still) }
+}
+
+/// The advisor's own tool beside those that read.
+layer omp.core.Tools.Advising: omp.core.Tools needs { omp.core.Tools, omp.agent.Notes } {
+    fn specs(ctx: omp.core.ToolContext) -> Vec<omp.core.ToolSpec> {
+        let out = omp.agent.advise_specs()
+        out.append_cloned(omp.core.Tools.specs(ctx))
+        out
+    }
+    fn risk(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> omp.core.Risk { if call.name == "advise" { omp.core.Risk.of(.Read) } else { omp.core.Tools.risk(call, ctx) } }
+    fn call(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> omp.core.ToolResult { if call.name == "advise" { omp.agent.call_advise(call) } else { omp.core.Tools.call(call, ctx) } }
+    fn parallel(call: omp.core.ToolCall) -> bool { call.name != "advise" && omp.core.Tools.parallel(call) }
+    fn waits_for(call: omp.core.ToolCall, earlier: omp.core.ToolCall, ctx: omp.core.ToolContext) -> Option<bool> {
+        if call.name == "advise" || earlier.name == "advise" { .None } else { omp.core.Tools.waits_for(call, earlier, ctx) }
+    }
+    fn intent(call: omp.core.ToolCall) -> Option<str> { omp.core.Tools.intent(call) }
+    fn allow_for_good(keys: Vec<str>, tool: str) { omp.core.Tools.allow_for_good(keys, tool) }
+    fn is_over(ctx: omp.core.ToolContext) -> bool { omp.core.Tools.is_over(ctx) }
+    fn preview(ctx: omp.core.ToolContext) -> Option<omp.core.Preview> { omp.core.Tools.preview(ctx) }
+}
+
+/// The file an advisor's conversation is written to, beside what else belongs to the session in `file`. What stands there from an
+/// earlier run is not in front of it any more.
+priv fn advisor_log(file: str, cwd: str, slug: str) -> omp.session.Log needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let agent = omp.core.agent_dir()
+    let folder = omp.session.artifacts_dir(file)
+    if folder.is_empty() {
+        let log = omp.session.create(cwd, "", agent)
+        log.file = ""
+        return log
+    }
+    let path = std.path.join(folder, if slug.is_empty() { "__advisor.jsonl" } else { "__advisor.$slug.jsonl" })
+    if std.sys.Fs.exists(path) ?? false { if (try omp.session.open(path, cwd, agent)) is .Ok(old) {
+        let _ = old.append("reset_boundary", [])
+        return old
+    } }
+    let log = omp.session.create(cwd, folder, agent)
+    log.file = path
+    log
+}
+
+/// One advisor, from when it is given its place until it loses it. Another session in front of the person gets it a new conversation.
+priv fn advise(s: Stage, g: Gear, c: Council, slug: str, fate: Fate) needs {
+    omp.util.tokens.TokenCount, std.Log,
+    omp.mcp.Mcp, omp.config.Secrets, omp.memory.Desk, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Net, std.tasks.Tasks, omp.git.selective.Changes, omp.git.selective.Drafts,
+    http.Client, omp.core.Settings, omp.config.Config, omp.code.lsp.Servers, omp.code.dap.Desks, omp.code.eval.Kernels, omp.auth.Book, omp.llm.Learned, omp.llm.probe.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.web.Access, omp.web.Pauses, omp.web.ForgeMemory, omp.web.Browse, pty.PtySys, std.os.Libc, omp.tasks.Crew, omp.judge.Desk, omp.tasks.Checker, omp.shell.Shells,
+    omp.core.Session, omp.agent.Purse, omp.agent.Routes, omp.agent.Sources, omp.llm.Wiretap, omp.web.browser.Tabs, omp.web.browser.Lines, omp.extras.qa.Reports,
+} {
+    while c.place_of(slug) is .Some(_) && !c.edit({ mut d => d.is_over }) {
+        // Before the first turn has ended there is nothing to read, nor a file to write beside.
+        if c.ask({ mut x => x.session.clone() }) == omp.core.Session.id() { advise_session(s, g, c, slug, fate) }
+        std.sys.Clock.sleep(std.time.millis(LOOK_ADVICE_MS))
+    }
+    c.edit({ mut d => d.taken.retain({ x => x != slug }) })
+}
+
+/// The same for one session of the person.
+priv fn advise_session(s: Stage, g: Gear, c: Council, slug: str, fate: Fate) needs {
+    omp.util.tokens.TokenCount, std.Log,
+    omp.mcp.Mcp, omp.config.Secrets, omp.memory.Desk, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Net, std.tasks.Tasks, omp.git.selective.Changes, omp.git.selective.Drafts,
+    http.Client, omp.core.Settings, omp.config.Config, omp.code.lsp.Servers, omp.code.dap.Desks, omp.code.eval.Kernels, omp.auth.Book, omp.llm.Learned, omp.llm.probe.Book, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.web.Access, omp.web.Pauses, omp.web.ForgeMemory, omp.web.Browse, pty.PtySys, std.os.Libc, omp.tasks.Crew, omp.judge.Desk, omp.tasks.Checker, omp.shell.Shells,
+    omp.core.Session, omp.agent.Purse, omp.agent.Routes, omp.agent.Sources, omp.llm.Wiretap, omp.web.browser.Tabs, omp.web.browser.Lines, omp.extras.qa.Reports,
+} {
+    let i = c.place_of(slug) ?? return
+    let session = omp.core.Session.id()
+    let log = provide { std.sys.Env.Fixed(env_of(g.own)) } { advisor_log(omp.core.Session.file(), s.launch.cwd, slug) }
+    let shared = std.sync.Shared.new_mutex(move log)
+    defer std.sync.Shared.release_mutex(move shared)
+    let kept = std.sync.Shared.new_mutex(omp.agent.Kept {})
+    defer std.sync.Shared.release_mutex(move kept)
+    provide { omp.core.Session.File(shared) } { provide { omp.core.Session.Overheard, omp.core.Front.Reviewing(c, slug, fate), omp.files.FileState.Live, omp.files.Addresses.Nobody, omp.agent.Memo.Live(kept), omp.agent.Notes.To(c.counsel, i) } {
+        provide { omp.core.Front.Veiled, PlanDesk.None } { provide { omp.llm.Watched(g.config, if slug.is_empty() { "advisor" } else { "advisor $slug" }), Toolbox(g.own.clone(), ""), Reachable(g.own.clone(), s.skills, s.rules) } { provide { Veiled, VeiledTools } { provide { omp.core.Tools.Advising } {
+            provide { Signed(g.own, g.zone, s.launch.cwd, g.finder.rules, g.config.openrouter_responses), std.sys.Env.Fixed(env_of(g.own)) } {
+                let o = advisor_options(s, c, slug) ?? return
+                while c.place_of(slug) == .Some(i) && c.ask({ mut x => x.session == session }) && !omp.core.Front.stopped() {
+                    let most = c.edit({ mut d => d.roster.clone() })
+                    let who = c.ask({ mut x => x.reviewers[i].who.clone() })
+                    let allowed = omp.agent.notes_allowed(who, most)
+                    match c.ask({ mut x => x.next(i, allowed) }) {
+                        .Some(r) => {
+                            let end = omp.agent.review(r.update, o)
+                            let failed = end.end == .Failed
+                            if c.ask({ mut x => x.finished(i, failed) }) {
+                                let name = if slug.is_empty() { "" } else { " \"${who.name}\"" }
+                                c.edit({ mut d => d.notices.push("Advisor$name unavailable for ${o.model.key()}: ${end.error ?? ""}") })
+                            }
+                            note_card(c, slug, o)
+                        },
+                        .None => std.sys.Clock.sleep(std.time.millis(LOOK_ADVICE_MS)),
+                    }
+                }
+            }
+        } } } }
+    } }
+}
+
+/// How an advisor is asked; `.None` when it has lost its place.
+priv fn advisor_options(s: Stage, c: Council, slug: str) -> Option<omp.agent.Options> needs { omp.core.Settings, omp.core.Session, std.sys.Fs, std.sys.Env } {
+    let found = c.ask({ mut x => x.reviewers.find({ r => r.who.slug == slug }) })
+    let r = found ?? return .None
+    let model = r.model.clone() ?? return .None
+    let (roster, level) = c.edit { mut d =>
+        let level = omp.catalog.Level.Inherit
+        for (name, l) in d.levels { if name == slug { level = l } }
+        (d.roster.clone(), level)
+    }
+    let files = if s.launch.args.no_context_files { [] } else { omp.prompt.context_files(s.place) }
+    .Some(omp.agent.Options {
+        model: model.clone()
+        context: omp.core.ToolContext { session_id: omp.core.Session.id(), cwd: s.launch.cwd.clone(), dirs: s.launch.args.add_dirs.clone(), agent: if slug.is_empty() { "advisor" } else { "advisor-$slug" }, model: .Some(model.clone()) }
+        system: omp.agent.advisor_system(r.who, roster, files, "", omp.agent.watchdog_notes(s.place))
+        effort: level.effort(), no_reasoning: level == .Off, tiers: s.tiers.clone(), tools: omp.agent.advisor_tools(r.who), sink: .Buffered, home: s.place.home.clone()
+    })
+}
+
+/// Keeps what `/advisor status` and `/advisor dump` show.
+priv fn note_card(c: Council, slug: str, o: omp.agent.Options) needs { omp.core.Session } {
+    let card = AdvisorCard { slug: slug.clone(), system: o.system.clone(), level: match o.effort { .Some(e) => e.name(), .None => if o.no_reasoning { "off" } else { "" } }, messages: omp.core.Session.messages() }
+    c.edit { mut d =>
+        d.cards.retain({ x => x.slug != slug })
+        d.cards.push(card.clone())
+    }
+}
+
+/// The front of the person's agent, which tells the advisors how the work goes and lets their words in.
+layer omp.core.Front.Advised(c: Council): omp.core.Front needs { omp.core.Front, omp.core.Session, omp.core.Settings, std.sys.Clock } {
+    fn emit(event: omp.core.Event) {
+        omp.core.Front.emit(event)
+        if c.ask({ mut x => x.reviewers.is_empty() }) { return }
+        match event {
+            .AgentStart => c.ask({ mut x => x.begun() }),
+            .TurnEnd { message, results } => {
+                let goes_on = !results.is_empty() && message.stop != .Error && message.stop != .Aborted
+                let (session, rows) = (omp.core.Session.id(), omp.core.Session.messages())
+                let planning = omp.tasks.planning() is .Some(_)
+                c.ask { mut x =>
+                    x.planning = planning
+                    x.turn_over(session, rows, goes_on)
+                }
+                await_advisors(c)
+                c.ask({ mut x => x.closed() })
+                show_cards(c)
+            },
+            .AgentEnd { .. } => {
+                let stopped = omp.core.Front.stopped()
+                c.ask({ mut x => x.over(stopped) })
+            },
+            _ => {},
+        }
+    }
+    fn approve(prompt: omp.core.ApprovalPrompt) -> omp.core.ApprovalAnswer { omp.core.Front.approve(prompt) }
+    fn stopped() -> bool { omp.core.Front.stopped() }
+    fn paused() -> bool { omp.core.Front.paused() }
+    fn stands(still: bool) { omp.core.Front.stands(still) }
+    fn take_steering() -> Vec<omp.core.Message> { omp.core.Front.take_steering() }
+    fn take_follow_up() -> Vec<omp.core.Message> { omp.core.Front.take_follow_up() }
+    fn take_asides(stop: bool) -> Vec<omp.core.Message> {
+        let out = omp.core.Front.take_asides(stop)
+        out.append_cloned(c.ask({ mut x => x.take_asides(stop) }))
+        out
+    }
+    fn waiting() -> omp.core.Waiting { omp.core.Front.waiting() }
+    fn give_back(messages: Vec<omp.core.Message>, follow_up: bool) { omp.core.Front.give_back(messages, follow_up) }
+    fn select(title: str, choices: Vec<omp.core.Choice>) -> Option<u64> { omp.core.Front.select(title, choices) }
+    fn confirm(title: str, text: str) -> bool { omp.core.Front.confirm(title, text) }
+    fn input(title: str, placeholder: str) -> Option<str> { omp.core.Front.input(title, placeholder) }
+    fn secret(title: str) -> Option<str> { omp.core.Front.secret(title) }
+    fn edit(title: str, text: str) -> Option<str> { omp.core.Front.edit(title, text) }
+    fn form(html: str) -> Option<Vec<(str, std.json.Value)>> { omp.core.Front.form(html) }
+}
+
+/// The agent waits for the advisors that may not fall further behind.
+priv fn await_advisors(c: Council) needs { omp.core.Front, omp.core.Settings, std.sys.Clock } {
+    let most = c.ask({ mut x => x.holds() }) ?? return
+    let began = wall_ms()
+    let names = c.ask({ mut x => x.awaited() })
+    let told = omp.core.Obj.new()
+    told.put("advisors", omp.core.list([std.json.Value.Str(n.clone()) for n in names]))
+    omp.core.Front.emit(.Other { kind: "advisor_catchup_start", data: told.done() })
+    while !omp.core.Front.stopped() && c.ask({ mut x => x.holds() }) is .Some(_) {
+        if most is .Some(limit) { if wall_ms() - began >= limit { break } }
+        std.sys.Clock.sleep(std.time.millis(LOOK_ADVICE_MS))
+    }
+    omp.core.Front.emit(.Other { kind: "advisor_catchup_end", data: no_fields() })
+}
+
+/// A run without a screen ends: the advisors finish reading, and what they say stands in the session.
+fn hear_out(c: Council, failed: bool) needs { omp.core.Front, omp.core.Session, std.sys.Clock } {
+    c.ask({ mut x => x.wind_up() })
+    let began = wall_ms().to_i64()
+    while c.ask({ mut x => x.is_busy() }) && !omp.core.Front.stopped() && wall_ms().to_i64() - began < (if failed { FAILED_DRAIN_MS } else { DRAIN_MS }) { std.sys.Clock.sleep(std.time.millis(LOOK_ADVICE_MS)) }
+    show_cards(c)
+}
+
+/// Calls the agent when advice has it go on after its work was done, and keeps the advisors' sign.
+fn heed_advice(c: Chat, council: Council, link: omp.ui.Link) needs { omp.core.Settings, std.sys.Clock, terminal.TermWakeSys } {
+    while !c.edit({ mut h => h.is_over }) {
+        let busy = link.is_busy()
+        if !busy && council.ask({ mut x => x.wants_turn() }) { link.wake() }
+        let eye = council.eye(busy)
+        c.edit { mut h =>
+            h.eye = eye.0.clone()
+            h.eye_color = eye.1.clone()
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+}
