@@ -168,15 +168,15 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-097 (P1) Same email in two orgs of an org-scoped provider stays two accounts; an org-less legacy row is upgraded by a login that carries the org. packages/ai/src/auth/sqlite-credential-store.ts:323
 - [x] AUTH-098 (P1) At load, duplicate OAuth rows of one identity are pruned keeping the newest. packages/ai/src/auth/pool.ts:471
 - [x] AUTH-099 (P2) Migration v7→v8 splits provider `singularityapi` into -dev (keys starting `sk-sapi-`) and -tech. packages/ai/src/auth/sqlite-credential-store.ts:1795
-- [ ] AUTH-100 (P2) A corrupt agent.db is preserved aside and recreated, salvaging readable credential and local-provider rows. packages/ai/src/auth/sqlite-credential-store.ts:1066
-- [ ] AUTH-101 (P2) Other processes' writes are noticed via data_version and a trigger-maintained auth_change_revision, and the in-memory pool reloads. packages/ai/src/auth/pool.ts:189
+- [x] AUTH-100 (P2) A corrupt agent.db is preserved aside and recreated, salvaging readable credential and local-provider rows. packages/ai/src/auth/sqlite-credential-store.ts:1066
+- [x] AUTH-101 (P2) Other processes' writes are noticed via data_version and a trigger-maintained auth_change_revision, and the in-memory pool reloads. packages/ai/src/auth/pool.ts:189
 - [x] AUTH-102 (P2) Tables auth_credential_blocks(credential_id, provider_key `<provider>:<type>`, block_scope, blocked_until_ms) keep the later of two expiries; expired rows are swept. packages/ai/src/auth/sqlite-credential-store.ts:1370
 - [x] AUTH-103 (P2) Table auth_credential_refresh_leases(credential_id, owner, expires_at_ms) is a cross-process refresh lock, taken over only once expired. packages/ai/src/auth/sqlite-credential-store.ts:1160
 - [x] AUTH-104 (P2) The same file holds cache(key,value,expires_at), usage_history, clients, client_usage and auth_broker_local_providers tables. packages/ai/src/auth/sqlite-credential-store.ts:1197
 - [x] AUTH-105 (P2) Sealing: AES-256-GCM, per-row 16-byte salt, key+nonce by HKDF-SHA256 info `omp credential v1`, data = base64(ciphertext+tag); master key 32 bytes in the OS vault (service `sh.omp.agent`, name `credential-key`). packages/ai/src/auth/credential-cipher.ts:55
-- [ ] AUTH-106 (P2) `auth.encrypt` (env OMP_AUTH_ENCRYPT): unset keeps the store's mode, fresh stores encrypt only when the vault answers without prompting (never over SSH, CI or Linux without display); false unseals; no vault leaves plaintext. packages/ai/src/auth/sqlite-credential-store.ts:769
+- [x] AUTH-106 (P2) `auth.encrypt` (env OMP_AUTH_ENCRYPT): unset keeps the store's mode, fresh stores encrypt only when the vault answers without prompting (never over SSH, CI or Linux without display); false unseals; no vault leaves plaintext. packages/ai/src/auth/sqlite-credential-store.ts:769
 - [ ] AUTH-107 (P2) Sealed rows that cannot be opened are skipped with a warning (different master key: log in again; vault locked: unlock), retried every 5 s; a request then fails with a sealed-credential error instead of \"no key\". packages/ai/src/auth/sqlite-credential-store.ts:992
-- [ ] AUTH-108 (P2) Disabled events are logged, delivered to listeners and buffered (max 32) until the first subscriber. packages/ai/src/auth/pool.ts:599
+- [x] AUTH-108 (P2) Disabled events are logged, delivered to listeners and buffered (max 32) until the first subscriber. packages/ai/src/auth/pool.ts:599
 - [ ] AUTH-109 (P3) Codex block scope `shared` is mirrored by triggers to `chat` and `spark` scopes and back for older binaries. packages/ai/src/auth/sqlite-credential-store.ts:1430
 - [x] AUTH-110 (P3) Rekey reseals all sealed auth_credentials and user_secrets rows, restores the previous vault key on failure, else raises CredentialRekeyError with the previous key. packages/ai/src/auth/sqlite-credential-store.ts:910
 - [ ] AUTH-111 (P3) Extensions may lend OAuth logins (credential source polled every 60 s): ids ≥ 2^52, never written to disk, refresh token replaced by the remote sentinel, a stored account of the same identity wins, refresh refetches and errors say `Lent <p> login unavailable: …`. packages/ai/src/auth/sources.ts:148
@@ -194,7 +194,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-120 (P2) A paused provider resolves no key from any source; explicit requests throw the disabled error. packages/ai/src/auth/cascade.ts:547
 - [x] AUTH-121 (P2) github-copilot peek returns JSON {token,enterpriseUrl,apiEndpoint}. packages/ai/src/auth/cascade.ts:326
 - [x] AUTH-122 (P2) hasSubscription is true for any OAuth login, or a /login key of a `login-subscription` provider (mistral, coralbricks-subscription). packages/ai/src/auth/pool.ts:761
-- [ ] AUTH-123 (P3) A requested service tier prefers an account or key that offers it (stored login key, env key, stored key) before giving up the tier. packages/ai/src/auth/cascade.ts:496
+- [x] AUTH-123 (P3) A requested service tier prefers an account or key that offers it (stored login key, env key, stored key) before giving up the tier. packages/ai/src/auth/cascade.ts:496
 
 ### Account policies
 
@@ -222,9 +222,9 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-139 (P1) Hard auth failure after refresh: invalidated-token errors delete the credential; other 401s mark it suspect and block 60 s; switched only if a sibling exists. packages/ai/src/auth/rotation.ts:592
 - [x] AUTH-140 (P2) Model-entitlement and account-policy refusals block only that model (`model-policy:<id>`) or account; organization-policy blocks last 7 days; model-only rate limits use `model-limit:<id>`. packages/ai/src/auth/blocks.ts:39
 - [x] AUTH-141 (P2) A requested model the account is simply not entitled to by name mismatch does not rotate. packages/ai/src/auth/rotation.ts:592
-- [ ] AUTH-142 (P2) A healthy live usage report (younger than 5 min, reset within 60 s of the block) clears a stale usage-limit block and logs it; auth, policy and service-tier blocks are never cleared by reports. packages/ai/src/auth/blocks.ts:728
-- [ ] AUTH-143 (P2) A refused service tier is remembered per credential+model without blocking standard speed. packages/ai/src/auth/blocks.ts:71
-- [ ] AUTH-144 (P3) SQLite corruption in the block store is logged once and blocks then live in memory only. packages/ai/src/auth/blocks.ts:132
+- [x] AUTH-142 (P2) A healthy live usage report (younger than 5 min, reset within 60 s of the block) clears a stale usage-limit block and logs it; auth, policy and service-tier blocks are never cleared by reports. packages/ai/src/auth/blocks.ts:728
+- [x] AUTH-143 (P2) A refused service tier is remembered per credential+model without blocking standard speed. packages/ai/src/auth/blocks.ts:71
+- [x] AUTH-144 (P3) SQLite corruption in the block store is logged once and blocks then live in memory only. packages/ai/src/auth/blocks.ts:132
 
 ### Auth retry policy
 
@@ -268,9 +268,9 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-176 (P2) A 401/403 from the usage endpoint clears that account's cached report instead of serving last-good, and counts as an auth failure for health checks packages/ai/src/auth/usage.ts:502
 - [x] AUTH-177 (P2) Every fetched report with limits is appended to the usage_history table (account key, limit id, label, window, used fraction, status, reset time), updating the last row of a series instead of always inserting packages/ai/src/auth/sqlite-credential-store.ts:696
 - [ ] AUTH-178 (P2) Each completed model request records observed usage (provider, model, input/output/cache tokens, costUsd, client) for the client-usage summary packages/ai/src/auth/usage.ts:725
-- [ ] AUTH-179 (P2) Usage collection covers stored accounts plus env-token or env-key accounts when nothing is stored; a runtime --api-key or config key replaces the stored pool; duplicate stored accounts are pruned first packages/ai/src/auth/usage.ts:858
+- [x] AUTH-179 (P2) Usage collection covers stored accounts plus env-token or env-key accounts when nothing is stored; a runtime --api-key or config key replaces the stored pool; duplicate stored accounts are pruned first packages/ai/src/auth/usage.ts:858
 - [x] AUTH-180 (P2) A provider with no usage endpoint still shows rows from live rate-limit blocks: each blocked account reads exhausted until the retry-after deadline, others 0% packages/ai/src/auth/usage-report.ts:180
-- [ ] AUTH-181 (P2) A retry-after block with window id `retry-after` and media-tier limits are displayed but do not feed chat routing reserve checks packages/ai/src/usage.ts:1
+- [x] AUTH-181 (P2) A retry-after block with window id `retry-after` and media-tier limits are displayed but do not feed chat routing reserve checks packages/ai/src/usage.ts:1
 - [x] AUTH-182 (P2) A fresh report showing quota restored lifts the matching usage block early (reconcile), except blocks the provider strategy cannot vouch for packages/ai/src/auth/usage.ts:622
 - [ ] AUTH-183 (P2) Extensions can register or replace a usage adapter at runtime; a replaced adapter invalidates cached reports, a first adapter keeps them, and a `supports` that throws is warned once and skipped packages/ai/src/auth/usage.ts:248
 - [x] AUTH-184 (P2) When a broker-covered account is used, usage comes from the broker store rather than a local probe (except local-only and on-demand providers) packages/ai/src/auth/usage.ts:1104
@@ -311,8 +311,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 ### Saved rate-limit resets
 
 - [ ] AUTH-215 (P2) Settings codexResets.autoRedeem5h/autoRedeemWeekly and claudeResets.autoRedeem5h/autoRedeemWeekly/autoRedeemFable take unset, yes or no; minBlockedMinutes 60, keepCredits 0, salvageHorizonHours 12, codexResets.expirySalvage true packages/coding-agent/src/session/settings.ts:1732
-- [ ] AUTH-216 (P2) A usage summary reports banked and redeemable reset counts, soonest expiry and why unusable: server reason, `cooldown until <t>`, `blocked by <windows>`, credit status, `not eligible`, `not usable right now` packages/coding-agent/src/session/usage-display.ts:134
-- [ ] AUTH-217 (P2) Listing resets covers openai-codex, anthropic and stencil in parallel over stored accounts, probing the active account first, one account at a time packages/coding-agent/src/session/agent-session.ts:20020
+- [x] AUTH-216 (P2) A usage summary reports banked and redeemable reset counts, soonest expiry and why unusable: server reason, `cooldown until <t>`, `blocked by <windows>`, credit status, `not eligible`, `not usable right now` packages/coding-agent/src/session/usage-display.ts:134
+- [x] AUTH-217 (P2) Listing resets covers openai-codex, anthropic and stencil in parallel over stored accounts, probing the active account first, one account at a time packages/coding-agent/src/session/agent-session.ts:20020
 - [x] AUTH-218 (P2) Codex resets: GET wham/rate-limit-reset-credits and POST .../consume with Bearer and ChatGPT-Account-Id; outcome code `reset` is success, `already_redeemed` and `no_credit` are terminal packages/ai/src/usage/openai-codex-reset.ts:27
 - [x] AUTH-219 (P2) Claude resets come from the usage payload (cedar_ember and juniper_tide programs) with eligibility, cooldown, grant list, clears/blocking windows; any malformed grant invalidates the whole inventory packages/ai/src/usage/claude-reset.ts:205
 - [x] AUTH-220 (P2) Claude redeem refuses with codes unknown_program, unavailable (reason credit_not_usable), invalid_credit, invalid_request, invalid_base_url, network_error, malformed_response, auth_error, organization_unavailable packages/ai/src/usage/claude-reset.ts:585
@@ -332,7 +332,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-234 (P2) /usage marks expiring resets `soon` within 7 days and `imminent` within 24h, with whether they are auto, ask or off under current settings packages/coding-agent/src/session/reset-expiry.ts:82
 - [x] AUTH-235 (P2) With retry.waitForUsageReset the turn sleeps to the reset time, polling every 5s and resuming early when a new unblocked account was logged in packages/coding-agent/src/session/usage-reset-wait.ts:36
 - [ ] AUTH-236 (P3) Stencil saved resets list with ETag and retry-after and redeem with JSON POST; a response code other than `reset` is returned as the failure code packages/ai/src/usage/stencil-reset.ts:65
-- [ ] AUTH-237 (P3) Every reset spend is logged at info `reset spend` with provider, credential id, credit id, trigger blocked/sweep/manual and result code packages/coding-agent/src/session/reset-fence.ts:56
+- [x] AUTH-237 (P3) Every reset spend is logged at info `reset spend` with provider, credential id, credit id, trigger blocked/sweep/manual and result code packages/coding-agent/src/session/reset-fence.ts:56
 
 ### Usage display rules
 
