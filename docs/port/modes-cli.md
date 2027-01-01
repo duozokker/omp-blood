@@ -500,12 +500,12 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 ### Stream
 
 - [ ] CLI-358 (P2) `omp stream` hosts one broadcast per directory to `<stream.serverUrl>/<username>` (default `https://live.omp.sh`), prints `● live.omp.sh/<user>  "<title>"` and `waiting for sessions in <dir> …`; interactive omp started afterwards in that directory attaches by itself and shows `● LIVE <viewers>` in the footer. docs/stream.md:1
-- [ ] CLI-359 (P2) The session sends only painted rows, keeping SGR styling and OSC 8 links, images as `[image]`, as screen frames `resize|history|viewport|patch|reset|paused` over an owner-only local socket (protocol 1, lines up to 4 MiB); the server keeps the viewport and 2000 history rows. packages/coding-agent/src/stream/protocol.ts:1
-- [ ] CLI-360 (P2) Every row is redacted irreversibly with `••••••` (row then unstyled): secret-named env values and every `.env` value of 8+ chars, `secrets.yml` entries, known token shapes, `NAME=value` with secret names, URL passwords and `stream.redactPatterns`; known secrets also match by 6+ char prefix while being typed. packages/coding-agent/src/stream/redactor.ts:1
+- [x] CLI-359 (P2) The session sends only painted rows, keeping SGR styling and OSC 8 links, images as `[image]`, as screen frames `resize|history|viewport|patch|reset|paused` over an owner-only local socket (protocol 1, lines up to 4 MiB); the server keeps the viewport and 2000 history rows. packages/coding-agent/src/stream/protocol.ts:1
+- [x] CLI-360 (P2) Every row is redacted irreversibly with `••••••` (row then unstyled): secret-named env values and every `.env` value of 8+ chars, `secrets.yml` entries, known token shapes, `NAME=value` with secret names, URL passwords and `stream.redactPatterns`; known secrets also match by 6+ char prefix while being typed. packages/coding-agent/src/stream/redactor.ts:1
 - [ ] CLI-361 (P2) `/record` toggles a local recording of the redacted screen (footer `● REC`, prints the path) to `<tmpdir>/omp-recordings/<utc-time>-<session>.ompcast`: header `{"ompcast":1,cols,rows,title,createdAt}` then `[ms,frame]` lines. packages/coding-agent/src/stream/recording.ts:1
 - [ ] CLI-362 (P3) The streamer console is a fullscreen chat (`<text>` sends, `/title <t>`, `/quit`, Ctrl-C, Up/Down history); `--no-tui` or no TTY gives a line log with stdin lines as chat. docs/stream.md:30
 - [ ] CLI-363 (P3) Clip titles are limited to 120 and descriptions to 5000 characters; streaming and clips use the `/login` Stencil credential or `STENCIL_API_KEY` (`STENCIL_AUTH_URL`, `STENCIL_BASE_URL` re-base the service). packages/coding-agent/src/stream/clip-upload.ts:1
-- [ ] CLI-364 (P3) A dropped streamer connection reconnects and replays each pane's viewport and bounded history; missed chat is not replayed; sessions started before the streamer do not attach. docs/stream.md:25
+- [x] CLI-364 (P3) A dropped streamer connection reconnects and replays each pane's viewport and bounded history; missed chat is not replayed; sessions started before the streamer do not attach. docs/stream.md:25
 
 ### Daemon and supervised processes
 
