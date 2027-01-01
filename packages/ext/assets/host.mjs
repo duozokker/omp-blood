@@ -2,8 +2,9 @@
 // Requests `{id, do, …}` are answered with `{id, value}` or `{id, error}`; see `packages/ext/host.blood` for the other side.
 import * as api from "./api.mjs";
 import { OmpErrors } from "./arktype.mjs";
-import { emit, limits } from "./dispatch.mjs";
-import { hookImports, importModule } from "./resolve.mjs";
+import { emit } from "./dispatch.mjs";
+import { arrange, isNative, load, reload, unload } from "./loading.mjs";
+import { hookImports } from "./resolve.mjs";
 import { stopJob } from "./running.mjs";
 import { logger } from "./sdk.mjs";
 import { todoApply, todoList } from "./todo.mjs";
@@ -47,10 +48,22 @@ function describeTool(tool, origin) {
 	};
 }
 
+/** Whether an extension registered nothing that has to be there before the first picture of the screen. */
+const startsLate = extension =>
+	["providers", "shortcuts", "composerShapes", "messageRenderers"].every(name => extension[name].size === 0) &&
+	["writeFallbacks", "deleteFallbacks", "textRenderers", "thinkingRenderers", "linkSchemes"].every(name => extension[name].length === 0);
+
 function describe() {
 	const of = (name, make) => extensions.flatMap(extension => [...extension[name]].map(([key, value]) => make(key, value, extension)));
 	return {
-		extensions: extensions.map(({ path, resolvedPath, label, linkSchemes }) => ({ path, resolvedPath, label, linkSchemes })),
+		extensions: extensions.map(extension => ({
+			path: extension.path,
+			resolvedPath: extension.resolvedPath,
+			label: extension.label,
+			linkSchemes: extension.linkSchemes,
+			todoBackends: [...extension.todoBackends.keys()],
+			startsLate: startsLate(extension),
+		})),
 		handlers: [...new Set(extensions.flatMap(extension => [...extension.handlers.keys()]))],
 		tools: of("tools", (_name, tool, extension) => describeTool(tool, tool.sourcePath ?? extension.resolvedPath)),
 		customTools: customTools.map(({ tool, path }) => describeTool(tool, path)),
@@ -84,103 +97,6 @@ function describe() {
 	};
 }
 
-// ── Loading ──────────────────────────────────────────────────────────────────
-
-const errors = [];
-/** Names of omp's own tools, which an extension's tool may take over. */
-let natives = new Set();
-const fail = (kind, path, error) => errors.push({ kind, path, error });
-
-async function loadExtension(path, fresh) {
-	const file = api.resolveFile(path, facts.cwd);
-	const extension = api.createExtension(path, file);
-	try {
-		const module = await importModule(file, fresh);
-		const nested = typeof module.default === "object" ? module.default?.default : undefined;
-		const factory = [module.default, nested].find(candidate => typeof candidate === "function");
-		if (!factory) return fail("extension", path, `Extension does not export a valid factory function: ${path}`);
-		await factory(api.createApi(extension));
-		extensions.push(extension);
-	} catch (error) {
-		extension.disposeEvents?.();
-		fail("extension", path, `Failed to load extension: ${textOf(error)}`);
-	}
-}
-
-const isTool = tool =>
-	typeof tool === "object" &&
-	tool !== null &&
-	typeof tool.name === "string" &&
-	tool.name.length > 0 &&
-	typeof tool.description === "string" &&
-	"parameters" in tool &&
-	typeof tool.execute === "function";
-
-async function loadTool(path, taken, fresh) {
-	const file = api.resolveFile(path, facts.cwd);
-	if (/\.(md|json)$/.test(file)) return fail("tool", path, "Declarative tool files (.md, .json) cannot be loaded as executable modules");
-	try {
-		const module = await importModule(file, fresh);
-		const given = module.default ?? module;
-		const factory = typeof given === "function" ? given : given.default;
-		if (typeof factory !== "function") return fail("tool", path, "Tool must export a default function");
-		const made = await factory(api.createToolApi());
-		for (const [index, tool] of (Array.isArray(made) ? made : [made]).entries()) {
-			if (!isTool(tool)) {
-				fail("tool", path, `Tool factory returned invalid tool at index ${index}: expected object with string name, string description, parameters, and execute function`);
-			} else if (taken.has(tool.name)) {
-				fail("tool", path, `Tool name "${tool.name}" conflicts with existing tool`);
-			} else {
-				taken.add(tool.name);
-				customTools.push({ tool, path: file });
-			}
-		}
-	} catch (error) {
-		fail("tool", path, `Failed to load tool: ${textOf(error)}`);
-	}
-}
-
-const commandFault = command => {
-	if (!command?.name || typeof command.name !== "string") return "Command must have a name";
-	if (!command.description) return `Command "${command.name}" must have a description`;
-	if (typeof command.execute !== "function") return `Command "${command.name}" must have an execute function`;
-	return undefined;
-};
-
-async function loadCommand({ path, source }, fresh) {
-	try {
-		const module = await importModule(path, fresh);
-		const factory = module.default ?? module;
-		if (typeof factory !== "function") return fail("command", path, "Command must export a default function");
-		const made = await factory(api.createToolApi());
-		const commands = Array.isArray(made) ? made : [made];
-		const wrong = commands.map(commandFault).find(Boolean);
-		if (wrong) return fail("command", path, wrong);
-		for (const command of commands) {
-			if (codeCommands.some(known => known.command.name === command.name)) fail("command", path, `Command name "${command.name}" conflicts with existing command`);
-			else codeCommands.push({ command, path, source });
-		}
-	} catch (error) {
-		fail("command", path, `Failed to load command: ${textOf(error)}`);
-	}
-}
-
-async function load({ paths = [], tools = [], commands = [], builtins = [], flags = {}, limits: given, fresh }) {
-	Object.assign(limits, given);
-	for (const [name, value] of Object.entries(flags)) flagValues.set(name, value);
-	errors.length = 0;
-	// The theme of contexts is not asynchronous, so what draws is there before the first module.
-	if (facts.hasUI) await api.loadDrawing();
-	// Imports may run side by side; factories run one after another in load order.
-	await Promise.allSettled(paths.map(path => importModule(api.resolveFile(path, facts.cwd), fresh)));
-	for (const path of paths) await loadExtension(path, fresh);
-	for (const command of commands) await loadCommand(command, fresh);
-	natives = new Set(builtins);
-	const taken = new Set(builtins);
-	for (const path of tools) await loadTool(path, taken, fresh);
-	return { errors: [...errors], registry: describe() };
-}
-
 // ── Calls ────────────────────────────────────────────────────────────────────
 
 const last = (name, key) => extensions.findLast(extension => extension[name].has(key));
@@ -207,7 +123,7 @@ function parsed(parameters, params) {
 async function callTool({ name, callId, params }, { signal, id }) {
 	const { tool, isCustom } = findTool(name);
 	const context = [];
-	const ctx = api.createContext({ signal, context, nativeTool: !isCustom && natives.has(name) ? name : undefined });
+	const ctx = api.createContext({ signal, context, nativeTool: !isCustom && isNative(name) ? name : undefined });
 	const input = parsed(tool.parameters, params);
 	const update = partial => tell("update", { id, partial });
 	const result = isCustom ? await tool.execute(callId, input, update, ctx, signal) : await tool.execute(callId, input, signal, update, ctx);
@@ -380,16 +296,10 @@ async function toolSession({ event }) {
 	}
 }
 
-/** Takes everything back, so that `load` starts from nothing. */
-function unload() {
-	api.clearTimers();
-	api.drawn()?.closeViews();
-	for (const extension of extensions) extension.disposeEvents();
-	extensions.length = customTools.length = codeCommands.length = 0;
-}
-
 const JOBS = {
-	load,
+	load: async request => ({ ...(await load(request)), registry: describe() }),
+	arrange: async request => ({ ...(await arrange(request)), registry: describe() }),
+	reload: async request => ({ ...(await reload(request)), registry: describe() }),
 	unload,
 	approve,
 	complete,
