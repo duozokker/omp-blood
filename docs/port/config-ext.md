@@ -1028,7 +1028,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-833 (P2) Nested Claude commands are also aliased `dir:name`; `commands.enableClaudeProject=false` disables them. packages/coding-agent/src/discovery/claude.ts:155
 - [ ] EXT-834 (P2) Codex: `.codex/config.toml` `[mcp_servers.*]` (project) and `.codex/skills/`; unparsable TOML warns. packages/coding-agent/src/discovery/codex.ts:30
 - [ ] EXT-835 (P2) Codex server mapping: `env_vars` forwarded from env, `env_http_headers`, `bearer_token_env_var` → `Authorization: Bearer`, `tool_timeout_sec`×1000, url → http, command → stdio, `enabled=false` kept as disabled, relative cwd rooted at `.codex`. packages/coding-agent/src/discovery/codex.ts:75
-- [ ] EXT-836 (P2) OpenCode: `opencode.json[c]` and `.opencode/opencode.json[c]` `mcp` (or `mcp.servers`) deep-merged by name in that order, `{env:X}` and `{file:path}` substituted (commented lines skipped). packages/coding-agent/src/discovery/opencode.ts:40
+- [x] EXT-836 (P2) OpenCode: `opencode.json[c]` and `.opencode/opencode.json[c]` `mcp` (or `mcp.servers`) deep-merged by name in that order, `{env:X}` and `{file:path}` substituted (commented lines skipped). packages/coding-agent/src/discovery/opencode.ts:40
 - [ ] EXT-837 (P2) OpenCode mapping: `local`→stdio, `remote`→http, command arrays split into command+args, `environment` or `env`, oauth fields copied. packages/coding-agent/src/discovery/opencode.ts:200
 - [x] EXT-838 (P2) OpenCode `.opencode/skills/` and `.opencode/commands/*.md` (frontmatter name/description/`side`), gated by `commands.enableOpencodeProject`. packages/coding-agent/src/discovery/opencode.ts:240
 - [ ] EXT-839 (P2) Standalone project `mcp.json` / `.mcp.json` at cwd (priority 5) with `${VAR}` expansion; parse failure warns `Failed to parse JSON in <path>`. packages/coding-agent/src/discovery/mcp-json.ts:160
@@ -1232,39 +1232,39 @@ Under `packages/coding-agent/src/` unless said otherwise.
 ### MCP config
 
 - [ ] EXT-1000 (P1) Servers come from `.omp/mcp.json`, `.omp/.mcp.json`, `<agentDir>/mcp.json|.mcp.json`, extension packages, Claude, Agent Plugins, marketplace plugins, Codex, OpenCode, root `mcp.json`/`.mcp.json`, in that priority; first name wins, no merging. docs/mcp-config.md:40
-- [ ] EXT-1001 (P1) File shape `{$schema?, mcpServers, disabledServers, enabledServers}`; names ≤100 chars of letters, digits, `_ - . :` and single spaces. packages/coding-agent/src/mcp/config-writer.ts:226
-- [ ] EXT-1002 (P1) Server fields: `type` stdio|http|sse, `command,args,env,cwd`, `url,headers`, `enabled`, `timeout` (ms, 0 off), `auth`, `oauth`; URL-only infers http, command infers stdio. packages/coding-agent/src/mcp/types.ts:58
+- [x] EXT-1001 (P1) File shape `{$schema?, mcpServers, disabledServers, enabledServers}`; names ≤100 chars of letters, digits, `_ - . :` and single spaces. packages/coding-agent/src/mcp/config-writer.ts:226
+- [x] EXT-1002 (P1) Server fields: `type` stdio|http|sse, `command,args,env,cwd`, `url,headers`, `enabled`, `timeout` (ms, 0 off), `auth`, `oauth`; URL-only infers http, command infers stdio. packages/coding-agent/src/mcp/types.ts:58
 - [ ] EXT-1003 (P2) OMP-only fields `requestIdFormat`, `platforms` (else skipped silently, listed under Other platforms), `instructions:false`; ignored in imported foreign configs (platforms list with a bad value is ignored with a warning). docs/mcp-config.md:105
-- [ ] EXT-1004 (P2) Validation: stdio needs `command`, http/sse need `url`, not both, unknown type rejected: `Server "n": stdio server requires "command" field`, `Server "n": both "command" and "url" are set`. packages/coding-agent/src/mcp/config.ts:504
-- [ ] EXT-1005 (P2) A lower-priority server with a different name but equivalent transport, endpoint, auth and id mode is shadowed. docs/mcp-config.md:577
+- [x] EXT-1004 (P2) Validation: stdio needs `command`, http/sse need `url`, not both, unknown type rejected: `Server "n": stdio server requires "command" field`, `Server "n": both "command" and "url" are set`. packages/coding-agent/src/mcp/config.ts:504
+- [x] EXT-1005 (P2) A lower-priority server with a different name but equivalent transport, endpoint, auth and id mode is shadowed. docs/mcp-config.md:577
 - [ ] EXT-1006 (P2) User `disabledServers` hides a name from every source; `enabledServers` force-enables `enabled:false`, transform-dropped or platform-skipped entries; disabled wins. docs/mcp-config.md:465
-- [ ] EXT-1007 (P2) OpenCode `mcp` maps from project root and `.opencode/` are deep-merged per server with `{env:}`/`{file:}` substitution. packages/coding-agent/src/discovery/opencode.ts:73
-- [ ] EXT-1008 (P2) `mcp.enableProjectConfig=false` removes all project sources before dedupe. packages/coding-agent/src/mcp/config.ts:27
-- [ ] EXT-1009 (P2) `${VAR}` and `${VAR:-default}` expand in OMP-native and root files; unresolved stay literal. docs/mcp-config.md:412
+- [x] EXT-1007 (P2) OpenCode `mcp` maps from project root and `.opencode/` are deep-merged per server with `{env:}`/`{file:}` substitution. packages/coding-agent/src/discovery/opencode.ts:73
+- [x] EXT-1008 (P2) `mcp.enableProjectConfig=false` removes all project sources before dedupe. packages/coding-agent/src/mcp/config.ts:27
+- [x] EXT-1009 (P2) `${VAR}` and `${VAR:-default}` expand in OMP-native and root files; unresolved stay literal. docs/mcp-config.md:412
 - [ ] EXT-1010 (P2) At connect, `env` and `headers` values starting `!` run as a shell command (10s, stdout trimmed, cached; rerun on reconnect or 401/403; failure omits the key, retried after 30s); else a value naming a set env var is replaced, else literal. docs/mcp-config.md:436
 - [ ] EXT-1011 (P2) Portable Agent Plugin servers expand only `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`, keep other values literal and lock headers to the origin. docs/mcp-config.md:432
 - [ ] EXT-1012 (P2) Claude marketplace plugin timeouts under 1000 are ignored with a warning. docs/mcp-config.md:113
 - [ ] EXT-1013 (P2) Built-in drops: browser MCP servers while the browser prelude is callable; Codex `node_repl` while eval JS is on (`mcp.builtinTransforms`); Exa servers when native Exa search covers them. docs/mcp-config.md:611
 - [ ] EXT-1014 (P2) `mcp.allowedServers` / `--only-mcp a,b` load only the named servers. docs/mcp-config.md:513
 - [ ] EXT-1015 (P2) ACP sessions load only host-passed servers plus `mcp.acpServers` names; a host server wins a name clash. docs/mcp-config.md:523
-- [ ] EXT-1016 (P2) Writers add `$schema`, reject `Server "n" already exists in <path>` and `Server "n" not found in <path>`; disable/enable of foreign-sourced servers uses the user lists, not the foreign file. packages/coding-agent/src/mcp/config-writer.ts:169
+- [x] EXT-1016 (P2) Writers add `$schema`, reject `Server "n" already exists in <path>` and `Server "n" not found in <path>`; disable/enable of foreign-sourced servers uses the user lists, not the foreign file. packages/coding-agent/src/mcp/config-writer.ts:169
 - [ ] EXT-1017 (P2) Named profiles use their own user `mcp.json`. docs/mcp-config.md:20
 
 ### MCP startup and tools
 
 - [ ] EXT-1018 (P1) Configured servers connect at session start; a 250ms window (`mcp.startupTimeoutMs`, `OMP_MCP_STARTUP_TIMEOUT_MS`, 0 waits) gates the first tools, others join later; interactive first turn waits up to 1.5s. docs/mcp-runtime-lifecycle.md:10
-- [ ] EXT-1019 (P1) MCP tools register as `mcp__<server>_<tool>`: lowercased, non `[a-z0-9_]` to `_`, redundant server prefix removed, over 64 chars truncated with an 8-char base36 hash. packages/coding-agent/src/mcp/tool-bridge.ts:668
-- [ ] EXT-1020 (P1) A failing server is reported and the others still work; discovery failure leaves no MCP tools and one error. docs/mcp-runtime-lifecycle.md:27
-- [ ] EXT-1021 (P2) A model name in the `mcp__server__tool` spelling resolves to the registered tool. packages/coding-agent/src/mcp/tool-bridge.ts:797
+- [x] EXT-1019 (P1) MCP tools register as `mcp__<server>_<tool>`: lowercased, non `[a-z0-9_]` to `_`, redundant server prefix removed, over 64 chars truncated with an 8-char base36 hash. packages/coding-agent/src/mcp/tool-bridge.ts:668
+- [x] EXT-1020 (P1) A failing server is reported and the others still work; discovery failure leaves no MCP tools and one error. docs/mcp-runtime-lifecycle.md:27
+- [x] EXT-1021 (P2) A model name in the `mcp__server__tool` spelling resolves to the registered tool. packages/coding-agent/src/mcp/tool-bridge.ts:797
 - [ ] EXT-1022 (P2) Tool results: text and images inline; audio and blobs saved as session artifacts; resources shown as `[Resource: <uri>]`; progress shown, updated at most every 50ms. packages/coding-agent/src/mcp/tool-bridge.ts:336
 - [ ] EXT-1023 (P2) Server instructions appear in an `MCP Server Instructions` prompt section (unless `instructions:false`); later changes arrive as a hidden notice so the cached prefix survives. docs/mcp-config.md:109
 - [ ] EXT-1024 (P2) A server with more than `mcp.namespaceThreshold` (12) tools becomes one namespace command/eval global `mcp-<server>` with grouped subcommands and `--help`. packages/coding-agent/src/mcp/namespaces.ts:154
 - [ ] EXT-1025 (P2) `mcp.evalNamespaces` exposes servers as callable globals in eval cells (JS and Python). packages/coding-agent/src/mcp/eval-namespaces.ts:2
 - [ ] EXT-1026 (P2) Tool approval policies are written against the `mcp__` registry names, also for namespaced members. packages/coding-agent/src/mcp/tool-bridge.ts:879
-- [ ] EXT-1027 (P2) A call to a server still connecting answers `MCP server "s" is still connecting; tool "t" is not yet available. Retry after the MCP connection completes.`. packages/coding-agent/src/sdk.ts:680
+- [x] EXT-1027 (P2) A call to a server still connecting answers `MCP server "s" is still connecting; tool "t" is not yet available. Retry after the MCP connection completes.`. packages/coding-agent/src/sdk.ts:680
 - [ ] EXT-1028 (P2) Print/json mode waits for every server to list tools up to `OMP_MCP_TIMEOUT_MS` (30s); stragglers are named on stderr, `OMP_MCP_REQUIRE_READY=1` exits 1. docs/mcp-config.md:117
 - [ ] EXT-1029 (P2) Timeouts: `OMP_MCP_TIMEOUT_MS` over server `timeout`, default 10 min for tool calls (at least the tool's own timeout arg + 30s), 30s otherwise; progress restarts the deadline up to 1h. docs/mcp-protocol-transports.md:48
-- [ ] EXT-1030 (P2) Cancel or deadline sends `notifications/cancelled` and fails the call at once. docs/mcp-protocol-transports.md:48
+- [x] EXT-1030 (P2) Cancel or deadline sends `notifications/cancelled` and fails the call at once. docs/mcp-protocol-transports.md:48
 - [ ] EXT-1031 (P2) A retryable failure (connect, reset, closed, HTTP 404/502/503, expired session) reconnects and retries once; a request that may have reached the server is never replayed. packages/coding-agent/src/mcp/tool-bridge.ts:88
 - [ ] EXT-1032 (P2) List-changed notifications refresh tools, resources and prompts live. packages/coding-agent/src/mcp/manager.ts:704
 - [ ] EXT-1033 (P2) A server may ask the user a form (elicitation) during a call or prompt; without a UI it is declined. packages/coding-agent/src/mcp/elicitation.ts:51
@@ -1280,13 +1280,13 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### MCP transports and protocol
 
-- [ ] EXT-1040 (P1) stdio: one JSON-RPC message per line, non-JSON lines skipped, own process group, cwd = `cwd` or project dir; shutdown closes stdin, SIGTERM after 1s, SIGKILL after 2s; last 4 KiB of stderr on failures. packages/coding-agent/src/mcp/host/stdio-upstream.ts:199
-- [ ] EXT-1041 (P1) Handshake-era servers get `initialize` (2025-11-25, roots capability) then `notifications/initialized`; `ping` answered `{}`, `roots/list` with roots, other server requests `-32601`. packages/coding-agent/src/mcp/host/peers.ts:916
+- [x] EXT-1040 (P1) stdio: one JSON-RPC message per line, non-JSON lines skipped, own process group, cwd = `cwd` or project dir; shutdown closes stdin, SIGTERM after 1s, SIGKILL after 2s; last 4 KiB of stderr on failures. packages/coding-agent/src/mcp/host/stdio-upstream.ts:199
+- [x] EXT-1041 (P1) Handshake-era servers get `initialize` (2025-11-25, roots capability) then `notifications/initialized`; `ping` answered `{}`, `roots/list` with roots, other server requests `-32601`. packages/coding-agent/src/mcp/host/peers.ts:916
 - [ ] EXT-1042 (P2) Streamable HTTP: POST with `Accept: application/json, text/event-stream`, JSON or SSE replies, `Mcp-Session-Id`, optional GET listener, `Last-Event-ID` resume (never replays a POST), DELETE on close; non-OK errors read `HTTP <status>: <text>`. packages/coding-agent/src/mcp/host/http-upstream.ts:172
 - [ ] EXT-1043 (P2) Legacy SSE: GET url, same-origin `endpoint` event, POST there; stream loss fails pending requests. packages/coding-agent/src/mcp/host/sse-upstream.ts:186
 - [ ] EXT-1044 (P2) Revision 2026-07-28 servers are used statelessly (`server/discover`, `_meta` protocolVersion/clientInfo, `subscriptions/listen`, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` headers, ids as integers or snowflakes). docs/mcp-protocol-transports.md:99
 - [ ] EXT-1045 (P2) The server's era is probed once on a throwaway connection, remembered, and handshake verdicts rechecked after 7 days. packages/coding-agent/src/mcp/host/peers.ts:1020
-- [ ] EXT-1046 (P2) Protocol errors keep code/message/data; transport failures carry stage, failure, retryable flag, exit code and stderr tail. packages/coding-agent/src/mcp/errors.ts:10
+- [x] EXT-1046 (P2) Protocol errors keep code/message/data; transport failures carry stage, failure, retryable flag, exit code and stderr tail. packages/coding-agent/src/mcp/errors.ts:10
 - [ ] EXT-1047 (P3) `callMCP` is a separate 60s-timeout HTTP helper used by Exa/web search. packages/coding-agent/src/mcp/json-rpc.ts:125
 
 ### MCP sharing and lifecycle
@@ -1314,8 +1314,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 - [ ] EXT-1063 (P1) `/mcp` (subcommands add, list, remove, test, reauth, unauth, enable, disable, reconnect, reload, resources, prompts, notifications, help); `/mcp list` shows source file, status, era, pid, sharers, built-in replacements and mounts. packages/coding-agent/src/slash-commands/builtin-session.ts:874
 - [ ] EXT-1064 (P2) `/mcp add` opens a wizard, or `<name> [--scope project|user] [--url <url>] [-- <command...>]`; default write scope files are `.omp/mcp.json` or the user `mcp.json`. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:236
-- [ ] EXT-1065 (P2) `/mcp test` connects live bypassing cache; failures give tips (e.g. timeout); `reconnect` restarts one server, `reload` rediscovers all. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:1116
-- [ ] EXT-1066 (P2) ACP/RPC sessions have a text version of `/mcp`. packages/coding-agent/src/slash-commands/builtin-session.ts:894
+- [x] EXT-1065 (P2) `/mcp test` connects live bypassing cache; failures give tips (e.g. timeout); `reconnect` restarts one server, `reload` rediscovers all. packages/coding-agent/src/modes/controllers/mcp-command-controller.ts:1116
+- [x] EXT-1066 (P2) ACP/RPC sessions have a text version of `/mcp`. packages/coding-agent/src/slash-commands/builtin-session.ts:894
 
 ## Gaps
 
