@@ -22,6 +22,7 @@ Settled by the orchestrator so that no worker has to guess. Reopen one only with
 | D16 | Concurrency inside a turn | Never `fork` a block that calls services inside a turn; use `omp.core.beside`. |
 | D17 | HTML export viewer | The exported page loads the viewer script from the same hosted address as upstream; the port ships no copy of its own. |
 | D18 | Token counts | A slice of its own (`packages/util/tokens*`) ports upstream's tokenizers. Until it is there everybody calls one function, `omp.core.token_estimate`, which counts bytes / 4 as upstream does for an unknown encoding; nobody writes a second estimate. |
+| D19 | Posing as Claude Code | Not ported: only what claims that a request comes from Anthropic's own client. That is the sentence "You are Claude Code…", the billing block with its computed `cch`, the `claude-code-…` beta and the headers that go with it, and `_` before tool names as part of it. Everything else of the wire is ported or an open row: Claude logins, API keys, custom `anthropic-messages` hosts. In plain words: with a Claude subscription the port signs in as omp. Whether Anthropic accepts that is untested; it may refuse such requests or bill them differently from Claude Code's. API keys are not affected. The `_` that the umans gateway needs (`escapeBuiltinToolNames`) is ported. |
 
 ## Packages
 
