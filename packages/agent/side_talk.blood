@@ -1,0 +1,125 @@
+/// A question beside the conversation (`/btw`): it sees everything the model has seen so far and may look things up, and nothing of it
+/// enters the conversation. It can run beside a turn.
+///
+///     let r = answer_aside(AsideAsk { question, earlier, key }, link.begun(), options)
+///
+/// What it says arrives as `MessageUpdate` events at the `omp.core.Front` it is given, which also stops it.
+namespace omp.agent
+
+/// What may run here. Not everything that only reads belongs to it: `todo` changes the session without asking.
+const ASIDE_TOOLS: Vec<str> = ["read", "grep", "glob", "find", "ast_grep", "lsp", "web_search"]
+
+pub struct AsideAsk {
+    pub question: str
+    pub images: Vec<omp.core.Block> = []
+    /// What was asked and answered here before, from [[aside_question]] and [[answer_aside]].
+    pub earlier: Vec<omp.core.Message> = []
+    /// Names the topic.
+    pub key: str
+    /// The answer may draft a message for the conversation between `<inject>` and `</inject>`.
+    pub drafts: bool = false
+    /// It was sent into a running turn: the answer decides first whether the turn has to hear of it.
+    pub working: bool = false
+}
+
+pub struct AsideReply {
+    /// The words of all rounds.
+    pub text: str = ""
+    /// Calls, results and the answer: with the question before them, what a later question of the topic has to see.
+    pub messages: Vec<omp.core.Message> = []
+    /// Why there is no answer.
+    pub error: str = ""
+    pub stopped: bool = false
+}
+
+/// The question as the model reads it.
+pub fn aside_question(a: AsideAsk, at: i64) -> omp.core.Message {
+    let text = worded("system/btw-user", [("question", .Str(a.question.clone())), ("inject", .Bool(a.drafts)), ("working", .Bool(a.working)), ("ternActions", .Bool(false))])
+    let content = [omp.core.Block.text(text)].to_vec()
+    content.append_cloned(a.images)
+    omp.core.Message { role: .User, content, timestamp: at, carry: [("attribution", .Str("agent"))] }
+}
+
+/// An answer of which only the words are left.
+pub fn aside_answer(m: omp.core.Model, text: str, at: i64) -> omp.core.Message {
+    omp.core.Message { role: .Assistant, content: [omp.core.Block.text(text)], api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), stop: .Stop, timestamp: at }
+}
+
+/// Asks, and runs what the model wants to look up, for as many rounds as it takes. `sofar`: the answer of the turn that runs.
+pub fn answer_aside(a: AsideAsk, sofar: Option<omp.core.Message>, o: Options) -> AsideReply
+    needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Purse, std.sys.Clock, std.tasks.Tasks }
+{
+    let l = opened(o)
+    let specs = l.specs.clone()
+    let may = ASIDE_TOOLS.filter({ n => specs.any({ s => s.name == n }) })
+    let req = side_request(l, sofar, "")
+    let _ = try req.messages.pop()
+    if !may.is_empty() {
+        let _ = try req.messages.pop()
+        let note = "${worded("system/side-channel-read-tools", [("tools", .Str(std.text.join(may, ", ")))])}\n"
+        req.messages.push(omp.core.Message { role: .Developer, content: [omp.core.Block.text(note)], timestamp: now_ms(), carry: [("attribution", .Str("agent"))] })
+    }
+    req.messages.append_cloned(a.earlier)
+    req.messages.push(aside_question(a, now_ms()))
+    // What the tools remember of this belongs to the question, not to the conversation.
+    let desk = o.clone()
+    desk.context.session_id = "${o.context.session_id}:side:${a.key}"
+    let out = AsideReply {}
+    loop {
+        let m = listen_aside(req)
+        let more: Vec<(str, std.json.Value)> = []
+        if a.earlier.is_empty() { more.push(("conversationReadAt", std.json.Value.from_i64(m.timestamp))) }
+        more.push(("completion", json_of(reply_record(.Some(a.question.clone()), m))))
+        book_call(m, "btw", more)
+        if omp.core.Front.stopped() || m.stop == .Aborted { return AsideReply { stopped: true, ..out } }
+        if m.stop == .Error { return AsideReply { error: m.error ?? "Ephemeral turn failed", ..out } }
+        let said = m.text()
+        if !out.text.is_empty() && !said.is_empty() && !out.text.ends_with("\n\n") { out.text.push("\n\n") }
+        out.text.push(said)
+        let calls = m.calls()
+        // An answer that was cut off may have lost half of its arguments.
+        if calls.is_empty() || may.is_empty() || (m.stop != .ToolUse && m.stop != .Stop) {
+            out.messages.push(omp.core.Message { content: m.content.filter({ b => !(b is .Call { .. }) }), ..m.clone() })
+            out.text = out.text.trim().clone()
+            return out
+        }
+        let results = look_up(calls, may, specs, desk)
+        if omp.core.Front.stopped() { return AsideReply { stopped: true, ..out } }
+        req.messages.push(m.clone())
+        out.messages.push(m)
+        req.messages.append_cloned(results)
+        out.messages.append_cloned(results)
+    }
+}
+
+/// One request; its words go out as they come.
+priv fn listen_aside(req: omp.core.ModelRequest) -> omp.core.Message needs { omp.core.Llm, omp.core.Front, std.sys.Clock, std.tasks.Tasks } {
+    let sofar = std.sync.Shared.new_mutex<Partial>(Partial.new(req.model, now_ms()))
+    defer sofar.release_mutex()
+    until_stopped({ =>
+        omp.core.Llm.stream(req) { e =>
+            if omp.core.Front.stopped() { return false }
+            let _ = show(sofar, e)
+            true
+        }
+    }, .None, { => stopped_reply(sofar) }).message.clone()
+}
+
+/// The results of a round, in the order of its calls.
+priv fn look_up(calls: Vec<omp.core.ToolCall>, may: Vec<str>, specs: Vec<omp.core.ToolSpec>, o: Options) -> Vec<omp.core.Message>
+    needs { omp.core.Tools, omp.core.Front, std.sys.Clock, std.tasks.Tasks }
+{
+    std.tasks.par_map_dynamic(calls, 1) { c => look_up_one(c, may, specs, o) }
+}
+
+priv fn look_up_one(call: omp.core.ToolCall, may: Vec<str>, specs: Vec<omp.core.ToolSpec>, o: Options) -> omp.core.Message
+    needs { omp.core.Tools, omp.core.Front, std.sys.Clock, std.tasks.Tasks }
+{
+    let r = ready(call, specs, o.intent)
+    let result = if !may.contains(r.call.name) { error_result("${call.name} does not run in a side turn; only ${std.text.join(may, ", ")} do.") }
+        else if r.fault is .Some(why) { error_result(why) }
+        else if omp.core.Tools.risk(r.call, o.context).tier != .Read { error_result("This ${call.name} call does more than read; a side turn cannot run it.") }
+        else { perform(r, o) }
+    let seen = if o.model.images { result } else { omp.core.ToolResult { content: result.content.filter({ b => !(b is .Image { .. }) }), ..result.clone() } }
+    seen.to_message(call, now_ms())
+}

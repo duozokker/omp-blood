@@ -23,6 +23,7 @@ Settled by the orchestrator so that no worker has to guess. Reopen one only with
 | D17 | HTML export viewer | The exported page loads the viewer script from the same hosted address as upstream; the port ships no copy of its own. |
 | D18 | Token counts | `omp.util.tokens` counts with the model's own tokenizer. `omp.agent.text_tokens(model, text)` and `message_tokens(m, model)` say how large something is in a request; they need `omp.util.tokens.TokenCount`, which `app/` provides once (`Embedded`, with `omp.agent.Remembered` over it, so that a long text is counted once). Tests provide `omp.agent.Estimated`, four bytes a token, as upstream's tests do. `omp.core.token_estimate` is for nothing else. |
 | D19 | Posing as Claude Code | Not ported: only what claims that a request comes from Anthropic's own client. That is the sentence "You are Claude Code…", the billing block with its computed `cch`, the `claude-code-…` beta and the headers that go with it, and `_` before tool names as part of it. Everything else of the wire is ported or an open row: Claude logins, API keys, custom `anthropic-messages` hosts. In plain words: with a Claude subscription the port signs in as omp. Whether Anthropic accepts that is untested; it may refuse such requests or bill them differently from Claude Code's. API keys are not affected. The `_` that the umans gateway needs (`escapeBuiltinToolNames`) is ported. |
+| D20 | GitHub Copilot, other names after a refusal | Not ported: upstream tries a request again under the name of another GitHub client when an organization refuses the first one, and remembers which name got through. In the port a refusal stays a refusal, and the person is told to ask the administrator. `COPILOT_INTEGRATION_ID` still sets the name by hand. Address of the plan, `X-Initiator`, pictures, premium requests and credits are ported. |
 
 ## Packages
 
@@ -82,3 +83,9 @@ Where the two differ, the pinned source is the spec, and the recording's differe
 
 Upstream draws a remembered composer (`cache/composer.db`) to bridge the 3.3 to 3.5 s until it has loaded. The port's real composer stands after 0.13 s
 (both measured in a pty inside `box`), so that cache is not built, and APP-556 and APP-557 stay open.
+
+## A trusted extension that does not load
+
+When a module given with `--trusted-extension` is missing or fails to load, upstream ends with exit code 1 and the runtime's own dump of the error:
+source lines, a stack and the version of the runtime. omp-blood ends with the same exit code and says the same reason in one line. The dump describes
+upstream's own bundle and helps nobody who wrote the extension.
