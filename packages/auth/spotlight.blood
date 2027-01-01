@@ -1,0 +1,132 @@
+/// Stencil Spotlight. The account verdict lives in agent.db, so a denied account need not
+/// send tool output again on every turn or in every child. A probe sends no user content.
+namespace omp.auth
+
+priv const VERDICT_MS: i64 = 21_600_000
+priv const PROBE_MS_AGAIN: i64 = 60_000
+
+priv fn access_key(url: str, token: str) -> str {
+    let sub = omp.core.text_or(jwt_claims(token), "sub", "")
+    let account = if sub.is_empty() { token } else { sub }
+    "spotlight_access:${omp.util.hash36("$url\n$account")}"
+}
+
+priv fn spot_error(code: str, message: str, status: u64 = 0) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("error", code)
+    o.text("message", message)
+    o.uint("status", status)
+    o.done()
+}
+
+priv fn standing(key: str, now: i64) -> std.json.Value needs { Book } {
+    let v = std.json.Value.parse(Book.cached(key, false) ?? "") ?? return .Null
+    if (omp.core.uint_at(v, "until") ?? 0) > now.to_u64() { v } else { .Null }
+}
+
+priv fn verdict(key: str, access: str, until: i64, fault: std.json.Value = .Null, again: i64 = 0) needs { Book } {
+    let o = omp.core.Obj.new()
+    o.text("access", access)
+    o.int("until", until)
+    if again > 0 { o.int("recheckAt", again) }
+    if !fault.is_null() {
+        o.text("message", omp.core.text_or(fault, "message", ""))
+        o.uint("status", omp.core.uint_at(fault, "status") ?? 0)
+        o.text("code", omp.core.text_or(fault, "error", ""))
+    }
+    Book.cache(key, o.encode(), (until + 999) / 1000)
+}
+
+pub fn spotlight_granted(url: str, token: str) -> bool needs { Book, std.sys.Clock } {
+    !token.is_empty() && omp.core.text_or(standing(access_key(url, token), now_ms().to_i64()), "access", "") == "granted"
+}
+
+priv fn checked_reply(body: std.json.Value, text: str, cost: f64, elapsed: u64, id: Option<str>) -> std.json.Value {
+    let reply = std.json.Value.parse(text) ?? return spot_error("bad_reply", "spotlight: reply is not JSON", 200)
+    let answers = omp.core.at(reply, "answers") ?? .Null
+    let n = omp.core.items_at(body, "items").len()
+    let bad: Option<str> = .None
+    omp.core.each_field(omp.core.at(body, "questions") ?? .Null) { q, _ =>
+        let scores = omp.core.at(omp.core.at(answers, q) ?? .Null, "scores") ?? .Null
+        if bad.is_none() && (!scores.is_array() || scores.len() != n || omp.core.items_at(omp.core.at(answers, q) ?? .Null, "scores").any({ s => s.as_f64() is .None })) { bad = .Some(q.clone()) }
+    }
+    if bad is .Some(q) { return spot_error("bad_reply", "spotlight: question $q did not score all $n items", 200) }
+    let out = omp.core.Obj.new()
+    out.put("answers", answers.clone())
+    out.put("usage", omp.core.at(reply, "usage") ?? .Null)
+    out.float("costUsd", cost)
+    out.uint("ms", elapsed)
+    out.text_opt("requestId", id)
+    out.done()
+}
+
+/// GET with no body asks only for an access verdict. A POST carries a single set of comparable items.
+pub fn spotlight_request(url: str, token: str, session: str, body: std.json.Value, timeout: u64) -> std.json.Value
+    needs { Book, http.Client, std.sys.Clock }
+{
+    if token.is_empty() { return spot_error("no_credential", "a stencil.so account is required: run omp and use /login → Stencil, sign in to Stencil in Tern, or set STENCIL_API_KEY") }
+    let key = access_key(url, token)
+    let busy = "spotlight_busy:${omp.util.hash36(url)}"
+    let now = now_ms().to_i64()
+    let saved = standing(key, now)
+    let access = omp.core.text_or(saved, "access", "")
+    let due = (omp.core.uint_at(saved, "recheckAt") ?? 0) > 0 && (omp.core.uint_at(saved, "recheckAt") ?? 0) <= now.to_u64()
+    let probe = body.is_null() || due
+    if probe && !due && !access.is_empty() { return saved }
+    if !probe {
+        for v in [saved.clone(), standing(busy, now)] {
+            if omp.core.text_or(v, "access", "") == "denied" {
+                return spot_error(omp.core.text_or(v, "code", "denied"), omp.core.text_or(v, "message", ""), omp.core.uint_at(v, "status") ?? 0)
+            }
+        }
+    }
+    let wait = if probe { 5000 } else { timeout }
+    let req = http.ClientRequest.new(if probe { .Get } else { .Post }, url).with_timeout(http.ClientTimeout { total_ms: wait, headers_ms: wait, idle_ms: wait })
+    let headers: Vec<(str, str)> = [bearer(token), ("User-Agent", "omp/${omp.core.VERSION}"), ("X-Stencil-Client", "omp/${omp.core.VERSION} (linux-x64)")]
+    if !session.is_empty() { headers.push(("X-Session-ID", session.clone())) }
+    if !probe {
+        let bytes = std.bytes.of_str(body.encode())
+        if bytes.len() > SPOTLIGHT_MAX { return spot_error("payload_too_large", "spotlight: JSON exceeds the 32 MiB limit", 413) }
+        headers.push(("Content-Type", "application/json"))
+        if bytes.len() >= 16384 {
+            let compressed = std.compress.zstd.compress(bytes.view_of())
+            if compressed.len() < bytes.len() {
+                headers.push(("Content-Encoding", "zstd"))
+                bytes = move compressed
+            }
+        }
+        req = req.with_bytes_body(move bytes)
+    }
+    for (name, value) in headers { req = req.with_header(name, value) ?? return spot_error("transport", "spotlight: invalid HTTP header") }
+    if probe {
+        if due { verdict(key, "denied", (omp.core.uint_at(saved, "until") ?? 0).to_i64(), spot_error(omp.core.text_or(saved, "code", ""), omp.core.text_or(saved, "message", ""), 402), now + PROBE_MS_AGAIN) }
+        else { verdict(key, "unknown", now + PROBE_MS_AGAIN) }
+    }
+    let r = match move (try http.Client.execute(req)) {
+        .Ok(response) => response,
+        .Err(.Request { kind: .Timeout { .. }, .. }) => return spot_error("timeout", "spotlight: no answer within $wait ms"),
+        .Err(e) => return spot_error("transport", "spotlight: $e"),
+    }
+    let text = std.text.from_utf8_lossy(r.bytes())
+    let status = r.status.to_u64()
+    let end = now_ms().to_i64()
+    if (probe && status == 204) || (!probe && status == 200) {
+        let reply: std.json.Value = if probe { .Null } else { checked_reply(body, text, real(.Str(r.header("stencil-cost-usd") ?? "")) ?? 0.0, end.to_u64().saturating_sub(now.to_u64()), r.header("x-request-id")) }
+        if omp.core.at(reply, "error") is .Some(_) { return reply }
+        verdict(key, "granted", jwt_expiry(token, 0) ?? end + VERDICT_MS)
+        if probe { return if body.is_null() { standing(key, end) } else { spot_error(omp.core.text_or(saved, "code", "denied"), omp.core.text_or(saved, "message", ""), 402) } }
+        return reply
+    }
+    let error = std.json.Value.parse(text) ?? .Null
+    let code = omp.core.text_or(error, "error", "http_$status")
+    let detail = omp.core.text_or(error, "message", omp.core.clip(text, 300))
+    let fault = spot_error(code, "spotlight HTTP $status: $detail", status)
+    if status == 402 || (status == 403 && (code == "waitlisted" || code == "forbidden")) {
+        verdict(key, "denied", end + VERDICT_MS, fault, if status == 402 { end + PROBE_MS_AGAIN } else { 0 })
+    } else if status == 429 || status == 503 {
+        let delay = std.num.min(VERDICT_MS, retry_after_ms(r.header("retry-after") ?? "", end) ?? PROBE_MS_AGAIN)
+        if probe { if !due { verdict(key, "unknown", end + std.num.max(delay, PROBE_MS_AGAIN)) } }
+        else { verdict(busy, "denied", end + delay, fault) }
+    }
+    fault
+}
