@@ -212,7 +212,7 @@ Copy verbatim. Sizes in bytes.
 
 - [x] FILE-067 (P1) A bare read of a code file of at least `read.summarize.minTotalLines` (100) lines returns declarations with bodies elided when `read.summarize.enabled` (true) and the parser supports the language. packages/coding-agent/src/tools/read-summary.ts:42
 - [x] FILE-068 (P1) The summary ends with "[…480ln elided; re-read needed ranges with <path>:20-95]", or ", e.g. <path>:20-95,120-180" when more than two ranges are elided. packages/coding-agent/src/tools/read-format.ts:330
-- [ ] FILE-069 (P2) Bodies shorter than `minBodyLines` (4) and comments shorter than `minCommentLines` (6) stay; spans unfold breadth-first until `unfoldUntil` (50) visible lines, never above `unfoldLimit` (100). packages/coding-agent/src/tools/settings.ts:353
+- [x] FILE-069 (P2) Bodies shorter than `minBodyLines` (4) and comments shorter than `minCommentLines` (6) stay; spans unfold breadth-first until `unfoldUntil` (50) visible lines, never above `unfoldLimit` (100). packages/coding-agent/src/tools/settings.ts:353
 - [ ] FILE-070 (P2) Markdown and `.txt` are summarized only with `read.summarize.prose` (default false). packages/coding-agent/src/tools/read.ts:3433
 - [ ] FILE-071 (P2) No summary above 2 MiB or 20,000 lines; the result of the last 48 parses is reused by path and content hash. packages/coding-agent/src/tools/read-summary.ts:23
 - [x] FILE-072 (P2) A parse failure silently gives the plain read. packages/coding-agent/src/tools/read-summary.ts:78
@@ -723,7 +723,7 @@ Copy verbatim. Sizes in bytes.
 
 - [x] FILE-449 (P1) Syntax-aware features know 57 languages by file extension, name or alias; without a grammar the plain behaviour is used. crates/ast/src/language/mod.rs:331, crates/ast/src/language/mod.rs:723
 - [ ] FILE-450 (P2) Common grammars are built in; the others are downloaded once as WebAssembly from a fixed release and checked; if one is missing the tool names the language. crates/ast/src/language/mod.rs:508, crates/ast/src/language/wasm_grammars.rs:1, packages/coding-agent/src/tools/ast-grep.ts:254
-- [ ] FILE-451 (P2) The structural summary folds bodies of 4 lines or more and comments of 6 or more, then unfolds level by level towards a target number of visible lines with a hard ceiling of twice that. crates/ast/src/summary.rs:22, crates/ast/src/summary.rs:107
+- [x] FILE-451 (P2) The structural summary folds bodies of 4 lines or more and comments of 6 or more, then unfolds level by level towards a target number of visible lines with a hard ceiling of twice that. crates/ast/src/summary.rs:22, crates/ast/src/summary.rs:107
 - [ ] FILE-452 (P2) A block starts at its opening line; a Rust attribute or doc comment and a first decorator include the item below; a closing line resolves to nothing. crates/ast/src/block.rs:1
 - [ ] FILE-453 (P2) Parsed trees are kept for 12 files and 64 MiB at most, so repeated reads and edits of a large file stay fast. crates/ast/src/parse_cache.rs:1
 
