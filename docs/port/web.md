@@ -490,8 +490,8 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-392 (P2) `pr://<n>/diff` lists files, `/diff/<i>` one file (1-indexed), `/diff/all` everything; >3000 files refused; "Diff revision changed while fetching; try again.". packages/coding-agent/src/tools/gh-pr-diff.ts:6
 - [x] WEB-393 (P2) SQLite view cache keyed by auth identity, repo, kind, number, comments; `github.cache.enabled` true, `softTtlSec` 300 (15 s for open items), `hardTtlSec` 604800; refresh failure serves "WARNING: showing cached content from …; live refresh failed", else "Cached: …"; DB failures mean no cache. packages/coding-agent/src/tools/github-cache.ts:1
 - [x] WEB-394 (P2) `gh`/`glab` issue/PR mutations in a bash command invalidate the rows before running; a successful `git push` drops that repo's PR rows. packages/coding-agent/src/tools/gh-cache-invalidation.ts:1
-- [x] WEB-395 (P3) `?at=<generation>` reads a pinned diff snapshot (used by `/review`); expired or other-account → "… is not available: the pinned snapshot expired, …". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:275
-- [x] WEB-396 (P3) Listed and viewed items feed an index used for `#123` autocomplete (200 newest per repo). packages/coding-agent/src/tools/github-cache.ts:322
+- [ ] WEB-395 (P3) `?at=<generation>` reads a pinned diff snapshot (used by `/review`); expired or other-account → "… is not available: the pinned snapshot expired, …". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:275 — built and tested in web, nothing calls it yet.
+- [ ] WEB-396 (P3) Listed and viewed items feed an index used for `#123` autocomplete (200 newest per repo). packages/coding-agent/src/tools/github-cache.ts:322 — built and tested in web, nothing calls it yet.
 
 ### gitlab
 

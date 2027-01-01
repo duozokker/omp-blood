@@ -162,7 +162,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-101 (P1) Inline mode draws on the main screen: finished history rows are written once into the terminal's own scrollback (by monotonically increasing batch id), and only the live viewport below is repainted. packages/tui/src/driver/output/writer.ts:809
 - [x] TUI-102 (P1) Only changed rows are rewritten, reached with relative cursor moves and line feeds past the bottom; rows left over below a shorter frame are erased. packages/tui/src/driver/output/writer.ts:993
-- [ ] TUI-103 (P1) When history pushes content up or many rows move (≥3 changed, ≥2 of them moved), the writer scrolls with insert/delete-line instead of rewriting. packages/tui/src/driver/output/writer.ts:908
+- [x] TUI-103 (P1) When history pushes content up or many rows move (≥3 changed, ≥2 of them moved), the writer scrolls with insert/delete-line instead of rewriting. packages/tui/src/driver/output/writer.ts:908
 - [x] TUI-104 (P1) Each update is wrapped in synchronized output (`CSI ?2026h/l`) when supported; otherwise the cursor is hidden while drawing; autowrap is off around row drawing; nothing is written when nothing changed. packages/tui/src/driver/output/writer.ts:1613
 - [x] TUI-105 (P1) The viewport is clipped to the screen height from the top; the hardware cursor follows the frame's cursor row/column, clamped to the width, and is hidden when the frame has none. packages/tui/src/driver/output/writer.ts:784
 - [x] TUI-106 (P1) On start the frame begins at the current cursor row (after a newline if the column is not 0), so the shell's output above is kept. packages/tui/src/driver/output/writer.ts:414
@@ -175,7 +175,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-111 (P1) Resize events are coalesced for 100 ms; during the drag the live viewport is shown on the alternate screen (skipped for in-place terminals and tmux with rebuild+sync), so scrollback is not filled with fragments. packages/tui/src/driver/output/writer.ts:534
 - [x] TUI-112 (P1) After settling with mode `rebuild`, a width change (or a height shrink in a multiplexer) clears scrollback and replays the transcript at the new width; `append` replays without clearing on width change; `preserve` only repaints the viewport. packages/tui/src/driver/output/writer.ts:1486
-- [ ] TUI-113 (P1) Fullscreen overlays paint on the alternate screen with absolute positioning, only changed rows, using a scroll region when a block moved; leaving restores the inline view unchanged. packages/tui/src/driver/output/writer.ts:1337
+- [x] TUI-113 (P1) Fullscreen overlays paint on the alternate screen with absolute positioning, only changed rows, using a scroll region when a block moved; leaving restores the inline view unchanged. packages/tui/src/driver/output/writer.ts:1337
 - [ ] TUI-114 (P2) Otherwise the viewport is re-anchored from a cursor position report accounting for reflowed line heights; without a reply it assumes the bottom and rewrites unknown rows. packages/tui/src/driver/output/writer.ts:1537
 - [ ] TUI-115 (P2) Rows pushed into scrollback by a height shrink are not written a second time. packages/tui/src/driver/output/writer.ts:599
 - [ ] TUI-116 (P3) Warp's one-row echo resize after switching screens is ignored (repaint only). packages/tui/src/driver/output/writer.ts:543
@@ -183,7 +183,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 ### Output writer: row normalising
 
 - [x] TUI-117 (P1) Every row is normalised: tabs expanded, CR/LF removed, cut to the width without ellipsis, SGR reset appended when styles are open and an open OSC 8 link closed; trailing blank cells are erased with `CSI K` unless a background, underline, reverse, strike, overline or link makes them visible. packages/tui/src/driver/output/ansi.ts:44
-- [ ] TUI-118 (P2) On terminals without synchronized output moved rows are shifted with delete/insert line along the longest common subsequence, so no intermediate screen shows a row twice. packages/tui/src/driver/output/shift.ts:20
+- [x] TUI-118 (P2) On terminals without synchronized output moved rows are shifted with delete/insert line along the longest common subsequence, so no intermediate screen shows a row twice. packages/tui/src/driver/output/shift.ts:20
 - [ ] TUI-119 (P3) Kitty text sizing (OSC 66) rows cover cells of the rows below; those cells are skipped, not erased. packages/tui/src/driver/output/ansi.ts:216
 
 ### Terminal images
@@ -296,10 +296,10 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Composer: modes, chips, ghosts
 
-- [x] TUI-201 (P1) A draft starting `!`/`!!` is bash mode, `$`/`$$` Python, `?` a /btw question: sigil and border take the mode colour (dimmed for the excluded doubles) and a title says `Runs in your shell` / `Runs in Python` / `Asks a /btw side question` (`· not sent to the model`). packages/coding-agent/src/ui/composer/composer.tsx:420
+- [ ] TUI-201 (P1) A draft starting `!`/`!!` is bash mode, `$`/`$$` Python, `?` a /btw question: sigil and border take the mode colour (dimmed for the excluded doubles) and a title says `Runs in your shell` / `Runs in Python` / `Asks a /btw side question` (`· not sent to the model`). packages/coding-agent/src/ui/composer/composer.tsx:420 — built and tested in tui, nothing calls it yet.
 - [x] TUI-202 (P1) A paste over 10 lines or 1000 characters collapses into a text chip `📄 #N` showing `+N lines` or `N chars`; it expands to the full text on submit. packages/coding-agent/src/ui/composer/attachments.ts:35
 - [x] TUI-203 (P1) Chips (paste, image, video, audio, file, skill, mention, secret) are atomic: the caret never rests inside, one delete removes the whole, copy/cut/yank keep them, numbering is compacted after removal. packages/coding-agent/src/ui/composer/atom-doc.ts:100
-- [x] TUI-204 (P1) Above the composer one card per attachment is shown (hidden when none): title token, preview lines or picture with pixel size, `Loading…` with progress; a failed load removes the chip; a submit waits for loads. packages/coding-agent/src/ui/composer/chips.tsx:30
+- [ ] TUI-204 (P1) Above the composer one card per attachment is shown (hidden when none): title token, preview lines or picture with pixel size, `Loading…` with progress; a failed load removes the chip; a submit waits for loads. packages/coding-agent/src/ui/composer/chips.tsx:30 — built and tested in tui, nothing calls it yet.
 - [x] TUI-205 (P1) The dim ghost at the line end is, in order: selected completion hint, shown prediction, ` Tab N more`, the command's argument hint, the word completion. packages/coding-agent/src/ui/composer/composer.tsx:1665
 - [ ] TUI-206 (P2) Images restored from history are re-linked so their chips open the file again. packages/coding-agent/src/ui/composer/composer.tsx:1889
 - [x] TUI-207 (P2) Magic keywords in prose (not in code) glow with a moving 14-stop HSL gradient, 1800 ms per sweep, still under reduced motion; `magicKeywords.enabled` and per-word settings gate them. packages/coding-agent/src/ui/composer/magic-keywords.ts:40
@@ -441,7 +441,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-307 (P2) Settings option menus show 10 rows (multi-select 12; Space/Enter toggle, ←/→ and 1–9 reorder ordered lists), `No matches` while filtering. packages/tui/src/term/widgets/prefs.ts:1
 - [x] TUI-308 (P2) Tabs step with ←/→/Tab/Shift+Tab (wrap, skip muted); button groups move focus likewise and run with Enter/Space. packages/tui/src/term/widgets/tabs.ts:1
 - [x] TUI-309 (P2) Lists mark the selected item with a pointer, show `… N more` past `max`; single-line inputs scroll horizontally around the caret and turn pasted newlines into spaces. packages/tui/src/term/painters/list.ts:1
-- [x] TUI-310 (P2) Toasts are one-row notices with `[ Undo ]`-style action; their lifetime belongs to the program. packages/tui/src/term/painters/toast.ts:1
+- [ ] TUI-310 (P2) Toasts are one-row notices with `[ Undo ]`-style action; their lifetime belongs to the program. packages/tui/src/term/painters/toast.ts:1 — built and tested in tui, nothing calls it yet.
 - [x] TUI-311 (P2) Durations read `850ms`, `4.2s`, `1m 5s`, `2h 3m` or clock `0:04`, `2:03:00`; rates one decimal (none from 100). packages/tui/src/term/painters/elapsed.ts:1
 - [ ] TUI-312 (P3) Native Tern surfaces (TSP protocol): a terminal answering `hello` renders the same node tree natively; others use this renderer; an optimistic start that is not confirmed falls back. packages/tui/src/host.ts:1
 - [ ] TUI-313 (P3) A loop watchdog logs `ui.loop-blocked` on event-loop stalls so typed bursts are not mistaken for pastes. packages/tui/src/host.ts:1
@@ -450,15 +450,15 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-314 (P1) `card` is a rounded box with head in the top edge and border in the status colour; collapsed with a preview keeps N rows then `… N more lines`; the generic `tool` has a head line (status, title, target, meta, badges, exit code) over its body. packages/tui/src/term/painters/card.ts:22
 - [x] TUI-315 (P1) `section`s show `▸`/`▾` and run time, children indented two cells; a collapsed one shows its head only. packages/tui/src/term/painters/section.ts:1
-- [x] TUI-316 (P1) `code`: highlighted source with optional line numbers (dim `…` where numbers jump, marked lines `*`), wrap under the gutter or cut. packages/tui/src/term/painters/code.ts:1
+- [ ] TUI-316 (P1) `code`: highlighted source with optional line numbers (dim `…` where numbers jump, marked lines `*`), wrap under the gutter or cut. packages/tui/src/term/painters/code.ts:1 — built and tested in tui, nothing calls it yet.
 - [x] TUI-317 (P1) `diff`: gutter rows `-12│old` `+13│new`, context muted and highlighted, `…` between hunks, wrapping under the gutter; accepts unified or compact text. packages/tui/src/term/painters/diff.ts:1
 - [x] TUI-318 (P1) `editor`/`input` paint: word wrap with grapheme fallback, block/underline/bar caret, inverse selection, dim ghost text, right-aligned placeholder, windowed by maxLines. packages/tui/src/term/painters/editor.ts:1
 - [x] TUI-319 (P1) `image` draws through kitty/iTerm2/SIXEL at natural size, only shrinking; otherwise the muted `alt` text in the same rows. packages/tui/src/term/painters/image.ts:1
-- [x] TUI-320 (P2) `table`: header, rule, rows; lowest-priority columns hide first, then widest shrink (gap 2, min 3). packages/tui/src/term/painters/table.ts:13
+- [ ] TUI-320 (P2) `table`: header, rule, rows; lowest-priority columns hide first, then widest shrink (gap 2, min 3). packages/tui/src/term/painters/table.ts:13 — built and tested in tui, nothing calls it yet.
 - [x] TUI-321 (P2) `tree` uses `├─ └─ │` with `▾`/`▸` fold marks; `checklist` draws phased todos (`I. Name 1/3`, `☑` struck done, `☐` accent/error/warning/dim) in full, hud (`☑ 4/13`) and reminder forms. packages/tui/src/term/painters/checklist.ts:1
-- [x] TUI-322 (P2) `kv` grid (key column at most 40%) or inline ` · `; `json` tree with inline containers up to 60 chars, previews to 100, `{…}` nesting, coloured by type, 10-item list windows. packages/tui/src/term/painters/json.ts:31
+- [ ] TUI-322 (P2) `kv` grid (key column at most 40%) or inline ` · `; `json` tree with inline containers up to 60 chars, previews to 100, `{…}` nesting, coloured by type, 10-item list windows. packages/tui/src/term/painters/json.ts:31 — built and tested in tui, nothing calls it yet.
 - [x] TUI-323 (P2) `progress` bar `████░░░░ 42% label` (track ≤24, indeterminate slider), `meter` bar/ring `○◔◑◕●`/`▰▱` with threshold colours. packages/tui/src/term/painters/progress.ts:12
-- [x] TUI-324 (P2) `chart`: sparklines `▁…█` (bucket means), bar charts 3/5/8 rows with mark lines, heatmaps `░▒▓█`, scatter shows only summary. packages/tui/src/term/painters/chart.ts:1
+- [ ] TUI-324 (P2) `chart`: sparklines `▁…█` (bucket means), bar charts 3/5/8 rows with mark lines, heatmaps `░▒▓█`, scatter shows only summary. packages/tui/src/term/painters/chart.ts:1 — built and tested in tui, nothing calls it yet.
 - [x] TUI-325 (P2) `agent` rows: status spinner, name, `⟦type⟧`, badges, task, current tool or `3 req · 9.0s`, retry warning, indented children. packages/tui/src/term/painters/agent.ts:1
 - [ ] TUI-326 (P2) `button` draws `[label]` by variant (primary, danger, quiet, pressed, disabled); `badge`, `icon`, `kbd`, `web` (`▣ title`) and `doc` (Markdown with listed comments) are single-purpose. packages/tui/src/term/painters/button.ts:1
 
@@ -466,7 +466,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-327 (P2) Form field frame: bold label, muted description, details, preview, control, error, summary, hint, footer with gap rows. packages/coding-agent/src/ui/forms/field.tsx:30
 - [x] TUI-328 (P2) Text field: secrets show bullets, `A value is required.` on empty submit when rejected, errors cut to 100 cells on one line. packages/coding-agent/src/ui/forms/models.ts:14
-- [x] TUI-329 (P2) Select field: `Search: q` or `Type to search` line, fuzzy filter over label and description, `No matching items`/`No items`, confirm hint `Select`; with only a label it is a plain picker. packages/coding-agent/src/ui/forms/field.tsx:150
+- [ ] TUI-329 (P2) Select field: `Search: q` or `Type to search` line, fuzzy filter over label and description, `No matching items`/`No items`, confirm hint `Select`; with only a label it is a plain picker. packages/coding-agent/src/ui/forms/field.tsx:150 — built and tested in tui, nothing calls it yet.
 - [x] TUI-330 (P2) A form walks focus across several fields and submits them together. packages/coding-agent/src/ui/forms/models.ts:180
 - [ ] TUI-331 (P2) HTML ask form (`ask` with a form): one question at a time inside its fieldset group, others folded to answers, title `Ask · N of M answered`, `Other: ` free text, notes, `Submit` always sends what was entered (rule breaks are warnings), `Cancel`; wheel moves 3 rows. packages/coding-agent/src/ui/forms/html-form/model.ts:1
 - [ ] TUI-332 (P2) Ask forms have an idle countdown (when a timeout is set) reset by any key or click; expiry sends what is filled. packages/coding-agent/src/ui/forms/html-form/countdown.ts:19

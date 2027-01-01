@@ -15,8 +15,51 @@ const running = new Map();
 
 // ── What is registered, for omp ──────────────────────────────────────────────
 
+/** Whether omp's own type library made `parameters` (`pi.arktype`, `pi.typebox`, `pi.zod`). */
+const isOwnType = parameters => typeof parameters === "function" && typeof parameters.toJsonSchema === "function" && typeof parameters.assert === "function";
+
+const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const isAnything = schema => schema === true || (isRecord(schema) && Object.keys(schema).length === 0);
+
+/** Every schema right below `node`; what stands in `default`, `enum` and the like is data. */
+function* partsOf(node) {
+	for (const key of ["additionalProperties", "unevaluatedProperties", "unevaluatedItems", "items", "contains", "propertyNames", "if", "then", "else", "not"]) if (Object.hasOwn(node, key)) yield* [node[key]].flat();
+	for (const key of ["properties", "patternProperties", "$defs", "definitions"]) if (isRecord(node[key])) yield* Object.values(node[key]);
+	for (const key of ["anyOf", "oneOf", "allOf", "prefixItems"]) if (Array.isArray(node[key])) yield* node[key];
+}
+
+/** Takes the branch out of a union that `undefined` left behind: it would let any value pass. */
+function withoutUndefined(node) {
+	if (!isRecord(node)) return;
+	for (const key of ["anyOf", "oneOf"]) {
+		if (!Array.isArray(node[key])) continue;
+		const real = node[key].filter(branch => !isAnything(branch));
+		if (real.length === node[key].length || real.length === 0) continue;
+		if (real.length > 1 || !isRecord(real[0])) node[key] = real;
+		else {
+			delete node[key];
+			for (const name in real[0]) if (!(name in node)) node[name] = real[0][name];
+		}
+	}
+	for (const part of partsOf(node)) withoutUndefined(part);
+}
+
+/** An object that names its properties takes no others, unless it says so. */
+function close(node) {
+	if (!isRecord(node)) return;
+	if ([node.type].flat().includes("object") && node.properties !== undefined && !("additionalProperties" in node) && !("patternProperties" in node)) node.additionalProperties = false;
+	for (const part of partsOf(node)) close(part);
+}
+
 /** The JSON Schema of whatever builder made `parameters`. */
 function jsonSchema(parameters) {
+	if (isOwnType(parameters)) {
+		const schema = structuredClone(parameters.toJsonSchema({ target: "draft-2020-12", fallback: ctx => ctx.base }));
+		delete schema.$schema;
+		withoutUndefined(schema);
+		close(schema);
+		return schema;
+	}
 	const make = parameters?.toJsonSchema ?? parameters?.toJSONSchema;
 	if (typeof make === "function") return make.call(parameters);
 	if (typeof parameters === "function") throw new Error("parameters have no JSON Schema");
@@ -36,6 +79,7 @@ function describeTool(tool, origin) {
 		label: tool.label,
 		description: tool.description,
 		parameters,
+		judged: isOwnType(tool.parameters),
 		strict: tool.strict,
 		hidden: tool.hidden,
 		defaultInactive: tool.defaultInactive,
@@ -52,6 +96,15 @@ function describeTool(tool, origin) {
 const startsLate = extension =>
 	["providers", "shortcuts", "composerShapes", "messageRenderers"].every(name => extension[name].size === 0) &&
 	["writeFallbacks", "deleteFallbacks", "textRenderers", "thinkingRenderers", "linkSchemes"].every(name => extension[name].length === 0);
+
+function composerSide(shape) {
+	try {
+		const side = shape.sideWidth(shape.paddingX ?? 0);
+		if (Number.isSafeInteger(side) && side >= 0) return side;
+	} catch {
+		// A broken layout must not prevent registration of other extensions.
+	}
+}
 
 function describe() {
 	const of = (name, make) => extensions.flatMap(extension => [...extension[name]].map(([key, value]) => make(key, value, extension)));
@@ -83,6 +136,7 @@ function describe() {
 		composerShapes: of("composerShapes", (id, shape) => ({
 			id,
 			label: shape.label,
+			sideWidth: composerSide(shape),
 			...Object.fromEntries(["description", "statusAttachment", "bottomBar", "bottomBarGap", "filled", "sideBorders", "gutter", "paddingX"].map(key => [key, shape[key]])),
 		})),
 		fallsBack: { write: extensions.some(extension => extension.writeFallbacks.length > 0), delete: extensions.some(extension => extension.deleteFallbacks.length > 0) },
@@ -109,7 +163,14 @@ function findTool(name) {
 	return { tool: custom.tool, isCustom: true };
 }
 
-/** The arguments as the schema's own parser hands them over, defaults and transformations applied. */
+/** What the type library finds wrong with the arguments, each with its place; nothing for a schema of another kind. */
+function judge({ name, params }) {
+	const { tool } = findTool(name);
+	const result = isOwnType(tool.parameters) ? tool.parameters(params) : undefined;
+	return { faults: result instanceof OmpErrors ? result.map(({ path, message }) => ({ place: path.length === 0 ? "root" : path.map(String).join("/"), message })) : [] };
+}
+
+/** The arguments as the schema's own parser hands them over, defaults and transformations applied. Fields at the top that it drops stay. */
 function parsed(parameters, params) {
 	if (typeof parameters?.safeParse === "function") {
 		const result = parameters.safeParse(params);
@@ -117,17 +178,20 @@ function parsed(parameters, params) {
 	}
 	if (typeof parameters !== "function") return params;
 	const result = parameters(structuredClone(params));
-	return result instanceof OmpErrors ? params : result;
+	if (result instanceof OmpErrors) return params;
+	return isRecord(params) && isRecord(result) ? { ...params, ...result } : result;
 }
 
-async function callTool({ name, callId, params }, { signal, id }) {
+async function callTool({ name, callId, params, session }, { signal, id }) {
 	const { tool, isCustom } = findTool(name);
 	const context = [];
 	const ctx = api.createContext({ signal, context, nativeTool: !isCustom && isNative(name) ? name : undefined });
 	const input = parsed(tool.parameters, params);
 	const update = partial => tell("update", { id, partial });
-	const result = isCustom ? await tool.execute(callId, input, update, ctx, signal) : await tool.execute(callId, input, signal, update, ctx);
-	return { result: result ?? { content: [] }, context };
+	const { result, pending } = isCustom
+		? await api.runStaged(session, () => tool.execute(callId, input, update, ctx, signal))
+		: { result: await tool.execute(callId, input, signal, update, ctx) };
+	return { result: result ?? { content: [] }, context, pending };
 }
 
 /** An approval that depends on the arguments, and the lines a prompt shows. */
@@ -250,7 +314,7 @@ async function present({ block, width }) {
 }
 
 /** The chrome of an extension's composer shape around the rows omp wrote. `colors` are the escapes omp draws with. */
-async function composerChrome({ shape: id, rows, width, paddingX, colors = {}, status, imeSafe }) {
+async function composerChrome({ shape: id, rows, cursorRow = 0, width, paddingX, colors = {}, status, imeSafe }) {
 	const shape = last("composerShapes", id)?.composerShapes.get(id);
 	if (!shape) throw new Error(`Unknown composer shape "${id}"`);
 	const draw = await api.loadDrawing();
@@ -266,7 +330,7 @@ async function composerChrome({ shape: id, rows, width, paddingX, colors = {}, s
 		const gutter = shape.gutter ? (first ? shape.gutter : " ".repeat(draw.widthOf(shape.gutter))) : "";
 		const made = shape.row({ ...chrome, text, pad, gutter, first, last: isLast, overflow, imeSafeCursorTail: isLast && shape.sideBorders && imeSafe ? true : undefined });
 		const lines = Array.isArray(made) ? made : made.rows;
-		if (first) textRow = out.length + (Array.isArray(made) ? 0 : made.textRow);
+		if (index === cursorRow) textRow = out.length + (Array.isArray(made) ? 0 : made.textRow);
 		out.push(...lines);
 	});
 	const bottom = shape.bottom?.(chrome);
@@ -306,12 +370,14 @@ const JOBS = {
 	reload: async request => ({ ...(await reload(request)), registry: describe() }),
 	unload,
 	approve,
+	judge,
 	complete,
 	render,
 	todoList,
 	todoApply,
 	emit: ({ event, agent }, { signal }) => emit(event, { signal, agent }),
 	tool: callTool,
+	settleStaged: api.settleStaged,
 	command: runCommand,
 	codeCommand: runCodeCommand,
 	shortcut: pressShortcut,

@@ -66,8 +66,8 @@ pub struct ChildEnd {
 
 /// Runs started agents until [[omp.tasks.close_agents]]. The program calls it once, in a task beside its main turn; `run` does one
 /// turn with the agent loop, with the layer `omp.core.Front.Child(r.id)` as its front. `word` has a model word a commit from its patch.
-/// `landed` hears what an isolated agent changed in the checkout of its parent.
-pub fn run_agents(run: (ChildRun) -> ChildEnd, word: (str) -> Option<str>, landed: (Landed) -> ()) needs { Crew, Checker, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+/// `landed` hears what an isolated agent changed in the checkout of its parent. Its own front gets the cards of agents that deal with each other.
+pub fn run_agents(run: (ChildRun) -> ChildEnd, word: (str) -> Option<str>, landed: (Landed) -> ()) needs { Crew, Checker, omp.core.Front, omp.core.Session, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while !at_table({ mut t => t.closing }) {
@@ -77,12 +77,14 @@ pub fn run_agents(run: (ChildRun) -> ChildEnd, word: (str) -> Option<str>, lande
                 work(a, run, word, landed)
                 let_go(a.agent)
             } else { close_spaces(false) } }) }
-            let rest = park_idle()
+            show_cards()
+            let rest = cleanup_wait(wall(), park_idle())
             // Somebody who waits for a place may get one by a change of `task.maxConcurrency`, which does not ring.
             let waiting = at_table { mut t => !t.queue.is_empty() }
-            if !Crew.await_ring(if waiting { 1000 } else { rest }) { break }
+            if !Crew.await_ring(if waiting { std.num.min(1000, rest) } else { rest }) { break }
         }
         for t in move tasks { std.tasks.Task.join_ok(move t) }
+        show_cards()
         close_spaces(true)
     }
 }
@@ -104,11 +106,18 @@ pub fn close_agents() needs { Crew, std.sys.Clock } {
 
 /// Ends the agents that `owner` started and that still run. Nobody is told what they came to.
 pub fn end_agents(owner: str) needs { Crew, std.sys.Clock } {
+    let now = wall()
     let ids = at_table { mut t =>
         let out: Vec<str> = []
         for i in 0..t.jobs.len() { if t.jobs[i].owner == owner {
             t.jobs[i].told = true
-            if t.jobs[i].state == .Running { out.push(t.jobs[i].agent.clone()) }
+            if t.jobs[i].state == .Running {
+                if t.jobs[i].extension {
+                    t.jobs[i].state = .Cancelled
+                    t.jobs[i].ended_ms = now
+                    t.jobs[i].stop_pending = true
+                } else { out.push(t.jobs[i].agent.clone()) }
+            }
         } }
         out
     }
@@ -122,18 +131,21 @@ pub fn departed() -> Vec<Member> needs { Crew } { at_table { mut t => t.members.
 
 /// Which places of the queue may start now, the longest waiting first. Each owner has `most` places for the agents it starts
 /// with `task`, `0` is no bound. Counted for each owner, because an agent that waits for its own agents keeps its place.
-priv fn ready_places(t: Table, most: u64) -> Vec<u64> {
+priv fn ready_places(t: Table, most: u64, limit: u64) -> Vec<u64> {
+    let free = limit
+    for j in t.jobs { if j.state == .Running && !j.queued { free = free.saturating_sub(1) } }
     let busy: Map<str, u64> = Map.new()
     for j in t.jobs { if j.limited && j.state == .Running && !j.queued { busy.insert(j.owner.clone(), (busy.get(j.owner) ?? 0) + 1) } }
     let out: Vec<u64> = []
     for i in 0..t.queue.len() {
         let a = t.queue[i]
-        if t.at_work.contains(a.agent) { continue }
+        if t.at_work.contains(a.agent) || (free == 0 && !a.job.is_empty()) { continue }
         if most > 0 && t.jobs.find({ j => j.id == a.job && j.limited }) is .Some(j) {
             let n = busy.get(j.owner) ?? 0
             if n >= most { continue }
             busy.insert(j.owner.clone(), n + 1)
         }
+        if !a.job.is_empty() { free -= 1 }
         out.push(i)
     }
     out
@@ -141,16 +153,18 @@ priv fn ready_places(t: Table, most: u64) -> Vec<u64> {
 
 /// How many agents may start now. `task.maxConcurrency` may change at any time.
 priv fn startable() -> u64 needs { Crew, omp.core.Settings } {
+    let limit = job_limit()
     let most = omp.core.setting_uint("task.maxConcurrency", 32)
-    at_table { mut t => ready_places(t, most).len() }
+    at_table { mut t => ready_places(t, most, limit).len() }
 }
 
 /// The next agent that may start now, marked as running.
 priv fn next_child() -> Option<Assignment> needs { Crew, omp.core.Settings, std.sys.Clock } {
+    let limit = job_limit()
     let most = omp.core.setting_uint("task.maxConcurrency", 32)
     let now = wall()
     at_table { mut t =>
-        let ready = ready_places(t, most)
+        let ready = ready_places(t, most, limit)
         if ready.is_empty() { return .None }
         let a = t.queue.remove(ready[0]) ?? return .None
         t.at_work.push(a.agent.clone())
@@ -205,24 +219,28 @@ priv fn work(a: Assignment, run: (ChildRun) -> ChildEnd, word: (str) -> Option<s
         let end = run(turn)
         return settle_tangent(a, find_member(a.agent) ?? m, end)
     }
-    let (end, after) = to_its_end(turn, a.owes(), m, run)
-    if a.first { for n in m.steps_sent..m.steps.len() {
-        if !delivered_step(after, end) { break }
-        report_step(after, end)
-        change_member(m.id) { mut x =>
-            x.submission = Submission {}
-            x.steps_sent = n + 1
-        }
-        let (next, then) = to_its_end(step_turn(turn, m.steps[n], n + 1), true, m, run)
-        end = next
-        after = then
-    } }
+    let first = to_its_end(turn, a.owes(), m, run)
+    let (end, after) = if a.first { take_steps(turn, m.steps_sent, m, move first, run) } else { first }
     settle(a, after, end, word, landed)
     Crew.ring()
 }
 
 /// Whether its result is the report somebody waits for. A conversation with a peer owes none.
 priv fn Assignment.owes(a: Assignment) -> bool { a.first || !a.batch.is_empty() }
+
+/// The further steps of an agent from step `n` on, each once the one before it is delivered; `had` is how that one ended. It calls itself,
+/// because a loop that overwrites `had` and calls `run` passes the tests but does not build.
+priv fn take_steps(turn: ChildRun, n: u64, m: Member, move had: (ChildEnd, Member), run: (ChildRun) -> ChildEnd) -> (ChildEnd, Member) needs { Crew, omp.core.Settings, std.sys.Clock } {
+    let (end, after) = had
+    if n >= m.steps.len() || !delivered_step(after, end) { return (end, after) }
+    report_step(after, end)
+    change_member(m.id) { mut x =>
+        x.submission = Submission {}
+        x.steps_sent = n + 1
+    }
+    let next = to_its_end(step_turn(turn, m.steps[n], n + 1), true, m, run)
+    take_steps(turn, n + 1, m, move next, run)
+}
 
 /// One prompt of an agent with everything it takes until the agent is done with it: a last answer after too many requests, and
 /// reminders of a result it owes.
@@ -354,8 +372,18 @@ priv fn stop_agent(id: str, reason: str) needs { Crew, std.sys.Clock } {
             t.letters = keep
             break
         } }
-        for i in 0..t.members.len() { if t.members[i].id == id && t.members[i].stop.is_empty() { t.members[i].stop = reason.clone() } }
+        for i in 0..t.members.len() { if t.members[i].id == id && t.members[i].stop.is_empty() {
+            t.members[i].stop = reason.clone()
+            if !t.members[i].submission.ended {
+                for k in 0..t.jobs.len() {
+                    if t.jobs[k].agent == id && t.jobs[k].state == .Running && !t.jobs[k].queued {
+                        t.jobs[k].cleanup_by = now + 10_000
+                    }
+                }
+            }
+        } }
     }
+    Crew.ring()
 }
 
 /// The end of a text that is too long.
@@ -452,6 +480,7 @@ priv fn settle(a: Assignment, m: Member, end: ChildEnd, word: (str) -> Option<st
         x.progress.tool = ""
     }
     change_job(a.job) { mut j =>
+        if j.state != .Running { return }
         // A worker that was cut short by a limit has failed; only the director's word cancels.
         j.state = if r.aborted && (worker is .None || m.stop == KILLED) { .Cancelled } else if r.exit != 0 || r.error is .Some(_) { .Failed } else { .Completed }
         j.ended_ms = now
@@ -546,6 +575,14 @@ pub fn note_window(id: str, tokens: u64) needs { Crew } { change_member(id) { mu
 
 priv fn note_event(id: str, event: omp.core.Event) needs { Crew, std.sys.Clock } {
     let now = wall()
+    if at_table({ mut t => t.subscription == "events" }) {
+        let payload = json_of([("id", .Str(id.clone())), ("event", event.to_json())])
+        at_table { mut t =>
+            if t.subscription == "events" && t.jobs.find({ j => j.agent == id && j.state == .Running }) is .Some(job) {
+                t.agent_events.push((job.owner.clone(), payload.clone()))
+            }
+        }
+    }
     match event {
         // What an earlier run left unfinished is no answer of this one.
         .AgentStart => change_member(id) { mut m => m.saying = .None },
@@ -553,6 +590,7 @@ priv fn note_event(id: str, event: omp.core.Event) needs { Crew, std.sys.Clock }
         .MessageEnd { message } => if message.role == .Assistant {
             change_member(id) { mut m =>
                 m.saying = .None
+                m.progress.recent_output = tail_of("${m.progress.recent_output}\n${message.text()}", 8192, 8192)
                 m.progress.requests += 1
                 m.progress.usage = m.progress.usage.plus(message.usage)
                 m.progress.context = message.usage.total
