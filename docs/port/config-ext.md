@@ -1116,7 +1116,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-906 (P2) A module whose default export is not a function fails with `Extension does not export a valid factory function: <path>`, other errors as `Failed to load extension: <message>`; others still load. packages/coding-agent/src/extensibility/extensions/loader.ts:607
 - [x] EXT-907 (P2) Factories run one after another in path order; calling a session action while loading fails with `Extension runtime not initialized. Action methods cannot be called during extension loading.`. packages/coding-agent/src/extensibility/extensions/loader.ts:121
 - [x] EXT-908 (P2) `--no-extensions` loads only explicit paths and the tool directories of explicitly named extension packages; no custom commands, no plugin extensions. docs/extension-loading.md:118
-- [ ] EXT-909 (P2) Changing extension settings or the working directory suspends sources that left the set and resumes them when they return, without re-evaluating modules. docs/extension-loading.md:305
+- [x] EXT-909 (P2) Changing extension settings or the working directory suspends sources that left the set and resumes them when they return, without re-evaluating modules. docs/extension-loading.md:305
 - [x] EXT-910 (P2) Extension imports of `@oh-my-pi/*`, legacy `@mariozechner/*`/`@earendil-works/*` and `@sinclair/typebox` resolve to the host copies. packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts:877
 - [x] EXT-911 (P3) `--trusted-extension <absolute file>` loads only those files (no `-e`/`--hook` mix), and a load failure aborts startup. docs/extension-loading.md:136
 - [x] EXT-912 (P3) A path containing `?` is refused with an error naming the path. packages/coding-agent/src/extensibility/module-path.ts:1
@@ -1165,7 +1165,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-949 (P2) `tool_call` uses `extensionHandlers.toolCallTimeoutMs` (30000) and fails closed: the tool is blocked with `Extension failed, blocking execution: <error>`. packages/coding-agent/src/extensibility/extensions/wrapper.ts:429
 - [x] EXT-950 (P2) Handler exceptions on other events are reported as extension errors with path and event, without stopping other handlers. packages/coding-agent/src/extensibility/extensions/runner.ts:2153
 - [ ] EXT-951 (P2) A `tool_call` revision of input is what gets approved and run; a preflight veto throws its reason; if session or cwd changed meanwhile the call fails `Session or working directory changed before the tool could run`. packages/coding-agent/src/extensibility/extensions/wrapper.ts:506
-- [ ] EXT-952 (P3) `credential_disabled` (32) and `mcp_notification` (100) events raised before initialize are queued and flushed. packages/coding-agent/src/extensibility/extensions/runner.ts:496
+- [x] EXT-952 (P3) `credential_disabled` (32) and `mcp_notification` (100) events raised before initialize are queued and flushed. packages/coding-agent/src/extensibility/extensions/runner.ts:496
 - [ ] EXT-953 (P3) Subagents rebind the parent's imported factories with fresh registrations; module variables are shared; extensions are not sandboxed. docs/extension-loading.md:342
 
 ### Custom tools
@@ -1199,10 +1199,10 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-974 (P2) `plugin doctor [--fix] [--load-extensions]` reports missing entries, orphan settings and invalid features. packages/coding-agent/src/extensibility/plugins/doctor.ts:45
 - [x] EXT-975 (P2) Plugin conventional folders `skills/`, `hooks/pre|post/`, `tools/`, `commands/`, `rules/`, `prompts/`, `agents/`, `.mcp.json` are discovered for enabled npm/link plugins. packages/coding-agent/src/discovery/omp-plugins.ts:50
 - [ ] EXT-976 (P2) `.omp/plugin-overrides.json` disables plugins or overrides features/settings per project (read-only; invalid file logged and ignored). packages/coding-agent/src/extensibility/plugins/loader.ts:71
-- [ ] EXT-977 (P2) Packages whose root `plugin.json` declares Agent Plugins 1.0.0 supply `skills/` and `mcp.json` through the portable loader; an invalid manifest suppresses legacy discovery. packages/coding-agent/src/discovery/agent-plugin-format.ts:5
-- [ ] EXT-978 (P2) Manifest paths must stay inside the plugin directory and `${CLAUDE_PLUGIN_ROOT}`-style placeholders are substituted. packages/coding-agent/src/discovery/substitute-plugin-root.ts:4
+- [x] EXT-977 (P2) Packages whose root `plugin.json` declares Agent Plugins 1.0.0 supply `skills/` and `mcp.json` through the portable loader; an invalid manifest suppresses legacy discovery. packages/coding-agent/src/discovery/agent-plugin-format.ts:5
+- [x] EXT-978 (P2) Manifest paths must stay inside the plugin directory and `${CLAUDE_PLUGIN_ROOT}`-style placeholders are substituted. packages/coding-agent/src/discovery/substitute-plugin-root.ts:4
 - [ ] EXT-979 (P2) Plugin settings schema (including `secret`) is edited by `plugin config` and the settings UI. packages/coding-agent/src/extensibility/plugins/settings-host.ts:13
-- [ ] EXT-980 (P3) `--plugin-dir` style roots load a plugin directory for one run. packages/coding-agent/src/discovery/plugin-dir-roots.ts:15
+- [x] EXT-980 (P3) `--plugin-dir` style roots load a plugin directory for one run. packages/coding-agent/src/discovery/plugin-dir-roots.ts:15
 
 ### Marketplace
 
@@ -1284,8 +1284,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-1041 (P1) Handshake-era servers get `initialize` (2025-11-25, roots capability) then `notifications/initialized`; `ping` answered `{}`, `roots/list` with roots, other server requests `-32601`. packages/coding-agent/src/mcp/host/peers.ts:916
 - [x] EXT-1042 (P2) Streamable HTTP: POST with `Accept: application/json, text/event-stream`, JSON or SSE replies, `Mcp-Session-Id`, optional GET listener, `Last-Event-ID` resume (never replays a POST), DELETE on close; non-OK errors read `HTTP <status>: <text>`. packages/coding-agent/src/mcp/host/http-upstream.ts:172
 - [ ] EXT-1043 (P2) Legacy SSE: GET url, same-origin `endpoint` event, POST there; stream loss fails pending requests. packages/coding-agent/src/mcp/host/sse-upstream.ts:186
-- [ ] EXT-1044 (P2) Revision 2026-07-28 servers are used statelessly (`server/discover`, `_meta` protocolVersion/clientInfo, `subscriptions/listen`, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` headers, ids as integers or snowflakes). docs/mcp-protocol-transports.md:99
-- [ ] EXT-1045 (P2) The server's era is probed once on a throwaway connection, remembered, and handshake verdicts rechecked after 7 days. packages/coding-agent/src/mcp/host/peers.ts:1020
+- [x] EXT-1044 (P2) Revision 2026-07-28 servers are used statelessly (`server/discover`, `_meta` protocolVersion/clientInfo, `subscriptions/listen`, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` headers, ids as integers or snowflakes). docs/mcp-protocol-transports.md:99
+- [x] EXT-1045 (P2) The server's era is probed once on a throwaway connection, remembered, and handshake verdicts rechecked after 7 days. packages/coding-agent/src/mcp/host/peers.ts:1020
 - [x] EXT-1046 (P2) Protocol errors keep code/message/data; transport failures carry stage, failure, retryable flag, exit code and stderr tail. packages/coding-agent/src/mcp/errors.ts:10
 - [ ] EXT-1047 (P3) `callMCP` is a separate 60s-timeout HTTP helper used by Exa/web search. packages/coding-agent/src/mcp/json-rpc.ts:125
 
