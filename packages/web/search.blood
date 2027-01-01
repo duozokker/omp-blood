@@ -1,0 +1,249 @@
+/// Runs a search: one engine after the other until one has an answer.
+namespace omp.web
+
+/// What a person or the model asks. `engine` narrows the configured chain to one family; `selector` is the command line's `--model`.
+pub struct SearchCall {
+    pub query: str
+    pub recency: str = ""
+    pub limit: Option<u64> = .None
+    pub max_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+    pub engine: str = ""
+    pub selector: str = ""
+}
+
+/// An engine that gave nothing, as `details.failures` lists it.
+pub struct Miss { pub engine: str, pub label: str, pub reason: str, pub status: u64 = 0 }
+
+/// What a search came to. `error` is empty when it has an answer or an honest "nothing found".
+pub struct SearchResult {
+    pub answer: SearchAnswer
+    pub text: str
+    pub error: str = ""
+    pub misses: Vec<Miss> = []
+}
+
+priv fn refused_search(engine: str, message: str, move misses: Vec<Miss> = []) -> SearchResult {
+    SearchResult { answer: SearchAnswer { engine: engine.clone() }, text: "Error: $message", error: message.clone(), misses: move misses }
+}
+
+priv const COOLDOWN_MS: i64 = 300_000
+
+/// How a failure is told to the model.
+pub fn SearchError.told(e: SearchError) -> str {
+    if e.engine == "anthropic" && e.status == 404 { return "Anthropic web search returned 404 (model or endpoint not found)." }
+    if (e.status == 401 || e.status == 403) && e.engine != "zai" { return "${engine_label(e.engine)} authorization failed (${e.status}). Check API key or base URL." }
+    e.message.clone()
+}
+
+priv fn short_reason(text: str) -> str {
+    let t = omp.util.flatten_line(text)
+    omp.util.truncate(if t.ends_with(".") { t[0..t.len() - 1].clone() } else { t }, 240)
+}
+
+priv fn timeout_ms() -> u64 needs { omp.core.Settings } {
+    let s = match omp.core.Settings.value("providers.webSearchTimeoutSeconds") { .Some(v) => v.as_f64() ?? 60.0, .None => 60.0 }
+    if s > 0.0 { std.f64.ceil(std.num.min(s, 300.0) * 1000.0).to_u64() } else { 60_000 }
+}
+
+/// Whether a search with this model would reach somebody the user has no account with.
+priv fn is_keyless(m: omp.core.Model) -> bool needs { Access, Pauses, std.sys.Clock, std.sys.Env } {
+    if !is_engine(m) { return false }
+    match m.id {
+        "parallel" => parallel_keyless(),
+        "exa" | "keenable" => !Access.has(m.id),
+        "perplexity" => !has_perplexity(),
+        "firecrawl" => firecrawl_keyless(),
+        "startpage" | "duckduckgo" | "ecosia" | "google" | "mojeek" | "public" | "hackernews" => true,
+        _ => false,
+    }
+}
+
+priv fn is_ready(m: omp.core.Model, explicit: bool) -> bool needs { Access, omp.core.Settings, std.sys.Env } {
+    if !is_engine(m) { return Access.has(m.provider) }
+    match m.id {
+        "parallel" | "firecrawl" | "startpage" | "duckduckgo" | "ecosia" | "google" | "mojeek" | "hackernews" => true,
+        "exa" => omp.core.setting_flag("exa.enabled", true),
+        "public" => explicit,
+        "keenable" => explicit || Access.has("keenable"),
+        "perplexity" => explicit || has_perplexity(),
+        "kimi" => kimi_key() is .Some(_) || Access.has("kimi-code") || Access.has("kimi-code-global"),
+        "ollama" => Access.has("ollama-cloud"),
+        "searxng" => !searxng_endpoint().is_empty(),
+        _ => Access.has(m.id),
+    }
+}
+
+priv fn ask_engine(a: Ask) -> SearchAnswer
+    needs { http.Client, Access, Pauses, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { SearchError }
+{
+    if !is_engine(a.model) { return search_hosted(a)? }
+    match a.engine {
+        "parallel" => search_parallel(a)?, "exa" => search_exa(a)?, "firecrawl" => search_firecrawl(a)?, "searxng" => search_searxng(a)?, "hackernews" => search_hackernews(a)?,
+        "zai" => search_zai(a)?, "brave" => search_brave(a)?, "tavily" => search_tavily(a)?, "jina" => search_jina(a)?, "kagi" => search_kagi(a)?, "deepseek" => search_deepseek(a)?,
+        "kimi" => search_kimi(a)?, "synthetic" => search_synthetic(a)?, "ollama" => search_ollama(a)?, "tinyfish" => search_tinyfish(a)?,
+        "keenable" => search_keenable(a)?, "sofya" => search_sofya(a)?, "perplexity" => search_perplexity(a)?,
+        _ => search_page(a)?,
+    }
+}
+
+/// Takes out of an answer what the directives exclude. The notes say what was relaxed or removed.
+priv fn checked(a: SearchAnswer, q: Query, now: i64) -> (SearchAnswer, Vec<str>) fails { SearchError } {
+    let notes: Vec<str> = []
+    if !q.has_constraints || (a.sources.is_empty() && a.cited().is_empty()) { return (a.clone(), notes) }
+    let out = a.clone()
+    let c = q.check(a.sources, now)
+    out.sources = c.sources.clone()
+    for label in c.relaxed { notes.push("no results matched `$label`; the constraint was relaxed") }
+    let scope = q.scope()
+    if scope.is_empty() { return (out, notes) }
+    if a.citations is .Some(list) { out.citations = .Some(list.filter({ x => q.in_scope(Source { title: x.title.clone(), url: x.url.clone() }, now) })) }
+    if out.sources.is_empty() && out.cited().is_empty() { fail SearchError { engine: a.engine.clone(), message: "no results inside `$scope`", status: 204 } }
+    let removed = a.sources.filter({ s => !q.in_scope(s, now) }).len() + a.cited().len() - out.cited().len()
+    if is_filled(a.text) && removed > 0 { notes.push("removed ${omp.util.format_count("source", removed)} outside `$scope`; the answer text is unfiltered and may draw on them") }
+    (out, notes)
+}
+
+priv fn fallback_note(misses: Vec<Miss>, label: str) -> Vec<str> {
+    if misses.is_empty() { return [] }
+    ["answered by $label after ${std.text.join(misses.map({ m => "${m.label} failed (${m.reason})" }), " and ")}"]
+}
+
+/// The state of one walk along the chain.
+pub struct Walk {
+    misses: Vec<Miss> = []
+    /// The full texts behind `misses`.
+    told: Vec<str> = []
+    /// Labels of the engines that answered, but outside of the scope.
+    off_scope: Vec<str> = []
+    tried: u64 = 0
+    skipped_keyless: bool = false
+    last: str = "none"
+}
+
+priv fn Walk.miss(mut w: Walk, engine: str, label: str, e: SearchError) {
+    let told = e.told()
+    w.misses.push(Miss { engine: engine.clone(), label: label.clone(), reason: short_reason(told), status: e.status })
+    w.told.push(told)
+}
+
+priv fn wrong_choice(engine: str, message: str) -> SearchError { SearchError { engine: engine.clone(), message: message.clone() } }
+
+/// One candidate. `.None`: it does not take part.
+priv fn Walk.attempt(mut w: Walk, x: omp.catalog.Candidate, call: SearchCall, q: Query, s: Searcher) -> Option<SearchAnswer>
+    needs { http.Client, Access, Pauses, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { SearchError }
+{
+    let m = x.model
+    let id = family_of(m)
+    if m.key() == "web/hosted" {
+        if !x.explicit { return .None }
+        fail wrong_choice(id, "The session model has no web search grounding.")
+    }
+    if id.is_empty() { fail wrong_choice(id, "Model ${m.key()} does not support web search") }
+    let keyless_ok = !call.selector.is_empty() || omp.core.setting_flag("providers.webKeyless", true)
+    if !keyless_ok && is_keyless(m) { w.skipped_keyless = true; return .None }
+    if !is_ready(m, x.explicit) {
+        if !x.explicit { return .None }
+        fail wrong_choice(id, "${engine_label(id)} web search is unavailable. Configure its credentials or select the automatic provider chain.")
+    }
+    w.tried += 1
+    let a = Ask {
+        engine: id, query: q.clone(), limit: call.limit, recency: call.recency.clone(), max_tokens: call.max_tokens, temperature: call.temperature,
+        timeout_ms: timeout_ms(), explicit: x.explicit, keyless_ok, session: s.session.clone(), model: m.clone(), level: x.level
+    }
+    let found = ask_engine(a)?
+    if !is_engine(m) && found.sources.is_empty() && found.cited().is_empty() {
+        fail a.failure("${a.label()} returned no sources; ${m.key()} may not support hosted web search.", 204)
+    }
+    .Some(found)
+}
+
+/// Searches the web. The services say which keys there are; nothing else is asked of the caller.
+pub fn search(call: SearchCall, s: Searcher) -> SearchResult
+    needs { http.Client, Access, Pauses, omp.catalog.Catalog, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks }
+{
+    let q = Query.parse(call.query)
+    let c = open_chain(s, !call.selector.is_empty() || q.wants_x())
+    let by_choice = call.selector.is_empty() && !call.engine.is_empty() && call.engine != "auto" && omp.core.setting_flag("providers.webSearchProviderChoice", false)
+    let list: Vec<omp.catalog.Candidate> = []
+    if !call.selector.is_empty() {
+        let p = c.finder.pick(c.pool, call.selector, c.roles)
+        if p.model is .Some(m) { list.push(omp.catalog.Candidate { model: m.clone(), level: p.level, explicit: true }) }
+    } else { list = c.configured() }
+    if by_choice {
+        list = list.filter({ x => family_of(x.model) == call.engine })
+        if list.is_empty() {
+            return refused_search("none", "${engine_label(call.engine)} is not in the configured web search chain (modelRoles.web / retry.fallbackChains.web). Omit the provider argument to use the configured chain.")
+        }
+    }
+    list = ranked_xai(c.expanded(list), c.finder.taste.provider_order)
+    if call.selector.is_empty() && !by_choice { list = c.ordered(q, list) }
+    walk(list, call, q, s, by_choice)
+}
+
+priv fn walk(list: Vec<omp.catalog.Candidate>, call: SearchCall, q: Query, s: Searcher, by_choice: bool) -> SearchResult
+    needs { http.Client, Access, Pauses, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks }
+{
+    let offline = omp.core.setting_flag("models.offline", false)
+    let own = match s.model { .Some(m) => m.provider.clone(), .None => "" }
+    let w = Walk {}
+    for x in list {
+        let m = x.model
+        if offline && (is_engine(m) || m.provider != own) { continue }
+        let id = family_of(m)
+        let label = if is_engine(m) { m.name.clone() } else { engine_label(id) }
+        let pause = "engine:${m.key()}"
+        if call.selector.is_empty() && Pauses.until(pause) > now_ms() {
+            w.miss(m.id, label, SearchError { engine: id, message: "skipped: rate-limited (429) within the last 5 minutes" })
+            continue
+        }
+        let outcome = try {
+            let found = w.attempt(x, call, q, s)? ?? continue
+            let (kept, notes) = checked(found, q, now_s())?
+            if !is_engine(m) && is_filled(kept.text) { notes.insert(0, "synthesized answer by ${m.key()} hosted search, not a result list; check claims against the cited sources") ?? () }
+            if !kept.has_content() { fail SearchError { engine: id.clone(), message: "${engine_label(id)} returned no renderable search content.", status: 204 } }
+            let all = fallback_note(w.misses, label)
+            all.append_move(move notes)
+            SearchResult { text: kept.render(all), answer: kept, misses: w.misses.clone() }
+        }
+        match move outcome {
+            .Ok(r) => return r,
+            .Err(e) => {
+                if e.status == 204 && e.message.starts_with("no results inside ") { w.off_scope.push(label.clone()) }
+                w.miss(id, label, e)
+                w.last = id
+                if e.status == 429 { Pauses.set(pause, now_ms() + COOLDOWN_MS) }
+            },
+        }
+    }
+    w.verdict(call, q, offline, by_choice)
+}
+
+/// What is said when no engine had an answer.
+priv fn Walk.verdict(w: Walk, call: SearchCall, q: Query, offline: bool, by_choice: bool) -> SearchResult {
+    if !w.off_scope.is_empty() {
+        // The engines worked; there is just nothing in that place.
+        let others = w.misses.filter({ m => !m.reason.starts_with("no results inside ") })
+        let searched = std.text.join(w.off_scope, ", ")
+        let lines = fallback_note(others, searched).map({ n => "Note: $n" })
+        lines.push("No results from $searched matched `${q.scope()}`.")
+        let first = "none"
+        for m in w.misses { if first == "none" && m.reason.starts_with("no results inside ") { first = m.engine.clone() } }
+        return SearchResult { answer: SearchAnswer { engine: first }, text: std.text.join(lines, "\n"), misses: others }
+    }
+    if w.misses.is_empty() {
+        let name = engine_label(call.engine)
+        let why = if offline { "No web search backend is available on the active model's provider under --offline." }
+            else if !call.selector.is_empty() { "No web search model matches selector \"${call.selector}\"." }
+            else if w.skipped_keyless && by_choice { "$name web search would reach a third-party service you hold no credential for, and providers.webKeyless is off. Configure its credential, turn providers.webKeyless on, or omit the provider argument to use the configured chain." }
+            else if w.skipped_keyless { "No configured web search service is available, and providers.webKeyless is off. Configure a search credential or turn providers.webKeyless on." }
+            else if by_choice { "$name web search is unavailable. Configure its credentials or omit the provider argument to use the configured chain." }
+            else { "No web search model configured." }
+        return refused_search("none", why)
+    }
+    let n = w.told.len()
+    if n == 1 { return refused_search(w.last, w.told[0], w.misses.clone()) }
+    let each: Vec<str> = []
+    for i in 0..n { each.push("${w.misses[i].engine}: ${w.told[i]}") }
+    refused_search(w.last, "All web search providers failed: ${std.text.join(each, "; ")}", w.misses.clone())
+}

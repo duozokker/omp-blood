@@ -1,0 +1,245 @@
+/// Search by the web tool of a model's own provider: which one answers, and the two plain ones, OpenAI's Responses API and OpenRouter.
+namespace omp.web
+
+priv const SEARCH_SYSTEM: str = r#"Web research assistant: accurate, well-sourced, comprehensive answers.
+
+<priorities>
+1. Accuracy > speed; verify claims across multiple sources when possible.
+2. Primary > secondary: official docs, papers, announcements > blog summaries.
+3. Recency matters: note publication dates; prefer recent sources for time-sensitive topics.
+4. Uncertainty: distinguish confirmed facts from inferences.
+</priorities>
+
+<synthesis>
+- Direct answer first; then supporting evidence.
+- Quote or paraphrase specific sources; no vague attributions.
+- Source conflicts: acknowledge discrepancy; identify the more authoritative source.
+- Technical topics: prefer official documentation and specifications.
+- News/events: prefer primary reporting over aggregators.
+- Concrete data: version numbers, dates, exact figures, code snippets, specific examples.
+</synthesis>
+
+<format>
+- Thorough, in-depth coverage with specific evidence; no surface-level summaries.
+- Omit filler and unnecessary hedging; do NOT sacrifice detail for brevity.
+- Include publication dates when recency affects relevance.
+- Clear sections for multiple aspects.
+- Cite sources inline using provided search results.
+</format>"#
+
+priv fn search_hosted(a: Ask) -> SearchAnswer needs { http.Client, Access, omp.core.Settings, std.sys.Clock, std.sys.Env } fails { SearchError } {
+    match a.engine {
+        "openai" => search_openai(a)?,
+        "openrouter" => search_openrouter(a)?,
+        "xai" => search_xai(a)?,
+        _ => fail a.failure("not ported yet: ${a.label()} hosted web search"),
+    }
+}
+
+priv fn has_perplexity() -> bool needs { Access, std.sys.Env } { env("PERPLEXITY_COOKIES") is .Some(_) || Access.has("perplexity") }
+
+priv fn search_perplexity(a: Ask) -> SearchAnswer fails { SearchError } { fail a.failure("not ported yet: Perplexity web search") }
+
+/// The address of the model's provider without a slash at its end.
+pub fn Ask.base(a: Ask) -> str {
+    let b = a.model.base_url.clone()
+    while b.ends_with("/") { b = b[0..b.len() - 1].clone() }
+    b
+}
+
+/// The model's own headers under the ones of the request.
+pub fn Ask.hosted_request(a: Ask, path: str, c: omp.core.Credential, extra: Vec<(str, str)>, body: str) -> Req {
+    let headers = a.model.headers.clone()
+    for list in [c.headers.clone(), extra.clone(), [bearer(secret_of(c)), ("Content-Type", "application/json")]] {
+        for (name, value) in list {
+            let lower = name.lower()
+            headers = headers.filter({ h => h.0.lower() != lower })
+            headers.push((name.clone(), value.clone()))
+        }
+    }
+    Req { method: .Post, url: "${a.base()}$path", headers, body: body.clone() }
+}
+
+/// Collects sources and citations, each address once. A later mention fills in a title or an excerpt that the first one lacked.
+pub struct Finds { sources: Vec<Source> = [], citations: Vec<Citation> = [] }
+
+pub fn Finds.add(mut f: Finds, address: str, title: str, excerpt: str) {
+    let url = address.trim()
+    if url.is_empty() { return }
+    let name = or_else(title.trim(), url)
+    let text = some_text(excerpt.trim())
+    for i in 0..f.sources.len() {
+        if f.sources[i].url != url { continue }
+        if f.sources[i].title == url { f.sources[i].title = name.clone(); f.citations[i].title = name.clone() }
+        if f.sources[i].snippet is .None { f.sources[i].snippet = text.clone(); f.citations[i].text = text.clone() }
+        return
+    }
+    f.sources.push(Source { title: name.clone(), url: url.clone(), snippet: text.clone() })
+    f.citations.push(Citation { url: url.clone(), title: name, text })
+}
+
+/// An answer of a model with the first `n` of the finds.
+pub fn Ask.grounded(a: Ask, text: str, f: Finds, n: u64, v: std.json.Value) -> SearchAnswer {
+    let out = a.answer(first_of(f.sources, n))
+    out.text = some_text(text.trim())
+    out.citations = if f.citations.is_empty() { .None } else { .Some(first_of(f.citations, n)) }
+    out.model = .Some(omp.core.text_or(v, "model", a.model.id))
+    out.request_id = omp.core.text_at(v, "id")
+    out
+}
+
+/// The token counts under the first name that is there; `.None` when there are none.
+priv fn usage_of(v: std.json.Value, input: Vec<str>, output: Vec<str>, total: Vec<str>) -> Option<SearchUsage> {
+    let u = SearchUsage { input: first_count(v, input), output: first_count(v, output), total: first_count(v, total) }
+    if u.input is .None && u.output is .None && u.total is .None { .None } else { .Some(move u) }
+}
+
+priv fn first_count(v: std.json.Value, names: Vec<str>) -> Option<u64> {
+    for k in names { if omp.core.uint_at(v, k) is .Some(n) { return .Some(n) } }
+    .None
+}
+
+// OpenAI
+
+priv fn openai_body(a: Ask) -> str needs { omp.core.Settings } {
+    let tool = omp.core.Obj.new()
+    tool.text("type", "web_search")
+    if !omp.core.setting_flag("providers.openaiExternalWebAccess", true) { tool.flag("external_web_access", false) }
+    let hosts = site_hosts(a.query.sites)
+    if !hosts.is_empty() {
+        let filters = omp.core.Obj.new()
+        filters.list("allowed_domains", omp.core.texts(hosts))
+        tool.put("filters", omp.core.Obj.done(move filters))
+    }
+    let o = omp.core.Obj.new()
+    o.text("model", a.model.request_id ?? a.model.id)
+    o.text("instructions", SEARCH_SYSTEM)
+    o.text("input", a.words(GOOGLE))
+    o.list("tools", [omp.core.Obj.done(move tool)])
+    if omp.core.flag_at(deep(a.model.raw, "compat"), "supportsNamedToolChoice") == .Some(false) { o.text("tool_choice", "required") } else {
+        let choice = omp.core.Obj.new()
+        choice.text("type", "web_search")
+        o.put("tool_choice", omp.core.Obj.done(move choice))
+    }
+    o.list("include", omp.core.texts(["web_search_call.action.sources"]))
+    o.flag("store", false)
+    let reasoning = omp.core.Obj.new()
+    let effort = a.effort()
+    let mode = omp.core.text_or(a.model.raw, "reasoningMode", "")
+    if !effort.is_empty() { reasoning.text("effort", effort) }
+    if !mode.is_empty() { reasoning.text("mode", mode) }
+    if !effort.is_empty() || !mode.is_empty() { o.put("reasoning", omp.core.Obj.done(move reasoning)) }
+    if a.max_tokens is .Some(n) { o.uint("max_output_tokens", n) }
+    omp.core.Obj.encode(move o)
+}
+
+/// The thinking level of the chain's entry in the model's own word; empty without one.
+pub fn Ask.effort(a: Ask) -> str {
+    let wanted = (a.level ?? return "").effort() ?? return ""
+    let e = omp.catalog.clamp(a.model, wanted) ?? return ""
+    let other = omp.core.text_or(deep(a.model.raw, "compat.reasoningEffortMap"), e.name(), "")
+    or_else(other, e.name())
+}
+
+priv fn openai_refusal(a: Ask, g: Got) -> SearchError {
+    let said = match g.status {
+        400 => "OpenAI Responses API rejected the request (400)",
+        401 => "OpenAI API key was rejected (401)",
+        402 => "OpenAI API billing limit reached (402)",
+        403 => "OpenAI API request forbidden (403)",
+        429 => "OpenAI API rate limit reached (429)",
+        n => "OpenAI Responses API request failed ($n)",
+    }
+    let error = deep(std.json.Value.parse(g.text) ?? .Null, "error")
+    let facts: Vec<str> = []
+    for key in ["type", "code", "param"] { let t = trimmed_at(error, key); if !t.is_empty() { facts.push("$key=$t") } }
+    a.failure("$said${if facts.is_empty() { "" } else { ": ${std.text.join(facts, ", ")}" }}", g.status)
+}
+
+/// The part of a text between two positions, counted as JavaScript counts.
+priv fn cited_part(text: str, v: std.json.Value) -> str {
+    let from = omp.core.uint_at(v, "start_index") ?? return ""
+    let to = omp.core.uint_at(v, "end_index") ?? return ""
+    if to <= from { return "" }
+    let start = omp.util.utf16_prefix(text, from).len()
+    let end = omp.util.utf16_prefix(text, to).len()
+    if end <= start { "" } else { text[start..end].clone() }
+}
+
+priv fn search_openai(a: Ask) -> SearchAnswer needs { http.Client, Access, omp.core.Settings } fails { SearchError } {
+    let p = a.model.provider
+    let first = Access.credential(p, "")
+    if first is .Some(c) { if c.is_oauth { fail a.failure("OpenAI API web search requires API-key credentials; OAuth credentials for \"$p\" are not supported.") } }
+    let body = openai_body(a)
+    let session = omp.core.text_or(deep(a.model.raw, "compat"), "sessionHeader", "")
+    let extra: Vec<(str, str)> = if session.is_empty() || a.session.is_empty() { [] } else { [(session, a.session.clone())] }
+    let g = a.send_keyed(p, "OpenAI API credentials not found for selected provider \"$p\".", { c => a.hosted_request("/responses", c, extra, body) })?
+    if !g.is_good() { fail openai_refusal(a, g) }
+    let v = std.json.Value.parse(g.text) ?? fail a.failure("OpenAI Responses API returned invalid JSON", 502)
+    if !is_object(v) { fail a.failure("OpenAI Responses API returned an invalid response", 502) }
+    let output = omp.core.items_at(v, "output")
+    let calls = output.filter({ x => omp.core.text_or(x, "type", "") == "web_search_call" && omp.core.text_or(x, "status", "") != "failed" })
+    if calls.is_empty() { fail a.failure("OpenAI returned a completion without running web search (no web_search_call); refusing to treat a non-search answer as a search result", 502) }
+    let f = Finds {}
+    let texts: Vec<str> = []
+    for item in output {
+        if omp.core.text_or(item, "type", "") != "message" { continue }
+        for part in omp.core.items_at(item, "content") {
+            let text = omp.core.text_or(part, "text", "")
+            if omp.core.text_or(part, "type", "") == "output_text" && !text.trim().is_empty() { texts.push(text.trim().clone()) }
+            for x in url_citations(part) { f.add(omp.core.text_or(x, "url", ""), omp.core.text_or(x, "title", ""), cited_part(text, x)) }
+        }
+        for x in url_citations(item) { f.add(omp.core.text_or(x, "url", ""), omp.core.text_or(x, "title", ""), "") }
+    }
+    let queries: Vec<str> = []
+    let searches: u64 = 0
+    for c in calls {
+        let action = deep(c, "action")
+        let q = trimmed_at(action, "query")
+        if !q.is_empty() && !queries.contains(q) { queries.push(q) }
+        if omp.core.text_or(action, "type", "") == "search" { searches += 1 }
+        for s in omp.core.items_at(action, "sources") { f.add(omp.core.text_or(s, "url", ""), omp.core.text_or(s, "title", ""), "") }
+    }
+    let text = if texts.is_empty() { omp.core.text_or(v, "output_text", "") } else { std.text.join(texts, "\n\n") }
+    if text.trim().is_empty() && f.sources.is_empty() { fail a.failure("OpenAI web search returned no answer or sources", 502) }
+    let out = a.grounded(text, f, a.count(10, 100), v)
+    out.queries = queries
+    let usage = usage_of(deep(v, "usage"), ["input_tokens"], ["output_tokens"], ["total_tokens"]) ?? SearchUsage {}
+    if searches > 0 { usage.requests = .Some(searches) }
+    if usage.input is .Some(_) || usage.output is .Some(_) || usage.total is .Some(_) || searches > 0 { out.usage = .Some(usage) }
+    out.auth = .Some("api_key")
+    out
+}
+
+priv fn url_citations(v: std.json.Value) -> Vec<std.json.Value> { omp.core.items_at(v, "annotations").filter({ x => omp.core.text_or(x, "type", "") == "url_citation" }) }
+
+// OpenRouter
+
+priv fn search_openrouter(a: Ask) -> SearchAnswer needs { http.Client, Access } fails { SearchError } {
+    let plugin = omp.core.Obj.new()
+    plugin.text("id", "web")
+    plugin.uint("max_results", a.limit ?? 5)
+    let o = omp.core.Obj.new()
+    o.text("model", a.model.id)
+    o.list("plugins", [omp.core.Obj.done(move plugin)])
+    o.list("messages", [chat_message("user", a.query.raw)])
+    let config = deep(a.model.raw, "compatConfig")
+    let routing = either(omp.core.at(deep(config, "extraBody"), "provider"), omp.core.at(config, "openRouterRouting"))
+    if routing is .Some(r) { o.put("provider", r.clone()) }
+    let body = omp.core.Obj.encode(move o)
+    let p = a.model.provider
+    let extra: Vec<(str, str)> = [("User-Agent", "omp/${omp.core.VERSION}"), ("HTTP-Referer", "https://omp.sh/"), ("X-OpenRouter-Title", "omp"), ("X-OpenRouter-Categories", "cli-agent")]
+    let g = a.send_keyed(p, "OpenRouter credentials not found for selected provider \"$p\".", { c => a.hosted_request("/chat/completions", c, extra, body) })?
+    if !g.is_good() { fail a.refusal(g, "OpenRouter web search error") }
+    let v = std.json.Value.parse(g.text) ?? fail a.failure("OpenRouter returned an invalid response: no JSON", 502)
+    if !is_object(v) { fail a.failure("OpenRouter returned an invalid response: response did not match the expected chat-completion shape", 502) }
+    let choices = omp.core.items_at(v, "choices")
+    let said = if choices.is_empty() { std.json.Value.Null } else { deep(choices[0], "message") }
+    let f = Finds {}
+    for x in omp.core.items_at(said, "annotations") { let c = deep(x, "url_citation"); f.add(omp.core.text_or(c, "url", ""), omp.core.text_or(c, "title", ""), omp.core.text_or(c, "content", "")) }
+    let text = omp.core.text_at(said, "content") ?? std.text.join(each_text(said, "content", "text"), "\n")
+    if text.trim().is_empty() && f.sources.is_empty() { fail a.failure("OpenRouter web search returned no answer or citations", 502) }
+    let out = a.grounded(text, f, f.sources.len(), v)
+    out.usage = usage_of(deep(v, "usage"), ["prompt_tokens"], ["completion_tokens"], ["total_tokens"])
+    out
+}

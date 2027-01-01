@@ -1,0 +1,107 @@
+/// Plays upstream's recorded searches (`testdata/search.json`): the same requests must go out, and the same text and details come back.
+namespace omp.web
+
+/// The wall clock stands at `ms`, sleeping takes no time.
+pub layer At(ms: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn pairs_at(v: std.json.Value, key: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    omp.core.each_field(omp.core.at(v, key) ?? .Null) { k, x => out.push((k.clone(), x.clone())) }
+    out
+}
+
+/// The settings of a recorded case, with its engine as the one of the `web` role.
+priv fn settings_of(c: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = pairs_at(c, "settings")
+    let role = omp.core.Obj.new()
+    role.text("web", "web/${omp.core.text_or(c, "engine", "")}")
+    out.push(("modelRoles", omp.core.Obj.done(move role)))
+    let chain = omp.core.Obj.new()
+    chain.list("web", omp.core.items_at(c, "fallbacks"))
+    out.push(("retry.fallbackChains", omp.core.Obj.done(move chain)))
+    out
+}
+
+priv fn route(sent: std.json.Value, reply: std.json.Value, now: i64) needs { http.ClientStubCtrl } {
+    let r = items_of(reply)
+    let (text, kind) = match r[1] { .Str(s) => (s.clone(), "text/html; charset=utf-8"), x => (x.encode().replace("$$ID", "$now"), "application/json") }
+    let headers = http.ClientHeaders.new()
+    headers.set("content-type", kind) ?? ()
+    if r.len() > 2 { omp.core.each_field(r[2]) { k, v => if v is .Str(s) { headers.set(k, s) ?? () } } }
+    let method: http.Method = if omp.core.text_or(sent, "method", "") == "POST" { .Post } else { .Get }
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(method, .Url { url: omp.core.text_or(sent, "url", "") }, (r[0].as_u64() ?? 0).to_u16(), move headers, std.bytes.of_str(text)))
+}
+
+priv fn body_of(r: http.ClientRequest) -> str {
+    match r.body { .Text { data } | .Json { data } => data.clone(), .Bytes { data } => std.text.from_utf8_lossy(data.view_of()), .Empty => "" }
+}
+
+/// What differs between a request and the recorded one; empty when nothing does.
+priv fn request_gap(got: http.ClientRequest, want: std.json.Value, now: i64, is_page: bool) -> str {
+    let out = ""
+    if got.url != omp.core.text_or(want, "url", "") { out.push("url ${got.url}\n  want ${omp.core.text_or(want, "url", "")}\n") }
+    let body = omp.core.text_or(want, "body", "").replace("$$ID", "$now")
+    if body_of(got) != body { out.push("body ${body_of(got)}\n  want $body\n") }
+    if is_page { return out }
+    for (name, v) in pairs_at(want, "headers") {
+        if name == "user-agent" { continue }
+        let value = v.as_str() ?? ""
+        if got.headers.get(name) != .Some(value.clone()) { out.push("header $name: ${got.headers.get(name) ?? "(none)"}\n  want $value\n") }
+    }
+    out
+}
+
+/// Upstream shows the parser's own words where the port says that it was no JSON.
+priv fn is_parser_error(text: str) -> bool { text.contains("JSON Parse error") || text.contains("Malformed JSON-RPC") }
+
+priv fn replay(c: std.json.Value) -> str needs { http.Client, http.ClientStubCtrl, std.sys.Random, std.tasks.Tasks } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    let now = omp.core.at(c, "now") ?? .Null
+    let ms = now.as_i64() ?? 0
+    let keys: Vec<(str, str)> = pairs_at(c, "keys").map({ p => (p.0.clone(), p.1.as_str() ?? "") })
+    let sent = omp.core.items_at(c, "sent")
+    let replies = omp.core.items_at(c, "replies")
+    let engine = omp.core.text_or(c, "engine", "")
+    let args = omp.core.at(c, "args") ?? .Null
+    provide { At(ms), std.sys.Env.Fixed(std.sys.EnvMap.empty()), omp.core.Settings.Of(settings_of(c)), Access.Of(keys), Pauses.Live, omp.catalog.Catalog.Of([]) } {
+        for i in 0..sent.len() { if !replies.is_empty() { route(sent[i], replies[std.num.min(i, replies.len() - 1)], ms) } }
+        let asked = SearchCall { selector: omp.core.text_or(args, "model", ""), ..search_call(args) }
+        let r = search(asked, Searcher { session: "s-1" })
+        let out = ""
+        let went = http.ClientStubCtrl.requests()
+        if went.len() != sent.len() { out.push("${went.len()} requests, want ${sent.len()}\n") }
+        for i in 0..std.num.min(went.len(), sent.len()) { out.push(request_gap(went[i], sent[i], ms, engine == "duckduckgo")) }
+        let text = omp.core.text_or(c, "text", "")
+        if is_parser_error(text) { return out }
+        if r.text != text { out.push("text ${r.text}\n  want $text\n") }
+        let details = (omp.core.at(c, "details") ?? .Null).encode()
+        if r.details().encode() != details { out.push("details ${r.details().encode()}\n  want $details\n") }
+        out
+    }
+}
+
+priv fn replayed(part: u64, parts: u64) -> str needs { http.Client, http.ClientStubCtrl, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let file = std.sys.Fs.read_text("packages/web/testdata/search.json")?
+    let all = items_of(std.json.Value.parse(file) ?? .Null)
+    let out = ""
+    for i in 0..all.len() {
+        if i % parts != part { continue }
+        let gap = replay(all[i])
+        if !gap.is_empty() { out.push("== ${omp.core.text_or(all[i], "name", "")}\n$gap") }
+    }
+    if all.len() < 190 { "only ${all.len()} cases" } else { out }
+}
+
+test "recorded searches send and answer like upstream, first half" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } { assert replayed(0, 2)? == "" }
+}
+
+test "recorded searches send and answer like upstream, second half" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } { assert replayed(1, 2)? == "" }
+}
