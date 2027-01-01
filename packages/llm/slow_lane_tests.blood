@@ -1,0 +1,108 @@
+namespace omp.llm
+
+priv fn int_at(v: std.json.Value, key: str) -> i64 { match omp.core.at(v, key) { .Some(x) => x.as_i64() ?? 0, .None => 0 } }
+
+priv fn headers_at(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    omp.core.each_field(omp.core.at(v, "headers") ?? .Null) { k, x => out.push((k.clone(), x.as_str() ?? "")) }
+    out
+}
+
+// Recorded from upstream's state machine, clock and chance held still.
+test "the lane of low priority goes through the days like upstream's" {
+    let all = provide { std.sys.Host } { std.json.Value.parse(std.sys.Fs.read_text("packages/llm/testdata/slow_lane.json")?)? }
+    let start = int_at(all, "start")
+    let cases = omp.core.items_at(all, "cases")
+    assert cases.len() == 17
+    for case in cases {
+        let l = SlowLane {}
+        for row in omp.core.items_at(case, "rows") {
+            let now = (start + int_at(row, "at")) * 1000
+            let may_slow = omp.core.flag_at(row, "low") != .Some(false)
+            let signal = SlowSignal.of(headers_at(row))
+            l.said = []
+            let answer: std.json.Value = match omp.core.text_or(row, "do", "") {
+                "ok" => {
+                    l.hear(signal, may_slow, now, 0)
+                    .Null
+                },
+                "bad" => {
+                    let sent_slow = may_slow && l.active_until(now) is .Some(_)
+                    let f = SlowFailure { status: int_at(row, "status").to_u64(), overloaded: omp.core.flag_at(row, "overloaded") == .Some(true), signal, sent_slow, waited_ms: int_at(row, "waited"), waits: int_at(row, "attempts").to_u64() }
+                    match l.fail_over(f, may_slow, omp.core.flag_at(row, "may") != .Some(false), now, 0, 0.5) {
+                        .Some(x) => omp.core.list([std.json.Value.from_i64(x.0), .Bool(x.1)]),
+                        .None => .Null,
+                    }
+                },
+                "accept" => {
+                    let resumes = l.stopped is .Some(_)
+                    match l.enter(now, 0) { .Ok(until) => omp.core.list([std.json.Value.from_i64(until), .Bool(resumes)]), .Err(why) => .Str(why) }
+                },
+                "stop" => .Bool(l.stop()),
+                _ => .Null,
+            }
+            let got = omp.core.Obj.new()
+            got.put("answer", move answer)
+            got.list("said", l.said.map({ s => std.json.Value.Str("${s.0}: ${s.1}") }))
+            got.put("active", match l.active_until(now) { .Some(at) => std.json.Value.from_i64(at), .None => .Null })
+            got.text("label", l.label(may_slow, now, 0))
+            got.put("hint", match l.wrap_up_number(may_slow, now) { .Some(n) => std.json.Value.from_u64(n), .None => .Null })
+            let want = omp.core.Obj.new()
+            for key in ["answer", "said", "active", "label", "hint"] { want.put(key, omp.core.at(row, key) ?? .Null) }
+            assert "${omp.core.text_or(case, "name", "")} ${int_at(row, "at")} ${got.encode()}" == "${omp.core.text_or(case, "name", "")} ${int_at(row, "at")} ${want.encode()}"
+        }
+    }
+}
+
+/// Gives prepared answers with headers, one after the other.
+priv layer Limits(answers: Vec<(u16, Vec<(str, str)>, str)>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let n = http.ClientStubCtrl.request_count()
+        let (status, more, body) = answers.get_cloned(std.num.min(n, answers.len() - 1)) ?? (500, [], "")
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Type", if body.starts_with("{") { "application/json" } else { "text/event-stream" }) ?? ()
+        for (k, v) in more { headers.set("anthropic-ratelimit-unified-$k", v) ?? () }
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, headers, body: std.bytes.of_str(body) }))
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+
+test "a subscription at its limit goes on at low priority, waits for a place, and nobody else does" {
+    let limit = refusal("rate_limit_error", "limit")
+    let far = "4102444800"
+    let answers: Vec<(u16, Vec<(str, str)>, str)> = [
+        (429, [("slow-offer", "treatment"), ("reset", far), ("representative-claim", "five_hour")], limit.clone())
+        (429, [("slow-status", "slot_busy"), ("slow-retry-after", "5")], limit)
+        (200, [("slow-status", "active"), ("slow-budget-utilization", "0.25")], whole())
+    ]
+    for (mode, oauth, base, want) in [("auto", true, "https://api.anthropic.com", ["", "slow", "slow"].to_vec()), ("off", true, "https://api.anthropic.com", [""].to_vec()), ("auto", false, "https://api.anthropic.com", [""].to_vec()), ("auto", true, "https://proxy.example", [""].to_vec())] {
+        let req = bare_request("anthropic-messages", "{\"firstPartyProvider\":true,\"officialEndpoint\":${base.contains("anthropic.com")}}")
+        req.model.base_url = base.clone()
+        req.session_id = "s"
+        req.credential = .Some(omp.core.Credential { token: std.Redacted.new("t"), is_oauth: oauth, id: .Some(7) })
+        req.options.push(("slowMode", .Str(mode.clone())))
+        req.options.push(("maxHttpAttempts", std.json.Value.from_u64(1)))
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), Learned.Memory } {
+            let reply = provide { Limits(answers) } { omp.llm.wire.anthropic_stream(LlmConfig {}, req) { _ => true } }
+            let sent = http.ClientStubCtrl.requests().map({ r => r.headers.get("anthropic-usage-limit") ?? "" })
+            assert sent == want
+            assert reply.failure is .None == (want.len() == 3)
+            let bodies = http.ClientStubCtrl.requests().filter({ r => match r.body { .Json { data } => data.contains("slow"), _ => false } })
+            assert bodies.is_empty()
+            let words = take_slow_words("s")
+            if want.len() == 3 {
+                assert words.len() == 2 && words[0].1.starts_with("Claude session limit reached — continuing at low priority until ") && words[1].1.contains("waiting for spare capacity")
+                let l = lane_at(slow_place_of("s"))
+                assert l.label(true, 0, 0).ends_with(" · 75% left") && l.stop()
+                // What is kept comes back as it was.
+                keep_lane("x", l)
+                let back = lane_at("x")
+                assert back.enter(0, 0) == .Ok(4_102_444_800) && back.label(true, 0, 0) == "low priority until Fri 12:00 AM · 75% left"
+            } else { assert words.is_empty() }
+            assert take_slow_words("s").is_empty()
+        }
+    }
+}

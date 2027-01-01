@@ -172,7 +172,7 @@ Paths are below upstream `packages/catalog/src`.
 
 ### models.yml loading and validation
 
-- [ ] CAT-095 (P1) Custom config is `<agentDir>/models.yml` (fallback `.yaml`); a `models.json` beside it is migrated once to YAML (owner-only, atomic) when no yml/yaml exists. packages/coding-agent/src/config/config-file.ts:30
+- [x] CAT-095 (P1) Custom config is `<agentDir>/models.yml` (fallback `.yaml`); a `models.json` beside it is migrated once to YAML (owner-only, atomic) when no yml/yaml exists. packages/coding-agent/src/config/config-file.ts:30
 - [x] CAT-096 (P1) Top keys `providers`, `providerIcons`, `fallbackImageCountBudget` (positive int or `off`, default 5); a missing file is not an error. packages/coding-agent/src/config/models-config-schema-bundle.ts:500
 - [x] CAT-097 (P1) A provider entry must set at least one of baseUrl, headers, apiKey, `auth: none`, compat, disableStrictTools, guardrailIdentifier, requestMetadata, remoteCompaction, modelOverrides, discovery, models; else `Provider <p>: must specify …`. packages/coding-agent/src/config/models-config.ts:211
 - [x] CAT-098 (P1) Declared models need `baseUrl` (`Provider <p>: "baseUrl" is required when defining custom models.`), an `apiKey` unless `auth` is `none`/`oauth`, and an `api` at provider or model level. packages/coding-agent/src/config/models-config.ts:246
@@ -188,7 +188,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-108 (P2) `contextWindow`/`maxTokens` must be > 0; `maxContextWindow` a positive integer >= contextWindow; `imageCountBudget` positive integer; empty strings for id, name, baseUrl, apiKey, contextPromotionTarget, compactionModel are rejected. packages/coding-agent/src/config/models-config-schema-bundle.ts:277
 - [x] CAT-109 (P2) `thinking` needs `efforts` (or legacy `levels`, or `minLevel`+`maxLevel`); precedence efforts > levels > range; `mode` is effort|budget|google-level|anthropic-adaptive|anthropic-budget-effort. packages/coding-agent/src/config/models-config-schema-bundle.ts:199
 - [x] CAT-110 (P2) Provider `type` (serving engine) defaults `api` to openai-completions, applies that provider's catalog rules, and may not contradict the discovery type: `Provider <p>: "type: X" conflicts with "discovery.type: Y", which implies type "Z". …` packages/coding-agent/src/config/models-config.ts:201
-- [ ] CAT-111 (P2) Without `type`, the endpoint type comes from discovery type, else the provider name (`X`, `X-…`, `…-X`, aliases; two different = none), else a cached endpoint fingerprint (only custom openai-completions http providers). packages/coding-agent/src/config/provider-endpoint-type.ts:33
+- [x] CAT-111 (P2) Without `type`, the endpoint type comes from discovery type, else the provider name (`X`, `X-…`, `…-X`, aliases; two different = none), else a cached endpoint fingerprint (only custom openai-completions http providers). packages/coding-agent/src/config/provider-endpoint-type.ts:33
 - [x] CAT-112 (P2) Header records drop empty values; `authHeader: true` adds `Authorization: Bearer <resolved apiKey>` last. packages/coding-agent/src/config/resolve-config-value.ts:181
 
 ### Local and configured discovery
@@ -196,7 +196,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-113 (P1) Without config, `ollama`, `llama.cpp` and `lm-studio` are probed as keyless optional providers (unless disabled or declared in models.yml); absent servers are silent. packages/coding-agent/src/config/model-registry.ts:3135
 - [x] CAT-114 (P1) Ollama base: `OLLAMA_BASE_URL`, else `OLLAMA_HOST` (`:port`, bare host, `//host` forms; port 11434 default), else `http://127.0.0.1:11434`. packages/coding-agent/src/config/model-discovery.ts:157
 - [x] CAT-115 (P1) Ollama lists `GET /api/tags`, then `POST /api/show {model}` per model (150 ms loopback): context from `num_ctx` else `*.context_length` else 128K default; capabilities thinking/tools/vision/decision; `maxTokens=min(context,default)`; zero cost; base `<host>/v1`. packages/coding-agent/src/config/model-discovery.ts:732
-- [ ] CAT-116 (P1) Probe timeouts: loopback 250 ms (show/props 150 ms), any other host 10 s, `discovery.timeoutMs` overrides. packages/coding-agent/src/config/model-discovery.ts:138
+- [x] CAT-116 (P1) Probe timeouts: loopback 250 ms (show/props 150 ms), any other host 10 s, `discovery.timeoutMs` overrides. packages/coding-agent/src/config/model-discovery.ts:138
 - [x] CAT-117 (P1) `openai-models-list` GETs `<base>/v1/models` (`injectV1:false` → `<base>/models`, query kept), bearer from the provider key with refresh-on-401. packages/coding-agent/src/config/model-discovery.ts:1229
 - [x] CAT-118 (P1) Context comes from max_model_len, context_length, metadata.context_window, native, context_window, limits input+output, the bundled reference, else the discovery default; maxTokens = min(advertised (limits/max_output_tokens/max_completion_tokens/top_provider/max_tokens), reference, 32K or 8192 for anthropic, context). packages/coding-agent/src/config/model-discovery.ts:1300
 - [x] CAT-119 (P1) A failed probe reports `HTTP <status> from <url>`; 401/403 marks the provider `unauthenticated`, others `unavailable`; a local transport failure means server absent. packages/coding-agent/src/config/model-discovery.ts:60
@@ -220,7 +220,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-134 (P1) A model is "available" only if its provider is not disabled and is keyless, or has a key source, or keys say it is keyless; this check never runs a key command or an OAuth refresh. packages/coding-agent/src/config/model-registry.ts:5691
 - [ ] CAT-135 (P1) Ambient environment auth counts: env-var key aliases are honoured (xai-oauth may borrow XAI_API_KEY) and keyless markers count as configured. packages/coding-agent/src/config/model-registry.ts:5717
 - [ ] CAT-136 (P1) A disabled provider yields no API key and `find(provider, id)` returns nothing for it. packages/coding-agent/src/config/model-registry.ts:5838
-- [ ] CAT-137 (P1) A keyless provider without a key source gets the sentinel key "N/A"; keyless login placeholders such as `lm-studio-local` are never sent as a bearer token. packages/coding-agent/src/config/model-provider-discovery.ts:45
+- [x] CAT-137 (P1) A keyless provider without a key source gets the sentinel key "N/A"; keyless login placeholders such as `lm-studio-local` are never sent as a bearer token. packages/coding-agent/src/config/model-provider-discovery.ts:45
 - [ ] CAT-138 (P2) "Concrete auth" excludes the ambient Bedrock and Vertex sentinel values and borrowed env aliases. packages/coding-agent/src/config/model-registry.ts:5736
 - [x] CAT-139 (P2) Providers `local` and `web` are always keyless unless disabled. packages/coding-agent/src/config/model-registry.ts:3138
 - [ ] CAT-140 (P2) A 401 forced refresh drops the cached results of that provider's `!command` keys and headers so they run again. packages/coding-agent/src/config/model-registry.ts:981
@@ -277,7 +277,7 @@ Paths are below upstream `packages/catalog/src`.
 ### Bundled catalog, merge and cache
 
 - [ ] CAT-181 (P1) The bundled catalog is embedded and decoded per provider on first use; lookup by `<provider>/<id>` fails with `unknown model "<spec>" (not in bundled catalog)` or `model must be <provider>/<model-id>, got "<spec>"`. packages/catalog/src/models.ts:75
-- [ ] CAT-182 (P1) Per provider the sources merge static, then cache, then models.dev fallback, then live discovery, later ones winning by id; an additive-only fallback may add ids but never replace bundled metadata. packages/catalog/src/model-manager.ts:276
+- [x] CAT-182 (P1) Per provider the sources merge static, then cache, then models.dev fallback, then live discovery, later ones winning by id; an additive-only fallback may add ids but never replace bundled metadata. packages/catalog/src/model-manager.ts:276
 - [x] CAT-183 (P1) Under online-if-uncached a fresh authoritative cache with an unchanged bundled slice is returned without any network request. packages/catalog/src/model-manager.ts:369
 - [x] CAT-184 (P1) A provider cache is fresh for 2 h by default (negative age counts as stale); a non-authoritative snapshot is retried after 5 min. packages/catalog/src/model-manager.ts:33
 - [x] CAT-185 (P1) A failed first fetch with no prior cache writes nothing, so the next launch retries at once; with a prior cache it is rewritten as non-authoritative and keeps serving. packages/catalog/src/model-manager.ts:496
@@ -329,21 +329,21 @@ Paths are below upstream `packages/catalog/src`.
 
 ### Discovery protocols
 
-- [ ] CAT-225 (P1) OpenAI-compatible discovery sends GET <base>/models (one trailing slash trimmed) with Bearer key if present, 10 s timeout; accepts an array or data/models/result/items; drops entries without id, dedupes and sorts by id. packages/catalog/src/discovery/openai-compatible.ts:147
+- [x] CAT-225 (P1) OpenAI-compatible discovery sends GET <base>/models (one trailing slash trimmed) with Bearer key if present, 10 s timeout; accepts an array or data/models/result/items; drops entries without id, dedupes and sorts by id. packages/catalog/src/discovery/openai-compatible.ts:147
 - [ ] CAT-226 (P2) Its errors read `<host>: GET /models returned HTTP <n>`, `GET /models timed out`, `returned invalid JSON`, `returned no model list` or `Could not reach /models`. packages/catalog/src/discovery/openai-compatible.ts:151
 - [ ] CAT-227 (P2) Ollama Cloud discovery uses /api/tags then /api/show per model for capabilities and context length; base URL defaults to https://ollama.com; DeepSeek V4 output is capped at 65536; decision-capable models become judge rows. packages/catalog/src/provider-models/ollama.ts:135
 - [ ] CAT-228 (P3) Where a catalog is public, a 401 with a key is retried without the key. packages/catalog/src/discovery/openai-compatible.ts:187
 
 ### Built-in provider discovery
 
-- [ ] CAT-229 (P1) anthropic: GET /v1/models (x-api-key, or Bearer plus OAuth beta headers for OAuth tokens), merged over bundled and models.dev data; new ids take display_name, max_input_tokens, max_tokens and image support from the reply; models.dev is consulted even without a key. packages/catalog/src/provider-models/openai-compat.ts:5207
+- [x] CAT-229 (P1) anthropic: GET /v1/models (x-api-key, or Bearer plus OAuth beta headers for OAuth tokens), merged over bundled and models.dev data; new ids take display_name, max_input_tokens, max_tokens and image support from the reply; models.dev is consulted even without a key. packages/catalog/src/provider-models/openai-compat.ts:5207
 - [ ] CAT-230 (P1) openai: api.openai.com/v1 list filtered to Responses-capable ids, plus seed rows it lacks and generated `-pro` reasoning aliases. packages/catalog/src/provider-models/openai-compat.ts:953
-- [ ] CAT-231 (P1) openai-codex: GET <chatgpt backend>/codex/models with originator, version, account-id headers and client_version (x.y.z); custom bases also try /models; 401/402/403 skips that account; authoritative. packages/catalog/src/discovery/codex.ts:129
-- [ ] CAT-232 (P1) google: paged GET /models?key=…&pageSize=100 (at most 25 pages, repeated page token stops), only with a key. packages/catalog/src/discovery/gemini.ts:88
+- [x] CAT-231 (P1) openai-codex: GET <chatgpt backend>/codex/models with originator, version, account-id headers and client_version (x.y.z); custom bases also try /models; 401/402/403 skips that account; authoritative. packages/catalog/src/discovery/codex.ts:129
+- [x] CAT-232 (P1) google: paged GET /models?key=…&pageSize=100 (at most 25 pages, repeated page token stops), only with a key. packages/catalog/src/discovery/gemini.ts:88
 - [ ] CAT-233 (P1) openrouter: chat rows are the tool-capable models with their supported sampling parameters; image, decision, rerank, video, embedding and speech listings add non-chat rows; a successful list replaces the bundled rows; cache is per key. packages/catalog/src/provider-models/openai-compat.ts:2612
 - [ ] CAT-234 (P1) github-copilot: base URL comes from the token (enterprise or account endpoint); list maps chat and decision rows, long-context variants and vision flags; cache is per account and keeps the Copilot wire headers. packages/catalog/src/provider-models/openai-compat.ts:5135
-- [ ] CAT-235 (P1) xai-oauth (subscription): curated models first in their order, then other listed ids, excluding runner and excluded ids. packages/catalog/src/provider-models/openai-compat.ts:1524
-- [ ] CAT-236 (P1) Shared model-metadata catalog: GET https://catalog.stencil.so/models.json.zstd (zstd or JSON) with ETag revalidation and a local copy, `Catalog-Session: new` on the first request, 10 s limit; a failed revalidation serves the in-memory payload; it only adds new ids and fills missing effort ladders. packages/catalog/src/provider-models/openai-compat.ts:215
+- [x] CAT-235 (P1) xai-oauth (subscription): curated models first in their order, then other listed ids, excluding runner and excluded ids. packages/catalog/src/provider-models/openai-compat.ts:1524
+- [x] CAT-236 (P1) Shared model-metadata catalog: GET https://catalog.stencil.so/models.json.zstd (zstd or JSON) with ETag revalidation and a local copy, `Catalog-Session: new` on the first request, 10 s limit; a failed revalidation serves the in-memory payload; it only adds new ids and fills missing effort ladders. packages/catalog/src/provider-models/openai-compat.ts:215
 - [x] CAT-237 (P2) ollama (local): GET /api/tags plus /api/show per model at http://127.0.0.1:11434; context 128000 and max 8192 when unreported; rows use openai-responses at /v1; decision models become judges. packages/catalog/src/provider-models/openai-compat.ts:2453
 - [ ] CAT-238 (P2) lm-studio: http://127.0.0.1:1234/v1 (LM_STUDIO_BASE_URL); native /api/v0 and /api/v1 metadata is fetched within 250 ms for context, vision and decision models. packages/catalog/src/provider-models/openai-compat.ts:3128
 - [x] CAT-239 (P2) vllm: OpenAI-style list from its default or configured base URL, 10 s limit, cache per base URL. packages/catalog/src/provider-models/openai-compat.ts:4694
