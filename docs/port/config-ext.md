@@ -831,7 +831,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-694 (P2) `mcp.builtinTransforms` (boolean; default true): Skip recognized MCP servers that omp's own tools replace (Codex's node_repl while eval runs JavaScript). packages/coding-agent/src/mcp/settings.ts:106
 - [x] EXT-695 (P2) `mcp.renderMarkdownResults` (boolean; default true): Render non-JSON MCP text results as Markdown in the transcript. packages/coding-agent/src/mcp/settings.ts:119
 - [x] EXT-696 (P2) `mcp.notifications` (boolean; default false): Inject MCP resource updates into the agent conversation. packages/coding-agent/src/mcp/settings.ts:131
-- [ ] EXT-697 (P2) `mcp.notificationDebounceMs` (number; default 500): Debounce window in milliseconds for MCP resource updates before injecting them into the conversation. packages/coding-agent/src/mcp/settings.ts:143
+- [ ] EXT-697 (P2) `mcp.notificationDebounceMs` (number; default 500): Debounce window in milliseconds for MCP resource updates before injecting them into the conversation. packages/coding-agent/src/mcp/settings.ts:143 — built and tested in mcp and tasks; waits for a run against a whole program.
 
 ### Settings keys: blob-broker
 
@@ -1199,7 +1199,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-972 (P2) Install validates that every declared extension loads and rolls back package.json, lock and package on any failure. packages/coding-agent/src/extensibility/plugins/manager.ts:454 — built and tested in ext, nothing calls it yet.
 - [ ] EXT-973 (P2) `plugin list|link|uninstall|enable|disable|upgrade|features|config get/set/delete`, `--json`, `--dry-run` (rejected with exit 1 on actions that cannot preview). packages/coding-agent/src/cli/plugin-cli.ts:911 — built and tested in ext, nothing calls it yet.
 - [ ] EXT-974 (P2) `plugin doctor [--fix] [--load-extensions]` reports missing entries, orphan settings and invalid features. packages/coding-agent/src/extensibility/plugins/doctor.ts:45 — built and tested in ext, nothing calls it yet.
-- [ ] EXT-975 (P2) Plugin conventional folders `skills/`, `hooks/pre|post/`, `tools/`, `commands/`, `rules/`, `prompts/`, `agents/`, `.mcp.json` are discovered for enabled npm/link plugins. packages/coding-agent/src/discovery/omp-plugins.ts:50 — built and tested in ext, nothing calls it yet.
+- [ ] EXT-975 (P2) Plugin conventional folders `skills/`, `hooks/pre|post/`, `tools/`, `commands/`, `rules/`, `prompts/`, `agents/`, `.mcp.json` are discovered for enabled npm/link plugins. packages/coding-agent/src/discovery/omp-plugins.ts:50 — the servers of plugins are loaded at start, by `/mcp` and by `/extensions`; waits for a run against a whole program.
 - [ ] EXT-976 (P2) `.omp/plugin-overrides.json` disables plugins or overrides features/settings per project (read-only; invalid file logged and ignored). packages/coding-agent/src/extensibility/plugins/loader.ts:71
 - [x] EXT-977 (P2) Packages whose root `plugin.json` declares Agent Plugins 1.0.0 supply `skills/` and `mcp.json` through the portable loader; an invalid manifest suppresses legacy discovery. packages/coding-agent/src/discovery/agent-plugin-format.ts:5
 - [x] EXT-978 (P2) Manifest paths must stay inside the plugin directory and `${CLAUDE_PLUGIN_ROOT}`-style placeholders are substituted. packages/coding-agent/src/discovery/substitute-plugin-root.ts:4
@@ -1233,7 +1233,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### MCP config
 
-- [ ] EXT-1000 (P1) Servers come from `.omp/mcp.json`, `.omp/.mcp.json`, `<agentDir>/mcp.json|.mcp.json`, extension packages, Claude, Agent Plugins, marketplace plugins, Codex, OpenCode, root `mcp.json`/`.mcp.json`, in that priority; first name wins, no merging. docs/mcp-config.md:40 — built and tested in ext, nothing calls it yet.
+- [ ] EXT-1000 (P1) Servers come from `.omp/mcp.json`, `.omp/.mcp.json`, `<agentDir>/mcp.json|.mcp.json`, extension packages, Claude, Agent Plugins, marketplace plugins, Codex, OpenCode, root `mcp.json`/`.mcp.json`, in that priority; first name wins, no merging. docs/mcp-config.md:40 — the servers of plugins are loaded at start, by `/mcp` and by `/extensions`; waits for a run against a whole program.
 - [x] EXT-1001 (P1) File shape `{$schema?, mcpServers, disabledServers, enabledServers}`; names ≤100 chars of letters, digits, `_ - . :` and single spaces. packages/coding-agent/src/mcp/config-writer.ts:226
 - [x] EXT-1002 (P1) Server fields: `type` stdio|http|sse, `command,args,env,cwd`, `url,headers`, `enabled`, `timeout` (ms, 0 off), `auth`, `oauth`; URL-only infers http, command infers stdio. packages/coding-agent/src/mcp/types.ts:58
 - [x] EXT-1003 (P2) OMP-only fields `requestIdFormat`, `platforms` (else skipped silently, listed under Other platforms), `instructions:false`; ignored in imported foreign configs (platforms list with a bad value is ignored with a warning). docs/mcp-config.md:105
@@ -1244,7 +1244,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-1008 (P2) `mcp.enableProjectConfig=false` removes all project sources before dedupe. packages/coding-agent/src/mcp/config.ts:27
 - [x] EXT-1009 (P2) `${VAR}` and `${VAR:-default}` expand in OMP-native and root files; unresolved stay literal. docs/mcp-config.md:412
 - [ ] EXT-1010 (P2) At connect, `env` and `headers` values starting `!` run as a shell command (10s, stdout trimmed, cached; rerun on reconnect or 401/403; failure omits the key, retried after 30s); else a value naming a set env var is replaced, else literal. docs/mcp-config.md:436
-- [ ] EXT-1011 (P2) Portable Agent Plugin servers expand only `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`, keep other values literal and lock headers to the origin. docs/mcp-config.md:432
+- [ ] EXT-1011 (P2) Portable Agent Plugin servers expand only `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`, keep other values literal and lock headers to the origin. docs/mcp-config.md:432 — loaded at start; waits for a run against a whole program.
 - [x] EXT-1012 (P2) Claude marketplace plugin timeouts under 1000 are ignored with a warning. docs/mcp-config.md:113
 - [ ] EXT-1013 (P2) Built-in drops: browser MCP servers while the browser prelude is callable; Codex `node_repl` while eval JS is on (`mcp.builtinTransforms`); Exa servers when native Exa search covers them. docs/mcp-config.md:611
 - [x] EXT-1014 (P2) `mcp.allowedServers` / `--only-mcp a,b` load only the named servers. docs/mcp-config.md:513
@@ -1259,12 +1259,12 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-1020 (P1) A failing server is reported and the others still work; discovery failure leaves no MCP tools and one error. docs/mcp-runtime-lifecycle.md:27
 - [x] EXT-1021 (P2) A model name in the `mcp__server__tool` spelling resolves to the registered tool. packages/coding-agent/src/mcp/tool-bridge.ts:797
 - [ ] EXT-1022 (P2) Tool results: text and images inline; audio and blobs saved as session artifacts; resources shown as `[Resource: <uri>]`; progress shown, updated at most every 50ms. packages/coding-agent/src/mcp/tool-bridge.ts:336
-- [ ] EXT-1023 (P2) Server instructions appear in an `MCP Server Instructions` prompt section (unless `instructions:false`); later changes arrive as a hidden notice so the cached prefix survives. docs/mcp-config.md:109
+- [ ] EXT-1023 (P2) Server instructions appear in an `MCP Server Instructions` prompt section (unless `instructions:false`); later changes arrive as a hidden notice so the cached prefix survives. docs/mcp-config.md:109 — the notice is built and tested in tasks; waits for a run against a whole program.
 - [ ] EXT-1024 (P2) A server with more than `mcp.namespaceThreshold` (12) tools becomes one namespace command/eval global `mcp-<server>` with grouped subcommands and `--help`. packages/coding-agent/src/mcp/namespaces.ts:154
 - [ ] EXT-1025 (P2) `mcp.evalNamespaces` exposes servers as callable globals in eval cells (JS and Python). packages/coding-agent/src/mcp/eval-namespaces.ts:2
 - [ ] EXT-1026 (P2) Tool approval policies are written against the `mcp__` registry names, also for namespaced members. packages/coding-agent/src/mcp/tool-bridge.ts:879
 - [x] EXT-1027 (P2) A call to a server still connecting answers `MCP server "s" is still connecting; tool "t" is not yet available. Retry after the MCP connection completes.`. packages/coding-agent/src/sdk.ts:680
-- [ ] EXT-1028 (P2) Print/json mode waits for every server to list tools up to `OMP_MCP_TIMEOUT_MS` (30s); stragglers are named on stderr, `OMP_MCP_REQUIRE_READY=1` exits 1. docs/mcp-config.md:117
+- [ ] EXT-1028 (P2) Print/json mode waits for every server to list tools up to `OMP_MCP_TIMEOUT_MS` (30s); stragglers are named on stderr, `OMP_MCP_REQUIRE_READY=1` exits 1. docs/mcp-config.md:117 — built and tested in mcp and modes; waits for a run against a whole program.
 - [x] EXT-1029 (P2) Timeouts: `OMP_MCP_TIMEOUT_MS` over server `timeout`, default 10 min for tool calls (at least the tool's own timeout arg + 30s), 30s otherwise; progress restarts the deadline up to 1h. docs/mcp-protocol-transports.md:48
 - [x] EXT-1030 (P2) Cancel or deadline sends `notifications/cancelled` and fails the call at once. docs/mcp-protocol-transports.md:48
 - [x] EXT-1031 (P2) A retryable failure (connect, reset, closed, HTTP 404/502/503, expired session) reconnects and retries once; a request that may have reached the server is never replayed. packages/coding-agent/src/mcp/tool-bridge.ts:88
@@ -1277,7 +1277,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 ### MCP resources and prompts
 
 - [ ] EXT-1037 (P2) Resources and templates are read with `read mcp://<uri>`; the prompt lists them. packages/coding-agent/src/sdk.ts:665
-- [ ] EXT-1038 (P2) With `mcp.notifications` on, resource subscriptions are opened and updates are injected into the session (`server="…" uri=…`, hint to read). packages/coding-agent/src/sdk.ts:7547
+- [ ] EXT-1038 (P2) With `mcp.notifications` on, resource subscriptions are opened and updates are injected into the session (`server="…" uri=…`, hint to read). packages/coding-agent/src/sdk.ts:7547 — built and tested in mcp and tasks; waits for a run against a whole program.
 - [x] EXT-1039 (P2) Each server prompt becomes the slash command `/<server>:<prompt>`; arguments positional or `name=value`, missing required ones throw `Missing required argument(s) for /s:p: … — usage: …`. packages/coding-agent/src/sdk.ts:1813
 
 ### MCP transports and protocol
