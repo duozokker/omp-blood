@@ -117,7 +117,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Settings keys: appearance, input, startup
 
-- [x] EXT-067 (P1) `setupVersion` (number; default 0): version of the first-run setup last completed; a lower value re-runs newer setup steps. packages/coding-agent/src/modes/settings.ts:34
+- [ ] EXT-067 (P1) `setupVersion` (number; default 0): version of the first-run setup last completed; a lower value re-runs newer setup steps. packages/coding-agent/src/modes/settings.ts:34 — built and tested in config, nothing calls it yet.
 - [x] EXT-068 (P1) `autoResume` (boolean; default false): Automatically resume the most recent session in the current directory. If its model cannot be restored and model fallback is disabled, interactive startup warns and starts a new session without the saved history. packages/coding-agent/src/modes/settings.ts:36
 - [x] EXT-069 (P1) `git.enabled` (boolean; default true): Show git branch, status, and PR information in the TUI and watch repository metadata. packages/coding-agent/src/modes/settings.ts:49
 - [x] EXT-070 (P1) `theme.dark` (string; default "titanium"): Theme used when the terminal has a dark background. packages/coding-agent/src/modes/settings.ts:80
@@ -225,7 +225,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-172 (P2) `emojiAutocomplete` (boolean; default true): Suggest emojis from `:name:` shortcodes and expand text emoticons like `:D` or `:-)`. packages/coding-agent/src/modes/settings.ts:1719
 - [x] EXT-173 (P2) `paste.largeMenuThreshold` (number; default 100): When a paste reaches this many lines, offer a menu to wrap it in a code block, wrap it in XML tags, or save it to a file. 0 disables the menu (large pastes still collapse to a chip). packages/coding-agent/src/modes/settings.ts:1731
 - [x] EXT-174 (P2) `paste.autoFileThreshold` (number; default 2000): pastes over this many lines preselect "Attach as local file" in the large-paste menu; 0 keeps usual order. packages/coding-agent/src/modes/settings.ts:1751
-- [ ] EXT-175 (P2) `startup.modelScopeNotice` (boolean; default false): On startup, list the models Ctrl+P cycles through when --models or enabledModels scopes them. Quiet Startup still suppresses it. packages/coding-agent/src/modes/settings.ts:1784
+- [x] EXT-175 (P2) `startup.modelScopeNotice` (boolean; default false): On startup, list the models Ctrl+P cycles through when --models or enabledModels scopes them. Quiet Startup still suppresses it. packages/coding-agent/src/modes/settings.ts:1784
 - [ ] EXT-176 (P2) `startup.showSplash` (boolean; default false): Show the full animated setup splash on normal interactive startup without rerunning setup. Quiet Startup and reduced or no Motion still suppress it. packages/coding-agent/src/modes/settings.ts:1797
 - [ ] EXT-177 (P2) `update.channel` (enum {"stable", "canary"}; default "stable"): Update channel used by omp update and the startup update check. packages/coding-agent/src/modes/settings.ts:1834
 - [ ] EXT-178 (P2) `update.auto` (boolean; default false): Install omp updates in the background on startup; the next launch runs the new version. packages/coding-agent/src/modes/settings.ts:1857
@@ -264,7 +264,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-208 (P2) `images.describeForTextModels` (boolean; default true): When an image is attached to a model without vision support, save it under local:// and inject a description from a vision-capable model instead of dropping it. packages/coding-agent/src/session/settings.ts:266
 - [ ] EXT-209 (P2) `expandThinkingBlocks` (boolean; default false): Keep finished thinking blocks expanded instead of collapsing them when the turn ends. packages/coding-agent/src/session/settings.ts:310
 - [ ] EXT-210 (P2) `proseOnlyThinking` (boolean; default true): Omit code blocks from thinking summaries and replace them with an ellipsis. packages/coding-agent/src/session/settings.ts:323
-- [ ] EXT-211 (P2) `omitThinking` (boolean; default false): Instruct upstream providers to completely omit thinking summaries from responses (where supported). packages/coding-agent/src/session/settings.ts:335
+- [x] EXT-211 (P2) `omitThinking` (boolean; default false): Instruct upstream providers to completely omit thinking summaries from responses (where supported). packages/coding-agent/src/session/settings.ts:335
 - [x] EXT-212 (P2) `thinkingProgressUpdates` (boolean; default false): Show the short progress notes a model writes between tool calls instead of thinking summaries (Claude Fable 5, Mythos 5.1+, Opus 5.5, Sonnet 5.5). packages/coding-agent/src/session/settings.ts:347
 - [x] EXT-213 (P2) `thinkingTitles` (boolean; default false): Show short live titles of what the model is working on instead of thinking summaries (Claude 4 and later on the Anthropic API; beta, rejected for HIPAA-enabled organizations). packages/coding-agent/src/session/settings.ts:360
 - [ ] EXT-214 (P2) `externalThinking` (boolean; default false): Private scratchpad; not shown to user. Disables supported GPT, Claude, and Gemini reasoning. packages/coding-agent/src/session/settings.ts:373
@@ -277,7 +277,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-221 (P2) `inlineToolDescriptors` (enum {"auto", "on", "off"}; default "auto"): Render full tool descriptors in the system prompt and strip top-level/nested descriptions from provider tool schemas so descriptor text is sent once. Auto enables this for Gemini models and disables it otherwise. packages/coding-agent/src/session/settings.ts:462
 - [x] EXT-222 (P2) `includeModelInPrompt` (boolean; default true): Surface the active model identifier in the system prompt so the agent knows which model it is. packages/coding-agent/src/session/settings.ts:485
 - [x] EXT-223 (P2) `systemPromptTemplates` (record; default {}): Per-model system prompt: model-selector substring (case-insensitive) → template path. Config-file only. Templates should be copies of the bundled `src/prompts/system/system-prompt.md`; see docs/system-prompt-customization.md. packages/coding-agent/src/session/settings.ts:534
-- [x] EXT-224 (P2) `includeWorkspaceTree` (boolean; default false): Render the workspace directory tree in the system prompt. WARNING: This can bust prompt caching across sessions when files are modified. packages/coding-agent/src/session/settings.ts:547
+- [ ] EXT-224 (P2) `includeWorkspaceTree` (boolean; default false): Render the workspace directory tree in the system prompt. WARNING: This can bust prompt caching across sessions when files are modified. packages/coding-agent/src/session/settings.ts:547 — built and tested in prompt, nothing calls it yet.
 - [x] EXT-225 (P2) `skillful` (boolean; default true): List available skills in the system prompt; disable to save context and toggle per-session with /skillful. packages/coding-agent/src/session/settings.ts:560
 - [x] EXT-226 (P2) `personality` (enum {"default", "friendly", "pragmatic", "none"}; default "default"): Communication style rendered into the system prompt's personality block. packages/coding-agent/src/session/settings.ts:576
 - [x] EXT-227 (P2) `temperature` (number; default -1): Sampling temperature (0 = deterministic, 1 = creative, -1 = provider default). packages/coding-agent/src/session/settings.ts:608
@@ -320,7 +320,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-264 (P2) `providers.openaiResponsesWebsockets` (boolean; default false): Opt in for catalog-supported standard Responses models; model or request false disables it. packages/coding-agent/src/session/settings.ts:1349
 - [ ] EXT-265 (P2) `providers.deltaTunnel` (boolean; default true): Send omp pass and auth-gateway requests over one WebSocket per session, uploading only what changed since the previous request; falls back to HTTP when the server refuses it. packages/coding-agent/src/session/settings.ts:1365
 - [ ] EXT-266 (P2) `providers.openaiLiveSteering` (boolean; default false): Deliver messages typed while a GPT-6 response streams into that response over the Codex WebSocket, instead of waiting for the next tool boundary. packages/coding-agent/src/session/settings.ts:1378
-- [ ] EXT-267 (P2) `providers.geminiStreamToolArguments` (boolean; default false): Stream Gemini 3+ tool-call arguments as they are generated (Vertex AI, Google AI Ultra). Long calls show progress instead of a silent stream, but fail as malformed far more often. packages/coding-agent/src/session/settings.ts:1391
+- [x] EXT-267 (P2) `providers.geminiStreamToolArguments` (boolean; default false): Stream Gemini 3+ tool-call arguments as they are generated (Vertex AI, Google AI Ultra). Long calls show progress instead of a silent stream, but fail as malformed far more often. packages/coding-agent/src/session/settings.ts:1391
 - [ ] EXT-268 (P2) `providers.muse-code.storeResponses` (boolean; default false; env PI_MUSE_STORE_RESPONSES (overrides all layers)): Store Muse Code results on Meta's servers so a turn whose connection drops is recovered instead of re-run. Stored runs keep prompts and outputs on Meta's side. packages/coding-agent/src/session/settings.ts:1404
 - [ ] EXT-269 (P2) `providers.antigravity-cli.conversationSweep` (boolean; default true): Config-file only: daily deletion of agy conversations untouched for 14 days. packages/coding-agent/src/session/settings.ts:1422
 - [ ] EXT-270 (P2) `providers.openai-codex.daybreak` (boolean; default true): Automatically request the Daybreak Blue cyber access program on ChatGPT accounts eligible for it. OpenAI may use content from Daybreak Blue sessions to improve its models. Does not cover dedicated Daybreak Blue models (gpt-daybreak-blue-*), which may still run as Daybreak sessions. packages/coding-agent/src/session/settings.ts:1429
@@ -331,7 +331,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-275 (P2) `providers.cacheWarmingCompactTokens` (number; default 150_000): Prompt tokens from which a long tool call may be bridged with compaction; the lower of this and the window percent applies. packages/coding-agent/src/session/settings.ts:1564
 - [ ] EXT-276 (P2) `providers.streamFirstEventTimeoutSeconds` (number; default -1): Seconds to wait for the first model stream event; -1 uses provider/env defaults, 0 disables the watchdog. packages/coding-agent/src/session/settings.ts:1584
 - [ ] EXT-277 (P2) `providers.streamIdleTimeoutSeconds` (number; default -1): Seconds a model stream may stay silent between events; -1 uses provider/env defaults, 0 disables the watchdog. packages/coding-agent/src/session/settings.ts:1604
-- [ ] EXT-278 (P2) `providers.openrouterVariant` (enum {"default", "nitro", "floor", "online", "exacto"}; default "default"): Default routing-variant suffix appended to OpenRouter model IDs (overridden when the selector already names a variant). packages/coding-agent/src/session/settings.ts:1624
+- [x] EXT-278 (P2) `providers.openrouterVariant` (enum {"default", "nitro", "floor", "online", "exacto"}; default "default"): Default routing-variant suffix appended to OpenRouter model IDs (overridden when the selector already names a variant). packages/coding-agent/src/session/settings.ts:1624
 - [x] EXT-279 (P2) `providers.fetch` (enum {"auto", "local", "parallel", "firecrawl", "jina"}; default "auto"): Reader backend priority for the fetch/read URL tool. packages/coding-agent/src/session/settings.ts:1649
 - [x] EXT-280 (P2) `providers.webSearchProviderChoice` (boolean; default false): Let the model pick one engine from your web search chain per request. A picked engine does not fall back to the rest of the chain. packages/coding-agent/src/session/settings.ts:1678
 - [x] EXT-281 (P2) `providers.webKeyless` (boolean; default true): Let web search and URL reading use third-party services without your credential: keyless Parallel, Exa, Firecrawl, Keenable, and Perplexity, the Jina reader, and scraped engines (Startpage, DuckDuckGo, Ecosia, Google, Mojeek, Hacker News). Off, only services you configured run. packages/coding-agent/src/session/settings.ts:1696
@@ -343,12 +343,12 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-287 (P2) `claudeResets.minBlockedMinutes` (number; default 60): Only auto-redeem when the natural unblock — the latest reset among the exhausted covered windows — is at least this many minutes away. A 5-hour-only reset is never used for a weekly or model-scoped block. packages/coding-agent/src/session/settings.ts:1829
 - [ ] EXT-288 (P2) `claudeResets.keepCredits` (number; default 0): Keep at least this many Claude resets banked (0 allows the last eligible reset to be spent automatically). The reserve applies to early salvage, but not to eligible resets expiring within 5 minutes. packages/coding-agent/src/session/settings.ts:1842
 - [ ] EXT-289 (P2) `claudeResets.salvageHorizonHours` (number; default 12): With auto-redeem enabled, use a server-selected Cedar reset within this many hours of expiry when its covered windows have meaningful usage. 0 disables early salvage; eligible Cedar or Juniper resets expiring within 5 minutes are still attempted regardless of usage or reserve. Provider limit requirements still apply. packages/coding-agent/src/session/settings.ts:1855
-- [ ] EXT-290 (P2) `thinkingBudgets.minimal` (number; default 1024): token budget sent for thinking level minimal. packages/coding-agent/src/session/settings.ts:1903
-- [ ] EXT-291 (P2) `thinkingBudgets.low` (number; default 2048): token budget sent for thinking level low. packages/coding-agent/src/session/settings.ts:1905
-- [ ] EXT-292 (P2) `thinkingBudgets.medium` (number; default 8192): token budget sent for thinking level medium. packages/coding-agent/src/session/settings.ts:1907
-- [ ] EXT-293 (P2) `thinkingBudgets.high` (number; default 16384): token budget sent for thinking level high. packages/coding-agent/src/session/settings.ts:1909
-- [ ] EXT-294 (P2) `thinkingBudgets.xhigh` (number; default 32768): token budget sent for thinking level xhigh. packages/coding-agent/src/session/settings.ts:1911
-- [ ] EXT-295 (P2) `thinkingBudgets.max` (number; default 32768): token budget sent for thinking level max. packages/coding-agent/src/session/settings.ts:1913
+- [x] EXT-290 (P2) `thinkingBudgets.minimal` (number; default 1024): token budget sent for thinking level minimal. packages/coding-agent/src/session/settings.ts:1903
+- [x] EXT-291 (P2) `thinkingBudgets.low` (number; default 2048): token budget sent for thinking level low. packages/coding-agent/src/session/settings.ts:1905
+- [x] EXT-292 (P2) `thinkingBudgets.medium` (number; default 8192): token budget sent for thinking level medium. packages/coding-agent/src/session/settings.ts:1907
+- [x] EXT-293 (P2) `thinkingBudgets.high` (number; default 16384): token budget sent for thinking level high. packages/coding-agent/src/session/settings.ts:1909
+- [x] EXT-294 (P2) `thinkingBudgets.xhigh` (number; default 32768): token budget sent for thinking level xhigh. packages/coding-agent/src/session/settings.ts:1911
+- [x] EXT-295 (P2) `thinkingBudgets.max` (number; default 32768): token budget sent for thinking level max. packages/coding-agent/src/session/settings.ts:1913
 - [x] EXT-296 (P2) `session.warnCost` (number; default unset): Session-tree spend (USD) at which omp warns once; `--warn-cost` overrides it for one run. packages/coding-agent/src/session/settings.ts:1934
 - [x] EXT-297 (P2) `session.maxCost` (number; default unset): Session-tree spend (USD) at which omp stops sending model requests; `--max-cost` overrides it for one run. packages/coding-agent/src/session/settings.ts:1942
 
@@ -567,8 +567,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-475 (P2) `todo.eager` (enum {"default", "preferred", "always"}; default "default"): How strongly to push automatic todo-list creation after the first message. packages/coding-agent/src/tools/settings.ts:648
 - [x] EXT-476 (P2) `todo.backend` (string; default "native"): Extension that the todo list is mirrored to; Native keeps it in the session only. packages/coding-agent/src/tools/settings.ts:673
 - [ ] EXT-477 (P2) `tasks.todoClearDelay` (number; default 60): Delay before completed or abandoned todos are removed from the todo widget. packages/coding-agent/src/tools/settings.ts:686
-- [ ] EXT-478 (P2) `glob.enabled` (boolean; default true): Enable the glob tool for glob-based file lookup. packages/coding-agent/src/tools/settings.ts:708
-- [ ] EXT-479 (P2) `grep.enabled` (boolean; default true): Enable the grep tool for regex content search. packages/coding-agent/src/tools/settings.ts:720
+- [x] EXT-478 (P2) `glob.enabled` (boolean; default true): Enable the glob tool for glob-based file lookup. packages/coding-agent/src/tools/settings.ts:708
+- [x] EXT-479 (P2) `grep.enabled` (boolean; default true): Enable the grep tool for regex content search. packages/coding-agent/src/tools/settings.ts:720
 - [x] EXT-480 (P2) `grep.contextBefore` (number; default 0): Lines of context before each grep match. packages/coding-agent/src/tools/settings.ts:732
 - [x] EXT-481 (P2) `grep.contextAfter` (number; default 0): Lines of context after each grep match. packages/coding-agent/src/tools/settings.ts:751
 - [x] EXT-482 (P2) `astGrep.enabled` (boolean; default false): Enable the ast_grep tool for structural AST search. packages/coding-agent/src/tools/settings.ts:771
@@ -626,7 +626,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-534 (P2) `browser.screenshotDir` (string; default unset): Directory to save screenshots. If unset, screenshots go to a temp file. Supports ~. Examples: ~/Downloads, ~/Desktop, /sdcard/Download (Android). packages/coding-agent/src/tools/browser/settings.ts:196
 - [x] EXT-535 (P3) `launch.enabled` (boolean; default true): Enable named bash services and proc:// supervision for shared long-running project processes. packages/coding-agent/src/tools/settings.ts:923
 - [x] EXT-536 (P3) `launch.persist` (boolean; default false): services started by a run keep running after omp exits. packages/coding-agent/src/tools/settings.ts:939
-- [x] EXT-537 (P3) `launch.ownerNotifications` (boolean; default true): off registers started services without an owner, so no session gets their exit/notify events unless a `notify` regex is given. packages/coding-agent/src/tools/settings.ts:948
+- [ ] EXT-537 (P3) `launch.ownerNotifications` (boolean; default true): off registers started services without an owner, so no session gets their exit/notify events unless a `notify` regex is given. packages/coding-agent/src/tools/settings.ts:948 — built and tested in shell, nothing calls it yet.
 - [x] EXT-538 (P3) `commit.enabled` (boolean; default true): Enable the commit eval prelude and /commit: commit only the lines this agent and its subagents wrote. packages/coding-agent/src/tools/settings.ts:1004
 - [x] EXT-539 (P3) `dev.autoqa` (boolean; default true; env PI_AUTO_QA (overrides all layers)): Automated tool issue reporting (`report_issue`). On by default; the first report asks for consent, and denying it disables reporting until re-enabled explicitly. packages/coding-agent/src/tools/settings.ts:1506
 - [x] EXT-540 (P3) `dev.autoqaPush.endpoint` (string; default "https://qa.omp.sh/v1/grievances"): Full URL receiving Auto QA JSON reports (default https://qa.omp.sh/v1/grievances). packages/coding-agent/src/tools/settings.ts:1520
@@ -734,7 +734,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-627 (P2) `task.agentPrewalk` (record; default {} as Record<string; reset to default for rpc/acp): map of agent name to prewalk setting. packages/coding-agent/src/task/settings.ts:841
 - [x] EXT-628 (P2) `task.agentMcp` (record; default {} as Record<string; reset to default for rpc/acp): Per-agent MCP servers (agent name → `mcp:` value: `"*"`, `"none"`, or server names), replacing the agent's frontmatter `mcp:` without unpacking it. Agents without an entry keep their frontmatter. packages/coding-agent/src/task/settings.ts:852
 - [x] EXT-629 (P2) `task.agentPrewalkAuto` (record; default {} as Record<string; reset to default for rpc/acp): map of agent name to automatic-prewalk setting. packages/coding-agent/src/task/settings.ts:872
-- [x] EXT-630 (P2) `task.agentAdvisor` (record; default {} as Record<string; reset to default for rpc/acp): map of agent name to advisor setting. packages/coding-agent/src/task/settings.ts:879
+- [ ] EXT-630 (P2) `task.agentAdvisor` (record; default {} as Record<string; reset to default for rpc/acp): map of agent name to advisor setting. packages/coding-agent/src/task/settings.ts:879 — built and tested in catalog, nothing calls it yet.
 - [x] EXT-631 (P2) `task.prewalk` (boolean; default false): Arm prewalk for the bundled generic `task` subagent: it starts on its resolved model, plans and begins the implementation, then hands off to the 'smol' role at its first edit/write. Per-agent overrides (task.agentPrewalk, configured from the /agents hub) and user agent `prewalk` frontmatter apply regardless of this toggle. packages/coding-agent/src/task/settings.ts:886
 - [ ] EXT-632 (P2) `task.showResolvedModelBadge` (boolean; default false): Display the actual model ID used by each subagent in the task widget status line. packages/coding-agent/src/task/settings.ts:899
 
@@ -947,7 +947,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-771 (P2) `speech.cloud` (boolean; default false): Vocalize through the configured cloud speech models (openai-speech/xai-tts/xiaomi-tts) in modelRoles.speech and its fallbacks, sending each spoken segment to that endpoint. Off keeps vocalization on local Phonon. packages/coding-agent/src/tts/settings.ts:54
 - [ ] EXT-772 (P2) `speech.mode` (enum {"all", "assistant", "yield"}; default "assistant"): What to speak: all = assistant messages + thinking; assistant = messages only; yield = only the final message at turn end. packages/coding-agent/src/tts/settings.ts:67
 - [ ] EXT-773 (P2) `speech.enhanced` (boolean; default false): Rewrite assistant output into natural spoken prose with the tiny/smol model before synthesis (describes code, drops links and markdown). Falls back to mechanical cleanup on failure. packages/coding-agent/src/tts/settings.ts:86
-- [x] EXT-774 (P2) `speech.voice` (enum of TTS_LOCAL_VOICES.map(voice => voice.id) as readonly string[]; default "harper"): Phonon voice used when speaking the assistant's output aloud. packages/coding-agent/src/tts/settings.ts:99
+- [ ] EXT-774 (P2) `speech.voice` (enum of TTS_LOCAL_VOICES.map(voice => voice.id) as readonly string[]; default "harper"): Phonon voice used when speaking the assistant's output aloud. packages/coding-agent/src/tts/settings.ts:99 — built and tested in voice, nothing calls it yet.
 - [ ] EXT-775 (P2) `speech.speed` (number; default 1): Speaking rate when reading the assistant's output aloud. 1 = normal; clamped to 0.8–1.3. packages/coding-agent/src/tts/settings.ts:113
 
 ### Secrets: modes, sources, secrets.yml
@@ -982,7 +982,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-797 (P2) Streaming output withholds a trailing run that could start a placeholder, so partial placeholders are never shown. packages/coding-agent/src/secrets/placeholder.ts:347
 - [x] EXT-798 (P2) Native Responses replay plaintext fields are walked (message text, tool args/results, dynamic tool descriptions); encrypted reasoning, ids, tool names and images are not. packages/coding-agent/src/secrets/message-transform.ts:181
 - [x] EXT-799 (P2) Keyed placeholders are sent to the model as short `SEC<n>` references valid for one request only, numbers not colliding with ones already in the text. packages/coding-agent/src/secrets/wire-aliases.ts:40
-- [ ] EXT-800 (P3) Raw SSE frames shown in diagnostics are masked line by line. packages/coding-agent/src/secrets/provider-stream.ts:68
+- [x] EXT-800 (P3) Raw SSE frames shown in diagnostics are masked line by line. packages/coding-agent/src/secrets/provider-stream.ts:68
 
 ### Secrets: paste detection, named secrets, CLI
 
@@ -1134,7 +1134,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-919 (P2) `registerTool` adds a model tool (zod/arktype/typebox schema, `execute(id, params, signal, onUpdate, ctx)`, render hooks, `approval`, `loadMode`); it overrides a built-in of the same name. packages/coding-agent/src/extensibility/extensions/types.ts:2349
 - [ ] EXT-920 (P2) `registerCommand(name,{description,getArgumentCompletions,handler})` adds a slash command whose handler gets `waitForIdle`, `newSession`, `switchSession`, `branch`, `navigateTree`, `reload`, `compact`. packages/coding-agent/src/extensibility/extensions/types.ts:1253
 - [x] EXT-921 (P2) `registerShortcut(chord)`: reserved chords are never bound (warn `Extension shortcut conflicts with built-in shortcut`); between extensions the last loaded wins. packages/coding-agent/src/extensibility/extensions/runner.ts:1751
-- [ ] EXT-922 (P2) `registerFlag(name,{type:boolean|string,default})` adds a CLI flag read with `getFlag`. packages/coding-agent/src/extensibility/extensions/loader.ts:462
+- [x] EXT-922 (P2) `registerFlag(name,{type:boolean|string,default})` adds a CLI flag read with `getFlag`. packages/coding-agent/src/extensibility/extensions/loader.ts:462 Proof: app/extension_calls_tests.blood, registered boolean and string values, prompt and unknown flag.
 - [ ] EXT-923 (P2) `sendMessage` delivers `steer` (default while streaming), `followUp`, `nextTurn` or `aside`, with `triggerTurn`; `excludeFromContext` rows are shown and saved but never sent to the model. docs/extensions.md:422
 - [ ] EXT-924 (P2) `sendUserMessage` submits text/images without command or template expansion, attributed to the user unless `attribution: "agent"`. docs/extensions.md:432
 - [x] EXT-925 (P2) `appendEntry(customType,data)`, `registerMessageRenderer`, thinking and text renderers, `registerTranscriptPresenter` (returns unregister). packages/coding-agent/src/extensibility/extensions/types.ts:2559
@@ -1154,16 +1154,16 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-939 (P2) `ctx.sessionModes` (TUI) gets/sets plan, vibe, goal, loop modes, refusing with `busy|conflict|disabled|invalid_request`; `extensionHandlers.modeControl=false` refuses `set`. packages/coding-agent/src/extensibility/extensions/types.ts:1870
 - [ ] EXT-940 (P2) `ctx.getContextUsage`/`getContextBreakdown`, `getAsyncJobSnapshot`/`cancelAsyncJob`, `getApprovalMode`, `resolveToolApproval`, `resolvePlanReview`, `openPlanReview`. packages/coding-agent/src/extensibility/extensions/types.ts:705
 - [ ] EXT-941 (P2) `ctx.memory` (status/search/save) and `ctx.annotations` (submit/open; LLM review diffs over 50000 chars or 20 files rejected). docs/extensions.md:508
-- [x] EXT-942 (P2) `registerTodoBackend({id,replace,apply?})`: `replace` gets the whole list after each change; `apply` may refuse a `todo` call (`Todo backend "<id>" did not accept this change: <reason>`), waited about 10s. packages/coding-agent/src/extensibility/extensions/runner.ts:2043
+- [ ] EXT-942 (P2) `registerTodoBackend({id,replace,apply?})`: `replace` gets the whole list after each change; `apply` may refuse a `todo` call (`Todo backend "<id>" did not accept this change: <reason>`), waited about 10s. packages/coding-agent/src/extensibility/extensions/runner.ts:2043 — built and tested in ext, nothing calls it yet.
 - [ ] EXT-943 (P2) A custom/extension tool's `approval` and render hooks take part in the approval dialog and the transcript; a throwing renderer falls back to the generic card. packages/coding-agent/src/extensibility/extensions/wrapper.ts:101
 - [ ] EXT-944 (P3) `ctx.startLive` runs a `/live` voice session on an extension-owned WebRTC peer. docs/extensions.md:595
-- [x] EXT-945 (P3) `registerFileWriteFallback`/`registerFileDeleteFallback`: tried in order when a write or delete is denied; a throwing handler is skipped. packages/coding-agent/src/extensibility/extensions/runner.ts:1349
-- [x] EXT-946 (P3) `registerLinkScheme` (two or more characters, not a standard or omp scheme) and `registerComposerShape` (not a built-in id). packages/coding-agent/src/extensibility/extensions/loader.ts:405
+- [ ] EXT-945 (P3) `registerFileWriteFallback`/`registerFileDeleteFallback`: tried in order when a write or delete is denied; a throwing handler is skipped. packages/coding-agent/src/extensibility/extensions/runner.ts:1349 — built and tested in ext, nothing calls it yet.
+- [ ] EXT-946 (P3) `registerLinkScheme` (two or more characters, not a standard or omp scheme) and `registerComposerShape` (not a built-in id). packages/coding-agent/src/extensibility/extensions/loader.ts:405 — built and tested in ext, nothing calls it yet.
 - [x] EXT-947 (P3) `ctx.invokeTool` delegates to a native built-in; unknown name fails, depth over 8 fails. packages/coding-agent/src/extensibility/extensions/runner.ts:2235
 
 ### Extension dispatch
 
-- [ ] EXT-948 (P2) Most handlers get 30s (`EXTENSION_HANDLER_TIMEOUT_MS`), `session_shutdown` runs concurrently with 2s; time in UI dialogs does not count for gate events; timeouts are logged `Extension handler timed out`. packages/coding-agent/src/extensibility/extensions/runner.ts:173
+- [x] EXT-948 (P2) Most handlers get 30s (`EXTENSION_HANDLER_TIMEOUT_MS`), `session_shutdown` runs concurrently with 2s; time in UI dialogs does not count for gate events; timeouts are logged `Extension handler timed out`. packages/coding-agent/src/extensibility/extensions/runner.ts:173 Proof: ext58-timers.mjs against the bundled host in box, with a delayed UI reply and short test limits.
 - [x] EXT-949 (P2) `tool_call` uses `extensionHandlers.toolCallTimeoutMs` (30000) and fails closed: the tool is blocked with `Extension failed, blocking execution: <error>`. packages/coding-agent/src/extensibility/extensions/wrapper.ts:429
 - [x] EXT-950 (P2) Handler exceptions on other events are reported as extension errors with path and event, without stopping other handlers. packages/coding-agent/src/extensibility/extensions/runner.ts:2153
 - [ ] EXT-951 (P2) A `tool_call` revision of input is what gets approved and run; a preflight veto throws its reason; if session or cwd changed meanwhile the call fails `Session or working directory changed before the tool could run`. packages/coding-agent/src/extensibility/extensions/wrapper.ts:506
@@ -1175,8 +1175,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-954 (P2) Custom tools are modules in `<agentDir>/tools` and `.omp/tools` (`*.ts|js`, `<dir>/index.ts`), plugin `tools` entries and configured paths; `.d.ts`, `.md`, `.json` are not executed. packages/coding-agent/src/extensibility/custom-tools/loader.ts:386
 - [x] EXT-955 (P2) A module default-exports `factory(pi)` returning one tool or an array (`name,label,description,parameters,execute(id,params,onUpdate,ctx,signal),onSession?,renderCall?,renderResult?`). packages/coding-agent/src/extensibility/custom-tools/types.ts:183
 - [x] EXT-956 (P2) A name that collides with a built-in or an earlier custom tool is rejected and reported; other entries still load. packages/coding-agent/src/extensibility/custom-tools/loader.ts:74
-- [x] EXT-957 (P2) `onSession` receives start, switch, branch, tree, shutdown, auto_compaction_*, auto_retry_*, ttsr_triggered, todo_reminder; its errors are warnings. packages/coding-agent/src/extensibility/custom-tools/wrapper.ts:1
-- [ ] EXT-958 (P2) `pushPendingAction` stages a preview finalized by resolve/reject, else `Pending action store unavailable for custom tools in this runtime.`. packages/coding-agent/src/extensibility/custom-tools/loader.ts:200
+- [x] EXT-957 (P2) `onSession` receives start, switch, branch, tree, shutdown, auto_compaction_*, auto_retry_*, ttsr_triggered, todo_reminder; its errors are warnings. packages/coding-agent/src/extensibility/custom-tools/wrapper.ts:1 Proof: packages/ext/around_tests.blood, lifecycle and retry events through the host.
+- [x] EXT-958 (P2) `pushPendingAction` stages a preview finalized by resolve/reject, else `Pending action store unavailable for custom tools in this runtime.`. packages/coding-agent/src/extensibility/custom-tools/loader.ts:200 The custom proposal test in packages/ext/pending_tests.blood checks session ownership, retry and one-time consumption.
 - [ ] EXT-959 (P2) Tools load per working directory: `/move` or resuming elsewhere loads the destination's tools and suspends the old ones. docs/custom-tools.md:29
 - [ ] EXT-960 (P2) With `tools.commands` on and bash active, discoverable custom tools are offered as bash commands (`<name> --help`) instead of top-level tools. docs/custom-tools.md:171
 
@@ -1196,10 +1196,10 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-969 (P2) npm names and git specs with shell metacharacters are refused; userinfo credentials are stripped from `git+` URLs before storing. packages/coding-agent/src/extensibility/plugins/manager.ts:51
 - [x] EXT-970 (P2) Plugins live under `~/.omp/plugins` (`package.json`, `node_modules`, `omp-plugins.lock.json` mode 0600 with enabled, features, settings); project root `<anchor>/.omp/plugins`. docs/plugin-manager-installer-plumbing.md:52
 - [x] EXT-971 (P2) Manifest is `package.json` `omp` else `pi` (tools, extensions, features); a package without one installs but is not loaded. packages/coding-agent/src/extensibility/plugins/loader.ts:112
-- [x] EXT-972 (P2) Install validates that every declared extension loads and rolls back package.json, lock and package on any failure. packages/coding-agent/src/extensibility/plugins/manager.ts:454
-- [x] EXT-973 (P2) `plugin list|link|uninstall|enable|disable|upgrade|features|config get/set/delete`, `--json`, `--dry-run` (rejected with exit 1 on actions that cannot preview). packages/coding-agent/src/cli/plugin-cli.ts:911
-- [x] EXT-974 (P2) `plugin doctor [--fix] [--load-extensions]` reports missing entries, orphan settings and invalid features. packages/coding-agent/src/extensibility/plugins/doctor.ts:45
-- [x] EXT-975 (P2) Plugin conventional folders `skills/`, `hooks/pre|post/`, `tools/`, `commands/`, `rules/`, `prompts/`, `agents/`, `.mcp.json` are discovered for enabled npm/link plugins. packages/coding-agent/src/discovery/omp-plugins.ts:50
+- [ ] EXT-972 (P2) Install validates that every declared extension loads and rolls back package.json, lock and package on any failure. packages/coding-agent/src/extensibility/plugins/manager.ts:454 — built and tested in ext, nothing calls it yet.
+- [ ] EXT-973 (P2) `plugin list|link|uninstall|enable|disable|upgrade|features|config get/set/delete`, `--json`, `--dry-run` (rejected with exit 1 on actions that cannot preview). packages/coding-agent/src/cli/plugin-cli.ts:911 — built and tested in ext, nothing calls it yet.
+- [ ] EXT-974 (P2) `plugin doctor [--fix] [--load-extensions]` reports missing entries, orphan settings and invalid features. packages/coding-agent/src/extensibility/plugins/doctor.ts:45 — built and tested in ext, nothing calls it yet.
+- [ ] EXT-975 (P2) Plugin conventional folders `skills/`, `hooks/pre|post/`, `tools/`, `commands/`, `rules/`, `prompts/`, `agents/`, `.mcp.json` are discovered for enabled npm/link plugins. packages/coding-agent/src/discovery/omp-plugins.ts:50 — built and tested in ext, nothing calls it yet.
 - [ ] EXT-976 (P2) `.omp/plugin-overrides.json` disables plugins or overrides features/settings per project (read-only; invalid file logged and ignored). packages/coding-agent/src/extensibility/plugins/loader.ts:71
 - [x] EXT-977 (P2) Packages whose root `plugin.json` declares Agent Plugins 1.0.0 supply `skills/` and `mcp.json` through the portable loader; an invalid manifest suppresses legacy discovery. packages/coding-agent/src/discovery/agent-plugin-format.ts:5
 - [x] EXT-978 (P2) Manifest paths must stay inside the plugin directory and `${CLAUDE_PLUGIN_ROOT}`-style placeholders are substituted. packages/coding-agent/src/discovery/substitute-plugin-root.ts:4
@@ -1214,7 +1214,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-984 (P2) Plugin sources: `./path`, bare name under `metadata.pluginRoot`, `url`, `github`, `git-subdir` with `ref`/full `sha`; npm sources fail `npm plugin sources are not yet supported`. packages/coding-agent/src/extensibility/plugins/marketplace/source-resolver.ts:79
 - [x] EXT-985 (P2) Install copies to `cache/plugins/<marketplace>___<plugin>___<version>/`, records `installed_plugins.json` (version 2) and symlinks into `node_modules`; version from catalog, plugin manifests, sha7 or `0.0.0`. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:451
 - [x] EXT-986 (P2) `--scope user|project`: enabled project installs shadow user ones; ambiguous uninstall/enable requires the flag. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:678
-- [ ] EXT-987 (P2) `marketplace.autoUpdate` off|notify (default)|auto: catalogs older than 24h refreshed at startup; `notify` only logs. packages/coding-agent/src/extensibility/plugins/marketplace-auto-update.ts:3
+- [x] EXT-987 (P2) `marketplace.autoUpdate` off|notify (default)|auto: catalogs older than 24h refreshed at startup; `notify` only logs. packages/coding-agent/src/extensibility/plugins/marketplace-auto-update.ts:3
 - [ ] EXT-988 (P2) In the TUI `/marketplace` opens a browser; `/plugins list|enable|disable` refresh skills, commands, agents and MCP at once. packages/coding-agent/src/slash-commands/builtin-marketplace.ts:293
 - [ ] EXT-989 (P2) `/reload` and `/reload keep` re-discover plugins, tools and extensions, keeping the old version of anything that fails. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:497
 - [x] EXT-990 (P2) `lspServers`/`dapAdapters` from the catalog are written to `.lsp.json`/`.dap.*` in the installed plugin. packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts:541
@@ -1233,7 +1233,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### MCP config
 
-- [x] EXT-1000 (P1) Servers come from `.omp/mcp.json`, `.omp/.mcp.json`, `<agentDir>/mcp.json|.mcp.json`, extension packages, Claude, Agent Plugins, marketplace plugins, Codex, OpenCode, root `mcp.json`/`.mcp.json`, in that priority; first name wins, no merging. docs/mcp-config.md:40
+- [ ] EXT-1000 (P1) Servers come from `.omp/mcp.json`, `.omp/.mcp.json`, `<agentDir>/mcp.json|.mcp.json`, extension packages, Claude, Agent Plugins, marketplace plugins, Codex, OpenCode, root `mcp.json`/`.mcp.json`, in that priority; first name wins, no merging. docs/mcp-config.md:40 — built and tested in ext, nothing calls it yet.
 - [x] EXT-1001 (P1) File shape `{$schema?, mcpServers, disabledServers, enabledServers}`; names ≤100 chars of letters, digits, `_ - . :` and single spaces. packages/coding-agent/src/mcp/config-writer.ts:226
 - [x] EXT-1002 (P1) Server fields: `type` stdio|http|sse, `command,args,env,cwd`, `url,headers`, `enabled`, `timeout` (ms, 0 off), `auth`, `oauth`; URL-only infers http, command infers stdio. packages/coding-agent/src/mcp/types.ts:58
 - [x] EXT-1003 (P2) OMP-only fields `requestIdFormat`, `platforms` (else skipped silently, listed under Other platforms), `instructions:false`; ignored in imported foreign configs (platforms list with a bad value is ignored with a warning). docs/mcp-config.md:105
@@ -1272,7 +1272,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-1033 (P2) A server may ask the user a form (elicitation) during a call or prompt; without a UI it is declined. packages/coding-agent/src/mcp/elicitation.ts:51
 - [x] EXT-1034 (P2) `input_required` results are answered with `roots/list` (session roots) and retried up to 8 rounds; other asks fail. docs/mcp-protocol-transports.md:24
 - [ ] EXT-1035 (P2) Task subagents borrow the parent's MCP connections with the same deadlines. docs/mcp-config.md:115
-- [x] EXT-1036 (P2) `o2ctl mcp mount` adds an ephemeral server for the session (never written; `--replace` only other mounts; OAuth opens the browser). docs/mcp-runtime-lifecycle.md:74
+- [ ] EXT-1036 (P2) `o2ctl mcp mount` adds an ephemeral server for the session (never written; `--replace` only other mounts; OAuth opens the browser). docs/mcp-runtime-lifecycle.md:74 — built and tested in mcp, nothing calls it yet.
 
 ### MCP resources and prompts
 
