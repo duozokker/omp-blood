@@ -1,0 +1,127 @@
+/// Chained requests: the server keeps an answer, and the next request names it and sends only what is new.
+///
+/// The last request and the items of its answer stay with `omp.llm.Learned`. The next request chains when it asks for the same
+/// in every other field and its input begins with exactly those items; anything else sends the whole conversation.
+namespace omp.llm.wire
+
+priv const MOST_STALE: u64 = 3
+priv const STALE: str = r"not[ _]?found|invalid|expired|stale|unsupported"
+priv const NAMES_PREVIOUS: str = r"previous[ _]?response"
+
+/// What a session knows about its chain.
+pub struct Chain {
+    priv place: str
+    /// The body of the last request with its whole input.
+    priv body: std.json.Value = .Null
+    priv items: Vec<std.json.Value> = []
+    priv id: str = ""
+    /// Refused answers' ids in a row.
+    priv stale: u64 = 0
+    pub is_on: bool = false
+    /// The request on its way names an earlier answer.
+    pub is_used: bool = false
+}
+
+/// Whether this endpoint may chain. Only OpenAI itself does without being told to: proxies ignore or refuse the field.
+priv fn may_chain(config: omp.llm.LlmConfig, req: omp.core.ModelRequest) -> bool {
+    let m = req.model
+    if req.session_id.is_empty() || omp.llm.cache_wish(config, req, "short") == "none" { return false }
+    if omp.llm.quirk(m, "storeResponses") && !stores_answers(req) { return false }
+    if omp.llm.option(req, "statefulResponses") is .Some(.Bool(wish)) { return wish }
+    config.stateful ?? match omp.llm.quirk_value(m, "statefulResponses") { .Some(.Bool(b)) => b, _ => omp.llm.quirk(m, "officialEndpoint") }
+}
+
+pub fn Chain.open(config: omp.llm.LlmConfig, req: omp.core.ModelRequest) -> Chain needs { omp.llm.Learned } {
+    let c = Chain { place: omp.llm.learning_place(req) }
+    if !may_chain(config, req) { return c }
+    let v = omp.llm.Learned.kept(c.place)
+    c.body = omp.core.at(v, "body") ?? .Null
+    c.items = omp.core.items_at(v, "items")
+    c.id = omp.core.text_or(v, "id", "")
+    c.stale = omp.core.uint_at(v, "stale") ?? 0
+    c.is_on = c.stale < MOST_STALE
+    c
+}
+
+priv fn Chain.save(c: Chain) needs { omp.llm.Learned } {
+    let o = omp.core.Obj.new()
+    o.put("body", c.body.clone())
+    o.list("items", c.items.clone())
+    o.text("id", c.id)
+    o.put("stale", std.json.Value.from_u64(c.stale))
+    omp.llm.Learned.keep(c.place, omp.core.Obj.done(move o))
+}
+
+/// Forgets the last answer; the next request sends everything.
+pub fn Chain.cut(mut c: Chain) needs { omp.llm.Learned } {
+    c.body = .Null
+    c.items = []
+    c.id = ""
+    c.is_used = false
+    if c.is_on { c.save() }
+}
+
+/// An item without what the server adds to it and a replay leaves out.
+priv fn bare_item(item: std.json.Value) -> std.json.Value {
+    let n = omp.llm.Node.of(item) ?? return item.clone()
+    n.drop("status")
+    if omp.llm.is_one(kind_of(item), ["message", "function_call", "custom_tool_call"]) { n.drop("id") }
+    n.done()
+}
+
+priv fn settings_of(body: std.json.Value) -> std.json.Value {
+    let n = omp.llm.Node.of(body) ?? return .Null
+    for key in ["input", "client_metadata"] { n.drop(key) }
+    n.done()
+}
+
+/// The items `body` adds to the last request and its answer; none when it is no plain continuation.
+priv fn Chain.added(c: Chain, body: std.json.Value) -> Vec<std.json.Value> {
+    if c.id.is_empty() || settings_of(c.body) != settings_of(body) { return [] }
+    let before = omp.core.items_at(c.body, "input")
+    for x in c.items { before.push(x.clone()) }
+    let now = omp.core.items_at(body, "input")
+    if now.len() <= before.len() { return [] }
+    for i in 0..before.len() { if bare_item(before[i]) != bare_item(now[i]) { return [] } }
+    now[before.len()..now.len()].to_vec()
+}
+
+/// The body to send for `body`, which holds the whole conversation.
+pub fn Chain.request(mut c: Chain, body: std.json.Value) -> std.json.Value {
+    c.is_used = false
+    if !c.is_on { return body.clone() }
+    let rest = c.added(body)
+    if rest.is_empty() { return body.clone() }
+    let n = omp.llm.Node.of(body) ?? return body.clone()
+    n.set("previous_response_id", .Str(c.id.clone()))
+    n.set("input", omp.core.list(rest))
+    c.is_used = true
+    n.done()
+}
+
+/// Builds the next request on this answer. Items that cannot go back as they came leave nothing to build on.
+pub fn Chain.extend(mut c: Chain, body: std.json.Value, id: str, native: Vec<std.json.Value>, keeps_detail: bool) needs { omp.llm.Learned } {
+    if !c.is_on { return }
+    let items = replayed_answer(native, keeps_detail) ?? []
+    if id.is_empty() || items.len() != native.len() || items.is_empty() { return c.cut() }
+    // Only a chained answer shows that chaining works.
+    if c.is_used { c.stale = 0 }
+    c.body = body.clone()
+    c.items = items
+    c.id = id.clone()
+    c.save()
+}
+
+/// Gives up the chain when `t` refuses the answer it builds on. `false` when the trouble is another one.
+pub fn Chain.refused(mut c: Chain, t: omp.llm.Trouble) -> bool needs { omp.llm.Learned } {
+    if !c.is_used { return false }
+    let names_it = omp.llm.says(t.message, NAMES_PREVIOUS)
+    // An organisation that keeps no data will never have the answer.
+    let keeps_nothing = names_it && omp.llm.says(t.message, r"zero[ _-]?data[ _-]?retention")
+    let is_blocked = t.failure.kind != .Refused && (t.failure.code == "invalid_prompt" || omp.llm.says(t.message, r"invalid_prompt|Request blocked"))
+    if !keeps_nothing && !is_blocked && t.failure.code != "previous_response_not_found" && !(names_it && omp.llm.says(t.message, STALE)) { return false }
+    c.stale = if keeps_nothing { MOST_STALE } else { c.stale + 1 }
+    c.cut()
+    c.is_on = !keeps_nothing
+    true
+}
