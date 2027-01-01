@@ -1,0 +1,104 @@
+/// Keeps all omp processes from spending a saved reset of one account at the same time or right after each other: a lock beside the
+/// database, upstream's own, and a mark in it of the last try.
+namespace omp.auth
+
+/// How long after a try the account is left alone.
+priv const QUIET_MS: i64 = 60_000
+
+pub enum FencedReset {
+    Done { outcome: ResetOutcome },
+    /// Another process tried less than a minute ago: `reset` when it worked, `pending` when nobody knows yet.
+    Recent { state: str, ago_ms: i64 },
+    /// The lock could not be had.
+    Busy { why: str },
+}
+
+/// The account that a reset belongs to, whatever store its login is in. Empty when the login does not know whose it is.
+priv fn reset_lock_key(l: Login) -> str {
+    let who = trimmed(l.text("accountId"))
+    if who.is_empty() { who = trimmed(l.text("email")) }
+    if who.is_empty() { return "" }
+    let org = trimmed(l.text("orgId"))
+    std.text.ascii_lower_str("${l.provider}|${if org.is_empty() { "-" } else { org }}|$who")
+}
+
+priv fn reset_lock_path(root: str, lock_key: str) -> str { "$root.reset-${std.text.fmt_hex_u64(bun_hash(lock_key), 1)}" }
+
+/// Spends a reset of the account as it was listed. `root` is the path of the database.
+pub fn spend_fenced(a: SavedAccount, credit: str, rules: UsageRules, root: str) -> FencedReset
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let path = reset_lock_path(root, reset_lock_key(a.login))
+    let got: Option<FencedReset> = try omp.util.with_file_lock(path, { => spend_alone(a, credit, rules, path) }, omp.util.LockPatience { tries: 300 })
+    got ?? .Busy { why: "Failed to acquire lock for $path after 300 attempts" }
+}
+
+priv fn spend_alone(a: SavedAccount, credit: str, rules: UsageRules, path: str) -> FencedReset
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let started = now_ms().to_i64()
+    let mark = (std.sys.Fs.read_text(path) ?? "").split(":")
+    let at = if mark.len() > 1 { std.num.parse_i64(mark[1].trim()) ?? 0 } else { 0 }
+    if started - at < QUIET_MS { return .Recent { state: mark[0].clone(), ago_ms: std.num.max(started - at, 0) } }
+    let provider = a.login.provider.clone()
+    if provider == CODEX {
+        // Codex does not say which reset is next, so a smaller number than the person saw means that one went meanwhile.
+        let live = list_resets(provider, "", rules).filter({ x => x.login.id == a.login.id && x.error.is_empty() })
+        if live.is_empty() { return .Done { outcome: ResetOutcome { provider, code: "credit_list_failed" } } }
+        let left = real_at(live[0].resets, "availableCount") ?? 0.0
+        if left < (real_at(a.resets, "availableCount") ?? 0.0) { return .Done { outcome: ResetOutcome { provider, code: "offer_changed" } } }
+        if left < 1.0 { return .Done { outcome: ResetOutcome { provider, code: "no_credit" } } }
+    }
+    if !set_mark(path, "pending:$started") { return .Busy { why: "Could not write $path" } }
+    let outcome = redeem_reset(provider, a.login.id, credit, rules)
+    // The provider has answered. If this cannot be written, `pending` still keeps the others away for a minute.
+    if outcome.code == "reset" { let _ = set_mark(path, "reset:$started") } else if outcome.code == "no_credit" || outcome.code == "nothing_to_reset" { let _ = set_mark(path, "") }
+    .Done { outcome }
+}
+
+priv fn set_mark(path: str, text: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_) }
+
+// `Bun.hash`, wyhash with seed 0: the name of upstream's lock file comes from it.
+
+priv const W0: u64 = 0xa076_1d64_78bd_642f
+priv const W1: u64 = 0xe703_7ed1_a0b4_28db
+priv const W2: u64 = 0x8ebc_6af0_9c88_c6e3
+priv const W3: u64 = 0x5899_65cc_7537_4cc3
+
+priv fn word_of(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+pub fn bun_hash(text: str) -> u64 {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let seed = std.hash.wymix(W0, W1)
+    let x: u64 = 0
+    let y: u64 = 0
+    if n > 16 {
+        let i: u64 = 0
+        if n >= 48 {
+            let s1 = seed
+            let s2 = seed
+            while i + 48 < n {
+                seed = std.hash.wymix(std.bytes.load_u64_le(b, i) ^ W1, std.bytes.load_u64_le(b, i + 8) ^ seed)
+                s1 = std.hash.wymix(std.bytes.load_u64_le(b, i + 16) ^ W2, std.bytes.load_u64_le(b, i + 24) ^ s1)
+                s2 = std.hash.wymix(std.bytes.load_u64_le(b, i + 32) ^ W3, std.bytes.load_u64_le(b, i + 40) ^ s2)
+                i += 48
+            }
+            seed = seed ^ s1 ^ s2
+        }
+        while i + 16 < n {
+            seed = std.hash.wymix(std.bytes.load_u64_le(b, i) ^ W1, std.bytes.load_u64_le(b, i + 8) ^ seed)
+            i += 16
+        }
+        x = std.bytes.load_u64_le(b, n - 16)
+        y = std.bytes.load_u64_le(b, n - 8)
+    } else if n >= 4 {
+        let q = (n >> 3) << 2
+        x = (word_of(b, 0) << 32) | word_of(b, q)
+        y = (word_of(b, n - 4) << 32) | word_of(b, n - 4 - q)
+    } else if n > 0 {
+        x = (b[0].to_u64() << 16) | (b[n >> 1].to_u64() << 8) | b[n - 1].to_u64()
+    }
+    let w = (x ^ W1).mul_wide(y ^ seed)
+    std.hash.wymix(w.lo ^ W0 ^ n, w.hi ^ W1)
+}
