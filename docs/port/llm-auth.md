@@ -154,8 +154,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-086 (P3) Snowflake: prompt for account identifier or URL (normalised to https://<host>.snowflakecomputing.com; rejects non-https, .cn, legacy Snowsight links), OAuth client LOCAL_APPLICATION on 127.0.0.1:54551 path /, scope refresh_token. packages/ai/src/registry/oauth/snowflake.ts:137
 - [x] AUTH-087 (P3) Snowflake refresh without a refresh token keeps a still-valid credential, else tells to /login snowflake or set SNOWFLAKE_ACCOUNT and SNOWFLAKE_PAT. packages/ai/src/registry/oauth/snowflake.ts:149
 - [x] AUTH-088 (P3) If Google grants no plan scope or no refresh token, `google-ai-ultra-reconsent.json` is written in the agent dir and the next login sends prompt=consent and login_hint. packages/ai/src/registry/oauth/google-ai-ultra-consent.ts:22
-- [ ] AUTH-089 (P3) Antigravity CLI: resolves/installs `agy`, runs `agy acp --login --gemini-dir <dir>`, takes the accounts.google.com URL (client id checked, 64 KiB cap), feeds the pasted code or callback URL to stdin, exports credentials; 60 s to URL, 10 min overall. packages/ai/src/registry/oauth/antigravity-cli.ts:153
-- [ ] AUTH-090 (P3) Antigravity login directories without a token older than 24 h are removed at next login; a signed-in but unexported one is kept. packages/ai/src/registry/oauth/antigravity-cli.ts:113
+- [x] AUTH-089 (P3) Antigravity CLI: resolves/installs `agy`, runs `agy acp --login --gemini-dir <dir>`, takes the accounts.google.com URL (client id checked, 64 KiB cap), feeds the pasted code or callback URL to stdin, exports credentials; 60 s to URL, 10 min overall. packages/ai/src/registry/oauth/antigravity-cli.ts:153
+- [x] AUTH-090 (P3) Antigravity login directories without a token older than 24 h are removed at next login; a signed-in but unexported one is kept. packages/ai/src/registry/oauth/antigravity-cli.ts:113
 
 ### Credential store (agent.db)
 
@@ -319,7 +319,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-221 (P2) An unanswered or 5xx Claude consume keeps its idempotency key and is retried under it before any new claim; a definitive answer or a vanished credit settles the key packages/ai/src/auth/resets.ts:1
 - [x] AUTH-222 (P2) A successful reset drops the spent credit and restored limits from cached reports (all limits if the restored ids are unknown) and lifts only the blocks for covered limits packages/ai/src/auth/usage-cache.ts:1
 - [x] AUTH-223 (P2) Auto-redeem runs on two triggers: a live usage-limit block (restore one account) and a salvage sweep driven by fresh usage snapshots (at most once per 60s) packages/coding-agent/src/session/agent-session.ts:19928
-- [ ] AUTH-224 (P2) Plans ignore reports older than 10 minutes, accounts outside the session pool, and accounts whose spendable count minus keepCredits is below 1 (imminent expiry within 5 min ignores the reserve for Claude) packages/coding-agent/src/session/codex-auto-reset.ts:75
+- [x] AUTH-224 (P2) Plans ignore reports older than 10 minutes, accounts outside the session pool, and accounts whose spendable count minus keepCredits is below 1 (imminent expiry within 5 min ignores the reserve for Claude) packages/coding-agent/src/session/codex-auto-reset.ts:75
 - [x] AUTH-225 (P2) Restore requires an exhausted window (used >= 0.999 or live block) with a plausible reset time (5h window <= 6h, weekly <= 7d+1h for Codex, 8d for Claude) at least minBlockedMinutes away; spark models never restore packages/coding-agent/src/session/codex-auto-reset.ts:429
 - [x] AUTH-226 (P2) Claude restore needs a grant that clears every blocking limit; a grant clearing more than needed is held when another narrower grant covers the block; juniper_tide only clears a 5h-only block packages/coding-agent/src/session/claude-auto-reset.ts:466
 - [x] AUTH-227 (P2) Restore candidates are ordered: preapproved (yes) first, then (Claude) not wider than needed, active account, soonest credit expiry, then longest wait packages/coding-agent/src/session/codex-auto-reset.ts:550
@@ -331,7 +331,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-233 (P2) A saved reset expiring within 6h raises a one-time notice `Saved <Provider> reset on <account> expires in <t> · /usage` (or `N saved ... resets ... expire, soonest in <t>`, `(and N more accounts)`), only when worth spending (window >= 25% used) packages/coding-agent/src/session/reset-expiry.ts:281
 - [x] AUTH-234 (P2) /usage marks expiring resets `soon` within 7 days and `imminent` within 24h, with whether they are auto, ask or off under current settings packages/coding-agent/src/session/reset-expiry.ts:82
 - [x] AUTH-235 (P2) With retry.waitForUsageReset the turn sleeps to the reset time, polling every 5s and resuming early when a new unblocked account was logged in packages/coding-agent/src/session/usage-reset-wait.ts:36
-- [ ] AUTH-236 (P3) Stencil saved resets list with ETag and retry-after and redeem with JSON POST; a response code other than `reset` is returned as the failure code packages/ai/src/usage/stencil-reset.ts:65
+- [x] AUTH-236 (P3) Stencil saved resets list with ETag and retry-after and redeem with JSON POST; a response code other than `reset` is returned as the failure code packages/ai/src/usage/stencil-reset.ts:65
 - [x] AUTH-237 (P3) Every reset spend is logged at info `reset spend` with provider, credential id, credit id, trigger blocked/sweep/manual and result code packages/coding-agent/src/session/reset-fence.ts:56
 
 ### Usage display rules
@@ -383,19 +383,19 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-273 (P3) OPTIONS is answered 204 with CORS headers without auth; GET /healthz returns {ok,version}; a bad bearer is 401 {"error":"unauthorized"}; a gateway token appearing outside Authorization is 400 `gateway bearer token outside Authorization` packages/ai/src/auth-gateway/server.ts:1118
 - [x] AUTH-274 (P3) --clients file maps name to {tokenSha256, models?, accounts?}; any unknown field or malformed entry rejects the whole file, errors never echo values packages/ai/src/auth-gateway/clients.ts:1
 - [x] AUTH-275 (P3) The clients file is re-read on a timer; a rejected new file refuses every client token until fixed (logged error) packages/coding-agent/src/cli/auth-gateway-cli.ts:157
-- [ ] AUTH-276 (P3) A scoped client may call only granted models (exact provider/id or provider/*; [] none), and `accounts` pins per-provider OAuth accounts with no sibling or API-key fallback and doubles as a provider allow-list packages/ai/src/auth-gateway/clients.ts:1
-- [ ] AUTH-277 (P3) Scoped clients get 403 on gateway-wide routes /v1/usage and /v1/credentials/check, and their chat requests lose attribution, billing, transport options and upstream headers packages/ai/src/auth-gateway/server.ts:995
+- [x] AUTH-276 (P3) A scoped client may call only granted models (exact provider/id or provider/*; [] none), and `accounts` pins per-provider OAuth accounts with no sibling or API-key fallback and doubles as a provider allow-list packages/ai/src/auth-gateway/clients.ts:1
+- [x] AUTH-277 (P3) Scoped clients get 403 on gateway-wide routes /v1/usage and /v1/credentials/check, and their chat requests lose attribution, billing, transport options and upstream headers packages/ai/src/auth-gateway/server.ts:995
 - [ ] AUTH-278 (P3) A removed client is refused on its next request or tunnel turn; requests already admitted keep their restriction until they finish packages/ai/src/auth-gateway/clients.ts:1
 - [ ] AUTH-279 (P3) Server idle timeout is 255s; client disconnects answer 499 `request_aborted` `client closed request` packages/ai/src/auth-gateway/server.ts:1180
 
 ### Auth gateway: routes
 
-- [ ] AUTH-280 (P3) POST /v1/chat/completions, /v1/messages and /v1/responses accept OpenAI Chat, Anthropic Messages and OpenAI Responses bodies and reply in the same wire format including errors, streaming included packages/ai/src/auth-gateway/server.ts:107
-- [ ] AUTH-281 (P3) A missing model is 400 `Missing top-level \`model\` field`, unknown 404 `Unknown model: <id>`, non-chat model on a chat route 400; unsupported response format 400 packages/ai/src/auth-gateway/server.ts:516
-- [ ] AUTH-282 (P3) No credential for a provider is 401 `No credential available for provider <p>` unless the provider allows a missing key packages/ai/src/auth-gateway/dispatch.ts:160
-- [ ] AUTH-283 (P3) Upstream auth and usage-limit failures before the first byte rotate credentials by the local retry policy and retry on the same sticky session packages/ai/src/auth-gateway/dispatch.ts:185
-- [ ] AUTH-284 (P3) Unsupported options (parallelToolCalls, previousResponseId, seed, logitBias, user) are dropped with a debug log packages/ai/src/auth-gateway/server.ts:295
-- [ ] AUTH-285 (P3) Stencil speed header selects fast/ultrafast service tier only for unscoped callers: 403 `This client cannot select a Stencil speed`, 400 `Unsupported Stencil speed for this model` packages/ai/src/auth-gateway/server.ts:542
+- [x] AUTH-280 (P3) POST /v1/chat/completions, /v1/messages and /v1/responses accept OpenAI Chat, Anthropic Messages and OpenAI Responses bodies and reply in the same wire format including errors, streaming included packages/ai/src/auth-gateway/server.ts:107
+- [x] AUTH-281 (P3) A missing model is 400 `Missing top-level \`model\` field`, unknown 404 `Unknown model: <id>`, non-chat model on a chat route 400; unsupported response format 400 packages/ai/src/auth-gateway/server.ts:516
+- [x] AUTH-282 (P3) No credential for a provider is 401 `No credential available for provider <p>` unless the provider allows a missing key packages/ai/src/auth-gateway/dispatch.ts:160
+- [x] AUTH-283 (P3) Upstream auth and usage-limit failures before the first byte rotate credentials by the local retry policy and retry on the same sticky session packages/ai/src/auth-gateway/dispatch.ts:185
+- [x] AUTH-284 (P3) Unsupported options (parallelToolCalls, previousResponseId, seed, logitBias, user) are dropped with a debug log packages/ai/src/auth-gateway/server.ts:295
+- [x] AUTH-285 (P3) Stencil speed header selects fast/ultrafast service tier only for unscoped callers: 403 `This client cannot select a Stencil speed`, 400 `Unsupported Stencil speed for this model` packages/ai/src/auth-gateway/server.ts:542
 - [ ] AUTH-286 (P3) POST /v1/pi/stream carries omp's native request and event stream; GET /v1/pi/models returns the served catalog as specs packages/ai/src/auth-gateway/server.ts:1015
 - [x] AUTH-287 (P3) GET /v1/models lists each served model once as provider/id with owned_by, api, display_name, context_length, max_output_tokens, input_modalities (no video), supports_tools only when false, kind when not chat packages/ai/src/auth-gateway/server.ts:838
 - [x] AUTH-288 (P3) GET /v1/usage and /v1/credentials/check expose usage reports and per-credential health packages/ai/src/auth-gateway/server.ts:994
