@@ -1,0 +1,279 @@
+/// Websocket connections that stay open between the requests of a session.
+///
+/// A connection carries one request at a time. The next request of the same `key` goes on with it while it is fresh; what a
+/// server remembers about a connection (an answer to build on) is lost with it, so the frame is asked for only when it is
+/// known whether the old connection goes on. `Lines.None` is for a program without websockets.
+namespace omp.llm
+
+/// `0` waits for ever.
+pub struct LineLimits {
+    pub connect_ms: u64 = 10_000
+    pub first_ms: u64 = 300_000
+    pub idle_ms: u64 = 300_000
+    pub ping_ms: u64 = 10_000
+    pub pong_ms: u64 = 60_000
+    /// A connection that was silent for longer may be dead without knowing it. `0` trusts it for ever.
+    pub reuse_ms: u64 = 30_000
+}
+
+pub struct LineAsk {
+    /// Whose connection this is; one session has one.
+    pub key: str
+    /// Goes on only with a connection opened for the same route, such as the same credential.
+    pub route: str
+    /// What the server chose the connection's machine by. Another hint asks for a new connection, unless the request `builds`
+    /// on an answer that only this connection knows.
+    pub hint: str = ""
+    pub builds: bool = false
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub limits: LineLimits = LineLimits {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineStep {
+    More,
+    /// The answer is complete. The connection stays open.
+    Done,
+    /// Nobody wants the rest; the connection closes.
+    Drop,
+}
+
+/// `fault` names what the request met, in upstream's words.
+pub enum LineError {
+    /// Another request of the session is on the connection.
+    Busy,
+    Cancelled,
+    /// No connection came about. Trying again at once will not help.
+    Refused { fault: str },
+    Broken { fault: str },
+}
+
+pub shareable service Lines {
+    /// Sends one frame and tells `on` every event of the answer. `frame` learns whether the server still knows this connection.
+    fn ask(ask: LineAsk, frame: bool -> str, on: std.json.Value -> LineStep) fails { LineError }
+    fn close(key: str)
+}
+
+pub layer Lines.None: Lines {
+    fn ask(ask: LineAsk, frame: bool -> str, on: std.json.Value -> LineStep) fails { LineError } { fail LineError.Refused { fault: "websocket error: no websockets here" } }
+    fn close(key: str) {}
+}
+
+priv linear struct Line {
+    key: str
+    route: str
+    hint: str
+    wire: http.WsConn
+    /// When something last came, by the steady clock.
+    heard: u64
+    /// The last answer on this connection. Its late frames belong to nobody.
+    answer: str
+}
+
+priv linear struct LineBook { idle: Vec<Line>, busy: Vec<str> }
+
+priv const LINE_SEND_MS: u64 = 30_000
+/// Nobody waits long for the other side's goodbye.
+priv const LINE_CLOSE_MS: u64 = 200
+priv const LINE_MAX_BYTES: u64 = 67_108_864
+
+priv fn since_ms(then: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now > then { (now - then) / 1_000_000 } else { 0 }
+}
+
+priv fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } { if ms == 0 { std.u64.MAX } else { http.read_deadline(std.sys.Clock.now(), ms) } }
+
+priv fn Line.close(move line: Line) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let Line { wire, .. } = move line
+    http.WsConn.close(move wire, http.WsClose.normal(), LINE_CLOSE_MS)
+}
+
+priv fn refused_line(e: http.WsConnError) -> LineError {
+    match e {
+        .Transport(.Cancelled {}) => .Cancelled,
+        .Transport(.Timeout {}) => .Refused { fault: "connection timeout" },
+        .Protocol(.BadUpgrade { status, .. }) => .Refused { fault: "websocket error: websocket upgrade rejected (HTTP $status)" },
+        // The address may hold a secret, so nothing of it is repeated.
+        .Transport(.NoAddress { .. }) => .Refused { fault: "websocket error: the host name was not found" },
+        .Transport(.Tls { .. }) => .Refused { fault: "websocket error: the secure connection failed" },
+        _ => .Refused { fault: "websocket error: no connection" },
+    }
+}
+
+priv fn broken_line(e: http.WsConnError) -> LineError {
+    match e {
+        .Transport(.Cancelled {}) => .Cancelled,
+        .Protocol(.TooLarge { .. }) => .Broken { fault: "websocket closed (1009)" },
+        .Protocol(_) => .Broken { fault: "websocket closed (1002)" },
+        .Transport(_) => .Broken { fault: "websocket closed (1006)" },
+    }
+}
+
+priv fn open_line(ask: LineAsk) -> Line
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { LineError }
+{
+    // The address is the one the user configured, like that of every other request.
+    let config = http.WsDialConfig {
+        allow_insecure: true, allow_private_ips: true, connect_timeout_ms: ask.limits.connect_ms
+        client: http.WsClientConfig { max_frame_bytes: LINE_MAX_BYTES, max_message_bytes: LINE_MAX_BYTES }
+    }
+    match move (try http.WsConn.connect(ask.url, ask.headers, .None, config)) {
+        .Ok(wire) => Line { key: ask.key.clone(), route: ask.route.clone(), hint: ask.hint.clone(), wire: move wire, heard: std.sys.Clock.now(), answer: "" },
+        .Err(e) => fail refused_line(e),
+    }
+}
+
+/// What the answer said last, for the words of a timeout.
+priv struct LineWatch { event: str = "", event_at: u64, progress: str = "", progress_at: u64, answer: str = "", number: Option<i64> = .None }
+
+priv fn LineWatch.silence(w: LineWatch) -> LineError needs { std.sys.Clock } {
+    let last = if w.event.is_empty() { "none" } else { "${w.event} ${since_ms(w.event_at)}ms ago" }
+    let progress = if w.progress.is_empty() { "none" } else { "${w.progress} ${since_ms(w.progress_at)}ms ago" }
+    let what = if w.event_at == 0 { "timeout waiting for first websocket event" } else { "idle timeout waiting for websocket" }
+    .Broken { fault: "$what (last event: $last; last progress: $progress)" }
+}
+
+/// Whether the event belongs to this answer. One of the answer before is skipped; anything else out of order ends the connection.
+priv fn LineWatch.accepts(mut w: LineWatch, before: str, v: std.json.Value) -> bool fails { LineError } {
+    let id = omp.core.text_or(omp.core.at(v, "response") ?? .Null, "id", "")
+    if !id.is_empty() {
+        if w.answer.is_empty() {
+            if id == before { return false }
+            w.answer = id.clone()
+        } else if id != w.answer { fail LineError.Broken { fault: "websocket frame for response $id interleaved into active response ${w.answer}" } }
+    }
+    let .Some(number) = (omp.core.at(v, "sequence_number") ?? .Null).as_i64() else { return true }
+    if w.number is .Some(last) {
+        if !w.answer.is_empty() && number < last { fail LineError.Broken { fault: "websocket sequence_number $number regressed below $last within response ${w.answer}" } }
+    }
+    w.number = .Some(number)
+    true
+}
+
+/// Waits for the next text. Pings on the way, so that a dead connection is noticed before the long limits run out.
+priv fn Line.next(mut line: Line, limits: LineLimits, until: u64, w: LineWatch) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { LineError }
+{
+    let wake = after_ms(limits.ping_ms)
+    // When the oldest ping went out that got no answer.
+    let asked: u64 = 0
+    loop {
+        let event = try line.wire.next_event(std.num.min(until, wake))
+        if event is .Ok(.Some(_)) {
+            line.heard = std.sys.Clock.now()
+            asked = 0
+        }
+        match event {
+            .Ok(.Some(.Message(.Text(text)))) => return text.clone(),
+            .Ok(.Some(.Message(.Binary(data)))) => return std.text.from_utf8_lossy(data.view_of()),
+            .Ok(.Some(.Closed(.Clean(.Status { code, .. })))) => fail LineError.Broken { fault: "websocket closed ($code)" },
+            .Ok(.Some(.Closed(.Clean(.NoStatus)))) => fail LineError.Broken { fault: "websocket closed (1005)" },
+            .Ok(.Some(.Closed(.Abnormal))) | .Ok(.None) => fail LineError.Broken { fault: "websocket closed (1006)" },
+            .Ok(.Some(_)) => {},
+            .Err(.Transport(.Timeout {})) => {
+                let now = std.sys.Clock.now()
+                if now >= until { fail w.silence() }
+                if asked > 0 && limits.pong_ms > 0 && since_ms(asked) > limits.pong_ms { fail LineError.Broken { fault: "websocket pong timeout" } }
+                if (try line.wire.send_ping(b"", after_ms(LINE_SEND_MS))) is .Err(_) { fail LineError.Broken { fault: "websocket ping failed" } }
+                if asked == 0 { asked = now }
+                wake = after_ms(limits.ping_ms)
+            },
+            .Err(e) => fail broken_line(e),
+        }
+    }
+}
+
+priv fn Line.talk(mut line: Line, limits: LineLimits, text: str, on: std.json.Value -> LineStep) -> LineStep
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { LineError }
+{
+    if (try line.wire.send_text(text, after_ms(LINE_SEND_MS))) is .Err(e) {
+        fail if e is .Transport(.Cancelled {}) { LineError.Cancelled } else { LineError.Broken { fault: "websocket send failed" } }
+    }
+    let w = LineWatch { event_at: 0, progress_at: std.sys.Clock.now() }
+    let until = after_ms(limits.first_ms)
+    loop {
+        let said = line.next(limits, until, w)?
+        if said.is_empty() { continue }
+        let v = match (try std.json.Value.parse(said)) { .Ok(v) => v, .Err(_) => fail LineError.Broken { fault: "SyntaxError: a websocket frame is no JSON" } }
+        if !w.accepts(line.answer, v)? { continue }
+        w.event = omp.core.text_or(v, "type", "")
+        w.event_at = std.num.max(std.sys.Clock.now(), 1)
+        if omp.llm.wire.is_responses_progress(v) || w.event == "response.done" || w.progress.is_empty() {
+            w.progress = w.event.clone()
+            w.progress_at = w.event_at
+            until = after_ms(limits.idle_ms)
+        }
+        let step = on(v)
+        if step != .More {
+            line.answer = w.answer
+            return step
+        }
+    }
+}
+
+/// The session's connection, if it is there; those that were silent for too long are closed on the way.
+priv fn LineBook.take(mut book: LineBook, ask: LineAsk) -> Option<Line> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let i: u64 = 0
+    while i < book.idle.len() {
+        let is_old = ask.limits.reuse_ms > 0 && since_ms(book.idle[i].heard) > ask.limits.reuse_ms
+        let fits = book.idle[i].route == ask.route && (ask.builds || book.idle[i].hint == ask.hint)
+        if !is_old && (book.idle[i].key != ask.key || fits) {
+            i += 1
+            continue
+        }
+        let .Ok(line) = move (try book.idle.swap_remove(i)) else { break }
+        Line.close(move line)
+    }
+    for at in 0..book.idle.len() {
+        if book.idle[at].key == ask.key { return match move (try book.idle.swap_remove(at)) { .Ok(line) => .Some(move line), .Err(_) => .None } }
+    }
+    .None
+}
+
+priv fn LineBook.release(move book: std.sync.Mutex<LineBook>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let LineBook { idle, .. } = std.sync.Mutex.into_inner(move book)
+    Vec.drain_with(move idle) { move line => Line.close(move line) }
+}
+
+/// Real connections over the program's TLS.
+pub layer Lines.Live: Lines needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let book: std.sync.Mutex<LineBook> = std.sync.Mutex.new(LineBook { idle: [], busy: [] })
+    defer LineBook.release(move book)
+
+    fn ask(ask: LineAsk, frame: bool -> str, on: std.json.Value -> LineStep) fails { LineError } {
+        let is_busy = book.with { mut b =>
+            let taken = b.busy.contains(ask.key)
+            if !taken { b.busy.push(ask.key.clone()) }
+            taken
+        }
+        if is_busy { fail LineError.Busy }
+        defer book.with { mut b => b.busy = b.busy.filter({ k => k != ask.key }) }
+        let kept = book.with { mut b => b.take(ask) }
+        let is_kept = kept is .Some(_)
+        let line = match move kept { .Some(line) => move line, .None => open_line(ask)? }
+        match (try line.talk(ask.limits, frame(is_kept), on)) {
+            .Ok(.Done) => book.with { mut b => b.idle.push(move line) },
+            .Ok(_) => Line.close(move line),
+            .Err(e) => {
+                Line.close(move line)
+                fail e.clone()
+            },
+        }
+    }
+
+    fn close(key: str) {
+        book.with { mut b =>
+            let i: u64 = 0
+            while i < b.idle.len() {
+                if b.idle[i].key != key {
+                    i += 1
+                    continue
+                }
+                let .Ok(line) = move (try b.idle.swap_remove(i)) else { break }
+                Line.close(move line)
+            }
+        }
+    }
+}

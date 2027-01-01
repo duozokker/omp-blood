@@ -1,0 +1,430 @@
+/// The conversation as Responses input. A turn of the same model goes back as the items the server sent; any other turn is
+/// written anew from its blocks.
+namespace omp.llm.wire
+
+/// Where a message keeps the items of its answer: `{type: "openaiResponsesHistory", provider, dt, items}`.
+pub const PAYLOAD: str = "providerPayload"
+
+/// How one request replays the history.
+pub struct InputPlan {
+    /// Items go back as they came. Not at the start of a session on hosts that tie them to one connection.
+    pub is_native: bool = true
+    pub no_reasoning: bool = false
+    /// The server refused sealed reasoning.
+    pub no_sealed: bool = false
+    /// Turns the server refuses without reasoning.
+    pub reasons_always: bool = false
+    pub reasons_on_calls: bool = false
+    pub strict_pairs: bool = false
+    /// Codex: items keep their `status`, a developer stays one, custom calls stay custom calls whatever the model takes now, and
+    /// `codex_body` pairs calls with outputs itself.
+    pub is_codex: bool = false
+    /// Azure: messages keep their ids without the reasoning before them, and a developer's text goes as plain text.
+    pub is_azure: bool = false
+}
+
+priv struct InputWriter {
+    m: omp.core.Model
+    plan: InputPlan
+    takes_custom: bool
+    /// Names of custom tools on the wire and here.
+    names: Vec<(str, str)>
+    escapes: bool
+    out: Vec<std.json.Value> = []
+    custom: Vec<str> = []
+    /// Recordings that a tool result cannot hold.
+    media: Vec<std.json.Value> = []
+    /// Counts the messages that were written; ids of unsigned texts are made of it.
+    index: u64 = 0
+}
+
+/// Whether the model takes free-form tools.
+pub fn takes_custom_tools(m: omp.core.Model) -> bool { omp.core.text_or(m.raw, "applyPatchToolType", "") == "freeform" }
+
+/// The tool's name on this host; one puts a mark before each, unless the name gets too long by it.
+pub fn responses_tool_name(m: omp.core.Model, name: str) -> str {
+    let mark = omp.llm.quirk_text(m, "toolNamePrefix")
+    if m.provider == "muse-code" && mark.len() + name.len() > 64 { name.clone() } else { "$mark$name" }
+}
+
+/// Words the gpt-oss servers read as control marks, even inside a tool result.
+priv fn without_harmony(text: str, slash: str) -> str {
+    if !text.contains("<|") { return text.clone() }
+    let out = text.clone()
+    for word in ["start", "end", "message", "channel", "constrain", "return", "call"] { out = out.replace("<|$word|>", "<$slash|$word$slash|>") }
+    out
+}
+
+priv fn InputWriter.text(w: InputWriter, text: str) -> str { if w.escapes { without_harmony(text, "\\") } else { text.clone() } }
+
+priv fn escaped_part(part: std.json.Value) -> std.json.Value {
+    let n = omp.llm.Node.of(part) ?? return part.clone()
+    for key in ["text", "refusal"] { if n.text(key) is .Some(s) { n.set(key, .Str(without_harmony(s, "\\"))) } }
+    n.done()
+}
+
+priv fn escaped_item(item: std.json.Value) -> std.json.Value {
+    let n = omp.llm.Node.of(item) ?? return item.clone()
+    if kind_of(item) == "reasoning" { return item.clone() }
+    if n.text("arguments") is .Some(s) { n.set("arguments", .Str(without_harmony(s, "\\\\"))) }
+    for key in ["input", "output", "content"] {
+        if n.text(key) is .Some(s) { if !(key == "content" && n.text("role") == .Some("assistant")) { n.set(key, .Str(without_harmony(s, "\\"))) } }
+        if n.items(key) is .Some(parts) { n.set(key, omp.core.list(parts.map({ p => escaped_part(p) }))) }
+    }
+    n.done()
+}
+
+priv fn InputWriter.push(mut w: InputWriter, items: Vec<std.json.Value>) {
+    for item in items {
+        if call_kind(item) == "custom" { w.custom.push(omp.core.text_or(item, "call_id", "")) }
+        w.out.push(if w.escapes { escaped_item(item) } else { item.clone() })
+    }
+}
+
+priv fn part_of(kind: str, key: str, value: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", kind)
+    o.text(key, value)
+    omp.core.Obj.done(move o)
+}
+
+priv fn InputWriter.image(w: InputWriter, data: str, mime: str, carry: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let detail = match omp.core.field(carry, "detail") { .Some(.Str(d)) if d != "original" || omp.llm.quirk(w.m, "supportsImageDetailOriginal") => d.clone(), _ => "auto" }
+    let o = omp.core.Obj.new()
+    o.text("type", "input_image")
+    o.text("detail", detail)
+    let file = omp.core.field(carry, "providerFile") ?? .Null
+    let id = if omp.core.text_or(file, "provider", "") == "openai" { omp.core.text_or(file, "id", "") } else { "" }
+    let url = match omp.core.field(carry, "url") { .Some(.Str(u)) => u.clone(), _ => "" }
+    if !id.is_empty() { o.text("file_id", id) } else if !url.is_empty() { o.text("image_url", url) }
+    else if omp.llm.is_lost_blob(data) { return part_of("input_text", "text", omp.llm.LOST_BLOB) } else { o.text("image_url", "data:$mime;base64,$data") }
+    omp.core.Obj.done(move o)
+}
+
+priv fn InputWriter.recording(w: InputWriter, v: std.json.Value) -> Option<std.json.Value> {
+    if kind_of(v) != "audio" || !takes(w.m, "audio") { return .None }
+    let n = omp.llm.Node.of(part_of("input_audio", "audio_url", "data:${omp.core.text_or(v, "mimeType", "")};base64,${omp.core.text_or(v, "data", "")}")) ?? return .None
+    if omp.core.at(v, "format") is .Some(format) {
+        let f = omp.llm.Node {}
+        let kind = omp.core.text_or(format, "type", "")
+        f.set("type", .Str(kind.clone()))
+        if kind == "audio/pcm" { f.set("sample_rate", std.json.Value.from_u64(omp.core.uint_at(format, "sampleRate") ?? 16_000)) }
+        n.set("format", f.done())
+    }
+    .Some(n.done())
+}
+
+/// A clip as the picture that stands for it, or what to say instead.
+priv fn still_of(v: std.json.Value) -> Option<omp.core.Block> { match omp.core.at(v, "preview") { .Some(p) => .Some(omp.core.Block.from_json(p)), .None => .None } }
+
+priv fn InputWriter.user(mut w: InputWriter, msg: omp.core.Message) {
+    let payload = msg.extra(PAYLOAD) ?? .Null
+    if w.owns(payload, w.m.provider) {
+        let items = omp.core.items_at(payload, "items")
+        if w.plan.is_native || items.any({ x => kind_of(x).starts_with("compaction") }) {
+            w.push(w.adapted(if w.plan.is_codex { items } else { replayed_items(w.without_reasoning(items, false), omp.llm.quirk(w.m, "supportsImageDetailOriginal"), false) }))
+            w.index += 1
+            return
+        }
+    }
+    let parts: Vec<std.json.Value> = []
+    let pictures: Vec<std.json.Value> = []
+    let sounds: Vec<std.json.Value> = []
+    let misses_images = false
+    for b in msg.content {
+        let shown = b.clone()
+        if b is .Other(v) {
+            if w.recording(v) is .Some(part) {
+                sounds.push(part.clone())
+                continue
+            }
+            if kind_of(v) == "audio" { shown = omp.core.Block.text(omp.llm.NO_AUDIO) }
+            if kind_of(v) == "video" { shown = still_of(v) ?? omp.core.Block.text(omp.llm.NO_VIDEO) }
+        }
+        match shown {
+            .Text { text, .. } => if !text.trim().is_empty() { parts.push(part_of("input_text", "text", text)) },
+            .Image { data, mime, carry } => if w.m.images { pictures.push(w.image(data, mime, carry)) } else { misses_images = true },
+            _ => {},
+        }
+    }
+    for p in pictures { parts.push(p.clone()) }
+    for p in sounds { parts.push(p.clone()) }
+    if misses_images { parts.push(part_of("input_text", "text", omp.llm.NO_VISION)) }
+    if parts.is_empty() { return }
+    let is_order = w.plan.is_azure && msg.role == .Developer && msg.plain
+    w.push([message(if w.plan.is_codex && msg.role == .Developer { "developer" } else { "user" }, if is_order { .Str(w.text(msg.text())) } else { omp.core.list(move parts) })])
+    w.index += 1
+}
+
+priv fn InputWriter.owns(w: InputWriter, payload: std.json.Value, writer: str) -> bool {
+    omp.core.text_or(payload, "type", "") == "openaiResponsesHistory" && omp.core.text_or(payload, "provider", writer) == w.m.provider
+}
+
+priv fn InputWriter.without_reasoning(w: InputWriter, items: Vec<std.json.Value>, drops_sealed: bool) -> Vec<std.json.Value> {
+    items.filter({ x => !(w.plan.no_reasoning && kind_of(x) == "reasoning") && !(drops_sealed && is_sealed(x)) })
+}
+
+/// Items for a model without custom tools or computer use.
+priv fn InputWriter.adapted(w: InputWriter, items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let has_computer = omp.core.flag_at(w.m.raw, "supportsComputerUse") == .Some(true)
+    items.map({ item =>
+        let kind = kind_of(item)
+        let id = omp.core.text_or(item, "call_id", "unknown")
+        if !has_computer && kind.starts_with("computer_call") { assistant_note("[Previous computer ${if kind == "computer_call" { "call" } else { "result" }}; call_id=$id]: ${item.encode()}") }
+        else if w.takes_custom || !kind.starts_with("custom_tool_call") { item.clone() }
+        else if kind == "custom_tool_call" { function_call(w.own_name(omp.core.text_or(item, "name", "")), id, "", only("input", omp.core.at(item, "input") ?? .Null).encode()) }
+        else {
+            let n = omp.llm.Node.of(item) ?? omp.llm.Node {}
+            n.set("type", .Str("function_call_output"))
+            n.done()
+        }
+    })
+}
+
+priv fn InputWriter.own_name(w: InputWriter, wire: str) -> str {
+    for n in w.names { if n.0 == wire { return n.1.clone() } }
+    if wire == "apply_patch" { "edit" } else { wire.clone() }
+}
+
+priv fn function_call(name: str, call_id: str, item_id: str, arguments: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", "function_call")
+    if !item_id.is_empty() { o.text("id", item_id) }
+    o.text("call_id", call_id)
+    o.text("name", name)
+    o.text("arguments", arguments)
+    omp.core.Obj.done(move o)
+}
+
+/// Whether nothing in the items ties them to a connection: no ids, nothing sealed, and the reasoning in plain text.
+priv fn is_unbound(items: Vec<std.json.Value>) -> bool {
+    let thinks = false
+    for item in items {
+        if omp.core.text_at(item, "id") is .Some(_) || omp.core.text_at(item, "encrypted_content") is .Some(_) { return false }
+        if kind_of(item) != "reasoning" { continue }
+        if !omp.core.items_at(item, "content").any({ p => kind_of(p) == "reasoning_text" }) { return false }
+        thinks = true
+    }
+    thinks
+}
+
+/// Calls of the turn that the stored items lack, such as one the output limit cut.
+priv fn calls_missing(msg: omp.core.Message, items: Vec<std.json.Value>) -> Vec<omp.core.Block> {
+    let known: Vec<str> = []
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if !output_kind(items[i]).is_empty() || !role_in(items[i]).is_empty() && role_in(items[i]) != "assistant" { break }
+        if !call_kind(items[i]).is_empty() { known.push(safe_call_id(omp.core.text_or(items[i], "call_id", ""))) }
+    }
+    msg.content.filter({ b => match b { .Call(c) => !known.contains(safe_call_id(c.id)) && is_call_name(custom_name(c) ?? c.name), _ => false } })
+}
+
+priv fn custom_name(c: omp.core.ToolCall) -> Option<str> { match omp.core.field(c.carry, "customWireName") { .Some(.Str(s)) if !s.is_empty() => .Some(s.clone()), _ => .None } }
+
+priv fn InputWriter.assistant(mut w: InputWriter, msg: omp.core.Message, drops_sealed: bool) {
+    let payload = msg.extra(PAYLOAD) ?? .Null
+    let is_silent = false
+    if msg.api == w.m.api && msg.model == w.m.id && w.owns(payload, msg.provider) {
+        let stored = omp.core.items_at(payload, "items")
+        match replayed_answer(w.without_reasoning(stored, drops_sealed), omp.llm.quirk(w.m, "supportsImageDetailOriginal"), w.plan.is_codex) {
+            .Some(items) => if w.plan.is_native || is_unbound(items) {
+                let turn = w.adapted(items)
+                let rest = msg.clone()
+                rest.content = calls_missing(msg, stored)
+                for x in w.blocks(rest, false, false) { turn.push(x.clone()) }
+                if msg.stop != .Error && (w.plan.reasons_always || w.plan.reasons_on_calls) { turn = with_reasoning_items(turn, w.plan.reasons_always) }
+                // A snapshot holds the whole conversation so far, not just this turn.
+                if omp.core.flag_at(payload, "dt") != .Some(true) { w.out = [] }
+                w.push(turn)
+                w.index += 1
+                return
+            },
+            .None => is_silent = true,
+        }
+    }
+    let items = w.blocks(msg, !is_silent && !drops_sealed && w.plan.is_native && !w.plan.no_reasoning, true)
+    if is_silent { items = items.filter({ x => kind_of(x) != "reasoning" && !is_blank_answer(x) }) }
+    if items.is_empty() { return }
+    w.push(items)
+    w.index += 1
+}
+
+priv fn stored_reasoning(signature: Option<str>) -> Option<std.json.Value> {
+    let v = std.json.Value.parse(signature ?? "") ?? return .None
+    if kind_of(v) == "reasoning" && omp.core.text_at(v, "id") is .Some(_) { .Some(v) } else { .None }
+}
+
+/// A stand-in some server or template wrote where reasoning was missing.
+priv fn is_stand_in(text: str) -> bool { text.trim() == LOST_REASONING || text.replace(".", "").replace("…", "").trim().is_empty() }
+
+/// The turn written from its blocks. `signed` sends the reasoning items its thinking was stored with.
+priv fn InputWriter.blocks(w: InputWriter, msg: omp.core.Message, signed: bool, may_reason: bool) -> Vec<std.json.Value> {
+    let is_broken = msg.stop == .Error
+    let has_items = signed && !is_broken && msg.content.any({ b => match b { .Thinking { signature, .. } => stored_reasoning(signature) is .Some(_), _ => false } })
+    let is_carried = msg.content.any({ b => match b { .Thinking { carry, .. } => omp.llm.has_mark(carry, omp.llm.CARRIED), _ => false } })
+    let needs = may_reason && !is_broken && (w.plan.reasons_always || w.plan.reasons_on_calls && !msg.calls().is_empty())
+    let makes_up = needs && !has_items && !is_carried
+    let is_sibling = msg.model != w.m.id && msg.provider == w.m.provider && msg.api == w.m.api
+    let out: Vec<std.json.Value> = []
+    let thoughts: Vec<str> = []
+    let thought_id = ""
+    let unsigned: u64 = 0
+    for b in msg.content {
+        match b {
+            .Thinking { text, signature, carry } => {
+                if is_broken { continue }
+                if makes_up {
+                    if thought_id.is_empty() { thought_id = match omp.core.field(carry, "itemId") { .Some(.Str(id)) => id.clone(), _ => "" } }
+                    if !is_stand_in(text) { thoughts.push(text.clone()) }
+                }
+                if omp.llm.has_mark(carry, omp.llm.CARRIED) { out.push(plain_reasoning(text, "")) } else if signed {
+                    if stored_reasoning(signature) is .Some(item) { out.push(if needs { with_reasoning_text(item) } else { item.clone() }) }
+                }
+            },
+            .Text { text, carry } => {
+                if makes_up && omp.core.field(carry, omp.llm.THOUGHT) is .Some(.Str(thought)) {
+                    if !is_stand_in(thought) { thoughts.push(thought.clone()) }
+                    continue
+                }
+                let (id, phase) = text_signature(carry)
+                // The server takes the id of a message only together with the reasoning it stored before it.
+                if !has_items && (id.is_empty() || !w.plan.is_azure) { id = "" } else if !id.is_empty() { id = short_item_id(id, "msg") } else {
+                    id = if unsigned == 0 { "msg_${w.index}" } else { "msg_${w.index}_$unsigned" }
+                    unsigned += 1
+                }
+                out.push(said_item(text, id, phase))
+            },
+            .Call(c) => out.push(w.call(c, has_items && !is_sibling)),
+            _ => {},
+        }
+    }
+    if !makes_up || out.is_empty() && thoughts.is_empty() { return out }
+    let whole: Vec<std.json.Value> = [plain_reasoning(if thoughts.is_empty() { LOST_REASONING } else { std.text.join(thoughts, "\n") }, thought_id)]
+    for x in out { whole.push(x.clone()) }
+    whole
+}
+
+/// The item id and phase a text was stored with.
+priv fn text_signature(carry: Vec<(str, std.json.Value)>) -> (str, str) {
+    let raw = match omp.core.field(carry, "textSignature") { .Some(.Str(s)) => s.clone(), _ => return ("", "") }
+    let v = std.json.Value.parse(raw) ?? .Null
+    if !raw.starts_with("{") || omp.core.uint_at(v, "v") != .Some(1) || omp.core.text_at(v, "id") is .None { return (raw, "") }
+    (omp.core.text_or(v, "id", ""), known_phase(omp.core.text_or(v, "phase", "")))
+}
+
+pub fn known_phase(phase: str) -> str { if omp.llm.is_one(phase, ["commentary", "final_answer", "partial_answer"]) { phase.clone() } else { "" } }
+
+priv fn said_item(text: str, id: str, phase: str) -> std.json.Value {
+    let part = omp.core.Obj.new()
+    part.text("type", "output_text")
+    part.text("text", text)
+    part.list("annotations", [])
+    let o = omp.core.Obj.new()
+    o.text("type", "message")
+    o.text("role", "assistant")
+    o.list("content", [omp.core.Obj.done(move part)])
+    o.text("status", "completed")
+    if !id.is_empty() { o.text("id", id) }
+    if !phase.is_empty() { o.text("phase", phase) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn InputWriter.call(w: InputWriter, c: omp.core.ToolCall, keeps_id: bool) -> std.json.Value {
+    let call_id = call_id_of(c.id)
+    let custom = custom_name(c)
+    let item_id = if keeps_id { item_id_of(c.id, if custom is .Some(_) { "ctc" } else { "fc" }) } else { "" }
+    if custom is .Some(name) {
+        if w.takes_custom {
+            let o = omp.core.Obj.new()
+            o.text("type", "custom_tool_call")
+            if !item_id.is_empty() { o.text("id", item_id) }
+            o.text("call_id", call_id)
+            o.text("name", name)
+            o.text("input", omp.core.text_or(c.arguments, "input", ""))
+            return omp.core.Obj.done(move o)
+        }
+        return function_call(responses_tool_name(w.m, w.own_name(name)), call_id, item_id, c.arguments.encode())
+    }
+    function_call(responses_tool_name(w.m, c.name), call_id, item_id, c.arguments.encode())
+}
+
+priv fn InputWriter.result(mut w: InputWriter, msg: omp.core.Message) {
+    let id = call_id_of(msg.call_id)
+    let tool = if msg.tool.is_empty() { "tool" } else { msg.tool }
+    let blocks: Vec<omp.core.Block> = []
+    for b in msg.content {
+        match b {
+            .Text { .. } | .Image { .. } => blocks.push(b.clone()),
+            .Other(v) => if w.recording(v) is .Some(part) {
+                let path = omp.core.text_or(v, "sourcePath", "")
+                w.media.push(part_of("input_text", "text", if path.is_empty() { "Attached audio from $tool:" } else { "Attached audio from $tool ($path):" }))
+                w.media.push(part.clone())
+                blocks.push(omp.core.Block.text("(audio attached in following user message)"))
+            } else if kind_of(v) == "audio" { blocks.push(omp.core.Block.text(omp.llm.NO_AUDIO)) } else if kind_of(v) == "video" { blocks.push(still_of(v) ?? omp.core.Block.text(omp.llm.NO_VIDEO)) },
+            _ => {},
+        }
+    }
+    let texts: Vec<str> = []
+    let has_images = false
+    for b in blocks { match b { .Text { text, .. } => texts.push(text.clone()), _ => has_images = true } }
+    let said = std.text.join(texts, "\n")
+    let text = if has_images && !w.m.images { omp.llm.with_image_note(said, true) } else if said.is_empty() && has_images { "(see attached image)" } else { said }
+    let calls = w.out.filter({ x => !call_kind(x).is_empty() })
+    if w.plan.strict_pairs && !calls.any({ x => omp.core.text_or(x, "call_id", "") == id }) {
+        w.out.push(assistant_note("[Orphan $tool result; call_id=$id]: ${cut_note(w.text(text))}"))
+        return
+    }
+    let wraps = omp.llm.quirk(w.m, "wrapToolResultJson")
+    let output: std.json.Value = .Str(if wraps { in_json(w.text(text), msg.is_error) } else { w.text(text) })
+    if has_images && w.m.images {
+        let parts: Vec<std.json.Value> = []
+        for b in blocks {
+            match b {
+                .Text { text: t, .. } => parts.push(part_of("input_text", "text", if wraps { in_json(w.text(t), msg.is_error) } else { w.text(t) })),
+                .Image { data, mime, carry } => parts.push(w.image(data, mime, carry)),
+                _ => {},
+            }
+        }
+        output = omp.core.list(move parts)
+    }
+    let o = omp.core.Obj.new()
+    o.text("type", if w.takes_custom && w.custom.contains(id) { "custom_tool_call_output" } else { "function_call_output" })
+    o.text("call_id", id)
+    o.put("output", output)
+    w.out.push(omp.core.Obj.done(move o))
+}
+
+/// Turns before this one lose their sealed reasoning: the server refused it once, and this turn came back without.
+priv fn sealed_from(history: Vec<omp.core.Message>, plan: InputPlan) -> u64 {
+    if plan.no_sealed { return history.len() }
+    if plan.is_codex { return 0 }
+    let at: u64 = 0
+    for i in 0..history.len() { if history[i].role == .Assistant && omp.core.flag_at(history[i].extra(PAYLOAD) ?? .Null, "encryptedReasoningFloor") == .Some(true) { at = i } }
+    at
+}
+
+/// The input items without the system prompt. `history` is what `replayable` answered.
+pub fn responses_input(m: omp.core.Model, tools: Vec<omp.core.ToolSpec>, history: Vec<omp.core.Message>, plan: InputPlan) -> Vec<std.json.Value> {
+    let names: Vec<(str, str)> = []
+    for t in tools { if t.wire_name is .Some(wire) { names.push((wire.clone(), t.name.clone())) } }
+    let w = InputWriter { m: m.clone(), plan: plan.clone(), takes_custom: plan.is_codex || takes_custom_tools(m), names, escapes: omp.llm.lineage(m) == "gpt-oss" }
+    let floor = sealed_from(history, plan)
+    for i in 0..history.len() {
+        match history[i].role {
+            .User | .Developer => w.user(history[i]),
+            .Assistant => w.assistant(history[i], i < floor),
+            .ToolResult => {
+                w.result(history[i])
+                w.index += 1
+            },
+            _ => {},
+        }
+        if !w.media.is_empty() && !(i + 1 < history.len() && history[i + 1].role == .ToolResult) {
+            w.out.push(message("user", omp.core.list(w.media.clone())))
+            w.media = []
+        }
+    }
+    if plan.is_codex { return w.out.clone() }
+    paired_items(w.out, omp.llm.quirk(m, "wrapToolResultJson"))
+}

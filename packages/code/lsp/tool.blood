@@ -1,0 +1,377 @@
+/// The `lsp` tool: questions to language servers, and refactorings they compute.
+///
+/// `specs`, `risk` and `call` are for `app/`, which also provides `Servers.Live` once for the program and runs `tend` beside it.
+namespace omp.code.lsp
+
+/// One call, read and bounded.
+pub struct Job {
+    pub action: str
+    pub args: std.json.Value
+    pub cwd: str
+    pub file: Option<str>
+    pub line: Option<u64>
+    pub symbol: Option<str>
+    pub query: Option<str>
+    pub new_name: Option<str>
+    pub apply: Option<bool>
+    /// The end of the call, as a time of `now_ms`, and the seconds it was given.
+    pub until: u64
+    pub seconds: u64
+    /// How long to wait for a server that computes its report on demand.
+    pub wait_ms: u64
+}
+
+priv const ACTIONS: [str; 14] = ["diagnostics", "definition", "references", "hover", "symbols", "rename", "rename_file", "code_actions", "type_definition", "implementation", "status", "reload", "capabilities", "request"]
+priv const MIN_S: u64 = 5
+priv const MAX_S: u64 = 300
+priv const DEFAULT_S: u64 = 20
+
+/// Actions that change neither files nor servers.
+pub fn is_reading(action: str) -> bool {
+    match action { "diagnostics" | "definition" | "type_definition" | "implementation" | "references" | "hover" | "symbols" | "status" | "capabilities" => true, _ => false }
+}
+
+priv fn typed(kind: str) -> std.json.Value { object([("type", text(kind))]) }
+
+priv fn bounded(seconds: u64, cap: u64) -> u64 { std.num.max(MIN_S, std.num.min(MAX_S, if cap > 0 { std.num.min(seconds, cap) } else { seconds })) }
+
+/// Seconds for the whole call, and for one server's report.
+priv fn limits(asked: Option<u64>) -> (u64, u64) needs { omp.core.Settings } {
+    let cap = omp.core.setting_uint("tools.maxTimeout", 0)
+    if asked is .Some(n) { return (bounded(n, cap), bounded(n, cap)) }
+    let usual = omp.core.setting_uint("lsp.requestTimeout", 10)
+    (bounded(std.num.max(DEFAULT_S, usual), cap), bounded(usual, cap))
+}
+
+pub fn specs() -> Vec<omp.core.ToolSpec> needs { omp.core.Settings } {
+    if !omp.core.setting_flag("lsp.enabled", true) { return [] }
+    let (whole, wait) = limits(.None)
+    let words = PROMPT.replace("{{defaultTimeoutSec}}", "$whole").replace("{{defaultWaitSec}}", "$wait").replace("{{maxTimeoutSec}}", "${bounded(MAX_S, omp.core.setting_uint("tools.maxTimeout", 0))}")
+    let fields = omp.core.Obj.new()
+    fields.put("action", object([("type", text("string")), ("enum", omp.core.list(omp.core.texts(ACTIONS.to_vec())))]))
+    fields.put("file", typed("string"))
+    fields.put("line", typed("number"))
+    fields.put("symbol", typed("string"))
+    fields.put("query", typed("string"))
+    fields.put("new_name", typed("string"))
+    fields.put("apply", typed("boolean"))
+    fields.put("timeout", object([
+        ("type", text("number")), ("description", text("Timeout in seconds; raises or lowers the default (range 5–300).")), ("minimum", number(MIN_S)), ("maximum", number(MAX_S)),
+    ]))
+    fields.put("payload", typed("string"))
+    let schema = object([("type", text("object")), ("properties", omp.core.Obj.done(move fields)), ("required", omp.core.list(omp.core.texts(["action"]))), ("additionalProperties", .Bool(false))])
+    [omp.core.ToolSpec { name: "lsp", label: "LSP", description: words.trim(), parameters: schema, strict: true, discoverable: true }]
+}
+
+pub fn risk(args: std.json.Value) -> omp.core.Risk {
+    let action = omp.core.text_at(args, "action")
+    let lines: Vec<str> = ["Action: ${action ?? "(missing)"}"]
+    let file = omp.core.text_or(args, "file", "")
+    if !file.is_empty() { lines.push("File: ${omp.core.clip(file, 2000)}") }
+    omp.core.Risk { tier: if is_reading(std.text.ascii_lower_str(action ?? "")) { .Read } else { .Write }, lines }
+}
+
+/// An answer with the details upstream keeps of it. `servers` is left out when it does not apply.
+pub fn Job.answer(j: Job, words: str, success: bool, servers: Option<str> = .None) -> omp.core.ToolResult {
+    let o = omp.core.Obj.new()
+    o.text("action", j.action)
+    o.text_opt("serverName", servers)
+    o.flag("success", success)
+    o.put("request", j.args.clone())
+    omp.core.ToolResult { content: [omp.core.Block.text(words)], details: .Some(omp.core.Obj.done(move o)), is_error: !success }
+}
+
+/// Runs one call. `policy` says which of the project's own settings and programs count.
+pub fn call(args: std.json.Value, ctx: omp.core.ToolContext, policy: Policy, reads_only: bool = false) -> omp.core.ToolResult
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front, omp.core.Settings }
+{
+    let action = omp.core.text_or(args, "action", "")
+    if !ACTIONS.any({ a => a == action }) { return omp.core.ToolResult.error("Unknown action: $action") }
+    if reads_only && !is_reading(action) { return omp.core.ToolResult.error("LSP action $action is disabled in this read-only session") }
+    let asked: Option<u64> = match field(args, "timeout") { .Null => .None, v => match v.as_f64() { .Some(n) => .Some(std.num.max(n, 0.0).to_u64()), .None => .None } }
+    let (seconds, wait) = limits(asked)
+    let line: Option<u64> = match field(args, "line").as_f64() { .Some(n) => .Some(std.num.max(n, 0.0).to_u64()), .None => .None }
+    let j = Job {
+        action: action.clone(), args: args.clone(), cwd: std.path.normalize(ctx.cwd), file: omp.core.text_at(args, "file").map({ move f => f.trim().clone() }), line, symbol: set_text(args, "symbol")
+        query: omp.core.text_at(args, "query"), new_name: set_text(args, "new_name"), apply: omp.core.flag_at(args, "apply"), until: omp.code.now_ms() + seconds * 1000, seconds, wait_ms: wait * 1000
+    }
+    match (try j.run(policy)) {
+        .Ok(r) => r,
+        .Err(f) => match f.kind {
+            .Timeout => omp.core.ToolResult.error("LSP $action timed out after ${seconds}s${if f.data is .Str(s) { " on $s" } else { "" }}. The server may still be indexing; try again or pass timeout=<larger>."),
+            _ => omp.core.ToolResult.error(f.message),
+        },
+    }
+}
+
+priv fn set_text(v: std.json.Value, key: str) -> Option<str> { let t = omp.core.text_or(v, key, ""); if t.is_empty() { .None } else { .Some(t) } }
+
+/// The caller's end or wish to stop ends the whole call; anything else is said about one server.
+pub fn Job.pass_end(j: Job, f: Fault, server: str) needs { std.sys.Clock } fails { Fault } {
+    if f.kind == .Cancelled || f.kind == .Told { fail f.clone() }
+    if f.kind != .Timeout || omp.code.now_ms() + 5 < j.until { return }
+    // Upstream words the end of the time only for the actions about one file.
+    if j.asks_all() { fail cancelled() }
+    fail Fault { kind: .Timeout, message: f.message.clone(), data: if server.is_empty() { .Null } else { text(server) } }
+}
+
+priv fn Job.asks_all(j: Job) -> bool {
+    let is_wide = (j.file ?? "").is_empty() || j.file == .Some("*")
+    match j.action { "rename_file" | "capabilities" | "request" => true, "symbols" | "reload" => is_wide, _ => false }
+}
+
+pub fn Job.path(j: Job, file: str) -> str needs { std.sys.Env } { omp.files.absolute(file, j.cwd) }
+
+priv fn Job.run(j: Job, policy: Policy) -> omp.core.ToolResult
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let table = if j.action == "reload" { load_table(j.cwd, policy) } else { table_of(j.cwd, policy) }
+    if j.action == "reload" { keep_table(j.cwd, table) }
+    let file = j.file ?? ""
+    let is_all = file == "*"
+    match j.action {
+        "status" => return j.status(table),
+        "diagnostics" => return j.diagnose(mut table, policy.workspace_checks)?,
+        "rename_file" => return j.rename_file(mut table)?,
+        "capabilities" => return j.capabilities(mut table)?,
+        "request" => return j.send(mut table)?,
+        _ => {},
+    }
+    if file.is_empty() && j.action != "reload" {
+        let r = j.answer("Error: file parameter required. Use `*` for workspace scope where supported.", false)
+        r.details = .Some(object([("action", text(j.action)), ("success", .Bool(false))]))
+        return r
+    }
+    if j.action == "symbols" && is_all { return j.workspace_symbols(table)? }
+    let path = if is_all || file.is_empty() { "" } else { j.path(file) }
+    let candidates = if path.is_empty() { [] } else { table.servers_for(path).filter { s => s.cli is .None } }
+    keep_table(j.cwd, table)
+    if j.action == "reload" {
+        let stopped = shutdown_stale(j.cwd, table.all())
+        if path.is_empty() { return j.reload_all(table, stopped)? }
+    }
+    if candidates.is_empty() {
+        let r = j.answer(if path.is_empty() { "No language server found for this action" } else { table.explain_none(path) }, false)
+        r.details = .Some(object([("action", text(j.action)), ("success", .Bool(false))]))
+        return r
+    }
+    if j.action == "reload" { forget_failure(candidates[0], j.cwd) }
+    j.look(candidates, path)?
+}
+
+priv fn Table.for_servers(t: Table) -> Vec<Server> { t.all().filter { s => s.cli is .None } }
+
+priv fn Job.status(j: Job, table: Table) -> omp.core.ToolResult needs { Servers, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let all = table.all()
+    if all.is_empty() { return j.answer("No language servers configured for this project", true) }
+    let live = running()
+    let labels: Vec<str> = []
+    for s in all {
+        match live.find_index({ x => x.command == s.command }) {
+            .Some(i) => {
+                let x = live[i].clone()
+                let state = if x.ended is .Some(_) { "error" } else if !x.is_ready { "connecting" } else if x.progress is .Some(p) { "indexing: $p" } else { "ready" }
+                labels.push("${s.name} ($state)")
+            },
+            .None => labels.push(match proxy_trouble(s.started()) { .Some(why) => "${s.name} (unusable: $why)", .None => "${s.name} (configured, not started)" }),
+        }
+    }
+    j.answer("Language servers: ${std.text.join(labels, ", ")}\n  note: 'configured, not started' means the binary resolves on PATH but no request has spawned it yet; 'ready' means a client process is live for this cwd; 'indexing' means it is live but still importing or indexing the project, so its diagnostics may be missing.", true)
+}
+
+/// A program of rustup stands on PATH even when its toolchain lacks the component. One run tells.
+priv fn proxy_trouble(command: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("CARGO_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/", ".cargo")
+    if parent_of(command) != std.path.join(home, "bin") { return .None }
+    let r = omp.code.run_program(command, ["--version"], "/", environment("/"), 5_000)
+    if r.code == .Some(0) || r.is_late || !r.fault.is_empty() { return .None }
+    let said = (if r.err.trim().is_empty() { r.out } else { r.err }).trim().split("\n")
+    let words = std.text.join(said.slice(0, std.num.min(said.len(), 2)), " ")
+    .Some(if words.is_empty() { "exit code ${r.code ?? -1}" } else { words })
+}
+
+priv fn Job.capabilities(j: Job, mut table: Table) -> omp.core.ToolResult
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let file = j.file ?? ""
+    let is_one = !file.is_empty() && file != "*"
+    let list = if is_one { table.servers_for(j.path(file)).filter { s => s.cli is .None } } else { table.for_servers() }
+    keep_table(j.cwd, table)
+    if list.is_empty() { return j.answer(if is_one { "No language server found for this file" } else { "No language servers configured" }, false) }
+    let lines: Vec<str> = []
+    let names: Vec<str> = []
+    for s in list {
+        match (try acquire(s, j.cwd, j.until)) {
+            .Ok(id) => {
+                let caps: std.json.Value = .Null
+                let _ = with_client(id) { mut c, _now => caps = c.capabilities.clone() }
+                names.push(s.name.clone())
+                lines.push("${s.name}:")
+                lines.push("  capabilities: ${pretty(if caps is .Null { empty_object() } else { caps }).replace("\n", "\n  ")}")
+            },
+            .Err(f) => { j.pass_end(f, s.name)?; lines.push("${s.name}: failed to start (${f.message})") },
+        }
+    }
+    j.answer(std.text.join(lines, "\n"), !names.is_empty(), .Some(std.text.join(names, ", ")))
+}
+
+priv fn pretty(v: std.json.Value) -> str { std.json.encode_pretty(v) }
+
+priv fn Job.send(j: Job, mut table: Table) -> omp.core.ToolResult
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let method = (j.query ?? "").trim().clone()
+    if method.is_empty() { return j.answer("Error: action=request requires `query` to specify the LSP method name (e.g., 'rust-analyzer/expandMacro')", false) }
+    let file = j.file ?? ""
+    let is_one = !file.is_empty() && file != "*"
+    let path = if is_one { j.path(file) } else { "" }
+    let list = if is_one { table.servers_for(path).filter { s => s.cli is .None } } else { table.for_servers() }
+    keep_table(j.cwd, table)
+    if list.is_empty() { return j.answer(if is_one { "No language server found for this file" } else { "No language servers configured" }, false) }
+    let s = list[0].clone()
+    let doc = if is_one { document_path(j.cwd, path) } else { "" }
+    let params = empty_object()
+    if omp.core.text_at(j.args, "payload") is .Some(raw) {
+        match (try std.json.Value.parse(raw)) {
+            .Ok(v) => params = v,
+            .Err(e) => return j.answer("Error: invalid JSON in payload: JSON Parse error: Expected ${e.expected}", false, .Some(s.name)),
+        }
+    } else if is_one {
+        let at: Vec<(str, std.json.Value)> = [("textDocument", object([("uri", text(to_uri(doc)))]))]
+        if j.line is .Some(n) { at.push(("position", Position { line: std.num.max(n, 1) - 1, column: column_on(doc, n, j.symbol)? }.to_json())) }
+        params = object(at)
+    }
+    match (try j.ask(s, path, doc, method, params)) {
+        .Ok(v) => j.answer("${s.name} ← $method:\n${match v { .Null => "null", .Str(t) => t.clone(), other => pretty(other) }}", true, .Some(s.name)),
+        .Err(f) => {
+            j.pass_end(f, s.name)?
+            let sent = params.encode()
+            let shown = if omp.util.utf16_len(sent) > 400 { "${omp.util.utf16_prefix(sent, 397)}..." } else { sent }
+            j.answer("LSP error from ${s.name} on $method: ${f.message}\n  params: $shown", false, .Some(s.name))
+        },
+    }
+}
+
+priv fn Job.ask(j: Job, s: Server, path: str, doc: str, method: str, params: std.json.Value) -> std.json.Value
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let id = if path.is_empty() { acquire(s, j.cwd, j.until)? } else { acquire_for(s, j.cwd, path, j.until)? }
+    if !doc.is_empty() { let _ = sync_file(id, doc)? }
+    request(id, method, params, j.until)?
+}
+
+/// The server for a file: the one of `cwd`, or one of its own for a sister checkout that the first cannot be told about.
+pub fn acquire_for(s: Server, cwd: str, path: str, until: u64) -> u64
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let id = acquire(s, cwd, until)?
+    let takes = false
+    let _ = with_client(id) { mut c, _now => takes = c.takes_folders() }
+    if takes { return id }
+    match sister_root(cwd, path) { .Some(root) => acquire(s, root, until)?, .None => id }
+}
+
+priv const SYMBOLS_MAX: u64 = 200
+
+priv fn Job.workspace_symbols(j: Job, table: Table) -> omp.core.ToolResult
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let query = (j.query ?? "").trim().clone()
+    if query.is_empty() { return j.answer("Error: query parameter required for workspace symbol search", false) }
+    let list = table.for_servers()
+    if list.is_empty() { return j.answer("No language server found for this action", false) }
+    let needle = query.lower()
+    let found: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let (names, lacking, failures): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for s in list {
+        match (try j.symbols_of(s, query)) {
+            .Ok(.None) => lacking.push(s.name.clone()),
+            .Ok(.Some(symbols)) => {
+                names.push(s.name.clone())
+                for x in symbols {
+                    let place = field(x, "location")
+                    let l = Location { path: to_path(omp.core.text_or(place, "uri", "")), range: Range.of(field(place, "range")) }
+                    let (name, inside) = (omp.core.text_or(x, "name", ""), omp.core.text_or(x, "containerName", ""))
+                    if !name.lower().contains(needle) && !inside.lower().contains(needle) && !l.path.lower().contains(needle) { continue }
+                    let kind = omp.core.uint_at(x, "kind") ?? 0
+                    if !seen.insert("$name:$inside:$kind:${l.path}:${l.range.start.line}:${l.range.start.column}") { continue }
+                    found.push("  ${kind_sign(kind)} $name${if inside.is_empty() { "" } else { " ($inside)" }} @ ${l.show(j.cwd)}")
+                }
+            },
+            .Err(f) => { j.pass_end(f, s.name)?; failures.push("  ${s.name}: ${f.message.replace("\t", "    ")}") },
+        }
+    }
+    let tail = if failures.is_empty() { "" } else { "\nServer failures:\n${std.text.join(failures, "\n")}" }
+    if names.is_empty() {
+        let why = if failures.is_empty() { "no configured language server implements workspace/symbol (${std.text.join(lacking, ", ")})" } else { "all language servers failed" }
+        return j.answer("Workspace symbol search failed: $why$tail", false, .Some(""))
+    }
+    let who = std.text.join(names, ", ")
+    if found.is_empty() { return j.answer("No symbols matching \"$query\"$tail", true, .Some(who)) }
+    let n = found.len()
+    found.truncate(SYMBOLS_MAX)
+    let more = if n > SYMBOLS_MAX { "\n[…${n - SYMBOLS_MAX} symbols elided…]" } else { "" }
+    j.answer("Found $n symbol(s) matching \"$query\":\n${std.text.join(found, "\n")}$more$tail", true, .Some(who))
+}
+
+/// `None`: the server has no search of this kind.
+priv fn Job.symbols_of(j: Job, s: Server, query: str) -> Option<Vec<std.json.Value>>
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let id = acquire(s, j.cwd, j.until)?
+    let can = false
+    let _ = with_client(id) { mut c, _now => can = c.can("workspaceSymbolProvider", "workspace/symbol") }
+    if !can { return .None }
+    sync_all(id, true)?
+    .Some(items_of(request(id, "workspace/symbol", object([("query", text(query))]), j.until)?))
+}
+
+priv fn Job.reload_all(j: Job, table: Table, stopped: Vec<str>) -> omp.core.ToolResult
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let list = table.for_servers()
+    if list.is_empty() && stopped.is_empty() { return j.answer("No language server found for this action", false) }
+    let out: Vec<str> = []
+    let names: Vec<str> = []
+    // With no server left, stopping the old ones was the whole reload.
+    let is_done = list.is_empty()
+    if !stopped.is_empty() { out.push("Stopped ${stopped.len()} server(s) with superseded configuration: ${std.text.join(stopped, ", ")}") }
+    for s in list {
+        names.push(s.name.clone())
+        forget_failure(s, j.cwd)
+        match (try j.reload_one(s, acquire(s, j.cwd, j.until)?)) {
+            .Ok(said) => { out.push(said); is_done = true },
+            .Err(f) => { j.pass_end(f, s.name)?; out.push("Failed to reload ${s.name}: ${f.message}") },
+        }
+    }
+    j.answer(std.text.join(out, "\n"), is_done, .Some(std.text.join(names, ", ")))
+}
+
+/// Makes a running server read its project again, by a new start where nothing less helps.
+pub fn Job.reload_one(j: Job, s: Server, id: u64) -> str
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let (is_rust, is_typescript, cwd, manifests) = (false, false, "", "")
+    let _ = with_client(id) { mut c, _now => is_rust = c.is_rust(); is_typescript = c.is_typescript(); cwd = c.cwd.clone(); manifests = c.manifests.clone() }
+    // rust-analyzer's own reload knows only the crates it found at the start.
+    if is_typescript || (is_rust && crate_manifests(cwd) != manifests) {
+        shutdown(id)
+        return "Restarted ${s.name}"
+    }
+    if is_rust {
+        match (try request(id, "rust-analyzer/reloadWorkspace", .Null, j.until)) {
+            .Ok(_) => return "Reloaded ${s.name}",
+            .Err(f) => if !f.is_unknown_method() { fail f },
+        }
+    }
+    let _ = with_client(id) { mut c, now => c.notify("workspace/didChangeConfiguration", object([("settings", if s.settings is .Null { empty_object() } else { s.settings.clone() })]), now) }
+    for path in open_paths(id) { let _ = refresh(id, path, .Again)? }
+    "Reloaded ${s.name}"
+}
+
+/// Whether the error says that the server does not have the method, in any of the ways servers say so.
+pub fn Fault.is_unknown_method(f: Fault) -> bool {
+    let m = f.message.lower()
+    m.contains("method not found") || m.contains("unhandled method") || m.contains("not supported") || m.contains("-32601")
+}

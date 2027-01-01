@@ -1,0 +1,133 @@
+/// The network tools: web search, the reader behind `read https://…`, the forges.
+///
+/// - `specs(ctx, s)`, `risk(call, ctx)`, `call(call, ctx, s, keep)`: the toolset, like every other. `call` gives `.None` for a tool of somebody else.
+///   `s: Searcher` says which model the session talks to; `keep` stores a long text where `read local://<answer>.log` finds it.
+/// - `search(SearchCall, Searcher)`: one search, for the command line.
+/// - `read_page(url)`: a page as Markdown, for the `read` tool.
+///
+/// The services to provide: `http.Client`, `Access` (keys of the search services; `Access.None` leaves the engines without a key)
+/// and `Pauses.Live`, one for the whole program.
+namespace omp.web
+
+priv const SEARCH_TOLD: str = "Known URLs/programmatic data → `read`.\nQuery: site: or -site:, after: or before: YYYY-MM-DD, inurl:, intitle:, filetype:, \"phrase\", -term, OR.\n"
+priv const X_TOLD: str = "X posts/reactions → site:x.com, site:x.com/<handle>, or from:<handle>; -from:<handle> excludes.\n"
+priv const SEARCH_TOLD_END: str = "Hacker News stories/comments → site:news.ycombinator.com.\nPrefer primary sources; MUST link citations."
+
+priv const SEARCH_SCHEMA: str = r#"{"type":"object","properties":{"query":{"type":"string"},"recency":{"enum":["day","week","month","year"],"type":"string"},"limit":{"type":"number"},"max_tokens":{"type":"number"},"temperature":{"type":"number"},"num_search_results":{"type":"number"}},"required":["query"],"additionalProperties":false}"#
+
+priv const ENGINE_CHOICE: str = "search engine for this request, from the user's configured web chain; omit or auto walks the whole chain with fallback. A named engine never falls back to another: report its failure, and retry without provider only when another engine is acceptable"
+
+pub fn specs(_ctx: omp.core.ToolContext, s: Searcher) -> Vec<omp.core.ToolSpec> needs { Access, omp.catalog.Catalog, omp.core.Settings, std.sys.Clock } {
+    if !omp.core.setting_flag("web_search.enabled", true) { return [] }
+    let x = omp.catalog.available({ p => (p == "xai" || p == "xai-oauth") && Access.has(p) }).any({ m => grounding(m) == "xai" })
+    [omp.core.ToolSpec {
+        name: "web_search", label: "Web Search", description: "$SEARCH_TOLD${if x { X_TOLD } else { "" }}$SEARCH_TOLD_END"
+        parameters: search_schema(s), strict: true, discoverable: true
+    }]
+}
+
+/// With `providers.webSearchProviderChoice` the model may name one engine of the chain.
+priv fn search_schema(s: Searcher) -> std.json.Value needs { Access, omp.catalog.Catalog, omp.core.Settings, std.sys.Clock } {
+    let plain = std.json.Value.parse(SEARCH_SCHEMA) ?? .Null
+    if !omp.core.setting_flag("providers.webSearchProviderChoice", false) { return plain }
+    let names: Vec<str> = ["auto"]
+    for x in open_chain(s, false).configured() { let f = family_of(x.model); if !f.is_empty() && !names.contains(f) { names.push(f) } }
+    if names.len() == 1 { return plain }
+    let choice = omp.core.Obj.new()
+    choice.list("enum", names.map({ n => let v: std.json.Value = .Str(n.clone()); v }))
+    choice.text("type", "string")
+    choice.text("description", ENGINE_CHOICE)
+    let fields = omp.core.Obj.new()
+    omp.core.each_field(omp.core.at(plain, "properties") ?? .Null) { k, v => fields.put(k, v.clone()) }
+    fields.put("provider", omp.core.Obj.done(move choice))
+    let out = omp.core.Obj.new()
+    omp.core.each_field(plain) { k, v => out.put(k, v.clone()) }
+    out.put("properties", omp.core.Obj.done(move fields))
+    omp.core.Obj.done(move out)
+}
+
+/// `.None` when the tool is not one of these.
+pub fn risk(call: omp.core.ToolCall, _ctx: omp.core.ToolContext) -> Option<omp.core.Risk> {
+    if call.name != "web_search" { return .None }
+    let line = match omp.core.text_at(call.arguments, "query") { .Some(q) => "Query: ${prompt_text(q)}", .None => "Query: (missing)" }
+    .Some(omp.core.Risk { tier: .Read, lines: [line] })
+}
+
+/// What a person sees of a long argument before they allow a call.
+priv fn prompt_text(text: str) -> str {
+    let n = omp.util.utf16_len(text)
+    if n <= 2000 { text.clone() } else { "${omp.util.utf16_prefix(text, 2000)}[…${n - 2000}ch elided…]" }
+}
+
+pub fn call(call: omp.core.ToolCall, ctx: omp.core.ToolContext, s: Searcher, keep: |str| -> Option<str>) -> Option<omp.core.ToolResult>
+    needs { http.Client, Access, Pauses, omp.catalog.Catalog, omp.core.Front, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks }
+{
+    if call.name != "web_search" { return .None }
+    let asked = Searcher { session: if s.session.is_empty() { ctx.session_id.clone() } else { s.session.clone() }, ..s.clone() }
+    let wanted = search_call(call.arguments)
+    let vars = std.sys.Env.vars()
+    let found: Option<SearchResult> = omp.core.beside({ => .Some(search_with(vars, wanted, asked)) }, { =>
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+        if omp.core.Front.stopped() { .Some(.None) } else { .None }
+    })
+    let r = found ?? return .Some(omp.core.ToolResult.error("Operation aborted"))
+    let text = if r.error.is_empty() { with_excerpts(r, keep) } else { r.text.clone() }
+    .Some(omp.core.ToolResult { content: [omp.core.Block.text(text)], details: .Some(r.details()) })
+}
+
+/// The environment does not go along into the job, so it gets a copy.
+priv fn search_with(vars: Vec<(str, str)>, call: SearchCall, s: Searcher) -> SearchResult
+    needs { http.Client, Access, Pauses, omp.catalog.Catalog, omp.core.Settings, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, vars) ?? std.sys.EnvMap.empty()) } { search(call, s) }
+}
+
+priv fn search_call(args: std.json.Value) -> SearchCall {
+    SearchCall {
+        query: omp.core.text_or(args, "query", ""), recency: omp.core.text_or(args, "recency", ""), engine: omp.core.text_or(args, "provider", "")
+        limit: either(omp.core.uint_at(args, "num_search_results"), omp.core.uint_at(args, "limit")), max_tokens: omp.core.uint_at(args, "max_tokens")
+        temperature: match omp.core.at(args, "temperature") { .Some(.Number(n)) => (try std.num.parse_f64(n.text)).ok(), _ => .None }
+    }
+}
+
+/// The text with a pointer to each excerpt that it shows only in part. All excerpts of a search share one file.
+priv fn with_excerpts(r: SearchResult, keep: |str| -> Option<str>) -> str {
+    let file = ""
+    let line: u64 = 1
+    let ranges: Vec<(u64, u64, u64)> = []
+    for i in 0..r.answer.sources.len() {
+        let s = r.answer.sources[i]
+        let snippet = s.snippet ?? continue
+        if omp.util.utf16_len(snippet) <= SNIPPET_MAX { continue }
+        if !file.is_empty() { file.push("\n"); line += 1 }
+        file.push("${omp.util.flatten_line("[${i + 1}] ${s.title} ${s.url}")}\n")
+        line += 1
+        let whole = if snippet.ends_with("\n") { snippet.clone() } else { "$snippet\n" }
+        let n = std.text.count(whole, "\n")
+        file.push(whole)
+        ranges.push((i + 1, line, line + n - 1))
+        line += n
+    }
+    if ranges.is_empty() { return r.text.clone() }
+    let id = keep(file) ?? return r.text.clone()
+    let at = ranges.map({ r => "[${r.0}] local://$id.log:${r.1}-${r.2}:raw" })
+    "${r.text}\n\nFull excerpts, no fetch needed:\n${std.text.join(at, "\n")}"
+}
+
+/// Upstream's `details` of a search, which renderers and session files read.
+pub fn SearchResult.details(r: SearchResult) -> std.json.Value {
+    let out = omp.core.Obj.new()
+    out.put("response", r.answer.to_json())
+    if !r.error.is_empty() { out.text("error", r.error) }
+    if !r.misses.is_empty() {
+        out.list("failures", r.misses.map({ m =>
+            let o = omp.core.Obj.new()
+            o.text("provider", m.engine)
+            o.text("label", m.label)
+            o.text("reason", m.reason)
+            if m.status > 0 { o.uint("status", m.status) }
+            omp.core.Obj.done(move o)
+        }))
+    }
+    omp.core.Obj.done(move out)
+}

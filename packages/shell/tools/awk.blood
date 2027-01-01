@@ -1,0 +1,530 @@
+/// `awk`: `crates/builtins/src/awk/`, which comes from GoAWK (MIT, Ben Hoyt). Command line, rules, statements and streams;
+/// the language is in `awk_parse.blood`, expressions are in `awk_eval.blood`.
+///
+/// Commands (`system`, `print | cmd`, `cmd | getline`) run with `sh -c`. What is printed to a command is collected and
+/// handed over when it is closed, or at the end.
+namespace omp.shell.tools
+
+priv const AWK_USAGE: str = "usage: awk [-F fs][-v var=value][prog | -f progfile][file ...]"
+
+priv const AWK_HELP: str = "Pattern scanning and processing language (POSIX AWK, ported from GoAWK).\n\nUsage: awk [-F fs] [-v var=value]... [-f progfile]... ['prog'] [file | var=value]...\n\nOptions:\n  -F fs           field separator (\"t\" means tab)\n  -v var=value    assign a variable before BEGIN\n  -f progfile     read the program from a file (repeatable)\n  --              end of options\n"
+
+/// Functions only gawk has: a program with them goes to the system's `awk`.
+priv const AWK_GNU: str = " gensub asort asorti strtonum mktime and or xor lshift rshift compl patsplit isarray typeof mkbool dcgettext dcngettext bindtextdomain "
+
+@derive(Copy, Eq)
+pub enum AwkFlow { On, Break, Continue, Return }
+
+/// Where `print > name` goes.
+@derive(Copy, Eq)
+pub enum AwkTarget { Stdout, Stderr, File, Pipe }
+
+pub struct AwkOutput { name: str, target: AwkTarget, fd: i32 = -1, data: std.bytes.Bytes }
+
+/// `pid` 0 is a file.
+pub struct AwkInput { name: str, input: Input, pid: i32 = 0 }
+
+pub struct AwkMachine {
+    globals: Vec<AwkValue>, arrays: Vec<std.Map<str, AwkValue>>
+    /// The parameters of every running function, one after the other; `bound` are the arrays among them.
+    locals: Vec<AwkValue> = [], bound: Vec<u64> = [], base: u64 = 0, result: AwkValue = .Null
+    /// What calls may still use of the thread's stack.
+    stack: u64
+    /// `literals` come from the program, the ones behind them from texts: `known`.
+    patterns: Vec<Pattern>, literals: u64, known: std.Map<str, u64>
+
+    record: str = "", record_text: bool = false, record_split: AwkSplit = .Blank, record_lines: bool = false
+    split: bool = false, spans: Vec<(u64, u64)> = [], owned: bool = false, fields: Vec<AwkValue> = [], nf: u64 = 0
+
+    nr: AwkValue, fnr: AwkValue, filename: AwkValue = .Null, rstart: AwkValue, rlength: AwkValue, argc: AwkValue
+    fs: str = " ", splitting: AwkSplit = .Blank, ofs: str = " ", ors: str = "\n", rs: str = "\n", subsep: str = "\x1c", convfmt: str = "%.6g", ofmt: str = "%.6g"
+
+    operands: Vec<str>, main: Option<Input> = .None, next_arg: u64 = 1, had_files: bool = false
+    inputs: Vec<AwkInput> = [], outputs: Vec<AwkOutput> = []
+    random: std.rand.Rng, seed: f64 = 0.0
+    active: Vec<bool>, status: i64 = 0, input_failed: bool = false, turns: u64 = 0
+}
+
+// The command line
+
+pub struct AwkCommand { fs: Option<str> = .None, assigns: Vec<(str, str)> = [], files: Vec<str> = [], program: str = "", rest: Vec<str> = [] }
+
+priv fn awk_usage(mut h: Host, why: str) -> Quit needs { Machine } { h.warn_raw("awk: $why\n$AWK_USAGE\n"); Quit.Code { code: 2 } }
+
+/// `name=value`, with the escapes of strings in the value.
+priv fn awk_assignment(arg: str) -> Option<(str, str)> {
+    let at = arg.find("=") ?? { return .None }
+    if at == 0 || std.text.is_ascii_digit(arg.byte(0)) { return .None }
+    for i in 0..at { if arg.byte(i) != '_' && !std.text.is_ascii_alnum(arg.byte(i)) { return .None } }
+    .Some((arg[0..at].clone(), awk_unescape(arg[at + 1..arg.len()])))
+}
+
+priv fn awk_command(mut h: Host, args: Vec<str>) -> AwkCommand needs { Machine } fails { Quit } {
+    let c = AwkCommand {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--" { i += 1; break }
+        if arg.len() < 2 || !arg.starts_with("-") { break }
+        let flag = arg[1..1 + std.text.decode_char(arg, 1).len].clone()
+        if !(flag is "F" | "v" | "f") { if h.io.defer { fail Quit.Defer }; fail awk_usage(mut h, "unknown option $arg") }
+        if arg.len() == 2 { i += 1; if i >= args.len() { fail awk_usage(mut h, "option requires an argument -- $flag") } }
+        let value = if arg.len() > 2 { arg[2..arg.len()].clone() } else { args[i].clone() }
+        match flag {
+            "F" => c.fs = .Some(if value == "t" { "\t" } else { awk_unescape(value) }),
+            "v" => match awk_assignment(value) { .Some(pair) => c.assigns.push(pair), .None => fail awk_usage(mut h, "invalid -v argument ${std.text.fmt_quoted(value)}: expected var=value") },
+            _ => c.files.push(value),
+        }
+        i += 1
+    }
+    if c.files.is_empty() {
+        if i >= args.len() { fail awk_usage(mut h, "no program given") }
+        c.program = args[i].clone()
+        i += 1
+    }
+    c.rest = args.slice(i, args.len())
+    c
+}
+
+/// The offending line with a mark under the place.
+priv fn awk_complain(mut h: Host, source: str, starts: Vec<(str, u64)>, wrong: AwkWrong) needs { Machine } {
+    let pos = std.num.min(wrong.pos, source.len())
+    let from = match (try source[0..pos].rfind("\n")) { .Ok(n) => n + 1, .Err(_) => 0 }
+    let to = source.find_from("\n", pos) ?? source.len()
+    let (name, first) = ("", 0u64)
+    for (file, start) in starts { if start <= pos { name = "$file:"; first = start } }
+    let line = source[first..pos].count("\n") + 1
+    let out = "awk: $name$line:${pos - from + 1}: ${wrong.why}\n"
+    if to > from {
+        out.push("    ${source[from..to]}\n    ")
+        for i in from..pos { out.push(if source.byte(i) == '\t' { "\t" } else { " " }) }
+        out.push("^\n")
+    }
+    h.warn_raw(out)
+}
+
+priv fn awk(mut h: Host, args: Vec<str>) needs { Machine } fails { Quit } {
+    if !args.is_empty() && args[0] is "--version" | "-V" { h.line("awk 1.32.0"); return }
+    if !args.is_empty() && args[0] is "--help" | "-h" { h.put(AWK_HELP); return }
+    let c = awk_command(mut h, args)?
+    let source = c.program.clone()
+    let starts: Vec<(str, u64)> = []
+    for file in c.files {
+        let input = match move (try h.open(file)) { .Ok(f) => move f, .Err(e) => { h.warn_raw("awk: can't open file $file: ${errno_text(e)}\n"); fail Quit.Code { code: 2 } } }
+        let text = awk_text(input.rest())
+        input.close()
+        if input.failed is .Some(why) { h.warn_raw("awk: can't open file $file: $why\n"); fail Quit.Code { code: 2 } }
+        starts.push((if file == "-" { "<stdin>" } else { file.clone() }, source.len()))
+        source.push(text)
+        source.push("\n")
+    }
+    let p = match move (try awk_parse(source)) {
+        .Ok(p) => move p,
+        .Err(wrong) => {
+            if h.io.defer && !wrong.unknown.is_empty() && !c.files.any({ f => f == "-" }) && AWK_GNU.contains(" ${wrong.unknown} ") { fail Quit.Defer }
+            awk_complain(mut h, source, starts, wrong)
+            fail Quit.Code { code: 2 }
+        },
+    }
+    let m = awk_machine(mut p, c, h.io)
+    let stop = try m.program(mut h, p, c)
+    let closed = try m.close_all(mut h)
+    h.flush()
+    if h.stopped { return }
+    for end in [move stop, move closed] {
+        if end is .Err(.Error { why }) { h.warn_raw("awk: $why\n"); h.code = 2; return }
+    }
+    h.code = if m.status == 0 && m.input_failed { 2 } else { (m.status & 255).to_u8() }
+}
+
+priv fn awk_machine(mut p: AwkProgram, c: AwkCommand, io: Io) -> AwkMachine {
+    let patterns = std.mem.replace(mut p.patterns, [])
+    let zero = AwkValue.Num { n: 0.0 }
+    let m = AwkMachine {
+        globals: [], arrays: [], literals: patterns.len(), patterns: move patterns, known: std.Map.new()
+        nr: zero.clone(), fnr: zero.clone(), rstart: zero.clone(), rlength: .Num { n: -1.0 }, argc: .Num { n: (c.rest.len() + 1).to_f64() }
+        random: std.rand.seeded(0), active: [], stack: io.stack / 8 * 7, operands: c.rest.clone()
+    }
+    for _ in 0..p.globals { m.globals.push(.Null); m.arrays.push(std.Map.new()) }
+    for _ in p.rules { m.active.push(false) }
+    for name in p.names {
+        if name.local || !(name.kind is .Array) { continue }
+        if name.name == "ARGV" {
+            m.arrays[name.index].insert("0", .StrNum { s: "awk" })
+            for i in 0..c.rest.len() { m.arrays[name.index].insert("${i + 1}", .StrNum { s: c.rest[i].clone() }) }
+        }
+        if name.name == "ENVIRON" { for (k, v) in io.env { m.arrays[name.index].insert(k.clone(), .StrNum { s: v.clone() }) } }
+    }
+    move m
+}
+
+// Rules
+
+/// `BEGIN`, the records, `END`.
+pub fn AwkMachine.program(mut m: AwkMachine, mut h: Host, p: AwkProgram, c: AwkCommand) needs { Machine } fails { AwkStop } {
+    if c.fs is .Some(fs) { m.fs = fs.clone(); m.splitting = awk_splitter(fs); if m.splitting is .Regex { s } { let _ = m.pattern(s)? } }
+    for (name, value) in c.assigns { m.assign_named(p, name, value)? }
+    let over = false
+    for b in p.begin { match (try m.run(mut h, p, b)) { .Ok(_) => {}, .Err(.Exit) => { over = true; break }, .Err(.Next | .NextFile) => fail awk_error("next used in BEGIN or END action"), .Err(e) => fail e } }
+    if p.rules.is_empty() && p.end.is_empty() { return }
+    while !over && m.next_record(mut h, p)? {
+        for i in 0..p.rules.len() {
+            match (try m.rule(mut h, p, i)) {
+                .Ok(()) => {},
+                .Err(.Next) => break,
+                .Err(.NextFile) => { m.end_main(); break },
+                .Err(.Exit) => { over = true; break },
+                .Err(e) => fail e,
+            }
+        }
+    }
+    for b in p.end { match (try m.run(mut h, p, b)) { .Ok(_) => {}, .Err(.Exit) => break, .Err(.Next | .NextFile) => fail awk_error("next used in BEGIN or END action"), .Err(e) => fail e } }
+}
+
+pub fn AwkMachine.rule(mut m: AwkMachine, mut h: Host, p: AwkProgram, i: u64) needs { Machine } fails { AwkStop } {
+    let rule = p.rules[i].clone()
+    if rule.to != 0 {
+        if !m.active[i] { m.active[i] = m.eval(mut h, p, rule.from)?.truth() }
+        if !m.active[i] { return }
+        m.active[i] = !m.eval(mut h, p, rule.to)?.truth()
+    } else if rule.from != 0 && !m.eval(mut h, p, rule.from)?.truth() { return }
+    if rule.body != 0 { let _ = m.run(mut h, p, rule.body)?; return }
+    awk_put(mut h, m.record)
+    awk_put(mut h, m.ors)
+    if h.stopped { fail .Quiet }
+}
+
+pub fn AwkMachine.assign_named(mut m: AwkMachine, p: AwkProgram, name: str, value: str) fails { AwkStop } {
+    for i in 0..AWK_SPECIAL.len { if AWK_SPECIAL[i] == name { m.set_special(i.to_i64(), .StrNum { s: value.clone() })?; return } }
+    for n in p.names {
+        if n.local || n.name != name { continue }
+        if n.kind is .Array { fail awk_error("can't assign to $name; it's an array name.") }
+        m.globals[n.index] = .StrNum { s: value.clone() }
+    }
+}
+
+// Statements
+
+/// Every so often a loop looks whether the caller gave up.
+pub fn AwkMachine.turn(mut m: AwkMachine, mut h: Host) needs { Machine } fails { AwkStop } {
+    m.turns += 1
+    if h.stopped || (m.turns % 1024 == 0 && h.tick()) { fail .Quiet }
+}
+
+/// The body of a loop; whether the loop goes on, and how it ended.
+pub fn AwkMachine.loop_body(mut m: AwkMachine, mut h: Host, p: AwkProgram, body: u64) -> Option<AwkFlow> needs { Machine } fails { AwkStop } {
+    m.turn(mut h)?
+    match m.run(mut h, p, body)? { .Break => .Some(.On), .Return => .Some(.Return), _ => .None }
+}
+
+pub fn AwkMachine.run(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> AwkFlow needs { Machine } fails { AwkStop } {
+    let (a, b, c) = (p.nodes[id].a, p.nodes[id].b, p.nodes[id].c)
+    match p.nodes[id].op {
+        .Expr => { let _ = m.eval(mut h, p, a)? },
+        .Print | .Printf => m.print(mut h, p, id)?,
+        .Block => for i in 0..p.nodes[id].list.len() { let flow = m.run(mut h, p, p.nodes[id].list[i])?; if !(flow is .On) { return flow } },
+        .If => return if m.eval(mut h, p, a)?.truth() { m.run(mut h, p, b)? } else if c != 0 { m.run(mut h, p, c)? } else { .On },
+        .While => while m.eval(mut h, p, a)?.truth() { if m.loop_body(mut h, p, b)? is .Some(end) { return end } },
+        .Do => loop { if m.loop_body(mut h, p, b)? is .Some(end) { return end }; if !m.eval(mut h, p, a)?.truth() { break } },
+        .For => {
+            let head = p.nodes[id].list.clone()
+            if head[0] != 0 { let _ = m.run(mut h, p, head[0])? }
+            while head[1] == 0 || m.eval(mut h, p, head[1])?.truth() {
+                if m.loop_body(mut h, p, b)? is .Some(end) { return end }
+                if head[2] != 0 { let _ = m.run(mut h, p, head[2])? }
+            }
+        },
+        .ForIn => for key in m.arrays[m.array(p, c)].keys() {
+            let place = m.place(mut h, p, a)?
+            m.set(place, .Str { s: key.clone() })?
+            if m.loop_body(mut h, p, b)? is .Some(end) { return end }
+        },
+        .Break => return .Break,
+        .Continue => return .Continue,
+        .Next => fail .Next,
+        .NextFile => fail .NextFile,
+        .Exit => {
+            if a != 0 { let n = m.eval(mut h, p, a)?.num(); m.status = if n == n && n < 1e300 && n > -1e300 { awk_whole(n) } else { 0 } }
+            fail .Exit
+        },
+        .Return => { let value: AwkValue = if a != 0 { m.eval(mut h, p, a)? } else { .Null }; m.result = value; return .Return },
+        _ => {
+            let array = m.array(p, a)
+            if p.nodes[id].list.is_empty() { m.arrays[array].clear() } else { let key = m.key(mut h, p, id)?; let _ = m.arrays[array].remove(key) }
+        },
+    }
+    .On
+}
+
+/// Text to the output, odd bytes as they came in.
+priv fn awk_put(mut h: Host, text: str) needs { Machine } {
+    if std.text.find_byte_in(text, 0, text.len(), 0xf4) >= text.len() { h.put(text); return }
+    let out = std.bytes.Bytes.new()
+    awk_bytes(text, mut out)
+    h.put(out.view_of())
+}
+
+pub fn AwkMachine.print(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) needs { Machine } fails { AwkStop } {
+    let text = ""
+    if p.nodes[id].op is .Printf { text = m.formatted(mut h, p, p.nodes[id].list)? }
+    else {
+        if p.nodes[id].list.is_empty() { text = m.record.clone() }
+        for i in 0..p.nodes[id].list.len() { if i > 0 { text.push(m.ofs) }; text.push(m.eval(mut h, p, p.nodes[id].list[i])?.text(m.ofmt)) }
+        text.push(m.ors)
+    }
+    if p.nodes[id].a == 0 { awk_put(mut h, text) }
+    else {
+        let name = m.string(mut h, p, p.nodes[id].a)?
+        m.emit(mut h, name, p.nodes[id].b, text)?
+    }
+    if h.stopped { fail .Quiet }
+}
+
+// Streams
+
+pub fn AwkMachine.warn(mut m: AwkMachine, mut h: Host, why: str) needs { Machine } { h.warn_raw("awk: $why\n") }
+
+/// `how`: 1 `>`, 2 `>>`, 3 `|`.
+pub fn AwkMachine.emit(mut m: AwkMachine, mut h: Host, name: str, how: u64, text: str) needs { Machine } fails { AwkStop } {
+    let at = m.outputs.len()
+    for i in 0..m.outputs.len() { if m.outputs[i].name == name { at = i; break } }
+    if at == m.outputs.len() {
+        if m.inputs.any({ i => i.name == name }) { fail awk_error("can't write to reader stream $name") }
+        let o = AwkOutput { name: name.clone(), target: if how == 3 { .Pipe } else if name is "-" | "/dev/stdout" { .Stdout } else if name == "/dev/stderr" { .Stderr } else { .File }, data: std.bytes.Bytes.new() }
+        if o.target is .File {
+            match (try h.open_out(name, std.os.O_CREAT | if how == 2 { std.os.O_APPEND } else { std.os.O_TRUNC })) {
+                .Ok(fd) => o.fd = fd,
+                .Err(e) => fail awk_error("output redirection error: $name: ${errno_text(e)}"),
+            }
+        }
+        m.outputs.push(move o)
+    }
+    match m.outputs[at].target {
+        .Stdout => awk_put(mut h, text),
+        .Stderr => { let out = std.bytes.Bytes.new(); awk_bytes(text, mut out); h.flush(); let _ = try write_fd(h.io.stderr, out.view_of(), -1) },
+        .Pipe => awk_bytes(text, mut m.outputs[at].data),
+        .File => { awk_bytes(text, mut m.outputs[at].data); if m.outputs[at].data.len() >= OUT_LIMIT { m.flush_output(h, at)? } },
+    }
+}
+
+pub fn AwkMachine.flush_output(mut m: AwkMachine, h: Host, at: u64) needs { Machine } fails { AwkStop } {
+    if !(m.outputs[at].target is .File) || m.outputs[at].data.is_empty() { return }
+    let data = std.mem.replace(mut m.outputs[at].data, std.bytes.Bytes.new())
+    if (try write_fd(m.outputs[at].fd, data.view_of(), h.io.cancel)) is .Err(e) { fail awk_error("write error: ${errno_text(e)}") }
+}
+
+/// So that a command sees everything printed before it.
+pub fn AwkMachine.flush_all(mut m: AwkMachine, mut h: Host) needs { Machine } {
+    for i in 0..m.outputs.len() { let _ = try m.flush_output(h, i) }
+    h.flush()
+}
+
+/// Runs a command line; its status.
+pub fn AwkMachine.shell(mut m: AwkMachine, mut h: Host, line: str, stdin: i32) -> i64 needs { Machine } fails { AwkStop } {
+    let io = h.io.clone()
+    io.stdin = stdin
+    let end = try outside(["sh", "-c", line.clone()], io)
+    if h.tick() { fail .Quiet }
+    match end { .Ok(code) => code.to_i64(), .Err(e) => { m.warn(mut h, "can't run command: ${errno_text(e)}"); if e.code == std.os.ENOENT { 127 } else { -1 } } }
+}
+
+/// Starts a command line with one end of a pipe as its input (`write`) or output; the pid and our end.
+priv fn awk_piped(h: Host, line: str, write: bool) -> (i32, i32) needs { Machine } fails { std.os.Errno } {
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    std.sys.ProcSys.pipe2(mut pipe, std.os.O_CLOEXEC)?
+    let (ours, theirs) = if write { (pipe.write, pipe.read) } else { (pipe.read, pipe.write) }
+    let io = h.io.clone()
+    if write { io.stdin = theirs } else { io.stdout = theirs }
+    let program = try find_program("sh", io)
+    let started: Option<i32> = .None
+    let wrong = std.os.ENOENT
+    if program is .Ok(path) { match (try start(path, ["sh", "-c", line.clone()], io)) { .Ok(pid) => started = .Some(pid), .Err(e) => wrong = e.code } }
+    std.sys.close_raw(theirs)
+    if started is .Some(pid) { return (pid, ours) }
+    std.sys.close_raw(ours)
+    fail std.os.Errno { code: wrong }
+}
+
+/// The status `close` has: -1 when nothing of that name is open.
+pub fn AwkMachine.close(mut m: AwkMachine, mut h: Host, name: str) -> i64 needs { Machine } fails { AwkStop } {
+    for i in 0..m.inputs.len() { if m.inputs[i].name == name { return m.close_input(mut h, i) } }
+    for i in 0..m.outputs.len() { if m.outputs[i].name == name { return m.close_output(mut h, i)? } }
+    -1
+}
+
+pub fn AwkMachine.close_input(mut m: AwkMachine, mut h: Host, at: u64) -> i64 needs { Machine } {
+    let i = m.inputs.remove(at) ?? { return -1 }
+    if i.pid == 0 { i.input.unread([]) }
+    i.input.close()
+    if i.pid == 0 { 0 } else { wait_child(i.pid, h.io.cancel).status().to_i64() }
+}
+
+pub fn AwkMachine.close_output(mut m: AwkMachine, mut h: Host, at: u64) -> i64 needs { Machine } fails { AwkStop } {
+    let name = m.outputs[at].name.clone()
+    match m.outputs[at].target {
+        .Stdout | .Stderr => { h.flush(); let _ = try m.outputs.remove(at); 0 },
+        .File => {
+            let done = try m.flush_output(h, at)
+            std.sys.close_raw(m.outputs[at].fd)
+            let _ = try m.outputs.remove(at)
+            if done is .Err(.Error { why }) { m.warn(mut h, "error closing $name: ${if why.starts_with("write error: ") { why[13..why.len()].clone() } else { why.clone() }}"); -1 } else { 0 }
+        },
+        .Pipe => {
+            m.flush_all(mut h)
+            let data = std.mem.replace(mut m.outputs[at].data, std.bytes.Bytes.new())
+            let _ = try m.outputs.remove(at)
+            match (try awk_piped(h, name, true)) {
+                .Ok((pid, fd)) => {
+                    // A command that does not read everything is no mistake.
+                    let _ = try write_fd(fd, data.view_of(), h.io.cancel)
+                    std.sys.close_raw(fd)
+                    let end = wait_child(pid, h.io.cancel).status().to_i64()
+                    if h.tick() { fail .Quiet }
+                    end
+                },
+                .Err(e) => { m.warn(mut h, "can't run $name: ${errno_text(e)}"); -1 },
+            }
+        },
+    }
+}
+
+/// Everything that is still open, commands in the order they were opened.
+pub fn AwkMachine.close_all(mut m: AwkMachine, mut h: Host) needs { Machine } fails { AwkStop } {
+    m.end_main()
+    while !m.inputs.is_empty() { let _ = m.close_input(mut h, 0) }
+    while !m.outputs.is_empty() { let _ = m.close_output(mut h, 0)? }
+}
+
+// Input
+
+pub fn AwkMachine.end_main(mut m: AwkMachine) needs { Machine } {
+    if std.mem.replace(mut m.main, .None) is .Some(input) { let f = move input; f.unread([]); f.close() }
+}
+
+/// The next record after `RS`: one byte, blank lines for `""`, else a pattern.
+pub fn AwkMachine.read(mut m: AwkMachine, mut input: Input) -> Option<str> needs { Machine } fails { AwkStop } {
+    let row = std.bytes.Bytes.new()
+    let rs = m.rs.clone()
+    let got = if rs.len() == 1 { input.record(rs.byte(0), mut row) }
+        else if rs.is_empty() { input.skip('\n'); input.until(mut row, { rest, all => awk_paragraph(rest, all) }) }
+        else if awk_offset(rs, 1) == rs.len() { input.until(mut row, { rest, _ => awk_mark(rest, rs) }) }
+        else { let id = m.pattern(rs)?; let pattern = m.patterns[id]; input.until(mut row, { rest, all => awk_separator(pattern, rest, all) }) }
+    if got { .Some(awk_text(row.view_of())) } else { .None }
+}
+
+priv fn awk_paragraph(rest: [u8], all: bool) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    while std.bytes.find_byte_opt(rest[at..rest.len], '\n') is .Some(n) {
+        at += n + 1
+        if at < rest.len && rest[at] == '\n' { return .Some((at - 1, at + 1)) }
+        if at == rest.len { return if all { .Some((at - 1, at)) } else { .None } }
+    }
+    .None
+}
+
+priv fn awk_mark(rest: [u8], mark: str) -> Option<(u64, u64)> { let at = std.bytes.find(rest, 0, rest.len, mark); if at < rest.len { .Some((at, at + mark.len())) } else { .None } }
+
+priv fn awk_separator(pattern: Pattern, rest: [u8], all: bool) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    while pattern.find(rest, at) is .Some(hit) {
+        if hit.hi > hit.lo { return if hit.hi < rest.len || all { .Some((hit.lo, hit.hi)) } else { .None } }
+        at = hit.lo + 1
+    }
+    .None
+}
+
+pub fn AwkMachine.next_record(mut m: AwkMachine, mut h: Host, p: AwkProgram) -> bool needs { Machine } fails { AwkStop } {
+    m.turn(mut h)?
+    match m.read_main(mut h, p)? { .Some(text) => { m.set_record(text, false); true }, .None => false }
+}
+
+/// The next record of the files in `ARGV`, or of the input when it names none.
+pub fn AwkMachine.read_main(mut m: AwkMachine, mut h: Host, p: AwkProgram) -> Option<str> needs { Machine } fails { AwkStop } {
+    loop {
+        let .Some(f) = std.mem.replace(mut m.main, .None) else { if m.open_main(mut h, p)? { continue }; return .None }
+        let input = move f
+        let got = m.read(mut input)?
+        let failed = input.failed.clone()
+        m.main = .Some(move input)
+        if got is .Some(text) {
+            m.nr = .Num { n: m.nr.num() + 1.0 }
+            m.fnr = .Num { n: m.fnr.num() + 1.0 }
+            return .Some(text)
+        }
+        m.end_main()
+        if h.tick() { fail .Quiet }
+        if failed is .Some(why) { fail awk_error("error reading ${m.filename.text("")}: $why") }
+    }
+}
+
+/// `ARGV[at]` as it is now. A program that never names `ARGV` cannot have changed it.
+pub fn AwkMachine.argument(m: AwkMachine, p: AwkProgram, at: u64) -> str {
+    for n in p.names { if n.name == "ARGV" && !n.local && n.kind is .Array { return match m.arrays[n.index].get_cloned_str("$at") { .Some(v) => v.text(m.convfmt), .None => "" } } }
+    if at <= m.operands.len() { m.operands[at - 1].clone() } else { "" }
+}
+
+/// Opens the next file of `ARGV`; assignments on the way take effect.
+pub fn AwkMachine.open_main(mut m: AwkMachine, mut h: Host, p: AwkProgram) -> bool needs { Machine } fails { AwkStop } {
+    loop {
+        let count = m.argc.num()
+        if !(m.next_arg.to_f64() < count) {
+            if m.had_files { return false }
+            m.had_files = true
+            m.main = .Some(h.input())
+            m.fnr = .Num { n: 0.0 }
+            return true
+        }
+        let at = m.next_arg
+        m.next_arg += 1
+        let arg = m.argument(p, at)
+        if arg.is_empty() { continue }
+        if awk_assignment(arg) is .Some((name, value)) { m.assign_named(p, name, value)?; continue }
+        m.had_files = true
+        match move (try h.open(arg)) {
+            .Ok(f) => m.main = .Some(move f),
+            .Err(e) => { m.warn(mut h, "can't open file $arg: ${errno_text(e)}"); m.input_failed = true; continue },
+        }
+        m.filename = .StrNum { s: arg }
+        m.fnr = .Num { n: 0.0 }
+        return true
+    }
+}
+
+/// Status 1, 0 at the end, -1 when it cannot be read. `a` is the place, `b` the name.
+pub fn AwkMachine.getline(mut m: AwkMachine, mut h: Host, p: AwkProgram, id: u64) -> AwkValue needs { Machine } fails { AwkStop } {
+    let got: Option<str> = .None
+    if p.nodes[id].op is .GetMain {
+        match (try m.read_main(mut h, p)) { .Ok(text) => got = text, .Err(.Error { why }) => { m.warn(mut h, why); return .Num { n: -1.0 } }, .Err(e) => fail e }
+    } else {
+        let name = m.string(mut h, p, p.nodes[id].b)?
+        let at = m.inputs.len()
+        for i in 0..m.inputs.len() { if m.inputs[i].name == name { at = i; break } }
+        if at == m.inputs.len() && !m.open_reader(mut h, name, p.nodes[id].op is .GetCommand)? { return .Num { n: -1.0 } }
+        let reader = std.mem.replace(mut m.inputs[at].input, h.input())
+        let text = try m.read(mut reader)
+        let failed = reader.failed is .Some(_)
+        m.inputs[at].input = move reader
+        let text = text?
+        if h.tick() { fail .Quiet }
+        if text is .None && failed { return .Num { n: -1.0 } }
+        if text is .Some(_) && p.nodes[id].op is .GetCommand { m.nr = .Num { n: m.nr.num() + 1.0 } }
+        got = text
+    }
+    let .Some(text) = got else { return .Num { n: 0.0 } }
+    if p.nodes[id].a == 0 { m.set_record(text, false) } else { let place = m.place(mut h, p, p.nodes[id].a)?; m.set(place, .StrNum { s: text })? }
+    .Num { n: 1.0 }
+}
+
+pub fn AwkMachine.open_reader(mut m: AwkMachine, mut h: Host, name: str, command: bool) -> bool needs { Machine } fails { AwkStop } {
+    if m.outputs.any({ o => o.name == name }) { fail awk_error("can't read from writer stream $name") }
+    if !command {
+        let .Ok(input) = move (try h.open(name)) else { return false }
+        m.inputs.push(AwkInput { name: name.clone(), input: move input })
+        return true
+    }
+    m.flush_all(mut h)
+    match (try awk_piped(h, name, false)) {
+        .Ok((pid, fd)) => { m.inputs.push(AwkInput { name: name.clone(), input: h.owned_input(fd), pid }); true },
+        .Err(e) => { m.warn(mut h, "can't run $name: ${errno_text(e)}"); false },
+    }
+}

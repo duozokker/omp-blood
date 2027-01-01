@@ -1,0 +1,574 @@
+/// Reads the events of a Responses answer into a `Draft`. Several items may be open at once; every event names its item, by
+/// place or id, and hosts differ in which of the two they send.
+namespace omp.llm.wire
+
+/// An output item and the block it fills.
+priv struct AnswerItem {
+    place: u64
+    kind: str
+    output_index: Option<u64> = .None
+    /// The item's id and, for a call, the call's.
+    ids: Vec<str> = []
+    /// `fc_<call id>`: some hosts name the item so in later events.
+    alias: str = ""
+    /// Kind and text of the parts so far: summaries of reasoning, or pieces of a message.
+    parts: Vec<(str, str)> = []
+    is_part_closed: bool = false
+    is_open: bool = true
+    /// The event that ends the arguments came.
+    is_ended: bool = false
+    /// It brought the arguments; later pieces count no more.
+    is_fixed: bool = false
+}
+
+pub struct ResponsesReading {
+    pub draft: omp.llm.Draft
+    priv model: omp.core.Model
+    priv tools: Vec<omp.core.ToolSpec>
+    priv tier: str
+    priv items: Vec<AnswerItem> = []
+    /// The call that pieces without any name go to.
+    priv nameless: Option<u64> = .None
+    /// The finished items as the server sent them, for the next request.
+    pub native: Vec<std.json.Value> = []
+    /// Their places in the answer.
+    priv native_at: Vec<u64> = []
+    priv has_searched: bool = false
+    /// The answer to the request came; from here on it is the stream that fails.
+    pub is_open: bool = false
+    /// The event that ends the answer came.
+    pub is_finished: bool = false
+    /// Something came that a second attempt would repeat.
+    pub is_bound: bool = false
+}
+
+pub fn ResponsesReading.new(req: omp.core.ModelRequest) -> ResponsesReading needs { std.sys.Clock } {
+    ResponsesReading { draft: omp.llm.Draft.new(req.model), model: req.model.clone(), tools: req.tools.clone(), tier: (req.service_tier ?? "").clone() }
+}
+
+priv const PROGRESS: [str; 19] = [
+    "response.created", "response.output_item.added", "response.reasoning_summary_part.added", "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+    "response.reasoning_summary_part.done", "response.reasoning_text.delta", "response.content_part.added", "response.output_text.delta", "response.refusal.delta",
+    "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
+    "response.output_item.done", "response.completed", "response.incomplete", "response.failed", "error",
+]
+
+pub fn is_responses_progress(v: std.json.Value) -> bool { omp.llm.is_one(kind_of(v), PROGRESS) }
+
+/// A field that is text or absent; anything else is no Responses answer.
+priv fn told_text(v: std.json.Value, key: str, what: str) -> Option<str> fails { omp.llm.Trouble } {
+    match omp.core.at(v, key) {
+        .Some(.Str(s)) => .Some(s.clone()),
+        .None => .None,
+        _ => fail omp.llm.Trouble.of(.Malformed, "Invalid Responses $what: expected a string"),
+    }
+}
+
+/// Reads one event. `true` when the answer is complete.
+pub fn ResponsesReading.take(mut r: ResponsesReading, v: std.json.Value, on: omp.core.StreamEvent -> bool) -> bool needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    match kind_of(v) {
+        "response.created" => if !r.is_codex() { r.name_response(omp.core.at(v, "response") ?? .Null) },
+        "response.output_item.added" => r.open_item(omp.core.at(v, "item") ?? .Null, omp.core.uint_at(v, "output_index"), on),
+        "response.reasoning_summary_part.added" => r.add_part(v, "reasoning"),
+        "response.reasoning_summary_text.delta" => r.add_summary(v, told_text(v, "delta", "reasoning summary delta")? ?? "", on),
+        "response.reasoning_summary_text.done" => if told_text(v, "text", "reasoning summary text")? is .Some(all) { r.end_summary(v, all, on) },
+        "response.reasoning_summary_part.done" => r.close_part(v, on),
+        "response.reasoning_text.delta" => {
+            let delta = told_text(v, "delta", "reasoning delta")? ?? ""
+            if r.find(v, "reasoning") is .Some(i) { r.grow(i, delta, on) }
+        },
+        "response.content_part.added" => r.add_part(v, "message"),
+        "response.output_text.delta" | "response.refusal.delta" => {
+            let delta = told_text(v, "delta", "message delta")? ?? ""
+            if r.find(v, "message") is .Some(i) { r.add_words(i, part_kind(v), delta, on) }
+        },
+        "response.output_text.done" | "response.refusal.done" => {
+            let all = told_text(v, if part_kind(v) == "refusal" { "refusal" } else { "text" }, "message text")?
+            if r.find(v, "message") is .Some(i) { if all is .Some(text) { r.end_words(i, part_kind(v), text, on) } }
+        },
+        "response.function_call_arguments.delta" => {
+            let delta = told_text(v, "delta", "function call arguments delta")? ?? ""
+            if r.find_function(v, delta) is .Some(i) { if !r.items[i].is_fixed { r.grow(i, delta, on) } }
+        },
+        "response.function_call_arguments.done" => if told_text(v, "arguments", "function call arguments")? is .Some(all) { r.end_arguments(r.find_function(v, ""), all) },
+        "response.custom_tool_call_input.delta" => {
+            let delta = told_text(v, "delta", "custom tool input delta")? ?? ""
+            if r.find_call(v, "custom_tool_call") is .Some(i) { r.grow(i, delta, on) }
+        },
+        "response.custom_tool_call_input.done" => if told_text(v, "input", "custom tool input")? is .Some(all) { r.end_arguments(r.find_call(v, "custom_tool_call"), all) },
+        "response.output_item.done" => r.end_item(omp.core.at(v, "item") ?? .Null, omp.core.uint_at(v, "output_index"), on)?,
+        "response.completed" | "response.incomplete" | "response.done" => {
+            r.finish(v, on)?
+            return true
+        },
+        "error" | "response.failed" => {
+            r.count(omp.core.at(omp.core.at(v, "response") ?? .Null, "usage") ?? .Null)
+            fail responses_trouble(v)
+        },
+        _ => {},
+    }
+    false
+}
+
+priv fn ResponsesReading.is_codex(r: ResponsesReading) -> bool { r.model.api == "openai-codex-responses" }
+
+/// Codex checks that the next request repeats the items in the order they began in, whichever ended first.
+priv fn ResponsesReading.keep_native(mut r: ResponsesReading, item: std.json.Value, output_index: Option<u64>) {
+    let at = r.native.len()
+    let place = output_index ?? 0
+    if r.is_codex() && output_index is .Some(_) { while at > 0 && r.native_at[at - 1] > place { at -= 1 } }
+    r.native.insert(at, item.clone()) ?? ()
+    r.native_at.insert(at, place) ?? ()
+}
+
+priv fn part_kind(v: std.json.Value) -> str { if kind_of(v).starts_with("response.refusal") { "refusal" } else { "output_text" } }
+
+priv fn ResponsesReading.name_response(mut r: ResponsesReading, response: std.json.Value) {
+    let id = omp.core.text_or(response, "id", "")
+    if !id.is_empty() { r.draft.message.put_extra("responseId", .Str(id)) }
+}
+
+/// Adds to the block of item `i`, and remembers that the answer is now bound to this attempt.
+priv fn ResponsesReading.grow(mut r: ResponsesReading, i: u64, delta: str, on: omp.core.StreamEvent -> bool) {
+    if delta.is_empty() { return }
+    r.is_bound = true
+    r.draft.add(on, r.items[i].place, delta)
+}
+
+// ---- which item an event means ----
+
+priv fn ResponsesReading.newest(r: ResponsesReading, fits: AnswerItem -> bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..r.items.len() { if r.items[i].is_open && fits(r.items[i]) { found = .Some(i) } }
+    found
+}
+
+priv fn has_name(v: std.json.Value) -> bool { omp.core.uint_at(v, "output_index") is .Some(_) || omp.core.at(v, "item_id") is .Some(_) }
+
+priv fn ResponsesReading.by_name(r: ResponsesReading, output_index: Option<u64>, id: str) -> Option<u64> {
+    if output_index is .Some(_) { if r.newest({ x => x.output_index == output_index }) is .Some(i) { return .Some(i) } }
+    if id.is_empty() { .None } else { r.newest({ x => x.ids.contains(id) }) }
+}
+
+/// The open item of this kind. An event for an item that is closed already counts for nothing; one that names none means the last.
+priv fn ResponsesReading.find(r: ResponsesReading, v: std.json.Value, kind: str) -> Option<u64> {
+    let i = (if has_name(v) { r.by_name(omp.core.uint_at(v, "output_index"), omp.core.text_or(v, "item_id", "")) } else { r.last_opened() }) ?? return .None
+    if r.items[i].kind == kind { .Some(i) } else { .None }
+}
+
+/// The item that opened last, unless it is closed.
+priv fn ResponsesReading.last_opened(r: ResponsesReading) -> Option<u64> { if !r.items.is_empty() && r.items[r.items.len() - 1].is_open { .Some(r.items.len() - 1) } else { .None } }
+
+/// The same for a call, whose item may also go by `fc_<call id>`.
+priv fn ResponsesReading.find_call(r: ResponsesReading, v: std.json.Value, kind: str) -> Option<u64> {
+    let id = omp.core.text_or(v, "item_id", "")
+    let index = omp.core.uint_at(v, "output_index")
+    let by_index: Option<u64> = if index is .Some(_) { r.newest({ x => x.output_index == index }) } else { .None }
+    if by_index is .None && !id.is_empty() { if r.newest({ x => x.alias == id && x.kind == kind }) is .Some(i) { return .Some(i) } }
+    r.find(v, kind)
+}
+
+priv fn ResponsesReading.awaits_arguments(r: ResponsesReading, i: u64) -> bool { r.items[i].is_open && r.items[i].kind == "function_call" && !r.items[i].is_ended }
+
+/// Whether a nameless piece that opens an object starts the next call: this one has its arguments, or cannot hold the piece.
+priv fn ResponsesReading.is_full(r: ResponsesReading, i: u64, delta: str) -> bool {
+    let sofar = r.draft.raw_arguments(r.items[i].place)
+    if !delta.trim_start().starts_with("{") || sofar.trim().is_empty() { return false }
+    omp.util.json_prefix(sofar) != .Partial || omp.util.json_prefix("$sofar$delta") == .Invalid
+}
+
+/// The function call a piece of arguments belongs to. Nameless pieces fill the open calls one after the other.
+priv fn ResponsesReading.find_function(mut r: ResponsesReading, v: std.json.Value, delta: str) -> Option<u64> {
+    if has_name(v) { return r.find_call(v, "function_call") }
+    let is_piece = omp.core.at(v, "delta") is .Some(_)
+    let waiting: Vec<u64> = []
+    for i in 0..r.items.len() { if r.awaits_arguments(i) { waiting.push(i) } }
+    if is_piece && r.nameless is .Some(i) {
+        if !waiting.contains(i) { r.nameless = .None }
+        else if !r.is_full(i, delta) || waiting[waiting.len() - 1] == i { return .Some(i) }
+    }
+    for k in 0..waiting.len() {
+        if r.is_full(waiting[k], delta) && k + 1 < waiting.len() { continue }
+        if is_piece { r.nameless = .Some(waiting[k]) }
+        return .Some(waiting[k])
+    }
+    let last = r.last_opened() ?? return .None
+    if r.items[last].kind == "function_call" { .Some(last) } else { .None }
+}
+
+// ---- items ----
+
+priv fn ResponsesReading.local_name(r: ResponsesReading, wire: str) -> str {
+    for t in r.tools { if responses_tool_name(r.model, t.name) == wire { return t.name.clone() } }
+    wire.clone()
+}
+
+priv fn text_mark(item: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.put("v", std.json.Value.from_u64(1))
+    if omp.core.at(item, "id") is .Some(id) { o.put("id", id) }
+    let phase = omp.core.text_or(item, "phase", "")
+    if !phase.is_empty() { o.text("phase", phase) }
+    .Str(omp.core.Obj.done(move o).encode())
+}
+
+priv fn ResponsesReading.open_item(mut r: ResponsesReading, item: std.json.Value, output_index: Option<u64>, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let kind = kind_of(item)
+    let id = omp.core.text_or(item, "id", "")
+    let call_id = omp.core.text_or(item, "call_id", "")
+    let next = AnswerItem { place: 0, kind: kind.clone(), output_index }
+    if !id.is_empty() { next.ids.push(id.clone()) }
+    match kind {
+        "reasoning" => {
+            next.place = r.draft.open_thinking(on)
+            if !id.is_empty() && !r.is_codex() { r.draft.note(next.place, "itemId", .Str(id)) }
+        },
+        "message" => {
+            next.place = r.draft.open_text(on)
+            r.draft.note(next.place, "textSignature", text_mark(item))
+        },
+        "function_call" | "custom_tool_call" => {
+            let is_custom = kind == "custom_tool_call"
+            let name = omp.core.text_or(item, "name", "")
+            next.place = r.draft.open_call(on, joined_call_id(call_id, id), if is_custom { name } else { r.local_name(name) })
+            if is_custom { r.draft.note(next.place, "customWireName", .Str(name)) }
+            if omp.core.text_at(item, "namespace") is .Some(space) { r.draft.note(next.place, "namespace", .Str(space)) }
+            r.draft.set_arguments(next.place, omp.core.text_or(item, if is_custom { "input" } else { "arguments" }, ""))
+            if !call_id.is_empty() {
+                next.ids.push(call_id.clone())
+                next.alias = "fc_$call_id"
+            }
+        },
+        _ => return,
+    }
+    r.items.push(next)
+}
+
+priv fn ResponsesReading.add_part(mut r: ResponsesReading, v: std.json.Value, kind: str) {
+    let i = r.find(v, kind) ?? return
+    let part = omp.core.at(v, "part") ?? return
+    if kind == "message" && !omp.llm.is_one(kind_of(part), ["output_text", "refusal"]) { return }
+    r.items[i].parts.push((kind_of(part), omp.core.text_or(part, if kind_of(part) == "refusal" { "refusal" } else { "text" }, "")))
+    r.items[i].is_part_closed = false
+}
+
+/// The summary part an event means, made when its opening never came.
+priv fn ResponsesReading.summary_part(mut r: ResponsesReading, i: u64, v: std.json.Value) -> u64 {
+    let count = r.items[i].parts.len()
+    let at = omp.core.uint_at(v, "summary_index") ?? (if count > 0 && !r.items[i].is_part_closed { count - 1 } else { count })
+    // An index far beyond the parts that came is a mistake, not a reason to make thousands of them.
+    at = std.num.min(at, count + 64)
+    while r.items[i].parts.len() <= at {
+        r.items[i].parts.push(("summary_text", ""))
+        r.items[i].is_part_closed = false
+    }
+    at
+}
+
+priv fn ResponsesReading.add_summary(mut r: ResponsesReading, v: std.json.Value, delta: str, on: omp.core.StreamEvent -> bool) {
+    let i = r.find(v, "reasoning") ?? return
+    if delta.is_empty() { return }
+    let at = r.summary_part(i, v)
+    r.items[i].parts[at].1.push(delta)
+    r.draft.note(r.items[i].place, "summary", .Bool(true))
+    r.grow(i, delta, on)
+}
+
+/// The whole summary part once more; only what the pieces lacked is new.
+priv fn ResponsesReading.end_summary(mut r: ResponsesReading, v: std.json.Value, all: str, on: omp.core.StreamEvent -> bool) {
+    let i = r.find(v, "reasoning") ?? return
+    let at = r.summary_part(i, v)
+    let before = r.items[i].parts[at].1.clone()
+    r.items[i].parts[at].1 = all.clone()
+    if all.is_empty() || all == before { return }
+    r.draft.note(r.items[i].place, "summary", .Bool(true))
+    let shown = r.draft.text_at(r.items[i].place)
+    if shown.is_empty() { r.grow(i, all, on) } else if all.starts_with(before) && shown.ends_with(before) { r.grow(i, all[before.len()..].clone(), on) }
+}
+
+priv fn ResponsesReading.close_part(mut r: ResponsesReading, v: std.json.Value, on: omp.core.StreamEvent -> bool) {
+    let i = r.find(v, "reasoning") ?? return
+    r.is_bound = true
+    let count = r.items[i].parts.len()
+    if count == 0 { return }
+    r.items[i].is_part_closed = true
+    r.items[i].parts[count - 1].1.push("\n\n")
+    r.grow(i, "\n\n", on)
+}
+
+priv fn ResponsesReading.add_words(mut r: ResponsesReading, i: u64, kind: str, delta: str, on: omp.core.StreamEvent -> bool) {
+    if delta.is_empty() { return }
+    let count = r.items[i].parts.len()
+    if count == 0 || r.items[i].parts[count - 1].0 != kind {
+        r.items[i].parts.push((kind.clone(), ""))
+        count += 1
+    }
+    r.items[i].parts[count - 1].1.push(delta)
+    r.grow(i, delta, on)
+}
+
+priv fn ResponsesReading.end_words(mut r: ResponsesReading, i: u64, kind: str, all: str, on: omp.core.StreamEvent -> bool) {
+    let count = r.items[i].parts.len()
+    let is_same = count > 0 && r.items[i].parts[count - 1].0 == kind
+    let before = if is_same { r.items[i].parts[count - 1].1.clone() } else { "" }
+    if all.starts_with(before) { return r.add_words(i, kind, all[before.len()..].clone(), on) }
+    if !is_same { return }
+    // A correction cannot be told as one more piece; the finished block has it.
+    r.items[i].parts[count - 1].1 = all.clone()
+    let whole = ""
+    for p in r.items[i].parts { whole.push(p.1) }
+    r.draft.set_text(r.items[i].place, whole)
+}
+
+/// A blank end leaves what the pieces said.
+priv fn ResponsesReading.end_arguments(mut r: ResponsesReading, found: Option<u64>, all: str) {
+    let i = found ?? return
+    r.items[i].is_ended = true
+    if r.items[i].kind == "custom_tool_call" && all.is_empty() || r.items[i].kind == "function_call" && all.trim().is_empty() { return }
+    r.items[i].is_fixed = true
+    r.draft.set_arguments(r.items[i].place, all)
+}
+
+// ---- finished items ----
+
+priv fn joined_parts(item: std.json.Value, key: str, separator: str) -> str {
+    std.text.join(omp.core.items_at(item, key).map({ p => omp.core.text_or(p, if kind_of(p) == "refusal" { "refusal" } else { "text" }, "") }), separator)
+}
+
+priv fn ResponsesReading.end_item(mut r: ResponsesReading, item: std.json.Value, output_index: Option<u64>, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    r.is_bound = true
+    let kind = kind_of(item)
+    let is_call = omp.llm.is_one(kind, ["function_call", "custom_tool_call"])
+    let id = omp.core.text_or(item, "id", if is_call { omp.core.text_or(item, "call_id", "") } else { "" })
+    let found = if output_index is .None && id.is_empty() { r.last_opened() } else { r.by_name(output_index, id) }
+    if found is .Some(i) { if r.items[i].kind != kind { found = .None } }
+    let kept = item.clone()
+    match kind {
+        "reasoning" => r.end_reasoning_item(item, found, on),
+        "message" => {
+            // Some proxies never told that the item began.
+            let i = found ?? r.made_up(item, output_index, on)
+            let parts = omp.core.items_at(item, "content")
+            if !parts.is_empty() { r.draft.set_text(r.items[i].place, joined_parts(item, "content", "")) }
+            r.draft.note(r.items[i].place, "textSignature", text_mark(item))
+            r.close_item(i, on)
+        },
+        "function_call" | "custom_tool_call" => {
+            let _ = told_text(item, if kind == "function_call" { "arguments" } else { "input" }, if kind == "function_call" { "function call arguments" } else { "custom tool input" })?
+            let i = found ?? r.made_up(item, output_index, on)
+            if omp.core.text_at(item, "namespace") is .Some(space) { r.draft.note(r.items[i].place, "namespace", .Str(space)) }
+            kept = r.end_call_item(item, i, on)
+        },
+        "web_search_call" => if omp.core.text_or(item, "status", "completed") == "completed" { r.has_searched = true },
+        "image_generation_call" => {
+            let data = omp.core.text_or(item, "result", "")
+            if omp.core.text_or(item, "status", "") == "completed" && !data.is_empty() { r.draft.put_image(on, data, image_picture_mime(data)) }
+        },
+        _ => {},
+    }
+    r.keep_native(kept, output_index)
+}
+
+priv fn ResponsesReading.made_up(mut r: ResponsesReading, item: std.json.Value, output_index: Option<u64>, on: omp.core.StreamEvent -> bool) -> u64 needs { std.sys.Clock } {
+    r.open_item(item, output_index, on)
+    r.items.len() - 1
+}
+
+priv fn ResponsesReading.close_item(mut r: ResponsesReading, i: u64, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    r.items[i].is_open = false
+    r.draft.close(on, r.items[i].place)
+}
+
+priv fn ResponsesReading.end_reasoning_item(mut r: ResponsesReading, item: std.json.Value, found: Option<u64>, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let i = found ?? return
+    let place = r.items[i].place
+    let summary = joined_parts(item, "summary", "\n\n")
+    let content = omp.core.items_at(item, "content")
+    let trace = if !content.is_empty() && kind_of(content[0]) == "reasoning_text" { omp.core.text_or(content[0], "text", "") } else { "" }
+    let whole = if omp.core.items_at(item, "summary").any({ p => omp.core.text_or(p, "text", "") != "" }) { summary } else { trace }
+    if !whole.is_empty() { r.draft.set_text(place, whole) }
+    r.draft.sign(place, item.encode())
+    let has_trace = content.any({ p => kind_of(p) == "reasoning_text" && omp.core.text_or(p, "text", "") != "" })
+    r.draft.note(place, "summary", .Bool(omp.core.items_at(item, "summary").any({ p => omp.core.text_or(p, "text", "") != "" }) || !has_trace && r.draft.noted(place, "summary") == .Some(.Bool(true))))
+    if omp.core.text_or(item, "format", "") == "anthropic-claude-v1" && r.draft.message.extra("upstreamModel") is .None {
+        let (served, _) = signature_facts(omp.core.text_or(item, "signature", ""))
+        if !served.is_empty() { r.draft.message.put_extra("upstreamModel", .Str(served)) }
+    }
+    r.close_item(i, on)
+}
+
+/// What a custom tool reads of the model's raw input.
+priv fn ResponsesReading.custom_arguments(r: ResponsesReading, name: str, raw: str) -> std.json.Value {
+    let text = raw.clone()
+    for t in r.tools { if (t.wire_name ?? t.name) == name { if t.grammar is .Some(g) { text = omp.llm.custom_input(g, raw) } } }
+    only("input", .Str(text))
+}
+
+/// Ends the call and answers its item with arguments the server takes back.
+priv fn ResponsesReading.end_call_item(mut r: ResponsesReading, item: std.json.Value, i: u64, on: omp.core.StreamEvent -> bool) -> std.json.Value {
+    let place = r.items[i].place
+    r.items[i].is_open = false
+    if r.items[i].kind == "custom_tool_call" {
+        let input = omp.core.text_or(item, "input", "")
+        r.draft.end_call(on, place, r.custom_arguments(omp.core.text_or(item, "name", ""), if input.is_empty() { r.draft.raw_arguments(place) } else { input }))
+        return item.clone()
+    }
+    let raw = omp.core.text_or(item, "arguments", "")
+    if !r.items[i].is_fixed && !raw.is_empty() { r.draft.set_arguments(place, raw) }
+    let arguments = omp.llm.parse_arguments(r.draft.raw_arguments(place))
+    r.draft.end_call(on, place, arguments)
+    let is_sound = (try std.json.Value.parse(raw)) is .Ok(_)
+    let n = omp.llm.Node.of(item) ?? return item.clone()
+    n.set("arguments", .Str(if is_sound || omp.core.at(arguments, "__parseError") is .Some(_) { raw } else { arguments.encode() }))
+    n.done()
+}
+
+// ---- the end ----
+
+/// Whether every call of a cut answer is whole. That an item is done proves nothing: gateways close what was open.
+priv fn ResponsesReading.has_whole_calls(r: ResponsesReading) -> bool {
+    let calls = r.items.filter({ x => x.kind == "function_call" || x.kind == "custom_tool_call" })
+    !calls.is_empty() && calls.all({ x =>
+        let raw = r.draft.raw_arguments(x.place)
+        if x.is_ended { x.kind == "custom_tool_call" || omp.core.at(omp.llm.parse_arguments(raw), "__parseError") is .None }
+        else { x.kind == "function_call" && x.is_open && omp.util.json_prefix(raw) == .Complete }
+    })
+}
+
+/// Ends what is still open, so that whoever follows the events sees an end to every start.
+pub fn ResponsesReading.close_items(mut r: ResponsesReading, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    for i in 0..r.items.len() {
+        if !r.items[i].is_open { continue }
+        if r.items[i].kind == "custom_tool_call" {
+            let raw = r.draft.raw_arguments(r.items[i].place)
+            let name = match r.draft.noted(r.items[i].place, "customWireName") { .Some(.Str(s)) => s.clone(), _ => "" }
+            r.draft.end_call(on, r.items[i].place, if r.items[i].is_ended { r.custom_arguments(name, raw) } else { only("input", .Str(raw)) })
+        }
+        r.close_item(i, on)
+    }
+}
+
+priv fn ResponsesReading.finish(mut r: ResponsesReading, v: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    let response = omp.core.at(v, "response") ?? .Null
+    let status = omp.core.text_or(response, "status", "")
+    let why = omp.core.text_or(omp.core.at(response, "incomplete_details") ?? .Null, "reason", "")
+    // Codex takes every cut answer for a cut one.
+    let is_codex = r.is_codex()
+    let runs_cut = !is_codex && status == "incomplete" && why == "max_output_tokens" && r.has_whole_calls()
+    r.close_items(on)
+    r.name_response(response)
+    r.count(omp.core.at(response, "usage") ?? .Null)
+    let changes = omp.core.items_at(response, "input_transformations").filter({ x => omp.core.text_at(x, "type") is .Some(_) })
+    if !changes.is_empty() { r.draft.message.put_extra("inputTransformations", omp.core.list(changes)) }
+    r.note_tier(omp.core.text_or(response, "service_tier", ""))
+    if native_failure(response) is .Some(told) {
+        let id = omp.core.text_or(response, "id", "")
+        fail omp.llm.text_trouble(if id.is_empty() { told } else { "$told; response ID: $id" }, "")
+    }
+    if is_codex && (status == "failed" || status == "cancelled") { fail omp.llm.text_trouble("Codex response failed", "") }
+    if status == "failed" || status == "cancelled" { fail responses_trouble(v) }
+    if !is_codex && status == "incomplete" && why == "content_filter" { fail omp.llm.text_trouble("incomplete: content_filter", "") }
+    let has_calls = !r.draft.message.calls().is_empty()
+    r.draft.message.stop = if has_calls && (status != "incomplete" || runs_cut) { .ToolUse } else if status == "incomplete" { .Length } else { .Stop }
+    let is_paused = omp.core.flag_at(response, "end_turn") == .Some(false)
+    // A search on the server that led to no answer is a step on the way, not the end.
+    let is_searching = r.has_searched && !r.draft.has_visible()
+    if r.draft.message.stop == .Stop && (is_paused || is_searching) { r.draft.message.put_extra("stopDetails", part_stop("pause_turn")) }
+    r.is_finished = true
+}
+
+priv fn part_stop(kind: str) -> std.json.Value { only("type", .Str(kind.clone())) }
+
+priv fn without(n: u64, part: u64) -> u64 { if n > part { n - part } else { 0 } }
+
+/// The tokens. Some providers also bill their own orchestration, beside the counts or within them; the total tells which.
+priv fn ResponsesReading.count(mut r: ResponsesReading, u: std.json.Value) {
+    if !(u is .Object { .. }) { return }
+    let inside = omp.core.at(u, "input_tokens_details") ?? .Null
+    let outside = omp.core.at(u, "output_tokens_details") ?? .Null
+    let input = omp.core.uint_at(u, "input_tokens") ?? 0
+    let output = omp.core.uint_at(u, "output_tokens") ?? 0
+    let cached = omp.core.uint_at(inside, "cached_tokens") ?? omp.core.uint_at(u, "prompt_cache_hit_tokens") ?? 0
+    let own_all = omp.core.uint_at(inside, "orchestration_input_tokens") ?? 0
+    let own_cached = std.num.min(own_all, omp.core.uint_at(inside, "orchestration_input_cached_tokens") ?? 0)
+    let own_output = omp.core.uint_at(outside, "orchestration_output_tokens") ?? 0
+    let total = omp.core.uint_at(u, "total_tokens")
+    if total is .Some(n) {
+        let plain = input + output
+        let more = plain + own_all + own_output
+        if own_all + own_output > 0 && distance(n, plain) <= distance(n, more) {
+            input = without(input, own_all)
+            output = without(output, own_output)
+            cached = without(cached, own_cached)
+        }
+    }
+    let ttl = omp.core.at(inside, "cache_write_tokens_details") ?? omp.core.at(u, "cache_write_tokens_details") ?? .Null
+    let by_ttl = (omp.core.uint_at(ttl, "ttl_30m_tokens") ?? 0) + (omp.core.uint_at(ttl, "ttl_12h_tokens") ?? 0)
+    let told = omp.core.uint_at(inside, "cache_write_tokens")
+    if told is .None && by_ttl > 0 { told = .Some(by_ttl) }
+    let missed = omp.core.uint_at(u, "prompt_cache_miss_tokens")
+    // DeepSeek's misses are ordinary input, not writes.
+    let is_deepseek = told is .None && omp.core.at(u, "prompt_cache_hit_tokens") is .Some(_) && missed is .Some(_)
+    let write = if is_deepseek { 0 } else { told ?? missed ?? 0 }
+    let thought = omp.core.uint_at(outside, "reasoning_tokens") ?? 0
+    r.draft.message.usage = omp.core.Usage { input: without(input, cached + write), output, cache_read: cached, cache_write: write, reasoning: if thought > 0 { .Some(thought) } else { .None } }
+    r.draft.reported_cost = reported_cost(r.model, u)
+    r.draft.extra_input = without(own_all, own_cached)
+    r.draft.extra_cached = own_cached
+    r.draft.extra_output = own_output
+    if own_all + own_output > 0 {
+        let o = omp.core.Obj.new()
+        for (key, n) in [("input", own_all - own_cached), ("cacheRead", own_cached), ("output", own_output)] { if n > 0 { o.put(key, std.json.Value.from_u64(n)) } }
+        r.draft.message.usage_carry = [("orchestration", omp.core.Obj.done(move o))]
+        r.draft.reported_total = total
+    }
+}
+
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// OpenAI may serve another tier than asked for; its word counts for the price. Codex says `default` whatever it serves, and
+/// counts a tier against the plan only where the model's row says how much.
+priv fn ResponsesReading.note_tier(mut r: ResponsesReading, told: str) {
+    let is_codex = r.is_codex()
+    if r.model.provider != "openai" && !is_codex { return }
+    let word = if told == "fast" { "priority" } else { told.clone() }
+    let is_known = omp.llm.is_one(word, ["auto", "default", "flex", "scale", "priority", "ultrafast"])
+    let served = if is_known && !(is_codex && (word == "default" || word == "auto")) { word } else if is_codex { first_of(r.tier, "default") } else { r.tier.clone() }
+    r.draft.message.usage_carry.push(("premiumRequests", std.json.Value.from_u64(if served == "priority" || served == "ultrafast" { 1 } else { 0 })))
+    if served.is_empty() { return }
+    r.draft.message.put_extra("serviceTier", .Str(served.clone()))
+    let usual = if is_codex { 1.0 } else { match served { "flex" => 0.5, "priority" => 2.0, _ => 1.0 } }
+    if !omp.llm.is_one(served, ["flex", "priority", "ultrafast"]) { return }
+    r.draft.price_scale = match omp.core.at(omp.core.at(r.model.raw, "serviceTierCost") ?? .Null, served) { .Some(n) => n.as_f64() ?? usual, .None => usual }
+}
+
+// ---- failures ----
+
+priv fn shown(v: std.json.Value, key: str, missing: str) -> str {
+    match omp.core.at(v, key) { .Some(.Str(s)) => if s.is_empty() { missing.clone() } else { s.clone() }, .Some(.Null) | .None => missing.clone(), .Some(other) => other.encode() }
+}
+
+/// The error an event is.
+pub fn responses_trouble(v: std.json.Value) -> omp.llm.Trouble {
+    if kind_of(v) == "error" {
+        if throttle_of(v) is .Some(t) { return t }
+        let inner = omp.core.at(v, "error") ?? .Null
+        let e = if inner is .Object { .. } { inner } else { v.clone() }
+        return omp.llm.text_trouble("Error Code ${shown(e, "code", "unknown")}: ${shown(e, "message", "no message")}", omp.core.text_or(e, "code", ""))
+    }
+    let response = omp.core.at(v, "response") ?? .Null
+    let details = omp.core.at(response, "status_details") ?? .Null
+    let e = omp.core.at(response, "error") ?? .Null
+    if !(e is .Object { .. }) { e = omp.core.at(details, "error") ?? .Null }
+    let why = omp.core.at(response, "incomplete_details") ?? .Null
+    if !(why is .Object { .. }) {
+        let frame = omp.llm.Node.of(response) ?? omp.llm.Node {}
+        if e is .Object { .. } { frame.set("error", e.clone()) } else { frame.drop("error") }
+        if throttle_of(frame.done()) is .Some(t) { return t }
+    }
+    if e is .Object { .. } { return omp.llm.text_trouble("${shown(e, "code", "unknown")}: ${shown(e, "message", "no message")}", omp.core.text_or(e, "code", "")) }
+    let reason = omp.core.text_or(why, "reason", "")
+    if !reason.is_empty() { return omp.llm.text_trouble("incomplete: $reason", "") }
+    let told = omp.core.text_or(details, "reason", "")
+    omp.llm.text_trouble(if kind_of(v) != "response.failed" && !told.is_empty() { "status_details: $told" } else { "Unknown error (no error details in response)" }, "")
+}

@@ -984,15 +984,15 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Secrets: paste detection, named secrets, CLI
 
-- [ ] EXT-801 (P2) A paste matching a credential pattern or URL password (≥8) asks a card `Secret detected` with field placeholder `ephemeral` (Enter blank = session only, name = save as `@s:<name>`), `Not a secret`, Esc pastes plain. packages/coding-agent/src/ui/overlays/panels/secret-paste-prompt.tsx:53
+- [x] EXT-801 (P2) A paste matching a credential pattern or URL password (≥8) asks a card `Secret detected` with field placeholder `ephemeral` (Enter blank = session only, name = save as `@s:<name>`), `Not a secret`, Esc pastes plain. packages/coding-agent/src/ui/overlays/panels/secret-paste-prompt.tsx:53
 - [ ] EXT-802 (P2) A single token of 20–512 printable ASCII chars with ≥3 character classes (or ≥32 with digits+letters), entropy ≥3.6 and <2.5 chars per cl100k token counts as secret; UUIDs, hex digests of 32/40/64, emails, paths, URLs, readable names and placeholders do not. packages/coding-agent/src/secrets/detect.ts:125
 - [x] EXT-803 (P2) A secret name that looks like a credential or embeds ≥8 chars of the value is refused. packages/coding-agent/src/secrets/detect.ts:183
 - [x] EXT-804 (P2) Secret ids: lowercased, other chars to `-`, trimmed, max 64, must match `^[a-z0-9][a-z0-9._-]{0,63}$`; session-only ids are `e-` + 6 base36. packages/coding-agent/src/secrets/id.ts:3
 - [ ] EXT-805 (P2) Saved secrets live in `agent.db` table `user_secrets(id,data,salt,created_at,updated_at)` (file 0600), AES-256-GCM sealed with the OS keychain key when available, plaintext otherwise. packages/coding-agent/src/secrets/store.ts:13
 - [ ] EXT-806 (P2) `@s:<name>` completes from ids only; referencing it activates just that row for the session; unknown: `Unknown secret @s:<id> — add it with /secrets add <id> or omp secrets add <id>`. packages/coding-agent/src/session/agent-session.ts:4636
 - [x] EXT-807 (P2) A resumed branch re-authorises the secrets referenced by its user messages and user skill prompts; other stored secrets stay unavailable. packages/coding-agent/src/secrets/session-secrets.ts:44
-- [ ] EXT-808 (P2) `/secrets [list|add|rm <name>|#<n>]` manages saved and session secrets with hidden input. packages/coding-agent/src/slash-commands/builtin-session.ts:416
-- [ ] EXT-809 (P2) `omp secrets [list]`, `add|set <name> [--stdin]`, `rm|delete <name>`, `rename <old> <new>`; values never accepted as arguments; hidden prompt `Secret value (input hidden): `; shows `storage: agent.db (OS keychain unavailable)` when unsealed. packages/coding-agent/src/commands/secrets.ts:8
+- [x] EXT-808 (P2) `/secrets [list|add|rm <name>|#<n>]` manages saved and session secrets with hidden input. packages/coding-agent/src/slash-commands/builtin-session.ts:416
+- [x] EXT-809 (P2) `omp secrets [list]`, `add|set <name> [--stdin]`, `rm|delete <name>`, `rename <old> <new>`; values never accepted as arguments; hidden prompt `Secret value (input hidden): `; shows `storage: agent.db (OS keychain unavailable)` when unsealed. packages/coding-agent/src/commands/secrets.ts:8
 - [x] EXT-810 (P2) Rename errors: `A secret with the new ID already exists.`, `Secret to rename was not found.`, `Invalid secret ID.`; empty value: `A secret value cannot be empty.` packages/coding-agent/src/secrets/store.ts:21
 - [x] EXT-811 (P2) Turning protection off mid-session keeps handed-out placeholders resolving but obfuscates nothing new; registering then fails `Secret protection is disabled`. packages/coding-agent/src/secrets/session-secrets.ts:110
 
@@ -1031,7 +1031,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-836 (P2) OpenCode: `opencode.json[c]` and `.opencode/opencode.json[c]` `mcp` (or `mcp.servers`) deep-merged by name in that order, `{env:X}` and `{file:path}` substituted (commented lines skipped). packages/coding-agent/src/discovery/opencode.ts:40
 - [ ] EXT-837 (P2) OpenCode mapping: `local`→stdio, `remote`→http, command arrays split into command+args, `environment` or `env`, oauth fields copied. packages/coding-agent/src/discovery/opencode.ts:200
 - [x] EXT-838 (P2) OpenCode `.opencode/skills/` and `.opencode/commands/*.md` (frontmatter name/description/`side`), gated by `commands.enableOpencodeProject`. packages/coding-agent/src/discovery/opencode.ts:240
-- [ ] EXT-839 (P2) Standalone project `mcp.json` / `.mcp.json` at cwd (priority 5) with `${VAR}` expansion; parse failure warns `Failed to parse JSON in <path>`. packages/coding-agent/src/discovery/mcp-json.ts:160
+- [x] EXT-839 (P2) Standalone project `mcp.json` / `.mcp.json` at cwd (priority 5) with `${VAR}` expansion; parse failure warns `Failed to parse JSON in <path>`. packages/coding-agent/src/discovery/mcp-json.ts:160
 - [ ] EXT-840 (P2) `${VAR}` and `${VAR:-default}` expand in server configs; unknown variables stay literal; default also applies to empty values. packages/coding-agent/src/discovery/helpers.ts:430
 - [ ] EXT-841 (P2) `.agent(s)/{skills,rules,prompts,commands}` load from project ancestors and home. packages/coding-agent/src/discovery/agents.ts:110
 - [x] EXT-842 (P3) SSH hosts come from managed omp `ssh.json` paths, cwd `ssh.json`/`.ssh.json` (`hosts` map with `host,username,port,compat,key|keyPath,description`; `Missing host for SSH entry: <n>`). packages/coding-agent/src/discovery/ssh.ts:25
@@ -1234,10 +1234,10 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-1000 (P1) Servers come from `.omp/mcp.json`, `.omp/.mcp.json`, `<agentDir>/mcp.json|.mcp.json`, extension packages, Claude, Agent Plugins, marketplace plugins, Codex, OpenCode, root `mcp.json`/`.mcp.json`, in that priority; first name wins, no merging. docs/mcp-config.md:40
 - [x] EXT-1001 (P1) File shape `{$schema?, mcpServers, disabledServers, enabledServers}`; names ≤100 chars of letters, digits, `_ - . :` and single spaces. packages/coding-agent/src/mcp/config-writer.ts:226
 - [x] EXT-1002 (P1) Server fields: `type` stdio|http|sse, `command,args,env,cwd`, `url,headers`, `enabled`, `timeout` (ms, 0 off), `auth`, `oauth`; URL-only infers http, command infers stdio. packages/coding-agent/src/mcp/types.ts:58
-- [ ] EXT-1003 (P2) OMP-only fields `requestIdFormat`, `platforms` (else skipped silently, listed under Other platforms), `instructions:false`; ignored in imported foreign configs (platforms list with a bad value is ignored with a warning). docs/mcp-config.md:105
+- [x] EXT-1003 (P2) OMP-only fields `requestIdFormat`, `platforms` (else skipped silently, listed under Other platforms), `instructions:false`; ignored in imported foreign configs (platforms list with a bad value is ignored with a warning). docs/mcp-config.md:105
 - [x] EXT-1004 (P2) Validation: stdio needs `command`, http/sse need `url`, not both, unknown type rejected: `Server "n": stdio server requires "command" field`, `Server "n": both "command" and "url" are set`. packages/coding-agent/src/mcp/config.ts:504
 - [x] EXT-1005 (P2) A lower-priority server with a different name but equivalent transport, endpoint, auth and id mode is shadowed. docs/mcp-config.md:577
-- [ ] EXT-1006 (P2) User `disabledServers` hides a name from every source; `enabledServers` force-enables `enabled:false`, transform-dropped or platform-skipped entries; disabled wins. docs/mcp-config.md:465
+- [x] EXT-1006 (P2) User `disabledServers` hides a name from every source; `enabledServers` force-enables `enabled:false`, transform-dropped or platform-skipped entries; disabled wins. docs/mcp-config.md:465
 - [x] EXT-1007 (P2) OpenCode `mcp` maps from project root and `.opencode/` are deep-merged per server with `{env:}`/`{file:}` substitution. packages/coding-agent/src/discovery/opencode.ts:73
 - [x] EXT-1008 (P2) `mcp.enableProjectConfig=false` removes all project sources before dedupe. packages/coding-agent/src/mcp/config.ts:27
 - [x] EXT-1009 (P2) `${VAR}` and `${VAR:-default}` expand in OMP-native and root files; unresolved stay literal. docs/mcp-config.md:412
@@ -1265,12 +1265,12 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-1028 (P2) Print/json mode waits for every server to list tools up to `OMP_MCP_TIMEOUT_MS` (30s); stragglers are named on stderr, `OMP_MCP_REQUIRE_READY=1` exits 1. docs/mcp-config.md:117
 - [ ] EXT-1029 (P2) Timeouts: `OMP_MCP_TIMEOUT_MS` over server `timeout`, default 10 min for tool calls (at least the tool's own timeout arg + 30s), 30s otherwise; progress restarts the deadline up to 1h. docs/mcp-protocol-transports.md:48
 - [x] EXT-1030 (P2) Cancel or deadline sends `notifications/cancelled` and fails the call at once. docs/mcp-protocol-transports.md:48
-- [ ] EXT-1031 (P2) A retryable failure (connect, reset, closed, HTTP 404/502/503, expired session) reconnects and retries once; a request that may have reached the server is never replayed. packages/coding-agent/src/mcp/tool-bridge.ts:88
-- [ ] EXT-1032 (P2) List-changed notifications refresh tools, resources and prompts live. packages/coding-agent/src/mcp/manager.ts:704
+- [x] EXT-1031 (P2) A retryable failure (connect, reset, closed, HTTP 404/502/503, expired session) reconnects and retries once; a request that may have reached the server is never replayed. packages/coding-agent/src/mcp/tool-bridge.ts:88
+- [x] EXT-1032 (P2) List-changed notifications refresh tools, resources and prompts live. packages/coding-agent/src/mcp/manager.ts:704
 - [ ] EXT-1033 (P2) A server may ask the user a form (elicitation) during a call or prompt; without a UI it is declined. packages/coding-agent/src/mcp/elicitation.ts:51
-- [ ] EXT-1034 (P2) `input_required` results are answered with `roots/list` (session roots) and retried up to 8 rounds; other asks fail. docs/mcp-protocol-transports.md:24
+- [x] EXT-1034 (P2) `input_required` results are answered with `roots/list` (session roots) and retried up to 8 rounds; other asks fail. docs/mcp-protocol-transports.md:24
 - [ ] EXT-1035 (P2) Task subagents borrow the parent's MCP connections with the same deadlines. docs/mcp-config.md:115
-- [ ] EXT-1036 (P2) `o2ctl mcp mount` adds an ephemeral server for the session (never written; `--replace` only other mounts; OAuth opens the browser). docs/mcp-runtime-lifecycle.md:74
+- [x] EXT-1036 (P2) `o2ctl mcp mount` adds an ephemeral server for the session (never written; `--replace` only other mounts; OAuth opens the browser). docs/mcp-runtime-lifecycle.md:74
 
 ### MCP resources and prompts
 
@@ -1301,14 +1301,14 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### MCP OAuth
 
-- [ ] EXT-1055 (P2) A 401/403 (or `/mcp reauth`) discovers endpoints from `WWW-Authenticate`, protected-resource and authorization-server metadata (10s per fetch), else fails `Could not discover OAuth endpoints from server response.`. packages/coding-agent/src/mcp/oauth-discovery.ts:481
-- [ ] EXT-1056 (P2) Flow: PKCE S256, state, `resource` indicator, loopback callback on port 3000 `/callback` (from `oauth.callbackPort/callbackPath/redirectUri`), 5 minute deadline, manual code paste fallback. packages/coding-agent/src/mcp/oauth-flow.ts:210
-- [ ] EXT-1057 (P2) Without a client id, dynamic registration (`client_name: "Codex"`, public native client, `scope` if set); rejection messages name endpoint and status. packages/coding-agent/src/mcp/oauth-flow.ts:685
-- [ ] EXT-1058 (P2) Scopes: `oauth.scope` exact if set, else advertised; `insufficient_scope` adds to granted ones; `prompt=consent` for `offline_access`; Google adds `access_type=offline`. packages/coding-agent/src/mcp/oauth-flow.ts:494
-- [ ] EXT-1059 (P2) Non-http(s) authorization URLs are refused; HTTPS loopback redirect needs a different `callbackPort`. packages/coding-agent/src/mcp/oauth-flow.ts:187
-- [ ] EXT-1060 (P2) Credentials are stored per profile and URL (`mcp_oauth:profile:<profile>:<url>`), refreshed automatically, reused by any definition of that URL; an explicit `Authorization` header disables the fallback. packages/coding-agent/src/mcp/oauth-credentials.ts:57
-- [ ] EXT-1061 (P2) Friendly errors: `OAuth flow timed out. Please try again.`, `OAuth authorization failed. Please check your client credentials.`, invalid/expired code, unreachable server. packages/coding-agent/src/mcp/oauth-reauth.ts:680
-- [ ] EXT-1062 (P2) A second login supersedes the running one (`MCP OAuth flow superseded by a new login`); Esc cancels. packages/coding-agent/src/mcp/oauth-reauth.ts:95
+- [x] EXT-1055 (P2) A 401/403 (or `/mcp reauth`) discovers endpoints from `WWW-Authenticate`, protected-resource and authorization-server metadata (10s per fetch), else fails `Could not discover OAuth endpoints from server response.`. packages/coding-agent/src/mcp/oauth-discovery.ts:481
+- [x] EXT-1056 (P2) Flow: PKCE S256, state, `resource` indicator, loopback callback on port 3000 `/callback` (from `oauth.callbackPort/callbackPath/redirectUri`), 5 minute deadline, manual code paste fallback. packages/coding-agent/src/mcp/oauth-flow.ts:210
+- [x] EXT-1057 (P2) Without a client id, dynamic registration (`client_name: "Codex"`, public native client, `scope` if set); rejection messages name endpoint and status. packages/coding-agent/src/mcp/oauth-flow.ts:685
+- [x] EXT-1058 (P2) Scopes: `oauth.scope` exact if set, else advertised; `insufficient_scope` adds to granted ones; `prompt=consent` for `offline_access`; Google adds `access_type=offline`. packages/coding-agent/src/mcp/oauth-flow.ts:494
+- [x] EXT-1059 (P2) Non-http(s) authorization URLs are refused; HTTPS loopback redirect needs a different `callbackPort`. packages/coding-agent/src/mcp/oauth-flow.ts:187
+- [x] EXT-1060 (P2) Credentials are stored per profile and URL (`mcp_oauth:profile:<profile>:<url>`), refreshed automatically, reused by any definition of that URL; an explicit `Authorization` header disables the fallback. packages/coding-agent/src/mcp/oauth-credentials.ts:57
+- [x] EXT-1061 (P2) Friendly errors: `OAuth flow timed out. Please try again.`, `OAuth authorization failed. Please check your client credentials.`, invalid/expired code, unreachable server. packages/coding-agent/src/mcp/oauth-reauth.ts:680
+- [x] EXT-1062 (P2) A second login supersedes the running one (`MCP OAuth flow superseded by a new login`); Esc cancels. packages/coding-agent/src/mcp/oauth-reauth.ts:95
 
 ### /mcp command
 

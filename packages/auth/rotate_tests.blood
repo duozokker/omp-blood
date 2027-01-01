@@ -1,0 +1,209 @@
+namespace omp.auth
+
+priv const MYTHOS: str = "claude-mythos-5-2"
+
+/// A book with `count` accounts t0, t1, … of a provider.
+priv fn add_tokens(provider: str, count: u64) needs { Book } fails { AuthError } {
+    for i in 0..count {
+        let _ = Book.save(Login.of_oauth(provider, std.json.Value.parse(r#"{"access":"tN","refresh":"rN","expires":8640000000000000,"email":"N@example.test","accountId":"uN"}"#.replace("N", "$i")) ?? .Null))?
+    }
+}
+
+priv fn model_for(provider: str, id: str) -> omp.core.Model { omp.core.Model { id: id.clone(), name: id.clone(), provider: provider.clone(), api: "", base_url: "", raw: .Null } }
+
+priv fn no_reply(model: omp.core.Model, answer: (u64, omp.core.FailureKind, str, i64)) -> omp.core.Reply {
+    let m = omp.core.failed(model, answer.2)
+    omp.core.Reply { message: m, failure: .Some(omp.core.Failure { kind: answer.1, status: answer.0, retry_after_ms: if answer.3 > 0 { .Some(answer.3.to_u64()) } else { .None } }) }
+}
+
+/// Sends a request that gets these answers in turn and then a good one. Answers the keys it was sent with and what the person gets to see.
+priv fn sent_with(provider: str, model: str, answers: Vec<(u64, omp.core.FailureKind, str, i64)>) -> str
+    needs { Book, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthError }
+{
+    let m = model_for(provider, model)
+    let .Some(c) = credential_for(provider, "s", model)? else { return "no key" }
+    let a = Attempts.start(c)
+    let keys: Vec<str> = []
+    for x in answers {
+        keys.push("${c.token.expose()}")
+        let r = no_reply(m, x)
+        match a.again(c, r, m, "s") { .Some(next) => c = next, .None => { keys.push("| ${a.reported(r).message.error ?? ""}"); return std.text.join(keys, " ") } }
+    }
+    keys.push("${c.token.expose()}")
+    std.text.join(keys, " ")
+}
+
+priv fn scopes_of(provider: str) -> str needs { Book } {
+    let all = Book.logins(provider, false)
+    let out: Vec<str> = []
+    for b in Book.blocks("$provider:oauth") { for i in 0..all.len() { if all[i].id == b.login { out.push("t$i ${b.scope}") } } }
+    std.text.join(out, ", ")
+}
+
+priv fn missing_model(id: str) -> str { r#"404 {"type":"error","error":{"type":"not_found_error","message":"model: ID"}}"#.replace("ID", id) }
+
+/// The same with accounts of their own: keys, what the person sees, and then what is blocked.
+priv fn rotation(provider: str, model: str, count: u64, answers: Vec<(u64, omp.core.FailureKind, str, i64)>) -> str
+    needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthError, std.sys.IoError }
+{
+    let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+        add_tokens(provider, count)?
+        let out = sent_with(provider, model, answers)?
+        let halts = scopes_of(provider)
+        if halts.is_empty() { out } else { "$out; $halts" }
+    }
+}
+
+test "an account without the model is left for the next one, and keeps serving other models" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { std.sys.Env.Empty } {
+            let no = (404u64, omp.core.FailureKind.ModelNotFound, missing_model(MYTHOS), 0i64)
+            let why = missing_model(MYTHOS)
+            assert rotation("anthropic", MYTHOS, 3, [no.clone()])? == "t0 t1; t0 model-policy:$MYTHOS"
+            assert rotation("anthropic", MYTHOS, 3, [no.clone(), no.clone()])? == "t0 t1 t2; t0 model-policy:$MYTHOS, t1 model-policy:$MYTHOS"
+            // Every account refused it: waiting does not help, and the answer is the provider's.
+            assert rotation("anthropic", MYTHOS, 2, [no.clone(), no.clone()])?.starts_with("t0 t1 | $why; ")
+            // A limit and a missing model are two things.
+            assert rotation("anthropic", MYTHOS, 3, [(429u64, omp.core.FailureKind.Billing, "monthly spend limit", 120_000i64), no.clone()])? == "t0 t1 t2; t0 tier:mythos, t1 model-policy:$MYTHOS"
+            // What names another model, or none, says nothing about the login.
+            for text in [missing_model("claude-opus-5-5"), missing_model("CLAUDE-MYTHOS-5-2"), "404 Not Found", r#"404 {"type":"error","error":{"type":"not_found_error","message":"thread not found"}}"#] {
+                assert rotation("anthropic", MYTHOS, 2, [(404u64, omp.core.FailureKind.ModelNotFound, text.clone(), 0i64)])? == "t0 | $text"
+            }
+            let codex = "The 'gpt-5.5-codex' model is not supported when using Codex with a ChatGPT account."
+            assert rotation("openai-codex", "gpt-5.5-codex", 2, [(400u64, omp.core.FailureKind.BadRequest, codex.clone(), 0i64)])? == "t0 t1; t0 model-policy:gpt-5.5-codex"
+            assert rotation("openai-codex", "gpt-5.5", 2, [(400u64, omp.core.FailureKind.BadRequest, codex.clone(), 0i64)])? == "t0 | $codex"
+        }
+    }
+}
+
+test "a 401 renews the login once, then it and the others are tried once each" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { std.sys.Env.Empty } {
+            let bad = (401u64, omp.core.FailureKind.Auth, "401 unauthorized", 0i64)
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"new","refresh_token":"r9","expires_in":3600}"#)
+            assert rotation("anthropic", "m", 3, [bad.clone(), bad.clone(), bad.clone()])? == "t0 new t1 t2; t0 auth, t1 auth"
+            assert rotation("anthropic", "m", 2, [bad.clone(), bad.clone(), bad.clone()])? == "t0 new t1 | 401 unauthorized; t0 auth, t1 auth"
+            // The server of the logins does not answer: straight to the next one.
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 503, "down")
+            assert rotation("anthropic", "m", 2, [bad.clone()])? == "t0 t1; t0 auth"
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"new","refresh_token":"r9","expires_in":3600}"#)
+            http.ClientStubCtrl.clear_requests()
+            // A 403 is about the account: it is not renewed, except when the token itself was taken back.
+            assert rotation("anthropic", "m", 2, [(403u64, omp.core.FailureKind.Auth, "403 forbidden", 0i64)])? == "t0 t1; t0 auth"
+            assert http.ClientStubCtrl.request_count() == 0
+            assert rotation("anthropic", "m", 2, [(403u64, omp.core.FailureKind.Auth, "403 OAuth token has been revoked", 0i64)])? == "t0 new"
+            // One login alone is renewed and then there is nothing more.
+            assert rotation("anthropic", "m", 1, [bad.clone(), bad.clone()])? == "t0 new | 401 unauthorized; t0 auth"
+        }
+    }
+}
+
+test "a limit goes to the next account, and is what the person hears about in the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { std.sys.Env.Empty } {
+            let limit = (429u64, omp.core.FailureKind.Billing, "usage limit reached", 3_600_000i64)
+            let bad = (401u64, omp.core.FailureKind.Auth, "401 unauthorized", 0i64)
+            http.ClientStubCtrl.on_post("/v1/oauth/token", 400, r#"{"error":"invalid_grant"}"#)
+            assert rotation("anthropic", "m", 2, [limit.clone(), limit.clone()])? == "t0 t1 | usage limit reached; t0 , t1 "
+            assert rotation("anthropic", "m", 2, [limit.clone(), bad.clone()])?.starts_with("t0 t1 | usage limit reached; ")
+            assert rotation("anthropic", "m", 3, [limit.clone(), (403u64, omp.core.FailureKind.Auth, "403 forbidden", 0i64), bad.clone()])?.starts_with("t0 t1 t2 | 401 unauthorized; ")
+            // Only this model: the account serves its others.
+            assert rotation("devin", "m", 2, [(429u64, omp.core.FailureKind.Billing, "You have reached your limit for this model", 0i64)])? == "t0 t1; t0 model-limit:m"
+            // Too many at once, and what every account is refused, are no reason to change.
+            for text in ["429 too many requests", "403 concurrent requests limit reached"] { assert rotation("anthropic", "m", 2, [(429u64, omp.core.FailureKind.RateLimit, text.clone(), 0i64)])? == "t0 | $text" }
+            for text in ["Google has turned off Gemini access for omp's sign-in right now", "m is only available via Cline product surfaces.", "The free tier can only be used from within OpenCode"] {
+                assert rotation("anthropic", "m", 2, [(403u64, omp.core.FailureKind.Auth, text.clone(), 0i64)])? == "t0 | $text"
+            }
+        }
+    }
+}
+
+test "when the next account is free within five seconds the request waits for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { std.sys.Env.Empty } {
+            // t0 is free again after 60 ms, before t1 is. It was sent already, but that was before the wait.
+            assert rotation("anthropic", "m", 2, [(429u64, omp.core.FailureKind.Billing, "usage limit", 60i64), (429u64, omp.core.FailureKind.Billing, "usage limit", 3_600_000i64)])?.starts_with("t0 t1 t0;")
+        }
+    }
+}
+
+test "what a refusal of the account blocks: a dead login is out of use, an organization stays closed for a week" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Empty, Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            add_tokens("anthropic", 4)?
+            let org = "403 OAuth authentication is currently not allowed for this organization"
+            assert sent_with("anthropic", "m", [(401u64, omp.core.FailureKind.Auth, "401 invalidated OAuth token", 0i64), (403u64, omp.core.FailureKind.Auth, org, 0i64), (403u64, omp.core.FailureKind.Auth, r#"403 {"type":"permission_error"}"#, 0i64)])? == "t0 t1 t2 t3"
+            assert Book.logins("anthropic", true).map({ l => l.access() }) == ["t0"]
+            assert sign_out_notices() == ["Anthropic (Claude Pro/Max) account 0@example.test was signed out automatically. Run /login to sign in again."]
+            assert sign_out_notices().is_empty()
+            note_sign_out(Login.of_oauth("mcp-server", .Null))
+            assert sign_out_notices().is_empty()
+            note_sign_out(Login.of_oauth("kimi-code", .Null))
+            assert sign_out_notices().len() == 1
+            assert Book.logins("anthropic", false).map({ l => l.access() }) == ["t1", "t2", "t3"]
+            let now = now_ms().to_i64()
+            for b in Book.blocks("anthropic:oauth") {
+                let wait = b.until_ms - now
+                assert if b.scope == "oauth-org-policy" { wait > 604_700_000 && wait <= 604_801_000 } else { b.scope == "account-policy" && wait > 50_000 && wait <= 61_000 }
+            }
+            // Of two closed ones and a busy one only the busy one is worth waiting for.
+            let .Some(c) = credential_for("anthropic", "s", "m")? else { fail NotFound {} }
+            let .Wait { retry_at_ms } = next_credential(Refusal { provider: "anthropic", session: "s", model: "m", used: c, failure: omp.core.Failure { kind: .Billing, status: 429 }, message: "usage limit" })? else { fail NotFound {} }
+            assert retry_at_ms > now && retry_at_ms <= now + 61_000
+        }
+    }
+}
+
+test "a limit lasts until the account's own limits start again" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Clock.Test } {
+        pass(1_700_000_000_000)
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            add_accounts("anthropic", [Acct { name: "a", short: (1.0, HOUR_MS), long: (1.0, 3 * DAY_MS) }])?
+            let l = Book.logins("anthropic", false)[0].clone()
+            let now = now_ms().to_i64()
+            let r = Refusal { provider: "anthropic", model: "claude-opus-4-8", used: of_login(l), failure: omp.core.Failure { kind: .Billing, status: 429 }, message: "usage limit" }
+            let h = block_for(r, .OAuth, l.id)
+            assert h.until == now + 3 * DAY_MS && h.is_told && h.scope.is_empty()
+            // What the provider says now counts when it is longer.
+            r.failure.retry_after_ms = .Some((5 * DAY_MS).to_u64())
+            assert block_for(r, .OAuth, l.id).until == now + 5 * DAY_MS
+            r.failure.retry_after_ms = .None
+            // A limit for the model alone is not about the account.
+            r.message = "You have reached your limit for this model"
+            let m = block_for(r, .OAuth, l.id)
+            assert m.scope == "model-limit:claude-opus-4-8" && m.until == now + 60_000 && !m.is_told
+            r.message = "usage limit"
+            // One of the full limits never ends: the time is a guess.
+            add_accounts("anthropic", [Acct { name: "a", short: (1.0, HOUR_MS), long: (1.0, -1) }])?
+            let g = block_for(r, .OAuth, l.id)
+            assert g.until == now + HOUR_MS && !g.is_told
+            // Nothing is full: a minute.
+            note_limits("anthropic", Acct { name: "a", short: (0.5, HOUR_MS), long: (0.5, DAY_MS) })
+            assert block_for(r, .OAuth, l.id).until == now + 60_000
+            // The scarce models have their own.
+            note_limits("anthropic", Acct { name: "a", short: (0.5, HOUR_MS), long: (0.5, DAY_MS), scarce: 1.0 })
+            r.model = "claude-fable-5"
+            let s = block_for(r, .OAuth, l.id)
+            assert s.scope == "tier:fable" && s.until == now + DAY_MS
+        }
+    }
+}
+
+test "no more than 64 tries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        provide { std.sys.Env.Empty } {
+            let all: Vec<(u64, omp.core.FailureKind, str, i64)> = []
+            for _ in 0..70 { all.push((403u64, omp.core.FailureKind.Auth, "403", 0i64)) }
+            let out = rotation("anthropic", "m", 70, all)?
+            assert out.split(" | ")[0].split(" ").len() == 64
+        }
+    }
+}
