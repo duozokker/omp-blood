@@ -143,7 +143,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-075 (P2) Z.AI coding plan: after code exchange, business login, pick default org/project, find or create API key named `oh-my-pi`, mint a project token (clientType zcode, clientVersion 4.2.1); refresh re-mints from the business token, 401 definitive; old credentials say `Z.ai credentials predate project tokens; run /login zai-coding-plan again`. packages/ai/src/registry/oauth/zai.ts:150
 - [x] AUTH-076 (P2) Mistral browser sign-in: POST console.mistral.ai/api/vibe/sign-in with PKCE, open sign_in_url (URLs must be on that origin), poll every 3 s (410/expired `Mistral sign-in expired; run /login again`, denied, 429 honours retry-after ≤30 s, 3 failures), exchange for an API key; 403 code 9004 explains the workspace cannot be used. packages/ai/src/registry/oauth/mistral-vibe.ts:197
 - [ ] AUTH-077 (P2) GitLab Duo: client id overridable by GITLAB_CLIENT_ID, port 8080 localhost, expiry from created_at+expires_in−5 min; login and refresh clear the direct-access token cache. packages/catalog/src/compat/rules/auth/gitlab-duo.kdl:1
-- [ ] AUTH-078 (P2) Devin: app.devin.ai/auth/cli/continue (prompt=select_account), port 59653, token from api.devin.ai/auth/cli/token, expiry JWT else 1 year, identity (email, account, org) from the usage endpoint; no refresh. packages/catalog/src/compat/rules/auth/devin.kdl:1
+- [x] AUTH-078 (P2) Devin: app.devin.ai/auth/cli/continue (prompt=select_account), port 59653, token from api.devin.ai/auth/cli/token, expiry JWT else 1 year, identity (email, account, org) from the usage endpoint; no refresh. packages/catalog/src/compat/rules/auth/devin.kdl:1
 - [x] AUTH-079 (P2) Google AI Ultra: random-port 127.0.0.1 /oauth2callback, 10-minute timeout, scopes openid email profile + generative-language.peruserquota; ID token checked for issuer, audience, expiry (60 s), nonce, subject; access_denied = `Google sign-in was canceled`. packages/ai/src/registry/oauth/google-ai-ultra.ts:308
 - [x] AUTH-080 (P2) Google AI Ultra refresh is DPoP (ES256 P-256 key stored in the credential) with one retry for use_dpop_nonce and one clock correction for invalid_dpop_proof; invalid_grant/unauthorized_client → `Google sign-in ended (…); run /login google-ai-ultra to sign in again`; no key → definitive. packages/ai/src/registry/oauth/google-ai-ultra.ts:152
 - [x] AUTH-081 (P2) Signing out of google-ai-ultra revokes at oauth2.googleapis.com/revoke; failure says to remove omp at myaccount.google.com/connections. packages/ai/src/registry/oauth/google-ai-ultra.ts:443
@@ -175,7 +175,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-104 (P2) The same file holds cache(key,value,expires_at), usage_history, clients, client_usage and auth_broker_local_providers tables. packages/ai/src/auth/sqlite-credential-store.ts:1197
 - [x] AUTH-105 (P2) Sealing: AES-256-GCM, per-row 16-byte salt, key+nonce by HKDF-SHA256 info `omp credential v1`, data = base64(ciphertext+tag); master key 32 bytes in the OS vault (service `sh.omp.agent`, name `credential-key`). packages/ai/src/auth/credential-cipher.ts:55
 - [x] AUTH-106 (P2) `auth.encrypt` (env OMP_AUTH_ENCRYPT): unset keeps the store's mode, fresh stores encrypt only when the vault answers without prompting (never over SSH, CI or Linux without display); false unseals; no vault leaves plaintext. packages/ai/src/auth/sqlite-credential-store.ts:769
-- [ ] AUTH-107 (P2) Sealed rows that cannot be opened are skipped with a warning (different master key: log in again; vault locked: unlock), retried every 5 s; a request then fails with a sealed-credential error instead of \"no key\". packages/ai/src/auth/sqlite-credential-store.ts:992
+- [x] AUTH-107 (P2) Sealed rows that cannot be opened are skipped with a warning (different master key: log in again; vault locked: unlock), retried every 5 s; a request then fails with a sealed-credential error instead of \"no key\". packages/ai/src/auth/sqlite-credential-store.ts:992
 - [x] AUTH-108 (P2) Disabled events are logged, delivered to listeners and buffered (max 32) until the first subscriber. packages/ai/src/auth/pool.ts:599
 - [ ] AUTH-109 (P3) Codex block scope `shared` is mirrored by triggers to `chat` and `spark` scopes and back for older binaries. packages/ai/src/auth/sqlite-credential-store.ts:1430
 - [x] AUTH-110 (P3) Rekey reseals all sealed auth_credentials and user_secrets rows, restores the previous vault key on failure, else raises CredentialRekeyError with the previous key. packages/ai/src/auth/sqlite-credential-store.ts:910
@@ -194,7 +194,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-120 (P2) A paused provider resolves no key from any source; explicit requests throw the disabled error. packages/ai/src/auth/cascade.ts:547
 - [x] AUTH-121 (P2) github-copilot peek returns JSON {token,enterpriseUrl,apiEndpoint}. packages/ai/src/auth/cascade.ts:326
 - [x] AUTH-122 (P2) hasSubscription is true for any OAuth login, or a /login key of a `login-subscription` provider (mistral, coralbricks-subscription). packages/ai/src/auth/pool.ts:761
-- [ ] AUTH-123 (P3) A requested service tier prefers an account or key that offers it (stored login key, env key, stored key) before giving up the tier. packages/ai/src/auth/cascade.ts:496
+- [x] AUTH-123 (P3) A requested service tier prefers an account or key that offers it (stored login key, env key, stored key) before giving up the tier. packages/ai/src/auth/cascade.ts:496
 
 ### Account policies
 
@@ -223,7 +223,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-140 (P2) Model-entitlement and account-policy refusals block only that model (`model-policy:<id>`) or account; organization-policy blocks last 7 days; model-only rate limits use `model-limit:<id>`. packages/ai/src/auth/blocks.ts:39
 - [x] AUTH-141 (P2) A requested model the account is simply not entitled to by name mismatch does not rotate. packages/ai/src/auth/rotation.ts:592
 - [x] AUTH-142 (P2) A healthy live usage report (younger than 5 min, reset within 60 s of the block) clears a stale usage-limit block and logs it; auth, policy and service-tier blocks are never cleared by reports. packages/ai/src/auth/blocks.ts:728
-- [ ] AUTH-143 (P2) A refused service tier is remembered per credential+model without blocking standard speed. packages/ai/src/auth/blocks.ts:71
+- [x] AUTH-143 (P2) A refused service tier is remembered per credential+model without blocking standard speed. packages/ai/src/auth/blocks.ts:71
 - [x] AUTH-144 (P3) SQLite corruption in the block store is logged once and blocks then live in memory only. packages/ai/src/auth/blocks.ts:132
 
 ### Auth retry policy
@@ -245,7 +245,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-156 (P1) A credential disabled automatically shows `<Login name> account <email> was signed out automatically. Run /login to sign in again.` (only for OAuth-login providers). packages/coding-agent/src/session/credential-disabled-notice.ts:14
 - [ ] AUTH-157 (P2) Callers wait at most 10 s (`OAuth token refresh timed out for provider: <p>`) but the exchange runs up to 60 s and is still persisted. packages/ai/src/auth/refresh.ts:77
 - [x] AUTH-158 (P2) A recovery refresh within 5 min of this token's minting reuses it instead of exchanging. packages/ai/src/auth/refresh.ts:70
-- [ ] AUTH-159 (P2) Saving an exchanged token retries a busy store for up to 60 s; shutdown waits for refreshes in flight (up to 125 s). packages/ai/src/auth/refresh.ts:92
+- [x] AUTH-159 (P2) Saving an exchanged token retries a busy store for up to 60 s; shutdown waits for refreshes in flight (up to 125 s). packages/ai/src/auth/refresh.ts:92
 - [x] AUTH-160 (P2) A rejected refresh token after taking over a stalled refresher's lease does not disable the login. packages/ai/src/auth/refresh.ts:812
 - [x] AUTH-161 (P2) After refresh the stored organization/residency fields carry over only while the organization is unchanged; a known grant end only moves earlier. packages/ai/src/auth/refresh.ts:543
 - [x] AUTH-162 (P2) 3, 2 and 1 days before an Anthropic grant ends (refreshExpires, else authorized+30 d), once per day: `<Provider> login for <account> expires in <duration>. Run /login <id> to renew it.` packages/coding-agent/src/session/login-expiry.ts:30
@@ -268,9 +268,9 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-176 (P2) A 401/403 from the usage endpoint clears that account's cached report instead of serving last-good, and counts as an auth failure for health checks packages/ai/src/auth/usage.ts:502
 - [x] AUTH-177 (P2) Every fetched report with limits is appended to the usage_history table (account key, limit id, label, window, used fraction, status, reset time), updating the last row of a series instead of always inserting packages/ai/src/auth/sqlite-credential-store.ts:696
 - [ ] AUTH-178 (P2) Each completed model request records observed usage (provider, model, input/output/cache tokens, costUsd, client) for the client-usage summary packages/ai/src/auth/usage.ts:725
-- [ ] AUTH-179 (P2) Usage collection covers stored accounts plus env-token or env-key accounts when nothing is stored; a runtime --api-key or config key replaces the stored pool; duplicate stored accounts are pruned first packages/ai/src/auth/usage.ts:858
+- [x] AUTH-179 (P2) Usage collection covers stored accounts plus env-token or env-key accounts when nothing is stored; a runtime --api-key or config key replaces the stored pool; duplicate stored accounts are pruned first packages/ai/src/auth/usage.ts:858
 - [x] AUTH-180 (P2) A provider with no usage endpoint still shows rows from live rate-limit blocks: each blocked account reads exhausted until the retry-after deadline, others 0% packages/ai/src/auth/usage-report.ts:180
-- [ ] AUTH-181 (P2) A retry-after block with window id `retry-after` and media-tier limits are displayed but do not feed chat routing reserve checks packages/ai/src/usage.ts:1
+- [x] AUTH-181 (P2) A retry-after block with window id `retry-after` and media-tier limits are displayed but do not feed chat routing reserve checks packages/ai/src/usage.ts:1
 - [x] AUTH-182 (P2) A fresh report showing quota restored lifts the matching usage block early (reconcile), except blocks the provider strategy cannot vouch for packages/ai/src/auth/usage.ts:622
 - [ ] AUTH-183 (P2) Extensions can register or replace a usage adapter at runtime; a replaced adapter invalidates cached reports, a first adapter keeps them, and a `supports` that throws is warned once and skipped packages/ai/src/auth/usage.ts:248
 - [x] AUTH-184 (P2) When a broker-covered account is used, usage comes from the broker store rather than a local probe (except local-only and on-demand providers) packages/ai/src/auth/usage.ts:1104
