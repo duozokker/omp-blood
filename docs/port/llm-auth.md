@@ -45,7 +45,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Provider registry and login list
 
-- [ ] AUTH-001 (P1) One registry is built from the auth rules in `rules/auth/<id>.kdl` (123 files): id, name, env vars, login, refresh, sign-out, callback port, paste-code flag, store-as; TypeScript adds request shaping only for amazon-bedrock, bedrock-mantle, cloudflare-ai-gateway, kiro, muse-code, snowflake. packages/ai/src/registry/registry.ts:18
+- [x] AUTH-001 (P1) One registry is built from the auth rules in `rules/auth/<id>.kdl` (123 files): id, name, env vars, login, refresh, sign-out, callback port, paste-code flag, store-as; TypeScript adds request shaping only for amazon-bedrock, bedrock-mantle, cloudflare-ai-gateway, kiro, muse-code, snowflake. packages/ai/src/registry/registry.ts:18
 - [x] AUTH-002 (P1) The `/login` list shows every provider that has a login and is not hidden, in the `login-order` of `_order.kdl` (stencil, google-ai-ultra, google, openai-codex, openai-codex-device, anthropic, anthropic-long-lived, zai …); providers without a login (openai, groq, azure, minimax …) are absent. packages/catalog/src/compat/rules/auth/_order.kdl:4
 - [x] AUTH-003 (P1) `login-group` nodes collapse alternatives into one top-level entry with a given label (e.g. `OpenAI (ChatGPT Plus/Pro subscription)`, `Anthropic (Claude Pro/Max)`, `Google (Google AI Ultra plan or Gemini API key)`); choosing it lists the members. packages/catalog/src/compat/rules/auth/_order.kdl:12
 - [x] AUTH-004 (P2) A provider with a `login-warning` (antigravity-cli) is listed as `<name> (at your own risk)` and the warning text is available to the login UI. packages/ai/src/registry/oauth/index.ts:31
@@ -63,7 +63,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-013 (P1) An empty answer fails as API key required, except where `empty-fallback` allows it: llama.cpp stores `llama-cpp-local`, lm-studio `lm-studio-local`, vllm `vllm-local`, ollama the empty string. packages/ai/src/registry/engine/api-key.ts:110
 - [x] AUTH-014 (P1) Validation `models-endpoint` sends GET <url> with `Authorization: Bearer` (15 s timeout) after progress `Validating API key...`; failure text is `<label> API key validation failed (<status>): <body>`. packages/ai/src/registry/api-key-validation.ts:215
 - [x] AUTH-015 (P1) Validation `chat-completions` POSTs <base>/chat/completions with model, message `ping`, `max_tokens:1` (or the rule's field, e.g. `max_completion_tokens`), `temperature:0`; `tolerate-model-denied` (qianfan) accepts a 401 whose code is `invalid_model`. packages/ai/src/registry/api-key-validation.ts:112
-- [ ] AUTH-016 (P1) Validation `anthropic-messages` (minimax-code, minimax-code-cn, umans) strips a trailing `/v1`, POSTs /v1/messages with `x-api-key`, `anthropic-version`, `max_tokens:1`. packages/ai/src/registry/api-key-validation.ts:147
+- [x] AUTH-016 (P1) Validation `anthropic-messages` (minimax-code, minimax-code-cn, umans) strips a trailing `/v1`, POSTs /v1/messages with `x-api-key`, `anthropic-version`, `max_tokens:1`. packages/ai/src/registry/api-key-validation.ts:147
 - [ ] AUTH-017 (P1) Without an interactive prompt callback a key login fails with an onPrompt-required error; an aborted signal fails as login cancelled. packages/ai/src/registry/engine/api-key.ts:88
 - [x] AUTH-018 (P2) Validation with `optional` (nvidia, commandcode, stepfun*) says `Validating API key (optional)...`; a non-auth failure prints `Skipping <label> validation endpoint; continuing with provided API key.` and keeps the key; an auth failure still rejects, except a 403 where `trust-forbidden` (commandcode). packages/ai/src/registry/engine/api-key.ts:113
 - [x] AUTH-019 (P2) `normalize \"strip-bearer\"` removes a leading `Bearer ` (deepseek, charm-hyper, sarvam, scaleway, singularityapi-*); nothing left fails `<label> API key is empty after stripping Bearer prefix`. packages/ai/src/registry/engine/api-key.ts:105
@@ -85,13 +85,13 @@ Tables that live in code and must be carried over as data: usage provider list a
 ### OAuth authorization-code flow and callback server
 
 - [x] AUTH-031 (P1) The authorize URL carries client_id, response_type=code, redirect_uri, scope (joined by the rule's separator), PKCE code_challenge + method S256, state, then the rule's extra params; `standard=#false` (openrouter) sends only the listed params. packages/ai/src/registry/engine/oauth-code.ts:116
-- [ ] AUTH-032 (P1) PKCE verifier is 96 random bytes base64url; challenge is base64url SHA-256. State is 16 random bytes hex by default, a UUID for devin, absent for openrouter. packages/ai/src/registry/oauth/pkce.ts:5
-- [ ] AUTH-033 (P1) A loopback callback server serves the rule's port and path; with host `localhost` it binds 127.0.0.1 and also ::1 on the same port when an IPv6 loopback exists; a 302 `/launch` route forwards to the pending authorize URL (503 `OAuth launch URL is no longer active` afterwards), other paths 404. packages/ai/src/registry/oauth/callback-server.ts:555
+- [x] AUTH-032 (P1) PKCE verifier is 96 random bytes base64url; challenge is base64url SHA-256. State is 16 random bytes hex by default, a UUID for devin, absent for openrouter. packages/ai/src/registry/oauth/pkce.ts:5
+- [x] AUTH-033 (P1) A loopback callback server serves the rule's port and path; with host `localhost` it binds 127.0.0.1 and also ::1 on the same port when an IPv6 loopback exists; a 302 `/launch` route forwards to the pending authorize URL (503 `OAuth launch URL is no longer active` afterwards), other paths 404. packages/ai/src/registry/oauth/callback-server.ts:555
 - [x] AUTH-034 (P1) The callback page is the embedded HTML with the result injected: success 200; missing code `Missing authorization code`; wrong state `State mismatch - possible CSRF attack` (constant-time compare, login keeps waiting); `access_denied` shows `Sign-in canceled. You can close this window.`; other errors 500 `Authorization failed: <description>` and fail the login. packages/ai/src/registry/oauth/callback-server.ts:622
 - [x] AUTH-035 (P1) While waiting the user can paste the redirect URL, a query string, or `code#state`; unusable or wrong-state input asks again, a pasted `error` fails the login; browser and paste race. packages/ai/src/registry/oauth/callback-server.ts:755
 - [x] AUTH-036 (P1) Login times out after 5 minutes; progress texts `Waiting for you to finish in the browser…`, `Finishing sign-in…`, or for manual-only rules `Waiting for you to paste the address or code from your browser…`. packages/ai/src/registry/oauth/callback-server.ts:264
-- [ ] AUTH-037 (P1) Token exchange POSTs the rule's URL as form or JSON with grant_type=authorization_code, client_id, code, redirect_uri, code_verifier plus rule params/headers (30 s default timeout); a pasted `code#state` is split; failure `<provider> token exchange failed: <status> <body 500 chars>`. packages/ai/src/registry/engine/common.ts:263
-- [ ] AUTH-038 (P1) Credential mapping: access from the response path (else `<p> token response missing access token: …`), expiry never/JWT exp/timestamp/seconds (optional `from` base) minus skew, refresh kept from the previous credential when absent, optional email/accountId/orgId/orgName/projectId/apiEndpoint/enterpriseUrl/scope from response path, JWT claim or literal, refreshExpires from refresh-expires-in. packages/ai/src/registry/engine/common.ts:138
+- [x] AUTH-037 (P1) Token exchange POSTs the rule's URL as form or JSON with grant_type=authorization_code, client_id, code, redirect_uri, code_verifier plus rule params/headers (30 s default timeout); a pasted `code#state` is split; failure `<provider> token exchange failed: <status> <body 500 chars>`. packages/ai/src/registry/engine/common.ts:263
+- [x] AUTH-038 (P1) Credential mapping: access from the response path (else `<p> token response missing access token: …`), expiry never/JWT exp/timestamp/seconds (optional `from` base) minus skew, refresh kept from the previous credential when absent, optional email/accountId/orgId/orgName/projectId/apiEndpoint/enterpriseUrl/scope from response path, JWT claim or literal, refreshExpires from refresh-expires-in. packages/ai/src/registry/engine/common.ts:138
 - [x] AUTH-039 (P1) Cancelling the login (abort) at any stage ends with a login-cancelled error and stops the server. packages/ai/src/registry/oauth/callback-server.ts:264
 - [x] AUTH-040 (P2) Port busy: try the rule's fallback port (openai-codex 1455 then 1457, `Preferred port N unavailable, using registered port M`); where port fallback is off fail with `OAuth callback port N is in use. The OAuth provider validates redirect URIs …`; otherwise use a random port and say so. packages/ai/src/registry/oauth/callback-server.ts:420
 - [ ] AUTH-041 (P2) Env overrides: PI_ANTHROPIC_OAUTH_CALLBACK_PORT, GITLAB_REDIRECT_URI, STENCIL_REDIRECT_URI, ZAI_OAUTH_REDIRECT_URI; bad port `<NAME> must be a port number between 0 and 65535, got: <v>`; redirect override must be http(s), loopback must be http. packages/ai/src/registry/engine/oauth-code.ts:59
@@ -109,15 +109,15 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Refresh engine
 
-- [ ] AUTH-050 (P1) Declarative refresh POSTs grant_type=refresh_token, refresh_token, client_id, scope; a 400 `invalid_scope` retries once without scope; a required field missing fails `<p> credentials are missing refresh; sign in again`. packages/ai/src/registry/engine/refresh.ts:64
+- [x] AUTH-050 (P1) Declarative refresh POSTs grant_type=refresh_token, refresh_token, client_id, scope; a 400 `invalid_scope` retries once without scope; a required field missing fails `<p> credentials are missing refresh; sign in again`. packages/ai/src/registry/engine/refresh.ts:64
 - [x] AUTH-051 (P1) A 400/401 whose error code is listed in `dead-grant` (and description not excepted) marks the failure definitive (credential disabled); network errors and timeouts (`Timed out waiting for <url>`) are transient. packages/ai/src/registry/engine/common.ts:248
 - [ ] AUTH-052 (P2) Codex refresh sends `refresh_reason` = `unauthorized_recovery` after an auth error, else `proactive_expiry`; 15 s timeout. packages/ai/src/registry/engine/refresh.ts:35
 
 ### Anthropic and OpenAI Codex login
 
 - [x] AUTH-053 (P1) Anthropic: authorize claude.ai/oauth/authorize (`code=true`, six scopes), port 54545 /callback, JSON token exchange with state at api.anthropic.com/v1/oauth/token; stores access, refresh, expiry, refreshExpires, account/email/org, scope. packages/catalog/src/compat/rules/auth/anthropic.kdl:1
-- [ ] AUTH-054 (P1) Anthropic refresh goes to platform.claude.com/v1/oauth/token with headers Accept and `User-Agent: axios/<version>`, the reduced scope list, 5-minute refresh window; `invalid_grant` with description `account_on_hold` is not treated as dead. packages/catalog/src/compat/rules/auth/anthropic.kdl:1
-- [ ] AUTH-055 (P1) Missing identity after Anthropic login/refresh is filled from GET api.anthropic.com/api/claude_cli/bootstrap (beta oauth-2025-04-20, User-Agent claude-code/<v>); org is only taken at login; failure is ignored. packages/ai/src/registry/oauth/anthropic.ts:94
+- [x] AUTH-054 (P1) Anthropic refresh goes to platform.claude.com/v1/oauth/token with headers Accept and `User-Agent: axios/<version>`, the reduced scope list, 5-minute refresh window; `invalid_grant` with description `account_on_hold` is not treated as dead. packages/catalog/src/compat/rules/auth/anthropic.kdl:1
+- [x] AUTH-055 (P1) Missing identity after Anthropic login/refresh is filled from GET api.anthropic.com/api/claude_cli/bootstrap (beta oauth-2025-04-20, User-Agent claude-code/<v>); org is only taken at login; failure is ignored. packages/ai/src/registry/oauth/anthropic.ts:94
 - [x] AUTH-056 (P1) Codex browser login: port 1455 /auth/callback (fixed redirect http://localhost:1455/auth/callback, fallback 1457), params id_token_add_organizations, codex_cli_simplified_flow, originator=omp. packages/catalog/src/compat/rules/auth/openai-codex.kdl:1
 - [x] AUTH-057 (P1) From the Codex tokens: accountId and orgId = chatgpt_account_id, email lower-cased, orgName = plan type; neither account nor email fails `Failed to extract account identity from token`; a refresh keeps stored org/email. packages/ai/src/registry/oauth/openai-codex.ts:90
 - [ ] AUTH-058 (P2) `anthropic-long-lived` requests scopes user:inference user:profile with expires_in=31536000, stores no refresh token, never refreshes, saves under anthropic. packages/catalog/src/compat/rules/auth/anthropic-long-lived.kdl:1
@@ -159,14 +159,14 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Credential store (agent.db)
 
-- [ ] AUTH-091 (P1) Credentials live in SQLite `~/.omp/agent/agent.db` (XDG-aware data path); dir created 0700, file chmod 0600, WAL, synchronous=NORMAL, busy_timeout from the DB setting. packages/ai/src/auth/sqlite-credential-store.ts:717
-- [ ] AUTH-092 (P1) Table auth_credentials(id, provider, credential_type api_key\|oauth, data JSON, salt, disabled_cause, identity_key, created_at, updated_at); api_key data `{\"key\"}` plus `\"source\":\"login\"` for /login keys; oauth data is every credential field except type. packages/ai/src/auth/sqlite-credential-store.ts:191
-- [ ] AUTH-093 (P1) Schema version 9 in auth_schema_version(id=1); older stores (v0 with a `disabled` column onward) migrate in transactions without losing rows; a newer version only warns. packages/ai/src/auth/sqlite-credential-store.ts:155
+- [x] AUTH-091 (P1) Credentials live in SQLite `~/.omp/agent/agent.db` (XDG-aware data path); dir created 0700, file chmod 0600, WAL, synchronous=NORMAL, busy_timeout from the DB setting. packages/ai/src/auth/sqlite-credential-store.ts:717
+- [x] AUTH-092 (P1) Table auth_credentials(id, provider, credential_type api_key\|oauth, data JSON, salt, disabled_cause, identity_key, created_at, updated_at); api_key data `{\"key\"}` plus `\"source\":\"login\"` for /login keys; oauth data is every credential field except type. packages/ai/src/auth/sqlite-credential-store.ts:191
+- [x] AUTH-093 (P1) Schema version 9 in auth_schema_version(id=1); older stores (v0 with a `disabled` column onward) migrate in transactions without losing rows; a newer version only warns. packages/ai/src/auth/sqlite-credential-store.ts:155
 - [x] AUTH-094 (P1) Delete is soft: disabled_cause set (`deleted by user`, `deduplicated duplicate credential`, a refresh error …); empty cause becomes `disabled`; active queries skip disabled rows. packages/ai/src/auth/sqlite-credential-store.ts:251
 - [x] AUTH-095 (P1) OAuth identity key: org-scoped providers `email:<e>\|org:<o>` (else account/project base, else org); others `account:` then `email:` then `project:`; email lower-cased; identifiers also read from JWT claims of access/refresh. packages/ai/src/auth/sqlite-credential-store.ts:294
 - [x] AUTH-096 (P1) Logging in again with the same identity updates the existing row (and purges superseded disabled rows) instead of adding one; API keys match on exact key (token part for alibaba-token-plan, otari, cloudflare-*). packages/ai/src/auth/sqlite-credential-store.ts:323
 - [x] AUTH-097 (P1) Same email in two orgs of an org-scoped provider stays two accounts; an org-less legacy row is upgraded by a login that carries the org. packages/ai/src/auth/sqlite-credential-store.ts:323
-- [ ] AUTH-098 (P1) At load, duplicate OAuth rows of one identity are pruned keeping the newest. packages/ai/src/auth/pool.ts:471
+- [x] AUTH-098 (P1) At load, duplicate OAuth rows of one identity are pruned keeping the newest. packages/ai/src/auth/pool.ts:471
 - [ ] AUTH-099 (P2) Migration v7→v8 splits provider `singularityapi` into -dev (keys starting `sk-sapi-`) and -tech. packages/ai/src/auth/sqlite-credential-store.ts:1795
 - [ ] AUTH-100 (P2) A corrupt agent.db is preserved aside and recreated, salvaging readable credential and local-provider rows. packages/ai/src/auth/sqlite-credential-store.ts:1066
 - [ ] AUTH-101 (P2) Other processes' writes are noticed via data_version and a trigger-maintained auth_change_revision, and the in-memory pool reloads. packages/ai/src/auth/pool.ts:189
@@ -184,9 +184,9 @@ Tables that live in code and must be carried over as data: usage provider list a
 ### API key resolution
 
 - [x] AUTH-112 (P1) Order: --api-key runtime override; models.yml apiKey; OAuth account; /login API key; config fallback key; environment variable; other stored API key. packages/ai/src/auth/cascade.ts:540
-- [ ] AUTH-113 (P1) Env fallback per provider: the rule's `env` names, else the model catalogue's envVars; anthropic uses ANTHROPIC_OAUTH_TOKEN then ANTHROPIC_API_KEY (ANTHROPIC_FOUNDRY_API_KEY first in Foundry mode). packages/ai/src/env-api-key.ts:1
-- [ ] AUTH-114 (P1) An env value named in a config apiKey is substituted: the configured string is looked up as an environment variable, else used literally. packages/ai/src/auth/cascade.ts:42
-- [ ] AUTH-115 (P1) A keyless fallback credential (llama-cpp-local, lm-studio-local, vllm-local) counts as no authentication for source selection but the provider still works. packages/ai/src/auth/cascade.ts:204
+- [x] AUTH-113 (P1) Env fallback per provider: the rule's `env` names, else the model catalogue's envVars; anthropic uses ANTHROPIC_OAUTH_TOKEN then ANTHROPIC_API_KEY (ANTHROPIC_FOUNDRY_API_KEY first in Foundry mode). packages/ai/src/env-api-key.ts:1
+- [x] AUTH-114 (P1) An env value named in a config apiKey is substituted: the configured string is looked up as an environment variable, else used literally. packages/ai/src/auth/cascade.ts:42
+- [x] AUTH-115 (P1) A keyless fallback credential (llama-cpp-local, lm-studio-local, vllm-local) counts as no authentication for source selection but the provider still works. packages/ai/src/auth/cascade.ts:204
 - [x] AUTH-116 (P1) The source description reads `runtime override (--api-key)`, `config override (models.yml)`, `local store · oauth #<id> (<email>)`, `provider config (fallback)`, `env (over local store)`. packages/ai/src/auth/cascade.ts:724
 - [ ] AUTH-117 (P2) Google Vertex: GOOGLE_CLOUD_API_KEY, else `<authenticated>` when ADC file, project and location env vars all exist. packages/ai/src/registry/hooks/env.ts:1
 - [ ] AUTH-118 (P2) AWS providers report `<authenticated>` for access keys, bearer token, web identity, container credentials, EC2 instance role or a configured profile (re-probed when the files change); AWS_BEDROCK_SKIP_AUTH short-circuits Bedrock. packages/ai/src/registry/aws.ts:1
@@ -198,18 +198,18 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Account policies
 
-- [ ] AUTH-124 (P2) `auth.accountPolicies[]` {provider, account{email\|accountId\|projectId[,orgId]}, priority, reservePct, reclaimAbovePct} is validated with exact messages (`…must include at least one of email, accountId, or projectId`, reservePct 0-100, reclaimAbovePct above reserve and ≤100). packages/ai/src/auth/policy.ts:62
+- [x] AUTH-124 (P2) `auth.accountPolicies[]` {provider, account{email\|accountId\|projectId[,orgId]}, priority, reservePct, reclaimAbovePct} is validated with exact messages (`…must include at least one of email, accountId, or projectId`, reservePct 0-100, reclaimAbovePct above reserve and ≤100). packages/ai/src/auth/policy.ts:62
 - [ ] AUTH-125 (P2) A selector matching two stored accounts, or two policies matching one, is a configuration error; matching none only warns once. packages/ai/src/auth/policy.ts:129
-- [ ] AUTH-126 (P2) reservePct/reclaimAbovePct on a provider without usage reporting is an error `… requires a usage provider for <p>`. packages/ai/src/auth/policy.ts:114
+- [x] AUTH-126 (P2) reservePct/reclaimAbovePct on a provider without usage reporting is an error `… requires a usage provider for <p>`. packages/ai/src/auth/policy.ts:114
 
 ### Account selection and session stickiness
 
-- [ ] AUTH-127 (P1) With several accounts of one type a session starts at xxHash32(sessionId) mod n and skips blocked ones; without a session id the order is stored order for peeks and round-robin for load distribution. packages/ai/src/auth/select.ts:170
-- [ ] AUTH-128 (P1) The account that served a session stays pinned until blocked or failing (and, for providers with a warm window, idle past it); pins persist in the store cache `session:sticky:…` for 30 days, rewritten at most every 60 s, max 256 per provider in memory. packages/ai/src/auth/affinity.ts:11
+- [x] AUTH-127 (P1) With several accounts of one type a session starts at xxHash32(sessionId) mod n and skips blocked ones; without a session id the order is stored order for peeks and round-robin for load distribution. packages/ai/src/auth/select.ts:170
+- [x] AUTH-128 (P1) The account that served a session stays pinned until blocked or failing (and, for providers with a warm window, idle past it); pins persist in the store cache `session:sticky:…` for 30 days, rewritten at most every 60 s, max 256 per provider in memory. packages/ai/src/auth/affinity.ts:11
 - [ ] AUTH-129 (P2) An automatic selection never overwrites an explicit pin installed while it was in flight; a move to another OAuth account logs `Session OAuth account switched` with reason (blocked, unavailable, idle, model-unavailable, accounts-changed). packages/ai/src/auth/affinity.ts:302
-- [ ] AUTH-130 (P2) Selection ladder: unblocked accounts within limits and plan gate; then plan-fitting blocked ones (pinned first, then earliest unblocking); then every account; a request in hand beats `no API key`. packages/ai/src/auth/select.ts:769
-- [ ] AUTH-131 (P2) Ranked order: unblocked, plan-eligible, offers service tier, allowance left, outside reserve, priority boost, 5h window below 85 %, account priority, measured, weekly required drain, weekly used, 5h drain, 5h used, original order. packages/ai/src/auth/rank.ts:94
-- [ ] AUTH-132 (P2) Ranking uses only already known usage; a request never waits for a quota fetch (except to learn tier entitlement). packages/ai/src/auth/select.ts:609
+- [x] AUTH-130 (P2) Selection ladder: unblocked accounts within limits and plan gate; then plan-fitting blocked ones (pinned first, then earliest unblocking); then every account; a request in hand beats `no API key`. packages/ai/src/auth/select.ts:769
+- [x] AUTH-131 (P2) Ranked order: unblocked, plan-eligible, offers service tier, allowance left, outside reserve, priority boost, 5h window below 85 %, account priority, measured, weekly required drain, weekly used, 5h drain, 5h used, original order. packages/ai/src/auth/rank.ts:94
+- [x] AUTH-132 (P2) Ranking uses only already known usage; a request never waits for a quota fetch (except to learn tier entitlement). packages/ai/src/auth/select.ts:609
 - [ ] AUTH-133 (P2) Lists of accounts for /login-style UIs carry credentialId, email, accountId, projectId, orgId, orgName, active flag. packages/ai/src/auth/oauth.ts:295
 - [ ] AUTH-134 (P2) Restricted sessions (account pool) use only OAuth accounts whose identity key is allowed; the restriction survives store replacement. packages/ai/src/auth/affinity.ts:112
 - [ ] AUTH-135 (P2) `/session pin` pins one stored account by durable id; a removed account never hands its slot to a neighbour. packages/ai/src/auth/affinity.ts:498
@@ -217,20 +217,20 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Rate limits, blocks and rotation
 
-- [ ] AUTH-137 (P1) A usage-limit error blocks the account for retry-after, else 60 s, extended to the usage report's reset when every exhausted window has one; a sibling takes over; with none free the earliest retry time is returned. packages/ai/src/auth/rotation.ts:388
-- [ ] AUTH-138 (P1) When a sibling unblocks within 5 s, rotation waits (+25 ms) and resends; longer waits are left to the caller's backoff. packages/ai/src/auth/rotation.ts:54
-- [ ] AUTH-139 (P1) Hard auth failure after refresh: invalidated-token errors delete the credential; other 401s mark it suspect and block 60 s; switched only if a sibling exists. packages/ai/src/auth/rotation.ts:592
-- [ ] AUTH-140 (P2) Model-entitlement and account-policy refusals block only that model (`model-policy:<id>`) or account; organization-policy blocks last 7 days; model-only rate limits use `model-limit:<id>`. packages/ai/src/auth/blocks.ts:39
-- [ ] AUTH-141 (P2) A requested model the account is simply not entitled to by name mismatch does not rotate. packages/ai/src/auth/rotation.ts:592
+- [x] AUTH-137 (P1) A usage-limit error blocks the account for retry-after, else 60 s, extended to the usage report's reset when every exhausted window has one; a sibling takes over; with none free the earliest retry time is returned. packages/ai/src/auth/rotation.ts:388
+- [x] AUTH-138 (P1) When a sibling unblocks within 5 s, rotation waits (+25 ms) and resends; longer waits are left to the caller's backoff. packages/ai/src/auth/rotation.ts:54
+- [x] AUTH-139 (P1) Hard auth failure after refresh: invalidated-token errors delete the credential; other 401s mark it suspect and block 60 s; switched only if a sibling exists. packages/ai/src/auth/rotation.ts:592
+- [x] AUTH-140 (P2) Model-entitlement and account-policy refusals block only that model (`model-policy:<id>`) or account; organization-policy blocks last 7 days; model-only rate limits use `model-limit:<id>`. packages/ai/src/auth/blocks.ts:39
+- [x] AUTH-141 (P2) A requested model the account is simply not entitled to by name mismatch does not rotate. packages/ai/src/auth/rotation.ts:592
 - [ ] AUTH-142 (P2) A healthy live usage report (younger than 5 min, reset within 60 s of the block) clears a stale usage-limit block and logs it; auth, policy and service-tier blocks are never cleared by reports. packages/ai/src/auth/blocks.ts:728
 - [ ] AUTH-143 (P2) A refused service tier is remembered per credential+model without blocking standard speed. packages/ai/src/auth/blocks.ts:71
 - [ ] AUTH-144 (P3) SQLite corruption in the block store is logged once and blocks then live in memory only. packages/ai/src/auth/blocks.ts:132
 
 ### Auth retry policy
 
-- [ ] AUTH-145 (P1) A request resolves its key, and on 401/auth error first force-refreshes the same account once, then rotates to siblings; usage-limit, 403, policy and invalidated-token errors skip the refresh and rotate at once. packages/ai/src/auth-retry.ts:249
-- [ ] AUTH-146 (P1) Never resend a key already tried (except after a sibling-unblock wait); at most 64 attempts; a concurrency-cap 403 does not rotate. packages/ai/src/auth-retry.ts:247
-- [ ] AUTH-147 (P1) When rotation fails the first usage-limit error is reported rather than a later 401. packages/ai/src/auth-retry.ts:267
+- [x] AUTH-145 (P1) A request resolves its key, and on 401/auth error first force-refreshes the same account once, then rotates to siblings; usage-limit, 403, policy and invalidated-token errors skip the refresh and rotate at once. packages/ai/src/auth-retry.ts:249
+- [x] AUTH-146 (P1) Never resend a key already tried (except after a sibling-unblock wait); at most 64 attempts; a concurrency-cap 403 does not rotate. packages/ai/src/auth-retry.ts:247
+- [x] AUTH-147 (P1) When rotation fails the first usage-limit error is reported rather than a later 401. packages/ai/src/auth-retry.ts:267
 - [ ] AUTH-148 (P1) Missing credentials raise a missing-API-key error; a resolver failure raises `Failed to resolve API key: <cause>`. packages/ai/src/auth-retry.ts:416
 - [ ] AUTH-149 (P2) A token-refresh error replays once with a refreshed key. packages/ai/src/auth-retry.ts:342
 - [ ] AUTH-150 (P2) The same policy applies to OAuth-access users (usage probes, web search, images) with `No OAuth credential available for provider: <p>`. packages/ai/src/auth-retry.ts:518
@@ -238,11 +238,11 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### OAuth token refresh
 
-- [ ] AUTH-152 (P1) Tokens refresh before use 60 s ahead of expiry (provider window-ms overrides: Anthropic and Google AI Ultra 300 s) and the new token is saved to the store. packages/ai/src/auth/refresh.ts:49
+- [x] AUTH-152 (P1) Tokens refresh before use 60 s ahead of expiry (provider window-ms overrides: Anthropic and Google AI Ultra 300 s) and the new token is saved to the store. packages/ai/src/auth/refresh.ts:49
 - [x] AUTH-153 (P1) Concurrent refreshes of one credential share one exchange in a process; across processes a store lease (15 s TTL, renewed every 5 s, polled every 50 ms) lets one refresh and others adopt the result. packages/ai/src/auth/refresh.ts:71
 - [x] AUTH-154 (P1) Saving is compare-and-set on the old data, so a re-login or another process's rotation is never overwritten. packages/ai/src/auth/refresh.ts:543
 - [x] AUTH-155 (P1) A definitive failure (dead grant) disables the row with cause `oauth refresh failed: <error>` and notifies; a transient failure keeps the still-valid token and retries after 10 s; refresh-failure block lasts 5 min. packages/ai/src/auth/refresh.ts:686
-- [ ] AUTH-156 (P1) A credential disabled automatically shows `<Login name> account <email> was signed out automatically. Run /login to sign in again.` (only for OAuth-login providers). packages/coding-agent/src/session/credential-disabled-notice.ts:14
+- [x] AUTH-156 (P1) A credential disabled automatically shows `<Login name> account <email> was signed out automatically. Run /login to sign in again.` (only for OAuth-login providers). packages/coding-agent/src/session/credential-disabled-notice.ts:14
 - [ ] AUTH-157 (P2) Callers wait at most 10 s (`OAuth token refresh timed out for provider: <p>`) but the exchange runs up to 60 s and is still persisted. packages/ai/src/auth/refresh.ts:77
 - [ ] AUTH-158 (P2) A recovery refresh within 5 min of this token's minting reuses it instead of exchanging. packages/ai/src/auth/refresh.ts:70
 - [ ] AUTH-159 (P2) Saving an exchanged token retries a busy store for up to 60 s; shutdown waits for refreshes in flight (up to 125 s). packages/ai/src/auth/refresh.ts:92
@@ -372,7 +372,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [ ] AUTH-265 (P2) Remote refresh goes to the broker; a removed row errors `Credential id=N was removed during refresh`; block and disable changes propagate to the broker, failures are warned packages/ai/src/auth-broker/remote-store.ts:1460
 - [ ] AUTH-266 (P2) Remote usage is cached 15s; observed usage is batched and flushed every 10s and within 2s at exit packages/ai/src/auth-broker/remote-store.ts:124
 - [ ] AUTH-267 (P2) Logins the broker accepts but never serves, and device-bound providers, are kept in the local agent.db and recorded in auth_broker_local_providers, with a warning `Auth broker does not serve this provider's logins; keeping them in the local agent.db` packages/ai/src/auth-broker/hybrid-store.ts:252
-- [ ] AUTH-268 (P2) auth.accountPolicies entries are strictly validated (unknown fields, provider/account strings, finite priority, reservePct 0–100, reclaimAbovePct) with errors naming the path packages/ai/src/auth-broker/discover.ts:160
+- [x] AUTH-268 (P2) auth.accountPolicies entries are strictly validated (unknown fields, provider/account strings, finite priority, reservePct 0–100, reclaimAbovePct) with errors naming the path packages/ai/src/auth-broker/discover.ts:160
 - [ ] AUTH-269 (P3) Cache writes are coalesced over 2s, unchanged ones rewritten at most every 60s, flushed on exit, and stale tmp files older than 1h removed packages/ai/src/auth-broker/snapshot-cache.ts:25
 - [ ] AUTH-270 (P3) OMP_AUTH_BROKER_ACCOUNT_POOL_FILE is a JSON object per provider: identity-key array, true, false, or {accounts, apiKeys}; malformed files fail startup with exact field errors packages/ai/src/auth-broker/discover.ts:320
 
