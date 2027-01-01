@@ -154,7 +154,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [x] TASK-095 (P2) Killing an agent (operator or `proc://id/kill`) releases it and leaves a tombstone; a later message can reopen it when its transcript can be resumed, else says why and points at history. packages/coding-agent/src/registry/agent-lifecycle.ts:1052
 - [x] TASK-096 (P2) Resuming a session scans its artifacts for persisted subagent transcripts and re-registers them as parked (roster lists them; ids not reused). packages/coding-agent/src/registry/persisted-scan.ts:385
 - [ ] TASK-097 (P2) A per-call-model worker revives only on its exact saved model, else "Cannot revive subagent … The agent was not revived." packages/coding-agent/src/task/persisted-revive.ts:340
-- [ ] TASK-098 (P2) Restored subagents are announced to the model after resume with `restored-subagents.md`. packages/coding-agent/src/task/restore.ts:18
+- [x] TASK-098 (P2) Restored subagents are announced to the model after resume with `restored-subagents.md`. packages/coding-agent/src/task/restore.ts:18
 - [ ] TASK-099 (P2) Ending the parent releases all its agents within a grace period. packages/coding-agent/src/registry/agent-lifecycle.ts:798
 
 ### Background jobs
@@ -223,7 +223,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-154 (P1) Without a UI: abort "Ask tool requires interactive mode" (background-session hosts get the headless text telling the model to decide itself). packages/coding-agent/src/tools/ask.ts:591
 - [x] TASK-155 (P1) Form errors: "Error: ask takes one `html` string holding a <form>.", "Error: the form has no named controls. …", a fieldset of differently named radios is refused with the shared-name example. packages/coding-agent/src/tools/ask.ts:74
 - [x] TASK-156 (P2) `ask.timeout` seconds (0 = off, never in plan mode) submits current values as "No answer before the timeout; submitted the form's current values:"; unmet required fields give "The ask timed out before the user answered its required fields; no answer was given." packages/coding-agent/src/tools/ask.ts:73
-- [ ] TASK-157 (P2) `ask.notify` (on) sends a terminal notification "Waiting for input". packages/coding-agent/src/tools/ask.ts:519
+- [x] TASK-157 (P2) `ask.notify` (on) sends a terminal notification "Waiting for input". packages/coding-agent/src/tools/ask.ts:519
 - [x] TASK-158 (P2) `<booldeck yes no>` of `<card name>` swipes yes/no/skip with notes; mixing with other controls, unnamed or duplicate card names is refused. packages/coding-agent/src/tools/ask.ts:150
 - [x] TASK-159 (P2) Old `questions[{id,question,options,multi,recommended}]` arguments are converted to the form. packages/coding-agent/src/tools/ask.ts:89
 - [x] TASK-160 (P2) Hosts without the rich form UI ask field by field (select with "Other (type your own)", "Done selecting" for multi, input/editor with validation, Skip on cards). packages/coding-agent/src/tools/ask.ts:324
@@ -265,7 +265,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [x] TASK-188 (P2) `/plan-review` reopens the review of the latest plan. packages/coding-agent/src/slash-commands/builtin-modes.ts:413
 - [x] TASK-189 (P2) `plan.autosave` (false) writes the approved plan to `plan.autosaveDir` (default `<project>/.omp/plans/`) as `UPPER_SNAKE_PLAN.md` (stem ≤32 cut at `_`), never overwriting (`-1`, `-2`…). packages/coding-agent/src/plan-mode/plan-autosave.ts:35
 - [ ] TASK-190 (P2) RPC and ACP hosts have their own not-approved notices; `--plan-yolo` auto-approves and refuses `/plan off`. packages/coding-agent/src/prompts/system/rpc-plan-not-approved.md:1
-- [ ] TASK-191 (P2) Plan state is persisted and restored on resume; a table of contents of the plan is shown in review. packages/coding-agent/src/plan-mode/journal.ts:1
+- [x] TASK-191 (P2) Plan state is persisted and restored on resume; a table of contents of the plan is shown in review. packages/coding-agent/src/plan-mode/journal.ts:1
 
 ### Vibe mode
 - [x] TASK-192 (P2) `/vibe [prompt]` makes the session a director with only `read`, `todo`, `vibe_spawn`, `vibe_send`, `vibe_wait`, `vibe_kill`, `vibe_list` and the `vibe-mode-active.md` prompt; blocked by plan, precise, goal modes. packages/coding-agent/src/slash-commands/builtin-modes.ts:419
