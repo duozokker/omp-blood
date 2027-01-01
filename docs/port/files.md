@@ -771,7 +771,7 @@ Copy verbatim. Sizes in bytes.
 
 ### agent:// messages and outputs
 
-- [x] FILE-487 (P1) `agent://<id>` shows a finished agent's output; for a running agent it shows status and progress instead; an empty output reads "X published an empty output." with a pointer to `history://X`. packages/coding-agent/src/internal-urls/agent-protocol.ts:223, packages/coding-agent/src/internal-urls/agent-protocol.ts:633
+- [ ] FILE-487 (P1) `agent://<id>` shows a finished agent's output; for a running agent it shows status and progress instead; an empty output reads "X published an empty output." with a pointer to `history://X`. packages/coding-agent/src/internal-urls/agent-protocol.ts:223, packages/coding-agent/src/internal-urls/agent-protocol.ts:633 — built and tested in tasks, nothing calls it yet.
 - [ ] FILE-488 (P1) Writing to `agent://<id>` sends that agent a message; empty content answers "agent:// messages require non-empty content." packages/coding-agent/src/internal-urls/agent-protocol.ts:456
 - [ ] FILE-489 (P1) A message to an agent that has not started answers "Queued for X (not started yet; delivered when it starts)." packages/coding-agent/src/internal-urls/agent-protocol.ts:468
 - [x] FILE-490 (P1) An unknown id answers "Not found: X" with "Did you mean: …" for close ids, else "List agents with history://". packages/coding-agent/src/internal-urls/agent-protocol.ts:223
