@@ -53,6 +53,7 @@ pub struct Seat {
     pub allowed: Vec<str> = []
     /// What holds the tab now.
     pub busy: str = ""
+    priv user: str = ""
     /// When the last call ended.
     pub used_at: u64 = 0
 }
@@ -62,6 +63,14 @@ pub linear struct Park {
     /// The tabs no call has, by the name of their seat.
     priv tabs: Vec<Parked>
     priv engines: Vec<Engine>
+    /// The processes that run code, each beside its tab.
+    priv hosts: Vec<Hosted>
+    /// Tabs whose code hung, and what is said to who asks for them.
+    priv killed: Vec<(str, str)>
+    /// Where their script lies; empty before the first run.
+    priv folder: str
+    /// `browser.headless` as it was when somebody last looked.
+    priv headless: Option<bool>
 }
 
 pub linear struct Parked { name: str, tab: Tab }
@@ -71,12 +80,14 @@ pub shareable service Tabs { fn with(f: (mut Park) -> ()); }
 
 pub struct Kept { priv park: std.sync.Shared<std.sync.Mutex<Park>> }
 
-pub fn Kept.new() -> Kept { Kept { park: std.sync.Shared.new_mutex(Park { seats: [], tabs: Vec.new_linear<Parked>(), engines: Vec.new_linear<Engine>() }) } }
+pub fn Kept.new() -> Kept { Kept { park: std.sync.Shared.new_mutex(Park { seats: [], tabs: Vec.new_linear<Parked>(), engines: Vec.new_linear<Engine>(), hosts: Vec.new_linear<Hosted>(), killed: [], folder: "", headless: .None }) } }
 
-pub fn Kept.release(move k: Kept) needs { Lines, std.sys.Process, std.sys.Fs } {
+pub fn Kept.release(move k: Kept) needs { Lines, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let Kept { park } = move k
     std.sync.Shared.release_mutex_with(move park) { move p =>
-        let Park { tabs, engines, .. } = move p
+        let Park { tabs, engines, hosts, folder, .. } = move p
+        hosts.drain_with({ move h => Hosted.end(move h) })
+        if !folder.is_empty() { std.sys.Fs.remove_tree(folder) ?? () }
         tabs.drain_with({ move t => Parked.leave(move t) })
         engines.drain_with({ move e => Engine.end(move e) })
     }
@@ -84,7 +95,7 @@ pub fn Kept.release(move k: Kept) needs { Lines, std.sys.Process, std.sys.Fs } {
 
 pub fn Parked.leave(move p: Parked) needs { Lines } { let Parked { tab, .. } = move p; Tab.leave(move tab) }
 
-pub layer Tabs.Live: Tabs needs { Lines, std.sys.Process, std.sys.Fs } {
+pub layer Tabs.Live: Tabs needs { Lines, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let kept: Kept = Kept.new()
     defer Kept.release(move kept)
     fn with(f: (mut Park) -> ()) { std.sync.Shared.with_mutex(kept.park) { mut p => f(mut p) } }
@@ -174,24 +185,22 @@ pub fn call_ms(p: std.json.Value, cell_ms: Option<u64>) -> u64 needs { omp.core.
 /// What a call of the `browser` object asks for, when its arguments are right. For those a program answers itself: `act` and `expect`.
 pub fn read_call(parameters: std.json.Value) -> std.json.Value fails { Fault } { checked(with_string_app(parameters))? }
 
-/// Runs one call of the `browser` object.
-pub fn invoke(parameters: std.json.Value, here: Here) -> Done
+/// Runs one call of the `browser` object. `ask` answers the tools that the code of `tab.run` calls, by name and arguments.
+pub fn invoke(parameters: std.json.Value, here: Here, ask: (str, std.json.Value) -> Result<std.json.Value, str>) -> Done
     needs { Tabs, Lines, http.Client, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
 {
     let p = checked(with_string_app(parameters))?
     let action = omp.core.text_or(p, "action", "")
     let name = omp.core.text_or(p, "name", "main")
     let ms = call_ms(p, here.cell_ms)
+    follow_mode(omp.core.setting_flag("browser.headless", true))
     match action {
         "open" => open_tab(name, p, here, ms)?,
         "close" => close_tabs(name, p, here)?,
         "tabs" => Done { details: details(action, name, [("value", tab_list())]) },
         "targets" => list_targets(name, p, here, ms)?,
         "call" => call_tab(name, steps_of(deep_or_null(p, "chain")), here, ms)?,
-        "run" => {
-            if omp.core.text_or(p, "code", "").trim().is_empty() == omp.core.text_or(p, "fn", "").trim().is_empty() { fail fault("Action 'run' requires exactly one of 'code' or 'fn'.") }
-            fail fault("not ported yet: tab.run(); call the helpers one by one")
-        },
+        "run" => run_tab(name, p, here, ms, ask)?,
         "act" => fail fault(if omp.core.text_or(p, "intent", "").is_empty() { "tab.act() needs an intent" } else { "tab.act() needs a judge, and this program has none connected" }),
         "expect" => fail fault(if omp.core.text_or(p, "condition", "").is_empty() { "tab.expect() needs a condition" } else { "tab.expect() needs a judge, and this program has none connected" }),
         "answerChromeDialog" => fail fault(if omp.core.at(p, "dialog") is .None || omp.core.at(p, "button") is .None { "browser.answerChromeDialog() needs a popup id and a button name" } else { "not ported yet: browser.answerChromeDialog()" }),
@@ -215,23 +224,29 @@ priv fn tab_list() -> std.json.Value needs { Tabs } {
 
 // Taking a tab and giving it back
 
-/// Takes the tab of `name` out of the park; nobody else gets it meanwhile.
-priv fn take_tab(name: str, what: str) -> Parked needs { Tabs, Lines } fails { Fault } {
+priv const IN_USE: str = "another call on this tab is still running. Await each call before starting the next instead of running them together (Promise.all, asyncio.gather), or group the steps in one tab.run(...)"
+priv const WAITS_FOR_FILE: str = "tab.waitForDownload() holds the tab until a download finishes, so the step that starts the download cannot run beside it. Start the wait and that step in one run: await tab.run(\"const download = tab.waitForDownload(); await tab.click('#export'); return await download;\")"
+priv const OTHERS_USE: str = "another agent is driving it and its call is still running. Tabs are shared by name: wait for that agent to finish, or open a tab of your own under another name."
+
+/// Takes the tab of `name` out of the park; nobody else gets it meanwhile. `what` tells them why, `who` takes it.
+priv fn take_tab(name: str, what: str, who: str = "") -> Parked needs { Tabs, Lines } fails { Fault } {
     let taken = Vec.new_linear<Parked>()
     let why = "Tab ${quoted(name)} is not open (never opened, or closed since). Open it with await browser.open({ name: ${quoted(name)} }) (Python: await browser.open(name=${quoted(name)})), passing the url and app it was opened with."
     Tabs.with { mut p =>
+        for (tab, reason) in p.killed { if tab == name { why = "Tab ${quoted(name)} was killed: $reason. Reopen it." } }
         if p.seat(name) is .Some(i) {
             if p.parked(name) is .Some(n) {
                 p.seats[i].busy = what.clone()
+                p.seats[i].user = who.clone()
                 if move (try p.tabs.remove(n)) is .Ok(t) { taken.push_linear(move t) }
-            } else { why = "Tab ${quoted(name)} is busy: ${p.seats[i].busy}" }
+            } else { why = "Tab ${quoted(name)} is busy: ${if p.seats[i].busy == IN_USE && p.seats[i].user != who { OTHERS_USE } else { p.seats[i].busy }}" }
         }
     }
     match move (try taken.remove(0)) { .Ok(t) => { taken.drain_with({ move t => Parked.leave(move t) }); move t }, .Err(_) => { taken.drain_with({ move t => Parked.leave(move t) }); fail fault(why) } }
 }
 
 /// Puts a tab back and writes down where it is. A tab whose page or browser is gone is forgotten.
-priv fn put_back(move t: Parked) needs { Tabs, Lines, std.sys.Process, std.sys.Fs } {
+priv fn put_back(move t: Parked) needs { Tabs, Lines, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let (name, url, is_gone) = (t.name.clone(), t.tab.url(), t.tab.is_gone)
     if is_gone {
         Parked.leave(move t)
@@ -249,8 +264,9 @@ priv fn put_back(move t: Parked) needs { Tabs, Lines, std.sys.Process, std.sys.F
     if move back is .Some(t) { Parked.leave(move t) }
 }
 
-/// Strikes out the seat `name`, and the browsers that have no tab any more.
-priv fn end_engines(name: str, spare: Option<str>) needs { Tabs, std.sys.Process, std.sys.Fs } {
+/// Strikes out the seat `name` with its process, and the browsers that have no tab any more.
+priv fn end_engines(name: str, spare: Option<str>) needs { Tabs, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if move take_host(name) is .Some(h) { h.finish() }
     let idle = Vec.new_linear<Engine>()
     Tabs.with { mut p =>
         p.seats = p.seats.filter({ s => s.name != name })
@@ -321,7 +337,7 @@ priv fn open_tab(name: str, p: std.json.Value, here: Here, ms: u64) -> Done
     let is_new = held is .None
     if is_new {
         let browser = match kind { .Own { headless, .. } => if headless { "omp's headless Chromium" } else { "omp's Chromium (in a window)" }, .Spawned { path, .. } => "spawned $path", .Connected(url) => "connected $url" }
-        Tabs.with { mut k => if k.seat(name) is .None { k.seats.push(Seat { name: name.clone(), owner: here.owner.clone(), key: key.clone(), kind: kind.clone(), browser: browser.clone(), target: "", busy: "opening" }) } }
+        Tabs.with { mut k => k.killed = k.killed.filter({ x => x.0 != name }); if k.seat(name) is .None { k.seats.push(Seat { name: name.clone(), owner: here.owner.clone(), key: key.clone(), kind: kind.clone(), browser: browser.clone(), target: "", busy: "opening" }) } }
     }
     let t = if is_new {
         match move (try new_tab(name, kind, key, size ?? Size {}, p, here, allowed, ms)) {
@@ -339,6 +355,8 @@ priv fn open_tab(name: str, p: std.json.Value, here: Here, ms: u64) -> Done
     }
     let went = try t.tab.arrive(p, if is_new { .None } else { size }, ms - std.num.min(ms, now_ms() - began))
     let title = if went.is_ok() { t.tab.title() ?? "" } else { "" }
+    // What the page shows as it opens is no news.
+    let _ = t.tab.new_modals()
     let (url, now_size, target, notes) = (t.tab.url(), t.tab.size, t.tab.target.clone(), t.tab.notes.clone())
     put_back(move t)
     let (persist, now) = (omp.core.flag_at(p, "persist"), now_ms())
@@ -410,7 +428,9 @@ priv fn debugger_of(url: str, ms: u64) -> str needs { http.Client } fails { Faul
 priv fn new_tab(name: str, kind: Ground, key: str, size: Size, p: std.json.Value, here: Here, allowed: Vec<str>, ms: u64) -> Tab
     needs { Tabs, Lines, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
 {
-    let t = Tab.of(Lines.open(endpoint_of(kind, key, size, ms)?, ms)?, "", size)
+    let endpoint = endpoint_of(kind, key, size, ms)?
+    let t = Tab.of(Lines.open(endpoint, ms)?, "", size)
+    t.endpoint = endpoint
     t.begin_call(ms)
     t.label = "opening tab ${quoted(name)}"
     match (try t.set_up(kind, p, here, allowed)) {
@@ -425,12 +445,7 @@ pub fn Tab.set_up(mut t: Tab, kind: Ground, p: std.json.Value, here: Here, allow
 {
     let wanted = omp.core.text_or(p, "target", "")
     t.target = if kind is .Own { .. } { omp.core.text_or(t.ask("Target.createTarget", obj([("url", txt("about:blank"))]))?, "targetId", "") } else { t.adopt(wanted)? }
-    t.session = omp.core.text_or(t.ask("Target.attachToTarget", obj([("targetId", txt(t.target)), ("flatten", .Bool(true))]))?, "sessionId", "")
-    t.dialog_policy = omp.core.text_or(p, "dialogs", "")
-    t.listen(t.session.clone())?
-    let tree = omp.core.at(t.ask("Page.getFrameTree", no_fields())?, "frameTree") ?? .Null
-    t.know_frames(tree)
-    if kind is .Own { headless, .. } && headless { let size = t.size; t.resize(size)? }
+    t.attach(kind, omp.core.text_or(p, "dialogs", ""))?
     if omp.core.flag_at(p, "insecure") ?? false { let _ = t.ask("Security.setIgnoreCertificateErrors", obj([("ignore", .Bool(true))]))? }
     if omp.core.text_at(p, "user_agent") is .Some(agent) { let _ = t.ask("Emulation.setUserAgentOverride", obj([("userAgent", txt(agent))]))? }
     for s in omp.core.items_at(p, "init_scripts") {
@@ -441,6 +456,16 @@ pub fn Tab.set_up(mut t: Tab, kind: Ground, p: std.json.Value, here: Here, allow
     }
     if omp.core.text_at(p, "downloads") is .Some(dir) { t.take_downloads(std.path.join(here.cwd, dir))? }
     if !allowed.is_empty() { t.traffic.allowed = allowed.clone(); t.intercept()? }
+}
+
+/// Begins to listen to the page `target`.
+fn Tab.attach(mut t: Tab, kind: Ground, dialogs: str) needs { Lines, std.sys.Clock, omp.core.Front } fails { Fault } {
+    t.session = omp.core.text_or(t.ask("Target.attachToTarget", obj([("targetId", txt(t.target)), ("flatten", .Bool(true))]))?, "sessionId", "")
+    t.dialog_policy = dialogs.clone()
+    t.listen(t.session.clone())?
+    let tree = omp.core.at(t.ask("Page.getFrameTree", no_fields())?, "frameTree") ?? .Null
+    t.know_frames(tree)
+    if kind is .Own { headless, .. } && headless { let size = t.size; t.resize(size)? }
 }
 
 pub fn Tab.know_frames(mut t: Tab, tree: std.json.Value) {
@@ -473,21 +498,41 @@ priv fn call_tab(name: str, chain: Vec<Step>, here: Here, ms: u64) -> Done
     needs { Tabs, Lines, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, omp.core.Front } fails { Fault }
 {
     let call = parse_call(chain)?
-    let words = std.text.join(chain.map({ s => "${s.method}()" }), ".")
-    let t = take_tab(name, "tab.$words is running")?
+    let t = take_tab(name, if chain[0].method == "waitForDownload" { WAITS_FOR_FILE } else { IN_USE }, here.owner)?
     t.tab.begin_call(ms)
     let shots: Vec<Shot> = []
     let place = Place { tab: name.clone(), cwd: here.cwd.clone(), folder: screenshot_folder(here.cwd) }
-    let got: Result<Option<std.json.Value>, Fault> = try { t.tab.wake(name)?; t.tab.catch_up()?; t.tab.call(call, place, Budget.of(ms), mut shots)? }
-    let (notes, url) = (t.tab.notes.clone(), t.tab.url())
+    let got: Result<Option<std.json.Value>, Fault> = try {
+        t.tab.wake(name)?
+        t.tab.catch_up()?
+        let seen = t.tab.new_modals()
+        t.tab.modals.held.append_cloned(seen)
+        t.tab.call(call, place, Budget.of(ms), mut shots)?
+    }
+    let (notes, url) = (t.tab.modals.held.clone(), t.tab.url())
+    notes.append_cloned(t.tab.notes)
+    if !(got is .Err(Fault { kind: .Timeout, .. })) { let seen = t.tab.new_modals(); notes.append_cloned(seen); t.tab.modals.held.append_cloned(seen) }
+    if got is .Ok(_) { t.tab.modals.held = [] }
     put_back(move t)
+    let tag = touch(name)
+    let value = got?
+    Done { text: std.text.join(notes, "\n"), shots: shots.filter({ s => !s.data.is_empty() }), details: details("call", name, results(url, tag, shots, value)) }
+}
+
+/// Notes that the tab was used just now. What it runs on.
+priv fn touch(name: str) -> str needs { Tabs, std.sys.Clock } {
     let (tag, now) = ("", now_ms())
     Tabs.with { mut k => if k.seat(name) is .Some(i) { tag = k.seats[i].kind.tag(); k.seats[i].used_at = now } }
-    let value = got?
+    tag
+}
+
+/// The fields of `details` after a call or a run.
+priv fn results(url: str, tag: str, shots: Vec<Shot>, value: Option<std.json.Value>) -> Vec<(str, std.json.Value)> {
     let more: Vec<(str, std.json.Value)> = [("url", txt(url)), ("browser", txt(tag))]
-    if !shots.is_empty() { more.push(("screenshots", omp.core.list(shots.map({ s => obj([("dest", txt(s.path)), ("mimeType", txt(s.mime)), ("bytes", std.json.Value.from_u64(s.bytes)), ("width", std.json.Value.from_u64(s.width)), ("height", std.json.Value.from_u64(s.height))]) })))) }
-    if value is .Some(v) { more.push(("value", v)) }
-    Done { text: std.text.join(notes, "\n"), shots: shots.filter({ s => !s.data.is_empty() }), details: details("call", name, move more) }
+    let files = shots.filter({ s => !s.path.is_empty() })
+    if !files.is_empty() { more.push(("screenshots", omp.core.list(files.map({ s => obj([("dest", txt(s.path)), ("mimeType", txt(s.mime)), ("bytes", std.json.Value.from_u64(s.bytes)), ("width", std.json.Value.from_u64(s.width)), ("height", std.json.Value.from_u64(s.height))]) })))) }
+    if value is .Some(v) { more.push(("value", v.clone())) }
+    more
 }
 
 priv fn screenshot_folder(cwd: str) -> str needs { omp.core.Settings, std.sys.Env } {
