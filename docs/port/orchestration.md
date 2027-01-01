@@ -400,7 +400,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 
 ### Auto-graph (charts under tables)
 - [ ] TASK-303 (P1) `tui.autoGraph` is `auto|smart|always|off`, default `auto` (smart when the judge role is a native jev model, else always); charts draw only on terminals with graphics. packages/coding-agent/src/modes/settings.ts:697
-- [ ] TASK-304 (P1) A numeric Markdown table in an assistant answer gets an SVG chart in theme colors (width 720) placed under it; up to 256 analyses are cached and chart mode changes clear the cache. packages/coding-agent/src/session/transcript/table-chart.ts:2
+- [x] TASK-304 (P1) A numeric Markdown table in an assistant answer gets an SVG chart in theme colors (width 720) placed under it; up to 256 analyses are cached and chart mode changes clear the cache. packages/coding-agent/src/session/transcript/table-chart.ts:2 The graphics terminal and smart reply tests in packages/ui/charts_tests.blood check placement, reuse, mode changes and stale decisions after a tool result.
 - [ ] TASK-305 (P2) While streaming, a table is charted only once a following block shows it is complete; earlier settled segments are not re-lexed. packages/coding-agent/src/session/transcript/table-chart.ts:47
 - [ ] TASK-306 (P2) Column analysis infers types and units (numbers, percents, durations, sizes, money, ratios, ranges, slash lists, totals) and splits list cells into rows. packages/coding-agent/src/auto-graph/table-data.ts:1096
 - [ ] TASK-307 (P2) The local guess picks a chart shape, meaning (better direction, order, shading, focus) and a title from the most striking computed takeaway; tables with too few values get a stat card or nothing. packages/coding-agent/src/auto-graph/chart-plan.ts:671
