@@ -1287,7 +1287,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-1044 (P2) Revision 2026-07-28 servers are used statelessly (`server/discover`, `_meta` protocolVersion/clientInfo, `subscriptions/listen`, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` headers, ids as integers or snowflakes). docs/mcp-protocol-transports.md:99
 - [x] EXT-1045 (P2) The server's era is probed once on a throwaway connection, remembered, and handshake verdicts rechecked after 7 days. packages/coding-agent/src/mcp/host/peers.ts:1020
 - [x] EXT-1046 (P2) Protocol errors keep code/message/data; transport failures carry stage, failure, retryable flag, exit code and stderr tail. packages/coding-agent/src/mcp/errors.ts:10
-- [ ] EXT-1047 (P3) `callMCP` is a separate 60s-timeout HTTP helper used by Exa/web search. packages/coding-agent/src/mcp/json-rpc.ts:125
+- [x] EXT-1047 (P3) `callMCP` is a separate 60s-timeout HTTP helper used by Exa/web search. packages/coding-agent/src/mcp/json-rpc.ts:125
 
 ### MCP sharing and lifecycle
 

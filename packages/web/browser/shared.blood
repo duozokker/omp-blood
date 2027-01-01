@@ -1,0 +1,447 @@
+/// The Chromium that the sessions of a project share.
+///
+/// It is a unit of the daemon (see [[omp.daemon]]): whoever comes first has it started, the others find it, and each holds it by a
+/// lease. It ends shortly after the last of them let go, and its profile stays for the next start. Nobody starts one of its own
+/// instead when the daemon cannot be had: a program that does leaves browsers behind.
+namespace omp.web.browser
+
+/// What Chromium prints once it listens.
+priv const LISTENS: str = r"DevTools listening on ws://\S+"
+priv const READY_MS: u64 = 30_000
+priv const ANSWER_MS: u64 = 1_500
+/// A browser that just began listens before it answers.
+priv const FRESH_MS: u64 = 10_000
+priv const STOP_MS: u64 = 5_000
+/// How long another program may take to start it.
+priv const CLAIM_MS: u64 = 55_000
+/// Nobody else may be starting the program again whose pages are closed.
+priv const DEAD_MS: u64 = 15_000
+priv const GONE_MS: u64 = 5_000
+
+/// What a program has to know to share its browsers.
+pub struct Home {
+    pub place: omp.daemon.Place
+    pub caller: omp.daemon.Caller
+    /// omp's own environment, as `NAME=value`.
+    pub env: Vec<str>
+    /// The project of pages that no agent asked for.
+    pub cwd: str
+}
+
+pub fn Home.vars(h: Home) -> std.sys.EnvMap { std.sys.EnvMap.from_in(.Exact, h.pairs()) ?? std.sys.EnvMap.empty() }
+
+priv fn Home.pairs(h: Home) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in h.env { if (try line.split_once("=")) is .Ok(p) { out.push((p.before.clone(), p.after.clone())) } }
+    out
+}
+
+/// A shared browser that tabs of ours are on.
+pub struct Link {
+    /// [[Ground.key]].
+    pub key: str
+    pub endpoint: str
+    /// The folder where every program writes down the pages it opened.
+    pub records: str
+    priv order: omp.daemon.Order
+    priv unit: str
+    /// Another start is another browser.
+    priv generation: str
+    priv lease: str
+    /// The connection the lease belongs to.
+    priv line: u64
+    /// The pages of programs that are gone were closed.
+    priv is_swept: bool = false
+    /// A page of it did not close.
+    priv is_doubted: bool = false
+}
+
+priv struct Wanted { key: str, order: omp.daemon.Order, program: str, profile: str, records: str, until: u64 }
+
+/// Why there is no link: `has_ended` when Chromium ended by itself.
+priv struct Failed { why: str, has_ended: bool = false }
+
+priv fn no_browser(why: str) -> Fault { fault("Shared browser daemon unavailable: $why") }
+priv fn no_link(why: str) -> Fault { fault("Shared browser attach failed: $why") }
+
+priv fn unit_key(headless: bool) -> str { if headless { "omp.browser.headless" } else { "omp.browser.headed" } }
+
+/// Upstream's own name for the folder of a project, so that both find the same profile.
+priv fn project_folder(project: str) -> str needs { std.sys.Env } {
+    std.path.join(omp.core.config_root(), "run/daemons/${std.text.fmt_hex_u64(omp.util.bun_hash(std.bytes.of_str(project)), 16)}")
+}
+
+/// Finds or starts the browser of the project `cwd`.
+fn join_chromium(key: str, headless: bool, size: Size, cwd: str, ms: u64) -> Link
+    needs { Tabs, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, omp.core.Front } fails { Fault }
+{
+    let until = now_ms() + ms
+    let .Some(home) = Tabs.home() else { fail no_link("this program knows no daemon") }
+    let project = omp.daemon.project_dir(if cwd.is_empty() { home.cwd } else { cwd })
+    let (name, folder) = (unit_key(headless), project_folder(project))
+    let profile = std.path.join(folder, "$name.profile")
+    let cmd = chromium_command(size, headless, false, profile)?
+    if !std.os.windows() { cmd.args.push("--disk-cache-size=104857600") }
+    for a in ["--no-startup-window", "--remote-debugging-port=0"] { cmd.args.push(a.clone()) }
+    std.sys.Fs.make_dir_all(profile) catch { e => fail no_link("$e") }
+    let _ = Tabs.ask("", .Null) catch { f => fail no_link(f.message) }
+    let policy = omp.daemon.Policy { hold: "leases", idle_ms: 3_000, on_idle: "stop", restart: "no", survive: "detached" }
+    let order = omp.daemon.Order {
+        scope: .Project { dir: project.clone() }, key: name.clone(), label: if headless { "Shared headless Chromium" } else { "Shared Chromium" }, policy: policy.to_json(), waits: false
+        program: .Some(omp.daemon.Program {
+            application: cmd.program.clone(), args: cmd.args.clone(), env: home.pairs().filter({ p => !PLACES_OF_GIT.any({ n => n == p.0 }) }), cwd: project
+            ready: .Some(omp.daemon.Ready { log: LISTENS, timeout_ms: READY_MS }), window: !headless
+        })
+    }
+    let w = Wanted { key: key.clone(), order, program: cmd.program.clone(), profile: profile.clone(), records: std.path.join(folder, "$name.targets"), until }
+    let claimed = now_ms() + CLAIM_MS
+    loop {
+        // Only who holds the profile may prepare it: Chromium reads it as it starts, and writes it back from memory.
+        let got: Option<Result<Link, Fault>> = omp.util.with_file_lock(profile, { => .Some(try link_to(w, true)) }, omp.util.LockPatience { tries: 1 }) catch {
+            omp.util.LockBusy { .. } => .None,
+            e => fail no_link("$e"),
+        }
+        if got is .Some(r) { return r? }
+        if now_ms() >= claimed { return link_to(w, false)? }
+        w.go_on()?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// The browser of `cwd` as our tabs hold it. One that has gone meanwhile is replaced.
+fn shared_link(key: str, headless: bool, size: Size, cwd: str, ms: u64) -> Link
+    needs { Tabs, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, omp.core.Front } fails { Fault }
+{
+    let held: Option<Link> = .None
+    Tabs.with { mut p => for l in p.links { if l.key == key { held = .Some(l.clone()) } } }
+    if held is .Some(l) {
+        if is_answering(l.endpoint) { return l.clone() }
+        Tabs.with { mut p => p.links = p.links.filter({ x => x.key != key }) }
+        l.let_go()
+    }
+    let l = join_chromium(key, headless, size, cwd, ms)?
+    let is_kept = false
+    // Another tab may have been as quick.
+    Tabs.with { mut p => if !p.links.any({ x => x.key == key }) { p.links.push(l.clone()); is_kept = true } }
+    if !is_kept { l.let_go() }
+    l
+}
+
+/// Where git is told to look is the business of omp's own folder.
+priv const PLACES_OF_GIT: [str; 6] = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]
+
+priv fn Wanted.go_on(w: Wanted) needs { std.sys.Clock, omp.core.Front } fails { Fault } {
+    if omp.core.Front.stopped() { fail Fault { kind: .Stopped, message: "Operation aborted" } }
+    if now_ms() >= w.until { fail Fault { kind: .Timeout, message: "the shared browser did not start in time" } }
+}
+
+/// The unit, if the daemon knows it: by its id, or by the name it has in an order.
+priv fn card_of(unit: std.json.Value) -> Option<omp.daemon.Card> needs { Tabs } {
+    let v = (try Tabs.ask("describe", obj([("unit", unit.clone())]))).ok()?
+    omp.daemon.Card.from_json(omp.core.at(v, "unit")?)
+}
+
+priv fn name_in(o: omp.daemon.Order) -> std.json.Value { obj([("kind", txt(o.kind)), ("scope", o.scope.to_json()), ("key", txt(o.key))]) }
+
+priv fn link_to(w: Wanted, is_ours: bool) -> Link
+    needs { Tabs, http.Client, std.sys.Fs, std.sys.Clock, omp.core.Front } fails { Fault }
+{
+    let (name, was) = (w.order.key.clone(), "")
+    if card_of(name_in(w.order)) is .Some(c) && !c.state.is_over() {
+        match w.opened(false)? {
+            .Ok(link) => return link,
+            .Err(f) => was = "the running Chrome (pid ${if c.pids.is_empty() { "?" } else { "${c.pids[0]}" }}) was unusable (${f.why}), so it was stopped",
+        }
+    }
+    if !is_ours { fail no_browser("${if was.is_empty() { "" } else { "$was, and " }}another omp process held the shared browser profile while starting Chrome. `omp ps` lists the $name unit.") }
+    prepare_profile(w.profile)
+    let f = match w.opened(!was.is_empty())? { .Ok(link) => return link, .Err(f) => f.clone() }
+    if f.has_ended && profile_holder(w.profile) is .Some((program, pid)) {
+        fail no_browser("${if was.is_empty() { "" } else { "$was, and " }}its profile ${w.profile} is held by $program (pid $pid), which the omp daemon does not manage: the shared browser of an older omp version, or another process. Close it, or end the older omp sessions in this project, then retry.")
+    }
+    fail no_browser("${if was.is_empty() { "" } else { "$was; its replacement failed: " }}${f.why}. `omp ps` lists the $name unit.")
+}
+
+/// Opens the unit and waits until it answers. What answers nothing is stopped.
+priv fn Wanted.opened(w: Wanted, replace: bool) -> Result<Link, Failed> needs { Tabs, http.Client, std.sys.Clock, omp.core.Front } fails { Fault } {
+    let order = w.order.clone()
+    order.replace = replace
+    let v = match (try Tabs.ask("open", order.to_json())) { .Ok(v) => v.clone(), .Err(f) => return .Err(Failed { why: "the daemon refused to start Chrome (${w.program}): ${f.message}" }) }
+    let .Some(card) = omp.daemon.Card.from_json(omp.core.at(v, "unit") ?? .Null) else { return .Err(Failed { why: "the daemon refused to start Chrome (${w.program}): Malformed daemon answer" }) }
+    let (is_new, lease, line) = (omp.core.flag_at(v, "created") ?? false, omp.core.text_or(v, "lease", ""), Tabs.line())
+    let (began, heard): (u64, Option<u64>) = (now_ms(), .None)
+    let endpoint = ""
+    while !card.state.is_over() {
+        endpoint = endpoint_in(card.ready_match)
+        if !endpoint.is_empty() {
+            if is_answering(endpoint) { return .Ok(Link { key: w.key.clone(), endpoint, records: w.records.clone(), order: w.order.clone(), unit: card.id.clone(), generation: card.generation.clone(), lease, line }) }
+            if heard is .None { heard = .Some(now_ms()) }
+            // One that has been serving has no such excuse.
+            if !is_new || now_ms() >= (heard ?? 0) + FRESH_MS { break }
+        } else if now_ms() >= began + READY_MS { break }
+        if (try w.go_on()) is .Err(f) { let _ = try Tabs.ask("release", obj([("lease", txt(lease))])); fail f }
+        std.sys.Clock.sleep(std.time.millis(if endpoint.is_empty() { 50 } else { 200 }))
+        card = card_of(txt(card.id)) ?? card
+    }
+    let _ = try Tabs.ask("release", obj([("lease", txt(lease))]))
+    card = card_of(txt(card.id)) ?? card
+    let has_ended = card.state.is_over()
+    let why = if has_ended {
+        let code = match card.exit_code { .Some(n) => " with code $n", .None => "" }
+        "Chrome (${w.program}) exited$code${if card.exit_reason.is_empty() { "" } else { " (${card.exit_reason})" }} ${if endpoint.is_empty() { "before it was ready" } else { "after printing its DevTools endpoint" }}"
+    } else if endpoint.is_empty() { "Chrome (${w.program}) printed no DevTools endpoint within ${READY_MS / 1000}s" } else { "Chrome (${w.program}) did not answer on its DevTools endpoint${if is_new { " within ${FRESH_MS / 1000}s" } else { "" }}" }
+    let tail = last_output(card.id)
+    if !has_ended { let _ = stop_unit(card.id, card.generation) }
+    .Err(Failed { why: if tail.is_empty() { why } else { "$why; its last output: $tail" }, has_ended })
+}
+
+priv fn endpoint_in(line: str) -> str {
+    for word in line.split(" ") { if word.starts_with("ws://") { return word.trim().clone() } }
+    ""
+}
+
+/// Whether the browser behind `endpoint` still talks.
+priv fn is_answering(endpoint: str) -> bool needs { http.Client } {
+    let host = (if endpoint.starts_with("ws://") { endpoint[5..].clone() } else { endpoint.clone() }).split("/")[0].clone()
+    let c = http.ClientRequest.new(.Get, "http://$host/json/version").with_timeout(http.ClientTimeout { headers_ms: ANSWER_MS, total_ms: ANSWER_MS, idle_ms: ANSWER_MS }).with_max_response_bytes(65_536)
+    match (try http.Client.execute(c)) { .Ok(r) => r.status >= 200 && r.status < 300, .Err(_) => false }
+}
+
+priv fn last_output(unit: str) -> str needs { Tabs } {
+    let asked = obj([("unit", txt(unit)), ("lines", std.json.Value.from_u64(6)), ("head", .Bool(false)), ("follow", .Bool(false)), ("timeoutMs", std.json.Value.from_u64(1_000))])
+    let .Ok(v) = (try Tabs.ask("logs", asked)) else { return "" }
+    std.text.join(omp.core.text_or(v, "text", "").split("\n").map({ l => l.trim().clone() }).filter({ l => !l.is_empty() }), " | ")
+}
+
+/// Stops this start of the unit and no later one. `true`: it has ended.
+priv fn stop_unit(unit: str, generation: str) -> bool needs { Tabs } {
+    let .Ok(v) = (try Tabs.ask("stop", obj([("unit", txt(unit)), ("timeoutMs", std.json.Value.from_u64(STOP_MS)), ("generation", txt(generation))]))) else { return false }
+    match omp.daemon.Card.from_json(omp.core.at(v, "unit") ?? .Null) { .Some(c) => c.state.is_over(), .None => false }
+}
+
+// The profile
+
+/// Sets what a browser of ours needs, and forgets the pages that were open when it last ended.
+priv fn prepare_profile(profile: str) needs { std.sys.Fs } {
+    let path = "$profile/Default/Preferences"
+    let old = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
+    let new = with_preferences(old)
+    // Without them it starts all the same.
+    if new.encode() != old.encode() {
+        let _ = try std.sys.Fs.make_dir_all("$profile/Default")
+        let _ = try omp.util.write_file_atomically(path, new.encode())
+    }
+    let _ = try std.sys.Fs.remove_tree("$profile/Default/Sessions")
+}
+
+priv fn with_field(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value {
+    let (o, is_there) = (omp.core.Obj.new(), false)
+    if v.is_object() { omp.core.each_field(v, { k, old => if k == key { is_there = true; o.put(k, x.clone()) } else { o.put(k, old.clone()) } }) }
+    if !is_there { o.put(key, x.clone()) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn with_preferences(old: std.json.Value) -> std.json.Value {
+    let first = with_field(old, "profile", with_field(deep_or_null(old, "profile"), "password_manager_leak_detection", .Bool(false)))
+    with_field(first, "printing", with_field(deep_or_null(old, "printing"), "enabled", .Bool(false)))
+}
+
+/// The browser of this machine that has the profile open, from the link Chromium leaves in it.
+priv fn profile_holder(profile: str) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_link("$profile/SingletonLock")).ok()?
+    let at = (try text.rfind("-")).ok()?
+    if text[0..at] != (std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "").trim() { return .None }
+    let pid = (try std.num.parse_u64(text[at + 1..])).ok()?
+    let words = std.text.from_utf8_lossy((std.sys.Fs.read("/proc/$pid/cmdline") ?? []).view_of()).split("\u{0}")
+    if words.contains("--user-data-dir=$profile") { .Some((words[0].clone(), pid)) } else { .None }
+}
+
+// Which program opened which page
+
+/// Writes down that this program opened the page `target`, or that it is closed. Another one closes it when this one dies.
+fn note_page(records: str, target: str, is_open: bool) needs { Tabs, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if records.is_empty() { return }
+    Tabs.with { mut p =>
+        p.opened = p.opened.filter({ x => x.0 != records || x.1 != target })
+        if is_open { p.opened.push((records.clone(), target.clone())) }
+        p.opened_round += 1
+    }
+    keep_record(records)
+}
+
+/// Writes the file of this program until it holds what is true, also when two tabs open at once.
+priv fn keep_record(records: str) needs { Tabs, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let (path, done) = (record_path(records), false)
+    while !done {
+        let (round, targets): (u64, Vec<str>) = (0, [])
+        Tabs.with { mut p => round = p.opened_round; for x in p.opened { if x.0 == records { targets.push(x.1.clone()) } } }
+        if targets.is_empty() { std.sys.Fs.remove(path) ?? () } else {
+            let _ = try std.sys.Fs.make_dir_all(records)
+            let _ = try omp.util.write_file_atomically(path, record_of(std.sys.Process.pid().to_u64(), wall_ms(), targets))
+        }
+        Tabs.with { mut p => done = p.opened_round == round }
+    }
+}
+
+priv fn record_path(records: str) -> str needs { std.sys.Process } { std.path.join(records, "${std.sys.Process.pid()}.json") }
+
+priv fn record_of(pid: u64, at: u64, targets: Vec<str>) -> str { obj([("pid", std.json.Value.from_u64(pid)), ("updatedAt", std.json.Value.from_u64(at)), ("targets", omp.core.list(targets.map({ t => txt(t) })))]).encode() }
+
+/// Whether the process may still run. In doubt it does: its pages are then left alone.
+fn may_run(pid: u64) -> bool needs { std.sys.Process } {
+    if pid <= 1 { return true }
+    match (try std.sys.Process.kill(pid, 0)) { .Ok(_) => true, .Err(e) => e.code != std.os.ESRCH }
+}
+
+/// The records of programs that have been gone for a while: their path, program, time and pages.
+priv fn dead_records(records: str, now: u64) -> Vec<(str, u64, u64, Vec<str>)> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<(str, u64, u64, Vec<str>)> = []
+    for e in std.sys.Fs.list(records) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let path = std.path.join(records, e.name)
+        let v = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? continue
+        let .Some(pid) = omp.core.uint_at(v, "pid") else { continue }
+        let at = omp.core.uint_at(v, "updatedAt") ?? 0
+        if !deep_or_null(v, "targets").is_array() || pid == std.sys.Process.pid().to_u64() || may_run(pid) || now < at + DEAD_MS { continue }
+        out.push((path, pid, at, omp.core.items_at(v, "targets").map({ t => t.as_str() ?? "" }).filter({ t => !t.is_empty() })))
+    }
+    out
+}
+
+/// Closes the page `target` of the browser. `true`: the browser no longer has it.
+fn Tab.close_page(mut t: Tab, target: str, ms: u64) -> bool needs { Lines, std.sys.Clock, omp.core.Front } {
+    t.begin_call(ms)
+    let until = now_ms() + ms / 2
+    let closes = match (try t.ask_in("", "Target.closeTarget", obj([("targetId", txt(target))]))) { .Ok(v) => omp.core.flag_at(v, "success") ?? false, .Err(_) => false }
+    loop {
+        let .Ok(v) = (try t.ask_in("", "Target.getTargets", no_fields())) else { return false }
+        if !omp.core.items_at(v, "targetInfos").any({ i => omp.core.text_or(i, "targetId", "") == target }) { return true }
+        if !closes || now_ms() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Closes the pages that dead programs left in the browser. What does not close stays written down for the next one.
+priv fn sweep(l: Link) needs { Lines, std.sys.Fs, std.sys.Process, std.sys.Clock, omp.core.Front } {
+    let dead = dead_records(l.records, wall_ms())
+    if dead.is_empty() { return }
+    let .Ok(line) = move (try Lines.open(l.endpoint, GONE_MS)) else { return }
+    let t = Tab.of(move line, "", Size {})
+    for (path, pid, at, targets) in dead {
+        let left = targets.filter({ x => !t.close_page(x, 2 * GONE_MS) })
+        if left.is_empty() { std.sys.Fs.remove(path) ?? () } else if left.len() < targets.len() { let _ = try omp.util.write_file_atomically(path, record_of(pid, at, left)) }
+    }
+    Tab.leave(move t)
+}
+
+// Holding it
+
+/// Lets go of the browsers that no tab is on. One whose page did not close is looked at first.
+fn leave_links(spare: str) needs { Tabs } {
+    let idle: Vec<Link> = []
+    Tabs.with { mut p =>
+        idle = p.links.filter({ l => l.key != spare && !l.is_doubted && !p.seats.any({ s => s.key == l.key }) })
+        p.links = p.links.filter({ l => !idle.any({ i => i.key == l.key }) })
+    }
+    for l in idle { l.let_go() }
+}
+
+// A lease is gone with the connection it was given on.
+priv fn Link.let_go(l: Link) needs { Tabs } { if Tabs.line() == l.line { let _ = try Tabs.ask("release", obj([("lease", txt(l.lease))])) } }
+
+priv fn change_link(key: str, f: (mut Link) -> ()) needs { Tabs } { Tabs.with { mut p => for i in 0..p.links.len() { if p.links[i].key == key { f(mut p.links[i]) } } } }
+
+/// For the loop beside the session: takes a lease again when the daemon was replaced, closes what dead programs left, and stops a browser
+/// that no longer answers, so that the next open gets another.
+fn tend_links() needs { Tabs, Lines, http.Client, std.sys.Clock, std.sys.Process, std.sys.Fs, omp.core.Front } {
+    let links: Vec<Link> = []
+    Tabs.with { mut p => links = p.links.clone() }
+    for l in links {
+        if Tabs.line() != l.line { l.hold_again() }
+        if l.is_doubted {
+            change_link(l.key, { mut x => x.is_doubted = false })
+            if !is_answering(l.endpoint) && !is_answering(l.endpoint) && stop_unit(l.unit, l.generation) {
+                Tabs.with { mut p => p.opened = p.opened.filter({ x => x.0 != l.records }); p.opened_round += 1 }
+                keep_record(l.records)
+            }
+        }
+        if !l.is_swept { change_link(l.key, { mut x => x.is_swept = true }); sweep(l) }
+    }
+    if !links.is_empty() { leave_links("") }
+}
+
+priv fn Link.hold_again(l: Link) needs { Tabs } {
+    let lease = ""
+    if card_of(txt(l.unit)) is .Some(c) && !c.state.is_over() && c.generation == l.generation {
+        if (try Tabs.ask("open", l.order.to_json())) is .Ok(v) { lease = omp.core.text_or(v, "lease", "") }
+    }
+    let line = Tabs.line()
+    change_link(l.key, { mut x => x.lease = lease.clone(); x.line = line })
+}
+
+// The connection to the daemon
+
+/// One for the whole program; who uses it takes it out. `number` counts them.
+pub linear struct Wire { clients: Vec<omp.daemon.Client>, is_taken: bool, number: u64 }
+
+fn Wire.new() -> Wire { Wire { clients: Vec.new_linear<omp.daemon.Client>(), is_taken: false, number: 0 } }
+
+fn Wire.end(move w: Wire) needs { std.sys.Net } { let Wire { clients, .. } = move w; clients.drain_with({ move c => omp.daemon.Client.close(move c) }) }
+
+/// Waits for its turn.
+priv fn taken_wire(wire: std.sync.Shared<std.sync.Mutex<Wire>>) -> Vec<omp.daemon.Client> from {} needs { std.sys.Clock } {
+    let out = Vec.new_linear<omp.daemon.Client>()
+    loop {
+        let is_mine = std.sync.Shared.with_mutex(wire) { mut w =>
+            if w.is_taken { return false }
+            w.is_taken = true
+            if move (try w.clients.remove(0)) is .Ok(c) { out.push_linear(move c) }
+            true
+        }
+        if is_mine { return move out }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn give_back(wire: std.sync.Shared<std.sync.Mutex<Wire>>, move clients: Vec<omp.daemon.Client>, fresh: u64) needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(wire) { mut w =>
+        w.is_taken = false
+        w.number += fresh
+        if move (try clients.remove(0)) is .Ok(c) { w.clients.push_linear(move c) }
+    }
+    clients.drain_with({ move c => omp.daemon.Client.close(move c) })
+}
+
+/// Asks the daemon. A connection that broke meanwhile is made anew, once. With an empty `op` it is only reached.
+fn ask_daemon(home: Home, wire: std.sync.Shared<std.sync.Mutex<Wire>>, op: str, fields: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Fault }
+{
+    let clients = taken_wire(wire)
+    let (fresh, tries): (u64, u64) = (0, 0)
+    let got: Result<std.json.Value, Fault> = loop {
+        if clients.len_linear() == 0 {
+            match move (provide { std.sys.Unix.Live, std.sys.Env.Fixed(home.vars()) } { try omp.daemon.Client.reach(home.place, home.caller) }) {
+                .Ok(c) => { clients.push_linear(move c); fresh += 1 },
+                .Err(e) => break .Err(fault(e.message)),
+            }
+        }
+        if op.is_empty() { break .Ok(.Null) }
+        tries += 1
+        match (try clients[0].ask(op, { mut o => omp.core.each_field(fields, { k, v => o.put(k, v.clone()) }) })) {
+            .Ok(v) => break .Ok(v.clone()),
+            .Err(e) => if e.message != "Daemon connection closed" || tries == 2 { break .Err(fault(e.message)) },
+        }
+        if move (try clients.remove(0)) is .Ok(c) { omp.daemon.Client.close(move c) }
+    }
+    give_back(wire, move clients, fresh)
+    got?
+}
+
+/// The number of the connection, 0 when it is broken or there is none.
+fn live_line(wire: std.sync.Shared<std.sync.Mutex<Wire>>) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let clients = taken_wire(wire)
+    let is_up = clients.len_linear() > 0 && clients[0].take_events() is .Some(_)
+    if !is_up { if move (try clients.remove(0)) is .Ok(c) { omp.daemon.Client.close(move c) } }
+    give_back(wire, move clients, 0)
+    if is_up { std.sync.Shared.with_mutex(wire) { mut w => w.number } } else { 0 }
+}
