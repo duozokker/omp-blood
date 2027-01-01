@@ -118,3 +118,14 @@ Upstream draws a remembered composer (`cache/composer.db`) to bridge the 3.3 to 
 When a module given with `--trusted-extension` is missing or fails to load, upstream ends with exit code 1 and the runtime's own dump of the error:
 source lines, a stack and the version of the runtime. omp-blood ends with the same exit code and says the same reason in one line. The dump describes
 upstream's own bundle and helps nobody who wrote the extension.
+
+## `gc.compressAfterDays` has nothing to count for
+
+Upstream compresses old sessions only where the file system does it by itself, on APFS and NTFS. Everywhere else `gc --compress` says
+"unsupported on this filesystem (APFS or NTFS only)" and never reads the setting. The port runs on Linux and says the same. `gc.autoCompress` writes that line
+once a day to `gc-auto-compress.log`, as upstream does there.
+
+## No digest of processor samples
+
+`dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of `perf.db` every 12 hours. Upstream's daemon fills that database with the sampler of its
+JavaScript runtime. The port has no sampler and only shows a database that is there, so it has nothing of its own to send and never uses the address or the token.
