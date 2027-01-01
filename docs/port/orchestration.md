@@ -420,8 +420,8 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 ### Judgment (judge role)
 - [ ] TASK-318 (P1) Model role `judge` accepts judge, tiny and chat models and is walked as a fallback chain; with no candidate it throws `judgment: no judge model available`, or `every judge candidate failed: <last>`. packages/coding-agent/src/judgment/index.ts:777
 - [ ] TASK-319 (P2) Question types: noul (yes/no probability), choice, score, box; answered natively by a jev judge backend, otherwise emulated by a chat/local model (16 answer tokens, 1024 with reasoning). packages/coding-agent/src/judgment/index.ts:162
-- [ ] TASK-320 (P2) `judgment.attemptTimeoutMs` (default 3000, positive integer) is the budget per native candidate including retries. packages/coding-agent/src/config/model-settings.ts:214
-- [ ] TASK-321 (P2) A candidate rejecting with 401/402/403/451 is skipped for the process; 404 or "model not served" 400 for 5 min; a timeout for 30 s per session; skipped reasons appear in the error. packages/coding-agent/src/judgment/index.ts:169
+- [x] TASK-320 (P2) `judgment.attemptTimeoutMs` (default 3000, positive integer) is the budget per native candidate including retries. packages/coding-agent/src/config/model-settings.ts:214
+- [x] TASK-321 (P2) A candidate rejecting with 401/402/403/451 is skipped for the process; 404 or "model not served" 400 for 5 min; a timeout for 30 s per session; skipped reasons appear in the error. packages/coding-agent/src/judgment/index.ts:169
 - [ ] TASK-322 (P2) Image inputs require non-empty base64 and an image MIME type and only image-capable candidates are used; box questions need a candidate that answers boxes. packages/coding-agent/src/judgment/index.ts:633
 - [ ] TASK-323 (P2) Answers are cached in SQLite `~/.omp/cache/judgment-cache.db` (env `OMP_JUDGMENT_CACHE_DB`) keyed by sha256 of the canonical state (stored zstd), model and question; busy database never blocks. packages/coding-agent/src/judgment/cache.ts:58
 - [x] TASK-324 (P2) Judge usage and compact answers are journaled into the session's model-usage ledger with the leaf id. packages/coding-agent/src/judgment/index.ts:149
