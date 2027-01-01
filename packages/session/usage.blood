@@ -1,0 +1,251 @@
+/// The parts of `agent.db` that are not credentials: model order, command and hint use, model speed, a cache with expiry
+/// and notices shown once. The file is shared with the original (schema version 8).
+namespace omp.session
+
+const USAGE_SCHEMA: str = "
+CREATE TABLE IF NOT EXISTS cache (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);
+CREATE TABLE IF NOT EXISTS model_usage (
+	model_key TEXT PRIMARY KEY,
+	last_used_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+CREATE TABLE IF NOT EXISTS model_perf (
+	model_key TEXT PRIMARY KEY,
+	samples REAL NOT NULL DEFAULT 0,
+	output_tokens REAL NOT NULL DEFAULT 0,
+	gen_ms REAL NOT NULL DEFAULT 0,
+	ttft_samples REAL NOT NULL DEFAULT 0,
+	ttft_ms REAL NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+CREATE TABLE IF NOT EXISTS command_usage (
+	name TEXT PRIMARY KEY,
+	count INTEGER NOT NULL DEFAULT 0,
+	last_used_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+CREATE TABLE IF NOT EXISTS hint_usage (
+	name TEXT PRIMARY KEY,
+	count INTEGER NOT NULL DEFAULT 0,
+	last_used_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notice_claims (
+	key TEXT PRIMARY KEY,
+	expires_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
+"
+
+const SETTINGS_TABLE: str = "
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+"
+
+pub fn agent_file(agent: str) -> str { std.path.join(agent, "agent.db") }
+
+/// The file beside an `agent.db` that the original has written: its triggers are beyond `bsqlite`, which then only reads
+/// it. `omp.auth` keeps the logins in the same file.
+pub fn own_agent_file(agent: str) -> str { std.path.join(agent, "agent-blood.db") }
+
+/// Runs `job` on `agent.db`, or on the file beside it, which is created or brought up to date first. Only the owner can
+/// read a new file.
+pub fn with_agent_db<T>(agent: str, job: |mut bsqlite.Database| -> T from { job } fails E) -> T
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    if !(std.sys.Fs.exists(agent) ?? false) { let _ = try std.sys.Fs.create_dir_mode(agent, 0o700) }
+    let db = open_usage(agent)?
+    defer bsqlite.Database.close(move db)
+    job(mut db)?
+}
+
+priv fn open_usage(agent: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    match move (try open_usage_file(agent_file(agent))) {
+        .Ok(db) => move db,
+        .Err(e) => {
+            if !(e is .Corrupt) && !(e is .Unsupported) { fail e }
+            let theirs = bsqlite.Database.open(agent_file(agent))?
+            defer bsqlite.Database.close(move theirs)
+            let db = open_usage_file(own_agent_file(agent))?
+            errdefer bsqlite.Database.close(move db)
+            adopt_usage(mut db, mut theirs)?
+            move db
+        },
+    }
+}
+
+priv fn open_usage_file(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    // A new file is made private before anything is in it.
+    if (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
+    let db = open_db(path, "schema_version", USAGE_SCHEMA)?
+    errdefer bsqlite.Database.close(move db)
+    renew_usage(mut db)?
+    move db
+}
+
+/// Copies what the original has counted so far, once.
+priv fn adopt_usage(mut db: bsqlite.Database, mut theirs: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !db.query("SELECT 1 FROM meta WHERE key = 'port_adopted'")?.rows.is_empty() { return }
+    in_write(mut db, { mut d =>
+        for table in ["model_usage", "model_perf", "command_usage", "hint_usage", "notice_claims", "cache", "settings", "meta"] {
+            let columns: Vec<str> = []
+            for r in theirs.query("PRAGMA table_info($table)")?.rows { if has_column(mut d, table, text_col(r, 1))? { columns.push(text_col(r, 1)) } }
+            if columns.is_empty() { continue }
+            let list = std.text.join(columns, ", ")
+            for r in theirs.query("SELECT $list FROM $table")?.rows {
+                let _ = d.exec_params("INSERT OR IGNORE INTO $table ($list) VALUES (${marks(columns.len())})", r.vals.view_of())?
+            }
+        }
+        let _ = d.exec("INSERT INTO meta (key, value) VALUES ('port_adopted', 'complete')")?
+    })?
+}
+
+priv fn renew_usage(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1")?.rows
+    let version = if rows.is_empty() { 0 } else { int_col(rows[0], 0) }
+    if version >= 8 { return }
+    in_write(mut db, { mut d =>
+        renew_settings(mut d)?
+        if version < 6 { let _ = d.exec("DELETE FROM model_perf; DELETE FROM meta WHERE key = 'model_perf_backfill_v2'")? }
+        for table in ["command_usage", "hint_usage"] {
+            let missing = false
+            for (column, kind) in [("frecency", "REAL"), ("frecency_at", "INTEGER"), ("frecency_count", "INTEGER")] {
+                if has_column(mut d, table, column)? { continue }
+                missing = true
+                let _ = d.exec("ALTER TABLE $table ADD COLUMN $column $kind NOT NULL DEFAULT 0")?
+            }
+            if missing { let _ = d.exec("UPDATE $table SET frecency = count, frecency_at = last_used_at, frecency_count = count")? }
+        }
+        let _ = d.exec("INSERT OR REPLACE INTO schema_version(version) VALUES (8)")?
+    })?
+}
+
+/// The first versions kept all settings as one JSON text.
+priv fn renew_settings(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !has_table(mut db, "settings")? || has_column(mut db, "settings", "key")? {
+        let _ = db.exec(SETTINGS_TABLE)?
+        return
+    }
+    let rows = db.query("SELECT data FROM settings WHERE id = 1")?.rows
+    let _ = db.exec("DROP TABLE settings; $SETTINGS_TABLE")?
+    if rows.is_empty() { return }
+    let old = std.json.Value.parse(text_col(rows[0], 0)) ?? .Null
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let args: Vec<bsqlite.OwnedVal> = [text_val(keys[i]), text_val(values[i].encode())]
+            let _ = db.exec_params("INSERT INTO settings (key, value) VALUES (?, ?)", args.view_of())?
+        }
+    }
+}
+
+/// Settings that old versions kept in the database, each value as JSON; the config takes them over.
+pub fn old_settings(agent: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_agent_db(agent, { mut db => db.query("SELECT key, value FROM settings")?.rows.map({ r => (text_col(r, 0), text_col(r, 1)) }) })?
+}
+
+pub fn clear_old_settings(agent: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_agent_db(agent, { mut db => let _ = db.exec("DELETE FROM settings")? })?
+}
+
+/// Notes a use of `provider/model`.
+pub fn use_model(agent: str, model: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_agent_db(agent, { mut db =>
+        let args: Vec<bsqlite.OwnedVal> = [text_val(model)]
+        let _ = db.exec_params("INSERT INTO model_usage (model_key, last_used_at) VALUES (?, CAST(strftime('%s','now') AS INTEGER))
+ON CONFLICT(model_key) DO UPDATE SET last_used_at = excluded.last_used_at", args.view_of())?
+    })?
+}
+
+/// Models, the last used first.
+pub fn used_models(agent: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_agent_db(agent, { mut db =>
+        db.query("SELECT model_key FROM model_usage WHERE model_key IS NOT NULL ORDER BY last_used_at DESC")?.rows.map({ r => text_col(r, 0) })
+    })?
+}
+
+/// What is counted by name: slash commands for the completion, hints until the user knows them.
+@derive(Copy, Eq)
+pub enum Counted { Command, Hint }
+
+priv fn Counted.table(c: Counted) -> str { if c == .Command { "command_usage" } else { "hint_usage" } }
+
+pub struct Uses {
+    pub name: str
+    pub count: i64
+    /// The uses, each worth half as much for every week of age.
+    pub score: f64
+}
+
+/// `score` a while later. A clock set back takes nothing away.
+pub fn faded(score: f64, from_s: i64, to_s: i64) -> f64 {
+    if to_s <= from_s { score } else { score * std.f64.exp2((from_s - to_s).to_f64() / 604800.0) }
+}
+
+priv fn uses_of(r: bsqlite.OutRow, now: i64) -> Uses {
+    let count = int_col(r, 1)
+    let uncounted = count - int_col(r, 5)
+    let old = if uncounted > 0 { faded(uncounted.to_f64(), int_col(r, 2), now) } else { 0.0 }
+    Uses { name: text_col(r, 0), count, score: faded(real_col(r, 3), int_col(r, 4), now) + old }
+}
+
+const USES: str = "SELECT name, count, last_used_at, frecency, frecency_at, frecency_count FROM"
+
+pub fn count_use(agent: str, what: Counted, name: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = now_ms() / 1000
+    let table = what.table()
+    with_agent_db(agent, { mut db =>
+        in_write(mut db, { mut d =>
+            let key: Vec<bsqlite.OwnedVal> = [text_val(name)]
+            let rows = d.query_params("$USES $table WHERE name = ?", key.view_of())?.rows
+            let score = if rows.is_empty() { 1.0 } else { uses_of(rows[0], now).score + 1.0 }
+            let args: Vec<bsqlite.OwnedVal> = [text_val(name), .Int(now), .Real(score), .Int(now)]
+            let _ = d.exec_params("INSERT INTO $table (name, count, last_used_at, frecency, frecency_at, frecency_count) VALUES (?, 1, ?, ?, ?, 1)
+ON CONFLICT(name) DO UPDATE SET count = $table.count + 1, last_used_at = excluded.last_used_at, frecency = excluded.frecency,
+frecency_at = excluded.frecency_at, frecency_count = $table.count + 1", args.view_of())?
+        })?
+    })?
+}
+
+pub fn uses(agent: str, what: Counted) -> Vec<Uses> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = now_ms() / 1000
+    with_agent_db(agent, { mut db => db.query("$USES ${what.table()}")?.rows.map({ r => uses_of(r, now) }) })?
+}
+
+/// The cached text, or nothing when there is none or it has expired.
+pub fn cached(agent: str, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = with_agent_db(agent, { mut db =>
+        let args: Vec<bsqlite.OwnedVal> = [text_val(key)]
+        db.query_params("SELECT value FROM cache WHERE key = ? AND expires_at > CAST(strftime('%s','now') AS INTEGER)", args.view_of())?.rows
+    })?
+    if rows.is_empty() { .None } else { some_text(rows[0], 0) }
+}
+
+/// Keeps a text until `until`, in Unix seconds.
+pub fn cache(agent: str, key: str, value: str, until: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_agent_db(agent, { mut db =>
+        let args: Vec<bsqlite.OwnedVal> = [text_val(key), text_val(value), .Int(until)]
+        let _ = db.exec_params("INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at", args.view_of())?
+    })?
+}
+
+/// Whether this call is the first to claim the notice; it is free again after `until_ms`. Holds across processes.
+pub fn claim_notice(agent: str, key: str, until_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = now_ms()
+    with_agent_db(agent, { mut db =>
+        in_write(mut db, { mut d =>
+            let old: Vec<bsqlite.OwnedVal> = [.Int(now)]
+            let _ = d.exec_params("DELETE FROM notice_claims WHERE expires_at_ms <= ?", old.view_of())?
+            let args: Vec<bsqlite.OwnedVal> = [text_val(key), .Int(until_ms)]
+            d.exec_params("INSERT OR IGNORE INTO notice_claims (key, expires_at_ms) VALUES (?, ?)", args.view_of())? > 0
+        })?
+    })?
+}
