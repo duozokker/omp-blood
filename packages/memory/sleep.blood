@@ -1,0 +1,158 @@
+/// Puts memories older than half a day together: the rows of one source become one episode that stays, while working memory forgets
+/// after a day. Old episodes shrink after a month and again after half a year.
+namespace omp.memory
+
+priv const DAY: i64 = 86_400_000
+/// Characters of one episode.
+priv const EPISODE: u64 = 100000
+priv const CUT: str = "\n[... sleep_consolidation episode truncated by maxEpisodeChars ...]"
+
+priv struct Old { id: str, content: str, kind: str, scope: str, until: str, veracity: str }
+
+/// Consolidates the bank's own rows, or with `everyone` those of every session in the file. Answers how many rows were put together.
+pub fn consolidate(bank: Bank, everyone: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if !exists(bank) { return 0 }
+    let now = omp.session.now_iso()
+    with_bank(bank, { mut db =>
+        let sessions: Vec<str> = [bank.name.clone()]
+        if everyone {
+            sessions = []
+            for r in rows(mut db, "SELECT COALESCE(session_id, 'default') FROM working_memory WHERE timestamp < ? AND consolidated_at IS NULL GROUP BY 1 ORDER BY MIN(timestamp)", [text(before(now, DAY / 2))])? { sessions.push(omp.session.text_col(r, 0)) }
+        }
+        let count: u64 = 0
+        for s in sessions { count += omp.session.in_write(mut db, { mut d => sleep_one(mut d, s, now)? })? }
+        count
+    })?
+}
+
+/// The app calls this once at the start, before the system prompt is built and anything is stored: old rows of every bank are put
+/// together, which the first write would drop, or the Hindsight server's mental models are read. Answers warnings for the person.
+pub fn on_start(ctx: omp.core.ToolContext) -> Vec<str> needs { omp.core.Settings, omp.core.Session, Desk, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if ctx.depth > 0 { return [] }
+    if hindsight_ready() { return hindsight_start(ctx) }
+    if backend() != "mnemopi" { return [] }
+    for bank in scope_of(ctx.cwd).all() { let _ = (try consolidate(bank, false)).ok() }
+    []
+}
+
+priv fn before(now: str, ms: i64) -> str { omp.session.iso(std.time.Timestamp { ns: (omp.session.millis_of(now) - ms) * 1000000 }) }
+
+priv fn sleep_one(mut db: bsqlite.Database, bank: str, now: str) -> u64 needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let found = rows(mut db, "SELECT id, COALESCE(embed_text, content), memory_type, scope, valid_until, veracity, COALESCE(source, 'unknown') FROM working_memory WHERE COALESCE(session_id, 'default') = ? AND timestamp < ? AND consolidated_at IS NULL AND id IS NOT NULL ORDER BY timestamp LIMIT 5000", [text(bank), text(before(now, DAY / 2))])?
+    if found.is_empty() { return 0 }
+    let sources: Vec<str> = []
+    for r in found { push_new(mut sources, omp.session.text_col(r, 6)) }
+    let (episodes, short) = (0u64, 0u64)
+    for source in sources {
+        let items: Vec<Old> = []
+        for r in found {
+            if omp.session.text_col(r, 6) != source { continue }
+            let id = omp.session.text_col(r, 0)
+            run(mut db, "UPDATE working_memory SET consolidated_at = ? WHERE id = ?", [text(now), text(id)])?
+            items.push(Old { id, content: omp.session.text_col(r, 1), kind: omp.session.text_col(r, 2), scope: omp.session.text_col(r, 3), until: omp.session.text_col(r, 4), veracity: omp.session.text_col(r, 5) })
+        }
+        let from: u64 = 0
+        while from < items.len() {
+            let to = from
+            let size: u64 = 0
+            while to < items.len() {
+                let more = omp.util.utf16_len(items[to].content) + (if to == from { 0 } else { 3 })
+                if to > from && size + more + omp.util.utf16_len(source) + 3 > EPISODE { break }
+                size += more
+                to += 1
+            }
+            short += add_episode(mut db, bank, source, items, from, to, size, now)?
+            episodes += 1
+            from = to
+        }
+    }
+    let way = if short == 0 { "verbatim" } else if short == found.len() { "aaak" } else { "mixed" }
+    run(mut db, "INSERT INTO consolidation_log (session_id, items_consolidated, summary_preview, created_at) VALUES (?, ?, ?, ?)", [text(bank), .Int(found.len().to_i64()), text("$episodes summaries ($way) from ${found.len()} items"), text(now)])?
+    shrink(mut db, now)?
+    found.len()
+}
+
+/// One episode out of `items[from..to]`. Answers how many of them were written in shorthand.
+priv fn add_episode(mut db: bsqlite.Database, bank: str, source: str, items: Vec<Old>, from: u64, to: u64, size: u64, now: str) -> u64 needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let (parts, ids, truths) = (Vec<str>.new(), Vec<str>.new(), Vec<str>.new())
+    let (scope, until) = ("session", "")
+    let short: u64 = 0
+    for i in from..to {
+        let o = items[i]
+        // Shorthand rewrites punctuation, so only single facts get it.
+        let fact = o.kind == "fact" && !finds(r"[\r\n\x{2028}\x{2029}]", o.content)
+        if fact { short += 1 }
+        parts.push(if fact { shorthand(o.content) } else { o.content.clone() })
+        ids.push(o.id.clone())
+        truths.push(known_veracity(o.veracity))
+        if o.scope == "global" { scope = "global" }
+        if !o.until.is_empty() && (until.is_empty() || o.until < until) { until = o.until.clone() }
+    }
+    let whole = "[$source] ${std.text.join(parts, " | ")}"
+    let meta = omp.core.Obj.new()
+    meta.uint("original_count", to - from)
+    meta.text("source", source)
+    meta.flag("llm_used", false)
+    if omp.util.utf16_len(whole) > EPISODE {
+        whole = "${omp.util.utf16_prefix(whole, EPISODE - CUT.len())}$CUT"
+        meta.flag("truncated", true)
+        meta.uint("original_chars", size)
+        meta.uint("max_chars", EPISODE)
+    }
+    let id = new_memory_id(whole, now)
+    run(mut db, "INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance, metadata_json, summary_of, valid_until, scope, author_id, author_type, channel_id, memory_type, veracity, created_at) VALUES (?, ?, 'sleep_consolidation', ?, ?, 0.6, ?, ?, ?, ?, 'coding-agent', 'agent', ?, 'unknown', ?, ?)",
+        [text(id), text(whole), text(now), text(bank), text(omp.core.Obj.encode(move meta)), text(std.text.join(ids, ",")), if until.is_empty() { .Null } else { text(until) }, text(scope), text(bank), text(commonest(truths)), text(now)])?
+    store_patterns(mut db, bank, id, whole, now)?
+    short
+}
+
+/// The veracity most of them have, the weaker one of two equals. `unknown` only counts when there is nothing else.
+priv fn commonest(truths: Vec<str>) -> str {
+    let (best, most) = ("unknown", 0u64)
+    for t in truths {
+        if t == "unknown" { continue }
+        let n = truths.filter({ x => x == t }).len()
+        if n > most || (n == most && truth_weight(t) < truth_weight(best)) { best = t.clone(); most = n }
+    }
+    best
+}
+
+priv fn truth_weight(t: str) -> f64 { match t { "true" | "stated" => 1.0, "unknown" => 0.8, "inferred" => 0.7, "imported" => 0.6, "tool" => 0.5, _ => 0.0 } }
+
+priv fn shrink(mut db: bsqlite.Database, now: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for (tier, days, limit) in [(1i64, 30i64, 100u64), (2, 180, 50)] {
+        for r in rows(mut db, "SELECT id, content FROM episodic_memory WHERE tier = ? AND created_at < ? ORDER BY created_at LIMIT $limit", [.Int(tier), text(before(now, days * DAY))])? {
+            let (id, old) = (omp.session.text_col(r, 0), omp.session.text_col(r, 1))
+            let content = if tier == 1 { prefix(old, 800) } else { key_sentences(old, 300) }
+            run(mut db, "UPDATE episodic_memory SET content = ?, tier = ?, degraded_at = ? WHERE id = ?", [text(content), .Int(tier + 1), text(now), text(id)])?
+            if content == old { continue }
+            run(mut db, "DELETE FROM memory_embeddings WHERE memory_id = ?", [text(id)])?
+            run(mut db, "UPDATE episodic_memory SET binary_vector = NULL WHERE id = ?", [text(id)])?
+        }
+    }
+}
+
+/// The sentences with the most names and weighty words, in their order.
+priv fn key_sentences(content: str, max: u64) -> str {
+    if omp.util.utf16_len(content) <= max { return content.clone() }
+    let all: Vec<(u64, u64, str)> = []
+    for s in swap(content, r"(?<=[.!?])\s+", "\n\n\n").split("\n\n\n") {
+        if s.trim().is_empty() { continue }
+        let score = every(r"\b[A-Z][a-zA-Z0-9_-]+\b", s).len() * 2 + every(r"(?i)\b(prefer|always|never|deadline|release|version|decided|important|must|should)\b", s).len()
+        all.push((score, all.len(), s.trim().clone()))
+    }
+    if all.is_empty() { return prefix(content, max) }
+    all.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let chosen: Vec<(u64, str)> = []
+    let used: u64 = 0
+    for (_, place, s) in all {
+        let size = omp.util.utf16_len(s) + 1
+        if used + size > max && !chosen.is_empty() { continue }
+        chosen.push((place, s.clone()))
+        used += size
+        if used >= max { break }
+    }
+    chosen.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.text.join(chosen.map({ c => c.1.clone() }), " ")
+    if omp.util.utf16_len(out) <= max { out } else { "${omp.util.utf16_prefix(out, max - 6).trim()} [...]" }
+}
