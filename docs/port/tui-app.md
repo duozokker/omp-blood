@@ -174,7 +174,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-111 (P2) `/model @…` completes configured role aliases, roles of the cycle order first, and keeps a typed `:suffix`. packages/coding-agent/src/slash-commands/builtin-completions.ts:278
 - [ ] APP-112 (P2) `/move` completes directories only (symlinks to directories included, `.git` left out, sorted); `..`, `~` and `foo/.` first complete the slash; the typed prefix style (`~/`, `./`, absolute, relative) is kept. packages/coding-agent/src/slash-commands/builtin-completions.ts:309, packages/coding-agent/src/slash-commands/builtin-completions.ts:381
 - [ ] APP-113 (P2) `/mcp <verb> ` completes server names; which disabled servers appear depends on the verb; `/mcp remove` offers only names from config files and adds `--scope user` for user-only names. packages/coding-agent/src/slash-commands/builtin-completions.ts:153, packages/coding-agent/src/slash-commands/builtin-completions.ts:203
-- [ ] APP-114 (P2) `/compact` offers the `spotlight` mode only when Spotlight serves the account; `/reload` options carry `(changes held to fold)` or `(nothing held to fold)`. packages/coding-agent/src/slash-commands/builtin-completions.ts:111, packages/coding-agent/src/slash-commands/builtin-completions.ts:135
+- [x] APP-114 (P2) `/compact` offers the `spotlight` mode only when Spotlight serves the account; `/reload` options carry `(changes held to fold)` or `(nothing held to fold)`. packages/coding-agent/src/slash-commands/builtin-completions.ts:111, packages/coding-agent/src/slash-commands/builtin-completions.ts:135
 - [x] APP-115 (P2) `/local` completes session files as encoded `local://` addresses with control characters removed from the label. packages/coding-agent/src/slash-commands/builtin-completions.ts:351
 - [ ] APP-116 (P2) The command list given to other hosts holds builtins with a text handler first, then skills, extension commands, custom and MCP prompt commands, then file commands; the first owner of a name wins and builtin aliases stay reserved. packages/coding-agent/src/slash-commands/available-commands.ts:40
 
@@ -413,7 +413,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Approvals asked by the app
 
-- [ ] APP-311 (P1) A `cfg://` write by the agent asks with old and new value: Allow once (default), Always for this session, Deny; dismissal and an aborted turn deny. packages/coding-agent/src/modes/interactive-mode.ts:696, packages/coding-agent/src/modes/interactive-mode.ts:6751
+- [ ] APP-311 (P1) A `cfg://` write by the agent asks with old and new value: Allow once (default), Always for this session, Deny; dismissal and an aborted turn deny. packages/coding-agent/src/modes/interactive-mode.ts:696, packages/coding-agent/src/modes/interactive-mode.ts:6751 Open: what FILE-509 names.
 - [ ] APP-312 (P2) The first tool complaint by the agent asks for consent and shows tool, report, model and version (preview 8 lines, 600 characters); Yes also covers later reports. packages/coding-agent/src/modes/interactive-mode.ts:699, packages/coding-agent/src/modes/interactive-mode.ts:6726
 
 ### Reports and session actions
@@ -492,7 +492,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-375 (P2) Numeric tables with at least 3 rows get a chart below them, depending on `tui.autoGraph`. packages/coding-agent/src/ui/transcript/figures/table-chart.tsx:19, packages/coding-agent/src/modes/interactive-mode.ts:3870
 - [ ] APP-376 (P2) Image and page embeds in a reply are loaded and drawn; failures read `couldn't load: <reason>`. packages/coding-agent/src/ui/transcript/figures/embed.tsx:101
 - [ ] APP-377 (P2) Raw program output from pseudo terminals is replayed and kept to safe colours and attributes, at most 4096 rows. packages/coding-agent/src/ui/transcript/pty-replay.ts:13, packages/coding-agent/src/ui/transcript/pty-replay.ts:50
-- [ ] APP-378 (P2) A shaped tool result carries one line below it (`spotlight: saved <n> toks`, held out or kept whole with the reason) that opens the comparison sheet. packages/coding-agent/src/ui/transcript/figures/spotlight.tsx:2, packages/coding-agent/src/ui/transcript/figures/spotlight.tsx:97
+- [ ] APP-378 (P2) A shaped tool result carries one line below it (`spotlight: saved <n> toks`, held out or kept whole with the reason) that opens the comparison sheet. packages/coding-agent/src/ui/transcript/figures/spotlight.tsx:2, packages/coding-agent/src/ui/transcript/figures/spotlight.tsx:97 Open: native UI only; the port has no native front end.
 - [ ] APP-379 (P3) The QR encoder supports byte mode in all four correction levels with a quiet zone of 4 modules. packages/coding-agent/src/ui/transcript/figures/qr.ts:1
 
 ### Tool cards: common behaviour
@@ -655,7 +655,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [x] APP-499 (P2) The move dialog completes folders (8 at most) with Tab and confirms with Enter. packages/coding-agent/src/ui/overlays/panels/move-overlay.tsx:19
 - [x] APP-500 (P2) The `/cleanse` view shows checkers, repair lanes with their files and tokens and ends with Clean, Diagnostics remain, No runnable checker, Cancelled or Error. packages/coding-agent/src/ui/overlays/panels/cleanse-panel.tsx:2, packages/coding-agent/src/ui/overlays/panels/cleanse-panel.tsx:81
 - [ ] APP-501 (P2) The `/omfg` view streams the drafted rule and ends saved, not saved, cancelled or with `Could not create rule.` packages/coding-agent/src/ui/overlays/panels/omfg-panel.tsx:2
-- [ ] APP-502 (P2) The result comparison sheet shows original and shaped text line by line with the reason, score and budget of each cut. packages/coding-agent/src/ui/overlays/panels/spotlight-sheet.tsx:2
+- [ ] APP-502 (P2) The result comparison sheet shows original and shaped text line by line with the reason, score and budget of each cut. packages/coding-agent/src/ui/overlays/panels/spotlight-sheet.tsx:2 Open: native UI only; the port has no native front end.
 - [ ] APP-503 (P3) An early weekly reset or a new saved reset is celebrated with a card and fireworks. packages/coding-agent/src/ui/overlays/panels/codex-reset-fireworks.tsx:2
 - [x] APP-504 (P3) The performance report shows busy time per thread, heaviest functions and stalls of 50 ms and more. packages/coding-agent/src/ui/overlays/panels/perf-report.tsx:2, packages/coding-agent/src/ui/overlays/panels/perf-report.tsx:252
 
@@ -886,14 +886,14 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Spotlight experiment
 
-- [ ] APP-667 (P3) `spotlight.experiment.enabled` (default off) shortens tool results to the lines ranked as relevant and shows every cut with the line range to read. packages/coding-agent/src/spotlight/settings.ts:14, packages/coding-agent/src/spotlight/shape/shape.ts:430
-- [ ] APP-668 (P3) Results over 3900 characters are cut to about 3000 (searches over 2600 to 2000); a cut that saves under 100 tokens (reads 250) is dropped. packages/coding-agent/src/spotlight/shape/shape.ts:115, packages/coding-agent/src/spotlight/shape/shape.ts:148
-- [ ] APP-669 (P3) Long source files show as an outline with folded bodies, long documents as headings with the best sections, test runs as failures plus summary, data dumps in a compact lossless form. packages/coding-agent/src/spotlight/shape/outline.ts:1, packages/coding-agent/src/spotlight/shape/docs.ts:1, packages/coding-agent/src/spotlight/shape/test-runs.ts:1, packages/coding-agent/src/spotlight/shape/compact.ts:1
-- [ ] APP-670 (P3) Lines still in the model's context collapse to a marker from 4 in a row; asking again for hidden lines shows them whole. packages/coding-agent/src/spotlight/shape/shape.ts:104, packages/coding-agent/src/spotlight/shape/shape.ts:121
-- [ ] APP-671 (P3) Instruction files, `agent://`, `local://`, `skill://` and `rule://` reads, and single pull requests or issues are shown whole the first time. packages/coding-agent/src/spotlight/shape/shape.ts:199, packages/coding-agent/src/spotlight/shape/shape.ts:206
-- [ ] APP-672 (P3) The full output is saved and named in the result, and every shaped result is written to the session as `spotlight:shape`; a failure in shaping leaves the result unchanged. packages/coding-agent/src/spotlight/index.ts:289, packages/coding-agent/src/spotlight/index.ts:177
-- [ ] APP-673 (P3) Without a Stencil login, or when the account is refused, one warning is shown and fixed rules cut instead; a refusal holds 6 hours, one about payment is rechecked every minute. packages/coding-agent/src/spotlight/session.ts:74, packages/coding-agent/src/spotlight/client.ts:15, packages/coding-agent/src/spotlight/client.ts:21
-- [ ] APP-674 (P3) 5 % of cuts are withheld at random and 15 % are made without ranking, to compare results. packages/coding-agent/src/spotlight/settings.ts:40, packages/coding-agent/src/spotlight/settings.ts:52
+- [x] APP-667 (P3) `spotlight.experiment.enabled` (default off) shortens tool results to the lines ranked as relevant and shows every cut with the line range to read. packages/coding-agent/src/spotlight/settings.ts:14, packages/coding-agent/src/spotlight/shape/shape.ts:430
+- [x] APP-668 (P3) Results over 3900 characters are cut to about 3000 (searches over 2600 to 2000); a cut that saves under 100 tokens (reads 250) is dropped. packages/coding-agent/src/spotlight/shape/shape.ts:115, packages/coding-agent/src/spotlight/shape/shape.ts:148
+- [x] APP-669 (P3) Long source files show as an outline with folded bodies, long documents as headings with the best sections, test runs as failures plus summary, data dumps in a compact lossless form. packages/coding-agent/src/spotlight/shape/outline.ts:1, packages/coding-agent/src/spotlight/shape/docs.ts:1, packages/coding-agent/src/spotlight/shape/test-runs.ts:1, packages/coding-agent/src/spotlight/shape/compact.ts:1
+- [x] APP-670 (P3) Lines still in the model's context collapse to a marker from 4 in a row; asking again for hidden lines shows them whole. packages/coding-agent/src/spotlight/shape/shape.ts:104, packages/coding-agent/src/spotlight/shape/shape.ts:121
+- [x] APP-671 (P3) Instruction files, `agent://`, `local://`, `skill://` and `rule://` reads, and single pull requests or issues are shown whole the first time. packages/coding-agent/src/spotlight/shape/shape.ts:199, packages/coding-agent/src/spotlight/shape/shape.ts:206
+- [x] APP-672 (P3) The full output is saved and named in the result, and every shaped result is written to the session as `spotlight:shape`; a failure in shaping leaves the result unchanged. packages/coding-agent/src/spotlight/index.ts:289, packages/coding-agent/src/spotlight/index.ts:177
+- [x] APP-673 (P3) Without a Stencil login, or when the account is refused, one warning is shown and fixed rules cut instead; a refusal holds 6 hours, one about payment is rechecked every minute. packages/coding-agent/src/spotlight/session.ts:74, packages/coding-agent/src/spotlight/client.ts:15, packages/coding-agent/src/spotlight/client.ts:21
+- [x] APP-674 (P3) 5 % of cuts are withheld at random and 15 % are made without ranking, to compare results. packages/coding-agent/src/spotlight/settings.ts:40, packages/coding-agent/src/spotlight/settings.ts:52
 
 ## Gaps
 

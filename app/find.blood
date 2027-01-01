@@ -1,0 +1,323 @@
+/// omp find. Filename ranking proposes files, passage verification decides whether they match.
+namespace omp
+
+priv struct SearchFile {
+    rel: str
+    full: str
+    display: str
+    bytes: u64 = 0
+    score: f64 = -1.0
+    hits: Vec<std.json.Value> = []
+    best: f64 = -1.0
+    seen: u64 = 0
+    total: u64 = 0
+}
+
+priv struct FindRun {
+    query: str
+    root: str
+    threshold: f64
+    keywords: Vec<str>
+    ranker: str = "direct"
+    ranking: std.json.Value = .Null
+    listed: u64 = 0
+    requests: u64 = 0
+    failed: u64 = 0
+    judged: u64 = 0
+    files_read: Vec<str> = []
+    verified: u64 = 0
+    bytes: u64 = 0
+    tokens: u64 = 0
+    cost: f64 = 0.0
+    api: u64 = 0
+    failures: Vec<str> = []
+    literal: Vec<std.json.Value> = []
+    progress: str = ""
+}
+
+priv fn find_scope(root: str, cwd: str, hidden: bool) -> Vec<SearchFile>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front } fails { Stop }
+{
+    let files: Vec<SearchFile> = []
+    if root.starts_with("omp://") {
+        for url in omp.docs.below(root) {
+            files.push(SearchFile { rel: url[6..url.len()].clone(), full: url.clone(), display: url.clone() })
+        }
+        if !files.is_empty() { return files }
+    }
+    if root.contains("://") { return [SearchFile { rel: root.clone(), full: root.clone(), display: root.clone() }] }
+    let st = omp.files.info_at(root) catch { _ => return fail Stop { message: "Error: Path not found: $root" } }
+    if st.kind == .File { return [SearchFile { rel: std.path.file_name(root) ?? root.clone(), full: root.clone(), display: omp.files.display_path(root, cwd), bytes: st.len }] }
+    if st.kind != .Dir { fail Stop { message: "Error: Not a file or directory: $root" } }
+    let _ = omp.files.walk_tree(root, omp.files.WalkOptions { hidden }, { item =>
+        if item.kind == .File {
+            let full = std.path.join(root, item.path)
+            if (try omp.files.info_at(full)) is .Ok(info) && info.len > 0 {
+                files.push(SearchFile { rel: item.path.clone(), full: full.clone(), display: omp.files.display_path(full, cwd), bytes: info.len })
+            }
+        }
+        .Enter
+    }) catch { e => return fail Stop { message: "Error: $e" } }
+    files.sort_by({ a, b => if a.rel < b.rel { .Less } else if a.rel == b.rel { .Equal } else { .Greater } })
+    files
+}
+
+priv fn find_name_judge(mut run: FindRun, mut files: Vec<SearchFile>, ctx: omp.core.ToolContext, ready: bool)
+    needs { omp.judge.Desk, std.sys.Clock, std.sys.Random, omp.core.Front }
+{
+    let from: u64 = 0
+    while from < files.len() {
+        let end = std.num.min(files.len(), from + 64)
+        let listing = ""
+        let questions: Vec<omp.judge.Question> = []
+        for i in from..end {
+            let n = i - from
+            let key = if n < 10 { "e00$n" } else { "e0$n" }
+            listing.push("$key ${files[i].rel} (${omp.util.format_bytes(files[i].bytes)})\n")
+            questions.push(omp.judge.Question { id: key.clone(), ask: "Is the file tagged $key in `tree` likely to contain what `search` is looking for? Judge by its name, size, and place in `tree`; apply `criteria.file`.", kind: .YesNo { yes: .None, no: .None } })
+        }
+        let state = omp.core.Obj.new()
+        state.text("task", "Semantic grep over a source tree: locate files whose content matches the search description. Entries are judged by name, size, position in the tree, and (for folders) a sample of what they contain.")
+        state.text("tree", listing.trim_end())
+        state.text("project", std.path.file_name(run.root) ?? run.root.clone())
+        state.text("search", run.query)
+        state.put("criteria", std.json.Value.parse(r#"{"file":{"no":"The file is unrelated by name and location; generated executable implementation can still be relevant.","yes":"A file at this path plausibly contains code, text, or data matching the search."}}"#) ?? .Null)
+        let timer = std.time.Timer.start()
+        let opinion: Option<omp.judge.Opinion> = if ready { omp.judge.ask_judge(state.done(), questions, [], "find", ctx) } else { .None }
+        run.api += timer.elapsed_ms()
+        run.requests += 1
+        let judged = opinion ?? omp.judge.Opinion { error: "judgment: no judge model available" }
+        if !judged.error.is_empty() || judged.answers.is_null() {
+            run.failed += 1
+            let why = "names: ${judged.error}"
+            if !run.failures.contains(why) { run.failures.push(why.clone()) }
+        } else {
+            for i in from..end {
+                let answer = omp.core.at(judged.answers, questions[i - from].id) ?? .Null
+                files[i].score = (omp.core.at(answer, "noul") ?? omp.core.at(answer, "bool") ?? .Null).as_f64() ?? continue
+                run.judged += 1
+            }
+        }
+        from = end
+    }
+}
+
+priv fn find_ranking(mut run: FindRun, mut files: Vec<SearchFile>, given: omp.cli.Given, ctx: omp.core.ToolContext, ready: bool)
+    needs { omp.core.Settings, omp.auth.Book, omp.catalog.Keys, http.Client, std.sys.Clock, std.sys.Random, omp.judge.Desk, omp.core.Front }
+{
+    let size: u64 = 0
+    for f in files { size += f.bytes }
+    if files.len() <= 48 && size <= 260 * 1024 { return }
+    run.ranker = "judge"
+    if !given.flag("offline") && !given.flag("no-spotlight") && omp.core.setting_flag("spotlight.experiment.find", true) &&
+        omp.agent.spotlight_url(omp.core.Model { id: "", name: "", api: "", provider: "" }) is .Some(url) {
+        run.progress.push("spotlight ranking ${files.len()} files\n")
+        let body = omp.agent.find_names_body(run.query, [f.rel.clone() for f in files])
+        let reply = omp.auth.spotlight_request(url, omp.catalog.Keys.key("stencil", "") ?? "", "", body, omp.core.setting_uint("spotlight.timeoutMs", 5000))
+        let scores = omp.core.items_at(omp.core.at(omp.core.at(reply, "answers") ?? .Null, "files") ?? .Null, "scores")
+        let r = omp.core.Obj.new()
+        run.api = omp.core.uint_at(reply, "ms") ?? 0
+        run.tokens = omp.core.uint_at(omp.core.at(reply, "usage") ?? .Null, "input_tokens") ?? 0
+        run.cost = (omp.core.at(reply, "costUsd") ?? .Null).as_f64() ?? 0.0
+        r.uint("ms", run.api)
+        r.uint("inputTokens", run.tokens)
+        r.float("costUsd", run.cost)
+        if scores.len() == files.len() {
+            run.ranker = "spotlight"
+            run.judged = files.len()
+            for i in 0..files.len() { files[i].score = scores[i].as_f64() ?? 0.0 }
+        } else { r.text_opt("error", omp.core.text_at(reply, "message")) }
+        run.ranking = r.done()
+    }
+    if run.ranker == "judge" && files.len() > 1 { find_name_judge(mut run, mut files, ctx, ready) }
+    if run.judged == 0 {
+        for i in 0..files.len() {
+            let low = files[i].rel.lower()
+            files[i].score = [word.clone() for word in run.keywords if low.contains(word)].len().to_f64()
+        }
+    }
+    // Rank selects the set. Verification and literal fallback follow the stable tree order.
+    files.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } })
+    if files.len() > 20 { files = files[0..20].to_vec() }
+    files.sort_by({ a, b => if a.rel < b.rel { .Less } else if a.rel == b.rel { .Equal } else { .Greater } })
+}
+
+priv fn find_check(mut run: FindRun, mut files: Vec<SearchFile>, pieces: Vec<omp.agent.FindPassage>, ctx: omp.core.ToolContext, ready: bool)
+    needs { omp.judge.Desk, std.sys.Clock, std.sys.Random, omp.core.Front }
+{
+    let (state, queries) = omp.agent.find_verification(run.query, pieces)
+    let questions: Vec<omp.judge.Question> = []
+    for (id, ask) in queries { questions.push(omp.judge.Question { id: id.clone(), ask: ask.clone(), kind: .YesNo { yes: .None, no: .None } }) }
+    let timer = std.time.Timer.start()
+    let opinion: Option<omp.judge.Opinion> = if ready { omp.judge.ask_judge(state, questions, [], "find", ctx) } else { .None }
+    run.api += timer.elapsed_ms()
+    run.requests += 1
+    let judged = opinion ?? omp.judge.Opinion { error: "judgment: no judge model available" }
+    if !judged.error.is_empty() || judged.answers.is_null() {
+        let why = "verification: ${judged.error}"
+        run.failed += 1
+        if !run.failures.contains(why) { run.failures.push(why.clone()) }
+        return
+    }
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        let answer = omp.core.at(judged.answers, queries[i].0) ?? .Null
+        let score = (omp.core.at(answer, "noul") ?? omp.core.at(answer, "bool") ?? .Null).as_f64() ?? continue
+        for j in 0..files.len() {
+            if files[j].rel != p.rel { continue }
+            if files[j].seen == 0 { run.verified += 1 }
+            files[j].seen += p.last - p.first + 1
+            run.bytes += p.text.len()
+            if score < run.threshold { break }
+            let range = omp.core.Obj.new()
+            range.uint("start", p.first)
+            range.uint("end", p.last)
+            range.float("p", score)
+            range.text("snippet", omp.util.truncate(omp.util.flatten_line(p.text), 160))
+            files[j].hits.push(range.done())
+            if score > files[j].best { files[j].best = score }
+            break
+        }
+    }
+}
+
+priv fn FindRun.coverage(run: FindRun) -> str {
+    if run.failed == 0 { "complete" } else if run.failed == run.requests { "unavailable" } else { "partial" }
+}
+
+priv fn find_payload(run: FindRun, files: Vec<SearchFile>, ms: u64) -> std.json.Value {
+    let hits: Vec<std.json.Value> = []
+    for f in files {
+        if f.hits.is_empty() { continue }
+        let h = omp.core.Obj.new()
+        h.text("rel", f.display)
+        if f.score >= 0.0 && run.judged > 0 { h.float("nameScore", f.score) }
+        h.float("contentScore", f.best)
+        h.list("ranges", f.hits.clone())
+        h.uint("linesSeen", f.seen)
+        h.flag("truncated", f.seen < f.total)
+        hits.push(h.done())
+    }
+    let stats = omp.core.Obj.new()
+    stats.uint("listed", run.listed)
+    stats.uint("requests", run.requests)
+    stats.uint("failed", run.failed)
+    stats.uint("expired", 0)
+    stats.uint("unanswered", 0)
+    stats.uint("judged", run.judged)
+    stats.uint("filesRead", run.files_read.len())
+    stats.uint("filesVerified", run.verified)
+    stats.uint("fileBytes", run.bytes)
+    stats.uint("inputTokens", run.tokens)
+    stats.uint("outputTokens", 0)
+    stats.float("cost", run.cost)
+    stats.uint("apiMs", run.api)
+    for k in ["windowsJudged", "windowsPruned", "mapCards"] { stats.uint(k, 0) }
+    stats.list("failures", omp.core.texts(run.failures))
+    let ranking = omp.core.Obj.new()
+    ranking.text("ranker", run.ranker)
+    ranking.uint("candidates", run.listed)
+    ranking.list("read", omp.core.texts(run.files_read))
+    ranking.uint("judgeRequestsSaved", if run.ranker == "judge" || run.listed == 0 { 0 } else { (run.listed + 63) / 64 + 1 })
+    if !run.ranking.is_null() { ranking.put("spotlight", run.ranking.clone()) }
+    let out = omp.core.Obj.new()
+    out.text("query", run.query)
+    out.text("root", run.root)
+    out.uint("elapsedMs", ms)
+    out.list("hits", move hits)
+    out.text("coverage", run.coverage())
+    out.float("threshold", run.threshold)
+    out.list("keywords", omp.core.texts(run.keywords))
+    out.put("stats", stats.done())
+    out.put("ranking", ranking.done())
+    out.list("lexicalFallback", if run.coverage() == "unavailable" { run.literal.clone() } else { [] })
+    out.done()
+}
+
+priv fn find_report(run: FindRun, files: Vec<SearchFile>, rel: str, ms: u64) -> str {
+    let hits = [f.rel.clone() for f in files if !f.hits.is_empty()].len()
+    let place = "for \"${run.query}\" in $rel"
+    let threshold = std.text.fmt_f64_fixed(run.threshold, 2)
+    let out = "\n"
+    if run.coverage() == "unavailable" {
+        out.push("find unavailable $place: ${run.failed} of ${run.requests} judge requests failed, nothing was judged; use grep\n")
+        if !run.literal.is_empty() { out.push("unranked literal keyword matches (not semantically judged):\n") }
+        for r in run.literal {
+            let path = omp.core.text_or(r, "rel", "")
+            let line = omp.core.uint_at(r, "line") ?? 0
+            let snippet = omp.core.text_or(r, "snippet", "")
+            out.push("  $path:$line  $snippet\n")
+        }
+    } else if hits == 0 { out.push("no hits $place · τ $threshold\n") } else {
+        out.push("$hits hit(s) $place · τ $threshold · strongest first\n\n")
+        for f in files {
+            if f.hits.is_empty() { continue }
+            let n = std.num.min(6u64, (f.best * 6.0).round().to_u64())
+            let bar = std.text.repeat("█", n)
+            bar.push(std.text.repeat("░", 6 - n))
+            out.push("$bar ${std.text.fmt_f64_fixed(f.best, 2)} ${f.display} ${f.seen} lines judged\n")
+            for r in f.hits[0..std.num.min(3u64, f.hits.len())] {
+                let first = omp.core.uint_at(r, "start") ?? 0
+                let last = omp.core.uint_at(r, "end") ?? 0
+                let span = if first == last { "$first" } else { "$first-$last" }
+                let p = (omp.core.at(r, "p") ?? .Null).as_f64() ?? 0.0
+                let snippet = omp.core.text_or(r, "snippet", "")
+                out.push("  └─ ${f.display}:$span ${std.text.fmt_f64_fixed(p, 2)} $snippet\n")
+            }
+        }
+    }
+    if run.coverage() == "partial" { out.push("partial: ${run.failed} of ${run.requests} judge requests failed\n") }
+    out.push("\nlisted ${run.listed} · judged ${run.judged} · read ${run.files_read.len()} files (${omp.util.format_bytes(run.bytes)}) · ${run.requests} requests · ${omp.util.format_number(run.tokens)} tokens · $$${std.text.fmt_f64_fixed(run.cost, 4)} · ${omp.util.format_duration(ms)} wall / ${omp.util.format_duration(run.api)} api\n")
+    for failure in run.failures { out.push("$failure\n") }
+    out
+}
+
+priv fn find_command(given: omp.cli.Given, cwd: str, ready: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, omp.core.Front, omp.core.Settings, omp.files.FileState, omp.files.Addresses, omp.catalog.Keys, omp.auth.Book, http.Client, omp.judge.Desk }
+{
+    let query = (given.arg("query") ?? "").trim().clone()
+    if query.is_empty() { return stopped(Stop { message: "Error: query is required" }) }
+    let path = given.arg("path") ?? "."
+    let root = if path.contains("://") { path.clone() } else { omp.files.absolute(path, cwd) }
+    let timer = std.time.Timer.start()
+    let files = find_scope(root, cwd, given.flag("hidden")) catch { e => return stopped(e) }
+    let threshold = (omp.core.Settings.value("find.hitThreshold") ?? .Null).as_f64() ?? 0.2
+    let run = FindRun { query: query.clone(), root: root.clone(), keywords: omp.agent.find_keywords(query, given.texts("keyword")), threshold, listed: files.len(), progress: "resolving judge\n" }
+    // A standalone search has no active session provider to tie a restricted judge to.
+    let can_judge = ready && !given.flag("offline") && !given.flag("no-judge") && !omp.core.setting_flag("models.offline", false) && !omp.core.setting_flag("models.noJudge", false)
+    if files.len() != 1 || files[0].full != root { run.progress.push("lexical scan\n") }
+    let ctx = omp.core.ToolContext { cwd: cwd.clone(), session_id: "" }
+    find_ranking(mut run, mut files, given, ctx, can_judge)
+    let pieces: Vec<omp.agent.FindPassage> = []
+    if !files.is_empty() { run.progress.push("reading ${files.len()} files\n") }
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        let text = spot_input(f.full, cwd, 4194304) catch { e => { if f.full == root { return stopped(e) }; continue } }
+        if text.trim().is_empty() || std.bytes.find_byte(text, 0, std.num.min(text.len(), 8192u64), 0) < std.num.min(text.len(), 8192u64) { continue }
+        let lines = spot_lines(text)
+        files[i].total = lines.len()
+        run.files_read.push(f.rel.clone())
+        pieces.append_cloned(omp.agent.find_passages(f.rel, lines, run.keywords))
+        for k in 0..lines.len() {
+            if run.literal.len() >= 20 { break }
+            let lower = lines[k].lower()
+            if !run.keywords.any({ word => lower.contains(word) }) { continue }
+            let item = omp.core.Obj.new()
+            item.text("rel", f.display)
+            item.uint("line", k + 1)
+            item.text("snippet", omp.util.truncate(lines[k].trim(), 160))
+            run.literal.push(item.done())
+        }
+    }
+    if !pieces.is_empty() { run.progress.push("verifying ${pieces.len()} passages in ${run.files_read.len()} files\n") }
+    let i: u64 = 0
+    while i < pieces.len() {
+        let end = std.num.min(i + (if run.ranker == "direct" { 48u64 } else { 12u64 }), pieces.len())
+        find_check(mut run, mut files, pieces[i..end].to_vec(), ctx, can_judge)
+        i = end
+    }
+    files.sort_by({ a, b => if a.best > b.best { .Less } else if a.best < b.best { .Greater } else { .Equal } })
+    let ms = timer.elapsed_ms()
+    let out = if given.flag("json") { "${std.json.encode_pretty(find_payload(run, files, ms))}\n" } else { find_report(run, files, omp.files.display_path(root, cwd), ms) }
+    print(omp.config.Printed { out, err: if given.flag("quiet") { "" } else { run.progress.clone() }, code: if run.coverage() == "unavailable" { 1 } else { 0 } })
+}
