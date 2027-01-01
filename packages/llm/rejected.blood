@@ -1,0 +1,112 @@
+/// A request that a provider rejected is kept as a file, and the error names it (`packages/ai/src/utils/http-inspector.ts`).
+///
+/// Only the request behind the final error is kept: what a wire repairs and sends again leaves nothing. Files go after seven days or
+/// beyond 64 MiB. A body that is no conversation, such as one that fetches a token, is never written.
+namespace omp.llm
+
+priv const KEPT_MS: i64 = 604_800_000
+priv const KEPT_BYTES: u64 = 67_108_864
+
+/// 400 and 413 speak about the content of a request. Others are about the account, the load or the address.
+priv fn is_rejection(status: u64) -> bool { status == 400 || status == 413 }
+
+/// Keeps the last conversation that was turned away.
+priv layer Noting(last: std.sync.Shared<std.sync.Mutex<Option<http.ClientRequest>>>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let r = http.Client.open(req)?
+        if is_rejection(r.status.to_u64()) && conversation_of(req) is .Some(_) { std.sync.Shared.with_mutex(last) { mut l => l = .Some(req.clone()) } }
+        r
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+}
+
+/// The body when it asks a model something.
+priv fn conversation_of(req: http.ClientRequest) -> Option<std.json.Value> {
+    let text = match req.body { .Json { data } | .Text { data } => data.clone(), .Bytes { data } => (try std.bytes.to_str(data.view_of())).ok() ?? "", .Empty => "" }
+    let .Ok(v) = try std.json.Value.parse(text) else { return .None }
+    for key in ["messages", "input", "contents", "request"] { if omp.core.at(v, key) is .Some(_) { return .Some(v) } }
+    .None
+}
+
+/// The APIs whose rejections upstream keeps.
+priv fn keeps_rejected(api: str) -> bool {
+    is_one(api, [
+        "anthropic-messages", "openai-completions", "openai-responses", "azure-openai-responses", "openai-codex-responses", "openrouter"
+        "google-generative-ai", "google-vertex", "google-interactions", "bedrock-converse-stream", "ollama-chat"
+    ])
+}
+
+/// Sends the request, and keeps it in `config.rejected_dir` when its answer is a rejection.
+fn answer_noting(config: LlmConfig, keys: FetchedKeys, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, Learned, Lines }
+{
+    let last = std.sync.Shared.new_mutex<Option<http.ClientRequest>>(.None)
+    defer std.sync.Shared.release_mutex(move last)
+    let reply = provide { Noting(last) } { dispatch(config, keys, req, on) }
+    let status = match reply.failure { .Some(f) => f.status, .None => 0 }
+    if !is_rejection(status) || !keeps_rejected(reply.message.api) { return reply }
+    let .Some(sent) = std.sync.Shared.with_mutex(last) { mut l => l.clone() } else { return reply }
+    let message = reply.message.error.clone() ?? ""
+    let text = "${std.json.encode_pretty(rejected_record(sent, req.model, reply.message.api, status, message))}\n"
+    let folder = config.rejected_dir.clone()
+    let name = "${now_ms()}-${hash36(text)}.json"
+    let path = std.path.join(folder, name)
+    let line = try {
+        std.sys.Fs.make_dir_all(folder)?
+        omp.util.write_file_atomically(path, text)?
+        "raw-http-request=$path"
+    } catch { e => "raw-http-request-save-failed=$e" }
+    prune_rejected(folder, name)
+    reply.message.error = .Some("$message\n$line")
+    reply
+}
+
+priv fn rejected_record(req: http.ClientRequest, model: omp.core.Model, api: str, status: u64, message: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("provider", model.provider)
+    o.text("api", api)
+    o.text("model", model.id)
+    o.text("method", "POST")
+    o.text("url", without_query(req.url))
+    if is_one(api, ["openai-completions", "google-generative-ai", "google-vertex"]) { o.put("headers", shown_headers(req.headers, api == "openai-completions")) }
+    o.put("body", conversation_of(req) ?? .Null)
+    let e = omp.core.Obj.new()
+    e.uint("status", status)
+    e.text("message", message)
+    o.put("errorResponse", omp.core.Obj.done(move e))
+    omp.core.Obj.done(move o)
+}
+
+/// Any part of a query may be a key.
+priv fn without_query(url: str) -> str {
+    match (try url.find("?")) { .Ok(at) if at + 1 < url.len() => "${url[0..at]}[redacted-query]", _ => url.clone() }
+}
+
+/// Headers without what may be a credential. `own_only` leaves out those that every request has.
+priv fn shown_headers(headers: http.ClientHeaders, own_only: bool) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    for h in headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        if own_only && is_one(name, ["authorization", "content-type", "accept"]) { continue }
+        let is_secret = ["key", "token", "secret", "auth", "credential", "cookie"].any({ w => name.contains(w) })
+        o.text(h.name, if is_secret { "[redacted]" } else { headers.get(h.name) ?? "" })
+    }
+    omp.core.Obj.done(move o)
+}
+
+/// Removes old files, then the oldest ones until the rest fits. `keep` stays.
+fn prune_rejected(folder: str, keep: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let found: Vec<(i64, str, u64)> = []
+    for entry in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() {
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") { continue }
+        if (try std.sys.Fs.stat(std.path.join(folder, entry.name))) is .Ok(s) { found.push((s.modified.ns / 1_000_000, entry.name.clone(), s.len)) }
+    }
+    found.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.cmp(a.1) } })
+    let kept: u64 = 0
+    for f in found {
+        if f.1 == keep || (now - f.0 <= KEPT_MS && kept + f.2 <= KEPT_BYTES) { kept += f.2 } else { std.sys.Fs.remove(std.path.join(folder, f.1)) ?? () }
+    }
+}
