@@ -1,0 +1,104 @@
+/// Waiting, resting and changing the model after a failure.
+namespace omp.agent
+
+priv fn chained(chain: str, more: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    let out = quick()
+    out.push(("retry.fallbackChains", std.json.Value.parse(chain) ?? .Null))
+    out.append_cloned(more)
+    out
+}
+
+test "how long a failure waits, and how long its model rests" {
+    provide { std.sys.Host, omp.core.Settings.None } {
+        let of: fn(omp.core.FailureKind, u64, Option<u64>) -> omp.core.Failure = { kind, status, after => omp.core.Failure { kind, status, retry_after_ms: after } }
+        assert wait_ms(of(.Billing, 0, .None), "quota", 1) == 1_800_000
+        assert wait_ms(of(.RateLimit, 429, .None), "rate limit", 1) == 30_000
+        assert wait_ms(of(.RateLimit, 429, .None), "Concurrency limit", 1) == 5_000
+        let busy = wait_ms(of(.Overloaded, 429, .None), "capacity", 1)
+        assert busy >= 45_000 && busy < 75_000
+        assert wait_ms(of(.Server, 500, .None), "500", 1) <= 500
+        assert wait_ms(of(.RateLimit, 429, .Some(7_000)), "rate limit", 1) == 7_000
+        assert rest_ms(of(.RateLimit, 429, .Some(7_000)), "") == 7_000 && rest_ms(of(.Billing, 0, .None), "") == 1_800_000
+        assert rest_ms(of(.Server, 500, .None), "") == 20_000 && rest_ms(of(.Auth, 401, .None), "") == 300_000
+    }
+}
+
+test "a provider that hangs up without a word is asked twice more" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let list: Vec<omp.core.Reply> = []
+        for _ in 0..4 {
+            let m = omp.core.Message { role: .Assistant, stop: .Aborted, error: .Some("Request was aborted"), timestamp: 1 }
+            list.push(omp.core.Reply { message: m, failure: .Some(omp.core.Failure { kind: .Aborted }) })
+        }
+        let r = played(list, hi(), options(), omp.core.Seen {}, quick())
+        assert r.asked.len() == 3 && r.outcome.end == .Failed
+    }
+}
+
+test "a malformed call is corrected three times at most" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bad: fn() -> omp.core.Reply = { => broke(.Malformed, "MALFORMED_FUNCTION_CALL", "text") }
+        let r = played([bad(), good("fine")], hi(), options(), omp.core.Seen {}, quick())
+        let last = r.asked[1].messages[r.asked[1].messages.len() - 1]
+        assert r.outcome.answer() == "fine" && last.role == .Developer && last.text().contains("Attempt #1/3")
+        let never = played([bad(), bad(), bad(), bad(), good("late")], hi(), options(), omp.core.Seen {}, quick())
+        assert never.asked.len() == 4 && never.outcome.end == .Failed
+        let strict = broke(.Malformed, "schema", "text")
+        strict.failure = .Some(omp.core.Failure { kind: .Malformed, code: "schema_enforcement" })
+        let s = played([strict, good("fine")], hi(), options(), omp.core.Seen {}, quick())
+        assert s.asked[1].messages[s.asked[1].messages.len() - 1].text() == reminder("schema-enforcement-retry", 1, 0).text()
+    }
+}
+
+test "changing the model is announced, recorded, immediate, and can be switched off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = played([broke(.Auth, "401 no", ""), broke(.Server, "502", ""), good("ok")], hi(), options(), omp.core.Seen {}, chained(r#"{"p/m":["p/b"]}"#, []))
+        assert r.asked[1].model.id == "b" && r.asked[2].model.id == "b" && r.outcome.end == .Done
+        assert told_of(r.events, "auto_retry_start", "delayMs") == "0 0"
+        assert told_of(r.events, "auto_retry_start", "attempt") == "1 2"
+        assert r.entries.contains("model_change")
+        let off = played([broke(.Auth, "401 no", ""), good("never")], hi(), options(), omp.core.Seen {}, chained(r#"{"p/m":["p/b"]}"#, [("retry.modelFallback", .Bool(false))]))
+        assert off.asked.len() == 1 && off.outcome.end == .Failed
+        let role = played([broke(.Auth, "401 no", ""), good("ok")], hi(), options(), omp.core.Seen {}, chained(r#"{"default":["p/b"]}"#, []))
+        assert role.asked[1].model.id == "b" && told_of(role.events, "retry_fallback_applied", "role") == "\"default\""
+    }
+}
+
+priv layer Routes.Direct: Routes {
+    fn find(key: str) -> Option<omp.core.Model> {
+        match key {
+            "direct/x" | "near/v/x" => .Some(test_model()),
+            "p/b" => .Some(omp.core.Model { id: "b", ..test_model() }),
+            _ => .None,
+        }
+    }
+}
+
+test "a wildcard entry keeps the id, and drops a vendor the target does not know" {
+    let set: Vec<(str, std.json.Value)> = [("modelRoles", std.json.Value.parse(r#"{"smol":"p/s","judge":"p/j"}"#)?), ("retry.fallbackChains", std.json.Value.parse(r#"{"default":["d/1"]}"#)?)]
+    provide { omp.core.Settings.Of(set), Routes.Direct } {
+        let now = Selector { key: "hub/v/x", effort: "" }
+        assert entry_for("direct/*", now) is .Some(a) && a.key == "direct/x"
+        assert entry_for("near/*", now) is .Some(b) && b.key == "near/v/x"
+        assert entry_for("other/*", now) is .Some(c) && c.key == "other/v/x"
+        assert entry_for("hub/w/*", now) is .Some(d) && d.key == "hub/w/x"
+        let all = chains()
+        assert chain_at(all, "smol") == .Some(["d/1"]) && chain_at(all, "judge") is .None
+        // The chain goes on behind the entry that failed.
+        let list: Vec<(str, Vec<str>)> = [("p/m", ["p/a", "p/b", "p/c"])]
+        assert candidates(list, "p/m", Selector { key: "p/b", effort: "" }).map({ s => s.key.clone() }) == ["p/c"]
+    }
+}
+
+test "a stand-in stays when the person wants that, or the first choice refused" {
+    let kept = std.sync.Shared.new_mutex<Kept>(Kept {})
+    provide { std.sys.Host, Routes.Direct, Memo.Live(kept) } {
+        Memo.set_stand_in("p/m", .Some("p/b"))
+        provide { omp.core.Settings.Of([("retry.fallbackRevertPolicy", .Str("never"))]) } { assert with_stand_in(options()).model.id == "b" }
+        Memo.set_stand_in("p/m", .Some("!p/b"))
+        provide { omp.core.Settings.None } { assert with_stand_in(options()).model.id == "b" }
+        Memo.set_stand_in("p/m", .Some("p/b"))
+        provide { omp.core.Settings.None } { assert with_stand_in(options()).model.id == "m" }
+    }
+    kept.release_mutex()
+}

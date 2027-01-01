@@ -1,0 +1,281 @@
+/// What changes a repository: staging, commits, branches, patches, indexes of our own.
+namespace omp.git
+
+/// A file of ours in the checkout's git folder, which is private to it and can be written wherever a commit can.
+priv fn scratch(r: Repo, what: str) -> str needs { std.sys.Fs } {
+    let base = std.path.join(r.dir, "omp-$what")
+    let (pid, seed) = std.sys.Fs.temp_seed(base)
+    "$base-$pid-${std.text.fmt_hex_u64(seed, 16)}"
+}
+
+/// Runs `f` with the path of a file that holds `bytes` and is gone afterwards.
+pub fn with_file<R>(r: Repo, what: str, bytes: Vec<u8>, f: |str| -> R from { f } fails E) -> R needs { std.sys.Fs } fails { Trouble, E } {
+    let path = scratch(r, what)
+    defer { std.sys.Fs.remove(path) ?? () }
+    write_all(path, bytes)?
+    f(path)?
+}
+
+/// Runs `f` with the path of an index of its own, which starts as `tree`. Neither the shared index nor a file changes.
+pub fn with_index<R>(r: Repo, tree: str, f: |str| -> R from { f } fails E) -> R needs { std.sys.Fs, std.sys.Process } fails { Trouble, E } {
+    let path = scratch(r, "index")
+    defer { std.sys.Fs.remove(path) ?? () }
+    r.read_tree(tree, path)?
+    f(path)?
+}
+
+pub fn bytes_of(text: str) -> Vec<u8> { std.bytes.of_str(text).view_of().to_vec() }
+
+priv fn write_all(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Trouble } {
+    match (try std.sys.Fs.write(path, bytes)) { .Ok(_) => {}, .Err(e) => fail io_trouble(e) }
+}
+
+pub fn io_trouble(e: std.sys.IoError) -> Trouble { Trouble { kind: .Refused, command: "", err: "${std.text.show(e)}" } }
+
+priv fn index_env(index: str) -> Vec<(str, str)> { if index.is_empty() { [] } else { [("GIT_INDEX_FILE", index.clone())] } }
+
+/// Stages these paths, deletions included, or everything when there are none.
+pub fn Repo.stage(r: Repo, files: Vec<str> = []) needs { std.sys.Process } fails { Trouble } {
+    let words: Vec<str> = ["add", "-A"]
+    if !files.is_empty() { words.push("--"); words.append_cloned(literals(files)) }
+    let _ = r.change(words)?
+}
+
+/// Takes these paths back to the last commit in the index, or all of them. Files stay as they are.
+pub fn Repo.unstage(r: Repo, files: Vec<str> = []) needs { std.sys.Process } fails { Trouble } {
+    let words: Vec<str> = ["reset", "-q"]
+    if !files.is_empty() { words.push("--"); words.append_cloned(literals(files)) }
+    let _ = r.change(words)?
+}
+
+/// Stages the picked hunks of `patch`, or of what is not staged yet.
+pub fn Repo.stage_hunks(r: Repo, picks: Vec<Pick>, patch: Option<Vec<u8>> = .None) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if picks.is_empty() { return }
+    let from: Vec<u8> = match patch { .Some(p) => p.clone(), .None => r.patch(Diff { binary: true })? }
+    match (try select(from, picks)) {
+        .Ok(part) => r.apply(part, Apply { cached: true })?,
+        .Err(p) => fail Trouble { kind: .PatchFailed, err: p.message.clone() },
+    }
+}
+
+pub struct Author { pub name: str, pub email: str, pub date: str = "" }
+
+priv fn author_env(a: Option<Author>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if a is .Some(who) {
+        out.push(("GIT_AUTHOR_NAME", who.name.clone())); out.push(("GIT_AUTHOR_EMAIL", who.email.clone()))
+        if !who.date.is_empty() { out.push(("GIT_AUTHOR_DATE", who.date.clone())) }
+    }
+    out
+}
+
+pub struct NewCommit {
+    pub author: Option<Author> = .None
+    pub allow_empty: bool = false
+    pub amend: bool = false
+    /// Skips the hooks that may refuse a commit.
+    pub no_verify: bool = false
+    /// Only these paths, as they are staged.
+    pub files: Vec<str> = []
+    /// Commits this index instead of the repository's own, which stays as it is.
+    pub index: str = ""
+    /// Fails unless this is still the last commit.
+    pub expected_head: Option<str> = .None
+}
+
+/// Commits what is staged and answers the new id. Git runs the hooks and signs as the repository is set up.
+pub fn Repo.commit(r: Repo, message: str, c: NewCommit = NewCommit {}) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let before = r.head().commit
+    if c.expected_head is .Some(want) {
+        let wanted = r.resolve("$want^{commit}") ?? fail Trouble { kind: .NotFound, err: "object not found: $want" }
+        if before != .Some(wanted.clone()) { fail Trouble { kind: .HeadMoved, err: "HEAD moved: expected $wanted, found ${before ?? "(unborn)"}" } }
+    }
+    if !c.files.is_empty() {
+        let base = if before is .Some(id) { id.clone() } else { r.empty_tree()? }
+        return with_index(r, base, { index =>
+            r.copy_staged(c.files, index)?
+            r.commit_index(message, c, index)?
+        })?
+    }
+    r.commit_index(message, c, c.index)?
+}
+
+priv fn Repo.commit_index(r: Repo, message: str, c: NewCommit, index: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let words: Vec<str> = ["commit", "--quiet", "--cleanup=whitespace"]
+    if c.allow_empty { words.push("--allow-empty") }
+    if c.amend { words.push("--amend") }
+    if c.no_verify { words.push("--no-verify") }
+    let env = author_env(c.author)
+    env.append_cloned(index_env(index))
+    // A hook may leave something running that holds on to its output, so that goes to a file and not through a pipe.
+    with_file(r, "message", bytes_of(message), { path =>
+        words.push("-F"); words.push(path.clone())
+        with_file(r, "commit-log", [], { log =>
+            let ran = git(r.root, words, How { env: env.clone(), log: log.clone() })?
+            if ran.code != 0 { fail Trouble { kind: .Command, command: "git commit", code: ran.code, err: std.text.from_utf8_lossy((std.sys.Fs.read(log) ?? []).view_of()) } }
+        })?
+    })?
+    r.head().commit ?? fail Trouble { kind: .NotFound, err: "HEAD has no commit after git commit" }
+}
+
+/// Puts what is staged for these paths into another index.
+priv fn Repo.copy_staged(r: Repo, files: Vec<str>, index: str) needs { std.sys.Process } fails { Trouble } {
+    let how = How { env: index_env(index) }
+    let gone: Vec<str> = ["rm", "-r", "-f", "--cached", "-q", "--ignore-unmatch", "--"]
+    gone.append_cloned(literals(files))
+    let _ = git_ok(r.root, gone, how)?
+    let listed: Vec<str> = ["ls-files", "-s", "-z", "--"]
+    listed.append_cloned(literals(files))
+    let words: Vec<str> = ["update-index", "--add"]
+    for entry in nul_parts(r.read(listed)?) {
+        // `<mode> <id> <stage>\t<path>`
+        let parts = entry.split_once("\t") ?? continue
+        let meta = parts.before.split(" ")
+        if meta[2] != "0" { fail Trouble { kind: .Conflict, err: "${parts.after}: unresolved conflict" } }
+        words.push("--cacheinfo"); words.push("${meta[0]},${meta[1]},${parts.after}")
+    }
+    if words.len() > 2 { let _ = git_ok(r.root, words, how)? }
+}
+
+/// A commit object that no branch has yet. No hook runs.
+pub fn Repo.commit_tree(r: Repo, tree: str, parents: Vec<str>, message: str, author: Option<Author> = .None) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Trouble }
+{
+    let words: Vec<str> = ["commit-tree", tree.clone()]
+    for p in parents { words.push("-p"); words.push(p.clone()) }
+    with_file(r, "message", bytes_of(message), { path =>
+        words.push("-F"); words.push(path.clone())
+        git_ok(r.root, words, How { env: author_env(author) })?.text().trim()
+    })?
+}
+
+/// Switches to a branch, or to a commit without one. Git refuses when that would overwrite a change.
+pub fn Repo.checkout(r: Repo, rev: str) needs { std.sys.Process } fails { Trouble } { let _ = r.change(["checkout", "-q", "--no-guess", rev.clone(), "--"])? }
+
+/// Creates a branch here and switches to it.
+pub fn Repo.checkout_new(r: Repo, name: str) needs { std.sys.Process } fails { Trouble } { let _ = r.change(["checkout", "-q", "-b", name.clone()])? }
+
+/// Creates a branch, or with `force` moves one. A branch that is checked out somewhere never moves.
+pub fn Repo.create_branch(r: Repo, name: str, start: str = "HEAD", force: bool = false) needs { std.sys.Process } fails { Trouble } {
+    let words: Vec<str> = ["branch", "--no-track"]
+    if force { words.push("-f") }
+    words.push(name.clone()); words.push(start.clone())
+    let _ = r.change(words)?
+}
+
+/// Deletes a branch. False when it is missing, checked out, or holds commits that are nowhere else and `force` is not given.
+pub fn Repo.delete_branch(r: Repo, name: str, force: bool = false) -> bool needs { std.sys.Process } fails { Trouble } {
+    git(r.root, ["branch", if force { "-D" } else { "-d" }, "--", name.clone()])?.code == 0
+}
+
+pub fn Repo.has_ref(r: Repo, name: str) -> bool needs { std.sys.Process } fails { Trouble } {
+    git(r.root, ["show-ref", "--verify", "--quiet", name.clone()], How { access: .Read })?.code == 0
+}
+
+pub struct Restore { pub source: str = "", pub staged: bool = false, pub worktree: bool = false, pub files: Vec<str> = [] }
+
+/// Takes paths back to `source`: in the worktree, and with `staged` in the index (then in the worktree only on request).
+pub fn Repo.restore(r: Repo, o: Restore) needs { std.sys.Process } fails { Trouble } {
+    let words: Vec<str> = ["restore"]
+    if !o.source.is_empty() { words.push("--source=${o.source}") }
+    if o.staged { words.push("--staged") }
+    if o.worktree || !o.staged { words.push("--worktree") }
+    words.push("--")
+    if o.files.is_empty() { words.push(":/") } else { words.append_cloned(literals(o.files)) }
+    let _ = r.change(words)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reset { Soft, Mixed, Hard }
+
+pub fn Repo.reset(r: Repo, mode: Reset, target: str = "HEAD") needs { std.sys.Process } fails { Trouble } {
+    let _ = r.change(["reset", "-q", match mode { .Soft => "--soft", .Mixed => "--mixed", .Hard => "--hard" }, target.clone(), "--"])?
+}
+
+pub struct Clean { pub ignored_only: bool = false, pub ignored_too: bool = false, pub paths: Vec<str> = [] }
+
+/// Deletes files git does not track. Repositories inside this one stay.
+pub fn Repo.clean(r: Repo, o: Clean) needs { std.sys.Process } fails { Trouble } {
+    for p in o.paths { if p.is_empty() { fail Trouble { kind: .Refused, err: "empty string is not a valid pathspec" } } }
+    let words: Vec<str> = ["clean", "-f", "-d", "-q"]
+    if o.ignored_only { words.push("-X") } else if o.ignored_too { words.push("-x") }
+    words.push("--")
+    for p in o.paths { words.push(if p == "." || p == "./" { ":/" } else { literal(p) }) }
+    let _ = r.change(words)?
+}
+
+pub struct Apply {
+    /// To the index instead of the files.
+    pub cached: bool = false
+    /// To this index, with `cached`.
+    pub index: str = ""
+    pub reverse: bool = false
+    /// Where the patch does not fit, merges from the version it was made for. For an index only.
+    pub three_way: bool = false
+}
+
+priv fn Repo.try_apply(r: Repo, patch: Vec<u8>, a: Apply, check: bool) -> Ran needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let words: Vec<str> = ["apply", "--binary", "--whitespace=nowarn"]
+    if check { words.push("--check") }
+    if a.cached { words.push("--cached") }
+    if a.reverse { words.push("--reverse") }
+    if a.three_way { words.push("--3way") }
+    // Git ends a patch at its last newline.
+    let whole = if patch[patch.len() - 1] == '\n' { patch.clone() } else { join_patches([patch.clone()]) }
+    with_file(r, "patch", whole, { path =>
+        words.push(path.clone())
+        git(r.root, words, How { env: index_env(a.index) })?
+    })?
+}
+
+/// Applies a patch. One without content does nothing.
+pub fn Repo.apply(r: Repo, patch: Vec<u8>, a: Apply = Apply {}) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if is_blank(patch) { return }
+    let ran = r.try_apply(patch, a, false)?
+    if ran.code != 0 { fail Trouble { kind: .PatchFailed, command: "git apply", code: ran.code, out: ran.text(), err: ran.err.clone() } }
+}
+
+/// Whether a patch would apply. Changes nothing.
+pub fn Repo.can_apply(r: Repo, patch: Vec<u8>, a: Apply = Apply {}) -> bool needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if is_blank(patch) { return true }
+    if !a.three_way { return r.try_apply(patch, a, true)?.code == 0 }
+    // `--check` does not try the merge, so it happens in an index that is thrown away.
+    let now = r.write_tree(a.index)?
+    with_index(r, now, { index => r.try_apply(patch, Apply { cached: true, index: index.clone(), reverse: a.reverse, three_way: true }, false)?.code == 0 })?
+}
+
+/// Fills an index, the repository's own without `index`, from a tree.
+pub fn Repo.read_tree(r: Repo, tree: str, index: str = "") needs { std.sys.Process } fails { Trouble } {
+    let _ = git_ok(r.root, ["read-tree", tree.clone()], How { env: index_env(index) })?
+}
+
+/// The id of the tree an index holds.
+pub fn Repo.write_tree(r: Repo, index: str = "") -> str needs { std.sys.Process } fails { Trouble } {
+    git_ok(r.root, ["write-tree"], How { env: index_env(index) })?.text().trim()
+}
+
+pub fn Repo.config_set(r: Repo, key: str, value: str) needs { std.sys.Process } fails { Trouble } { let _ = r.change(["config", key.clone(), value.clone()])? }
+
+/// Adds a remote. The same one again is fine, another address under its name is not.
+pub fn Repo.remote_add(r: Repo, name: str, url: str) needs { std.sys.Process } fails { Trouble } {
+    if r.config("remote.$name.url") is .Some(old) {
+        if old == url { return }
+        fail Trouble { kind: .Refused, err: "remote $name already exists with URL $old, expected $url" }
+    }
+    let _ = r.change(["remote", "add", "--", name.clone(), url.clone()])?
+}
+
+pub struct Push { pub remote: str = "", pub refspec: str = "", pub force_with_lease: bool = false }
+
+pub fn Repo.push(r: Repo, p: Push = Push {}) needs { std.sys.Process } fails { Trouble } {
+    let words: Vec<str> = ["push", "--no-follow-tags"]
+    if p.force_with_lease { words.push("--force-with-lease") }
+    if !p.remote.is_empty() { words.push(p.remote.clone()) }
+    if !p.refspec.is_empty() { words.push(p.refspec.clone()) }
+    let _ = git_ok(r.root, words, How { seconds: NETWORK_SECONDS })?
+}
+
+/// Fetches `source` from a remote or a folder into the ref `target`, whatever that was before.
+pub fn Repo.fetch(r: Repo, remote: str, source: str, target: str) needs { std.sys.Process } fails { Trouble } {
+    let _ = git_ok(r.root, ["fetch", "-q", "--no-tags", remote.clone(), "+$source:$target"], How { seconds: NETWORK_SECONDS })?
+}

@@ -1,0 +1,246 @@
+/// Access to git repositories.
+///
+///     let repo = omp.git.require(cwd)?          // or `omp.git.find(cwd)`, `.None` outside a repository
+///     repo.branch()                             // reads a file, starts nothing: for the status line
+///     repo.status_counts()?                     // one `git status`: refresh it when something changed, not per key
+///     repo.diff(omp.git.Diff { cached: true })?
+///     repo.stage([])?
+///     repo.commit("fix: it")?
+///
+/// Finding a repository and reading its HEAD walks files. Everything else runs the system's `git` through `run.blood`:
+/// without prompts, and for reads without the programs a repository's config names.
+namespace omp.git
+
+pub struct Repo {
+    /// The folder that holds `.git`.
+    pub root: str
+    /// The `.git` entry: a folder, or the pointer file of a linked worktree.
+    pub entry: str
+    /// The git folder, a worktree's own one in a linked worktree.
+    pub dir: str
+    /// The git folder all worktrees share.
+    pub common: str
+    /// Refs are in the reftable format, which only git itself can read.
+    pub reftable: bool = false
+}
+
+pub struct Head {
+    /// The full name of the ref HEAD stands on; none when it is detached.
+    pub ref_name: Option<str> = .None
+    /// None before the first commit.
+    pub commit: Option<str> = .None
+}
+
+/// The short name of the branch, or the whole name of a ref that is no branch.
+pub fn Head.branch(h: Head) -> Option<str> {
+    let .Some(name) = h.ref_name.clone() else { return .None }
+    .Some(std.text.strip_prefix(name, "refs/heads/") ?? name)
+}
+
+priv fn text_of(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok() }
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { stat_of(path) is .Some(s) && s.kind is .Dir }
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { stat_of(path) is .Some(s) && s.kind is .File }
+
+/// `path` seen from the folder `base`.
+priv fn from_dir(base: str, path: str) -> str { std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(base, path) }) }
+
+/// The target in a `.git` file.
+priv fn pointer_target(content: str) -> Option<str> {
+    let rest = (try std.text.strip_prefix(content.trim(), "gitdir:")).ok() ?? return .None
+    let target = rest.trim()
+    if target.is_empty() { .None } else { .Some(target) }
+}
+
+/// The git folder an entry leads to. Without a `HEAD` in it, it is none: git passes over an empty `.git` as well.
+priv fn git_dir_at(entry: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = if is_dir(entry) { entry.clone() } else {
+        if !is_file(entry) { return .None }
+        let target = pointer_target(text_of(entry) ?? return .None) ?? return .None
+        from_dir(std.path.parent(entry) ?? return .None, target)
+    }
+    if is_file(std.path.join(dir, "HEAD")) { .Some(dir) } else { .None }
+}
+
+priv fn common_dir(dir: str) -> str needs { std.sys.Fs } {
+    let relative = (text_of(std.path.join(dir, "commondir")) ?? "").trim()
+    if relative.is_empty() { dir.clone() } else { from_dir(dir, relative) }
+}
+
+/// The line up to a `;` or `#` outside quotes.
+priv fn without_comment(line: str) -> str {
+    let quoted = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '"' { quoted = !quoted }
+        if !quoted && (b == ';' || b == '#') { return line[0..i].clone() }
+    }
+    line.clone()
+}
+
+/// Whether a config file chooses the reftable format (`[extensions] refStorage`).
+priv fn says_reftable(config: str) -> bool {
+    let inside = false
+    for raw in config.lines() {
+        let line = without_comment(raw).trim()
+        if line.starts_with("[") && line.ends_with("]") {
+            inside = std.text.ascii_lower_str(line[1..line.len() - 1].trim()) == "extensions"
+            continue
+        }
+        if !inside { continue }
+        let parts = line.split_once("=") ?? continue
+        if std.text.ascii_lower_str(parts.before.trim()) != "refstorage" { continue }
+        let value = std.text.ascii_lower_str(parts.after.replace("\"", "").trim())
+        if value == "reftable" || value.starts_with("reftable:") { return true }
+    }
+    false
+}
+
+priv fn repo_at(root: str, entry: str, dir: str) -> Repo needs { std.sys.Fs } {
+    let common = common_dir(dir)
+    Repo { root: root.clone(), entry: entry.clone(), dir: dir.clone(), reftable: says_reftable(text_of(std.path.join(common, "config")) ?? ""), common }
+}
+
+/// Whether the folder is a git folder itself, such as a bare repository.
+priv fn is_git_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if !is_file(std.path.join(dir, "HEAD")) { return false }
+    let common = common_dir(dir)
+    is_dir(std.path.join(common, "objects")) && is_dir(std.path.join(common, "refs"))
+}
+
+priv fn walk_up(start: str, git_dirs: bool) -> Option<Repo> needs { std.sys.Fs } {
+    let at = start.clone()
+    loop {
+        let entry = std.path.join(at, ".git")
+        if git_dir_at(entry) is .Some(dir) { return .Some(repo_at(at, entry, dir)) }
+        if git_dirs && is_git_dir(at) { return .Some(repo_at(at, at, at)) }
+        let up = std.path.parent(at) ?? return .None
+        if up == at { return .None }
+        at = up
+    }
+}
+
+/// The repository that holds `dir`, an absolute path. It follows the real path, as git does: a folder reached through a
+/// link may lie in another checkout than its spelling says. `git_dirs` also takes a bare repository.
+pub fn find(dir: str, git_dirs: bool = false) -> Option<Repo> needs { std.sys.Fs } {
+    let spelled = std.path.normalize(dir)
+    let real = std.sys.Fs.resolve(spelled) ?? spelled
+    if real == spelled { return walk_up(spelled, git_dirs) }
+    let found = walk_up(real, git_dirs) ?? return .None
+    if walk_up(spelled, git_dirs) is .Some(same) {
+        if (std.sys.Fs.resolve(same.root) ?? "") == found.root { return .Some(same.clone()) }
+    }
+    .Some(found)
+}
+
+pub fn require(dir: str, git_dirs: bool = false) -> Repo needs { std.sys.Fs } fails { Trouble } {
+    match find(dir, git_dirs) { .Some(r) => r, .None => fail Trouble { kind: .NotARepository, command: "", err: "not a repository: $dir" } }
+}
+
+/// Whether there is a work tree here, unlike in a bare repository.
+pub fn Repo.has_tree(r: Repo) -> bool { r.root != r.dir }
+
+pub fn Repo.is_linked(r: Repo) -> bool needs { std.sys.Fs } { r.dir != r.common && is_file(std.path.join(r.dir, "commondir")) }
+
+/// The main checkout of a linked worktree, which names the project; the shared git folder when that one is bare.
+pub fn Repo.primary_root(r: Repo) -> str needs { std.sys.Fs } {
+    if (std.path.file_name(r.common) ?? "") == ".git" { return std.path.parent(r.common) ?? r.common }
+    if r.is_linked() { r.common.clone() } else { r.root.clone() }
+}
+
+/// `dir` below the root with a slash at its end, empty for the root, `.None` outside.
+pub fn Repo.prefix_of(r: Repo, dir: str) -> Option<str> {
+    let at = std.path.normalize(dir)
+    if at == r.root { return .Some("") }
+    let base = if r.root == "/" { "/" } else { "${r.root}/" }
+    if !at.starts_with(base) { return .None }
+    .Some("${at[base.len()..at.len()]}/")
+}
+
+/// The file whose change tells that HEAD moved.
+pub fn Repo.head_file(r: Repo) -> str { std.path.join(r.dir, "HEAD") }
+
+/// A ref as its file or `packed-refs` has it: an object id, or `ref: …`.
+priv fn read_ref(r: Repo, name: str) -> Option<str> needs { std.sys.Fs } {
+    for base in [r.dir.clone(), r.common.clone()] {
+        let value = (text_of(std.path.join(base, name)) ?? "").trim()
+        if !value.is_empty() { return .Some(value) }
+    }
+    for line in (text_of(std.path.join(r.common, "packed-refs")) ?? "").lines() {
+        let parts = line.split_once(" ") ?? continue
+        if parts.after.trim() == name && !line.starts_with("#") { return .Some(parts.before) }
+    }
+    .None
+}
+
+priv fn commit_of(r: Repo, name: str) -> Option<str> needs { std.sys.Fs } {
+    let at = name.clone()
+    for _ in 0..5 {
+        let value = read_ref(r, at) ?? return .None
+        if !value.starts_with("ref:") { return .Some(value) }
+        at = value[4..value.len()].trim()
+    }
+    .None
+}
+
+/// Where HEAD stands. Reads files only, except in a repository with reftables.
+pub fn Repo.head(r: Repo) -> Head needs { std.sys.Fs, std.sys.Process } {
+    if r.reftable {
+        return Head { ref_name: r.line_of(["symbolic-ref", "-q", "HEAD"]), commit: r.line_of(["rev-parse", "-q", "--verify", "HEAD"]) }
+    }
+    let value = (text_of(r.head_file()) ?? "").trim()
+    if !value.starts_with("ref:") { return Head { commit: if value.is_empty() { .None } else { .Some(value) } } }
+    let name = value[4..value.len()].trim()
+    Head { commit: commit_of(r, name), ref_name: .Some(name) }
+}
+
+pub fn Repo.branch(r: Repo) -> Option<str> needs { std.sys.Fs, std.sys.Process } { r.head().branch() }
+
+/// The branch `origin`, else `upstream`, calls its default.
+pub fn Repo.default_branch(r: Repo) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    for remote in ["origin", "upstream"] {
+        let name = "refs/remotes/$remote/HEAD"
+        let target = if r.reftable { r.line_of(["symbolic-ref", "-q", name.clone()]) ?? "" } else {
+            let value = read_ref(r, name) ?? ""
+            if value.starts_with("ref:") { value[4..value.len()].trim() } else { "" }
+        }
+        let prefix = "refs/remotes/$remote/"
+        if target.starts_with(prefix) && target.len() > prefix.len() { return .Some(target[prefix.len()..target.len()].clone()) }
+    }
+    .None
+}
+
+/// Whether git keeps such a file for this checkout.
+priv fn Repo.holds(r: Repo, name: str) -> bool needs { std.sys.Fs } { stat_of(std.path.join(r.dir, name)) is .Some(_) }
+
+/// The merge, rebase, cherry-pick, revert or am under way here, or `unmerged-index`.
+pub fn Repo.operation(r: Repo) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if r.holds("rebase-merge") { return .Some("rebase") }
+    if r.holds("rebase-apply") { return .Some(if r.holds("rebase-apply/applying") { "am" } else { "rebase" }) }
+    if r.holds("MERGE_HEAD") { return .Some("merge") }
+    if r.holds("CHERRY_PICK_HEAD") { return .Some("cherry-pick") }
+    if r.holds("REVERT_HEAD") { return .Some("revert") }
+    for raw in (text_of(std.path.join(r.dir, "sequencer/todo")) ?? "").lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("revert ") { return .Some("revert") }
+        if line.starts_with("pick ") { return .Some("cherry-pick") }
+        break
+    }
+    if r.read(["ls-files", "--unmerged"])?.is_empty() { .None } else { .Some("unmerged-index") }
+}
+
+test "a config file chooses reftable with quotes and comments around it" {
+    assert says_reftable("[extensions]\n\trefStorage = reftable\n")
+    assert says_reftable("[extensions]\nrefstorage = \"reftable\" ; comment\n")
+    assert !says_reftable("[extensions]\nrefstorage = files\n")
+    assert !says_reftable("[core]\nrefstorage = reftable\n")
+    assert !says_reftable("[extensions]\n# refstorage = reftable\n")
+}
+
+test "the pointer in a .git file" {
+    assert pointer_target("gitdir: /a/b/.git/worktrees/x\n") == .Some("/a/b/.git/worktrees/x")
+    assert pointer_target("gitdir:../relative") == .Some("../relative")
+    assert pointer_target("not a pointer") is .None
+    assert pointer_target("gitdir:   ") is .None
+}
