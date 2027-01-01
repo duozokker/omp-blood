@@ -1,0 +1,260 @@
+/// `omp stream` between a session and a server of our own, over real sockets; upstream's `streamer` and `publisher` cases.
+namespace omp.stream
+
+priv layer Account.Given(token: str): Account { fn token() -> str fails { AccountError } { token.clone() } }
+
+layer Wires = { std.sys.Host, tls.Unaudited, http.LiteralLookup, std.tasks.PoolTasks }
+
+/// The stream server: one connection at a time.
+priv struct Fake { heard: Vec<str> = [], out: Vec<str> = [], cut: bool = false, over: bool = false, refuse: u16 = 0 }
+
+priv fn framed(opcode: u8, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut out, true, opcode, data, .None)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn serve_host(fake: std.sync.Shared<std.sync.Mutex<Fake>>, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let sock = http.Socket.from_fd(move fd)?
+    let soon = http.read_deadline(std.sys.Clock.now(), 5_000)
+    defer sock.close_before(soon)
+    let key = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4_096, soon)? else { return }
+        if line.is_empty() { break }
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
+        if std.text.ascii_lower_str(line) == "authorization: bearer contract-token" { std.sync.Shared.with_mutex(fake) { mut f => f.heard.push("token") } }
+    }
+    sock.write_all("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n", soon)?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let until = http.read_deadline(std.sys.Clock.now(), 5_000)
+        let (out, stop, refuse) = std.sync.Shared.with_mutex(fake) { mut f => (std.mem.take(mut f.out), f.cut || f.over, f.refuse) }
+        if refuse > 0 {
+            let body = std.bytes.Bytes.new()
+            body.push_u16_be(refuse)
+            sock.write_all(framed(8, body.view_of()).view_of(), until)?
+            return
+        }
+        for text in out { sock.write_all(framed(1, std.bytes.of_str(text).view_of()).view_of(), until)? }
+        if stop { return }
+        let chunk = std.bytes.Bytes.new()
+        let got = sock.read(mut chunk, 65_536, http.read_deadline(std.sys.Clock.now(), 3)) catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { return }, _ => return }
+        if got == 0 { return }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let .Frame { frame, consumed } = http.ws_decode_frame(rx.view_of(), 67_108_864) else { break }
+            let (opcode, data) = (frame.opcode, frame.payload.clone())
+            rx.consume(consumed)
+            if opcode == 8 { return }
+            if opcode != 1 { continue }
+            let text = std.text.from_utf8_lossy(data.view_of())
+            std.sync.Shared.with_mutex(fake) { mut f =>
+                f.heard.push(text.clone())
+                if text.contains(r#""t":"hello""#) { f.out.push(r#"{"t":"welcome","proto":1,"channel":"contract-test","url":"http://w/contract-test","user":"contract-host"}"#) }
+            }
+        }
+    }
+}
+
+priv fn serve_all(fake: std.sync.Shared<std.sync.Mutex<Fake>>, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    while !std.sync.Shared.with_mutex(fake, { mut f => f.over }) {
+        match move (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => {
+                serve_host(fake, move fd) ?? ()
+                std.sync.Shared.with_mutex(fake) { mut f => f.cut = false }
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(3)),
+        }
+    }
+}
+
+/// What the server heard since the last call, up to and with the first line that has `what`.
+priv fn heard(fake: std.sync.Shared<std.sync.Mutex<Fake>>, what: str) -> str needs { std.sys.Clock } {
+    for _ in 0..2000u64 {
+        let found: Option<str> = std.sync.Shared.with_mutex(fake) { mut f =>
+            for i in 0..f.heard.len() {
+                if !f.heard[i].contains(what) { continue }
+                let out = std.text.join(f.heard.slice(0, i + 1), "\n")
+                f.heard = f.heard.slice(i + 1, f.heard.len())
+                return .Some(out)
+            }
+            .None
+        }
+        if found is .Some(text) { return text.clone() }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    "nothing like $what"
+}
+
+priv fn server_says(fake: std.sync.Shared<std.sync.Mutex<Fake>>, line: str) { std.sync.Shared.with_mutex(fake) { mut f => f.out.push(line.clone()) } }
+
+/// The next line for a session, or why there is none.
+priv fn next_line(mut peer: omp.collab.LocalPeer) -> str needs { std.sys.Net, std.sys.Clock } {
+    match (try peer.line(1_000_000, std.sys.Clock.now() + 5_000_000_000)) { .Ok(.Some(l)) => l.clone(), .Ok(.None) => "closed", .Err(_) => "nothing" }
+}
+
+priv fn session_says(peer: omp.collab.LocalPeer, lines: Vec<str>) needs { std.sys.Net, std.sys.Clock } { for l in lines { let _ = try peer.send(l, std.sys.Clock.now() + 5_000_000_000) } }
+
+/// The session and the server of the first test, one after the other. Answers what went wrong, or nothing.
+priv fn replay_story(fake: std.sync.Shared<std.sync.Mutex<Fake>>, hub: Hub, path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    defer hub.close("stream stopped", 0)
+    let found = move (try omp.collab.call_local(path))
+    match move found {
+        .Ok(peer) => tell_story(fake, hub, move peer),
+        .Err(_) => "no connection",
+    }
+}
+
+priv fn tell_story(fake: std.sync.Shared<std.sync.Mutex<Fake>>, hub: Hub, move peer: omp.collab.LocalPeer) -> str needs { std.sys.Net, std.sys.Clock } {
+    defer omp.collab.LocalPeer.close(move peer)
+    if heard(fake, "hello") != "token\n{\"t\":\"hello\",\"proto\":1,\"title\":\"Contract test\"}" { return "first hello" }
+    let rows: Vec<str> = ["history-$n" for n in 0..2002u64]
+    session_says(peer, [
+        r#"{"t":"hello","proto":1,"sessionId":"session-1","title":"Pane one","cols":80,"rows":2}"#, Change.History { rows }.to_json().encode(), r#"{"t":"viewport","rows":["old-a","old-b"]}"#
+        r#"{"t":"patch","rows":2,"ops":[[1,"old-B"],[-1,"ignored"],[99,"ignored"]]}"#, r#"{"t":"paused","paused":true}"#
+    ])
+    if !heard(fake, "pane-open").ends_with(r#"{"t":"pane-open","pane":1,"title":"Pane one","cols":80,"rows":2}"#) { return "pane-open" }
+    if !heard(fake, r#""t":"patch""#).ends_with(r#"{"t":"patch","pane":1,"ops":[[1,"old-B"],[-1,"ignored"],[99,"ignored"]],"rows":2}"#) { return "patch" }
+    if !heard(fake, "paused").contains(r#"{"t":"paused","pane":1,"paused":true}"#) { return "paused" }
+    server_says(fake, r#"{"t":"viewers","n":7}"#)
+    server_says(fake, r#"{"t":"chat","msg":{"id":1,"name":"viewer","text":"hello","ts":1700000000000}}"#)
+    // The first welcome may be older than the one of the server.
+    let said = next_line(mut peer)
+    if said.contains(r#""channel":"""#) { said = next_line(mut peer) }
+    while said.contains("welcome") { said = next_line(mut peer) }
+    if said != r#"{"t":"viewers","n":7}"# { return "viewers: $said" }
+    said = next_line(mut peer)
+    if said != r#"{"t":"chat","msg":{"id":1,"name":"viewer","text":"hello","ts":1700000000000}}"# { return "chat: $said" }
+    hub.say("  hi all ")
+    hub.say("/title Another")
+    if heard(fake, "title") != "{\"t\":\"chat\",\"text\":\"hi all\"}\n{\"t\":\"title\",\"title\":\"Another\"}" { return "typed" }
+    // The server goes away and comes back: it gets everything there is.
+    std.sync.Shared.with_mutex(fake) { mut f => f.cut = true }
+    let kept: Vec<str> = ["history-$n" for n in 2..2002u64]
+    let again = heard(fake, "paused")
+    if again != "token\n{\"t\":\"hello\",\"proto\":1,\"title\":\"Another\"}\n{\"t\":\"pane-open\",\"pane\":1,\"title\":\"Pane one\",\"cols\":80,\"rows\":2}\n${Change.History { rows: kept }.to_json(.Some(1)).encode()}\n{\"t\":\"viewport\",\"pane\":1,\"rows\":[\"old-a\",\"old-B\"]}\n{\"t\":\"paused\",\"pane\":1,\"paused\":true}" { return "replay: ${omp.util.utf16_prefix(again, 300)}" }
+    session_says(peer, [r#"{"t":"reset"}"#, r#"{"t":"history","rows":["after-reset"]}"#])
+    let _ = heard(fake, "after-reset")
+    std.sync.Shared.with_mutex(fake) { mut f => f.cut = true }
+    if !heard(fake, "paused").contains(r#"{"t":"history","pane":1,"rows":["after-reset"]}"#) { return "second replay" }
+    ""
+}
+
+priv fn note_event(log: std.sync.Shared<std.sync.Mutex<str>>, e: Event) needs { std.sys.Clock } {
+    let (line, is_error) = e.line()
+    if !line.is_empty() { std.sync.Shared.with_mutex(log) { mut s => s = "$s${if is_error { "!" } else { "" }}$line\n" } }
+}
+
+test "screens reach the server, and again after it was away" {
+    provide { Wires, Account.Given("contract-token") } {
+        let t = std.r#test.TempDir.with_prefix("stream")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = omp.collab.endpoint(t.path(), "stream")
+        let sessions = omp.collab.listen_local(path)?
+        defer std.sys.Net.close_quiet(move sessions)
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server, true)?
+        let address = host_url("http://127.0.0.1:${std.sys.Net.local_port(server)?}/")?
+        let fake = std.sync.Shared.new_mutex<Fake>(Fake {})
+        defer fake.release_mutex()
+        let log = std.sync.Shared.new_mutex<str>("")
+        defer log.release_mutex()
+        let hub = Hub.new("Contract test", 10)
+        defer Hub.release(move hub)
+        scope {
+            let a = fork { serve_all(fake, server) }
+            let b = fork { replay_story(fake, hub, path) }
+            let code = hub.run(sessions, address, omp.collab.Patience {}, { e => note_event(log, e) })
+            let trouble = std.tasks.Task.join_ok(move b)
+            std.sync.Shared.with_mutex(fake) { mut f => f.over = true }
+            std.tasks.Task.join_ok(move a)
+            assert trouble == "" && code == 0
+        }
+        let text = std.sync.Shared.with_mutex(log) { mut s => s.clone() }
+        assert text.starts_with("connecting your stencil.so channel\ntitle: Contract test\n")
+        for line in ["live: http://w/contract-test", "pane attached: #1 Pane one 80x2", "viewers: 7", "] viewer: hello", "title: Another", "!stream server connection lost; retrying in 0s"] { assert text.contains("$line\n") }
+    }
+}
+
+test "a server that turns the stream away ends it" {
+    provide { Wires, Account.Given("contract-token") } {
+        let t = std.r#test.TempDir.with_prefix("stream")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let sessions = omp.collab.listen_local(omp.collab.endpoint(t.path(), "stream"))?
+        defer std.sys.Net.close_quiet(move sessions)
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server, true)?
+        let address = "ws://127.0.0.1:${std.sys.Net.local_port(server)?}/ws/host"
+        let fake = std.sync.Shared.new_mutex<Fake>(Fake { refuse: 4009 })
+        defer fake.release_mutex()
+        let log = std.sync.Shared.new_mutex<str>("")
+        defer log.release_mutex()
+        let hub = Hub.new("T", 10)
+        defer Hub.release(move hub)
+        scope {
+            let a = fork { serve_all(fake, server) }
+            assert hub.run(sessions, address, omp.collab.Patience {}, { e => note_event(log, e) }) == 1
+            std.sync.Shared.with_mutex(fake) { mut f => f.over = true }
+            std.tasks.Task.join_ok(move a)
+        }
+        assert std.sync.Shared.with_mutex(log) { mut s => s.ends_with("!your channel already has a live host\n") }
+    }
+}
+
+/// Plays `omp stream` for one session: welcomes it, and says what it sent.
+priv fn play_streamer(listener: std.os.Fd, feed: Feed) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    for _ in 0..1000u64 {
+        if move omp.collab.accept_local(listener) is .Some(peer) {
+            let out = next_line(mut peer)
+            session_says(peer, [r#"{"t":"welcome","proto":1,"channel":"test","url":"test"}"#, r#"{"t":"viewers","n":3}"#])
+            for _ in 0..1u64 { out = "$out\n${next_line(mut peer)}" }
+            feed.paint(Paint { cols: 80, rows: 24, page: ["one", "TWO", "three"] })
+            out = "$out\n${next_line(mut peer)}"
+            session_says(peer, [r#"{"t":"bye","reason":"stream ended"}"#])
+            omp.collab.LocalPeer.close(move peer)
+            return out
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    "nobody came"
+}
+
+test "a session publishes its screen until the stream ends" {
+    provide { Wires } {
+        let t = std.r#test.TempDir.with_prefix("stream")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = omp.collab.endpoint(t.path(), "stream")
+        match move attach(path, "s", "t", 80, 24) {
+            .None => {},
+            .Some(place) => {
+                let Attached { peer } = move place
+                omp.collab.LocalPeer.close(move peer)
+                assert false
+            },
+        }
+        let sessions = omp.collab.listen_local(path)?
+        defer std.sys.Net.close_quiet(move sessions)
+        let feed = Feed.new(80, 24, Redactor.new([], []))
+        defer Feed.release(move feed)
+        feed.paint(Paint { cols: 80, rows: 24, page: ["one", "two", "three"] })
+        let seen = std.sync.Shared.new_mutex<str>("")
+        defer seen.release_mutex()
+        scope {
+            let a = fork { play_streamer(sessions, feed) }
+            if move attach(path, "session-1", "publisher-test", 80, 24) is .Some(place) {
+                place.publish(feed, { w => std.sync.Shared.with_mutex(seen) { mut s => s = "$s${match w { .Viewers { count } => "$count ", .Chat { text, .. } => text.clone(), .Over => "over" }}" } })
+            }
+            assert std.tasks.Task.join_ok(move a) == "{\"t\":\"hello\",\"proto\":1,\"sessionId\":\"session-1\",\"title\":\"publisher-test\",\"cols\":80,\"rows\":24}\n{\"t\":\"viewport\",\"rows\":[\"one\",\"two\",\"three\"]}\n{\"t\":\"patch\",\"ops\":[[1,\"TWO\"]],\"rows\":3}"
+        }
+        assert std.sync.Shared.with_mutex(seen) { mut s => s.clone() } == "0 3 over"
+    }
+}
+
+test "addresses of a stream server" {
+    assert host_url("https://live.omp.sh")? == "wss://live.omp.sh/ws/host" && host_url("http://localhost:8080/base//?q#f")? == "ws://localhost:8080/base/ws/host"
+    assert (try host_url("ftp://x")) is .Err(StreamError { message: "stream server URL must use http, https, ws, or wss: ftp://x" })
+    assert (try host_url("nonsense")) is .Err(StreamError { message: "invalid stream server URL: nonsense" })
+}
