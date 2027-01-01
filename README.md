@@ -7,7 +7,7 @@ A rewrite of the coding agent [oh-my-pi](https://github.com/can1357/oh-my-pi) (`
 > affiliated with this project. For the real thing, with support and docs, go to
 > [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi).
 
-**Status: work in progress.** 3,551 of 6,388 upstream behaviours are proven by a test or a recorded run against the
+**Status: work in progress.** 3,722 of 6,388 upstream behaviours are proven by a test or a recorded run against the
 original. What is missing says "not ported yet" instead of pretending. The lists are in [docs/port](docs/port).
 
 ## What works
@@ -18,11 +18,12 @@ Checked with the built program, or package by package, against fake servers on o
 |---|---|
 | **One question** | `omp -p "…"`, piped input, `--mode json`, `--continue`, exit codes and error texts |
 | **Chat** | `omp` opens the full-screen chat: streaming answers, approvals, questions, model picker, settings, themes, session list. Parts of the screens still differ from the original |
-| **Tools** | `read`, `write`, `edit`, `grep`, `glob`, `bash` with its own shell engine, subagents, to-do lists, MCP servers and `/mcp` |
+| **Tools** | `read`, `write`, `edit`, `grep`, `glob`, `bash` with its own shell engine, subagents, to-do lists, code cells, web search and pages, long-term memory, MCP servers and `/mcp` |
 | **Models** | OpenAI-compatible, Anthropic, OpenAI Responses, Codex, Azure, Google, Bedrock, Ollama and some more formats, retries, the original's model catalogue |
 | **Sessions** | Reads and writes the original's session files |
+| **Git and editors** | `omp commit` and `/commit`, the git screens, `omp acp` for editors. Each still has open rows in the lists |
 
-Written and tested on its own, but not connected to the program yet: web search and web pages, long-term memory, extensions, language servers, `omp commit`, editor protocol (ACP).
+Written and tested on its own, but not connected to the program yet: JavaScript extensions, and what language servers report after an edit.
 
 ## Build
 
@@ -45,6 +46,8 @@ HOME=/tmp/omp-try ./omp
 
 ## What is different from the original
 
+- **Claude subscriptions:** the original presents itself to Anthropic as the official Claude Code client. This port does not: it signs in
+  as omp. Whether Anthropic accepts that is untested; it may refuse such requests or bill them differently. API keys are not affected.
 - **JavaScript extensions** run in the `bun` or `node` on your machine, as a separate process. Without one of them, extensions are not loaded.
 - **Saved secrets** are kept in a file only you can read. The system keychain is not used yet.
 - **The exported session page** loads its viewer from the original's address.
