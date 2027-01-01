@@ -1,0 +1,275 @@
+/// Keeps `stats-blood.db` in step with the transcripts. The file is only an index: it can be deleted at any time and the
+/// next sync builds it again. The original's `stats.db` stays untouched beside it, because its triggers and sums are
+/// maintained by code that changes with each of its versions; the tables here have the same names and columns.
+namespace omp.session
+
+priv const STATS_TABLES: str = "
+CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_file TEXT NOT NULL, entry_id TEXT NOT NULL,
+  folder TEXT NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL, api TEXT NOT NULL, timestamp INTEGER NOT NULL,
+  duration INTEGER, ttft INTEGER, stop_reason TEXT NOT NULL, error_message TEXT, input_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL,
+  total_tokens INTEGER NOT NULL, premium_requests REAL NOT NULL, aiu_nano REAL, cost_input REAL NOT NULL,
+  cost_output REAL NOT NULL, cost_cache_read REAL NOT NULL, cost_cache_write REAL NOT NULL, cost_total REAL NOT NULL,
+  cost_no_cache_input REAL, cost_unpriced INTEGER NOT NULL DEFAULT 0, agent_type TEXT NOT NULL DEFAULT 'main',
+  service_tier TEXT, purpose TEXT, UNIQUE(session_file, entry_id));
+CREATE INDEX IF NOT EXISTS idx_messages_timestamp_entry ON messages(timestamp, entry_id);
+CREATE TABLE IF NOT EXISTS tool_calls (id INTEGER PRIMARY KEY AUTOINCREMENT, session_file TEXT NOT NULL, entry_id TEXT NOT NULL,
+  tool_call_id TEXT NOT NULL, folder TEXT NOT NULL, tool_name TEXT NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL,
+  timestamp INTEGER NOT NULL, agent_type TEXT NOT NULL DEFAULT 'main', calls_in_turn INTEGER NOT NULL DEFAULT 1,
+  args_chars INTEGER NOT NULL DEFAULT 0, result_chars INTEGER, is_error INTEGER, UNIQUE(session_file, tool_call_id));
+CREATE INDEX IF NOT EXISTS idx_tool_calls_timestamp_entry ON tool_calls(timestamp, entry_id);
+CREATE TABLE IF NOT EXISTS file_offsets (session_file TEXT PRIMARY KEY, offset INTEGER NOT NULL, last_modified INTEGER NOT NULL,
+  size INTEGER NOT NULL, inode INTEGER NOT NULL, checkpoint TEXT NOT NULL, tiers TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"
+
+/// The statistics file of an agent folder; it lies beside that folder, as the original's does.
+pub fn stats_file(agent: str) -> str { std.path.join(std.path.parent(agent) ?? agent, "stats-blood.db") }
+
+priv fn open_stats(agent: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } { open_db(stats_file(agent), "meta", STATS_TABLES)? }
+
+/// Runs `job` on the statistics, which are created empty when they are missing.
+pub fn with_stats<T>(agent: str, job: |mut bsqlite.Database| -> T from { job } fails E) -> T
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    let db = open_stats(agent)?
+    defer bsqlite.Database.close(move db)
+    job(mut db)?
+}
+
+/// A sync that could not run or finish. What it stored before stays.
+pub struct SyncError { pub message: str }
+
+pub struct Synced {
+    /// Prompts and model calls read, whether or not they were new to the index.
+    pub entries: u64 = 0
+    /// Transcripts they came from.
+    pub files: u64 = 0
+}
+
+struct Mark { offset: u64, modified: i64, size: u64, inode: u64, checkpoint: str, tiers: Vec<(str, str)> }
+
+priv fn is_skipped_dir(name: str) -> bool { name == "local" || name == "node_modules" || name.starts_with(".omp-gc-compress-") }
+
+/// Links are not followed: a working copy a session keeps may link in circles.
+priv fn transcripts_below(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir { if !is_skipped_dir(e.name) { transcripts_below(path, mut out) } } else if e.kind is .File && e.name.ends_with(".jsonl") { out.push(path) }
+    }
+}
+
+/// Whether a sync would read this path, given below the sessions folder.
+pub fn is_counted(relative: str) -> bool {
+    let parts = relative.split("/")
+    parts.len() > 1 && relative.ends_with(".jsonl") && !parts.any({ p => is_skipped_dir(p) })
+}
+
+/// Every transcript, the recent ones first, and among those in the order they were begun: a fork comes after the session
+/// it copied from, which then keeps the copied calls.
+priv fn in_reading_order(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let found: Vec<str> = []
+    for e in std.sys.Fs.list(root) ?? [] { if e.kind is .Dir { transcripts_below(std.path.join(root, e.name), mut found) } }
+    let now = now_ms()
+    let ranked: Vec<(u64, i64, str)> = []
+    for path in found {
+        let .Ok(st) = (try std.sys.Fs.stat(path)) else { continue }
+        let age = now - st.modified.ns / 1000000
+        let tier: u64 = if age <= 86400000 { 0 } else if age <= 604800000 { 1 } else { 2 }
+        ranked.push((tier, begun(path, st.modified.ns), path.clone()))
+    }
+    ranked.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } })
+    ranked.map({ r => r.2.clone() })
+}
+
+/// When the session of a transcript began, from the file name it or its folder carries.
+priv fn begun(path: str, otherwise: i64) -> i64 {
+    for part in path.split("/") { if parse_file_name(part) is .Some(t) { return t.0 * 1000000 } }
+    otherwise
+}
+
+priv fn reading_marks(mut db: bsqlite.Database) -> Map<str, Mark> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<str, Mark> = Map.new()
+    for r in db.query("SELECT session_file, offset, last_modified, size, inode, checkpoint, tiers FROM file_offsets")?.rows {
+        out.insert(text_col(r, 0), Mark {
+            offset: int_col(r, 1).to_u64(), modified: int_col(r, 2), size: int_col(r, 3).to_u64(), inode: int_col(r, 4).to_u64()
+            checkpoint: text_col(r, 5), tiers: tiers_by_family(std.json.Value.parse(text_col(r, 6)) ?? .Null)
+        })
+    }
+    out
+}
+
+priv fn last_bytes_hash(bytes: [u8], end: u64) -> str {
+    let from: u64 = if end > 256 { end - 256 } else { 0 }
+    std.enc.hex_str(std.crypto.sha256(bytes[from..end]))
+}
+
+priv fn put_mark(mut db: bsqlite.Database, path: str, m: Mark) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tiers = omp.core.Obj.new()
+    for (family, tier) in m.tiers { tiers.text(family, tier) }
+    let args: Vec<bsqlite.OwnedVal> = [text_val(path), .Int(m.offset.to_i64()), .Int(m.modified), .Int(m.size.to_i64()), .Int(m.inode.to_i64()), text_val(m.checkpoint), text_val(omp.core.Obj.done(move tiers).encode())]
+    let _ = db.exec_params("INSERT OR REPLACE INTO file_offsets (session_file, offset, last_modified, size, inode, checkpoint, tiers) VALUES (?, ?, ?, ?, ?, ?, ?)", args.view_of())?
+}
+
+priv fn real_or_null(x: Option<f64>) -> bsqlite.OwnedVal {
+    let .Some(n) = x else { return .Null }
+    if std.f64.floor(n) == n { .Int(n.to_i64()) } else { .Real(n) }
+}
+
+priv fn maybe_text(x: Option<str>) -> bsqlite.OwnedVal { match x { .Some(s) => text_val(s), .None => .Null } }
+
+/// Where the rows of one transcript go.
+struct Origin { path: str, folder: str, agent: str }
+
+/// Whether another transcript already holds this entry: a fork copies entries with their ids and times.
+priv fn is_held(mut db: bsqlite.Database, table: str, entry: str, at: i64, path: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [.Int(at), text_val(entry), text_val(path)]
+    !db.query_params("SELECT 1 FROM $table WHERE timestamp = ? AND entry_id = ? AND session_file != ? LIMIT 1", args.view_of())?.rows.is_empty()
+}
+
+priv fn put_call(mut db: bsqlite.Database, s: Origin, c: ModelCall, mut prices: Prices) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if is_held(mut db, "messages", c.entry, c.at, s.path)? { return }
+    let p = prices.price(c.provider, c.model, c.usage, c.at)
+    let nano = number_at(omp.core.at(c.usage, "aiu") ?? .Null, "nano")
+    if nano is .Some(n) { if n < 0.0 { nano = .None } }
+    let args: Vec<bsqlite.OwnedVal> = [
+        text_val(s.path), text_val(c.entry), text_val(s.folder), text_val(c.model), text_val(c.provider), text_val(c.api), .Int(c.at)
+        real_or_null(c.duration), real_or_null(c.first), text_val(c.stop), maybe_text(c.error)
+        .Int(count_in(c.usage, "input").to_i64()), .Int(count_in(c.usage, "output").to_i64()), .Int(count_in(c.usage, "cacheRead").to_i64()), .Int(count_in(c.usage, "cacheWrite").to_i64())
+        .Int(c.total.to_i64()), .Real(c.premium), match nano { .Some(n) => .Real(n), .None => .Null }
+        .Real(p.cost.input), .Real(p.cost.output), .Real(p.cost.cache_read), .Real(p.cost.cache_write), .Real(p.cost.total)
+        .Real(prices.without_cache(c.provider, c.model, c.usage, c.at)), .Int(if p.unpriced { 1 } else { 0 })
+        text_val(s.agent), maybe_text(c.tier), maybe_text(c.purpose)
+    ]
+    let _ = db.exec_params("INSERT OR IGNORE INTO messages (session_file, entry_id, folder, model, provider, api, timestamp, duration, ttft, stop_reason,
+error_message, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, premium_requests, aiu_nano, cost_input, cost_output,
+cost_cache_read, cost_cache_write, cost_total, cost_no_cache_input, cost_unpriced, agent_type, service_tier, purpose)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args.view_of())?
+}
+
+priv fn put_tool(mut db: bsqlite.Database, s: Origin, t: ToolUse) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if is_held(mut db, "tool_calls", t.entry, t.at, s.path)? { return }
+    let args: Vec<bsqlite.OwnedVal> = [
+        text_val(s.path), text_val(t.entry), text_val(t.id), text_val(s.folder), text_val(t.name), text_val(t.model), text_val(t.provider)
+        .Int(t.at), text_val(s.agent), .Int(t.in_turn.to_i64()), .Int(t.args.to_i64())
+    ]
+    let _ = db.exec_params("INSERT OR IGNORE INTO tool_calls (session_file, entry_id, tool_call_id, folder, tool_name, model, provider, timestamp, agent_type, calls_in_turn, args_chars)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args.view_of())?
+}
+
+priv fn put_end(mut db: bsqlite.Database, path: str, e: ToolEnd) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [.Int(e.chars.to_i64()), .Int(if e.is_error { 1 } else { 0 }), text_val(path), text_val(e.id)]
+    let _ = db.exec_params("UPDATE tool_calls SET result_chars = ?, is_error = ? WHERE session_file = ? AND tool_call_id = ? AND result_chars IS NULL", args.view_of())?
+}
+
+/// What is stored of a transcript, as `table entry time` keys.
+priv fn held_by(mut db: bsqlite.Database, path: str) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Set<str> = Set.new()
+    for table in ["messages", "tool_calls"] {
+        let args: Vec<bsqlite.OwnedVal> = [text_val(path)]
+        for r in db.query_params("SELECT entry_id, timestamp FROM $table WHERE session_file = ?", args.view_of())?.rows { let _ = out.insert("$table ${text_col(r, 0)} ${int_col(r, 1)}") }
+    }
+    out
+}
+
+/// Removes the rows of transcripts and returns how many calls of models that were. Used when sessions are deleted.
+pub fn forget_stats(mut db: bsqlite.Database, paths: Vec<str>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let gone: u64 = 0
+    for path in paths {
+        for table in ["messages", "tool_calls", "file_offsets"] {
+            let args: Vec<bsqlite.OwnedVal> = [text_val(path)]
+            let n = db.exec_params("DELETE FROM $table WHERE session_file = ?", args.view_of())?
+            if table != "file_offsets" { gone += n.to_u64() }
+        }
+    }
+    gone
+}
+
+priv const REREAD: str = "INSERT OR REPLACE INTO meta (key, value) VALUES ('reread', 'pending')"
+
+/// What was read of one transcript, ready to be stored.
+struct Harvest { source: Origin, mark: Mark, rows: Reader, is_whole: bool }
+
+/// Stores it in one step. A transcript read from its start replaces what was known of it; when calls vanished from it, a
+/// fork may still hold them, so everything is read once more.
+priv fn store(mut db: bsqlite.Database, r: Harvest, mut prices: Prices) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if r.is_whole {
+        let before = held_by(mut db, r.source.path)?
+        for c in r.rows.calls { let _ = before.remove("messages ${c.entry} ${c.at}") }
+        for t in r.rows.tools { let _ = before.remove("tool_calls ${t.entry} ${t.at}") }
+        if !before.is_empty() { let _ = db.exec(REREAD)? }
+        let _ = forget_stats(mut db, [r.source.path.clone()])?
+    }
+    for c in r.rows.calls { put_call(mut db, r.source, c, mut prices)? }
+    for t in r.rows.tools { put_tool(mut db, r.source, t)? }
+    for e in r.rows.ends { put_end(mut db, r.source.path, e)? }
+    put_mark(mut db, r.source.path, r.mark)?
+}
+
+/// Reads what is new in a transcript, or nothing when it has not changed. `again` reads all of it.
+priv fn read_new(root: str, path: str, known: Option<Mark>, again: bool) -> Option<Harvest> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if known is .Some(m) { if !again && m.modified == st.modified.ns && m.size == st.len && m.inode == st.inode { return .None } }
+    let bytes = std.sys.Fs.read(path)?
+    let from: u64 = 0
+    let tiers: Vec<(str, str)> = []
+    if known is .Some(m) {
+        // The same file that only grew goes on where the last sync stopped.
+        if !again && m.inode == st.inode && m.size < st.len && m.offset <= bytes.len() && last_bytes_hash(bytes.view_of(), m.offset) == m.checkpoint {
+            from = m.offset
+            tiers = m.tiers.clone()
+        }
+    }
+    let rows = read_calls(bytes.view_of()[from..bytes.len()], tiers, from == 0)
+    let end = from + rows.read
+    .Some(Harvest {
+        source: Origin { path: path.clone(), folder: stats_folder(root, path), agent: agent_type(root, path) }
+        mark: Mark { offset: end, modified: st.modified.ns, size: st.len, inode: st.inode, checkpoint: last_bytes_hash(bytes.view_of(), end), tiers: rows.tiers.clone() }
+        rows, is_whole: from == 0
+    })
+}
+
+/// One walk over transcripts; `again` reads them all from the start.
+struct Pass { root: str, files: Vec<str>, again: bool }
+
+priv fn run_pass(mut db: bsqlite.Database, p: Pass, mut prices: Prices, mut sum: Synced, progress: |u64, u64, str| -> ()) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let known = reading_marks(mut db)?
+    for i in 0..p.files.len() {
+        let path = p.files[i].clone()
+        // One transcript that cannot be read must not hide the others.
+        if (try read_new(p.root, path, known.lookup(path), p.again)) is .Ok(.Some(r)) {
+            in_write(mut db, { mut d => store(mut d, r, mut prices)? })?
+            let n = r.rows.prompts + r.rows.calls.len()
+            if !p.again && n > 0 {
+                sum.entries += n
+                sum.files += 1
+            }
+        }
+        progress(i + 1, p.files.len(), path)
+    }
+}
+
+/// Brings the statistics up to date. `only` names the transcripts that changed; nothing means all. One process at a time
+/// does this; a second one waits up to two minutes. `progress` hears how many of how many transcripts are done, and which.
+pub fn sync_stats(agent: str, only: Option<Vec<str>>, mut prices: Prices, progress: |u64, u64, str| -> ()) -> Synced needs { std.sys.Fs, std.sys.Clock } fails { SyncError } {
+    let root = sessions_root(agent)
+    let lock = take_sync_lock(agent)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let sum = Synced {}
+    let files = only ?? in_reading_order(root)
+    let done = try with_stats(agent, { mut db =>
+        run_pass(mut db, Pass { root: root.clone(), files: files.clone(), again: false }, mut prices, mut sum, progress)?
+        if only is .None && !db.query("SELECT 1 FROM meta WHERE key = 'reread'")?.rows.is_empty() {
+            run_pass(mut db, Pass { root: root.clone(), files: files.clone(), again: true }, mut prices, mut sum, { _, _, _ => () })?
+            let _ = db.exec("DELETE FROM meta WHERE key = 'reread'")?
+        }
+    })
+    if done is .Err(e) { fail SyncError { message: "${e}" } }
+    sum
+}
+
+priv fn take_sync_lock(agent: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { SyncError } {
+    let path = "${stats_file(agent)}.sync"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".") ?? ()
+    for _ in 0..24 { if (try take_lock(path)) is .Ok(fd) { return move fd } }
+    fail SyncError { message: "another omp process is still reading the sessions" }
+}
