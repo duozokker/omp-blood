@@ -1,0 +1,416 @@
+/// The commands omp brings along that write a prompt: `/review` and `/green`.
+namespace omp.ext
+
+/// Where a command runs and whether somebody can answer it.
+pub struct Here { pub cwd: str, pub has_ui: bool }
+
+priv const PICK_CHANGE: str = "4. Review a specific PR/MR"
+priv const LOAD_MORE: str = "Load more…"
+/// Open requests of the conversation that the menu offers.
+priv const FROM_TALK: u64 = 3
+
+pub fn bundled_commands() -> Vec<Command> {
+    [
+        Command { name: "review", description: "Launch interactive code review", path: "", source: "bundled" }
+        Command { name: "green", description: "Generate a prompt to iterate on CI failures until the branch is green", path: "", source: "bundled" }
+    ]
+}
+
+/// Runs one of `bundled_commands`.
+pub fn run_bundled(name: str, args: str, here: Here) -> Ran needs { App, omp.core.Front, omp.core.Session, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let text: Option<str> = match name {
+        "review" => review(omp.util.parse_command_args(args), here),
+        "green" => .Some(green(here.cwd)),
+        _ => return .Unknown,
+    }
+    match text { .Some(t) if !t.is_empty() => .Prompt(t.clone()), _ => .Done }
+}
+
+// ── /green ───────────────────────────────────────────────────────────────────
+
+priv fn green(cwd: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let o = omp.core.Obj.new()
+    let branch = "HEAD"
+    let remote = "origin"
+    if omp.git.find(cwd) is .Some(r) {
+        branch = r.branch() ?? "HEAD"
+        remote = r.config("branch.$branch.pushRemote") ?? (r.config("branch.$branch.remote") ?? "origin")
+        let tags = (try r.read(["tag", "--points-at", "HEAD"])).ok() ?? ""
+        for t in tags.lines() {
+            if t.is_empty() { continue }
+            o.text("headTag", t)
+            break
+        }
+    }
+    o.text("branch", branch)
+    o.text("remote", remote)
+    (try omp.util.render(prompt_text("ci-green-request.md") ?? "", omp.core.Obj.done(move o))).ok() ?? ""
+}
+
+// ── /review ──────────────────────────────────────────────────────────────────
+
+/// What was typed behind `/review`: a checkout, a request, and the rest as the focus.
+priv struct Asked { cwd: str, change: Option<ChangeRef> = .None, focus: str = "" }
+
+priv fn say(level: omp.core.Level, text: str) needs { omp.core.Front } { omp.core.Front.emit(.Notice { level, text: text.clone(), source: "" }) }
+
+/// One short line, whatever the text was.
+priv fn row(text: str) -> str {
+    let words: Vec<str> = []
+    for w in omp.util.sanitize_text(omp.util.single_line(text)).split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    omp.util.truncate_to_width(std.text.join(words, " "), 60)
+}
+
+priv fn short_path(path: str) -> str needs { std.sys.Env } { row(omp.util.shorten_home(path, std.sys.Env.var("HOME") ?? "")) }
+
+/// The repository of a checkout on its forge, as the program around knows it.
+priv fn default_repo(cwd: str, forge: Forge) -> str needs { App } fails { HostFault } {
+    let o = omp.core.Obj.new()
+    o.text("cwd", cwd)
+    o.text("forge", forge.name())
+    App.answer("defaultRepo", omp.core.Obj.done(move o))?.as_str() ?? ""
+}
+
+/// Only an existing folder at the start names the checkout. `#12` and `owner/repo#12` count as the next word only, since a focus
+/// may mention a request; links count anywhere.
+priv fn asked(words: Vec<str>, cwd: str) -> Asked needs { App, std.sys.Fs, std.sys.Env } fails { HostFault } {
+    let rest = words.clone()
+    let out = Asked { cwd: cwd.clone() }
+    if rest.len() > 0 && is_path(rest[0]) {
+        let dir = std.path.normalize(std.path.join(cwd, with_home(rest[0])))
+        if omp.git.is_dir(dir) {
+            out.cwd = dir
+            let _ = try rest.remove(0)
+        }
+    }
+    let own: Option<(Forge, u64)> = if rest.is_empty() { .None } else { checkout_change(rest[0]) }
+    if own is .Some((forge, number)) {
+        let label = row(rest[0])
+        let _ = try rest.remove(0)
+        let repo = match (try default_repo(out.cwd, forge)) {
+            .Ok(r) => r,
+            .Err(f) => fail HostFault { message: "Cannot resolve $label in ${short_path(out.cwd)}: ${f.message}" },
+        }
+        out.change = .Some(ChangeRef { forge, repo, number })
+    } else {
+        for i in 0..rest.len() {
+            let c = change_ref(rest[i]) ?? continue
+            if i > 0 && c.is_short { continue }
+            out.change = .Some(c)
+            let _ = try rest.remove(i)
+            break
+        }
+    }
+    out.focus = std.text.join(rest, " ")
+    out
+}
+
+/// The checkout's folder when the review is not about the session's own.
+priv fn other_checkout(cwd: str, own: str) -> Option<str> needs { std.sys.Fs } {
+    if std.path.normalize(cwd) == std.path.normalize(own) { return .None }
+    match omp.git.owner(cwd) { .Some(.Git(r)) => .Some(r.root.clone()), .Some(.Jj(j)) => .Some(j.root.clone()), .None => .Some(cwd.clone()) }
+}
+
+priv fn review(words: Vec<str>, here: Here) -> Option<str> needs { App, omp.core.Front, omp.core.Session, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let a = match (try asked(words, here.cwd)) {
+        .Ok(a) => a,
+        .Err(f) => {
+            if !here.has_ui { return .Some(f.message.clone()) }
+            say(.Error, f.message)
+            return .None
+        },
+    }
+    if a.change is .Some(c) {
+        let t = match (try change_target(a.cwd, c)) {
+            .Ok(t) => t,
+            .Err(f) => {
+                if !here.has_ui { return .Some(f.message.clone()) }
+                say(.Error, f.message)
+                return .None
+            },
+        }
+        if t.issue() is .Some(why) {
+            if !here.has_ui { return .Some("Unable to review ${c.label()}: no diff content available.") }
+            say(.Warning, why)
+            return .None
+        }
+        return .Some(review_request(t, a.focus))
+    }
+    if !here.has_ui { return .Some(review_without_diff("review-headless-request.md", "focus", a.focus, other_checkout(a.cwd, here.cwd))) }
+    menu(a, here)
+}
+
+priv fn change_target(cwd: str, c: ChangeRef) -> ReviewTarget needs { App } fails { HostFault } {
+    let o = omp.core.Obj.new()
+    o.text("cwd", cwd)
+    o.text("forge", c.forge.name())
+    o.text("repo", c.repo)
+    o.uint("number", c.number)
+    let answer = match (try App.answer("changeDiff", omp.core.Obj.done(move o))) {
+        .Ok(v) => v,
+        .Err(f) => fail HostFault {
+            message: match c.forge {
+                .GitHub => "Failed to fetch PR diff for ${c.repo}#${c.number}: ${f.message}",
+                .GitLab => "Failed to fetch MR diff for ${c.repo}!${c.number}: ${f.message}",
+            }
+        },
+    }
+    let t = review_target(c.label(), omp.core.text_or(answer, "diff", ""), "${c.label()} has no diff content available")
+    t.url = "${if c.forge == .GitHub { "pr" } else { "mr" }}://${c.repo}/${c.number}/diff"
+    // The stored copy this prompt was made from, so that reviewers read the same one.
+    if omp.core.uint_at(answer, "at") is .Some(at) { t.query = "?at=$at" }
+    t
+}
+
+priv fn newest_first<T: Clone>(list: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    for i in 0..list.len() { out.push(list[list.len() - 1 - i].clone()) }
+    out
+}
+
+/// The latest requests somebody linked to, newest first.
+priv fn recent_changes() -> Vec<ChangeRef> needs { omp.core.Session } {
+    let out: Vec<ChangeRef> = []
+    for e in newest_first(omp.core.Session.branch()) {
+        if e.kind != "message" { continue }
+        let m = omp.core.at(e.body, "message") ?? continue
+        let role = omp.core.text_or(m, "role", "")
+        if role != "user" && role != "assistant" { continue }
+        let parts: Vec<str> = []
+        match omp.core.at(m, "content") {
+            .Some(.Str(s)) => parts.push(s.clone()),
+            _ => for b in omp.core.items_at(m, "content") { if omp.core.text_or(b, "type", "") == "text" { parts.push(omp.core.text_or(b, "text", "")) } },
+        }
+        for p in newest_first(parts) {
+            for c in newest_first(changes_in(p)) {
+                let is_known = out.any({ x => x.forge == c.forge && x.number == c.number && std.text.lower(x.repo) == std.text.lower(c.repo) })
+                if !is_known { out.push(c.clone()) }
+                if out.len() == FROM_TALK { return out }
+            }
+        }
+    }
+    out
+}
+
+priv fn pick(title: str, labels: Vec<str>) -> Option<u64> needs { omp.core.Front } { omp.core.Front.select(title, labels.map({ l => omp.core.Choice { label: l.clone() } })) }
+
+priv fn menu(a: Asked, here: Here) -> Option<str> needs { App, omp.core.Front, omp.core.Session, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let recent = recent_changes()
+    let labels = recent.map({ c => "Review ${c.label()} from conversation" })
+    for l in ["1. Review against a base branch (PR Style)", "2. Review uncommitted changes", "3. Review a specific commit", PICK_CHANGE] { labels.push(l.clone()) }
+    if a.focus.is_empty() { labels.push("5. Custom review instructions") }
+    let at = pick("Review Mode", labels) ?? return .None
+    if at < recent.len() { return chosen_change(a.cwd, recent[at], a.focus) }
+    let which = at - recent.len()
+    if which == 4 { return custom_review(a.cwd, here) }
+    let checkout = pick_checkout(a.cwd) ?? return .None
+    if which == 3 {
+        let c = pick_change(checkout) ?? return .None
+        return chosen_change(checkout, c, a.focus)
+    }
+    let t = match (try chosen_diff(which, checkout)) {
+        .Ok(t) => t,
+        .Err(f) => {
+            if !f.message.is_empty() { say(.Error, f.message) }
+            return .None
+        },
+    }
+    t.repository = other_checkout(checkout, here.cwd)
+    request_or_notice(t, a.focus)
+}
+
+priv fn request_or_notice(t: ReviewTarget, focus: str) -> Option<str> needs { omp.core.Front } {
+    if t.issue() is .Some(why) {
+        say(.Warning, why)
+        return .None
+    }
+    .Some(review_request(t, focus))
+}
+
+priv fn chosen_change(cwd: str, c: ChangeRef, focus: str) -> Option<str> needs { App, omp.core.Front } {
+    match (try change_target(cwd, c)) {
+        .Ok(t) => request_or_notice(t, focus),
+        .Err(f) => {
+            say(.Error, f.message)
+            .None
+        },
+    }
+}
+
+/// The folder itself when it lies in a repository, else one of the checkouts right below it.
+priv fn pick_checkout(cwd: str) -> Option<str> needs { omp.core.Front, std.sys.Fs, std.sys.Env } {
+    if omp.git.owner(cwd) is .Some(_) { return .Some(cwd.clone()) }
+    let repos: Vec<str> = []
+    for e in std.sys.Fs.list(cwd) ?? [] {
+        let path = std.path.join(cwd, e.name)
+        match omp.git.owner(path) {
+            .Some(.Git(r)) => if r.root == path || omp.git.is_file(std.path.join(path, ".git")) { repos.push(path) },
+            .Some(.Jj(j)) => if j.root == path { repos.push(path) },
+            .None => {},
+        }
+    }
+    repos.sort()
+    let place = short_path(cwd)
+    if repos.is_empty() {
+        say(.Error, "No repository in $place; use /review <dir> or /review owner/repo#N")
+        return .None
+    }
+    let labels: Vec<str> = []
+    for r in repos { labels.push("${labels.len() + 1}. ${row(std.path.file_name(r) ?? r)}") }
+    let at = pick("Select repository in $place", labels) ?? return .None
+    .Some(repos[at].clone())
+}
+
+/// An empty message: the person left, or was told already.
+priv fn chosen_diff(which: u64, cwd: str) -> ReviewTarget needs { omp.core.Front, std.sys.Fs, std.sys.Process } fails { HostFault } {
+    match which { 0 => against_base(cwd)?, 1 => uncommitted(cwd)?, _ => one_commit(cwd)? }
+}
+
+priv fn against_base(cwd: str) -> ReviewTarget needs { omp.core.Front, std.sys.Fs, std.sys.Process } fails { HostFault } {
+    let r = omp.git.find(cwd) ?? fail HostFault { message: "No git branches found" }
+    let branches = (try r.branches(true)).ok() ?? []
+    if branches.is_empty() { fail HostFault { message: "No git branches found" } }
+    let base = branches[pick("Select base branch to compare against", branches) ?? fail HostFault { message: "" }].clone()
+    let head = r.branch() ?? "HEAD"
+    let common = r.merge_base(base, head) ?? fail HostFault { message: "No common history between $base and $head" }
+    match (try r.diff(omp.git.Diff { base: .Some(common), head: .Some(head.clone()) })) {
+        .Ok(d) => review_target("Reviewing changes between `$base` and `$head` (PR-style)", d, "No changes between $base and $head"),
+        .Err(t) => fail HostFault { message: "Failed to get diff: ${t.message()}" },
+    }
+}
+
+priv fn uncommitted(cwd: str) -> ReviewTarget needs { std.sys.Fs, std.sys.Process } fails { HostFault } {
+    if omp.git.is_pure_jj(cwd) { fail HostFault { message: "Failed to get diff: not ported yet: reviews of a jj working copy" } }
+    match (try uncommitted_diff(cwd)) {
+        .Ok(d) => {
+            let t = review_target("Reviewing uncommitted changes (staged + unstaged)", d, "No uncommitted changes found")
+            t.diff_hint = "MUST run both `git diff -- <path>` and `git diff --cached -- <path>` for assigned files"
+            t
+        },
+        .Err(t) => fail HostFault { message: "Failed to get diff: ${t.message()}" },
+    }
+}
+
+priv fn uncommitted_diff(cwd: str) -> str needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } { omp.git.require(cwd)?.uncommitted()? }
+
+priv fn one_commit(cwd: str) -> ReviewTarget needs { omp.core.Front, std.sys.Fs, std.sys.Process } fails { HostFault } {
+    let r = omp.git.find(cwd) ?? fail HostFault { message: "No commits found" }
+    let commits = (try r.onelines(20)).ok() ?? []
+    if commits.is_empty() { fail HostFault { message: "No commits found" } }
+    let line = commits[pick("Select commit to review", commits) ?? fail HostFault { message: "" }].clone()
+    let hash = line.split(" ")[0].clone()
+    match (try r.show(hash)) {
+        .Ok(d) => {
+            let t = review_target("Reviewing commit `$hash`", d, "Commit has no diff content")
+            t.filtered = "No reviewable files in commit (all changes filtered out)"
+            t
+        },
+        .Err(t) => fail HostFault { message: "Failed to get commit: ${t.message()}" },
+    }
+}
+
+priv fn custom_review(cwd: str, here: Here) -> Option<str> needs { omp.core.Front, std.sys.Fs, std.sys.Process } {
+    let text = omp.core.Front.edit("Enter custom review instructions", "Review the following:\n\n") ?? return .None
+    if text.trim().is_empty() { return .None }
+    let repository = other_checkout(cwd, here.cwd)
+    if (try uncommitted(cwd)) is .Ok(t) {
+        if !t.raw.trim().is_empty() {
+            let asked = t.clone()
+            asked.mode = "Custom review: ${omp.util.utf16_prefix(text.split("\n")[0], 60)}…"
+            asked.repository = repository
+            return .Some(review_request(asked, text))
+        }
+    }
+    .Some(review_without_diff("review-custom-request.md", "instructions", text, repository))
+}
+
+// ── Open requests of a repository ────────────────────────────────────────────
+
+/// One page of open requests. `next` is 0 after the last one.
+priv struct Page { repo: str, forge: Forge, rows: Vec<std.json.Value>, next: u64 }
+
+priv fn page_of(cwd: str, query: str, page: u64) -> Page needs { App } fails { HostFault } {
+    let o = omp.core.Obj.new()
+    o.text("cwd", cwd)
+    o.text("query", query)
+    o.uint("page", page)
+    let v = App.answer("openChanges", omp.core.Obj.done(move o))?
+    Page {
+        repo: omp.core.text_or(v, "repo", ""), forge: if omp.core.text_or(v, "forge", "github") == "gitlab" { .GitLab } else { .GitHub }
+        rows: omp.core.items_at(v, "items"), next: omp.core.uint_at(v, "next") ?? 0
+    }
+}
+
+priv fn change_row(v: std.json.Value, sign: str) -> str {
+    let title = row(omp.core.text_or(v, "title", ""))
+    let author = omp.core.text_or(v, "author", "").trim()
+    let draft = if omp.core.flag_at(v, "draft") ?? false { "  [draft]" } else { "" }
+    "$sign${omp.core.uint_at(v, "number") ?? 0}  ${if title.is_empty() { "(no title)" } else { title }}  @${if author.is_empty() { "unknown" } else { author }}$draft"
+}
+
+/// Upstream's list for a front that cannot search while it is open: pages, and a search asked for in a dialog.
+priv fn pick_change(cwd: str) -> Option<ChangeRef> needs { App, omp.core.Front } {
+    let first = match (try page_of(cwd, "", 1)) {
+        .Ok(p) => p,
+        .Err(f) => {
+            say(.Error, f.message)
+            return .None
+        },
+    }
+    let (sign, plural, hint) = match first.forge {
+        .GitHub => ("#", "pull requests", "Search open pull requests — title, author:login, or #123"),
+        .GitLab => ("!", "merge requests", "Search open merge requests — title, description, or !123"),
+    }
+    if first.rows.is_empty() && first.next == 0 { say(.Warning, "No open $plural") }
+    let shown = first.clone()
+    let query = ""
+    loop {
+        let labels = shown.rows.map({ v => change_row(v, sign) })
+        if shown.next > 0 { labels.push(LOAD_MORE.clone()) }
+        labels.push("Search open $plural…")
+        let title = "Open $plural in ${first.repo}"
+        let at = pick(if query.is_empty() { title } else { "$title matching \"$query\"" }, labels) ?? return .None
+        if at < shown.rows.len() { return .Some(ChangeRef { forge: first.forge.clone(), repo: first.repo.clone(), number: omp.core.uint_at(shown.rows[at], "number") ?? 0 }) }
+        if shown.next > 0 && at == shown.rows.len() {
+            match (try page_of(cwd, query, shown.next)) {
+                .Ok(p) => {
+                    shown.rows.append_cloned(p.rows)
+                    shown.next = p.next
+                },
+                .Err(f) => say(.Error, f.message),
+            }
+            continue
+        }
+        let typed = (omp.core.Front.input(hint, "") ?? continue).trim()
+        if typed.is_empty() {
+            shown = first.clone()
+            query = ""
+            continue
+        }
+        if direct_change(typed, first) is .Some(c) { return .Some(c) }
+        if omp.util.utf16_len(typed) < 2 {
+            say(.Warning, "Type at least 2 characters to search open $plural")
+            continue
+        }
+        match (try page_of(cwd, typed, 1)) {
+            .Ok(p) => {
+                if p.rows.is_empty() {
+                    say(.Warning, "No open $plural matching \"$typed\"")
+                    shown = first.clone()
+                    query = ""
+                } else {
+                    shown = p
+                    query = typed
+                }
+            },
+            .Err(f) => say(.Error, f.message),
+        }
+    }
+}
+
+/// A number or a link typed into the search is the answer itself.
+priv fn direct_change(typed: str, p: Page) -> Option<ChangeRef> {
+    let number: Option<u64> = match checkout_change(typed) { .Some((forge, n)) if forge == p.forge => .Some(n), _ => change_number(typed) }
+    if number is .Some(n) { return .Some(ChangeRef { forge: p.forge.clone(), repo: p.repo.clone(), number: n }) }
+    change_ref(typed)
+}

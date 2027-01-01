@@ -4,6 +4,8 @@ import * as api from "./api.mjs";
 import { OmpErrors } from "./arktype.mjs";
 import { emit, limits } from "./dispatch.mjs";
 import { hookImports, importModule } from "./resolve.mjs";
+import { stopJob } from "./running.mjs";
+import { logger } from "./sdk.mjs";
 import { todoApply, todoList } from "./todo.mjs";
 import { captureConsole, exitThroughOmp, listen, send, tell } from "./wire.mjs";
 
@@ -63,6 +65,14 @@ function describe() {
 		flags: of("flags", (name, { description, type, default: fallback }, extension) => ({ name, description, type, default: fallback, path: extension.path })),
 		messageRenderers: of("messageRenderers", name => name),
 		drawsThinking: extensions.some(extension => extension.thinkingRenderers.length > 0),
+		presents: extensions.some(extension => extension.presenters.length > 0),
+		linkSchemes: [...new Set(extensions.flatMap(extension => extension.linkSchemes))],
+		composerShapes: of("composerShapes", (id, shape) => ({
+			id,
+			label: shape.label,
+			...Object.fromEntries(["description", "statusAttachment", "bottomBar", "bottomBarGap", "filled", "sideBorders", "gutter", "paddingX"].map(key => [key, shape[key]])),
+		})),
+		fallsBack: { write: extensions.some(extension => extension.writeFallbacks.length > 0), delete: extensions.some(extension => extension.deleteFallbacks.length > 0) },
 		drawsText: extensions.some(extension => extension.textRenderers.length > 0),
 		todoBackends: of("todoBackends", (id, { label, description, apply }) => ({ id, label, description, apply: apply !== undefined })),
 		providers: of("providers", (name, config, extension) => ({
@@ -77,6 +87,8 @@ function describe() {
 // ── Loading ──────────────────────────────────────────────────────────────────
 
 const errors = [];
+/** Names of omp's own tools, which an extension's tool may take over. */
+let natives = new Set();
 const fail = (kind, path, error) => errors.push({ kind, path, error });
 
 async function loadExtension(path, fresh) {
@@ -163,6 +175,7 @@ async function load({ paths = [], tools = [], commands = [], builtins = [], flag
 	await Promise.allSettled(paths.map(path => importModule(api.resolveFile(path, facts.cwd), fresh)));
 	for (const path of paths) await loadExtension(path, fresh);
 	for (const command of commands) await loadCommand(command, fresh);
+	natives = new Set(builtins);
 	const taken = new Set(builtins);
 	for (const path of tools) await loadTool(path, taken, fresh);
 	return { errors: [...errors], registry: describe() };
@@ -194,7 +207,7 @@ function parsed(parameters, params) {
 async function callTool({ name, callId, params }, { signal, id }) {
 	const { tool, isCustom } = findTool(name);
 	const context = [];
-	const ctx = api.createContext({ signal, context });
+	const ctx = api.createContext({ signal, context, nativeTool: !isCustom && natives.has(name) ? name : undefined });
 	const input = parsed(tool.parameters, params);
 	const update = partial => tell("update", { id, partial });
 	const result = isCustom ? await tool.execute(callId, input, update, ctx, signal) : await tool.execute(callId, input, signal, update, ctx);
@@ -294,6 +307,69 @@ function renderText({ text, ...context }) {
 	return { text: now };
 }
 
+/** How a block of the transcript is drawn: `full`, `hidden`, `compact`, or rows for a compact one; nothing leaves it to omp. */
+async function present({ block, width }) {
+	const wrong = answer => new TypeError(`Transcript presenter answered ${answer instanceof Promise ? "a Promise" : JSON.stringify(answer)}`);
+	for (const extension of extensions) {
+		for (const presenter of extension.presenters) {
+			try {
+				const answer = presenter(block);
+				if (answer === undefined) continue;
+				if (["full", "hidden", "compact"].includes(answer)) return { how: answer };
+				if (typeof answer?.compact !== "object" || answer.compact === null) throw wrong(answer);
+				const draw = await api.loadDrawing();
+				const { label, rows = [] } = answer.compact;
+				return { how: "compact", label: label === undefined ? undefined : draw.textRow(label, width), rows: rows.map(row => draw.textRow(row, width)) };
+			} catch (error) {
+				api.reportError(extension.path, "transcript_presenter", error);
+				return { how: "full" };
+			}
+		}
+	}
+	return {};
+}
+
+/** The chrome of an extension's composer shape around the rows omp wrote. `colors` are the escapes omp draws with. */
+async function composerChrome({ shape: id, rows, width, paddingX, colors = {}, status, imeSafe }) {
+	const shape = last("composerShapes", id)?.composerShapes.get(id);
+	if (!shape) throw new Error(`Unknown composer shape "${id}"`);
+	const draw = await api.loadDrawing();
+	const paint = name => text => (colors[name] ? `${colors[name]}${text}\u001b[0m` : String(text));
+	const chrome = { width, paddingX, theme: draw.themeNow(), border: paint("border"), accent: paint("accent"), surface: paint("surface"), box: draw.boxGlyphs(), status };
+	const out = [];
+	let textRow = 0;
+	const top = shape.top?.(chrome);
+	if (top !== undefined) out.push(top);
+	rows.forEach(({ text, pad = "", overflow = 0 }, index) => {
+		const first = index === 0;
+		const isLast = index === rows.length - 1;
+		const gutter = shape.gutter ? (first ? shape.gutter : " ".repeat(draw.widthOf(shape.gutter))) : "";
+		const made = shape.row({ ...chrome, text, pad, gutter, first, last: isLast, overflow, imeSafeCursorTail: isLast && shape.sideBorders && imeSafe ? true : undefined });
+		const lines = Array.isArray(made) ? made : made.rows;
+		if (first) textRow = out.length + (Array.isArray(made) ? 0 : made.textRow);
+		out.push(...lines);
+	});
+	const bottom = shape.bottom?.(chrome);
+	if (bottom !== undefined) out.push(bottom);
+	return { rows: out.map(String), textRow, sideWidth: shape.sideWidth(paddingX) };
+}
+
+/** A write or delete the system refused, offered to extensions with a way around; the first `true` counts. */
+async function fileFallback({ kind, dst, content, cause, confirmedFile, sessionId }, { signal }) {
+	const error = Object.assign(new Error(cause?.message ?? "permission denied"), { code: cause?.code });
+	const request = kind === "write" ? { dst, content, cause: error, sessionId } : { dst, cause: error, confirmedFile, sessionId };
+	for (const extension of extensions) {
+		for (const handler of extension[`${kind}Fallbacks`]) {
+			try {
+				if (await handler(request, api.createContext({ signal }))) return { done: true };
+			} catch (failure) {
+				logger.warn(`Extension file ${kind} fallback handler threw; trying next handler`, { extension: extension.path, error: textOf(failure) });
+			}
+		}
+	}
+	return { done: false };
+}
+
 async function toolSession({ event }) {
 	for (const { tool, path } of customTools) {
 		try {
@@ -330,6 +406,10 @@ const JOBS = {
 	text: renderText,
 	viewInput: request => api.drawn()?.input(request),
 	toolSession,
+	present,
+	composerChrome,
+	fileFallback,
+	stopJob,
 	flags: ({ values }) => Object.entries(values).forEach(([name, value]) => flagValues.set(name, value)),
 	live: () => void api.goLive(),
 	ping: () => true,

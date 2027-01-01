@@ -112,6 +112,11 @@ export function rowsOnce(output, width, onError) {
 	});
 }
 
+/** One row of styled text: a string or spans. */
+export const textRow = (spans, width) => rowsOnce(tui.jsx("text", { spans: typeof spans === "string" ? [{ t: spans }] : spans, truncate: true }), width, () => {})?.[0] ?? "";
+export const widthOf = text => tui.visibleWidth(text);
+export const boxGlyphs = () => (themeNow(), shown.symbols.box);
+
 // ── Views that stay ──────────────────────────────────────────────────────────
 
 const size = tui.signal({ columns: 80, rows: 24 });
