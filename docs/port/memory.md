@@ -247,7 +247,7 @@ Paths below `packages/coding-agent/src/` unless they start with `packages/` or `
 - [ ] MEM-160 (P3) `mnemopi` CLI commands: `store, recall, update, delete, stats, sleep, scratchpad read|write|clear, bank list|create|delete, export, import, diagnose, mcp`, with `Usage: …` and `Unknown command: <c>` errors. packages/mnemopi/src/cli.ts:130
 - [ ] MEM-161 (P3) Stdio MCP server (protocol `2024-11-05`, server `mnemopi` 3.1.2) with tools `mnemopi_{remember,recall,shared_remember,shared_recall,shared_forget,shared_stats,sleep,stats,invalidate,validate,get,triple_add,triple_query,scratchpad_write,scratchpad_read,scratchpad_clear,export,update,forget,import,diagnose,graph_query,graph_link}`; results are pretty JSON, errors `{status:"error",message}`; notifications get no reply. packages/mnemopi/src/mcp-tools.ts:285, packages/mnemopi/src/mcp-server.ts:50
 - [ ] MEM-162 (P3) Export is `{mnemopi_export:{version:"1.0",…}, working_memory, episodic_memory, episodic_embeddings, scratchpad, consolidation_log}`; import skips existing ids unless forced and marks imported working rows consolidated. packages/mnemopi/src/core/beam/store.ts:1047
-- [ ] MEM-163 (P3) The scratchpad keeps per-session notes, newest first, at most `MNEMOPI_SP_MAX` (1000). packages/mnemopi/src/core/beam/store.ts:1016
+- [x] MEM-163 (P3) The scratchpad keeps per-session notes, newest first, at most `MNEMOPI_SP_MAX` (1000). packages/mnemopi/src/core/beam/store.ts:1016
 - [ ] MEM-164 (P3) The legacy triples store is migrated once to the annotations split. packages/mnemopi/src/core/migrations/e6-triplestore-split.ts:1
 
 ### Hindsight backend (remote server)
