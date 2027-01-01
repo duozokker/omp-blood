@@ -354,7 +354,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-175 (P2) Diagnostics are appended as `LSP Diagnostics (<summary>):` with messages grouped by folder and file. packages/coding-agent/src/tools/output-meta-format.ts:84, packages/coding-agent/src/tools/output-meta-format.ts:270
 - [ ] FILE-176 (P2) A paged result that its own source can re-read is not saved again; the byte cap leaves 2 KiB of slack so a result is not saved twice. packages/coding-agent/src/tools/output-meta.ts:526, packages/coding-agent/src/tools/output-meta.ts:591
 - [ ] FILE-177 (P2) Live output of a running command is sent in batches, not per chunk; CR progress lines overwrite each other and only the final state stays. packages/coding-agent/src/tools/streaming-output.ts:1130
-- [ ] FILE-178 (P2) Only lines that survived the cut count as seen for later edits. packages/coding-agent/src/tools/output-meta.ts:456
+- [x] FILE-178 (P2) Only lines that survived the cut count as seen for later edits. packages/coding-agent/src/tools/output-meta.ts:456
 
 ### write: tool shape and approval
 
@@ -428,7 +428,7 @@ Copy verbatim. Sizes in bytes.
 
 - [x] FILE-229 (P1) While arguments stream in, the tool shows a diff preview per file; finished operations stay visible and errors of the unfinished tail are hidden. packages/coding-agent/src/edit/index.ts:732, crates/edit/src/modes/sloppy/mod.rs:139
 - [ ] FILE-230 (P2) The preview of a remote file reads `Preview deferred: fetched when the edit runs`; a preview pass stops after 5 seconds; at most 32 open previews are kept. packages/coding-agent/src/edit/index.ts:448, packages/coding-agent/src/edit/index.ts:456, packages/coding-agent/src/edit/index.ts:764
-- [ ] FILE-231 (P2) With `edit.streamingAbort` (default off) a failing preview aborts the running tool call. packages/coding-agent/src/edit/settings.ts:124
+- [x] FILE-231 (P2) With `edit.streamingAbort` (default off) a failing preview aborts the running tool call. packages/coding-agent/src/edit/settings.ts:124
 
 ### edit sloppy: payload format
 
@@ -771,7 +771,7 @@ Copy verbatim. Sizes in bytes.
 
 ### agent:// messages and outputs
 
-- [x] FILE-487 (P1) `agent://<id>` shows a finished agent's output; for a running agent it shows status and progress instead; an empty output reads "X published an empty output." with a pointer to `history://X`. packages/coding-agent/src/internal-urls/agent-protocol.ts:223, packages/coding-agent/src/internal-urls/agent-protocol.ts:633
+- [ ] FILE-487 (P1) `agent://<id>` shows a finished agent's output; for a running agent it shows status and progress instead; an empty output reads "X published an empty output." with a pointer to `history://X`. packages/coding-agent/src/internal-urls/agent-protocol.ts:223, packages/coding-agent/src/internal-urls/agent-protocol.ts:633 — built and tested in tasks, nothing calls it yet.
 - [ ] FILE-488 (P1) Writing to `agent://<id>` sends that agent a message; empty content answers "agent:// messages require non-empty content." packages/coding-agent/src/internal-urls/agent-protocol.ts:456
 - [ ] FILE-489 (P1) A message to an agent that has not started answers "Queued for X (not started yet; delivered when it starts)." packages/coding-agent/src/internal-urls/agent-protocol.ts:468
 - [x] FILE-490 (P1) An unknown id answers "Not found: X" with "Did you mean: …" for close ids, else "List agents with history://". packages/coding-agent/src/internal-urls/agent-protocol.ts:223
@@ -974,8 +974,8 @@ Copy verbatim. Sizes in bytes.
 ### Result details for front ends
 
 - [ ] FILE-638 (P1) A read result carries, where known: resolved path, directory flag, file size, total lines, cut statistics, summary counts, conflict count, suffix match from/to and the shown text with its start line; web reads carry address, final address, type, method and notes. packages/coding-agent/src/tools/details/read.ts:1, packages/coding-agent/src/tools/details/fetch.ts:1
-- [ ] FILE-639 (P1) An edit result carries per file: path, diff, first changed line, operation (`create`, `delete`, `update`), move target, error text, diagnostics, old and new text. packages/coding-agent/src/tools/details/edit.ts:1
-- [ ] FILE-640 (P1) A write result carries resolved path, diagnostics and whether the file was made executable. packages/coding-agent/src/tools/details/write.ts:1
+- [x] FILE-639 (P1) An edit result carries per file: path, diff, first changed line, operation (`create`, `delete`, `update`), move target, error text, diagnostics, old and new text. packages/coding-agent/src/tools/details/edit.ts:1
+- [x] FILE-640 (P1) A write result carries resolved path, diagnostics and whether the file was made executable. packages/coding-agent/src/tools/details/write.ts:1
 - [ ] FILE-641 (P1) `grep` and `glob` results carry counts, files, limits reached, missing paths and the shown text; `glob` also a timeout flag. packages/coding-agent/src/tools/details/grep.ts:1, packages/coding-agent/src/tools/details/glob.ts:1
 - [x] FILE-642 (P2) `ast_grep` and `ast_edit` results carry match or replacement counts, files searched, parse errors with their total, and for edits whether it was applied. packages/coding-agent/src/tools/details/ast-grep.ts:1, packages/coding-agent/src/tools/details/ast-edit.ts:1
 
