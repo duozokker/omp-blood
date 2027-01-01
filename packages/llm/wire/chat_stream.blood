@@ -1,0 +1,159 @@
+/// `openai-completions`: OpenAI's chat completions API and the hundreds of hosts that copy it.
+///
+/// Hosts differ in many small ways; the catalogue says how in `compat`. The parts: `chat_plan` decides how thinking is asked for,
+/// `chat_history` encodes the conversation, `chat_request` puts the body together, `chat_headers` signs in, `chat_read` reads
+/// the answer with `chat_thoughts`, `chat_calls` and `chat_end`. This file sends, and sends again: changed as the endpoint
+/// wants it (`chat_refused`), or after a pause when trouble passes.
+namespace omp.llm.wire
+
+priv const CHAT_ATTEMPTS: u64 = 6
+priv const CHAT_EMPTY_ATTEMPTS: u64 = 2
+
+priv fn known_chat_cuts(req: omp.core.ModelRequest) -> ChatCuts needs { omp.llm.Learned } {
+    let cuts = ChatCuts {}
+    for n in omp.llm.Learned.notes(omp.llm.learning_place(req)) {
+        if n == "strict" { cuts.strict = true }
+        else if n == "kwargs" { cuts.kwargs_effort = true }
+        else if n.starts_with("effort:") { cuts.effort = n[7..].clone() }
+        else if n.starts_with("stale:") { cuts.thinking.push(n[6..].clone()) }
+    }
+    cuts
+}
+
+/// Keeps for the session what helped. An effort found for a turn without thinking would weaken later turns.
+priv fn remember_chat(req: omp.core.ModelRequest, cuts: ChatCuts) needs { omp.llm.Learned } {
+    let place = omp.llm.learning_place(req)
+    if cuts.strict { omp.llm.Learned.note(place, "strict") }
+    if req.no_reasoning { return }
+    if cuts.kwargs_effort { omp.llm.Learned.note(place, "kwargs") }
+    if !cuts.effort.is_empty() { omp.llm.Learned.note(place, "effort:${cuts.effort}") }
+}
+
+/// Changes the cuts for what `t` refuses. `false` when nothing new can be changed.
+priv fn cut_chat(t: omp.llm.Trouble, req: omp.core.ModelRequest, body: ChatBody, mut cuts: ChatCuts, mut stale: u64) -> bool needs { omp.llm.Learned } {
+    let lost = stale_thinking(t, body.json, stale > 0)
+    if !lost.is_empty() {
+        stale += 1
+        for mark in lost {
+            omp.llm.Learned.note(omp.llm.learning_place(req), "stale:$mark")
+            cuts.thinking.push(mark.clone())
+        }
+        return true
+    }
+    if !body.off_for_tools {
+        if !cuts.kwargs_effort && refuses_kwargs(t, body.json) {
+            cuts.kwargs_effort = true
+            return true
+        }
+        let next = effort_instead(t, body.json, req.no_reasoning)
+        if !next.is_empty() && cuts.effort != next {
+            cuts.effort = next
+            return true
+        }
+    }
+    if body.is_strict && !cuts.strict && refuses_strict_tools(t, req.model) {
+        cuts.strict = true
+        return true
+    }
+    false
+}
+
+pub fn chat_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random, omp.llm.Learned }
+{
+    let history = omp.llm.replayable(req) { id => chat_call_id(req.model, id, false) }
+    let cuts = known_chat_cuts(req)
+    let own_limit = (omp.llm.option(req, "maxHttpAttempts") ?? .Null).as_u64()
+    let limit = own_limit ?? CHAT_ATTEMPTS
+    // A stream that failed before it showed anything gets one more chance, unless the caller counts attempts.
+    let is_spent = own_limit is .Some(_)
+    let attempt: u64 = 1
+    let empty: u64 = 0
+    let stale: u64 = 0
+    if !on(.Start) { return omp.llm.aborted().reply(req.model, omp.llm.now_ms()) }
+    loop {
+        let body = match chat_body(config, req, history, cuts) { .Ok(b) => b, .Err(why) => return refused_here(req, why) }
+        body.json = cut_chat_body(body.json, cuts)
+        let r = ChatReading.new(req.model, body.model)
+        let failed = (try chat_exchange(config, req, body, mut r, on)).err()
+        let t = match failed {
+            .None => {
+                let is_blank = r.draft.is_empty() && r.draft.message.stop == .Stop
+                if is_blank && !r.draft.is_shown && empty < CHAT_EMPTY_ATTEMPTS && !omp.llm.option_on(req, "acceptEmptyResponse") {
+                    empty += 1
+                    if omp.llm.pause(omp.llm.cut_off("empty completion"), empty, 500 << (empty - 1), on) { continue }
+                }
+                r.draft.release(on)
+                remember_chat(req, cuts)
+                r.draft.settle(req.model.price)
+                return omp.core.Reply { message: r.draft.message.clone() }
+            },
+            .Some(t) => told_plainly(t),
+        }
+        if r.draft.is_stopped { return r.draft.fail(omp.llm.aborted(), req.model.price) }
+        if !r.is_open && cut_chat(t, req, body, mut cuts, mut stale) { continue }
+        let delay: Option<u64> = .None
+        if !r.is_open && attempt < limit && !refuses_kwargs(t, body.json) && !t.body.contains("max_parallel_requests") {
+            delay = omp.llm.retry_delay(config, t, attempt)
+            attempt += 1
+        } else if r.is_open && !r.draft.is_shown && !is_spent && t.is_transient {
+            is_spent = true
+            delay = .Some(500)
+        }
+        if delay is .Some(ms) {
+            if !omp.llm.pause(t, std.num.max(attempt - 1, 1), ms, on) { return r.draft.fail(omp.llm.aborted(), req.model.price) }
+            continue
+        }
+        r.draft.release(on)
+        return r.draft.fail(with_raw_reason(t), req.model.price)
+    }
+}
+
+priv fn told_plainly(t: omp.llm.Trouble) -> omp.llm.Trouble {
+    let out = t.clone()
+    if t.message.starts_with("Provider stream ") { out.message = "OpenAI completions stream ${t.message[16..]}" }
+    out
+}
+
+priv fn with_raw_reason(t: omp.llm.Trouble) -> omp.llm.Trouble {
+    let raw = raw_reason(t.body)
+    let out = t.clone()
+    if !raw.is_empty() { out.message = "${t.message}\n$raw" }
+    out
+}
+
+/// One request and its answer.
+priv fn chat_exchange(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, body: ChatBody, mut r: ChatReading, on: omp.core.StreamEvent -> bool)
+    needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble }
+{
+    let patience = openai_patience(config, req.model)
+    let request = omp.llm.json_post(chat_url(req), openai_headers(req, prompt_cache_key(config, req), patience.first_ms), body.json.encode())?
+    let stream = omp.llm.EventStream.open(request, patience)?
+    r.is_open = true
+    r.cached_header = stream.header("fireworks-cached-prompt-tokens") ?? ""
+    let end = try read_chunks(mut stream, mut r, on)
+    stream.close()
+    if r.draft.is_stopped { fail omp.llm.aborted() }
+    if end is .Err(t) {
+        r.close_blocks(on)
+        fail t.clone()
+    }
+    r.finish(on)?
+}
+
+priv fn read_chunks(mut stream: omp.llm.EventStream, mut r: ChatReading, on: omp.core.StreamEvent -> bool) needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble } {
+    loop {
+        let event = stream.next()? ?? break ()
+        if event.data.trim() == "[DONE]" {
+            r.is_done = true
+            break ()
+        }
+        let v = match (try std.json.Value.parse(event.data)) {
+            .Ok(v) => v,
+            .Err(_) => fail omp.llm.cut_off("OpenAI completions stream sent an event that is no JSON: ${omp.core.clip(event.data, 200)}"),
+        }
+        if !(v is .Object { .. }) { continue }
+        if is_chat_progress(v) { stream.progress() }
+        if r.take(v, on)? || r.draft.is_stopped { break () }
+    }
+}
