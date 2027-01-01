@@ -1,0 +1,467 @@
+/// Works off what cells put on the [[omp.judge.Desk]]: looks models up, sends the requests and books them.
+namespace omp.judge
+
+/// Runs until [[omp.judge.close_desk]]. The program calls it once, in a task beside its main turn, with an `omp.core.Llm` that signs in.
+pub fn serve(finder: omp.catalog.Finder) needs {
+    Desk, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.agent.Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+} {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !at_desk({ mut t => t.closing }) {
+            look_up(finder)
+            // A fork cannot be given what this loop holds, so each takes its work itself.
+            for _ in 0..at_desk({ mut t => ready(t) }) { tasks.push_linear(fork { work_off(finder) }) }
+            if !Desk.await_ring(1000) { break }
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn work_off(finder: omp.catalog.Finder) needs {
+    Desk, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.agent.Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+} {
+    // One that is done takes the next piece itself, which saves waking the loop.
+    while take_work() is .Some(w) {
+        match w {
+            .Complete { id } => complete(id),
+            .Judge { id } => judge_once(finder, id),
+            .Sort { batch, item } => sort_item(finder, batch, item),
+        }
+        at_desk { mut t => t.busy -= 1 }
+    }
+}
+
+/// Finds the models of new completions. The cell waits for this: a name that means nothing is said at once.
+priv fn look_up(finder: omp.catalog.Finder) needs { Desk, omp.core.Settings, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, std.sys.Clock } {
+    let open = at_desk { mut t => t.completions.filter({ c => c.tries is .None && !c.is_over }) }
+    for c in open {
+        let found = tries_for(Here { finder: finder.clone(), active: c.active.clone() }, c.asked)
+        let now = wall_ms()
+        change_completion(c.id) { mut x => match found {
+            .Ok(list) => x.tries = .Some(list.clone()),
+            .Err(why) => {
+                x.error = why.clone()
+                x.is_over = true
+                x.ended_ms = now
+            },
+        } }
+    }
+}
+
+priv fn change_completion(id: str, f: (mut Completion) -> ()) needs { Desk } {
+    at_desk { mut t => if completion_at(t, id) is .Some(i) {
+        let c = t.completions[i].clone()
+        f(mut c)
+        t.completions[i] = c
+    } }
+}
+
+/// Sends one request and waits for the whole answer. `.None` when nobody wants it any more.
+priv fn asked(req: omp.core.ModelRequest, work: Work) -> Option<omp.core.Reply> needs { Desk, omp.core.Llm, std.sys.Clock, std.tasks.Tasks } {
+    let begun = wall_ms()
+    let reply = omp.core.beside<Option<omp.core.Reply>>({ => .Some(omp.core.Llm.stream(req) { _ => true }) }, { =>
+        if is_unwanted(work) { return .Some(.None) }
+        std.sys.Clock.sleep(std.time.millis(5))
+        .None
+    }) ?? return .None
+    if reply.message.extra("duration") is .None { reply.message.put_extra("duration", std.json.Value.from_u64(wall_ms() - begun)) }
+    .Some(reply)
+}
+
+/// What every request here has in common. It stands outside the conversation, so nothing of that is to be added.
+priv fn request(t: Try, system: str, message: omp.core.Message) -> omp.core.ModelRequest {
+    omp.core.ModelRequest { model: t.model.clone(), system: [system.clone()], messages: [message.clone()], effort: t.effort, no_reasoning: t.off, options: [("outsideConversation", .Bool(true))] }
+}
+
+/// A session entry for a call, as upstream writes it.
+priv fn book(owner: str, purpose: str, role: Option<str>, m: omp.core.Message, record: Option<std.json.Value>) needs { Desk, omp.core.Settings, omp.core.Front, omp.agent.Purse } {
+    omp.agent.book_cost(m.usage.cost.total)
+    let fields: Vec<(str, std.json.Value)> = [("purpose", .Str(purpose.clone()))]
+    if role is .Some(r) { fields.push(("role", .Str(r.clone()))) }
+    fields.append_cloned([("api", .Str(m.api.clone())), ("provider", .Str(m.provider.clone())), ("model", .Str(m.model.clone())), ("usage", m.usage.to_json(m.usage_carry)), ("stopReason", .Str(m.stop.name()))])
+    if m.error is .Some(why) { fields.push(("errorMessage", .Str(why.clone()))) }
+    for key in ["duration", "ttft"] { if m.extra(key) is .Some(v) { fields.push((key.clone(), v.clone())) } }
+    if record is .Some(r) { fields.push(("completion", r.clone())) }
+    at_desk { mut t => t.books.push((owner.clone(), fields.clone())) }
+}
+
+priv const MOST_RECORDED: u64 = 4_000
+
+priv fn text_in(m: omp.core.Message) -> str {
+    let out = ""
+    for b in m.content { if b is .Text { text, .. } { out.push(text) } }
+    out.trim().clone()
+}
+
+/// What was asked and answered, as far as it is short.
+priv fn record_of(prompt: str, m: omp.core.Message) -> std.json.Value {
+    let reply = text_in(m)
+    if reply.is_empty() {
+        let calls: Vec<str> = []
+        for b in m.content { if b is .Call(c) { calls.push(c.arguments.encode()) } }
+        reply = std.text.join(calls, "\n")
+    }
+    let o = omp.core.Obj.new()
+    if omp.util.utf16_len(prompt) <= MOST_RECORDED { o.text("prompt", prompt) }
+    if omp.util.utf16_len(reply) <= MOST_RECORDED { o.text("reply", reply) }
+    omp.core.Obj.done(move o)
+}
+
+priv const ANSWER_TOOL: str = "respond"
+
+/// The cell's answer in a reply.
+priv fn result_text(m: omp.core.Message, is_structured: bool) -> Result<str, str> {
+    let text = text_in(m)
+    if !is_structured { return if text.is_empty() { .Err("completion() returned no text output.") } else { .Ok(text) } }
+    for b in m.content { if b is .Call(c) && c.name == ANSWER_TOOL { return .Ok(c.arguments.encode()) } }
+    if text.is_empty() { return .Err("completion() returned no structured response.") }
+    let from = (try text.find("{")).ok()
+    let to = (try text.rfind("}")).ok()
+    if from is .Some(a) && to is .Some(b) && a < b { if (try std.json.Value.parse(text[a..b + 1])) is .Ok(v) { return .Ok(v.encode()) } }
+    .Err("completion() did not return a structured response matching the schema.")
+}
+
+/// Asks the models of a completion one after the other until one answers.
+priv fn complete(id: str) needs { Desk, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.catalog.Models, omp.catalog.Keys, omp.agent.Purse, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(c) = at_desk({ mut t => match completion_at(t, id) { .Some(i) => Option.Some(t.completions[i].clone()), .None => Option<Completion>.None } }) else { return }
+    let done = completed(c, .Complete { id: id.clone() })
+    let now = wall_ms()
+    change_completion(id) { mut x =>
+        match done { .Ok(text) => x.text = text.clone(), .Err(why) => x.error = why.clone() }
+        x.is_over = true
+        x.ended_ms = now
+    }
+}
+
+priv fn settle_attempt(id: str, outcome: str, error: str) needs { Desk } {
+    change_completion(id) { mut x =>
+        let last = x.attempts.len() - 1
+        x.attempts[last].outcome = outcome.clone()
+        x.attempts[last].error = error.clone()
+    }
+}
+
+priv fn completed(c: Completion, work: Work) -> Result<str, str>
+    needs { Desk, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.catalog.Models, omp.catalog.Keys, omp.agent.Purse, std.sys.Clock, std.tasks.Tasks }
+{
+    let most = omp.core.setting_uint("retry.maxRetries", 10)
+    let role = role_for(c.asked)
+    let used: u64 = 0
+    let last = "completion() request failed."
+    let list = c.tries ?? []
+    for i in 0..list.len() {
+        if i > 0 && used >= most { break }
+        if is_unwanted(work) { return .Err("Operation aborted") }
+        if omp.agent.over_budget() is .Some(why) { return .Err(why) }
+        let t = list[i].clone()
+        change_completion(c.id) { mut x => x.attempts.push(Attempt { model: omp.catalog.route_of(t.model), effort: t.effort_name() }) }
+        if !omp.catalog.is_usable(t.model.provider) {
+            last = "completion() has no API key for ${t.model.key()}. Configure credentials for this provider or choose another model."
+            settle_attempt(c.id, "no-credentials", "")
+            continue
+        }
+        if i > 0 { used += 1 }
+        let req = request(t, if c.system.is_empty() { "You are a helpful assistant." } else { c.system.clone() }, omp.core.Message {
+            role: .User, content: [omp.core.Block.text(c.prompt)], timestamp: wall_ms().to_i64()
+        })
+        if c.schema is .Some(shape) {
+            req.tools = [omp.core.ToolSpec { name: ANSWER_TOOL.clone(), description: "Return your answer by calling this tool with the requested structured fields.", parameters: shape.clone() }]
+            req.force_tool = .Some(ANSWER_TOOL.clone())
+        }
+        let .Some(reply) = asked(req, work) else {
+            settle_attempt(c.id, "cancelled", "completion() request aborted.")
+            return .Err("completion() request aborted.")
+        }
+        let m = reply.message
+        book(c.owner, "completion", role, m, .Some(record_of(c.prompt, m)))
+        if m.stop == .Aborted {
+            settle_attempt(c.id, "cancelled", "")
+            return .Err("completion() request aborted.")
+        }
+        if m.stop == .Error {
+            last = m.error ?? "completion() request failed."
+            settle_attempt(c.id, "failed", last)
+            continue
+        }
+        match result_text(m, c.schema is .Some(_)) {
+            .Ok(text) => {
+                settle_attempt(c.id, "succeeded", "")
+                return .Ok(text)
+            },
+            .Err(why) => {
+                settle_attempt(c.id, "failed", why)
+                return .Err(why)
+            },
+        }
+    }
+    .Err(last)
+}
+
+/// A judge's answers, or why there are none.
+priv struct Verdict { answers: std.json.Value, model: str }
+
+priv struct Fault { message: str, status: u64 = 0, is_stopped: bool = false }
+
+/// A question about one thing, and on whose behalf.
+priv struct Ask {
+    state: std.json.Value
+    questions: Vec<Question>
+    owner: str
+    session: str
+    active: Option<omp.core.Model>
+    purpose: str
+    /// The batch that pays.
+    batch: str = ""
+}
+
+priv const ROUTE_REST_MS: u64 = 5 * 60 * 1000
+priv const FOREVER: u64 = 1 << 62
+
+/// Why a model is left out for a while after this failure.
+priv fn rest_after(f: Fault, m: omp.core.Model) -> Option<(str, u64)> {
+    match f.status {
+        400 => if denies_model(f.message, m.request_id ?? m.id) { .Some(("did not serve the model (400)", ROUTE_REST_MS)) } else { .None },
+        401 | 402 | 403 => .Some(("rejected the account (${f.status})", FOREVER)),
+        451 => .Some(("is unavailable in this region (451)", FOREVER)),
+        404 => .Some(("did not serve the model", ROUTE_REST_MS)),
+        502 => if f.message.contains("upstream_credentials_exhausted") { .Some(("had no usable gateway credentials", ROUTE_REST_MS)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether a refusal says that this very model is not served. One that names another model says nothing about this one.
+priv fn denies_model(message: str, id: str) -> bool {
+    let low = message.lower()
+    let is_denial = [
+        "is not a model", "is not a valid model", "is not a supported model", "does not exist", "unknown model", "invalid model", "unsupported model", "no such model", "model_not_found"
+    ].any({ w => low.contains(w) }) || (low.contains("model") && low.contains("not found"))
+    if !is_denial { return false }
+    let parts = id.lower().split("/")
+    for from in 0..parts.len() {
+        let tail: Vec<str> = []
+        for i in from..parts.len() { tail.push(parts[i].clone()) }
+        if names_whole(low, std.text.join(tail, "/")) { return true }
+    }
+    false
+}
+
+priv fn is_id_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == ':' || b == '@' || b == '/' || b == '-' }
+
+/// `jev-1` is not in `jev-1.14`, but it is in `no model jev-1.`
+priv fn names_whole(text: str, id: str) -> bool {
+    let from: u64 = 0
+    while from + id.len() <= text.len() {
+        let at = from + ((try text[from..text.len()].find(id)).ok() ?? return false)
+        let end = at + id.len()
+        let begins = at == 0 || !(is_id_byte(text.byte(at - 1)) || text.byte(at - 1) == '.')
+        let goes_on = end < text.len() && (is_id_byte(text.byte(end)) || (text.byte(end) == '.' && end + 1 < text.len() && (std.text.is_ascii_alnum(text.byte(end + 1)) || text.byte(end + 1) == '_')))
+        if begins && !goes_on { return true }
+        from = end
+    }
+    false
+}
+
+/// The judges, looked up at most once a second since a batch asks for every item.
+priv fn current_judges(finder: omp.catalog.Finder, active: Option<omp.core.Model>) -> Vec<Try> needs { Desk, omp.core.Settings, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, std.sys.Clock } {
+    let route = match active { .Some(m) => omp.catalog.route_of(m), .None => "" }
+    let now = wall_ms()
+    let kept = at_desk { mut t => match t.judges { .Some((at, who, list)) => if who == route && now < at + 1000 { Option.Some(list.clone()) } else { Option<Vec<Try>>.None }, .None => Option<Vec<Try>>.None } }
+    if kept is .Some(list) { return list.clone() }
+    let list = judges(Here { finder: finder.clone(), active: active.clone() })
+    at_desk { mut t => t.judges = .Some((now, route.clone(), list.clone())) }
+    list
+}
+
+/// Asks the judges one after the other until one answers every question.
+priv fn judged(finder: omp.catalog.Finder, a: Ask, work: Work) -> Result<Verdict, str> needs {
+    Desk, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.agent.Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+} {
+    if box_flaw(a.questions, 0) is .Some(why) { return .Err(why) }
+    let list = current_judges(finder, a.active)
+    if list.is_empty() { return .Err("judgment: no judge model available") }
+    let failed = ""
+    let missing = ""
+    for t in list {
+        if is_unwanted(work) { return .Err("judgment aborted") }
+        let now = wall_ms()
+        let resting = at_desk { mut d => d.rests.find({ r => r.route == t.selector && r.until_ms > now }) }
+        if resting is .Some(r) {
+            missing = "${t.selector} ${r.reason} recently"
+            continue
+        }
+        if omp.agent.over_budget() is .Some(why) { return .Err(why) }
+        if !omp.catalog.is_usable(t.model.provider) {
+            missing = "no API key for ${t.model.key()}"
+            continue
+        }
+        if is_native(t.model) {
+            failed = "not ported yet: judging with ${t.model.api}"
+            continue
+        }
+        match judged_by(t, a, work) {
+            .Ok(answers) => return .Ok(Verdict { answers: answers.clone(), model: t.model.key() }),
+            .Err(f) => {
+                if f.is_stopped { return .Err("judgment aborted") }
+                if rest_after(f, t.model) is .Some((reason, ms)) { at_desk { mut d =>
+                    d.rests = d.rests.filter({ r => r.route != t.selector })
+                    d.rests.push(Rest { route: t.selector.clone(), until_ms: now + ms, reason: reason.clone() })
+                } }
+                failed = f.message.clone()
+            },
+        }
+    }
+    .Err("judgment: every judge candidate failed: ${if !failed.is_empty() { failed } else if !missing.is_empty() { missing } else { "unknown error" }}")
+}
+
+/// Room for the keyword after the thoughts of a model that cannot be kept from thinking.
+priv const JUDGE_TOKENS: u64 = 4096
+/// Times a model may answer again when its words could not be read.
+priv const READ_AGAIN: u64 = 2
+
+/// One chat model's answers. After an unreadable reply it is asked again, more strictly and with a tool to answer by.
+priv fn judged_by(t: Try, a: Ask, work: Work) -> Result<std.json.Value, Fault>
+    needs { Desk, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.agent.Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let words = match (try prompt_of(a.questions, a.state)) { .Ok(w) => w, .Err(e) => return .Err(Fault { message: e.message.clone() }) }
+    let attempt: u64 = 0
+    loop {
+        let system = if attempt == 0 { words.system.clone() } else { match (try retry_system(words.system, a.questions.len() > 1)) { .Ok(s) => s, .Err(e) => return .Err(Fault { message: e.message.clone() }) } }
+        let req = request(t, system, omp.core.Message.user(words.user, wall_ms().to_i64()))
+        req.session_id = a.session.clone()
+        req.temperature = .Some(0.0)
+        req.max_tokens = .Some(if t.model.max_tokens > 0 { std.num.min(JUDGE_TOKENS, t.model.max_tokens) } else { JUDGE_TOKENS })
+        if attempt > 0 {
+            req.tools = [omp.core.ToolSpec {
+                name: "submit_judgment", description: "Submit the exact requested answer label, or the requested question-id lines for a batched judgment."
+                parameters: std.json.Value.parse(ANSWER_SHAPE) ?? .Null, strict: true
+            }]
+            req.force_tool = .Some("submit_judgment")
+        }
+        let m = match answered(req, a, work) { .Ok(x) => x, .Err(f) => return .Err(f.clone()) }
+        let said: Vec<str> = []
+        for b in m.content { match b {
+            .Text { text, .. } => said.push(text.clone()),
+            .Call(c) => if attempt > 0 && c.name == "submit_judgment" { if omp.core.text_at(c.arguments, "answer") is .Some(x) { said.push(x) } },
+            _ => {},
+        } }
+        match answers_in(a.questions, std.text.join(said, " ").trim()) {
+            .Ok(v) => return .Ok(v.clone()),
+            .Err(why) => if attempt >= READ_AGAIN { return .Err(Fault { message: why.clone() }) },
+        }
+        attempt += 1
+    }
+}
+
+priv const ANSWER_SHAPE: str = r#"{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}"#
+
+/// Times a request is sent when the provider is in trouble that passes.
+priv const SEND_AGAIN: u64 = 3
+priv const LONGEST_WAIT_MS: u64 = 30_000
+
+/// The reply to one request, which is sent again while the trouble is one that passes. Every try is booked.
+priv fn answered(req: omp.core.ModelRequest, a: Ask, work: Work) -> Result<omp.core.Message, Fault>
+    needs { Desk, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.agent.Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let n: u64 = 1
+    loop {
+        let .Some(reply) = asked(req, work) else { return .Err(Fault { message: "judgment aborted", is_stopped: true }) }
+        let m = reply.message
+        book(a.owner, a.purpose, .Some("judge"), m, .None)
+        if !a.batch.is_empty() { at_desk { mut t => if batch_at(t, a.batch) is .Some(i) { t.batches[i].cost += m.usage.cost.total } } }
+        if m.stop == .Aborted { return .Err(Fault { message: "judgment aborted", is_stopped: true }) }
+        if m.stop != .Error { return .Ok(m) }
+        let f = reply.failure ?? omp.core.Failure { kind: .Server }
+        let fault = Fault { message: m.error ?? "unknown error", status: f.status }
+        let passes = f.kind is .RateLimit | .Overloaded | .Server | .Timeout | .Network | .Billing
+        let told = f.retry_after_ms ?? 0
+        if n >= SEND_AGAIN || !passes || told > LONGEST_WAIT_MS { return .Err(fault) }
+        let share: u64 = 0
+        for b in std.sys.Random.bytes(1) ?? [] { share = b.to_u64() * 250 / 255 }
+        let wait = std.num.max(told, std.num.min(500 << (n - 1), 8_000) * (750 + share) / 1000)
+        let end = wall_ms() + wait
+        while wall_ms() < end {
+            if is_unwanted(work) { return .Err(Fault { message: "judgment aborted", is_stopped: true }) }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        n += 1
+    }
+}
+
+priv fn judge_once(finder: omp.catalog.Finder, id: str) needs {
+    Desk, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.agent.Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+} {
+    let .Some(j) = at_desk({ mut t => match judging_at(t, id) { .Some(i) => Option.Some(t.judgings[i].clone()), .None => Option<Judging>.None } }) else { return }
+    let a = Ask { state: j.state.clone(), questions: j.questions.clone(), owner: j.owner.clone(), session: j.session.clone(), active: j.active.clone(), purpose: "judge" }
+    let done = judged(finder, a, .Judge { id: id.clone() })
+    at_desk { mut t => if judging_at(t, id) is .Some(i) {
+        match done {
+            .Ok(v) => {
+                t.judgings[i].answers = v.answers.clone()
+                t.judgings[i].model = v.model.clone()
+            },
+            .Err(why) => t.judgings[i].error = why.clone(),
+        }
+        t.judgings[i].is_over = true
+    } }
+}
+
+/// One item of a batch. Each retry goes through all judges again.
+priv fn sort_item(finder: omp.catalog.Finder, batch: str, item: u64) needs {
+    Desk, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.agent.Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+} {
+    let found = at_desk { mut t => match batch_at(t, batch) {
+        .Some(i) => {
+            let b = t.batches[i]
+            Option.Some((b.items[item].clone(), b.retries, Ask {
+                state: b.items[item].state.clone(), questions: b.questions.clone(), owner: b.owner.clone(), session: b.session.clone(), active: b.active.clone(), purpose: "judge_batch", batch: batch.clone()
+            }))
+        },
+        .None => Option<(Item, u64, Ask)>.None,
+    } }
+    let .Some((it, retries, a)) = found else { return }
+    let work = Work.Sort { batch: batch.clone(), item }
+    let out = Settled { key: it.key.clone(), error: it.flaw.clone() }
+    if it.flaw.is_empty() {
+        for _ in 0..retries + 1 {
+            if is_unwanted(work) { break }
+            match judged(finder, a, work) {
+                .Ok(v) => {
+                    out.answers = v.answers.clone()
+                    out.model = v.model.clone()
+                    out.error = ""
+                    break
+                },
+                .Err(why) => out.error = why.clone(),
+            }
+        }
+        if out.model.is_empty() && is_unwanted(work) { out.error = "cancelled" }
+    }
+    let now = wall_ms()
+    at_desk { mut t => if batch_at(t, batch) is .Some(i) {
+        let b = t.batches[i].clone()
+        b.busy -= 1
+        if !out.model.is_empty() { b.model = out.model.clone() }
+        b.settled.push(out.clone())
+        b.conclude(now)
+        t.batches[i] = b
+    } }
+}
+
+test "the answer of a completion is its text, or what it handed in" {
+    let m = omp.core.Message { role: .Assistant, content: [omp.core.Block.text(" a"), omp.core.Block.text("b ")] }
+    assert result_text(m, false) == .Ok("ab") && result_text(m, true) is .Err(why) && why == "completion() did not return a structured response matching the schema."
+    m.content = [omp.core.Block.text("Sure: {\"n\": 1} done")]
+    assert result_text(m, true) == .Ok("{\"n\":1}")
+    m.content = [.Call(omp.core.ToolCall { id: "c", name: "respond", arguments: std.json.Value.parse("{\"n\":2}")? })]
+    assert result_text(m, true) == .Ok("{\"n\":2}") && result_text(m, false) == .Err("completion() returned no text output.")
+    m.content = []
+    assert result_text(m, true) == .Err("completion() returned no structured response.")
+}
+
+test "a refusal rests only the model it names" {
+    assert denies_model("400 The model `acme/jev-1` does not exist", "acme/jev-1") && denies_model("no such model: jev-1.", "acme/jev-1")
+    assert !denies_model("The model jev-1.14 does not exist", "jev-1") && !denies_model("bad field", "jev-1")
+    let m = omp.core.Model { id: "jev-1", name: "J", api: "openai-completions", provider: "acme" }
+    assert rest_after(Fault { message: "401 no", status: 401 }, m) is .Some((why, _)) && why == "rejected the account (401)"
+    assert rest_after(Fault { message: "500 no", status: 500 }, m) is .None
+}
