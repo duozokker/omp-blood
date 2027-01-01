@@ -155,7 +155,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-021 (P1) Two selector-like chunks that cannot combine fail with "Invalid selector ':<sel>'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).". packages/coding-agent/src/tools/read-selector.ts:93
 - [x] FILE-022 (P1) A file whose real name ends like a selector (`a:12`) wins over the selector: the literal path is probed first (`lstat`; ENOENT, ENOTDIR and ENAMETOOLONG mean missing). packages/coding-agent/src/tools/path-utils.ts:271
 - [x] FILE-023 (P2) List chunks joined by colons are folded: `f:10:20` becomes range 10-20 only inside a list, `f:1-5,:9-12` drops the repeated colon, and `raw` on each chunk (`:raw:1-5,raw:9-12`) is hoisted to one `:raw`. packages/utils/src/read-selector.ts:49
-- [ ] FILE-024 (P2) When the folded path does not exist but the unfolded one does, the unfolded split is used. packages/coding-agent/src/tools/path-utils.ts:279
+- [x] FILE-024 (P2) When the folded path does not exist but the unfolded one does, the unfolded split is used. packages/coding-agent/src/tools/path-utils.ts:279
 - [x] FILE-025 (P2) `f:12:40` on an existing `f` fails with "Invalid line selector ':12:40'. Use :12 for a single line or :12-40 for a range." (range hint only when the second number is larger). packages/coding-agent/src/tools/read.ts:3121
 - [ ] FILE-026 (P2) Internal URLs peel selectors only when the scheme declares `selectors: lines`; a scheme with a port authority and no path (`ssh://host:22`) keeps the colon as port. packages/utils/src/read-selector.ts:107
 - [ ] FILE-027 (P2) An unknown selector on an internal URL fails with "Invalid selector ':<sel>' on '<url>'. Use :N, …". packages/coding-agent/src/tools/read.ts:2773
@@ -169,7 +169,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-032 (P1) A path that is found nowhere fails with "Path '<path>' not found" (plus a recovery hint when the name comes from a compacted conversation). packages/coding-agent/src/tools/read.ts:3141
 - [x] FILE-033 (P1) Devices, FIFOs and sockets fail with "Cannot read '<path>': it is a FIFO, not a regular file or directory." (kinds: character device, block device, FIFO, socket, special file). packages/coding-agent/src/tools/read.ts:3147
 - [x] FILE-034 (P2) When a path does not exist the variants are tried in order: shell-escaped characters unescaped, narrow no-break space before AM/PM (macOS screenshots), NFD form, curly apostrophe, NFD plus curly. packages/coding-agent/src/tools/path-utils.ts:1321
-- [ ] FILE-035 (P2) With `:raw` the suffix-match line is not put into the text, only into details. packages/coding-agent/src/tools/read-format.ts:65
+- [x] FILE-035 (P2) With `:raw` the suffix-match line is not put into the text, only into details. packages/coding-agent/src/tools/read-format.ts:65
 - [ ] FILE-036 (P2) A path in the working directory whose file name equals the approved plan's file name reads the plan file. packages/coding-agent/src/tools/read.ts:1703
 - [ ] FILE-037 (P2) Paths below the remote mount folder never use suffix search. packages/coding-agent/src/tools/read-path-resolution.ts:8
 - [x] FILE-038 (P2) Output shows paths relative to the working directory with `/`, absolute when outside, `.` for the directory itself. packages/coding-agent/src/tools/path-utils.ts:528
@@ -181,8 +181,8 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-041 (P1) A part that fails becomes "[Could not read <part>: <message>]" and the others are still returned. packages/coding-agent/src/tools/read.ts:1778
 - [x] FILE-042 (P2) An existing literal path containing the delimiter is never split; quotes around the whole entry are stripped. packages/coding-agent/src/tools/path-utils.ts:751
 - [ ] FILE-043 (P2) URL and file parts mix with `;` only when every non-URL part exists; paths with a `?query` split only at `;` outside quotes and brackets. packages/coding-agent/src/tools/path-utils.ts:842, packages/coding-agent/src/tools/read.ts:1381
-- [ ] FILE-044 (P2) Images and other non-text parts keep their place between the text parts. packages/coding-agent/src/tools/read.ts:1421
-- [ ] FILE-045 (P3) Blank-separated entries with a bare glob inside a word are not split. packages/coding-agent/src/tools/path-utils.ts:688
+- [x] FILE-044 (P2) Images and other non-text parts keep their place between the text parts. packages/coding-agent/src/tools/read.ts:1421
+- [x] FILE-045 (P3) Blank-separated entries with a bare glob inside a word are not split. packages/coding-agent/src/tools/path-utils.ts:688
 
 ### read: text output and limits
 
@@ -196,8 +196,8 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-053 (P1) With line prefixes on, a cut block shows its opening or closing line as well (tree-sitter block boundaries, else a bracket scanner that skips strings and comments), gaps are shown as `…`. packages/coding-agent/src/utils/block-context.ts:313
 - [x] FILE-054 (P1) In hashline mode the text starts with the header `[path#TAG]` (4 upper-case hex digits); files outside the working directory use the `~`-shortened absolute path. packages/coding-agent/src/tools/read-format.ts:80
 - [x] FILE-055 (P1) A file with a NUL byte or invalid UTF-8 in its first 8192 bytes returns "[Cannot read binary file '<path>' (12KB); not valid UTF-8 text. Use ':raw' to read bytes verbatim.]". packages/coding-agent/src/tools/read.ts:3400, packages/utils/src/binary.ts:33
-- [ ] FILE-056 (P2) A first line larger than the budget shows a byte-cut preview with "Showing line 1 (partial, 50KB of 2MB) of 1"; in hashline mode "[Line 1 is 2MB, exceeds 50KB limit. Hashline output requires full lines; cannot emit an editable numbered preview for a truncated line.]". packages/coding-agent/src/tools/read.ts:3815
-- [ ] FILE-057 (P2) When the one context line before a range eats the budget, the read retries without it; if the asked line still does not fit the note is "[Line N is X and could not fit after preceding context in the Y read budget. Use :raw:N-N to read that line without context …]". packages/coding-agent/src/tools/read.ts:3619, packages/coding-agent/src/tools/read.ts:377
+- [x] FILE-056 (P2) A first line larger than the budget shows a byte-cut preview with "Showing line 1 (partial, 50KB of 2MB) of 1"; in hashline mode "[Line 1 is 2MB, exceeds 50KB limit. Hashline output requires full lines; cannot emit an editable numbered preview for a truncated line.]". packages/coding-agent/src/tools/read.ts:3815
+- [x] FILE-057 (P2) When the one context line before a range eats the budget, the read retries without it; if the asked line still does not fit the note is "[Line N is X and could not fit after preceding context in the Y read budget. Use :raw:N-N to read that line without context …]". packages/coding-agent/src/tools/read.ts:3619, packages/coding-agent/src/tools/read.ts:377
 - [ ] FILE-058 (P2) Files over 4 MiB are streamed and not scanned to the end: "[More lines in file (12MB total; not scanned to EOF). Use :301- to continue]". packages/coding-agent/src/tools/read.ts:3851
 - [x] FILE-059 (P2) Several ranges are joined by a line `…`; a range past the end gives "[Range 900-950 is beyond end of file (120 lines total); skipped]"; when all are past the end only the notices are returned. packages/coding-agent/src/tools/read.ts:2436
 - [x] FILE-060 (P2) A listed range cut by the budget or 3000-line limit gives "[Range 1-9000 stopped before line 3001 at the 3000-line limit (9000 lines total). Use :3001-9000 to continue]". packages/coding-agent/src/tools/read.ts:2459
@@ -215,7 +215,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-069 (P2) Bodies shorter than `minBodyLines` (4) and comments shorter than `minCommentLines` (6) stay; spans unfold breadth-first until `unfoldUntil` (50) visible lines, never above `unfoldLimit` (100). packages/coding-agent/src/tools/settings.ts:353
 - [ ] FILE-070 (P2) Markdown and `.txt` are summarized only with `read.summarize.prose` (default false). packages/coding-agent/src/tools/read.ts:3433
 - [ ] FILE-071 (P2) No summary above 2 MiB or 20,000 lines; the result of the last 48 parses is reused by path and content hash. packages/coding-agent/src/tools/read-summary.ts:23
-- [ ] FILE-072 (P2) A parse failure silently gives the plain read. packages/coding-agent/src/tools/read-summary.ts:78
+- [x] FILE-072 (P2) A parse failure silently gives the plain read. packages/coding-agent/src/tools/read-summary.ts:78
 
 ### read: directories
 
@@ -269,7 +269,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-108 (P1) `db.sqlite:table:key` prints one row by primary key, else by ROWID; a miss says `No row found in table '<t>' for key '<k>'.` packages/coding-agent/src/tools/sqlite-reader.ts:448, packages/coding-agent/src/tools/read-sqlite.ts:107
 - [x] FILE-109 (P1) `db.sqlite:table?limit=&offset=&order=col[:asc or desc]&where=` queries a table; `limit` defaults to 20 and is capped at 500. packages/coding-agent/src/tools/sqlite-reader.ts:13, packages/coding-agent/src/tools/sqlite-reader.ts:168
 - [x] FILE-110 (P1) `db.sqlite?q=SELECT …` runs read-only SQL over the whole database, at most 1000 rows; it takes only `limit` and `offset` besides. packages/coding-agent/src/tools/sqlite-reader.ts:17, packages/coding-agent/src/tools/sqlite-reader.ts:523, packages/coding-agent/src/tools/sqlite-reader.ts:354
-- [ ] FILE-111 (P2) Row counts are probed only to 50,000 and shown as `50000+`, or as `~N` from `sqlite_stat1`. packages/coding-agent/src/tools/sqlite-reader.ts:399, packages/coding-agent/src/tools/sqlite-reader.ts:626
+- [x] FILE-111 (P2) Row counts are probed only to 50,000 and shown as `50000+`, or as `~N` from `sqlite_stat1`. packages/coding-agent/src/tools/sqlite-reader.ts:399, packages/coding-agent/src/tools/sqlite-reader.ts:626
 - [x] FILE-112 (P2) Result tables are at most 120 columns wide, columns 3 to 40; when the columns do not fit, rows are printed as vertical blocks `── Row 1 ──`. packages/coding-agent/src/tools/sqlite-reader.ts:18, packages/coding-agent/src/tools/sqlite-reader.ts:136
 - [ ] FILE-113 (P2) Cells show `NULL`, `<BLOB 12B>`, line breaks as `\n`; no rows is `(no rows)`, rows without named columns `(rows returned without named columns)`; large integers stay exact. packages/coding-agent/src/tools/sqlite-reader.ts:116, packages/coding-agent/src/tools/sqlite-reader.ts:132
 - [x] FILE-114 (P2) Parameter errors: `SQLite limit must be a positive integer; got '<v>'` style text, `Unsupported SQLite query parameter '<k>'`, `SQLite query parameters require a table selector or q=SELECT...`, `SQLite row lookups cannot be combined with query parameters`, `SQLite query parameter 'q' cannot be empty`. packages/coding-agent/src/tools/sqlite-reader.ts:166, packages/coding-agent/src/tools/sqlite-reader.ts:357, packages/coding-agent/src/tools/sqlite-reader.ts:363, packages/coding-agent/src/tools/sqlite-reader.ts:373, packages/coding-agent/src/tools/sqlite-reader.ts:383
@@ -373,7 +373,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-188 (P1) Content ending in an omp truncation notice is refused when it covers less than the file: `Refusing to overwrite '<path>' with an incomplete read projection: …`; a new file is refused with `Refusing to create '<path>' from an incomplete read projection: …`. packages/coding-agent/src/tools/write.ts:217, packages/coding-agent/src/tools/write.ts:231, packages/coding-agent/src/tools/write.ts:244
 - [x] FILE-189 (P1) Files that look auto-generated are refused while `edit.blockAutoGenerated` is on (default). packages/coding-agent/src/tools/write.ts:750, packages/coding-agent/src/tools/auto-generated-guard.ts:7
 - [x] FILE-190 (P2) Content that already contains a CR, and binary targets, are written as given. packages/coding-agent/src/tools/write.ts:289, packages/coding-agent/src/tools/write.ts:309
-- [ ] FILE-191 (P2) The same check for a column-cap notice always refuses and advises raw mode or edit. packages/coding-agent/src/tools/write.ts:243
+- [x] FILE-191 (P2) The same check for a column-cap notice always refuses and advises raw mode or edit. packages/coding-agent/src/tools/write.ts:243
 - [x] FILE-192 (P2) An empty write to a missing path that ends in a read selector fails with `write target '<p>' ends with a read-tool selector ':<sel>' and no such file exists — refusing to create a literal file by that name. …`; a `;` list of selectors is refused too. packages/coding-agent/src/tools/write.ts:109, packages/coding-agent/src/tools/write.ts:135
 - [x] FILE-193 (P2) A path like `foo://bar` with an unknown scheme fails with `Unknown URI-like write target '<p>'. … Prefix the path with './' to write it as a filesystem path.`, and suggests `scheme://` for `scheme:/`. packages/coding-agent/src/tools/write.ts:93
 - [ ] FILE-194 (P2) Special files are refused: `Cannot write '<p>': it is a <kind>, not a regular file or directory.`; on Linux also a file another process holds open for execution. packages/coding-agent/src/tools/write.ts:739, packages/coding-agent/src/tools/write.ts:745, packages/coding-agent/src/tools/file-write-fallback.ts:362
@@ -650,7 +650,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-396 (P2) A line range on one file (`src/foo.ts:50-100`) limits matches and context to it; on a folder "Line-range selector requires a single file: x is a directory", on a glob "Line-range selector requires a single file, not a glob: x". packages/coding-agent/src/tools/grep.ts:250, packages/coding-agent/src/tools/grep.ts:658
 - [ ] FILE-397 (P2) A member of an archive (`x.zip:dir/a.txt`) is searched as text; binary, non-UTF-8 or unreadable members are listed as skipped, and the call fails if nothing else is left. packages/coding-agent/src/tools/grep.ts:290, packages/coding-agent/src/tools/grep.ts:604
 - [ ] FILE-398 (P2) A web address in `path` is fetched like `read` does and its text searched; internal URLs are searched through their files or rendered text. packages/coding-agent/src/tools/grep.ts:626, packages/coding-agent/src/tools/grep.ts:161
-- [ ] FILE-399 (P2) Jupyter notebooks are searched in their cell text form, with the line numbers `read` shows. packages/coding-agent/src/tools/grep.ts:832
+- [x] FILE-399 (P2) Jupyter notebooks are searched in their cell text form, with the line numbers `read` shows. packages/coding-agent/src/tools/grep.ts:832
 
 ### grep: patterns
 
@@ -658,7 +658,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-401 (P1) `{` and `}` that are no repetition are taken literally, so `interface{}` or `${x}` work unescaped. crates/xfs/src/grep/engine.rs:231
 - [x] FILE-402 (P2) Unbalanced parentheses are escaped and tried again; a pattern still invalid is searched as plain text with the note "[Invalid regex (<reason>); searched as literal text]". crates/xfs/src/grep/engine.rs:151, packages/coding-agent/src/tools/grep.ts:1079
 - [x] FILE-403 (P2) A pattern containing a newline or `\n` switches to multi-line matching. packages/coding-agent/src/tools/grep.ts:618
-- [ ] FILE-404 (P2) `^` and `$` match at line ends in both engines; PCRE2 works in Unicode mode. crates/xfs/src/grep/engine.rs:175, crates/xfs/src/grep/engine.rs:195
+- [x] FILE-404 (P2) `^` and `$` match at line ends in both engines; PCRE2 works in Unicode mode. crates/xfs/src/grep/engine.rs:175, crates/xfs/src/grep/engine.rs:195
 
 ### grep: limits and output
 
@@ -668,14 +668,14 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-408 (P1) At most 10 matches per file in a multi-file search and 50 in one file; the notice names the files cut and how to see more. packages/coding-agent/src/tools/grep.ts:87, packages/coding-agent/src/tools/grep.ts:1256
 - [x] FILE-409 (P1) No match answers "No matches found"; a page past the end "No more results (N files total; skip=M is past the end)". packages/coding-agent/src/tools/grep.ts:1098
 - [x] FILE-410 (P2) If only ignored files match, the answer adds "Gitignored files match (e.g. x); pass `gitignore: false` to search them." (extra check limited to 5 s). packages/coding-agent/src/tools/grep.ts:1110
-- [ ] FILE-411 (P2) At most 2,000 matches are collected; the file count then ends in `+`. packages/coding-agent/src/tools/grep.ts:95, packages/coding-agent/src/tools/grep.ts:991
+- [x] FILE-411 (P2) At most 2,000 matches are collected; the file count then ends in `+`. packages/coding-agent/src/tools/grep.ts:95, packages/coding-agent/src/tools/grep.ts:991
 - [ ] FILE-412 (P2) Of a file over 4 MiB only the first 4 MiB are searched, after all other files; a multi-line search says so. crates/xfs/src/grep/mod.rs:18, packages/coding-agent/src/tools/grep.ts:1028
 - [x] FILE-413 (P2) Files with a zero byte in the first 64 KiB are skipped in folder searches and listed as "Binary files also match (name one as `path` to search it as text): …"; a file named directly is always searched as text. crates/xfs/src/grep/mod.rs:9, packages/coding-agent/src/tools/grep.ts:1062
 - [x] FILE-414 (P2) Long lines are cut to a window around the first match, with ` [col N]` appended. crates/xfs/src/grep/render.rs:1, packages/coding-agent/src/tools/grep.ts:1230
 - [ ] FILE-415 (P2) A search over 30 s fails with "Grep timed out after 30s; narrow paths or pattern, or scope with `glob` first". packages/coding-agent/src/tools/grep.ts:105, packages/coding-agent/src/tools/grep.ts:822
-- [ ] FILE-416 (P2) Text over the byte limit is cut from the end; the notices always fit. packages/coding-agent/src/tools/grep.ts:1280
+- [x] FILE-416 (P2) Text over the byte limit is cut from the end; the notices always fit. packages/coding-agent/src/tools/grep.ts:1280
 - [x] FILE-417 (P2) `grep.contextBefore` and `grep.contextAfter` (default 0) add context lines. packages/coding-agent/src/tools/grep.ts:613, packages/coding-agent/src/tools/settings.ts:733
-- [ ] FILE-418 (P2) Results come in path order and are the same on every run. crates/xfs/src/grep/mod.rs:14
+- [x] FILE-418 (P2) Results come in path order and are the same on every run. crates/xfs/src/grep/mod.rs:14
 
 ### glob
 
@@ -697,8 +697,8 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-431 (P1) `.ignore` beats `.gitignore` beats `.git/info/exclude` beats git's global excludes; per kind the nearest folder with a matching rule decides, and within a file the last matching line. crates/xfs/src/ignore.rs:5
 - [x] FILE-432 (P1) `.gitignore` also works outside a repository; the exclude file and the global file only inside one. crates/xfs/src/ignore.rs:14
 - [x] FILE-433 (P1) Glob syntax: `?` one byte, `*` without `/`, leading `**/`, trailing `/**`, middle `/**/`, classes with `!` or `^`, `{a,b}` with empty alternatives, `\c` literal. crates/xfs/src/pattern.rs:1
-- [ ] FILE-434 (P2) Ignore files of parent folders up to the repository root apply too, except rules that would ignore the search root itself. crates/xfs/src/ignore.rs:17
-- [ ] FILE-435 (P2) In a linked worktree or submodule the exclude file of the real git folder is used. crates/xfs/src/ignore.rs:5
+- [x] FILE-434 (P2) Ignore files of parent folders up to the repository root apply too, except rules that would ignore the search root itself. crates/xfs/src/ignore.rs:17
+- [x] FILE-435 (P2) In a linked worktree or submodule the exclude file of the real git folder is used. crates/xfs/src/ignore.rs:5
 - [ ] FILE-436 (P2) Folder listings are reused between searches only while the folder's times and inode are unchanged and older than 50 ms; at most 64 MiB; never on network mounts. crates/xfs/src/walk/cache.rs:1
 - [ ] FILE-437 (P2) Network mounts below a local search root are reported but not entered. crates/xfs/src/walk/tree.rs:14
 - [ ] FILE-438 (P2) Cancelling a call stops the walk and the scan. crates/xfs/src/walk/mod.rs:9, crates/xfs/src/grep/mod.rs:20
@@ -744,14 +744,14 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-463 (P1) The system prompt lists only the schemes usable in this session (for example `ssh://` only when `ssh` is installed, `issue://` and `pr://` only when `gh` is available), each with its own short text. packages/coding-agent/src/internal-urls/router.ts:461, packages/coding-agent/src/internal-urls/ssh-protocol.ts:416, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:489
 - [x] FILE-464 (P1) `..` in a file-backed address is refused: "Path traversal (..) is not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:73
 - [x] FILE-465 (P1) A symbolic link that leads out of the scheme's root is refused: "x:// URL escapes x root: …", for reading and for creating. packages/coding-agent/src/internal-urls/filesystem-resource.ts:88
-- [ ] FILE-466 (P2) The host part keeps its upper and lower case and is percent-decoded. packages/coding-agent/src/internal-urls/parse.ts:92
+- [x] FILE-466 (P2) The host part keeps its upper and lower case and is percent-decoded. packages/coding-agent/src/internal-urls/parse.ts:92
 - [ ] FILE-467 (P2) A selector on a device address (`proc://`, …) is refused with the text "…on a device URL. Remove it." packages/coding-agent/src/internal-urls/router.ts:289
 - [ ] FILE-468 (P2) An action that needs a real file on an address without one answers "Cannot <action> x:// URL: no local file backs <url>. Use `read <url>` to inspect it." packages/coding-agent/src/internal-urls/router.ts:352
-- [ ] FILE-469 (P2) `local:/x` with one slash and `<cwd>/local://x` are understood as `local://x`. packages/coding-agent/src/internal-urls/router.ts:216
+- [x] FILE-469 (P2) `local:/x` with one slash and `<cwd>/local://x` are understood as `local://x`. packages/coding-agent/src/internal-urls/router.ts:216
 - [ ] FILE-470 (P2) A scheme without a handler that an MCP server offers as a resource address is read through that server; `file`, `http` and `https` never are. packages/coding-agent/src/internal-urls/router.ts:480
 - [ ] FILE-471 (P2) A shell command that mentions addresses needs the highest read permission among their schemes (`ssh://` reads count as exec). packages/coding-agent/src/internal-urls/router.ts:449, packages/coding-agent/src/internal-urls/ssh-protocol.ts:357
 - [ ] FILE-472 (P2) A program that drives omp over RPC can register its own schemes; reads and, if declared writable, writes and edits go to it, without line selectors. packages/coding-agent/src/modes/rpc/host-uris.ts:39
-- [ ] FILE-473 (P2) Path parts in file-backed addresses may not be absolute: "Absolute paths are not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:63
+- [x] FILE-473 (P2) Path parts in file-backed addresses may not be absolute: "Absolute paths are not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:63
 - [ ] FILE-474 (P2) Creating a file through a symlink loop, through a file used as a folder, or through a dangling symlink is refused with its own message. packages/coding-agent/src/internal-urls/filesystem-resource.ts:171, packages/coding-agent/src/internal-urls/filesystem-resource.ts:173, packages/coding-agent/src/internal-urls/filesystem-resource.ts:183
 - [ ] FILE-475 (P2) Built-in shell commands see addresses as files and report normal errors: EINVAL, EISDIR, EBADF, ENOTSUP, EXDEV, ENOTDIR, ELOOP. packages/coding-agent/src/internal-urls/url-filesystem.ts:94
 - [ ] FILE-476 (P2) Typing an address in the prompt completes per scheme (skills, agents, hosts, local files, …), at most 25, letters matched in order, with a description each; accepting adds a space. packages/coding-agent/src/internal-urls/completion.ts:12, packages/coding-agent/src/internal-urls/completion.ts:120
@@ -766,7 +766,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-482 (P2) The list carries the note "Use write path local://<file> to persist large intermediate artifacts across turns." packages/coding-agent/src/internal-urls/local-protocol.ts:338
 - [ ] FILE-483 (P2) Where an address is loaded as one text, a binary or non-UTF-8 file gives "[Cannot read binary local:// file '<url>' (<size>): <reason>. …]" and a text over 1 MiB "[Cannot materialize local:// file '<url>' as an internal text resource (<size> exceeds …)…". packages/coding-agent/src/internal-urls/local-protocol.ts:66, packages/coding-agent/src/internal-urls/local-protocol.ts:124
 - [ ] FILE-484 (P2) Without a session the answer is "No session - local:// unavailable". packages/coding-agent/src/internal-urls/local-protocol.ts:508
-- [ ] FILE-485 (P2) A bad percent escape is reported as invalid URL encoding. packages/coding-agent/src/internal-urls/local-protocol.ts:216
+- [x] FILE-485 (P2) A bad percent escape is reported as invalid URL encoding. packages/coding-agent/src/internal-urls/local-protocol.ts:216
 - [ ] FILE-486 (P2) Forking or resuming into another session copies the artifacts along. packages/coding-agent/src/internal-urls/local-protocol.ts:271
 
 ### agent:// messages and outputs
@@ -791,7 +791,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-501 (P2) Writing text to `proc://<service>` goes to its stdin ("Sent input to …"); empty content is Enter. Jobs take no input. packages/coding-agent/src/internal-urls/proc-protocol.ts:523
 - [ ] FILE-502 (P2) `proc://<id>/streams` lists a shell job's pipes and redirected files, `/streams/<n>` reads what stream n carried so far. packages/coding-agent/src/prompts/internal-urls/proc-reference.md:1
 - [ ] FILE-503 (P2) Writing `proc://<service>/mode` sets `persist`, `session` or `detached`; anything else: "Service mode must be persist, session, or detached". packages/coding-agent/src/internal-urls/proc-protocol.ts:512
-- [ ] FILE-504 (P2) Reading `/kill` or `/mode` does nothing and says so: "proc://X/kill is write-only; reading it did not stop anything. …". packages/coding-agent/src/internal-urls/proc-protocol.ts:85
+- [x] FILE-504 (P2) Reading `/kill` or `/mode` does nothing and says so: "proc://X/kill is write-only; reading it did not stop anything. …". packages/coding-agent/src/internal-urls/proc-protocol.ts:85
 - [ ] FILE-505 (P2) An id that fits both kinds answers "proc://X is ambiguous: both job X and service X exist."; an evicted finished job gets its own explanation. packages/coding-agent/src/internal-urls/proc-protocol.ts:412, packages/coding-agent/src/internal-urls/proc-protocol.ts:458
 
 ### cfg:// settings
@@ -809,15 +809,15 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-513 (P1) `skill://<name>` returns the skill's main file, `skill://<name>/<path>` a file in its folder, a folder path its listing. packages/coding-agent/src/internal-urls/skill-protocol.ts:112, packages/coding-agent/src/internal-urls/skill-protocol.ts:281
 - [x] FILE-514 (P1) Skill texts are returned whole, never cut by the read limits. packages/coding-agent/src/internal-urls/skill-protocol.ts:315
 - [x] FILE-515 (P1) Unknown skill: "Unknown skill: X" and "Available: a, b" (or "none"). packages/coding-agent/src/internal-urls/skill-protocol.ts:93
-- [ ] FILE-516 (P2) No name: "skill:// URL requires a skill name: skill://<name>". packages/coding-agent/src/internal-urls/skill-protocol.ts:74
+- [x] FILE-516 (P2) No name: "skill:// URL requires a skill name: skill://<name>". packages/coding-agent/src/internal-urls/skill-protocol.ts:74
 - [ ] FILE-517 (P2) A namespaced skill `<ns>/<name>` is matched before a skill called `<ns>` with a path. packages/coding-agent/src/internal-urls/skill-protocol.ts:85
 - [ ] FILE-518 (P2) A missing file answers "File not found: <path>"; a path out of the folder "Path traversal is not allowed"; a link out "skill:// path resolves outside the plugin root: …" (or "skill root"). packages/coding-agent/src/internal-urls/skill-protocol.ts:279, packages/coding-agent/src/internal-urls/skill-protocol.ts:120, packages/coding-agent/src/internal-urls/skill-protocol.ts:133
 - [ ] FILE-519 (P2) A skill added, moved or replaced on disk during the session is found by looking again before the error is given. packages/coding-agent/src/internal-urls/skill-protocol.ts:228, packages/coding-agent/src/internal-urls/skill-protocol.ts:265
 - [ ] FILE-520 (P2) In Markdown files of a plugin skill the plugin-root placeholder is replaced by the real folder. packages/coding-agent/src/internal-urls/skill-protocol.ts:293
 - [ ] FILE-521 (P2) An unknown skill name is also looked up as an exact MCP resource, with a bounded wait for servers still starting. packages/coding-agent/src/internal-urls/skill-protocol.ts:355
-- [ ] FILE-522 (P2) `rule://<name>` returns a rule; unknown: "Unknown rule: X" and "Available: …". packages/coding-agent/src/internal-urls/rule-protocol.ts:37
+- [x] FILE-522 (P2) `rule://<name>` returns a rule; unknown: "Unknown rule: X" and "Available: …". packages/coding-agent/src/internal-urls/rule-protocol.ts:37
 - [ ] FILE-523 (P2) `omp://` lists the built-in documentation, `omp://<file>` shows one; unknown: "Documentation file not found: X" with "Did you mean: …" (at most 5) or "Use omp:// to list available files." packages/coding-agent/src/internal-urls/omp-protocol.ts:145
-- [ ] FILE-524 (P2) `help://<tool>` lists its topics, `help://<tool>/<topic>` shows one; errors: "Unknown topic 'X' for Y. Available: …", "Tool 'X' has no doc topics.", "No tool 'X' in this session." packages/coding-agent/src/internal-urls/help-protocol.ts:45, packages/coding-agent/src/internal-urls/help-protocol.ts:61, packages/coding-agent/src/internal-urls/help-protocol.ts:79
+- [x] FILE-524 (P2) `help://<tool>` lists its topics, `help://<tool>/<topic>` shows one; errors: "Unknown topic 'X' for Y. Available: …", "Tool 'X' has no doc topics.", "No tool 'X' in this session." packages/coding-agent/src/internal-urls/help-protocol.ts:45, packages/coding-agent/src/internal-urls/help-protocol.ts:61, packages/coding-agent/src/internal-urls/help-protocol.ts:79
 
 ### history:// and session:// transcripts
 
@@ -865,12 +865,12 @@ Copy verbatim. Sizes in bytes.
 
 - [ ] FILE-555 (P2) `issue://<N>` and `pr://<N>` show an item of the current repository with comments (`?comments=0` or `false` without); `<owner>/<repo>/<N>` and a leading host address others. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:235, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:162
 - [ ] FILE-556 (P2) Bare or `<owner>/<repo>` lists items: `state` (default `open`), `limit` (default 30, capped at 100), `author`, `label`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:77, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:107
-- [ ] FILE-557 (P2) List errors: "Unsupported pr:// list parameter 'X'. Supported: …" (paging words add that lists do not paginate), "Invalid pr:// list state 'X'. Expected one of: …", "Invalid pr:// list limit 'X'. Expected a positive integer (max 100)." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:95, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:105, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:115
+- [x] FILE-557 (P2) List errors: "Unsupported pr:// list parameter 'X'. Supported: …" (paging words add that lists do not paginate), "Invalid pr:// list state 'X'. Expected one of: …", "Invalid pr:// list limit 'X'. Expected a positive integer (max 100)." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:95, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:105, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:115
 - [ ] FILE-558 (P2) A cut list ends with "More than N matches; list truncated." and how to narrow; no match prints "_No matches._". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:382
-- [ ] FILE-559 (P2) `merged` is a valid state only for pull requests. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:100
+- [x] FILE-559 (P2) `merged` is a valid state only for pull requests. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:100
 - [ ] FILE-560 (P2) `pr://<N>/diff` lists changed files, `/diff/<i>` one file (from 1), `/diff/all` everything; an index outside answers "… is out of range; PR has N files. Use …/diff to list available indices."; `?at=<generation>` pins a cached snapshot, an expired one is an error that says to run /review again. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:244, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:439, packages/coding-agent/src/internal-urls/forge-diff.ts:99
 - [ ] FILE-561 (P2) Items come from a cache with a note on their age; if the refresh fails the text starts with "> WARNING: Live GitHub refresh failed; this pr content is cached and may be stale." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:424
-- [ ] FILE-562 (P2) Failures are prefixed "issue:// resolution failed: …", "pr:// listing failed: …", "pr:// diff resolution failed: …"; without a default repository the text says to use `<owner>/<repo>`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:533, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:555, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:287
+- [x] FILE-562 (P2) Failures are prefixed "issue:// resolution failed: …", "pr:// listing failed: …", "pr:// diff resolution failed: …"; without a default repository the text says to use `<owner>/<repo>`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:533, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:555, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:287
 - [ ] FILE-563 (P2) `mr://` does the same for GitLab, also with `?reviewer=`, `?source_branch=` on lists and `?comments=0&unresolved=1` on one item. packages/coding-agent/src/prompts/internal-urls/mr-reference.md:1
 
 ### ssh://
@@ -898,12 +898,12 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-578 (P1) The request times out after 30 seconds, capped by `tools.maxTimeout`. packages/coding-agent/src/tools/fetch.ts:583
 - [ ] FILE-579 (P1) PNG, JPEG, GIF and WebP are returned as an image, resized to at most 300 KiB; sources above 20 MiB are not shown and the note says why. packages/coding-agent/src/tools/fetch.ts:93, packages/coding-agent/src/tools/fetch.ts:94, packages/coding-agent/src/tools/fetch.ts:493
 - [ ] FILE-580 (P2) Two range groups answer "URL selector has multiple range groups; combine them with commas (e.g. `:5-10,20-30`)."; others "Invalid URL line selector: X". packages/coding-agent/src/tools/fetch.ts:169, packages/coding-agent/src/tools/fetch.ts:175
-- [ ] FILE-581 (P2) A payload labelled as an image that cannot be decoded answers "Fetched payload was labeled <type>, but bytes were not a valid image." packages/coding-agent/src/tools/fetch.ts:511
+- [x] FILE-581 (P2) A payload labelled as an image that cannot be decoded answers "Fetched payload was labeled <type>, but bytes were not a valid image." packages/coding-agent/src/tools/fetch.ts:511
 - [ ] FILE-582 (P2) PDF, DOCX, PPTX, XLSX and EPUB are recognised by type, extension or `%PDF-` and converted to text with the note "Converted with markit"; 50 characters or fewer count as no usable output. packages/coding-agent/src/tools/fetch.ts:209, packages/coding-agent/src/tools/fetch.ts:538
-- [ ] FILE-583 (P2) A notebook, a SQLite file (its table list) and an archive (its root, at most 500 entries) are shown as for local files. packages/coding-agent/src/tools/fetch.ts:384, packages/coding-agent/src/tools/fetch.ts:398, packages/coding-agent/src/tools/fetch.ts:407
+- [x] FILE-583 (P2) A notebook, a SQLite file (its table list) and an archive (its root, at most 500 entries) are shown as for local files. packages/coding-agent/src/tools/fetch.ts:384, packages/coding-agent/src/tools/fetch.ts:398, packages/coding-agent/src/tools/fetch.ts:407
 - [ ] FILE-584 (P2) Other binary content gives "[Binary content: <type>, <size>] <url>"; audio and video bodies are not downloaded unless the model can take them. packages/coding-agent/src/tools/fetch.ts:262, packages/coding-agent/src/tools/fetch.ts:241
-- [ ] FILE-585 (P2) `<archive address>:<member>` reads one file or folder inside a remote archive; missing: '<url> has no member "X".' packages/coding-agent/src/tools/fetch.ts:694
-- [ ] FILE-586 (P2) `?q=<jq filter>` on a JSON address is applied locally and not sent, only if the text looks like a jq filter; a note names the filter. packages/coding-agent/src/tools/fetch.ts:625, packages/coding-agent/src/tools/fetch.ts:665
+- [x] FILE-585 (P2) `<archive address>:<member>` reads one file or folder inside a remote archive; missing: '<url> has no member "X".' packages/coding-agent/src/tools/fetch.ts:694
+- [x] FILE-586 (P2) `?q=<jq filter>` on a JSON address is applied locally and not sent, only if the text looks like a jq filter; a note names the filter. packages/coding-agent/src/tools/fetch.ts:625, packages/coding-agent/src/tools/fetch.ts:665
 - [ ] FILE-587 (P2) A body cut at the download limit carries "Response body exceeded <size> and was cut mid-stream; content is incomplete". packages/coding-agent/src/tools/fetch.ts:591
 - [ ] FILE-588 (P2) A page behind a bot check is Method "blocked", an HTTP error "failed", both with empty text; 204 is "no-content". packages/coding-agent/src/tools/fetch.ts:465, packages/coding-agent/src/tools/fetch.ts:457
 - [ ] FILE-589 (P2) `grep` on a web address searches the fetched text; with `fetch.enabled` false: "URL reads are disabled by settings."; a failed fetch: "Cannot search <name>: …", with secrets in the address left out. packages/coding-agent/src/tools/fetch.ts:723, packages/coding-agent/src/tools/fetch.ts:731
@@ -923,7 +923,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-597 (P2) With `archive.enabled` (default true) the `eval` tool has an `archive` object in JavaScript and Python; it is no tool of its own and never writes. packages/coding-agent/src/tools/settings.ts:992, packages/coding-agent/src/prompts/tools/archive.md:3
 - [ ] FILE-598 (P2) Methods: `projects`, `sessions`, `search`, `session`, `prompts`, `recaps`, `calls`, `grep`, `stats`, `messages`, `transcript`; each prints a list (off with `silent`) and returns plain records in which missing values are null. packages/coding-agent/src/prompts/tools/archive.md:7, packages/coding-agent/src/archive/archive.ts:3
 - [ ] FILE-599 (P2) `project` left out means the current project, `"*"` all; `limit` 1 to 500, default 20, and up to 10000 for `calls`, `grep`, `messages`. packages/coding-agent/src/prompts/tools/archive.md:9
-- [ ] FILE-600 (P2) `since` and `until` take an age (`90m`, `36h`, `8d`, `2w`), an ISO date (local midnight) or a date-time; else 'archive since must be an age like "8d", an ISO date, or an ISO date-time; got "X"'; wrong order: "archive since must be before until". packages/coding-agent/src/archive/prelude-definition.ts:117, packages/coding-agent/src/archive/prelude-definition.ts:135
+- [x] FILE-600 (P2) `since` and `until` take an age (`90m`, `36h`, `8d`, `2w`), an ISO date (local midnight) or a date-time; else 'archive since must be an age like "8d", an ISO date, or an ISO date-time; got "X"'; wrong order: "archive since must be before until". packages/coding-agent/src/archive/prelude-definition.ts:117, packages/coding-agent/src/archive/prelude-definition.ts:135
 - [ ] FILE-601 (P2) A session is named by a unique id start or its file: 'No session id starts with "X".', '"X" matches N sessions (…); use a longer prefix.', "Not a readable session file: …". packages/coding-agent/src/archive/archive.ts:322, packages/coding-agent/src/archive/archive.ts:327, packages/coding-agent/src/archive/archive.ts:247
 - [ ] FILE-602 (P2) `search` finds sessions in which every word starts a word of the title, a recap or a message, without regard to case and accents, and says when the index is still catching up. packages/coding-agent/src/archive/archive.ts:172
 - [ ] FILE-603 (P2) `calls`, `grep` and `stats` filter tool calls and texts by tool, regex, error, time and project; `subagents: true` adds subagent transcripts; flags other than i, m, s: 'archive flags may hold only i, m, and s; got "X"'. packages/coding-agent/src/archive/prelude-definition.ts:147, packages/coding-agent/src/archive/activity.ts:123
