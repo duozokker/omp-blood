@@ -1,0 +1,325 @@
+/// What runs in the background for an agent, started agents and bash commands together: lists, reports, ending them, and handing
+/// over what has finished.
+namespace omp.tasks
+
+/// A job of either kind, as reports show it.
+priv struct Row {
+    id: str
+    kind: str
+    label: str
+    state: omp.shell.JobState
+    started_ms: u64
+    ended_ms: u64 = 0
+    /// What came out, and what follows it outside the block.
+    text: str = ""
+    extra: str = ""
+    /// The owner has the result already.
+    told: bool = false
+    /// Its wave is still coming in.
+    held: bool = false
+    /// The rest of the line while it runs.
+    more: str = ""
+    /// The agent that does it.
+    agent: str = ""
+    /// It printed nothing so far.
+    silent: bool = false
+}
+
+/// How long the row of a finished job stays once its result was read, and when nobody reads it.
+priv const KEEP_TOLD_MS: u64 = 30_000
+priv const KEEP_MS: u64 = 300_000
+
+priv fn is_gone(j: AgentJob, now: u64) -> bool {
+    j.state != .Running && now.saturating_sub(j.ended_ms) > (if j.told { KEEP_TOLD_MS } else { KEEP_MS })
+}
+
+/// Until when a finished member of a wave is kept back for the others: a quarter of its own run, 5 to 60 seconds, from the last one in.
+priv fn wave_holds(j: AgentJob, all: Vec<AgentJob>, now: u64) -> bool {
+    if j.wave.is_empty() || j.state == .Running || j.told { return false }
+    let open = false
+    let last = j.ended_ms
+    for o in all { if o.wave == j.wave {
+        open = open || o.state == .Running
+        last = std.num.max(last, o.ended_ms)
+    } }
+    open && now < last + std.num.min(std.num.max((j.ended_ms - j.made_ms) / 4, 5000), 60_000)
+}
+
+/// `5 req · $0.12 · ctx 110/200K`
+priv fn progress_line(m: Member) -> str {
+    let p = m.progress
+    let parts: Vec<str> = []
+    if p.requests > 0 { parts.push("${p.requests} req") }
+    let cost = p.usage.cost.total
+    if cost > 0.0 { parts.push(if cost < 0.005 { "<$0.01" } else { "$${std.text.fmt_f64_fixed(cost, 2)}" }) }
+    if p.context > 0 {
+        let window = if p.window > 0 { "/${omp.util.format_number(p.window)}" } else { "" }
+        parts.push("ctx ${omp.util.format_number(p.context)}$window")
+    }
+    std.text.join(parts, " · ")
+}
+
+/// Started agents of an owner whose rows are still kept, oldest first.
+priv fn agent_rows(owner: str) -> Vec<Row> needs { Crew, std.sys.Clock } {
+    let now = wall()
+    let all = agent_jobs(owner)
+    let out: Vec<Row> = []
+    for j in all {
+        if is_gone(j, now) { continue }
+        let more = match find_member(j.agent) { .Some(m) => progress_line(m), .None => "" }
+        out.push(Row {
+            id: j.id.clone(), kind: "task", label: j.label.clone(), state: j.state, started_ms: j.made_ms, ended_ms: j.ended_ms
+            text: j.text.clone(), told: j.told, held: wave_holds(j, all, now), more, agent: j.agent.clone()
+        })
+    }
+    out
+}
+
+priv fn bash_row(j: omp.shell.Job) -> Row needs { omp.shell.Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // A process that a command left running reports how it ended, then the end of what it printed.
+    let text = j.text.clone()
+    let extra = ""
+    let cut = j.text.find("\n") ?? j.text.len()
+    if j.pid != 0 && cut < j.text.len() {
+        text = j.text[0..cut].clone()
+        extra = j.text[cut + 1..j.text.len()].clone()
+    }
+    let now = wall()
+    let silent = j.state == .Running && omp.shell.job_output(j, 1).is_empty()
+    let until = match j.deadline_ms { .Some(d) => "deadline in ${omp.util.format_duration((j.started_ms + d).saturating_sub(now))}", .None => "no deadline" }
+    Row {
+        id: j.id.clone(), kind: "bash", label: j.label.clone(), state: j.state, started_ms: j.started_ms, ended_ms: j.ended_ms, text, extra
+        told: j.told, more: "up ${omp.util.format_duration(now.saturating_sub(j.started_ms))}; $until", silent
+    }
+}
+
+/// What a report is about.
+priv struct Report {
+    rows: Vec<Row>
+    /// What was ended, with the job it ended if there was one.
+    killed: Vec<(str, str)> = []
+    /// What could not be ended, and why.
+    notes: Vec<str> = []
+    op: str
+    /// When the call began.
+    begun: u64
+    /// Ids of finished members of a wave that were held back when it began.
+    held: Vec<str> = []
+    /// The time ran out: a silent command says so on a line of its own.
+    elapsed: bool = false
+}
+
+priv fn report_text(r: Report, now: u64) -> str {
+    let lines: Vec<str> = []
+    for n in r.notes { lines.append_cloned([n.clone(), ""]) }
+    let ended: Vec<str> = []
+    if !r.killed.is_empty() {
+        lines.push("## Cancelled (${r.killed.len()})\n")
+        for (line, job) in r.killed {
+            lines.push("- $line")
+            for x in r.rows { if x.id == job && !job.is_empty() {
+                ended.push(job.clone())
+                lines.push("Label: ${x.label}")
+            } }
+            lines.push("")
+        }
+    }
+    let over: u64 = 0
+    let open: u64 = 0
+    for x in r.rows { if x.state == .Running { open += 1 } else if !ended.contains(x.id) { over += 1 } }
+    if over > 0 { lines.push("## Completed ($over)\n") }
+    for x in r.rows {
+        if x.state == .Running || ended.contains(x.id) { continue }
+        lines.push("### ${x.id} [${x.kind}] — ${x.state.name()}")
+        lines.push("Label: ${x.label}")
+        if x.kind == "task" && x.agent != x.id { lines.push(if x.state == .Completed { "Agent: agent://${x.agent}, history://${x.agent}" } else { "Agent: history://${x.agent}" }) }
+        if x.state != .Cancelled { lines.push(delivery(x, r)) }
+        if !x.told {
+            if !x.text.is_empty() { lines.push(if x.state == .Completed { "```\n${x.text}\n```" } else { "Error: ${x.text}" }) }
+            if !x.extra.is_empty() { lines.push(x.extra.clone()) }
+        }
+        lines.push("")
+    }
+    if open > 0 { lines.push("## Still Running ($open)\n") }
+    for x in r.rows { if x.state == .Running {
+        let agent = if x.kind == "task" && x.agent != x.id { " — agent://${x.agent}" } else { "" }
+        let more = if x.more.is_empty() { "" } else if x.kind == "task" { " — ${omp.util.format_duration(now.saturating_sub(x.started_ms))} · ${x.more}" } else { " — ${x.more}" }
+        let output = if x.kind == "task" { "" } else if x.silent { if r.elapsed { "\nno output since launch" } else { "; no output since launch" } } else { "; last output time unavailable" }
+        lines.push("- `${x.id}` [${x.kind}] — ${x.label}$agent$more$output")
+    } }
+    if lines.is_empty() { "No background jobs." } else { std.text.join(lines, "\n").trim_end().clone() }
+}
+
+priv fn delivery(x: Row, r: Report) -> str {
+    if x.told { return "Delivery: already delivered or recovered." }
+    if r.held.contains(x.id) { return "Delivery: delivered by this wait with the rest of its wave." }
+    if x.ended_ms >= r.begun { return if r.op == "wait" { "Delivery: delivered by this wait — it finished while you were waiting." } else { "Delivery: delivered by this call — it finished as the call ran." } }
+    "Delivery: handed over by this snapshot (it finished ${omp.util.format_duration(r.begun - x.ended_ms)} before this call) — this snapshot superseded its queued completion push."
+}
+
+priv fn jobs_json(op: str, rows: Vec<Row>, now: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for x in rows {
+        let o = omp.core.Obj.new()
+        o.text("id", x.id)
+        o.text("type", x.kind)
+        o.text("status", x.state.name())
+        o.text("label", x.label)
+        o.uint("durationMs", (if x.ended_ms > 0 { x.ended_ms } else { now }).saturating_sub(x.started_ms))
+        if x.ended_ms > 0 { o.uint("settledAtMs", x.ended_ms) }
+        if x.state != .Running && !x.told && !x.text.is_empty() { o.text(if x.state == .Completed { "resultText" } else { "errorText" }, x.text) }
+        if !x.agent.is_empty() { o.text("agentUrlId", x.agent) }
+        out.push(omp.core.Obj.done(move o))
+    }
+    json_of([("op", .Str(op.clone())), ("jobs", omp.core.list(move out))])
+}
+
+/// The report as an answer. Agents whose results it shows count as told.
+priv fn report(r: Report) -> omp.core.ToolResult needs { Crew, std.sys.Clock } {
+    let now = wall()
+    let out = omp.core.ToolResult.text(report_text(r, now))
+    out.details = .Some(jobs_json(r.op, r.rows, now))
+    let ended: Vec<str> = []
+    for (_, job) in r.killed { ended.push(job.clone()) }
+    for x in r.rows { if x.kind == "task" && x.state != .Running && !ended.contains(x.id) { change_job(x.id) { mut j => j.told = true } } }
+    out
+}
+
+/// `id` and what follows it, such as `/kill`.
+priv fn proc_address(url: str) -> (str, str) {
+    let rest = if url.starts_with("proc://") { url[7..url.len()].clone() } else { url.clone() }
+    let cut = rest.find("/") ?? rest.len()
+    (rest[0..cut].clone(), rest[cut..rest.len()].clone())
+}
+
+/// What reading a `proc://` address shows. Reading never counts as having told the result.
+pub fn read_proc(url: str, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { Crew, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (id, action) = proc_address(url)
+    let owner = omp.shell.owner_of(ctx)
+    let now = wall()
+    let rows = agent_rows(owner)
+    if id.is_empty() && !rows.is_empty() {
+        let lines: Vec<str> = []
+        for x in rows {
+            let spent = omp.util.format_duration((if x.state == .Running { now } else { x.ended_ms }).saturating_sub(x.started_ms))
+            let more = if x.state != .Running || x.more.is_empty() { "" } else { " — ${x.more}" }
+            lines.push("${x.id} [task] ${x.state.name()} ${if x.state == .Running { "up" } else { "in" }} $spent — ${x.label}$more")
+        }
+        if !omp.shell.jobs_of(owner).is_empty() { if (try omp.shell.read_proc(url, owner)) is .Ok(rest) { lines.push(rest.clone()) } }
+        return omp.core.ToolResult.text(std.text.join(lines, "\n"))
+    }
+    for x in rows { if x.id == id && (action.is_empty() || action == "/") {
+        let head = "${x.id} [task] — ${x.state.name()} — ${x.label}"
+        let body = match x.state { .Running => x.more.clone(), .Completed => x.text.clone(), _ => if x.text.is_empty() { "" } else { "Error: ${x.text}" } }
+        return omp.core.ToolResult.text(if body.is_empty() { head } else { "$head\n$body" })
+    } }
+    match (try omp.shell.read_proc(url, owner)) { .Ok(text) => omp.core.ToolResult.text(text), .Err(e) => omp.core.ToolResult.error(e.message) }
+}
+
+/// What writing to a `proc://` address does: `/kill` ends a job or an agent.
+pub fn write_proc(url: str, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { Crew, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (id, action) = proc_address(url)
+    if action == "/kill" && !id.is_empty() { return kill(id, ctx) }
+    if find_agent_job(id) is .Some(j) { if j.owner == omp.shell.owner_of(ctx) {
+        return omp.core.ToolResult.error("$id is an in-process job; stdin and persist/session/detached modes are services-only. Start long-lived work as a named service when it needs stdin or lifetime controls. To cancel, call write with {\"path\":\"proc://$id/kill\",\"content\":\"\"}.")
+    } }
+    match (try omp.shell.write_proc(url, omp.shell.owner_of(ctx))) { .Ok(text) => omp.core.ToolResult.text(text), .Err(e) => omp.core.ToolResult.error(e.message) }
+}
+
+/// How long a kill waits for a run to end.
+priv const KILL_MS: u64 = 2000
+
+/// Why an agent ends that its parent killed.
+priv const KILLED: str = "Cancelled by caller"
+
+priv fn kill(id: str, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { Crew, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let begun = wall()
+    let owner = omp.shell.owner_of(ctx)
+    let killed: Vec<(str, str)> = []
+    let notes: Vec<str> = []
+    let rows: Vec<Row> = []
+    let bash = omp.shell.find_job(owner, id)
+    if bash is .Some(j) {
+        if j.state == .Running { killed.push((omp.shell.cancel_job(owner, id), id.clone())) } else { notes.push("Background job $id is already ${j.state.name()}.") }
+        rows.push(bash_row(omp.shell.find_job(owner, id) ?? j))
+    } else {
+        let job: Option<Row> = .None
+        for x in agent_rows(owner) { if x.id == id { job = .Some(x.clone()) } }
+        let agent = match job { .Some(x) => x.agent.clone(), .None => id.clone() }
+        let (line, done) = kill_agent(agent, ctx)
+        if job is .Some(x) {
+            if x.state == .Running {
+                let timer = std.time.Timer.start()
+                while timer.elapsed_ms() < KILL_MS {
+                    if (find_agent_job(id) ?? break).state != .Running { break }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                killed.push(("Cancelled background job $id.${if done { " $line" } else { "" }}", id.clone()))
+            } else if done { killed.push((line, "")) } else { notes.push("Background job $id is already ${x.state.name()}.") }
+            for y in agent_rows(owner) { if y.id == id { rows.push(y.clone()) } }
+        } else if done { killed.push((line, "")) } else { notes.push(line) }
+    }
+    if killed.len() == 1 && rows.len() == 1 && rows[0].state == .Running {
+        notes.push("Kill sent to background job $id, but it is still running; its end will be delivered.")
+        killed = []
+    }
+    report(Report { rows, killed, notes, op: "cancel", begun })
+}
+
+/// Ends an agent for good: no waiting message starts it again, only a new one does. Says what happened and whether it did.
+priv fn kill_agent(id: str, ctx: omp.core.ToolContext) -> (str, bool) needs { Crew, std.sys.Clock } {
+    let .Some(m) = find_member(id) else { return ("Background job not found: $id", false) }
+    if m.id == ctx.agent { return ("Cannot cancel yourself ($id).", false) }
+    if m.parent != ctx.agent { return ("Agent $id was not spawned by you and cannot be cancelled.", false) }
+    stop_agent(m.id, KILLED)
+    change_member(m.id) { mut x => x.standing = .Aborted }
+    ("Killed agent ${m.id}; its transcript stays at history://${m.id}.", true)
+}
+
+/// Results the caller does not have yet, as messages that start its next turn or join the present one. Each is handed out once.
+/// What was cancelled is not announced, and a wave comes in together.
+pub fn take_results(ctx: omp.core.ToolContext) -> Vec<omp.core.Message> needs { Crew, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let owner = omp.shell.owner_of(ctx)
+    let out: Vec<omp.core.Message> = []
+    let ready: Vec<Row> = []
+    for x in agent_rows(owner) { if x.state != .Running && x.state != .Cancelled && !x.told && !x.held {
+        change_job(x.id) { mut j => j.told = true }
+        ready.push(x.clone())
+    } }
+    if !ready.is_empty() { out.push(results_message(ready, now_ms())) }
+    let loud: Vec<omp.shell.Job> = []
+    for j in omp.shell.take_finished(owner) { if !j.quiet { loud.push(j.clone()) } }
+    if !loud.is_empty() { out.push(omp.shell.finished_message(loud, now_ms())) }
+    out
+}
+
+/// Whether something still runs, or has come in, that a turn of the caller should follow. A program without a terminal stays until not.
+pub fn has_open_jobs(ctx: omp.core.ToolContext) -> bool needs { Crew, std.sys.Clock } {
+    for x in agent_rows(omp.shell.owner_of(ctx)) { if x.state == .Running || (!x.told && x.state != .Cancelled) { return true } }
+    false
+}
+
+priv fn results_message(rows: Vec<Row>, now: i64) -> omp.core.Message {
+    let text = "<system-notice>\n"
+    let many = rows.len() > 1
+    if many { text.push("${rows.len()} background jobs have completed. Resume your work using the results below.\n\n") }
+    let list: Vec<std.json.Value> = []
+    for x in rows {
+        text.push(if many { "── Job ${x.id} (${harmless(x.label)}) ──\n" } else { "Background job ${x.id} has completed.\nResume your work using the result below.\n" })
+        text.push(harmless(x.text))
+        if x.agent != x.id { text.push("\n\nAgent: ${if x.state == .Completed { "agent://${x.agent}, " } else { "" }}history://${x.agent}") }
+        text.push("\n\n")
+        let o = omp.core.Obj.new()
+        o.text("jobId", x.id)
+        o.text("type", "task")
+        o.text("status", x.state.name())
+        o.text("label", x.label)
+        o.uint("durationMs", x.ended_ms.saturating_sub(x.started_ms))
+        list.push(omp.core.Obj.done(move o))
+    }
+    text.push("</system-notice>")
+    let m = note("async-result", text, .Some(json_of([("jobs", omp.core.list(move list))])), now)
+    m.put_extra("display", .Bool(true))
+    m.put_extra("attribution", .Str("agent"))
+    m
+}

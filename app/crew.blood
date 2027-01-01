@@ -1,0 +1,137 @@
+/// Subagents at work: `omp.tasks` keeps the list, this runs each turn with the agent loop in a session of its own.
+namespace omp
+
+/// Runs messages to the end of the turn, and goes on with the results of whatever it left running in the background.
+priv fn run_through(messages: Vec<omp.core.Message>, options: omp.agent.Options) -> omp.agent.Outcome needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, omp.tasks.Crew, omp.shell.Shells,
+    omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, omp.agent.Memo, omp.agent.Purse, omp.agent.Routes, omp.agent.Sources,
+} {
+    let o = omp.agent.run(messages, options)
+    while o.end == .Done && omp.tasks.has_open_jobs(options.context) {
+        if omp.core.Front.stopped() { break }
+        if options.deadline_ms is .Some(end) { if omp.agent.now_ms() >= end {
+            o.end = .Deadline
+            break
+        } }
+        let news = omp.tasks.take_results(options.context)
+        if news.is_empty() { std.sys.Clock.sleep(std.time.millis(20)) } else { o = omp.agent.run(news, options) }
+    }
+    o
+}
+
+/// Upstream's rules for the tools of a subagent: those its file names, `task` only where it may start others, `wait` for who can leave
+/// something running, and never the main agent's `todo`.
+priv fn child_tools(r: omp.tasks.ChildRun, offered: Vec<str>) -> Vec<str> {
+    if r.last_words { return ["none"] }
+    let wanted = match r.agent.tools { .None => offered.clone(), .Some(named) => named.filter({ n => n != "yield" }) }
+    if r.agent.tools is .Some(_) {
+        if r.agent.spawns is .Some(_) && !wanted.contains("task") { wanted.push("task") }
+        if wanted.contains("exec") && !wanted.contains("bash") { wanted.push("bash") }
+        if (wanted.contains("task") || wanted.contains("bash")) && !wanted.contains("wait") { wanted.push("wait") }
+    }
+    let out = wanted.filter({ n => n != "todo" && n != "exec" && (n != "task" || r.may_spawn) })
+    if out.is_empty() { ["none"] } else { out }
+}
+
+test "a subagent gets the tools its file names, without the ones that belong to its parent" {
+    let file = omp.prompt.AgentFile { name: "a", description: "", role: "", path: "", origin: "bundled" }
+    let r = omp.tasks.ChildRun {
+        id: "A", depth: 1, agent: file, cwd: "/w", file: "/w/A.jsonl", models: [], role: .None, fallback: .None, briefing: "", prompt: omp.core.Message.user("x", 0), may_spawn: false
+    }
+    assert child_tools(r, ["read", "bash", "task", "todo", "wait"]) == ["read", "bash", "wait"]
+    r.agent.tools = .Some(["read", "exec", "yield"])
+    assert child_tools(r, ["read"]) == ["read", "bash", "wait"]
+    r.agent.tools = .Some(["read"])
+    r.agent.spawns = .Some(["*"])
+    assert child_tools(r, []) == ["read", "wait"]
+    r.may_spawn = true
+    assert child_tools(r, []) == ["read", "task", "wait"]
+    r.last_words = true
+    assert child_tools(r, ["read"]) == ["none"]
+}
+
+priv struct ChildModel { model: omp.core.Model, level: omp.catalog.Level, fallback: bool }
+
+/// The model of a subagent: the first of its patterns that can be used, else the one its parent runs on.
+priv fn child_model(s: Stage, finder: omp.catalog.Finder, r: omp.tasks.ChildRun) -> ChildModel needs {
+    omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.core.Settings,
+} {
+    let model = (r.fallback ?? s.model).clone()
+    let level: Option<omp.catalog.Level> = .None
+    let fallback = false
+    if !r.models.is_empty() {
+        let pool = pool_of(true)
+        let (pick, took_parent) = finder.pick_usable(pool, std.text.join(r.models, ","), model.key(), role_list(), { m => omp.catalog.is_usable(m.provider) })
+        fallback = took_parent || pick.model is .None
+        level = pick.level
+        if pick.model is .Some(m) { model = m.clone() }
+    }
+    let wanted = level ?? (omp.catalog.Level.parse(r.agent.thinking) ?? (omp.catalog.level_of_new_session(model, .None, omp.catalog.Level.parse(omp.core.setting_text("defaultThinkingLevel", "high"))) ?? .Off))
+    let real = omp.catalog.level_for(model, wanted) ?? .Off
+    ChildModel { model, level: real, fallback }
+}
+
+/// The session file of a subagent, new or taken up again.
+priv fn child_log(r: omp.tasks.ChildRun) -> omp.session.Log needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { omp.cli.StartError } {
+    let agent = omp.core.agent_dir()
+    if std.sys.Fs.exists(r.file) ?? false {
+        return match (try omp.session.open(r.file, r.cwd, agent)) { .Ok(log) => log, .Err(e) => halt<omp.session.Log>("${e.message()}")? }
+    }
+    let log = omp.session.create(r.cwd, std.path.parent(r.file) ?? r.cwd, agent)
+    log.file = r.file.clone()
+    log
+}
+
+/// One turn of a subagent, from its session file to its last words.
+priv fn run_child(s: Stage, g: Gear, r: omp.tasks.ChildRun) -> omp.tasks.ChildEnd needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks,
+    http.Client, omp.core.Settings, omp.auth.Book, omp.llm.Learned, omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.tasks.Crew, omp.shell.Shells,
+    omp.agent.Purse, omp.agent.Routes, omp.agent.Sources,
+} {
+    let made = provide { std.sys.Env.Fixed(env_of(g.own)) } { try child_log(r) }
+    match move made {
+        .Err(e) => omp.tasks.ChildEnd { kind: .Failed, error: e.message.clone() },
+        .Ok(log) => {
+            let resumed = !log.entries.is_empty()
+            let shared = std.sync.Shared.new_mutex(move log)
+            defer std.sync.Shared.release_mutex(move shared)
+            let kept = std.sync.Shared.new_mutex(omp.agent.Kept {})
+            defer std.sync.Shared.release_mutex(move kept)
+            provide { omp.core.Session.File(shared), omp.core.Front.Child(r.id), omp.files.FileState.Live, omp.agent.Memo.Live(kept) } {
+                provide { omp.llm.Live(g.config), Toolbox(g.own.clone()) } {
+                    provide { Signed(g.own, g.zone, r.cwd), std.sys.Env.Fixed(env_of(g.own)) } { child_turn(s, g.finder, r, resumed) }
+                }
+            }
+        },
+    }
+}
+
+priv fn child_turn(s: Stage, finder: omp.catalog.Finder, r: omp.tasks.ChildRun, resumed: bool) -> omp.tasks.ChildEnd needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+    omp.catalog.Catalog, omp.catalog.Models, omp.catalog.Keys, omp.tasks.Crew, omp.shell.Shells,
+    omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, omp.agent.Memo, omp.agent.Purse, omp.agent.Routes, omp.agent.Sources,
+} {
+    let own = child_model(s, finder, r)
+    let c = s.clone()
+    c.model = own.model.clone()
+    c.level = own.level
+    c.resumed = resumed
+    c.launch.cwd = r.cwd.clone()
+    c.place = omp.prompt.Place.of(r.cwd)
+    c.deadline = .None
+    // What the person typed for the main agent is not meant for this one.
+    c.launch.args.system_prompt = .None
+    c.launch.args.system_prompt_template = .None
+    c.launch.args.append_system_prompt = .None
+    c.launch.args.tools = .None
+    c.launch.args.no_tools = false
+    c.child = .Some(r.clone())
+    note_start(c)
+    let name = "${own.model.key()}:${own.level.name()}"
+    let options = options_of(c) catch { e => return omp.tasks.ChildEnd { kind: .Failed, error: e.message.clone(), model: name, fallback: own.fallback } }
+    options.buffered = false
+    let o = run_through([r.prompt.clone()], options)
+    let end = omp.tasks.ChildEnd { kind: .Done, answer: o.answer(), error: o.error ?? "", model: name, fallback: own.fallback }
+    end.kind = match o.end { .Done => .Done, .Failed => .Failed, .Aborted | .OutOfTurns | .Deadline => .Aborted }
+    end
+}
