@@ -256,7 +256,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-181 (P2) Continue shortcuts (`.`, `c`) resume the agent without a visible user message. packages/coding-agent/src/modes/controllers/input-controller.ts:1842
 - [x] APP-182 (P2) With `input.bareSlashCommands` a bare command name runs without `/`; once the session has messages the first Enter only shows `Press Enter again to run /<x>; add a leading space to send "<x>" as a message`. packages/coding-agent/src/modes/controllers/input-controller.ts:1918, packages/coding-agent/src/modes/controllers/input-controller.ts:2201
 - [ ] APP-183 (P2) With `steeringTarget: aside` a plain message during a turn goes to a side answer after 400 ms; a second Enter within that time steers the agent instead. packages/coding-agent/src/modes/controllers/input-controller.ts:338, packages/coding-agent/src/modes/controllers/input-controller.ts:2095
-- [ ] APP-184 (P2) `/queue` texts: `Usage: /queue <message> (or start a prompt with -> / =>)`, `Queued message for when the agent yields`, `Sent first message; queued <n> for later yields`, `Queued message for after compaction`. packages/coding-agent/src/modes/controllers/input-controller.ts:2862, packages/coding-agent/src/modes/controllers/input-controller.ts:3012
+- [x] APP-184 (P2) `/queue` texts: `Usage: /queue <message> (or start a prompt with -> / =>)`, `Queued message for when the agent yields`, `Sent first message; queued <n> for later yields`, `Queued message for after compaction`. packages/coding-agent/src/modes/controllers/input-controller.ts:2862, packages/coding-agent/src/modes/controllers/input-controller.ts:3012
 - [x] APP-185 (P2) A draft starting with `->` or `=>` queues its items as follow-ups; a queued message brought back returns in that form. packages/coding-agent/src/modes/controllers/input-controller.ts:2924, packages/coding-agent/src/modes/controllers/input-controller.ts:2724
 - [ ] APP-186 (P2) A file command marked `side: true` answers as a side question, also during a turn; builtins, extension, custom and skill commands of the same name win. packages/coding-agent/src/modes/controllers/input-controller.ts:1981, packages/coding-agent/src/modes/controllers/input-controller.ts:2252
 - [ ] APP-187 (P2) A draft addressed to one or more agents goes to them, not to the main session; unknown ones fail with `Agent is no longer available` and only the failed part returns. packages/coding-agent/src/modes/controllers/input-controller.ts:1748
@@ -380,7 +380,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-284 (P2) A terminal that confirms glyph support switches the unconfigured `unicode` symbols to `nerd` for this session only. packages/coding-agent/src/modes/interactive-mode.ts:2328
 - [ ] APP-285 (P2) Clicks on status segments open the matching view: model, context, git, usage, session, folder, tree. packages/coding-agent/src/modes/interactive-mode.ts:2189
 - [ ] APP-286 (P2) With `composer.shape: band` the working row shows generation speed (`<n> tok/s`) and the session title at the right. packages/coding-agent/src/modes/interactive-mode.ts:981, packages/coding-agent/src/modes/interactive-mode.ts:1001
-- [ ] APP-287 (P2) While questions wait above the editor its hint reads `↑ answer the questions above, or type here to skip them`. packages/coding-agent/src/modes/interactive-mode.ts:654
+- [x] APP-287 (P2) While questions wait above the editor its hint reads `↑ answer the questions above, or type here to skip them`. packages/coding-agent/src/modes/interactive-mode.ts:654
 - [ ] APP-288 (P2) `/hotkeys` opens a searchable list of shortcuts from the live bindings. packages/coding-agent/src/modes/controllers/command-controller.ts:1088
 
 ### Plan mode and plan review
@@ -690,11 +690,11 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Other full-screen views
 
 - [ ] APP-527 (P2) `omp ps` lists processes of this project or all scopes, refreshed every 2 s, with info, logs, stop, kill (asks by mouse) and restart. packages/coding-agent/src/ui/apps/ps-top/model.ts:13, packages/coding-agent/src/ui/apps/ps-top/model.ts:240
-- [ ] APP-528 (P2) `/debug logs` shows the last 50 log entries with filter, this-process switch, multiple selection, copy and older entries up to 50000. packages/coding-agent/src/ui/apps/log-viewer/entries.ts:12, packages/coding-agent/src/ui/apps/log-viewer/model.ts:18
+- [x] APP-528 (P2) `/debug logs` shows the last 50 log entries with filter, this-process switch, multiple selection, copy and older entries up to 50000. packages/coding-agent/src/ui/apps/log-viewer/entries.ts:12, packages/coding-agent/src/ui/apps/log-viewer/model.ts:18
 - [ ] APP-529 (P2) The command inspector shows a bash run raw or in plain words, with switchable layers and replay at 0.5 to 4 times speed. packages/coding-agent/src/ui/apps/shell-visualizer/model.ts:13
 - [ ] APP-530 (P2) The autoresearch view shows runs, baseline, best value, confidence and mode as one line, an expanded card or a full screen. packages/coding-agent/src/ui/apps/autoresearch/dashboard.tsx:2
 - [ ] APP-531 (P2) Commands outside a session use a standalone list (10 rows, then searchable) or a one-line text prompt. packages/coding-agent/src/ui/apps/standalone-picker.tsx:2, packages/coding-agent/src/ui/apps/standalone-picker.tsx:46
-- [ ] APP-532 (P3) `/debug raw-sse` follows the raw provider stream and copies it; long JSON lines are pretty-printed. packages/coding-agent/src/ui/apps/raw-sse/raw-sse.tsx:2, packages/coding-agent/src/ui/apps/raw-sse/model.ts:22
+- [x] APP-532 (P3) `/debug raw-sse` follows the raw provider stream and copies it; long JSON lines are pretty-printed. packages/coding-agent/src/ui/apps/raw-sse/raw-sse.tsx:2, packages/coding-agent/src/ui/apps/raw-sse/model.ts:22
 - [ ] APP-533 (P3) `/debug protocols` shows a sample of each terminal feature: styling, links, text sizes, images, notification. packages/coding-agent/src/ui/apps/protocol-probe/protocol-probe.tsx:2
 
 ### First start and updates
@@ -805,8 +805,8 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-610 (P2) The guess is dropped by a new message, another session, a draft or after 15 s without an answer (`composer.predictionTimeoutMs`, at least 1000); none is made while a subagent is viewed. packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts:173, packages/coding-agent/src/modes/settings.ts:1667
 - [ ] APP-611 (P2) `composer.predictionAlternatives` asks for up to four guesses and shows the first that fits what is typed. packages/coding-agent/src/modes/settings.ts:1651
 - [ ] APP-612 (P2) The last guess comes back after a resume without a new request, and its cost is recorded in the session. packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts:101, packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts:318
-- [ ] APP-613 (P2) An empty composer hints `←← to see <n> running agents` and, before the first message, the key for thinking effort; a hint stops after three uses of its key. packages/coding-agent/src/modes/view-model/prompt/composer-hints.ts:39
-- [ ] APP-614 (P2) Pasted paths are recognised plain, quoted, shell-escaped or as `file://`, several at once. packages/coding-agent/src/modes/view-model/prompt/custom-editor.ts:132
+- [x] APP-613 (P2) An empty composer hints `←← to see <n> running agents` and, before the first message, the key for thinking effort; a hint stops after three uses of its key. packages/coding-agent/src/modes/view-model/prompt/composer-hints.ts:39
+- [x] APP-614 (P2) Pasted paths are recognised plain, quoted, shell-escaped or as `file://`, several at once. packages/coding-agent/src/modes/view-model/prompt/custom-editor.ts:132
 - [x] APP-615 (P2) Removing an image marker from the draft drops that image, and the rest are renumbered from 1. packages/coding-agent/src/modes/view-model/prompt/composer-attachments.ts:51
 - [ ] APP-616 (P3) macOS spelling help gives up on an answer after 2 s and switches itself off after a failure. packages/coding-agent/src/modes/view-model/prompt/macos-spelling.ts:61, packages/coding-agent/src/modes/view-model/prompt/macos-spelling.ts:360
 

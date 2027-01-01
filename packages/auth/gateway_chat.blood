@@ -1,0 +1,533 @@
+/// OpenAI chat completions, as clients of the gateway send and get them (`providers/openai-chat-server.ts`).
+namespace omp.auth
+
+priv const CHAT_SHAPE: str = "model:text messages:list tools?:list max_tokens?:number max_completion_tokens?:number temperature?:number top_p?:number stream?:boolean stream_options?:object seed?:number presence_penalty?:number frequency_penalty?:number logit_bias?:object user?:string parallel_tool_calls?:boolean metadata?:object"
+priv const CHAT_EFFORTS: str = "none|minimal|low|medium|high|xhigh|max|persistent"
+priv const CHAT_TIERS: str = "auto|default|flex|scale|priority"
+priv const CHAT_ROLES: str = "system|developer|user|assistant|tool|function"
+
+priv fn chat_error(kind: str, message: str) -> std.json.Value {
+    let e = omp.core.Obj.new()
+    e.text("message", message)
+    e.text("type", kind)
+    let o = omp.core.Obj.new()
+    o.put("error", omp.core.Obj.done(move e))
+    omp.core.Obj.done(move o)
+}
+
+// Requests
+
+priv fn quoted_choice(words: str) -> str {
+    let all = words.split("|").map({ w => "\"$w\"" })
+    "${std.text.join(all[0..all.len() - 1].to_vec(), ", ")} or ${all[all.len() - 1]}"
+}
+
+/// A field that is one of these words when it is there.
+priv fn check_choice(v: std.json.Value, name: str, place: str, words: str, mut out: Vec<str>) {
+    let .Some(x) = omp.core.at(v, name) else { return }
+    if x is .Str(s) && words.split("|").contains(s) { return }
+    out.push("$place$name must be ${quoted_choice(words)} (was ${x.encode()})")
+}
+
+priv fn check_parts(v: std.json.Value, at: str, mut out: Vec<str>) {
+    match v {
+        .Str(_) => {},
+        .List(parts) => for i in 0..parts.len() {
+            let p = parts.get(i)
+            if !(p is .Object { .. }) { out.push("$at[$i] must be an object (was ${type_words(p)})"); continue }
+            check_shape(if omp.core.text_at(p, "type") == .Some("text") { "type:string text:string" } else { "type:string" }, p, "$at[$i]", true, mut out)
+            if omp.core.text_at(p, "type") == .Some("image_url") && image_address(p).is_empty() { out.push("$at[$i].image_url must be a string or an object") }
+        },
+        _ => out.push("$at must be a string or an array (was ${type_words(v)})"),
+    }
+}
+
+priv fn check_message(m: std.json.Value, at: str, mut out: Vec<str>) {
+    if !(m is .Object { .. }) { out.push("$at must be an object (was ${type_words(m)})"); return }
+    let role = omp.core.text_or(m, "role", "")
+    if !CHAT_ROLES.split("|").contains(role) { out.push("$at.role must be ${quoted_choice(CHAT_ROLES)} (was ${(omp.core.at(m, "role") ?? .Null).encode()})"); return }
+    let content = omp.core.at(m, "content")
+    // `null` is as good as nothing said.
+    if content is .Some(c) && !(c is .Null) { check_parts(c, "$at.content", mut out) }
+    if content is .None && role != "assistant" && role != "tool" { out.push("$at.content must be a string or an array (was missing)") }
+    if role == "function" { check_shape("name:string", m, at, true, mut out) }
+    if role == "tool" { check_shape("tool_call_id?:string name?:string", m, at, true, mut out) }
+    if role != "assistant" { return }
+    if omp.core.at(m, "reasoning_content") is .Some(r) && !(r is .Null || r is .Str(_)) { out.push("$at.reasoning_content must be a string or null (was ${type_words(r)})") }
+    if omp.core.at(m, "tool_calls") is .Some(calls) {
+        check_kind("list", calls, "$at.tool_calls", mut out)
+        let n: u64 = 0
+        for c in omp.core.items_at(m, "tool_calls") {
+            let place = "$at.tool_calls[$n]"
+            check_shape("id:string type?:'function' function:object", c, place, true, mut out)
+            if omp.core.at(c, "function") is .Some(f) && f is .Object { .. } { check_shape("name:string arguments:string", f, "$place.function", true, mut out) }
+            n += 1
+        }
+    }
+    if omp.core.at(m, "thinking_blocks") is .Some(blocks) && !(blocks is .Null) {
+        check_kind("list", blocks, "$at.thinking_blocks", mut out)
+        let n: u64 = 0
+        for b in omp.core.items_at(m, "thinking_blocks") { check_shape("type:string data?:string", b, "$at.thinking_blocks[$n]", true, mut out); n += 1 }
+    }
+}
+
+/// What is wrong with a request, a line each.
+priv fn chat_faults(v: std.json.Value) -> Vec<str> {
+    if !(v is .Object { .. }) { return ["must be an object (was ${type_words(v)})"] }
+    let out: Vec<str> = []
+    check_shape(CHAT_SHAPE, v, "", true, mut out)
+    check_choice(v, "reasoning_effort", "", CHAT_EFFORTS, mut out)
+    check_choice(v, "service_tier", "", CHAT_TIERS, mut out)
+    if omp.core.at(v, "stream_options") is .Some(s) && s is .Object { .. } { check_shape("include_usage?:boolean", s, "stream_options", true, mut out) }
+    let n: u64 = 0
+    for m in omp.core.items_at(v, "messages") { check_message(m, "messages[$n]", mut out); n += 1 }
+    n = 0
+    for t in omp.core.items_at(v, "tools") {
+        check_shape("type:'function' function:object", t, "tools[$n]", true, mut out)
+        if omp.core.at(t, "function") is .Some(f) && f is .Object { .. } { check_shape("name:text description?:string parameters?:object strict?:boolean", f, "tools[$n].function", true, mut out) }
+        n += 1
+    }
+    match omp.core.at(v, "stop") {
+        .None | .Some(.Str(_)) => {},
+        .Some(s) => match strict_texts(s) { .Some(all) if all.len() <= 4 => {}, _ => out.push("stop must be a string or an array of at most 4 strings") },
+    }
+    match omp.core.at(v, "tool_choice") {
+        .None => {},
+        .Some(.Str(s)) if s == "auto" || s == "none" || s == "required" => {},
+        .Some(x) => if forced_tool(x).is_empty() { out.push("tool_choice must be \"auto\", \"none\", \"required\" or an object that names a function (was ${x.encode()})") },
+    }
+    out
+}
+
+/// The function `tool_choice` names, in OpenAI's words or in Anthropic's.
+priv fn forced_tool(v: std.json.Value) -> str {
+    match omp.core.text_or(v, "type", "") {
+        "function" => omp.core.text_or(omp.core.at(v, "function") ?? .Null, "name", ""),
+        "tool" => omp.core.text_or(v, "name", ""),
+        _ => "",
+    }
+}
+
+priv fn pins_cache(v: std.json.Value) -> bool { omp.core.at(v, "prompt_cache_breakpoint") is .Some(_) }
+
+priv fn image_address(part: std.json.Value) -> str {
+    match omp.core.at(part, "image_url") { .Some(.Str(s)) => s.clone(), .Some(o) => omp.core.text_or(o, "url", ""), .None => "" }
+}
+
+/// A `data:` address as an image. The gateway loads nothing, so any other address becomes a text that names it.
+priv fn image_at(url: str) -> omp.core.Block {
+    let comma = (try url.find(",")).ok() ?? 0
+    if comma < 5 || !url.is_char_boundary(5) || std.text.ascii_lower_str(url[0..5].clone()) != "data:" { return omp.core.Block.text("[image: $url]") }
+    let head: str = url[5..comma].clone()
+    let payload: str = url[comma + 1..].clone()
+    let is_base64 = std.text.ascii_lower_str(head).ends_with(";base64")
+    let mime = if is_base64 { head[0..head.len() - 7].clone() } else { head.clone() }
+    if mime.is_empty() { mime = "application/octet-stream" }
+    if is_base64 { return .Image { data: payload, mime, carry: [] } }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < payload.len() {
+        let code: Option<u64> = if payload.byte(i) == '%' && i + 2 < payload.len() { hex_pair(payload.byte(i + 1), payload.byte(i + 2)) } else { .None }
+        match code { .Some(c) => { bytes.push(c.to_u8()); i += 3 }, .None => { bytes.push(payload.byte(i)); i += 1 } }
+    }
+    .Image { data: std.enc.base64_str(bytes.view_of(), .Standard), mime, carry: [] }
+}
+
+/// Texts and images of a content. Sound, files and kinds that are not known are left out.
+priv fn chat_blocks(content: Option<std.json.Value>) -> Vec<omp.core.Block> {
+    let out: Vec<omp.core.Block> = []
+    match content {
+        .Some(.Str(s)) => if !s.is_empty() { out.push(omp.core.Block.text(s)) },
+        .Some(.List(parts)) => for i in 0..parts.len() {
+            let p = parts.get(i)
+            match omp.core.text_or(p, "type", "") { "text" => out.push(omp.core.Block.text(omp.core.text_or(p, "text", ""))), "image_url" => out.push(image_at(image_address(p))), _ => {} }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn chat_text(content: Option<std.json.Value>) -> str {
+    match content {
+        .Some(.Str(s)) => s.clone(),
+        .Some(.List(parts)) => {
+            let out = ""
+            for i in 0..parts.len() { if omp.core.text_at(parts.get(i), "type") == .Some("text") { out.push(omp.core.text_or(parts.get(i), "text", "")) } }
+            out
+        },
+        _ => "",
+    }
+}
+
+/// Ciphertext some hosts send in the place of reasoning: `rt1.<digits>.<base64>`.
+priv fn is_trace(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 3 || parts[0] != "rt1" || parts[1].is_empty() || parts[2].is_empty() { return false }
+    for i in 0..parts[1].len() { if parts[1].byte(i) < '0' || parts[1].byte(i) > '9' { return false } }
+    for i in 0..parts[2].len() { let c = parts[2].byte(i); if !(std.text.is_ascii_alnum(c) || c == '+' || c == '/' || c == '=') { return false } }
+    true
+}
+
+priv fn trace_in(b: omp.core.Block) -> Option<str> {
+    if b is .Other(v) && omp.core.text_at(v, "type") == .Some("redactedThinking") { let data = omp.core.text_or(v, "data", ""); if is_trace(data) { return .Some(data) } }
+    .None
+}
+
+/// `{google: {thought_signature}}` or the same under `vertex`, and nothing else of it.
+priv fn gemini_note(v: Option<std.json.Value>) -> Option<std.json.Value> {
+    for space in ["google", "vertex"] {
+        let sign = omp.core.text_or(omp.core.at(v ?? .Null, space) ?? .Null, "thought_signature", "")
+        if sign.is_empty() { continue }
+        let inner = omp.core.Obj.new()
+        inner.text("thought_signature", sign)
+        let o = omp.core.Obj.new()
+        o.put(space, omp.core.Obj.done(move inner))
+        return .Some(omp.core.Obj.done(move o))
+    }
+    .None
+}
+
+/// Gemini's signatures of a call: what goes into `extra_content`, and the one beside the function's name.
+priv fn call_notes(call: omp.core.ToolCall) -> (Option<std.json.Value>, str) {
+    let text = match omp.core.field(call.carry, "thoughtSignature") { .Some(.Str(s)) => s.clone(), _ => return (.None, "") }
+    let v = std.json.Value.parse(text) ?? .Null
+    if !(v is .Object { .. }) {
+        let bare = omp.core.Obj.new()
+        bare.text("thought_signature", text)
+        let o = omp.core.Obj.new()
+        o.put("google", omp.core.Obj.done(move bare))
+        return (.Some(omp.core.Obj.done(move o)), "")
+    }
+    let kept = gemini_note(omp.core.at(v, "perCall"))
+    (if kept is .None { gemini_note(.Some(v.clone())) } else { kept }, omp.core.text_or(v, "function", ""))
+}
+
+/// The call as this gateway's transports keep it, with the signature its answer carried.
+priv fn replayed_call(raw: std.json.Value) -> omp.core.ToolCall {
+    let f = omp.core.at(raw, "function") ?? .Null
+    let written = omp.core.text_or(f, "arguments", "")
+    let arguments = std.json.Value.parse(if written.is_empty() { "{}" } else { written }) ?? .Null
+    if !(arguments is .Object { .. }) {
+        let o = omp.core.Obj.new()
+        o.text("__raw", written)
+        arguments = omp.core.Obj.done(move o)
+    }
+    let call = omp.core.ToolCall { id: omp.core.text_or(raw, "id", ""), name: omp.core.text_or(f, "name", ""), arguments }
+    let note = gemini_note(omp.core.at(raw, "extra_content"))
+    let own = omp.core.text_or(f, "thought_signature", "")
+    if note is .None && own.is_empty() { return call }
+    let o = omp.core.Obj.new()
+    if note is .Some(n) { o.put("perCall", n) }
+    if !own.is_empty() { o.text("function", own) }
+    call.carry.push(("thoughtSignature", .Str(omp.core.Obj.encode(move o))))
+    call
+}
+
+priv fn bare_signature(call: omp.core.ToolCall) -> str {
+    let (note, own) = call_notes(call)
+    for space in ["google", "vertex"] { let s = omp.core.text_or(omp.core.at(note ?? .Null, space) ?? .Null, "thought_signature", ""); if !s.is_empty() { return s } }
+    own
+}
+
+/// An earlier answer. One that carries a signature or a trace came from this model, and only as its own does it go back with them.
+priv fn replayed_answer(v: std.json.Value, m: omp.core.Model, asked: str, now: i64) -> omp.core.Message {
+    let out = omp.core.Message { role: .Assistant, api: "openai-completions", provider: "openai", model: asked.clone(), timestamp: now }
+    let reasoning = omp.core.text_or(v, "reasoning_content", "")
+    if !reasoning.is_empty() { out.content.push(.Thinking { text: reasoning, signature: .Some("reasoning_content"), carry: [] }) }
+    let takes_traces = m.api == "openai-completions" && omp.core.flag_at(omp.core.at(m.raw, "compat") ?? .Null, "encryptedReasoningTrace") == .Some(true)
+    let is_own = false
+    for b in omp.core.items_at(v, "thinking_blocks") {
+        let data = omp.core.text_or(b, "data", "")
+        if omp.core.text_at(b, "type") != .Some("redacted_thinking") || !is_trace(data) || !takes_traces { continue }
+        let o = omp.core.Obj.new()
+        o.text("type", "redactedThinking")
+        o.text("data", data)
+        out.content.push(.Other { value: omp.core.Obj.done(move o) })
+        is_own = true
+    }
+    let text = chat_text(omp.core.at(v, "content"))
+    if !text.is_empty() { out.content.push(omp.core.Block.text(text)) }
+    let is_native = ["google-generative-ai", "google-vertex", "google-interactions"].to_vec().contains(m.api)
+    for raw in omp.core.items_at(v, "tool_calls") {
+        let call = replayed_call(raw)
+        if !call.carry.is_empty() {
+            is_own = true
+            if is_native { call.carry = [("thoughtSignature", .Str(bare_signature(call)))] }
+        }
+        out.content.push(.Call { call })
+    }
+    if is_own { out.api = m.api.clone(); out.provider = m.provider.clone(); out.model = m.id.clone() }
+    out
+}
+
+/// A tool's result. Images in it follow as a message of the user, as most providers overlook them in a result.
+priv fn push_result(mut all: Vec<omp.core.Message>, content: Option<std.json.Value>, id: str, name: str, now: i64) {
+    let blocks = chat_blocks(content)
+    let texts = blocks.filter({ b => !(b is .Image { .. }) })
+    if texts.is_empty() { texts.push(omp.core.Block.text("")) }
+    all.push(omp.core.Message { role: .ToolResult, content: texts, call_id: id.clone(), tool: name.clone(), timestamp: now })
+    let images = blocks.filter({ b => b is .Image { .. } })
+    if !images.is_empty() { all.push(omp.core.Message { role: .User, content: images, timestamp: now }) }
+}
+
+priv fn float_in(v: std.json.Value, key: str) -> Option<f64> { match omp.core.at(v, key) { .Some(x) => x.as_f64(), .None => .None } }
+
+priv fn read_chat(body: std.json.Value, m: omp.core.Model, now: i64) -> GatewayAsked fails { GatewayRefusal } {
+    let messages = omp.core.items_at(body, "messages")
+    let pins = omp.core.at(body, "prompt_cache_options") is .Some(_) || pins_cache(body) || messages.any({ x => pins_cache(x) || omp.core.items_at(x, "content").any({ p => pins_cache(p) }) })
+    if pins { fail bad_ask("openai-chat: prompt_cache_options and prompt_cache_breakpoint are unsupported by this auth-gateway route; use /v1/pi/stream with options.promptCache instead") }
+    let faults = chat_faults(body)
+    if !faults.is_empty() { fail bad_ask("openai-chat: ${std.text.join(faults, "\n")}") }
+    let name = omp.core.text_or(body, "model", "")
+    let system: Vec<str> = []
+    let out: Vec<omp.core.Message> = []
+    let called: Map<str, str> = Map.new()
+    for x in messages {
+        let content = omp.core.at(x, "content")
+        match omp.core.text_or(x, "role", "") {
+            "system" => { let text = chat_text(content); if !text.is_empty() { system.push(text) } },
+            "assistant" => {
+                for c in omp.core.items_at(x, "tool_calls") { called.insert(omp.core.text_or(c, "id", ""), omp.core.text_or(omp.core.at(c, "function") ?? .Null, "name", "")) }
+                out.push(replayed_answer(x, m, name, now))
+            },
+            "tool" => {
+                let id = omp.core.text_or(x, "tool_call_id", "")
+                // The name is not asked for on this wire, but some providers want it.
+                let tool = omp.core.text_or(x, "name", "")
+                if tool.is_empty() { tool = called.get(id) ?? "" }
+                push_result(mut out, content, id, tool, now)
+            },
+            "function" => push_result(mut out, content, "", omp.core.text_or(x, "name", ""), now),
+            role => {
+                let is_plain = content is .Some(.Str(_))
+                let blocks = if content is .Some(.Str(s)) { [omp.core.Block.text(s)].to_vec() } else { chat_blocks(content) }
+                out.push(omp.core.Message { role: if role == "developer" { .Developer } else { .User }, content: blocks, plain: is_plain, timestamp: now })
+            },
+        }
+    }
+    let req = omp.core.ModelRequest { model: m.clone(), messages: out, cache: "" }
+    if !system.is_empty() { req.system = [std.text.join(system, "\n\n")] }
+    for t in omp.core.items_at(body, "tools") {
+        let f = omp.core.at(t, "function") ?? .Null
+        req.tools.push(omp.core.ToolSpec {
+            name: omp.core.text_or(f, "name", ""), description: omp.core.text_or(f, "description", "")
+            parameters: omp.core.at(f, "parameters") ?? omp.core.Obj.done(omp.core.Obj.new()), strict: omp.core.flag_at(f, "strict") ?? false
+        })
+    }
+    req.max_tokens = omp.core.uint_at(body, if omp.core.at(body, "max_completion_tokens") is .Some(_) { "max_completion_tokens" } else { "max_tokens" })
+    req.temperature = float_in(body, "temperature")
+    req.top_p = float_in(body, "top_p")
+    if omp.core.at(body, "stop") is .Some(s) { req.stop = if s is .Str(one) { [one.clone()].to_vec() } else { strict_texts(s) ?? [] } }
+    match omp.core.at(body, "tool_choice") {
+        .Some(.Str(s)) => req.tool_choice = match s { "none" => .None, "required" => .Required, _ => .Auto },
+        .Some(x) => req.force_tool = .Some(forced_tool(x)),
+        .None => {},
+    }
+    for (field, option) in [("presence_penalty", "presencePenalty"), ("frequency_penalty", "frequencyPenalty")] { if omp.core.at(body, field) is .Some(v) { req.options.push((option.clone(), v)) } }
+    put_effort(mut req, omp.core.text_or(body, "reasoning_effort", ""))
+    req.service_tier = omp.core.text_at(body, "service_tier")
+    let user = omp.core.text_or(omp.core.at(body, "metadata") ?? .Null, "user_id", "")
+    if !user.is_empty() { req.options.push(("userId", .Str(user))) }
+    let dropped: Vec<str> = []
+    for field in ["seed", "logit_bias", "user", "parallel_tool_calls"] { if omp.core.at(body, field) is .Some(_) { dropped.push(field.clone()) } }
+    GatewayAsked {
+        req, name, dropped, is_stream: omp.core.flag_at(body, "stream") == .Some(true), format: omp.core.at(body, "response_format")
+        wants_usage: omp.core.flag_at(omp.core.at(body, "stream_options") ?? .Null, "include_usage") == .Some(true)
+    }
+}
+
+/// `none` turns reasoning off also for models that are asked to think otherwise.
+priv fn put_effort(mut req: omp.core.ModelRequest, word: str) {
+    if word == "none" { req.no_reasoning = true; req.options.push(("forceReasoningOff", .Bool(true))) } else { req.effort = omp.core.Effort.parse(word) }
+}
+
+// Answers
+
+priv fn chat_id() -> str needs { std.sys.Random } { "chatcmpl-${random_uuid() ?? ""}" }
+
+/// The arguments as the client gets them. What could not be read goes back as it was written.
+priv fn written_arguments(v: std.json.Value) -> str {
+    let fields = fields_in(v)
+    if fields.len() == 1 && fields[0].0 == "__raw" && fields[0].1 is .Str(s) { return s.clone() }
+    v.encode()
+}
+
+priv fn chat_finish(m: omp.core.Message, has_calls: bool) -> str {
+    match m.stop { .ToolUse => "tool_calls", .Length => "length", _ => if has_calls { "tool_calls" } else { "stop" } }
+}
+
+priv fn chat_usage(u: omp.core.Usage) -> std.json.Value {
+    let prompt = u.input + u.cache_read + u.cache_write
+    let o = omp.core.Obj.new()
+    o.uint("prompt_tokens", prompt)
+    o.uint("completion_tokens", u.output)
+    o.uint("total_tokens", prompt + u.output)
+    let read = omp.core.Obj.new()
+    read.uint("cached_tokens", u.cache_read)
+    o.put("prompt_tokens_details", omp.core.Obj.done(move read))
+    if u.reasoning is .Some(n) {
+        let d = omp.core.Obj.new()
+        d.uint("reasoning_tokens", n)
+        o.put("completion_tokens_details", omp.core.Obj.done(move d))
+    }
+    omp.core.Obj.done(move o)
+}
+
+priv fn traces_json(traces: Vec<str>) -> std.json.Value {
+    omp.core.list(traces.map({ data =>
+        let o = omp.core.Obj.new()
+        o.text("type", "redacted_thinking")
+        o.text("data", data)
+        omp.core.Obj.done(move o)
+    }))
+}
+
+/// The tier a message was answered in, which only Stencil's clients are told.
+priv fn told_tier(m: omp.core.Message) -> Option<str> {
+    if m.provider != "stencil" { return .None }
+    match m.extra("serviceTier") { .Some(.Str(s)) => .Some(s.clone()), _ => .None }
+}
+
+priv fn chat_answer(m: omp.core.Message, name: str) -> std.json.Value needs { std.sys.Clock, std.sys.Random } {
+    let reasoning = ""
+    let traces: Vec<str> = []
+    for b in m.content {
+        if trace_in(b) is .Some(t) { traces.push(t); continue }
+        match b { .Thinking { text, .. } => reasoning.push(text), .Other(v) => if omp.core.text_at(v, "type") == .Some("redactedThinking") { reasoning.push(omp.core.text_or(v, "data", "")) }, _ => {} }
+    }
+    let said = omp.core.Obj.new()
+    said.text("role", "assistant")
+    let text = m.text()
+    said.put("content", if text.is_empty() { .Null } else { .Str(text) })
+    said.null("refusal")
+    if !reasoning.is_empty() { said.text("reasoning_content", reasoning) }
+    if !traces.is_empty() { said.put("thinking_blocks", traces_json(traces)) }
+    let calls = m.calls()
+    if !calls.is_empty() {
+        said.list("tool_calls", calls.map({ c =>
+            let (note, own) = call_notes(c)
+            let f = omp.core.Obj.new()
+            f.text("name", c.name)
+            f.text("arguments", written_arguments(c.arguments))
+            if !own.is_empty() { f.text("thought_signature", own) }
+            let o = omp.core.Obj.new()
+            o.text("id", c.id)
+            o.text("type", "function")
+            o.put("function", omp.core.Obj.done(move f))
+            if note is .Some(n) { o.put("extra_content", n) }
+            omp.core.Obj.done(move o)
+        }))
+    }
+    let choice = omp.core.Obj.new()
+    choice.uint("index", 0)
+    choice.put("message", omp.core.Obj.done(move said))
+    choice.text("finish_reason", chat_finish(m, !calls.is_empty()))
+    choice.null("logprobs")
+    let o = omp.core.Obj.new()
+    o.text("id", chat_id())
+    o.text("object", "chat.completion")
+    o.int("created", epoch())
+    o.text("model", name)
+    o.text_opt("service_tier", told_tier(m))
+    o.null("system_fingerprint")
+    o.list("choices", [omp.core.Obj.done(move choice)])
+    o.put("usage", chat_usage(m.usage))
+    omp.core.Obj.done(move o)
+}
+
+/// What a client has heard of a call. Programs join what comes for a field, so only an empty one can be filled in later.
+priv struct ToldCall { block: u64, has_id: bool, has_name: bool, has_arguments: bool = false }
+
+/// An answer while it comes, as `chat.completion.chunk` events.
+priv struct ChatStream { id: str, created: i64, name: str, wants_usage: bool, calls: Vec<ToldCall> = [] }
+
+priv fn ChatStream.chunk(s: ChatStream, choices: Vec<std.json.Value>, usage: Option<std.json.Value>, tier: Option<str>) -> str {
+    let o = omp.core.Obj.new()
+    o.text("id", s.id)
+    o.text("object", "chat.completion.chunk")
+    o.int("created", s.created)
+    o.text("model", s.name)
+    o.null("system_fingerprint")
+    o.list("choices", choices.clone())
+    if tier is .Some(x) { o.text("service_tier", x) }
+    if usage is .Some(u) { o.put("usage", u.clone()) } else if s.wants_usage { o.null("usage") }
+    "data: ${omp.core.Obj.encode(move o)}\n\n"
+}
+
+priv fn ChatStream.delta(s: ChatStream, key: str, value: std.json.Value, finish: Option<str> = .None, tier: Option<str> = .None) -> str {
+    let d = omp.core.Obj.new()
+    if !key.is_empty() { d.put(key, value.clone()) }
+    let choice = omp.core.Obj.new()
+    choice.uint("index", 0)
+    choice.put("delta", omp.core.Obj.done(move d))
+    choice.put("finish_reason", match finish { .Some(f) => .Str(f.clone()), .None => .Null })
+    choice.null("logprobs")
+    s.chunk([omp.core.Obj.done(move choice)], .None, tier)
+}
+
+priv fn chat_opening(s: ChatStream) -> str { s.delta("role", .Str("assistant")) }
+
+priv fn chat_step(mut s: ChatStream, e: omp.core.StreamEvent) -> str {
+    match e {
+        .TextDelta { delta, .. } => if delta.is_empty() { "" } else { s.delta("content", .Str(delta.clone())) },
+        .ThinkingDelta { delta, .. } => if delta.is_empty() { "" } else { s.delta("reasoning_content", .Str(delta.clone())) },
+        .CallStart { index, id, name } => {
+            s.calls.push(ToldCall { block: index, has_id: !id.is_empty(), has_name: !name.is_empty() })
+            let f = omp.core.Obj.new()
+            f.text("name", name)
+            f.text("arguments", "")
+            let o = omp.core.Obj.new()
+            o.uint("index", s.calls.len() - 1)
+            o.text("id", id)
+            o.text("type", "function")
+            o.put("function", omp.core.Obj.done(move f))
+            s.delta("tool_calls", omp.core.list([omp.core.Obj.done(move o)]))
+        },
+        .CallDelta { index, delta } => {
+            let .Some(i) = s.calls.find_index({ c => c.block == index }) else { return "" }
+            if !delta.is_empty() { s.calls[i].has_arguments = true }
+            let f = omp.core.Obj.new()
+            f.text("arguments", delta)
+            let o = omp.core.Obj.new()
+            o.uint("index", i)
+            o.put("function", omp.core.Obj.done(move f))
+            s.delta("tool_calls", omp.core.list([omp.core.Obj.done(move o)]))
+        },
+        .CallEnd { index, call } => {
+            let .Some(i) = s.calls.find_index({ c => c.block == index }) else { return "" }
+            s.corrected(i, call)
+        },
+        _ => "",
+    }
+}
+
+/// What the finished call has that its pieces did not tell.
+priv fn ChatStream.corrected(s: ChatStream, i: u64, call: omp.core.ToolCall) -> str {
+    let (note, own) = call_notes(call)
+    let told = s.calls[i].clone()
+    let names_it = !told.has_name && !call.name.is_empty()
+    let has_function = names_it || !told.has_arguments || !own.is_empty()
+    if !has_function && note is .None && (told.has_id || call.id.is_empty()) { return "" }
+    let o = omp.core.Obj.new()
+    o.uint("index", i)
+    if note is .Some(n) { o.put("extra_content", n) }
+    if !told.has_id && !call.id.is_empty() { o.text("id", call.id) }
+    if has_function {
+        let f = omp.core.Obj.new()
+        if names_it { f.text("name", call.name) }
+        if !told.has_arguments { f.text("arguments", written_arguments(call.arguments)) }
+        if !own.is_empty() { f.text("thought_signature", own) }
+        o.put("function", omp.core.Obj.done(move f))
+    }
+    s.delta("tool_calls", omp.core.list([omp.core.Obj.done(move o)]))
+}
+
+priv fn chat_ending(s: ChatStream, m: omp.core.Message) -> str {
+    if m.stop == .Error || m.stop == .Aborted { return "data: ${chat_error("upstream_error", m.error ?? "stream error").encode()}\n\n" }
+    let out = ""
+    for b in m.content { if trace_in(b) is .Some(t) { out.push(s.delta("thinking_blocks", traces_json([t]))) } }
+    out.push(s.delta("", .Null, .Some(chat_finish(m, !s.calls.is_empty())), told_tier(m)))
+    if s.wants_usage { out.push(s.chunk([], .Some(chat_usage(m.usage)), .None)) }
+    out.push("data: [DONE]\n\n")
+    out
+}
