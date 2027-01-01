@@ -194,7 +194,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-120 (P2) A paused provider resolves no key from any source; explicit requests throw the disabled error. packages/ai/src/auth/cascade.ts:547
 - [x] AUTH-121 (P2) github-copilot peek returns JSON {token,enterpriseUrl,apiEndpoint}. packages/ai/src/auth/cascade.ts:326
 - [x] AUTH-122 (P2) hasSubscription is true for any OAuth login, or a /login key of a `login-subscription` provider (mistral, coralbricks-subscription). packages/ai/src/auth/pool.ts:761
-- [ ] AUTH-123 (P3) A requested service tier prefers an account or key that offers it (stored login key, env key, stored key) before giving up the tier. packages/ai/src/auth/cascade.ts:496
+- [x] AUTH-123 (P3) A requested service tier prefers an account or key that offers it (stored login key, env key, stored key) before giving up the tier. packages/ai/src/auth/cascade.ts:496
 
 ### Account policies
 
@@ -223,7 +223,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-140 (P2) Model-entitlement and account-policy refusals block only that model (`model-policy:<id>`) or account; organization-policy blocks last 7 days; model-only rate limits use `model-limit:<id>`. packages/ai/src/auth/blocks.ts:39
 - [x] AUTH-141 (P2) A requested model the account is simply not entitled to by name mismatch does not rotate. packages/ai/src/auth/rotation.ts:592
 - [x] AUTH-142 (P2) A healthy live usage report (younger than 5 min, reset within 60 s of the block) clears a stale usage-limit block and logs it; auth, policy and service-tier blocks are never cleared by reports. packages/ai/src/auth/blocks.ts:728
-- [ ] AUTH-143 (P2) A refused service tier is remembered per credential+model without blocking standard speed. packages/ai/src/auth/blocks.ts:71
+- [x] AUTH-143 (P2) A refused service tier is remembered per credential+model without blocking standard speed. packages/ai/src/auth/blocks.ts:71
 - [x] AUTH-144 (P3) SQLite corruption in the block store is logged once and blocks then live in memory only. packages/ai/src/auth/blocks.ts:132
 
 ### Auth retry policy
@@ -268,9 +268,9 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-176 (P2) A 401/403 from the usage endpoint clears that account's cached report instead of serving last-good, and counts as an auth failure for health checks packages/ai/src/auth/usage.ts:502
 - [x] AUTH-177 (P2) Every fetched report with limits is appended to the usage_history table (account key, limit id, label, window, used fraction, status, reset time), updating the last row of a series instead of always inserting packages/ai/src/auth/sqlite-credential-store.ts:696
 - [ ] AUTH-178 (P2) Each completed model request records observed usage (provider, model, input/output/cache tokens, costUsd, client) for the client-usage summary packages/ai/src/auth/usage.ts:725
-- [ ] AUTH-179 (P2) Usage collection covers stored accounts plus env-token or env-key accounts when nothing is stored; a runtime --api-key or config key replaces the stored pool; duplicate stored accounts are pruned first packages/ai/src/auth/usage.ts:858
+- [x] AUTH-179 (P2) Usage collection covers stored accounts plus env-token or env-key accounts when nothing is stored; a runtime --api-key or config key replaces the stored pool; duplicate stored accounts are pruned first packages/ai/src/auth/usage.ts:858
 - [x] AUTH-180 (P2) A provider with no usage endpoint still shows rows from live rate-limit blocks: each blocked account reads exhausted until the retry-after deadline, others 0% packages/ai/src/auth/usage-report.ts:180
-- [ ] AUTH-181 (P2) A retry-after block with window id `retry-after` and media-tier limits are displayed but do not feed chat routing reserve checks packages/ai/src/usage.ts:1
+- [x] AUTH-181 (P2) A retry-after block with window id `retry-after` and media-tier limits are displayed but do not feed chat routing reserve checks packages/ai/src/usage.ts:1
 - [x] AUTH-182 (P2) A fresh report showing quota restored lifts the matching usage block early (reconcile), except blocks the provider strategy cannot vouch for packages/ai/src/auth/usage.ts:622
 - [ ] AUTH-183 (P2) Extensions can register or replace a usage adapter at runtime; a replaced adapter invalidates cached reports, a first adapter keeps them, and a `supports` that throws is warned once and skipped packages/ai/src/auth/usage.ts:248
 - [x] AUTH-184 (P2) When a broker-covered account is used, usage comes from the broker store rather than a local probe (except local-only and on-demand providers) packages/ai/src/auth/usage.ts:1104
