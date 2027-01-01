@@ -1,0 +1,202 @@
+/// A private copy of a checkout for one subagent, so that several can edit at once without seeing each other:
+///
+///     let home = omp.git.isolation_home(cwd)?                       // the checkout, or why there can be no copy
+///     let space = omp.git.isolate(home, id, omp.git.backend_named(setting))?
+///     … run the subagent in `space.dir` …
+///     let got = space.capture(way, artifacts, description, describe)  // patches on disk, or a branch `omp/task/<id>`
+///     let told = omp.git.merge_back(home, got, describe)             // or `got.told()` to leave the checkout alone
+///     if !got.kept { space.close() }                                // always, also after a failed run
+///
+/// Copies lie in `worktrees_dir()` beside a note of who made them, which is how `omp worktree clear` knows a crashed
+/// run's leftovers from a workspace in use.
+namespace omp.git
+
+pub const OWNER_FILE: str = ".omp-isolation-owner.json"
+pub const KEPT_FILE: str = ".omp-retained-backend.json"
+priv const COPY_DIR: str = "m"
+
+pub struct Space {
+    pub id: str
+    /// Where the subagent works.
+    pub dir: str
+    pub home: Repo
+    pub backend: Backend
+    /// Why it is not the first way that was to be tried; empty when it is.
+    pub fallback: str = ""
+    priv base: str
+    priv start: Baseline
+}
+
+/// An absolute folder from a setting, `~` expanded. Anything else does not count.
+priv fn absolute_dir(text: str) -> Option<str> needs { std.sys.Env } {
+    let dir = text.trim()
+    if dir.starts_with("/") || dir == "~" || dir.starts_with("~/") { .Some(omp.core.resolve_path("/", dir)) } else { .None }
+}
+
+/// The folder for worktrees omp makes: `OMP_WORKTREE_DIR`, the setting `worktree.base`, `~/.omp/wt`.
+pub fn worktrees_dir() -> str needs { std.sys.Env, omp.core.Settings } {
+    if absolute_dir(std.sys.Env.var("OMP_WORKTREE_DIR") ?? "") is .Some(dir) { return dir.clone() }
+    absolute_dir(omp.core.setting_text("worktree.base", "")) ?? std.path.join(omp.core.config_root(), "wt")
+}
+
+/// The checkout that holds `cwd`, to be copied and merged into. Fails with what to do where there is none.
+pub fn isolation_home(cwd: str) -> Repo needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if owner(cwd) is .Some(.Jj(_)) {
+        fail Trouble { kind: .Refused, err: "Isolated task execution requires a Git checkout, but this workspace is pure Jujutsu (`.jj/` without a colocated `.git/`). Run `jj git init --colocate` to add a Git checkout, or set `task.isolation.enabled: false` to disable task isolation." }
+    }
+    let r = find(cwd) ?? fail Trouble { kind: .NotARepository, err: "Git repository not found for isolated task execution." }
+    // In a linked worktree git does not look at `core.bare`.
+    if r.dir != r.common || r.line_of(["config", "--type=bool", "--get", "core.bare"]) != .Some("true") { return r }
+    let own: Vec<str> = [r.root.clone(), r.dir.clone(), std.sys.Fs.resolve(r.root) ?? r.root.clone(), std.sys.Fs.resolve(r.dir) ?? r.dir.clone()]
+    let trees: Vec<str> = []
+    for t in r.worktrees()? { if !own.contains(t.path) { trees.push(t.path.clone()) } }
+    let remedy = if trees.is_empty() { "Add a work tree with `git worktree add` and start the session there" } else { "Start the session in one of its work trees: ${std.text.join(trees, ", ")}" }
+    fail Trouble { kind: .Refused, err: "Isolated task execution requires a Git work tree, but ${r.root} holds the bare repository ${r.dir} (core.bare=true). $remedy, or set `task.isolation.enabled: false` to disable task isolation." }
+}
+
+/// The folder of one subagent's copy: always the same for a checkout and an id, and short, since programs put sockets in it.
+priv fn space_dir(home: Repo, id: str) -> str needs { std.sys.Env, omp.core.Settings } {
+    let hex = omp.session.bun_hash_hex("${home.root}\0$id")
+    std.path.join(worktrees_dir(), "t${hex[hex.len() - 9..hex.len()]}")
+}
+
+/// Copies the checkout for the subagent `id`: its files with all edits, and a repository of its own. Nothing that happens
+/// there touches the original. Backends that cannot take this folder are passed over.
+pub fn isolate(home: Repo, id: str, wanted: Option<Backend> = .None, limit: u64 = SNAPSHOT_LIMIT) -> Space
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, omp.core.Settings } fails { Trouble }
+{
+    let base = space_dir(home, id)
+    let dir = std.path.join(base, COPY_DIR)
+    let fallback = ""
+    for backend in backend_order(wanted) {
+        remove_dir(base)?
+        make_dir(base)?
+        // Before the copy, which may take long: until then only this note says that the folder is in use.
+        write_owner(base, id)?
+        match (try opened_in(home, backend, dir, limit)) {
+            .Ok(start) => return Space { id: id.clone(), dir, home: home.clone(), backend, fallback, base, start },
+            .Err(t) => {
+                backend.take_down(dir) ?? ()
+                remove_dir(base)?
+                if t.kind != .Unavailable { fail t }
+                if fallback.is_empty() { fallback = t.message() }
+            },
+        }
+    }
+    fail Trouble { kind: .Unavailable, err: if fallback.is_empty() { "No isolation backend is available." } else { fallback } }
+}
+
+priv fn opened_in(home: Repo, backend: Backend, dir: str, limit: u64) -> Baseline needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    backend.fill(home, dir)?
+    detach_submodules(home, dir)?
+    let _ = detach(dir, home.common)?
+    baseline_of(require(dir)?, home, limit)?
+}
+
+/// Gives every submodule in the copy a repository of its own, the inner ones first.
+priv fn detach_submodules(home: Repo, dir: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let paths = home.submodules()?
+    for path in paths {
+        let there = std.path.join(dir, path)
+        if (try std.sys.Fs.lstat(std.path.join(there, ".git"))).is_ok() { continue }
+        // A new worktree has an empty folder where a submodule belongs.
+        remove_dir(there)?
+        copy_tree(std.path.join(home.root, path), there)?
+    }
+    for i in 0..paths.len() {
+        let path = paths[paths.len() - 1 - i].clone()
+        let there = std.path.join(dir, path)
+        if !is_file(std.path.join(there, ".git")) { continue }
+        let source = require(std.path.join(home.root, path))?
+        // The pointer may be relative, and from here it leads nowhere.
+        put_file(std.path.join(there, ".git"), bytes_of("gitdir: ${source.dir}\n"))?
+        let _ = detach(there, source.common)?
+    }
+}
+
+/// Takes the copy down. When something mounted there does not let go, it stays for `omp worktree clear` and this says why.
+pub fn Space.close(s: Space) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Err(t) = (try { s.backend.take_down(s.dir)?; remove_dir(s.base)? }) else { return .None }
+    if s.backend.is_mount() { write_kept(s.base, s.backend) ?? () } else { remove_dir(s.base) ?? () }
+    .Some(t.message())
+}
+
+/// Where a workspace went that holds work nobody could save.
+pub struct Retained {
+    pub dir: str
+    /// Whether `omp worktree clear` will know how to unmount it.
+    pub known: bool
+}
+
+/// Moves the workspace aside, since the next run with this id would overwrite it.
+pub fn Space.retain(s: Space) -> Retained needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let known = !s.backend.is_mount() || (try write_kept(s.base, s.backend)).is_ok()
+    let now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    let aside = "${s.base}.retained-${base36(now)}-${std.text.to_hex(std.sys.Random.bytes(4) ?? [])}"
+    if (try std.sys.Fs.rename(s.base, aside)).is_err() { return Retained { dir: s.dir.clone(), known } }
+    Retained { dir: std.path.join(aside, COPY_DIR), known }
+}
+
+priv fn base36(n: u64) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    let rest = n
+    loop {
+        let d = rest % 36
+        out = "${digits[d..d + 1]}$out"
+        rest = rest / 36
+        if rest == 0 { return out }
+    }
+}
+
+/// When the process `pid` began, in the system's own words: a number that is given out again belongs to another process.
+/// None when there is no such process. Looks it up; sends nothing.
+priv fn start_token(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if pid == 0 { return .None }
+    if std.os.target() is .Linux {
+        let stat = text_of("/proc/$pid/stat") ?? return .None
+        // The name in parentheses may hold spaces and parentheses itself.
+        let parts = stat.split(")")
+        let fields = parts[parts.len() - 1].trim().split(" ")
+        return if fields.len() > 19 { .Some(fields[19].clone()) } else { .None }
+    }
+    let ran = (run_tool("ps", ["-o", "lstart=", "-p", "$pid"]) ?? .None) ?? return .None
+    let text = ran.text().trim()
+    if ran.code != 0 || text.is_empty() { .None } else { .Some(text) }
+}
+
+/// Notes that this process works in `base`.
+pub fn write_owner(base: str, id: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let pid = std.os.current_pid().to_u64()
+    let note = omp.core.Obj.new()
+    note.uint("pid", pid)
+    note.text("id", id)
+    note.text_opt("startToken", start_token(pid))
+    put_file(std.path.join(base, OWNER_FILE), bytes_of(note.encode()))?
+}
+
+/// Whether the process that made the workspace still runs. Without a readable note nobody does.
+pub fn has_live_owner(base: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let note = std.json.decode<std.json.Value>(text_of(std.path.join(base, OWNER_FILE)) ?? "") catch { _ => return false }
+    let token = start_token(omp.core.uint_at(note, "pid") ?? return false) ?? return false
+    let noted = omp.core.text_or(note, "startToken", "")
+    noted.is_empty() || noted == token
+}
+
+priv fn write_kept(base: str, b: Backend) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let note = omp.core.Obj.new()
+    note.uint("backend", b.number())
+    note.text("retainedAt", std.time.format_rfc3339(std.sys.Clock.wall()))
+    put_file(std.path.join(base, KEPT_FILE), bytes_of(note.encode()))?
+}
+
+/// The backend that has to take a kept workspace down. Fails when its note cannot be read: something may be mounted there.
+pub fn kept_backend(base: str) -> Option<Backend> needs { std.sys.Fs } fails { Trouble } {
+    let path = std.path.join(base, KEPT_FILE)
+    if (try std.sys.Fs.lstat(path)).is_err() { return .None }
+    let broken = Trouble { kind: .Refused, err: "retained-mount metadata at $path is malformed" }
+    let note = std.json.decode<std.json.Value>(text_of(path) ?? "") catch { _ => fail broken }
+    let number = omp.core.uint_at(note, "backend") ?? fail broken
+    for b in backend_order(.Some(.Projfs)) { if b.number() == number && b.is_mount() { return .Some(b) } }
+    .None
+}
