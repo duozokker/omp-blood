@@ -1,0 +1,277 @@
+/// The dashboard of `omp stats` and `/stats`: upstream's page, and the numbers it asks for.
+namespace omp.session
+
+/// What `serve_stats` needs to know.
+pub struct Site {
+    /// The agent folder whose sessions are counted.
+    pub agent: str
+    /// An address, or `localhost`.
+    pub host: str = "127.0.0.1"
+    /// 0 takes any free port.
+    pub port: u16 = 3847
+    /// Milliseconds the local time is ahead of UTC.
+    pub offset: i64 = 0
+    /// `OMP_STATS_ALLOWED_HOSTS`: more names the page may be opened under, `*.example.com` for all below one.
+    pub allowed: str = ""
+    /// The page shows a Close button that ends the dashboard.
+    pub is_closable: bool = false
+}
+
+pub struct SiteError { pub message: str }
+
+/// `http://127.0.0.1:3847`.
+pub fn site_url(host: str, port: u16) -> str { "http://${if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host.clone() }}:$port" }
+
+priv fn json_answer(status: u16, v: std.json.Value) -> http.Response { http.Response.text(status, v.encode()).with_content_type("application/json;charset=utf-8") }
+
+priv fn refusal(status: u16, message: str) -> http.Response { json_answer(status, object([("error", .Str(message.clone()))])) }
+
+priv fn plain_host(name: str) -> str {
+    let s = name.trim().lower()
+    if s.ends_with(".") { s[0..s.len() - 1].clone() } else { s }
+}
+
+priv fn is_ip4(s: str) -> bool {
+    let parts = s.split(".")
+    parts.len() == 4 && !parts.any({ p => p.is_empty() || std.bytes.of_str(p).any({ b => b < 48 || b > 57 }) })
+}
+
+/// Whether a page may be opened under this `Host`. A hostile site can point its own name at this machine, and the browser
+/// then sends that name; it can never send an address or a name that public DNS does not know.
+fn is_safe_host(header: str, bound: str, allowed: str) -> bool {
+    let whole = plain_host(header)
+    if whole.starts_with("[") { return true }
+    let name = plain_host(whole[0..whole.find(":") ?? whole.len()])
+    if is_ip4(name) || !name.contains(".") || name == plain_host(bound) { return true }
+    if [".localhost", ".local", ".internal", ".home.arpa", ".ts.net", ".lan", ".home", ".corp", ".localdomain"].any({ end => name.ends_with(end) }) { return true }
+    allowed.split(",").any({ x =>
+        let rule = plain_host(x)
+        if rule.starts_with("*.") { rule.len() > 2 && name.ends_with(rule[1..rule.len()]) } else { !rule.is_empty() && name == rule }
+    })
+}
+
+priv const NEEDS_MARK: str = "X-Omp-Stats-Action: 1 header required"
+
+struct Question { method: http.Method, path: str, query: str, mark: Option<str>, etag: Option<str> }
+
+priv fn Question.field(q: Question, key: str) -> Option<str> {
+    let found: Option<str> = try std.url.query_param(q.query, key)
+    found
+}
+
+priv fn Question.count(q: Question, key: str, otherwise: u64) -> u64 {
+    let n = std.text.parse_u64((q.field(key) ?? "").trim()) ?? 0
+    if n == 0 { otherwise } else { n }
+}
+
+/// The parts of the whole dashboard that one page shows.
+priv fn some_parts(mut db: bsqlite.Database, w: Window, what: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { bsqlite.Error } {
+    .Some(match what {
+        "" => stats_dashboard(mut db, w)?,
+        "/overview" => {
+            let (agents, sides) = by_spender(mut db, w)?
+            object([("overall", all_calls(mut db, w)?), ("byAgentType", agents), ("bySideChannel", sides), ("timeSeries", time_series(mut db, w)?)])
+        },
+        "/model-dashboard" => object([("byModel", by_model(mut db, w)?), ("modelSeries", model_series(mut db, w)?), ("modelPerformanceSeries", speed_series(mut db, w)?)]),
+        "/costs" => object([("costSeries", cost_series(mut db, w)?)]),
+        "/tools" => tool_stats(mut db, w)?,
+        "/providers" => provider_stats(mut db, w)?,
+        "/models" => by_model(mut db, w)?,
+        "/folders" => by_folder(mut db, w)?,
+        "/timeseries" => time_series(mut db, w)?,
+        _ => return .None,
+    })
+}
+
+priv fn trace_answer(site: Site, prices: view std.sync.Mutex<Option<Prices>>, q: Question) -> http.Response needs { std.sys.Fs } {
+    let .Some(asked) = q.field("file") else { return refusal(400, "file required") }
+    let file = match (try trace_file(sessions_root(site.agent), asked)) { .Ok(f) => f, .Err(e) => return refusal(400, e.message) }
+    if !(std.sys.Fs.exists(file) ?? false) { return refusal(404, "session not found") }
+    let etag = "\"6:${trace_mark(file) ?? ""}\""
+    if q.etag == .Some(etag.clone()) { return http.Response.empty(304) }
+    let trace = std.sync.Mutex.with(prices) { mut known =>
+        let prices = std.mem.replace(mut known, .None) ?? open_prices()
+        let result = try session_trace(file, mut prices)
+        known = .Some(prices)
+        result
+    }
+    match trace { .Ok(v) => json_answer(200, v).with_header("ETag", etag), .Err(e) => refusal(500, "$e") }
+}
+
+priv fn entry_answer(site: Site, q: Question) -> http.Response needs { std.sys.Fs } {
+    let (.Some(asked), .Some(id)) = (q.field("file"), q.field("id")) else { return refusal(400, "file and id required") }
+    let file = match (try trace_file(sessions_root(site.agent), asked)) { .Ok(f) => f, .Err(e) => return refusal(400, e.message) }
+    match entry_in(file, id) { .Some(e) => json_answer(200, object([("entry", e)])), .None => refusal(404, "entry not found") }
+}
+
+priv fn close_answer(site: Site, live: std.sync.Shared<std.sync.Mutex<Live>>, q: Question) -> http.Response {
+    if q.method == .Get { return json_answer(200, object([("closable", .Bool(site.is_closable))])) }
+    if q.method != .Post { return refusal(405, "GET or POST required") }
+    if q.mark != .Some("1") { return refusal(403, NEEDS_MARK) }
+    if !site.is_closable { return refusal(404, "this dashboard is not closed from its page") }
+    std.sync.Shared.with_mutex(live) { mut l => l.is_over = true }
+    http.Response.empty(202)
+}
+
+priv fn number_answer(site: Site, q: Question) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let w = stats_window(q.field("range") ?? "", now_ms(), site.offset)
+    let found: Option<std.json.Value> = with_stats(site.agent, { mut db =>
+        if q.path == "/api/stats/recent" { return .Some(recent_calls(mut db, q.count("limit", 100))?) }
+        if q.path == "/api/stats/errors" { return .Some(recent_errors(mut db, w, q.count("limit", 100))?) }
+        if q.path == "/api/stats/provider-windows" { return .Some(usage_windows(mut db, site.agent, w, q.field("provider"))?) }
+        if q.path == "/api/sessions" { return .Some(session_list(mut db, sessions_root(site.agent), q.count("limit", 100), q.field("q") ?? "")?) }
+        if q.path.starts_with("/api/request/") {
+            let id: Option<i64> = try std.text.parse_i64(std.path.file_name(q.path) ?? "")
+            if id is .None { return .None }
+            return call_details(mut db, id ?? 0)?
+        }
+        if q.path.starts_with("/api/stats") { some_parts(mut db, w, q.path[10..q.path.len()])? } else { .None }
+    })?
+    match found { .Some(v) => .Some(json_answer(200, v)), .None => .None }
+}
+
+/// The answer to everything but `/api/events`.
+fn answer_to(site: Site, live: std.sync.Shared<std.sync.Mutex<Live>>, prices: view std.sync.Mutex<Option<Prices>>, page: Vec<PageFile>, q: Question) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if q.method == .Options { return http.Response.empty(200) }
+    if !q.path.starts_with("/api/") {
+        let name = q.path[1..q.path.len()].clone()
+        for f in page { if f.name == name { return http.Response.bytes(200, f.bytes.clone()).with_content_type(f.kind) } }
+        return http.Response.bytes(200, page[0].bytes.clone()).with_content_type(page[0].kind)
+    }
+    for (part, name) in [("frustration", "the frustration page"), ("gain", "the gain page"), ("spotlight", "the spotlight page")] {
+        if q.path.starts_with("/api/$part/") || q.path.starts_with("/api/stats/$part") { return refusal(501, "not ported yet: $name") }
+    }
+    match q.path {
+        "/api/status" => json_answer(200, std.sync.Shared.with_mutex(live) { mut l => l.json() }),
+        "/api/sync" => {
+            if q.method != .Post { return refusal(405, "POST required") }
+            json_answer(202, std.sync.Shared.with_mutex(live) { mut l =>
+                l.is_asked = true
+                l.json()
+            })
+        },
+        "/api/close" => close_answer(site, live, q),
+        "/api/session/trace" => trace_answer(site, prices, q),
+        "/api/session/entry" => entry_answer(site, q),
+        _ => match (try number_answer(site, q)) {
+            .Ok(.Some(r)) => r,
+            .Ok(.None) => http.Response.text(404, "Not Found"),
+            .Err(e) => refusal(500, "$e"),
+        },
+    }
+}
+
+priv const KEEP_ALIVE: i64 = 15000
+
+priv layer Board(site: Site, live: std.sync.Shared<std.sync.Mutex<Live>>): http.Exchange needs { std.sys.Fs, std.sys.Clock } {
+    let page: Vec<PageFile> = page_files()
+    let prices: std.sync.Mutex<Option<Prices>> = std.sync.Mutex.new<Option<Prices>>(.None)
+    /// What each open page was told last, and when.
+    let told: std.sync.Mutex<Map<u64, (str, i64)>> = std.sync.Mutex.new<Map<u64, (str, i64)>>(Map.new())
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if !is_safe_host(req.header("Host") ?? "", site.host, site.allowed) {
+            return .Reply(http.Response.text(403, "Host not allowed; add it to OMP_STATS_ALLOWED_HOSTS to serve the dashboard under it"))
+        }
+        let q = Question {
+            method: req.method(), path: std.text.from_utf8_lossy(req.path()), query: std.text.from_utf8_lossy(req.query())
+            mark: req.header("X-Omp-Stats-Action"), etag: req.header("If-None-Match")
+        }
+        if q.path != "/api/events" || q.method == .Options { return .Reply(answer_to(site, live, prices, page, q)) }
+        std.sync.Shared.with_mutex(live) { mut l =>
+            l.pages += 1
+            // Reading begins with the first page, not with the server.
+            if l.last is .None && l.phase == "idle" { l.is_asked = true }
+        }
+        std.sync.Mutex.with(told) { mut all => all.insert(meta.request_id, ("", 0)) }
+        let head = http.ResponseHead.ok()
+        head.headers.set("Content-Type", "text/event-stream") ?? ()
+        head.headers.set("Cache-Control", "no-cache") ?? ()
+        .Pull { head }
+    }
+    /// Every answer says what it comes from, so that a second start finds the dashboard that already runs.
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head.headers.set("x-omp-stats-dashboard", "3") ?? ()
+        head.headers.set("x-omp-stats-hostname", site.host) ?? ()
+    }
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let frame = std.sync.Shared.with_mutex(live) { mut l => l.json().encode() }
+        let now = now_ms()
+        std.sync.Mutex.with(told) { mut all =>
+            let (last, at) = all.lookup(meta.request_id) ?? ("", 0i64)
+            if last != frame {
+                out.push_bytes(std.bytes.of_str("data: $frame\n\n"))
+                all.insert(meta.request_id, (frame.clone(), now))
+            } else if now - at >= KEEP_ALIVE {
+                out.push_bytes(std.bytes.of_str(": keep-alive\n\n"))
+                all.insert(meta.request_id, (frame.clone(), now))
+            }
+        }
+        // Without a connection this is a test, which wants the first event only.
+        if meta.conn_id.raw() == 0 { .Done } else { .Wait }
+    }
+    fn on_close(meta: http.RequestMeta, _why: http.StreamCloseReason) {
+        let was_page = std.sync.Mutex.with(told) { mut all => all.remove(meta.request_id) is .Some(_) }
+        if was_page { std.sync.Shared.with_mutex(live) { mut l => if l.pages > 0 { l.pages -= 1 } } }
+    }
+}
+
+priv layer UntilOver(live: std.sync.Shared<std.sync.Mutex<Live>>): http.Ticker {
+    fn on_tick(_now: u64) -> http.TickAction {
+        let is_over = std.sync.Shared.with_mutex(live) { mut l => l.is_over }
+        if is_over || std.tasks.scope_cancelled() { .Stop } else { .Continue }
+    }
+}
+
+/// Whether a dashboard with the same protection already answers under this address. Another program, or a dashboard that is
+/// older or too busy to answer, is left alone.
+fn is_served(site: Site) -> bool needs { http.Client } {
+    if site.port == 0 { return false }
+    let host = match site.host { "0.0.0.0" => "127.0.0.1", "::" => "::1", h => h.clone() }
+    let limits = http.ClientTimeout { connect_ms: 3000, idle_ms: 3000, total_ms: 3000 }
+    match (try http.Client.get("${site_url(host, site.port)}/api/stats/models", http.RequestOptions { timeout: .Some(limits) })) {
+        .Ok(r) => r.status == 200 && r.headers.get("x-omp-stats-dashboard") == .Some("3") && r.headers.get("x-omp-stats-hostname") == .Some(site.host.clone())
+            && r.headers.get("Access-Control-Allow-Origin") is .None,
+        .Err(_) => false,
+    }
+}
+
+priv fn listen_at(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { SiteError } {
+    let address = std.sys.IpAddr.parse(if host == "localhost" { "127.0.0.1" } else { host.clone() }) ?? fail SiteError { message: "Not an address: $host" }
+    std.sys.Net.listen(std.sys.SocketAddr.from_ip(address, port), std.sys.ListenOptions {}) catch { e => fail SiteError { message: "Cannot listen on $host:$port: $e" } }
+}
+
+priv fn run_site(listener: std.os.Fd, site: Site, live: std.sync.Shared<std.sync.Mutex<Live>>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { SiteError } {
+    provide { Board(site, live), UntilOver(live), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        let served: Option<()> = try http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(150), drain_ms: 300 })
+        if served is .None { fail SiteError { message: "The dashboard cannot listen any more" } }
+    }
+}
+
+/// Runs the dashboard until its page closes it or the task is cancelled. `ready` hears the address as soon as it answers,
+/// and whether it belongs to another process; then this returns at once. A port that is taken is not fought over: the
+/// dashboard then takes a free one. The statistics are read in the background.
+pub fn serve_stats(site: Site, ready: |str, bool| -> ()) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Client } fails { SiteError } {
+    if is_served(site) {
+        ready(site_url(site.host, site.port), true)
+        return
+    }
+    let listener = match (try listen_at(site.host, site.port)) {
+        .Ok(fd) => fd,
+        .Err(_) => listen_at(site.host, 0)?,
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let live = std.sync.Shared.new_mutex(Live {})
+    defer std.sync.Shared.release_mutex(move live)
+    let agent = site.agent.clone()
+    let url = site_url(site.host, std.sys.Net.local_port(listener) ?? site.port)
+    scope {
+        let reader = fork { keep_current(agent, live) }
+        ready(url, false)
+        let served = try run_site(listener, site, live)
+        std.sync.Shared.with_mutex(live) { mut l => l.is_over = true }
+        reader.join_ok()
+        served?
+    }
+}

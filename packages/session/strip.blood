@@ -1,0 +1,210 @@
+/// The part of `omp gc --strip` that rewrites: long-idle transcripts lose what only their provider could read back,
+/// such as signatures, encrypted reasoning and stored responses. The conversation itself stays, and so does the newest
+/// turn as it is, because providers check a turn that goes on as a whole.
+namespace omp.session
+
+/// A line without any of these has nothing to lose.
+priv fn replay_keys() -> Vec<str> { [
+    "providerPayload", "requestControls", "inputTransformations", "thinkingSignature", "itemId", "redactedThinking", "thoughtSignature", "partialArgs",
+    "streamIndex", "providerFile",
+] }
+
+priv fn is_reasoning_field(s: str) -> bool { s == "reasoning_content" || s == "reasoning" || s == "reasoning_text" }
+
+/// `v` without these keys, and whether one was there.
+priv fn without_keys(v: std.json.Value, keys: Vec<str>) -> (std.json.Value, bool) {
+    let (out, changed) = (v.clone(), false)
+    for k in keys {
+        if omp.core.at(out, k) is .None { continue }
+        out = without_field(out, k)
+        changed = true
+    }
+    (out, changed)
+}
+
+priv fn stripped_block(b: std.json.Value) -> (std.json.Value, bool) {
+    match omp.core.text_or(b, "type", "") {
+        "thinking" => {
+            let (rest, changed) = without_keys(b, ["itemId"])
+            let .Some(signature) = omp.core.text_at(b, "thinkingSignature") else { return (rest, changed) }
+            // These name the field the text came in; no provider signed them.
+            if is_reasoning_field(signature) || signature == "mistral-content-parts" { return (rest, changed) }
+            let envelope = std.json.Value.parse(signature) ?? .Null
+            let field = omp.core.text_or(envelope, "field", "")
+            let replays = omp.core.at(envelope, "reasoningDetails") is .Some(.List { .. }) || !omp.core.text_or(envelope, "reasoningOpaque", "").is_empty()
+            (if replays && is_reasoning_field(field) { with_field(rest, "thinkingSignature", .Str(field)) } else { without_field(rest, "thinkingSignature") }, true)
+        },
+        "toolCall" => without_keys(b, ["thoughtSignature", "partialArgs", "streamIndex"]),
+        "image" => if !omp.core.text_or(b, "data", "").is_empty() || !omp.core.text_or(b, "url", "").is_empty() { without_keys(b, ["providerFile"]) } else { (b.clone(), false) },
+        _ => (b.clone(), false),
+    }
+}
+
+/// A message entry without its provider's data; nothing when there is none.
+priv fn stripped(entry: std.json.Value) -> Option<std.json.Value> {
+    if omp.core.text_or(entry, "type", "") != "message" { return .None }
+    let .Some(m) = omp.core.at(entry, "message") else { return .None }
+    let (message, changed) = (m.clone(), false)
+    if omp.core.text_or(m, "role", "") == "assistant" {
+        let payload = omp.core.at(m, "providerPayload") ?? .Null
+        // Only what repeats the turn's own content; a history without `dt` replaces the whole input.
+        let repeats = match omp.core.text_or(payload, "type", "") { "openaiResponsesHistory" => omp.core.flag_at(payload, "dt") ?? false, "cursorHistory" | "geminiNativeContent" => true, _ => false }
+        let keys: Vec<str> = ["requestControls", "inputTransformations"]
+        if repeats { keys.push("providerPayload") }
+        let (less, did) = without_keys(message, keys)
+        message = less
+        changed = did
+    }
+    let items = omp.core.items_at(message, "content")
+    if !items.is_empty() {
+        let kept: Vec<std.json.Value> = []
+        let did = false
+        for b in items {
+            if omp.core.text_or(b, "type", "") == "redactedThinking" {
+                did = true
+                continue
+            }
+            let (less, one) = stripped_block(b)
+            kept.push(less)
+            did = did || one
+        }
+        if did {
+            message = with_field(message, "content", omp.core.list(kept))
+            changed = true
+        }
+    }
+    if changed { .Some(with_field(entry, "message", message)) } else { .None }
+}
+
+/// Whether an answer is sent again when the session goes on. `whole` leaves those out that were cut off.
+priv fn is_replayed(m: std.json.Value, whole: bool) -> bool {
+    let cut = match omp.core.text_or(m, "stopReason", "") { "length" | "error" | "aborted" => true, _ => false }
+    if cut && (whole || omp.core.text_or(m, "stopReason", "") == "error") { return false }
+    let content = omp.core.items_at(m, "content")
+    if content.is_empty() { return !cut }
+    content.any({ b => if omp.core.text_or(b, "type", "") == "toolCall" { !omp.core.text_or(b, "name", "").is_empty() } else { !cut || omp.core.text_or(b, "type", "") == "text" } })
+}
+
+priv fn is_prompt(m: std.json.Value) -> bool {
+    omp.core.text_or(m, "role", "") == "user" && (!record_text(omp.core.at(m, "content") ?? .Null).trim().is_empty() || omp.core.items_at(m, "content").any({ b => omp.core.text_or(b, "type", "") != "text" }))
+}
+
+/// The entries of the newest turn on the active branch: from its first answer after a prompt or a compaction to its end.
+/// An answer that was cut off may or may not count when the session goes on, so the last whole one is kept as well.
+priv fn newest_turn(entries: Vec<omp.core.Entry>) -> Set<str> {
+    let branch = branch_of(entries)
+    let start: u64 = 0
+    for e in branch {
+        if e.kind != "compaction" { continue }
+        let kept = omp.core.text_or(e.body, "firstKeptEntryId", "")
+        for i in 0..branch.len() { if branch[i].id == kept { start = i } }
+    }
+    let messages = branch.map({ e => omp.core.at(e.body, "message") ?? .Null })
+    let keep: Set<str> = Set.new()
+    for whole in [false, true] {
+        let last = branch.len()
+        for i in start..branch.len() { if omp.core.text_or(messages[i], "role", "") == "assistant" && is_replayed(messages[i], whole) { last = i } }
+        if last == branch.len() { continue }
+        let first = last
+        while first > start && !is_prompt(messages[first - 1]) { first -= 1 }
+        let end = last + 1
+        while end < branch.len() && !is_prompt(messages[end]) && omp.core.text_or(messages[end], "role", "") != "assistant" { end += 1 }
+        for i in first..end { let _ = keep.insert(branch[i].id.clone()) }
+    }
+    keep
+}
+
+/// One transcript and its new bytes.
+struct Strip { file: str, stat: std.sys.Stat, bytes: Vec<u8>, records: u64 = 0, saved: u64 = 0 }
+
+/// What stripping `file` would write. Nothing when it is too young, has several names or nothing to lose.
+priv fn plan_strip(file: str, limit: i64) -> Option<Strip> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, CleanError } {
+    let st = std.sys.Fs.lstat(file)?
+    if !(st.kind is .File) || st.nlink > 1 || st.modified.ns > limit { return .None }
+    let bytes = std.sys.Fs.read(file)?
+    if file.ends_with(".gz") { bytes = unzipped(file, bytes)? }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    if !replay_keys().any({ k => text.contains("\"$k\"") }) { return .None }
+    let lines = text.split("\n")
+    let bodies: Vec<(u64, std.json.Value)> = []
+    for i in 0..lines.len() {
+        let .Ok(v) = try std.json.Value.parse(lines[i]) else { continue }
+        let kind = omp.core.text_or(v, "type", "")
+        if kind != "session" && (i > 0 || kind != "title") { bodies.push((i, v)) }
+    }
+    let loaded = parse_file(bytes)
+    // Without a header it is no session. Entries that cannot be told apart by line stay as they are.
+    if loaded.header is .Null || loaded.entries.len() != bodies.len() { return .None }
+    let keep = newest_turn(loaded.entries)
+    let plan = Strip { file: file.clone(), stat: st, bytes: [] }
+    let changed: Map<u64, str> = Map.new()
+    for k in 0..bodies.len() {
+        let (i, v) = bodies[k].clone()
+        if keep.contains(loaded.entries[k].id) { continue }
+        if stripped(v) is .Some(less) {
+            let line = less.encode()
+            plan.records += 1
+            if lines[i].len() > line.len() { plan.saved += lines[i].len() - line.len() }
+            changed.insert(i, line)
+        }
+    }
+    if plan.records == 0 { return .None }
+    for i in 0..lines.len() {
+        plan.bytes.push_bytes(std.bytes.of_str(changed.lookup(i) ?? lines[i].clone()).view_of())
+        if i + 1 < lines.len() { plan.bytes.push('\n') }
+    }
+    .Some(plan)
+}
+
+/// Puts the new text in place with the old mode and time. Answers no when the file changed since it was read.
+priv fn apply_strip(p: Strip) -> bool needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let name = std.path.file_name(p.file) ?? ""
+    let staged = std.path.join(std.path.parent(p.file) ?? "/", ".$name.${entry_id({ _ => false })}${entry_id({ _ => false })}.tmp")
+    let bytes = if p.file.ends_with(".gz") { std.compress.gzip.compress_level(p.bytes.view_of(), 9u8) } else { p.bytes.clone() }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, p.stat.mode.to_u32() & 0o777)?
+    errdefer std.sys.Fs.remove(staged) ?? ()
+    let written = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    written?
+    std.sys.Fs.set_times(staged, .At(p.stat.modified), .At(p.stat.modified))?
+    let now = std.sys.Fs.lstat(p.file)?
+    if now.inode != p.stat.inode || now.nlink > 1 || now.len != p.stat.len || now.modified.ns != p.stat.modified.ns || now.mode != p.stat.mode {
+        std.sys.Fs.remove(staged) ?? ()
+        return false
+    }
+    std.sys.Fs.rename(staged, p.file)?
+    true
+}
+
+priv fn clean_replay_data(agent: str, c: Clean) -> Tally needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let r = report_of(["scanned", "skippedLive", "wouldStrip", "stripped", "records", "bytes"])
+    let age = c.strip_days.to_i64() * CLEAN_DAY
+    let limit = (now_ms() - if age > WRITE_GRACE { age } else { WRITE_GRACE }) * 1000000
+    let files: Vec<str> = []
+    for f in all_files(sessions_root(agent)) {
+        r.add("scanned", 1)
+        // A session in use is left alone as a whole.
+        if !(match (try std.sys.Fs.stat(f)) { .Ok(st) => st.modified.ns <= limit, .Err(_) => false }) { continue }
+        files.push(f.clone())
+        let extra: Vec<str> = []
+        if (try all_below(artifacts_dir(f), mut extra)) is .Err(e) { r.errors.push("$f: $e") }
+        for x in extra { if x.ends_with(".jsonl") { files.push(x.clone()) } }
+    }
+    let shelved: Vec<str> = []
+    all_below(archive_root(agent), mut shelved)?
+    for f in shelved { if f.ends_with(".jsonl") || f.ends_with(".jsonl.gz") { files.push(f.clone()) } }
+    for f in files {
+        match (try strip_one(f, limit, c.apply, mut r)) { .Ok(_) => (), .Err(e) => r.errors.push("$f: ${e.message}") }
+    }
+    r
+}
+
+priv fn strip_one(file: str, limit: i64, apply: bool, mut r: Tally) needs { std.sys.Fs, std.sys.Random } fails { CleanError } {
+    let plan = plan_strip(file, limit) catch { CleanError { message } => fail CleanError { message }, e => fail CleanError { message: "$e" } }
+    let .Some(p) = plan else { return }
+    r.add("wouldStrip", 1)
+    r.add("records", p.records)
+    r.add("bytes", p.saved)
+    if !apply { return }
+    match (try apply_strip(p)) { .Ok(done) => if done { r.add("stripped", 1) }, .Err(e) => fail CleanError { message: "$e" } }
+}

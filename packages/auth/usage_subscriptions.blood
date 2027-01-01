@@ -1,0 +1,366 @@
+/// Limits of subscriptions: Google AI Ultra, SuperGrok, omp pass (Stencil), Muse Code, and budgets of a LiteLLM gateway.
+namespace omp.auth
+
+// Google AI Ultra
+
+/// A percentage in tenths, so that taking it from 100 keeps its last digit.
+priv fn tenths(x: f64) -> f64 { at_most(at_least(std.f64.round(x * 10.0), 0.0), 1000.0) }
+
+priv fn ultra_usage(p: Probe) -> Found needs { http.Client, std.sys.Clock } {
+    let a = look("${origin_or(p.base_url, "https://generativelanguage.googleapis.com")}/v1alpha:getUsagePerUserQuota", [("Accept", "application/json"), bearer(p.login.access()), omp_agent()])
+    // A missing number is no answer. Only a zero holds the models up.
+    let .Some(told) = plain_at(a.body, "remainingPercentage") else { return Found {} }
+    if !is_good(a) { return Found {} }
+    let left = tenths(told)
+    let account = trimmed(p.login.text("accountId"))
+    let l = limit_of("monthly", "Monthly allowance", usage_scope(ULTRA, [("accountId", account), ("windowId", "monthly")], false), .Some(span("monthly", "Monthly", 0, iso_at(a.body, "resetTime"))), percent_amount((1000.0 - left) / 10.0))
+    if left <= 200.0 && left > 0.0 { l.status = .Some("warning") }
+    if left < 1000.0 {
+        for v in omp.core.items_at(a.body, "modelUsages") {
+            let model = words_at(v, "modelId")
+            let .Some(used) = plain_at(v, "usedPercentage") else { continue }
+            if !model.is_empty() { l.shares.push(with_fields(metadata_of([("modelId", model)]), [("usedPercentage", json_number(tenths(used) / 10.0))])) }
+        }
+    }
+    telling(report_now(ULTRA, [l], who_and([], p.login)))
+}
+
+// SuperGrok
+
+priv const XAI: str = "xai-oauth"
+priv const XAI_BILLING: str = "https://cli-chat-proxy.grok.com/v1/billing"
+
+/// `is_guess`: the percentage was missing and the week runs, so nothing should be used yet.
+priv struct GrokWeek { ends_at: i64, percent: f64, is_guess: bool, products: Vec<(str, f64)> }
+
+priv fn grok_percent(v: std.json.Value, key: str) -> Option<f64> {
+    match real_at(v, key) { .Some(x) if x >= 0.0 && x <= 100.0 => .Some(x), _ => .None }
+}
+
+/// `{"val": 12}`, not negative.
+priv fn grok_amount(v: std.json.Value, key: str) -> Option<f64> { match real_at(v, "$key.val") { .Some(x) if x >= 0.0 => .Some(x), _ => .None } }
+priv fn lacks(v: std.json.Value, key: str) -> bool { dig(v, key) is .Null }
+
+priv fn grok_week(v: std.json.Value, now: i64) -> Option<GrokWeek> {
+    let from = iso_at(v, "currentPeriod.start") ?? return .None
+    let to = iso_at(v, "currentPeriod.end") ?? return .None
+    if to <= from || !words_at(v, "currentPeriod.type").upper().contains("WEEK") { return .None }
+    let is_guess = lacks(v, "creditUsagePercent")
+    let percent: f64 = if !is_guess { grok_percent(v, "creditUsagePercent") ?? return .None } else if to > now { 0.0 } else { return .None }
+    let products: Vec<(str, f64)> = []
+    for x in omp.core.items_at(v, "productUsage") {
+        let name = words_at(x, "product")
+        let used: Option<f64> = if lacks(x, "usagePercent") { .Some(0.0) } else { grok_percent(x, "usagePercent") }
+        if !name.is_empty() && used is .Some(n) { products.push((name, n)) }
+    }
+    .Some(GrokWeek { ends_at: to, percent, is_guess, products })
+}
+
+priv fn grok_scope(account: str, window: str) -> std.json.Value { usage_scope(XAI, [("accountId", account.clone()), ("windowId", window.clone())], true) }
+
+priv fn grok_week_limits(w: GrokWeek, account: str) -> Vec<UsageLimit> {
+    let window = span("1w", "Weekly", WEEK_MS, .Some(w.ends_at))
+    let out: Vec<UsageLimit> = [limit_of("$XAI:credits:1w", "SuperGrok Weekly Credits", grok_scope(account, "1w"), .Some(window.clone()), percent_amount(w.percent))]
+    for (name, percent) in w.products {
+        let slug = omp.util.slugify(name)
+        if slug.is_empty() { continue }
+        let title = match name { "GrokBuild" => "Grok Build", "Api" => "API", other => other.clone() }
+        out.push(limit_of("$XAI:product:$slug:1w", "$title (Weekly)", grok_scope(account, "1w"), .Some(window.clone()), percent_amount(percent)))
+    }
+    out
+}
+
+/// What the plan includes for a month. Nothing without a positive amount.
+priv fn grok_month(v: std.json.Value, account: str) -> Option<UsageLimit> {
+    let from = iso_at(v, "billingPeriodStart") ?? return .None
+    let to = iso_at(v, "billingPeriodEnd") ?? return .None
+    let all = grok_amount(v, "monthlyLimit") ?? return .None
+    let used = grok_amount(v, "used") ?? return .None
+    if to <= from || all <= 0.0 { return .None }
+    let days = std.num.max((to - from + DAY_MS / 2) / DAY_MS, 1)
+    .Some(limit_of("$XAI:included:1mo", "SuperGrok Monthly Included", grok_scope(account, "1mo"), .Some(span("1mo", if days == 30 || days == 31 { "Monthly" } else { "${days}d" }, to - from, .Some(to))), counted(.Some(used), .Some(all), .Some(at_least(all - used, 0.0)), .None, "unknown")))
+}
+
+priv fn grok_on_demand(v: std.json.Value, account: str) -> Option<UsageLimit> {
+    let cap = grok_amount(v, "onDemandCap") ?? return .None
+    let used = grok_amount(v, "onDemandUsed") ?? return .None
+    if cap <= 0.0 { return .None }
+    .Some(limit_of("$XAI:on-demand", "On-demand", grok_scope(account, ""), .None, counted(.Some(used), .Some(cap), .Some(at_least(cap - used, 0.0)), .None, "unknown")))
+}
+
+priv fn grok_usage(p: Probe) -> Found needs { http.Client, std.sys.Clock } {
+    let token = token_now(p.login)
+    if token.is_empty() { return Found {} }
+    let now = now_ms().to_i64()
+    let account = trimmed(p.login.text("accountId"))
+    if account.is_empty() { account = trimmed(omp.core.text_at(jwt_claims(token), "sub")) }
+    let email = std.text.ascii_lower_str(trimmed(p.login.text("email")))
+    if email.is_empty() {
+        let me = look("https://auth.x.ai/oauth2/userinfo", [bearer(token), ("Accept", "application/json")])
+        if is_good(me) {
+            email = std.text.ascii_lower_str(words_at(me.body, "email"))
+            if account.is_empty() { account = words_at(me.body, "sub") }
+        }
+    }
+    let headers: Vec<(str, str)> = [bearer(token), ("Accept", "application/json"), ("X-XAI-Token-Auth", "xai-grok-cli")]
+    let first = look("$XAI_BILLING?format=credits", headers)
+    let credits: std.json.Value = if is_good(first) { dig(first.body, "config") } else { .Null }
+    let week = grok_week(credits, now)
+    let is_guess = match week { .Some(w) => w.is_guess, .None => false }
+    let is_unified = omp.core.flag_at(credits, "isUnifiedBillingUser") == .Some(true)
+    let plan: std.json.Value = .Null
+    if week is .None || is_unified {
+        let second = look(XAI_BILLING, headers)
+        if is_good(second) { plan = dig(second.body, "config") }
+    }
+    let month = grok_month(plan, account)
+    if is_guess && is_unified {
+        // A guessed week counts only when the account is known to have no monthly amount.
+        let has_none = match grok_amount(plan, "monthlyLimit") { .Some(x) => x == 0.0, .None => match grok_week(plan, now) { .Some(w) => w.is_guess, .None => false } }
+        if month is .Some(_) || !has_none { week = .None }
+    }
+    let limits: Vec<UsageLimit> = []
+    if week is .Some(w) {
+        limits = grok_week_limits(w, account)
+        if grok_on_demand(credits, account) is .Some(l) { limits.push(l) }
+    }
+    let is_unsure = false
+    if month is .Some(m) {
+        let l = m.clone()
+        // The month is over its limit while the week runs: nobody can tell which one counts.
+        is_unsure = is_guess && is_unified && (m.amount.used ?? 0.0) >= (m.amount.limit ?? 0.0)
+        if is_unsure { l.status = .Some("unknown"); l.notes = ["Monthly counter exceeds its limit, but active weekly credits leave enforcement uncertain."] }
+        limits.push(l)
+        if !limits.any({ x => x.id == "$XAI:on-demand" }) && grok_on_demand(plan, account) is .Some(x) { limits.push(x) }
+    }
+    let (kind, url) = match (week, month) {
+        (.Some(_), .Some(_)) => ("unified", "$XAI_BILLING?format=credits + $XAI_BILLING"),
+        (.Some(_), .None) => ("weekly", "$XAI_BILLING?format=credits"),
+        _ => ("monthly", XAI_BILLING),
+    }
+    let about = metadata_of([("endpoint", url), ("source", "cli-chat-proxy.grok.com/v1/billing"), ("billingKind", kind), ("accountId", account), ("email", email)])
+    if is_unsure { about = with_fields(about, [("monthlyQuotaAdvisory", .Bool(true))]) }
+    telling(report_now(XAI, limits, about))
+}
+
+// Stencil
+
+priv const STENCIL: str = "stencil"
+
+priv fn stencil_limit(id: str, part: f64, resets_at: Option<i64>, state: str) -> UsageLimit {
+    let used = at_least(part, 0.0)
+    let (label, ms): (str, i64) = match id { "5h" => ("5 Hour", 18_000_000), "7d" => ("Weekly", WEEK_MS), _ => ("30 Day", MONTH_MS) }
+    let is_media = id == "30d"
+    let scope = usage_scope(STENCIL, [("windowId", id.clone()), ("tier", if is_media { "media" } else { "" })], !is_media)
+    let out = limit_of("$STENCIL:$id", if is_media { "omp pass media" } else { "omp pass" }, scope, .Some(span(id, label, ms, resets_at)), counted(.Some(used * 100.0), .Some(100.0), .Some(at_least(100.0 - used * 100.0, 0.0)), .Some(used), "percent"))
+    if ["ok", "warning", "exhausted"].to_vec().contains(state) { out.status = .Some(state.clone()) }
+    out
+}
+
+/// Limits that came with a model's answer.
+priv fn stencil_header_report(headers: http.ClientHeaders, now: i64) -> Option<UsageReport> {
+    let limits: Vec<UsageLimit> = []
+    for id in ["5h", "7d", "30d"] {
+        if header_number(headers, "stencil-limit-$id-used") is .Some(part) { limits.push(stencil_limit(id, part, stamp_ms(header_number(headers, "stencil-limit-$id-reset")), "")) }
+    }
+    if limits.is_empty() { .None } else { .Some(UsageReport { provider: STENCIL, fetched_at: now, limits, metadata: metadata_of([("source", "ratelimit-headers")]) }) }
+}
+
+priv fn whole_at(v: std.json.Value, key: str) -> i64 { at_least(plain_at(v, key) ?? 0.0, 0.0).to_i64() }
+priv fn iso_from_s(v: std.json.Value, key: str) -> str { match plain_at(v, key) { .Some(s) if s > 0.0 => iso_of((s * 1000.0).to_i64()), _ => "" } }
+
+/// The saved resets of the plan, which an account without limits does not have.
+priv fn stencil_saved(v: std.json.Value) -> std.json.Value {
+    if !v.is_object() { return .Null }
+    let count = whole_at(v, "available")
+    let usable = std.num.min(count, whole_at(v, "redeemable"))
+    let credits: Vec<std.json.Value> = []
+    for c in omp.core.items_at(v, "credits") {
+        let id = omp.core.text_or(c, "id", "")
+        if id.is_empty() { continue }
+        let clears = texts_at(c, "clears").filter({ w => w == "5h" || w == "7d" })
+        if clears.is_empty() { clears = ["5h", "7d"] }
+        let one = metadata_of([("id", id), ("status", "available"), ("grantedAt", iso_from_s(c, "grantedAt")), ("expiresAt", iso_from_s(c, "expiresAt"))])
+        credits.push(with_fields(one, [("usable", .Bool(usable > 0)), ("clears", omp.core.list(omp.core.texts(clears.map({ w => "$STENCIL:$w" }))))]))
+    }
+    let why = if usable > 0 { "" } else { match omp.core.text_or(v, "reason", "") {
+        "nothing_to_reset" => "nothing to reset: the 5-hour and weekly windows have no usage", "plan_inactive" => "the omp pass plan is not active", other => other.clone(),
+    } }
+    with_fields(metadata_of([("nextCreditId", omp.core.text_or(v, "nextCreditId", "")), ("reason", why)]), [
+        ("availableCount", std.json.Value.from_i64(count)), ("redeemableCount", std.json.Value.from_i64(usable)), ("credits", omp.core.list(credits)),
+    ])
+}
+
+/// The workspace stands in for logins that do not know who they are.
+priv fn with_stencil_owner(r: UsageReport, l: Login) -> UsageReport {
+    let out = r.clone()
+    let account = trimmed(l.text("accountId"))
+    if account.is_empty() { account = r.says("workspaceId") }
+    let email = trimmed(l.text("email"))
+    let set: Vec<(str, std.json.Value)> = []
+    if !account.is_empty() { set.push(("accountId", .Str(account))) }
+    if !email.is_empty() { set.push(("email", .Str(email))) }
+    out.metadata = with_fields(r.metadata, set)
+    out
+}
+
+priv fn stencil_root(url: str) -> str { let u = base_or(url, "https://cloud.stencil.so"); if u.ends_with("/v1") { u[0..u.len() - 3].clone() } else { u } }
+
+priv fn stencil_usage(p: Probe) -> Found needs { http.Client, std.sys.Clock } {
+    let url = "${stencil_root(p.base_url)}/v1/usage"
+    let etag = match p.before { .Some(r) => r.says("etag"), .None => "" }
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), bearer(if p.login.kind == .Key { p.login.key() } else { p.login.access() }), ("X-Stencil-Client", "omp/${omp.core.VERSION} (linux-x64)")]
+    if !etag.is_empty() { headers.push(("If-None-Match", etag.clone())) }
+    let a = look(url, headers)
+    let now = now_ms().to_i64()
+    if a.status == 304 && !etag.is_empty() && p.before is .Some(old) {
+        let same = with_stencil_owner(old, p.login)
+        same.fetched_at = now
+        return Found { report: .Some(same) }
+    }
+    if !is_good(a) { return refused(a) }
+    if !a.body.is_object() { return Found {} }
+    let limits: Vec<UsageLimit> = []
+    for (id, key) in [("5h", "rolling5h"), ("7d", "weekly7d"), ("30d", "media30d")] {
+        let w = dig(a.body, "windows.$key")
+        if plain_at(w, "usedFraction") is .Some(part) { limits.push(stencil_limit(id, part, stamp_ms(real_at(w, "resetsAt")), omp.core.text_or(w, "state", ""))) }
+    }
+    let plan = dig(a.body, "plan")
+    let state = omp.core.text_or(plan, "status", "")
+    let about = metadata_of([
+        ("endpoint", url), ("etag", a.headers.get("etag") ?? ""), ("workspaceId", omp.core.text_or(a.body, "workspaceId", "")),
+        ("subscriptionPlan", if state == "none" { "" } else { omp.core.text_or(plan, "name", "") }), ("planStatus", state.clone()),
+    ])
+    let wait = (at_least(plain_at(a.body, "pollAfter") ?? 0.0, 0.0) * 1000.0).to_i64()
+    about = with_fields(about, [("pollAfterMs", std.json.Value.from_i64(if wait > 0 { wait } else { 15_000 }))])
+    let notes: Vec<str> = if omp.core.flag_at(plan, "exempt") == .Some(true) { ["Usage on this account is not metered."] } else { [] }
+    let r = UsageReport { provider: STENCIL, fetched_at: now, limits, reset_credits: stencil_saved(dig(a.body, "resets")), notes, metadata: about }
+    Found { report: .Some(with_stencil_owner(r, p.login)) }
+}
+
+// Muse Code
+
+priv const MUSE: str = "muse-code"
+
+/// A Muse login holds two secrets as JSON: the account's token and the key for models. This is the former.
+priv fn muse_token(l: Login) -> str {
+    let both = std.json.Value.parse(l.access()) ?? .Null
+    if words_at(both, "apiKey").is_empty() { "" } else { words_at(both, "oauthAccessToken") }
+}
+
+priv fn muse_limit(window: UsageWindow, percent: f64, tier: str, account: str) -> UsageLimit {
+    limit_of(window.id, window.label, usage_scope(MUSE, [("accountId", account.clone()), ("tier", tier.clone()), ("windowId", window.id.clone())], true), .Some(window.clone()), percent_amount(percent))
+}
+
+priv fn muse_reset(v: std.json.Value) -> Option<i64> { if plain_at(v, "resets_at") is .Some(n) { stamp_ms(.Some(n)) } else { iso_at(v, "resets_at") } }
+
+priv fn muse_window(minutes: f64, resets_at: Option<i64>) -> UsageWindow {
+    if minutes <= 0.0 { return span("rolling", "Rolling Window", 0, resets_at) }
+    let n = std.f64.round(minutes).to_i64()
+    span("${n}m", if n % 60 == 0 { several((n / 60).to_f64(), "Hour") } else { several(n.to_f64(), "Minute") }, (minutes * 60_000.0).to_i64(), resets_at)
+}
+
+/// Meta leaves the numbers out while no window is open. The short one is unused then, and the week stands where it stood, or begins anew.
+priv fn muse_idle(before: Option<UsageReport>, tier: str, account: str, now: i64) -> Vec<UsageLimit> {
+    let shape = muse_window(300.0, .None)
+    let week: Option<UsageLimit> = .None
+    if before is .Some(r) {
+        for l in r.limits {
+            if l.id == "1w" { week = .Some(l.clone()) }
+            else if (l.id == "rolling" || l.id.ends_with("m")) && l.window is .Some(w) { shape = UsageWindow { resets_at: .None, ..w.clone() } }
+        }
+    }
+    let short = muse_limit(shape, 0.0, tier, account)
+    short.notes = ["Idle: no request has opened this window"]
+    let out: Vec<UsageLimit> = [short]
+    let .Some(old) = week else { return out }
+    let .Some(used) = old.used() else { return out }
+    let .Some(end) = resets_of(old) else { return out }
+    let is_new = end <= now
+    if is_new { end += ((now - end) / WEEK_MS + 1) * WEEK_MS }
+    let long = muse_limit(span("1w", "Weekly", WEEK_MS, .Some(end)), if is_new { 0.0 } else { used * 100.0 }, tier, account)
+    long.notes = [if is_new { "Reset since the last reported usage" } else { "Carried from the last reported usage; later usage not visible" }]
+    out.push(long)
+    out
+}
+
+priv fn muse_usage(p: Probe) -> Found needs { http.Client, std.sys.Clock } {
+    let empty = omp.core.Obj.done(omp.core.Obj.new())
+    let a = look("https://api.meta.ai/muse-code/key", [("Accept", "application/json"), bearer(muse_token(p.login)), ("x-api-version", "1.0.0")], .Json { value: empty })
+    if !is_good(a) { return denied(a) }
+    let is_active = omp.core.flag_at(a.body, "is_subs_active")
+    if is_active == .Some(false) { return Found { status: 403 } }
+    let email = std.text.ascii_lower_str(words_at(a.body, "user_email"))
+    if email.is_empty() { email = trimmed(p.login.text("email")) }
+    let account = first_full([words_at(a.body, "user_id"), trimmed(p.login.text("accountId")), email.clone()]) ?? ""
+    let tier = first_words(a.body, ["subs_tier_name", "subs_tier_id"]).trim()
+    let limits: Vec<UsageLimit> = []
+    let usage = dig(a.body, "subs_usage")
+    if usage.is_object() {
+        let w = dig(usage, "window")
+        if plain_at(w, "used_percent") is .Some(x) && x >= 0.0 { limits.push(muse_limit(muse_window(plain_at(w, "window_duration_mins") ?? 0.0, muse_reset(w)), x, tier, account)) }
+        let week = dig(usage, "weekly")
+        if plain_at(week, "used_percent") is .Some(x) && x >= 0.0 { limits.push(muse_limit(span("1w", "Weekly", WEEK_MS, muse_reset(week)), x, tier, account)) }
+    } else {
+        // A demand to pay leaves the numbers out as well.
+        let is_idle = is_active == .Some(true) && omp.core.flag_at(a.body, "require_payment") != .Some(true) && words_at(a.body, "require_payment_action_url").is_empty() && words_at(a.body, "action_url").is_empty()
+        if is_idle { limits = muse_idle(p.before, tier, account, now_ms().to_i64()) }
+    }
+    telling(report_now(MUSE, limits, metadata_of([("source", "api.meta.ai/muse-code/key"), ("email", email), ("accountId", account), ("tier", omp.core.text_or(a.body, "subs_tier_name", ""))])))
+}
+
+// LiteLLM
+
+/// `30s`, `7d`, `1mo`. Anything else is not shown.
+priv fn is_budget_length(s: str) -> bool {
+    let n: u64 = 0
+    let bytes = std.bytes.of_str(s)
+    while n < bytes.len() && bytes[n] >= 48 && bytes[n] <= 57 { n += 1 }
+    n > 0 && ["s", "m", "h", "d", "w", "mo"].to_vec().contains(s[n..s.len()].clone())
+}
+
+priv fn budget_limit(provider: str, who: str, title: str, v: std.json.Value) -> Option<UsageLimit> {
+    let .Some(spent) = plain_at(v, "spend") else { return .None }
+    let cap = plain_at(v, "max_budget")
+    let left: Option<f64> = match cap { .Some(c) => .Some(at_least(c - spent, 0.0)), .None => .None }
+    let is_shut = match cap { .Some(c) => c <= 0.0, .None => false }
+    let length = omp.core.text_or(v, "budget_duration", "")
+    if !is_budget_length(length) { length = "" }
+    // The gateway writes UTC without saying so.
+    let text = words_at(v, "budget_reset_at").replace(" ", "T")
+    let resets_at = iso_ms(text)
+    if resets_at is .None { resets_at = iso_ms("${text}Z") }
+    let window: Option<UsageWindow> = if length.is_empty() { .None } else { .Some(span(length, length, 0, resets_at)) }
+    .Some(limit_of("$provider:$who:budget", title, usage_scope(provider, [("windowId", length)], true), window, counted(.Some(spent), cap, left, if is_shut { .Some(1.0) } else { .None }, "usd")))
+}
+
+priv fn litellm_usage(p: Probe) -> Found needs { http.Client, std.sys.Clock } {
+    let key = p.login.key().trim()
+    let base = without_slashes(p.base_url)
+    if base.ends_with("/v1") { base = without_slashes(base[0..base.len() - 3]) }
+    if key.is_empty() || !base.starts_with("http://") && !base.starts_with("https://") { return Found {} }
+    let headers: Vec<(str, str)> = [bearer(key), ("Accept", "application/json")]
+    // Only the gateway's own keys have a record; a token of its users has none.
+    let has_record = key.starts_with("sk-")
+    let limits: Vec<UsageLimit> = []
+    let owner = ""
+    let refusals: u64 = 0
+    let account = ""
+    let email = ""
+    if has_record {
+        let a = look("$base/key/info", headers)
+        if a.status == 401 { refusals += 1 }
+        if is_good(a) {
+            if budget_limit(p.login.provider, "key", "Key budget", dig(a.body, "info")) is .Some(l) { limits.push(l) }
+            owner = omp.core.text_or(dig(a.body, "info"), "user_id", "")
+        }
+    }
+    let me = look("$base/v2/user/info", headers)
+    if me.status == 401 && (!has_record || refusals == 1) { return refused(me) }
+    if is_good(me) {
+        if budget_limit(p.login.provider, "user", "User budget", me.body) is .Some(l) { limits.push(l) }
+        account = omp.core.text_or(me.body, "user_id", "")
+        email = omp.core.text_or(me.body, "user_email", "")
+    }
+    telling(report_now(p.login.provider, limits, metadata_of([("endpoint", base), ("accountId", if account.is_empty() { owner } else { account }), ("email", email)])))
+}

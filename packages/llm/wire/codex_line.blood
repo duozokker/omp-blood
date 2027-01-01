@@ -1,0 +1,191 @@
+/// Codex over a websocket: one connection per session, on which a request names the last answer and sends only what is new.
+///
+/// What goes wrong with the connection is no failure of the request. It is sent again on a new connection a few times, then over
+/// HTTP, and the rest of the session stays with HTTP.
+namespace omp.llm.wire
+
+priv const LINE_TROUBLE: str = "Codex websocket transport error: "
+
+pub enum LineVerdict {
+    Answered,
+    /// This request goes over HTTP.
+    OverHttp,
+    /// The connection broke; a new one may do.
+    NewLine { t: omp.llm.Trouble },
+    /// The server does not know what the request built on. It now builds on nothing and can go again at once.
+    Unchained { t: omp.llm.Trouble },
+    Failed { t: omp.llm.Trouble },
+}
+
+/// The model, the environment and the caller may refuse the websocket, and so does a session in which it failed.
+pub fn codex_prefers_line(switches: CodexSwitches, req: omp.core.ModelRequest, call: CodexCall) -> bool needs { omp.llm.Learned } {
+    if omp.core.flag_at(req.model.raw, "preferWebsockets") == .Some(false) { return false }
+    if codex_kept_thread(call.session) is .Some(t) { if t.is_http_only { return false } }
+    switches.websocket ?? !(omp.llm.option(req, "preferWebsockets") is .Some(.Bool(false)))
+}
+
+priv fn codex_gives_up_line(call: CodexCall) needs { omp.llm.Learned, omp.llm.Lines } {
+    omp.llm.Lines.close(call.session)
+    let t = codex_kept_thread(call.session) ?? return
+    t.is_http_only = true
+    codex_keep_thread(call.session, t)
+}
+
+/// What the next request on the websocket can build on.
+priv fn codex_chain(call: CodexCall) -> Chain needs { omp.llm.Learned } {
+    let c = Chain.kept_at("codex line ${call.session}")
+    c.is_on = true
+    c
+}
+
+priv fn line_url(url: str) -> str { if url.starts_with("http") { "ws${url[4..]}" } else { url.clone() } }
+
+/// The body that the next request is compared with. The tier may change from turn to turn, except into and out of `ultrafast`,
+/// which other machines serve.
+priv fn chained_body(body: std.json.Value) -> std.json.Value {
+    let n = omp.llm.Node.of(body) ?? return body.clone()
+    if n.text("service_tier") != .Some("ultrafast") { n.drop("service_tier") }
+    n.done()
+}
+
+/// `added` holds the new items when the request builds on answer `id`. What HTTP says in headers stands in `client_metadata`.
+priv fn codex_frame(call: CodexCall, id: str, added: Vec<std.json.Value>, turn_state: str) -> str {
+    let body = omp.llm.Node.of(call.body) ?? return ""
+    let n = omp.llm.Node {}
+    n.set("type", .Str("response.create"))
+    for key in ["model", "stream", "service_tier"] { if body.get(key) is .Some(v) { n.set(key, v) } }
+    if !added.is_empty() { n.set("previous_response_id", .Str(id.clone())) }
+    for (k, v) in body.fields { n.set(k, v.clone()) }
+    if !added.is_empty() { n.set("input", omp.core.list(added.clone())) }
+    let told = omp.llm.Node.of(body.get("client_metadata") ?? .Null) ?? omp.llm.Node {}
+    if call.sender.is_lite { told.set("ws_request_header_x_openai_internal_codex_responses_lite", .Str("true")) }
+    if !turn_state.is_empty() { told.set("x-codex-turn-state", .Str(turn_state.clone())) }
+    n.set("client_metadata", told.done())
+    n.done().encode()
+}
+
+priv fn is_lost_answer(t: omp.llm.Trouble) -> bool {
+    omp.llm.is_one(t.failure.code, ["previous_response_not_found", "codex_previous_response_stale"]) || omp.llm.says(t.message, NAMES_PREVIOUS) && omp.llm.says(t.message, STALE)
+}
+
+priv struct LineHeard {
+    reading: ResponsesReading
+    /// What the connection met, and what the server said instead of an answer.
+    end: Option<omp.llm.LineError>
+    fault: Option<omp.llm.Trouble>
+    notes: Vec<std.json.Value>
+    /// The kind of the last event.
+    last: str
+}
+
+priv fn line_exchange(req: omp.core.ModelRequest, ask: omp.llm.LineAsk, frame: bool -> str, on: omp.core.StreamEvent -> bool) -> LineHeard needs { std.sys.Clock, omp.llm.Lines } {
+    let r = ResponsesReading.new(req)
+    let fault: Option<omp.llm.Trouble> = .None
+    let notes: Vec<std.json.Value> = []
+    let last = ""
+    let end: Result<(), omp.llm.LineError> = try omp.llm.Lines.ask(ask, frame, { v =>
+        r.is_open = true
+        last = kind_of(v)
+        if last == "error" || last == "response.failed" {
+            fault = .Some(codex_failure(v, omp.llm.now_ms()))
+            omp.llm.LineStep.Done
+        } else if last == "codex.response.metadata" || last == "response.metadata" {
+            notes.push(v.clone())
+            omp.llm.LineStep.More
+        } else {
+            match (try r.take(v, on)) {
+                .Ok(is_over) => if is_over { omp.llm.LineStep.Done } else if r.draft.is_stopped { omp.llm.LineStep.Drop } else { omp.llm.LineStep.More },
+                .Err(t) => {
+                    fault = .Some(t.clone())
+                    omp.llm.LineStep.Drop
+                },
+            }
+        }
+    })
+    LineHeard { reading: r, end: end.err(), fault, notes, last }
+}
+
+/// One request and its answer. `breaks` counts the connections that broke under this request before.
+pub fn codex_by_line(switches: CodexSwitches, req: omp.core.ModelRequest, call: CodexCall, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool, breaks: u64) -> LineVerdict
+    needs { std.sys.Clock, omp.llm.Learned, omp.llm.Lines }
+{
+    let thread = codex_kept_thread(call.session) ?? CodexThread { thread: "", window: "" }
+    let turn_state = ""
+    for (lane, state) in thread.turn_states { if lane == call.lane { turn_state = state.clone() } }
+    let headers = codex_headers(req, call.sender, thread, call.lane, call.told, call.tier, true)
+    let chain = codex_chain(call)
+    let whole = chained_body(call.body)
+    let added = chain.added(whole)
+    let ask = omp.llm.LineAsk {
+        key: call.session.clone(), route: "${omp.llm.hash36(call.sender.token)} ${first_of(call.sender.affinity, call.sender.session)} ${call.url}", url: line_url(call.url), headers, limits: switches.line.clone()
+        hint: "${wire_id(req.model)} ${call.tier}", builds: !added.is_empty()
+    }
+    let heard = line_exchange(req, ask, { is_kept => codex_frame(call, chain.id, if is_kept { added.clone() } else { [] }, turn_state) }, on)
+    r = heard.reading.clone()
+    for v in heard.notes { codex_note_event(call, v) }
+    if heard.end is .Some(e) { return broken_verdict(switches, call, e.clone(), mut r, on, breaks) }
+    if heard.fault is .Some(t) { return refused_verdict(switches, call, t, mut r, on, breaks) }
+    if !r.draft.is_stopped {
+        let id = match r.draft.message.extra("responseId") { .Some(.Str(id)) => id.clone(), _ => "" }
+        // An answer that was cut short cannot be built on.
+        chain.extend(whole, if heard.last == "response.incomplete" { "" } else { id }, r.native, omp.llm.quirk(req.model, "supportsImageDetailOriginal"))
+    }
+    .Answered
+}
+
+priv fn line_trouble(fault: str) -> omp.llm.Trouble {
+    let t = omp.llm.cut_off("$LINE_TROUBLE$fault")
+    t.failure.kind = .Network
+    t
+}
+
+priv fn broken_verdict(switches: CodexSwitches, call: CodexCall, e: omp.llm.LineError, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool, breaks: u64) -> LineVerdict
+    needs { std.sys.Clock, omp.llm.Learned, omp.llm.Lines }
+{
+    match e {
+        // The connection is fine and belongs to the other request.
+        .Busy => .OverHttp,
+        .Cancelled => .Failed { t: omp.llm.aborted() },
+        .Refused { .. } => {
+            codex_gives_up_line(call)
+            .OverHttp
+        },
+        .Broken { fault } => new_line(switches, call, line_trouble(fault), mut r, on, breaks),
+    }
+}
+
+/// A new connection, HTTP when there were enough of them, or the end when part of the answer was shown already.
+priv fn new_line(switches: CodexSwitches, call: CodexCall, t: omp.llm.Trouble, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool, breaks: u64) -> LineVerdict
+    needs { std.sys.Clock, omp.llm.Learned, omp.llm.Lines }
+{
+    codex_unsettle(call, t)
+    if r.draft.is_shown {
+        codex_gives_up_line(call)
+        r.close_items(on)
+        return .Failed { t: t.clone() }
+    }
+    if breaks < switches.line_retries { return .NewLine { t: t.clone() } }
+    codex_gives_up_line(call)
+    .OverHttp
+}
+
+priv fn refused_verdict(switches: CodexSwitches, call: CodexCall, t: omp.llm.Trouble, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool, breaks: u64) -> LineVerdict
+    needs { std.sys.Clock, omp.llm.Learned, omp.llm.Lines }
+{
+    if t.failure.code == "websocket_connection_limit_reached" {
+        omp.llm.Lines.close(call.session)
+        return new_line(switches, call, t, mut r, on, breaks)
+    }
+    // The server still works on the turn before; without its state this one is a turn of its own.
+    let is_taken = t.failure.code == "unsupported_native_inflight_message"
+    if !r.draft.is_shown && (is_taken || is_lost_answer(t)) {
+        codex_unsettle(call, t)
+        if is_taken && codex_kept_thread(call.session) is .Some(thread) {
+            thread.turn_states = thread.turn_states.filter({ x => x.0 != call.lane })
+            codex_keep_thread(call.session, thread)
+        }
+        return .Unchained { t: t.clone() }
+    }
+    r.close_items(on)
+    .Failed { t: t.clone() }
+}
