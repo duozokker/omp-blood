@@ -313,7 +313,7 @@ Copy verbatim. Sizes in bytes.
 ### read: files behind internal URLs
 
 - [x] FILE-145 (P1) A whole-file `:raw` read of an internal-URL file above 50 KiB is refused with `Unbounded raw read blocked for <url> (<size>). Reading the whole file verbatim can exhaust memory. Use <url>:raw:1-3000 …`. packages/coding-agent/src/tools/read.ts:977, packages/coding-agent/src/tools/read.ts:3189
-- [ ] FILE-146 (P2) Large read-only files behind a URL add `[Backing file: <path>]`; skill files start with `[Skill file: <path>]`. packages/coding-agent/src/tools/read.ts:4009, packages/coding-agent/src/tools/read.ts:2870
+- [x] FILE-146 (P2) Large read-only files behind a URL add `[Backing file: <path>]`; skill files start with `[Skill file: <path>]`. packages/coding-agent/src/tools/read.ts:4009, packages/coding-agent/src/tools/read.ts:2870
 - [x] FILE-147 (P2) `Cannot combine query extraction with line selectors` when a URL has both a query and lines; `The ':img' selector requires a file-backed path.` for a URL without a file. packages/coding-agent/src/tools/read.ts:4165, packages/coding-agent/src/tools/read.ts:4120
 
 ### conflicts: detection
@@ -810,7 +810,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-514 (P1) Skill texts are returned whole, never cut by the read limits. packages/coding-agent/src/internal-urls/skill-protocol.ts:315
 - [x] FILE-515 (P1) Unknown skill: "Unknown skill: X" and "Available: a, b" (or "none"). packages/coding-agent/src/internal-urls/skill-protocol.ts:93
 - [x] FILE-516 (P2) No name: "skill:// URL requires a skill name: skill://<name>". packages/coding-agent/src/internal-urls/skill-protocol.ts:74
-- [ ] FILE-517 (P2) A namespaced skill `<ns>/<name>` is matched before a skill called `<ns>` with a path. packages/coding-agent/src/internal-urls/skill-protocol.ts:85
+- [x] FILE-517 (P2) A namespaced skill `<ns>/<name>` is matched before a skill called `<ns>` with a path. packages/coding-agent/src/internal-urls/skill-protocol.ts:85
 - [ ] FILE-518 (P2) A missing file answers "File not found: <path>"; a path out of the folder "Path traversal is not allowed"; a link out "skill:// path resolves outside the plugin root: …" (or "skill root"). packages/coding-agent/src/internal-urls/skill-protocol.ts:279, packages/coding-agent/src/internal-urls/skill-protocol.ts:120, packages/coding-agent/src/internal-urls/skill-protocol.ts:133
 - [ ] FILE-519 (P2) A skill added, moved or replaced on disk during the session is found by looking again before the error is given. packages/coding-agent/src/internal-urls/skill-protocol.ts:228, packages/coding-agent/src/internal-urls/skill-protocol.ts:265
 - [ ] FILE-520 (P2) In Markdown files of a plugin skill the plugin-root placeholder is replaced by the real folder. packages/coding-agent/src/internal-urls/skill-protocol.ts:293
@@ -868,7 +868,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-557 (P2) List errors: "Unsupported pr:// list parameter 'X'. Supported: …" (paging words add that lists do not paginate), "Invalid pr:// list state 'X'. Expected one of: …", "Invalid pr:// list limit 'X'. Expected a positive integer (max 100)." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:95, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:105, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:115
 - [x] FILE-558 (P2) A cut list ends with "More than N matches; list truncated." and how to narrow; no match prints "_No matches._". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:382
 - [x] FILE-559 (P2) `merged` is a valid state only for pull requests. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:100
-- [ ] FILE-560 (P2) `pr://<N>/diff` lists changed files, `/diff/<i>` one file (from 1), `/diff/all` everything; an index outside answers "… is out of range; PR has N files. Use …/diff to list available indices."; `?at=<generation>` pins a cached snapshot, an expired one is an error that says to run /review again. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:244, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:439, packages/coding-agent/src/internal-urls/forge-diff.ts:99
+- [x] FILE-560 (P2) `pr://<N>/diff` lists changed files, `/diff/<i>` one file (from 1), `/diff/all` everything; an index outside answers "… is out of range; PR has N files. Use …/diff to list available indices."; `?at=<generation>` pins a cached snapshot, an expired one is an error that says to run /review again. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:244, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:439, packages/coding-agent/src/internal-urls/forge-diff.ts:99
 - [ ] FILE-561 (P2) Items come from a cache with a note on their age; if the refresh fails the text starts with "> WARNING: Live GitHub refresh failed; this pr content is cached and may be stale." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:424
 - [x] FILE-562 (P2) Failures are prefixed "issue:// resolution failed: …", "pr:// listing failed: …", "pr:// diff resolution failed: …"; without a default repository the text says to use `<owner>/<repo>`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:533, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:555, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:287
 - [x] FILE-563 (P2) `mr://` does the same for GitLab, also with `?reviewer=`, `?source_branch=` on lists and `?comments=0&unresolved=1` on one item. packages/coding-agent/src/prompts/internal-urls/mr-reference.md:1
@@ -929,7 +929,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-603 (P2) `calls`, `grep` and `stats` filter tool calls and texts by tool, regex, error, time and project; `subagents: true` adds subagent transcripts; flags other than i, m, s: 'archive flags may hold only i, m, and s; got "X"'. packages/coding-agent/src/archive/prelude-definition.ts:147, packages/coding-agent/src/archive/activity.ts:123
 - [x] FILE-604 (P2) `calls` shortens a result over 1,000 characters to its first and last 500 and an argument over 4,000 to its first and last 2,000; filters see the whole text. packages/coding-agent/src/prompts/tools/archive.md:30
 - [x] FILE-605 (P2) `transcript` renders one session within a budget of 500 to 1,000,000 characters (default 4,000), by detail level and turns. packages/coding-agent/src/archive/transcript.ts:16, packages/coding-agent/src/archive/prelude-definition.ts:86
-- [ ] FILE-606 (P2) A model that may not see archived reasoning gets no thinking records, and `reasoning` is null. packages/coding-agent/src/prompts/tools/archive.md:21
+- [x] FILE-606 (P2) A model that may not see archived reasoning gets no thinking records, and `reasoning` is null. packages/coding-agent/src/prompts/tools/archive.md:21
 
 ### Images as addresses instead of inline data
 
@@ -988,13 +988,13 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-647 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
 - [x] FILE-648 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
 - [x] FILE-649 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
-- [ ] FILE-650 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
+- [x] FILE-650 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
 
 ### approval: restricted folders
 
 - [x] FILE-651 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
 - [x] FILE-652 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
-- [ ] FILE-653 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
+- [x] FILE-653 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
 - [x] FILE-654 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
 
 ### approval: remembered answers
@@ -1011,10 +1011,10 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-661 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
 - [ ] FILE-662 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143
 - [x] FILE-663 (P2) Grant labels: `Approve Directory: <path>`, `Always Approve Directory: <path>`, `Approve File`, `Always Approve File`, or `Approve`/`Always Approve` when the target is no file. packages/coding-agent/src/tools/approval.ts:894
-- [ ] FILE-664 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
-- [ ] FILE-665 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
-- [ ] FILE-666 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
-- [ ] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
+- [x] FILE-664 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
+- [x] FILE-665 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
+- [x] FILE-666 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
+- [x] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
 - [ ] FILE-668 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
 - [x] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
 
