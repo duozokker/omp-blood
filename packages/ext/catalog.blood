@@ -1,0 +1,258 @@
+/// Catalogs of marketplaces: a `marketplace.json` in a folder, in a git repository or at an address.
+namespace omp.ext
+
+priv const CATALOG_FILES: [str; 2] = [".omp-plugin/marketplace.json", ".claude-plugin/marketplace.json"]
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+@derive(Copy, Eq)
+priv enum SourceKind { Github, Git, Url, Folder }
+
+priv fn SourceKind.name(k: SourceKind) -> str { match k { .Github => "github", .Git => "git", .Url => "url", .Folder => "local" } }
+
+priv fn is_shorthand(s: str) -> bool {
+    let parts = s.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return false }
+    for i in 0..parts[0].len() { if !is_letter_or_digit(parts[0].byte(i)) && parts[0].byte(i) != '-' { return false } }
+    for i in 0..parts[1].len() { let b = parts[1].byte(i); if !is_letter_or_digit(b) && b != '-' && b != '.' && b != '_' { return false } }
+    true
+}
+
+priv fn kind_of(source: str) -> SourceKind fails { PluginFault } {
+    if source.starts_with("https://") || source.starts_with("http://") {
+        let is_file = match (try std.url.parse(source)) { .Ok(u) => u.path.ends_with(".json"), .Err(_) => false }
+        return if is_file { .Url } else { .Git }
+    }
+    if source.starts_with("git@") || source.starts_with("ssh://") { return .Git }
+    if is_shorthand(source) { return .Github }
+    if source.starts_with("./") || source.starts_with("~/") || source.starts_with("/") { return .Folder }
+    fail PluginFault { message: "Unrecognized source format. Did you mean './$source' (local) or 'owner/repo' (GitHub)?" }
+}
+
+// ── Reading one ──────────────────────────────────────────────────────────────
+
+priv fn need(is_good: bool, field: str, path: str) fails { PluginFault } { if !is_good { fail PluginFault { message: "Missing or invalid field \"$field\" in catalog: $path" } } }
+
+/// The catalog in a text. Plugins that are described wrongly are left out, the rest stays as it is.
+priv fn parse_catalog(text: str, path: str) -> std.json.Value fails { PluginFault } {
+    let v = match (try std.json.Value.parse(text)) { .Ok(x) => x, .Err(e) => fail PluginFault { message: "Failed to parse marketplace catalog at $path: JSON Parse error: ${std.text.show(e)}" } }
+    if !(v is .Object { .. }) { fail PluginFault { message: "Marketplace catalog at $path must be a JSON object" } }
+    need(is_market_name(omp.core.text_or(v, "name", "")), "name", path)?
+    let owner = omp.core.at(v, "owner") ?? .Null
+    need(owner is .Object { .. }, "owner", path)?
+    need(omp.core.text_at(owner, "name") is .Some(_), "owner.name", path)?
+    need(omp.core.at(v, "plugins") is .Some(.List { .. }), "plugins", path)?
+    let has_root = !plugin_root(v).is_empty()
+    let names: Vec<str> = []
+    let plugins: Vec<std.json.Value> = []
+    for x in omp.core.items_at(v, "plugins") {
+        let name = omp.core.text_or(x, "name", "")
+        let key = std.text.ascii_lower_str(name)
+        if !is_market_name(name) || !is_good_source(omp.core.at(x, "source") ?? .Null, has_root) || names.contains(key) { continue }
+        names.push(key)
+        plugins.push(x.clone())
+    }
+    with_field(v, "plugins", omp.core.list(move plugins))
+}
+
+/// `metadata.pluginRoot`: the folder for plugins that are named without `./`.
+priv fn plugin_root(catalog: std.json.Value) -> str { omp.core.text_or(object_at(catalog, "metadata"), "pluginRoot", "") }
+
+priv fn is_bare(source: str) -> bool { !source.is_empty() && source != "." && source != ".." && !source.contains("/") && !source.contains("\\") }
+
+priv fn is_good_source(source: std.json.Value, has_root: bool) -> bool {
+    if source is .Str(s) { return s.starts_with("./") || (has_root && is_bare(s)) }
+    let needed: Vec<str> = match omp.core.text_or(source, "source", "") { "github" => ["repo"], "url" => ["url"], "git-subdir" => ["url", "path"], "npm" => ["package"], _ => return false }
+    for key in needed { if omp.core.text_or(source, key, "").is_empty() { return false } }
+    true
+}
+
+/// The catalog in a folder. `is_short` names it in errors without the folder.
+priv fn catalog_in(dir: str, is_short: bool) -> std.json.Value needs { std.sys.Fs } fails { PluginFault } {
+    let tried: Vec<str> = []
+    for name in CATALOG_FILES {
+        let path = std.path.join(dir, name)
+        let shown = if is_short { name.clone() } else { path.clone() }
+        if omp.prompt.read_file(path) is .Some(text) { return parse_catalog(text, shown)? }
+        tried.push("\"$shown\"")
+    }
+    fail PluginFault { message: "Marketplace catalog not found at ${std.text.join(tried, " or ")}. Ensure the directory exists and contains one of: ${std.text.join(CATALOG_FILES.to_vec(), ", ")}." }
+}
+
+/// The plugins in the kept catalog of a marketplace.
+priv fn read_catalog(x: Marketplace) -> std.json.Value needs { std.sys.Fs } fails { PluginFault } {
+    let text = omp.prompt.read_file(x.catalog) ?? fail PluginFault { message: "Marketplace catalog not found at ${x.catalog}. Try: /marketplace update ${x.name}" }
+    parse_catalog(text, x.catalog)?
+}
+
+/// A plugin that a marketplace offers.
+pub struct Offer { pub name: str, pub version: str, pub description: str, pub marketplace: str }
+
+/// What one marketplace offers, or all of them.
+pub fn offers(marketplace: Option<str> = .None) -> Vec<Offer> needs { std.sys.Fs, std.sys.Env } fails { PluginFault } {
+    let out: Vec<Offer> = []
+    let shops = marketplaces()
+    if marketplace is .Some(name) { shops = [marketplace_named(name)?] }
+    for x in shops {
+        for p in omp.core.items_at(read_catalog(x)?, "plugins") {
+            out.push(Offer { name: omp.core.text_or(p, "name", ""), version: omp.core.text_or(p, "version", ""), description: omp.core.text_or(p, "description", ""), marketplace: x.name.clone() })
+        }
+    }
+    out
+}
+
+// ── Cloning ──────────────────────────────────────────────────────────────────
+
+priv fn is_commit(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false } }
+    true
+}
+
+/// Clones a repository into the empty folder `dir`, which is gone after a failure. With `sha` exactly this commit is checked out
+/// or nothing: the other side chooses the names of its branches, so a name that only looks like the commit must not do.
+priv fn clone_repo(url: str, dir: str, ref_name: Option<str> = .None, sha: Option<str> = .None) needs { std.sys.Fs, std.sys.Process } fails { PluginFault } {
+    let done = try clone_into(url, dir, ref_name, sha)
+    if done is .Err(_) { let _ = try clear(dir) }
+    done?
+}
+
+priv fn clone_into(url: str, dir: str, ref_name: Option<str>, sha: Option<str>) needs { std.sys.Process } fails { PluginFault } {
+    if sha is .Some(s) { if !is_commit(s) { fail PluginFault { message: "git clone: pinned SHA \"$s\" for $url must be a full 40- or 64-character commit SHA" } } }
+    let words: Vec<str> = ["clone"]
+    if sha is .None { words.append_cloned(["--depth", "1"]) }
+    if ref_name is .Some(r) { words.append_cloned(["--branch", r.clone()]) }
+    if sha is .None || ref_name is .Some(_) { words.push("--single-branch") }
+    // A catalog chooses the address: after `--` it cannot be an option.
+    words.append_cloned(["--", url.clone(), dir.clone()])
+    match (try omp.git.git_ok(dir, words, omp.git.How { seconds: omp.git.NETWORK_SECONDS })) { .Ok(_) => {}, .Err(t) => fail PluginFault { message: t.message() } }
+    let s = sha ?? return
+    match (try check_out(dir, s)) { .Ok(_) => {}, .Err(t) => fail PluginFault { message: "git clone: failed to checkout SHA $s in cloned repository $url: ${t.message()}" } }
+}
+
+priv fn check_out(dir: str, sha: str) needs { std.sys.Process } fails { omp.git.Trouble } {
+    let _ = omp.git.git_ok(dir, ["checkout", "--detach", "$sha^{commit}"])?
+    let head = omp.git.git_ok(dir, ["rev-parse", "--verify", "HEAD"])?.text().trim().clone()
+    if std.text.ascii_lower_str(head) != std.text.ascii_lower_str(sha) { fail omp.git.Trouble { kind: .Command, err: "git checkout: HEAD is $head, not the pinned commit" } }
+}
+
+// ── Fetching ─────────────────────────────────────────────────────────────────
+
+/// A catalog and, for a repository, the clone it is in.
+priv struct Fetched { catalog: std.json.Value, clone: Option<str> }
+
+priv fn Market.fetch(m: Market, source: str) -> Fetched needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } fails { PluginFault } {
+    match kind_of(source)? {
+        .Folder => Fetched { catalog: catalog_in(m.folder(source), false)?, clone: .None },
+        .Url => {
+            let asked = http.ClientRequest.get(source).with_timeout(http.ClientTimeout { total_ms: 60_000 })
+            let answer = match (try http.Client.execute(asked)) { .Ok(a) => a, .Err(e) => fail PluginFault { message: "Failed to fetch marketplace catalog from $source: ${std.text.show(e)}" } }
+            if !answer.is_ok() { fail PluginFault { message: "Failed to fetch marketplace catalog from $source: HTTP ${answer.status} ${http.reason(answer.status)}" } }
+            Fetched { catalog: parse_catalog(answer.text() ?? "", source)?, clone: .None }
+        },
+        kind => {
+            let url = if kind == .Github { "https://github.com/$source.git" } else { source.clone() }
+            let dir = m.new_clone_dir()?
+            match (try {
+                clone_repo(url, dir)?
+                catalog_in(dir, true)?
+            }) {
+                .Ok(catalog) => Fetched { catalog, clone: .Some(dir) },
+                .Err(e) => {
+                    clear(dir)?
+                    fail PluginFault { message: "Cloned repository $url: ${e.message} (source: $source)" }
+                },
+            }
+        },
+    }
+}
+
+/// The whole path of a folder as typed.
+priv fn Market.folder(m: Market, source: str) -> str needs { std.sys.Env } {
+    let path = with_home(source)
+    std.path.normalize(if path.starts_with("/") { path } else { std.path.join(m.cwd, path) })
+}
+
+priv fn Market.new_clone_dir(m: Market) -> str needs { std.sys.Fs, std.sys.Clock } fails { PluginFault } {
+    let base = std.path.join(catalogs_dir(m), ".tmp-clone-${std.sys.Clock.wall().ns / 1_000_000}-")
+    let (pid, seed) = std.sys.Fs.temp_seed(base)
+    let path = "$base$pid-${std.text.fmt_hex_u64(seed, 16)}"
+    match (try { std.sys.Fs.make_dir_all(path)? }) { .Ok(_) => path, .Err(e) => fail io_fault(e) }
+}
+
+/// Keeps a fetched catalog, for a repository with everything in it.
+priv fn Market.keep(m: Market, f: Fetched, path: str) needs { std.sys.Fs } fails { PluginFault } {
+    if f.clone is .Some(dir) {
+        let to = std.path.join(catalogs_dir(m), omp.core.text_or(f.catalog, "name", ""))
+        clear(to)?
+        match (try std.sys.Fs.rename(dir, to)) { .Ok(_) => {}, .Err(e) => fail io_fault(e) }
+    }
+    write_json(path, f.catalog, false, "\n")?
+}
+
+// ── Commands ─────────────────────────────────────────────────────────────────
+
+/// Adds a marketplace: `owner/repo`, a git address, the address of a `.json` file or a folder.
+pub fn Market.add(m: Market, source: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } fails { PluginFault } {
+    let f = m.fetch(source)?
+    let name = omp.core.text_or(f.catalog, "name", "")
+    for x in marketplaces() {
+        if std.text.ascii_lower_str(x.name) != std.text.ascii_lower_str(name) { continue }
+        if f.clone is .Some(dir) { clear(dir)? }
+        if x.name == name { fail PluginFault { message: "Marketplace \"$name\" already exists" } }
+        fail PluginFault { message: "Marketplace \"$name\" conflicts with existing marketplace \"${x.name}\" on case-insensitive filesystems" }
+    }
+    let kind = kind_of(source)?
+    let path = std.path.join(catalogs_dir(m), "$name/marketplace.json")
+    m.keep(f, path)?
+    let now = now_text()
+    let o = omp.core.Obj.new()
+    o.text("name", name)
+    o.text("sourceType", kind.name())
+    o.text("sourceUri", if kind == .Folder { m.folder(source) } else { source.clone() })
+    o.text("catalogPath", path)
+    o.text("addedAt", now)
+    o.text("updatedAt", now)
+    let rows = marketplace_rows()
+    rows.push(omp.core.Obj.done(move o))
+    save_marketplaces(move rows)?
+}
+
+/// Forgets a marketplace. What was installed from it stays.
+pub fn Market.remove(m: Market, name: str) needs { std.sys.Fs, std.sys.Env } fails { PluginFault } {
+    let _ = marketplace_named(name)?
+    save_marketplaces(marketplace_rows().filter({ v => omp.core.text_or(v, "name", "") != name }))?
+    // The file may have been edited by hand: only a real name is a folder of ours.
+    if is_market_name(name) { clear(std.path.join(catalogs_dir(m), name))? }
+}
+
+/// Fetches the catalog of a marketplace again.
+pub fn Market.update(m: Market, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } fails { PluginFault } {
+    let x = marketplace_named(name)?
+    let f = m.fetch(x.source)?
+    let now_called = omp.core.text_or(f.catalog, "name", "")
+    if now_called != name {
+        if f.clone is .Some(dir) { clear(dir)? }
+        fail PluginFault { message: "Marketplace catalog name changed from \"$name\" to \"$now_called\". Remove and re-add the marketplace to update." }
+    }
+    m.keep(f, x.catalog)?
+    let rows = marketplace_rows()
+    for i in 0..rows.len() {
+        if omp.core.text_or(rows[i], "name", "") == name { rows[i] = with_field(with_field(rows[i], "catalogPath", .Str(x.catalog.clone())), "updatedAt", .Str(now_text())) }
+    }
+    save_marketplaces(move rows)?
+}
+
+/// Fetches every catalog older than a day again, quietly: without a network the old one does. Clones that were never finished go.
+priv fn refresh_catalogs(m: Market) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } {
+    let now = std.sys.Clock.wall().ns
+    for name in omp.prompt.names_in(catalogs_dir(m)) {
+        if !name.starts_with(".tmp-clone-") { continue }
+        let begun = (try std.text.parse_i64(before(name[11..name.len()].clone(), "-"))).ok() ?? continue
+        if begun * 1_000_000 + 1_800_000_000_000 <= now { let _ = try clear(std.path.join(catalogs_dir(m), name)) }
+    }
+    for x in marketplaces() {
+        // As upstream: a time nobody can read never counts as old.
+        let at = (try std.time.parse_rfc3339(x.updated)).ok() ?? continue
+        if now - at.ns >= DAY_NS { let _ = try m.update(x.name) }
+    }
+}

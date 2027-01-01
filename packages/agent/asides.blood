@@ -1,0 +1,138 @@
+/// Requests beside the conversation that read it from the provider's cache: the same prompt and tools, one more question at the end.
+///
+///     let next = predict_next(options)                          // after a run, while the composer is empty
+///     let name = name_session(request, sofar, options, "")      // beside a run, once the answer shows text or a call
+///
+/// Both stop through the `omp.core.Front` they are given: a chat gives them one of their own, which stops when the person types
+/// or when the session closes.
+namespace omp.agent
+
+const PREDICT: str = "composer-prediction"
+const NO_GUESS: str = "NO_PREDICTION"
+const MAX_GUESS: u64 = 500
+const MAX_GUESSES: u64 = 4
+const GUESS_TOKENS: u64 = 4_096
+const NAMING_MS: i64 = 15_000
+
+/// What the person may send next, the likeliest first; one guess, or up to four with `composer.predictionAlternatives`.
+/// Empty when it is switched off or the model has none. It costs a request over the whole conversation.
+pub fn predict_next(o: Options) -> Vec<str>
+    needs { omp.core.Llm, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Purse, std.sys.Clock, std.tasks.Tasks }
+{
+    if !omp.core.setting_flag("composer.predictions", true) || o.context.depth > 0 || side_cache(o.model) == "never" || over_budget() is .Some(_) { return [] }
+    let several = omp.core.setting_flag("composer.predictionAlternatives", false)
+    let facts: Vec<(str, std.json.Value)> = [("skip", .Str(NO_GUESS.clone()))]
+    if several { facts.push(("choices", number(MAX_GUESSES))) }
+    let l = opened(o)
+    let req = side_request(l, .None, worded("system/composer-prediction-user", facts))
+    let cheap = takes_effort_per_message(o.model)
+    let all = efforts_offered(o.model)
+    if cheap && !o.no_reasoning && !all.is_empty() { req.effort = .Some(all[0]) }
+    // Where the model thinks as hard as ever, thinking alone could eat the limit.
+    if keeps_limit(o) && (!o.model.reasoning || o.no_reasoning || cheap) { req.max_tokens = .Some(GUESS_TOKENS) }
+    let m = ask_beside(req, omp.core.setting_uint("composer.predictionTimeoutMs", 15_000).to_i64())
+    let found: Vec<str> = if m.stop == .Error || m.stop == .Aborted { [] } else if several { guesses(m.text()) } else { match guess(m.text()) { .Some(g) => [g.clone()], .None => [] } }
+    if omp.core.Front.stopped() { found = [] }
+    let more: Vec<(str, std.json.Value)> = [("conversationReadAt", std.json.Value.from_i64(m.timestamp))]
+    let kept = reply_record(.None, m)
+    if m.stop == .Stop { kept.push(("offered", .Bool(!found.is_empty()))) }
+    more.push(("completion", json_of(kept)))
+    book_call(m, PREDICT, more)
+    found
+}
+
+/// A name for a session that has none, asked while its first answer still runs. `request` is what the person typed, `sofar` the
+/// answer as it stands, `system` a prompt of the person's own (`TITLE_SYSTEM.md`). The model of the session is asked first, then
+/// those of `session_title`. The caller stores the name unless there is one by then.
+pub fn name_session(request: str, sofar: omp.core.Message, o: Options, system: str) -> Option<str>
+    needs { omp.core.Llm, omp.core.Side, omp.core.Tools, omp.core.Front, omp.core.Session, omp.core.Settings, Purse, std.sys.Clock, std.tasks.Tasks }
+{
+    if says_little(request) || over_budget() is .Some(_) { return .None }
+    let forks = system.trim().is_empty() && omp.core.setting_text("title.generator", "fork") == "fork"
+    let name: Option<str> = .None
+    if forks && side_cache(o.model) == "always" {
+        let m = ask_beside(side_request(opened(o), .Some(sofar.clone()), worded("system/title-fork", [("card", .Bool(cards_on())), ("nerdFonts", .Bool(false))])), NAMING_MS)
+        book_call(m, "title-fork", [("completion", json_of(reply_record(.None, m)))])
+        if omp.core.Front.stopped() { return .None }
+        if m.stop != .Error && m.stop != .Aborted { name = carded_name(m.text(), cards_on(), request) }
+    }
+    // Pictures say nothing to a model that reads only the request.
+    if name is .None && !points_at_pictures(request) { name = session_title(request, system, o.model.key()) }
+    let title = name?
+    .Some(if forks { with_card(title, o.model.key()) } else { title })
+}
+
+/// A plain name gets a card from the model that names sessions, for `/rename` too. Without one it stays plain.
+pub fn with_card(title: str, current: str) -> str needs { omp.core.Side, omp.core.Settings, omp.core.Front, omp.core.Session, Purse, std.sys.Clock } {
+    let (card, _) = split_card(title)
+    if !cards_on() || !card.is_empty() { return title.clone() }
+    let reply = session_title(title, worded("system/title-card", [("nerdFonts", .Bool(false))]), current) ?? return title.clone()
+    match card_in(reply) { .Some(c) => carded(c, title), .None => title.clone() }
+}
+
+/// When a question at the end of the conversation is served from the cache: `always`, `turn-end` or `never`.
+priv fn side_cache(m: omp.core.Model) -> str { omp.core.text_or(m.raw, "sideTurnCache", "always") }
+
+/// Whether a limit on the answer reaches the provider and leaves the rest of the request as it is.
+priv fn keeps_limit(o: Options) -> bool {
+    let thinking = omp.core.at(o.model.raw, "thinking") ?? .Null
+    let mode = omp.core.text_or(thinking, "mode", "")
+    omp.core.flag_at(o.model.raw, "omitMaxOutputTokens") != .Some(true) && (o.no_reasoning || (mode != "budget" && mode != "anthropic-budget-effort"))
+}
+
+priv fn side_request(move l: Loop, sofar: Option<omp.core.Message>, question: str) -> omp.core.ModelRequest needs { omp.core.Settings, std.sys.Clock } {
+    if sofar is .Some(m) {
+        let blocks: Vec<omp.core.Block> = []
+        // A model that refuses to read quoted thoughts takes back only signed ones.
+        for b in m.content { if b is .Thinking { signature, .. } && (m.api != "anthropic-messages" || !(signature ?? "").trim().is_empty()) { blocks.push(b.clone()) } }
+        if !m.text().is_empty() { blocks.push(omp.core.Block.text(m.text())) }
+        if !blocks.is_empty() { l.rows.push(omp.core.Message { content: blocks, stop: .Stop, error: .None, ..m.clone() }) }
+    }
+    let req = request_of(l)
+    let note = "${worded("system/side-channel-no-tools", [])}\n"
+    for (role, text) in [(omp.core.Role.Developer, note), (omp.core.Role.User, question.clone())] {
+        req.messages.push(omp.core.Message { role, content: [omp.core.Block.text(text)], timestamp: now_ms(), carry: [("attribution", .Str("agent"))] })
+    }
+    req.force_tool = .None
+    req
+}
+
+/// Tool calls in the answer are thrown away by whoever reads only its text.
+priv fn ask_beside(req: omp.core.ModelRequest, wait_ms: i64) -> omp.core.Message needs { omp.core.Llm, omp.core.Front, std.sys.Clock, std.tasks.Tasks } {
+    let blank = omp.core.Message { role: .Assistant, api: req.model.api.clone(), provider: req.model.provider.clone(), model: req.model.id.clone() }
+    until_stopped({ => omp.core.Llm.stream(req) { _ => !omp.core.Front.stopped() } }, .Some(now_ms() + wait_ms), { => cut_short(blank) }).message.clone()
+}
+
+/// One line as a person would type it, or nothing.
+priv fn guess(reply: str) -> Option<str> {
+    let text = squeezed(swapped(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", swapped(r"\x1b\[[0-9;?]*[ -/]*[@-~]", reply, 0), 0))
+    if parted("^(?:\"([^\"]*)\"|“([^“”]*)”|`([^`]*)`)$$", text) is .Some(p) { text = "${p[0]}${p[1]}${p[2]}".trim().clone() }
+    if text.is_empty() || text.contains(NO_GUESS) || omp.util.utf16_len(text) > MAX_GUESS { return .None }
+    // A stand-in for a secret is nothing to type.
+    if hits(r"\$\$(?:[A-Z0-9]+_)?[A-Z0-9]{4,}(?::[ULCM])?\$\$", text) { return .None }
+    .Some(text)
+}
+
+/// One guess per line. Repeats, and a line that only introduces the others, are dropped.
+priv fn guesses(reply: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for raw in reply.replace("\r\n", "\n").split("\n") {
+        let line = swapped(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+", raw, 0)
+        if !line.trim().is_empty() { lines.push(line) }
+    }
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for i in 0..lines.len() {
+        if out.len() == MAX_GUESSES || (out.is_empty() && lines[i].contains(NO_GUESS)) { break }
+        let .Some(text) = guess(lines[i]) else { continue }
+        if i == 0 && lines.len() > 1 && text.ends_with(":") { continue }
+        let bare = ""
+        for c in text.lower().chars() { if std.text.is_alphanumeric(c) { std.text.push_char(mut bare, c) } else { bare.push(" ") } }
+        bare = squeezed(bare)
+        let key = if bare.is_empty() { text.clone() } else { bare }
+        if seen.contains(key) { continue }
+        seen.push(key)
+        out.push(text)
+    }
+    out
+}
