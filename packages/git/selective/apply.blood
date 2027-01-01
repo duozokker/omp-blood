@@ -1,0 +1,238 @@
+/// Commits what a draft chose while others go on working in the same checkout.
+///
+/// The commit is made from an index of its own: HEAD's tree with the chosen contents. The worktree and what others staged stay as
+/// they are; afterwards the shared index takes over the committed paths.
+namespace omp.git.selective
+
+/// How often a commit starts again when HEAD moves under it.
+priv const ATTEMPTS: u64 = 3
+
+pub struct Request {
+    pub subject: str
+    pub body: str = ""
+    /// Each becomes a `Fixes` line.
+    pub fixes: Vec<str> = []
+    /// Replaces the commit the draft was made on.
+    pub amend: bool = false
+    pub no_verify: bool = false
+    /// Commits HEAD's own tree when nothing is chosen.
+    pub allow_empty: bool = false
+}
+
+pub struct Outcome {
+    pub id: str
+    pub subject: str
+    /// What the commit changed against `parent`.
+    pub paths: Vec<str>
+    pub parent: Option<str>
+    /// The commit that was replaced.
+    pub amended: Option<str> = .None
+    pub message_only: bool = false
+    /// Staged contents that stayed in the shared index, and trouble with it.
+    pub notes: Vec<str> = []
+}
+
+fn short(id: Option<str>) -> str { match id { .Some(x) => x[0..std.num.min(10, x.len())].clone(), .None => "(no commits yet)" } }
+
+/// Subject, body and `Fixes` lines with empty lines between.
+pub fn commit_message(q: Request) -> str fails { omp.git.Trouble } {
+    let subject = q.subject.trim()
+    if subject.is_empty() { fail refusal("Commit subject is empty.") }
+    if subject.contains("\n") { fail refusal("Commit subject must be one line; put details in `body`.") }
+    let fixes: Vec<str> = []
+    for f in q.fixes { fixes.push("Fixes ${if !f.is_empty() && std.bytes.of_str(f).all({ b => std.text.is_ascii_digit(b) }) { "#$f" } else { f }}") }
+    let parts: Vec<str> = []
+    for p in [subject.clone(), q.body.trim().clone(), std.text.join(fixes, "\n")] { if !p.is_empty() { parts.push(p.clone()) } }
+    "${std.text.join(parts, "\n\n")}\n"
+}
+
+priv fn index_of(path: str) -> omp.git.How { omp.git.How { env: [("GIT_INDEX_FILE", path.clone())] } }
+
+/// Puts the change into an index. False when the index holds something else at that path.
+priv fn put(r: omp.git.Repo, c: Chosen, index: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    match c {
+        .Text { path, before, after } => match (try r.apply(omp.git.bytes_of(text_patch(path, before, after)), omp.git.Apply { cached: true, index: index.clone() })) {
+            .Ok(_) => true,
+            .Err(e) => if e.kind == .PatchFailed { false } else { return fail e },
+        },
+        .Object { path, before, after } => {
+            if entry_of(r, path, index)? != before { return false }
+            put_entry(r, path, after, index)?
+            true
+        },
+    }
+}
+
+priv fn entry_of(r: omp.git.Repo, path: str, index: str) -> Option<Blob> needs { std.sys.Process } fails { omp.git.Trouble } {
+    let line = omp.git.git_ok(r.root, ["ls-files", "-s", "-z", "--", omp.git.literal(path)], index_of(index))?.text()
+    let words = line.split("\t")[0].split(" ")
+    if words.len() < 3 { .None } else { .Some(Blob { mode: words[0].clone(), id: words[1].clone() }) }
+}
+
+priv fn put_entry(r: omp.git.Repo, path: str, b: Option<Blob>, index: str) needs { std.sys.Process } fails { omp.git.Trouble } {
+    let words: Vec<str> = match b { .Some(x) => ["update-index", "--add", "--cacheinfo", "${x.mode},${x.id},$path"], .None => ["update-index", "--force-remove", "--", path.clone()] }
+    let _ = omp.git.git_ok(r.root, words, index_of(index))?
+}
+
+/// Whether the index holds the change already.
+priv fn holds(r: omp.git.Repo, c: Chosen, index: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    match c {
+        .Text { path, before, after } => r.can_apply(omp.git.bytes_of(text_patch(path, before, after)), omp.git.Apply { cached: true, index: index.clone(), reverse: true })?,
+        .Object { path, after, .. } => entry_of(r, path, index)? == after,
+    }
+}
+
+/// Paths of a sparse checkout that are left out stay so in the index the hooks see.
+priv fn keep_sparse(r: omp.git.Repo, index: str) needs { std.sys.Process } fails { omp.git.Trouble } {
+    if git_bool(r.config("core.sparseCheckout")) != .Some(true) { return }
+    let gone: Vec<str> = []
+    for e in omp.git.nul_parts(r.read(["ls-files", "-t", "-z"])?) { if e.starts_with("S ") { gone.push(e[2..e.len()].clone()) } }
+    let from: u64 = 0
+    while from < gone.len() {
+        let to = std.num.min(from + 500, gone.len())
+        let words: Vec<str> = ["update-index", "--skip-worktree", "--"]
+        words.append_cloned(gone[from..to].to_vec())
+        // A path HEAD lacks has no entry to mark.
+        let _ = omp.git.git(r.root, words, index_of(index))?
+        from = to
+    }
+}
+
+/// The staged move of a file that the commit moves too: nothing but its name was staged, so the committed entry may take its place.
+priv fn staged_move(r: omp.git.Repo, c: Chosen, all: Vec<Chosen>, parent: Option<str>, index: str) -> bool needs { std.sys.Process } fails { omp.git.Trouble } {
+    let .Some(base) = parent.clone() else { return false }
+    let path = c.path()
+    let is_new = match c { .Text { before, .. } => before is .None, .Object { before, .. } => before is .None }
+    if !is_new { return false }
+    let staged = entry_of(r, path, index)? ?? return false
+    let sources: Vec<str> = []
+    for e in omp.git.nul_parts(r.read(["ls-tree", "-r", "-z", "--full-tree", base])?) {
+        let parts = (try e.split_once("\t")).ok() ?? continue
+        let words = parts.before.split(" ")
+        if words[0] == staged.mode && words[2] == staged.id && entry_of(r, parts.after, index)? is .None { sources.push(parts.after.clone()) }
+    }
+    sources.len() == 1 && all.any({ o => o.path() == sources[0] && (match o { .Text { after, .. } => after is .None, .Object { after, .. } => after is .None }) })
+}
+
+/// Takes the committed changes into the shared index, next to what others staged there.
+priv fn reconcile(r: omp.git.Repo, changes: Vec<Chosen>, hooks: Vec<u8>, id: str, parent: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let shared = std.path.join(r.dir, "index")
+    let lock = "$shared.lock"
+    let fd = match move (try std.sys.Fs.open(lock, .CreateNew)) { .Ok(f) => move f, .Err(e) => return fail io_failed(e) }
+    std.sys.Fs.close_quiet(move fd)
+    errdefer std.sys.Fs.remove(lock) ?? ()
+    let notes: Vec<str> = []
+    let own = (try std.sys.Fs.read(shared)).ok() ?? []
+    let next = omp.git.with_file(r, "shared", own, { index =>
+        if own.is_empty() {
+            std.sys.Fs.remove(index) ?? ()
+            if parent is .Some(p) { r.read_tree(p, index)? }
+        }
+        for c in changes {
+            if put(r, c, index)? || holds(r, c, index)? { continue }
+            if staged_move(r, c, changes, parent, index)? {
+                let line = r.read(["ls-tree", "-z", "--full-tree", id.clone(), "--", c.path()])?.split("\t")[0].split(" ")
+                if line.len() > 2 { put_entry(r, c.path(), .Some(Blob { mode: line[0].clone(), id: line[2].clone() }), index)?; continue }
+            }
+            notes.push("${c.path()}: its shared-index entry holds someone else's staged changes and was left as is; inspect `git diff --cached` before committing it.")
+        }
+        if !hooks.is_empty() && (try r.apply(hooks, omp.git.Apply { cached: true, index: index.clone() })) is .Err(_) {
+            for f in omp.git.files_of(hooks) { notes.push("${f.path()}: its shared-index entry holds someone else's staged changes and was left as is; inspect `git diff --cached` before committing it.") }
+        }
+        match (try std.sys.Fs.read(index)) { .Ok(b) => b, .Err(e) => return fail io_failed(e) }
+    })?
+    if (try std.sys.Fs.write(lock, next)) is .Err(e) { fail io_failed(e) }
+    if (try std.sys.Fs.rename(lock, shared)) is .Err(e) { fail io_failed(e) }
+    notes.sort()
+    notes
+}
+
+priv fn refuse_operation(r: omp.git.Repo) needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let what = r.operation()? ?? return
+    if what == "unmerged-index" { fail refusal("The index has unresolved conflicts; resolve them before using commit().") }
+    fail refusal("A ${if what == "am" { "git am" } else { what }} is in progress; finish or abort it before using commit(). Use plain `git commit` for commits within that operation.")
+}
+
+priv fn refuse_moved_module(r: omp.git.Repo, c: Chosen) needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble } {
+    let .Text { path, after, .. } = c else { return }
+    let want = after ?? return
+    if want.mode != MODULE { return }
+    let at = std.path.join(r.root, path)
+    if omp.git.find(at) is .Some(m) && (std.sys.Fs.resolve(m.root) ?? "") == (std.sys.Fs.resolve(at) ?? "-") && want.text == "Subproject commit ${m.head().commit ?? ""}\n" { return }
+    fail refusal("$path: submodule HEAD changed since the draft; build a new draft.")
+}
+
+/// Commits the chosen changes on top of HEAD as it is now.
+pub fn commit_draft(d: Draft, q: Request, env: Vec<(str, str)> = []) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { omp.git.Trouble } {
+    commit_chosen(d, q, env)?
+}
+
+priv fn commit_chosen(d: Draft, q: Request, env: Vec<(str, str)>) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { omp.git.Trouble } {
+    let changes = d.selection()
+    let empty_amend = q.amend && changes.is_empty()
+    if empty_amend && !q.allow_empty && d.needs_review() {
+        fail refusal("Nothing selected, but changes await review; take() what belongs in the amend, or allow an empty selection to change only the message.")
+    }
+    if changes.is_empty() && !empty_amend && !q.allow_empty {
+        if !d.files.is_empty() { fail refusal("Nothing selected; use take() first.") }
+        if !d.skipped.is_empty() { fail refusal("Nothing to commit: only ${std.text.join(d.skipped, ", ")} changed (submodule or nested repository), which selective commits skip.") }
+        fail refusal("Nothing to commit: ${omp.util.shorten_home(d.root, omp.core.user_home())} has no changes against HEAD.")
+    }
+    let r = omp.git.require(d.root)?
+    refuse_jj(d.root)?
+    refuse_operation(r)?
+    let message = commit_message(q)?
+    for c in changes { refuse_moved_module(r, c)? }
+    if q.amend && d.head is .None { fail refusal("Nothing to amend: the branch has no commits yet.") }
+    if !changes.is_empty() && (std.sys.Fs.exists(std.path.join(r.dir, "index.lock")) ?? false) { fail refusal("git commit: could not lock the shared index; commit not published") }
+    let attempt: u64 = 1
+    while true {
+        let head = r.head().commit
+        if q.amend && head != d.head { fail refusal("HEAD moved from ${short(d.head)} to ${short(head)} since the draft; build a new draft to amend ${short(head)}.") }
+        if changes.is_empty() && head is .None { fail refusal("allowEmpty needs an existing HEAD; make the branch's first commit with plain `git commit`.") }
+        match (try commit_on(r, d, q, message, changes, head, env)) {
+            .Ok(o) => return o.clone(),
+            .Err(t) => if t.kind != .HeadMoved || attempt >= ATTEMPTS { fail t },
+        }
+        attempt += 1
+    }
+    fail refusal("HEAD kept moving")
+}
+
+/// One attempt, for `head` as it was a moment ago.
+priv fn commit_on(r: omp.git.Repo, d: Draft, q: Request, message: str, changes: Vec<Chosen>, head: Option<str>, env: Vec<(str, str)>) -> Outcome
+    needs { std.sys.Fs, std.sys.Process } fails { omp.git.Trouble }
+{
+    let base = if head is .Some(h) { h.clone() } else { r.empty_tree()? }
+    let (id, hooks) = omp.git.with_index(r, base, { index =>
+        keep_sparse(r, index)?
+        let blocked: Vec<str> = []
+        for c in changes { if !put(r, c, index)? { blocked.push(c.path()) } }
+        if !blocked.is_empty() {
+            if head == d.head { fail omp.git.Trouble { kind: .PatchFailed, err: "patch does not apply: ${std.text.join(blocked, ", ")}" } }
+            fail refusal("HEAD moved from ${short(d.head)} to ${short(head)}, which changed ${std.text.join(blocked, ", ")}; build a new draft.")
+        }
+        let tree = r.write_tree(index)?
+        let now = r.head().commit
+        if now != head { fail omp.git.Trouble { kind: .HeadMoved, err: "HEAD moved: expected ${head ?? "(unborn)"}, found ${now ?? "(unborn)"}" } }
+        let id = r.commit(message, omp.git.NewCommit { amend: q.amend, no_verify: q.no_verify, allow_empty: q.allow_empty || (q.amend && changes.is_empty()), index: index.clone(), expected_head: head.clone(), env: env.clone() })?
+        let hooks: Vec<u8> = if r.resolve("$id^{tree}") == .Some(tree.clone()) { [] } else { r.patch(omp.git.Diff { base: .Some(tree), head: .Some(id.clone()), binary: true, renames: false })? }
+        (id, hooks)
+    })?
+    let notes: Vec<str> = []
+    if !changes.is_empty() {
+        notes = match (try reconcile(r, changes, hooks, id, head)) {
+            .Ok(n) => n.clone(),
+            .Err(e) => ["Commit $id was published, but the prepared shared index could not be installed (${e.message()}); inspect `git diff --cached` before committing again."],
+        }
+    }
+    let made = r.commit_details(id)?
+    let subject = made.message.split("\n")[0].clone()
+    if !q.amend { return Outcome { id, subject, paths: changes.map({ c => c.path() }), parent: head.clone(), notes } }
+    let parent: Option<str> = if made.parents.is_empty() { .None } else { .Some(made.parents[0].clone()) }
+    let paths = match parent {
+        .Some(p) => r.changed(omp.git.Diff { base: .Some(p.clone()), head: .Some(id.clone()), renames: false })?,
+        .None => omp.git.nul_parts(r.read(["ls-tree", "-r", "-z", "--name-only", "--full-tree", id.clone()])?),
+    }
+    Outcome { id, subject, paths, parent, amended: head.clone(), message_only: changes.is_empty(), notes }
+}

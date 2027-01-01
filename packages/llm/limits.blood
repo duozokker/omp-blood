@@ -1,0 +1,140 @@
+/// Tells a limit of the account (credits, quota, plan window), where only another credential or model helps, from a throttle that
+/// passes. Mirrors upstream's `error/rate-limit.ts`, with its order: the first rule that fits decides.
+namespace omp.llm
+
+@derive(Copy, Eq, Show)
+enum Limit { Quota, Rate, Concurrent, Capacity, Server, Unknown }
+
+priv const ACCOUNT_RATE: str = r"\baccount(?:'s)?\b[^\n]{0,80}\brate.?limit\b|\brate.?limit\b[^\n]{0,80}\baccount\b"
+priv const CREDITS: str = r"\b(?:exceed\w*|insufficient|not enough)\b[^\n]{0,40}\bcredits?\b|\bcredits?\b[^\n]{0,40}\b(?:exhausted|depleted)\b|\bcredit balance is too low\b"
+priv const CREDITS_REQUIRED: str = r"\busage credits are required\b|\bcredits_required\b"
+priv const PREPAID: str = r"\busage_pricing_required\b|\bprepaid balance\b[^\n]{0,40}\b(?:used up|exhausted|depleted)\b"
+priv const SPENDING: str = r"spend(?:ing)?[\s_-]?(?:limit|cap)\b"
+priv const BUDGET: str = r"\bbudget(?:[\s_-]+has[\s_-]+been)?[\s_-]+exceeded\b"
+priv const PLAN_CAP: str = r"\b(?:subscription|plan|membership)\b[^\n]{0,80}\b(?:rate.?limits?|quota|cap)\b|\b(?:rate.?limits?|quota|cap)\b[^\n]{0,80}\b(?:subscription|plan|membership)\b"
+priv const FREE_PER_DAY: str = r"\bfree[-_ ]models[-_ ]per[-_ ]day\b"
+priv const LONG_WINDOW: str = r"\b(?:tokens|requests|usage|allowance) per (?:day|month)\b|\breached (?:today's|your monthly)\b[^\n]{0,80}\b(?:limit|allowance)\b"
+priv const CLINE: str = r"clinepass limit|free limit reached on model"
+priv const CONCURRENT: str = r"\btoo many\s+concurren\w*\s+(?:requests?|invocations?)\b|\bconcurren\w*\b[^\n]{0,60}\b(?:limit|quota|exceed\w*|reach\w*)\b|\b(?:limit|quota|exceed\w*|reach\w*)\b[^\n]{0,60}\bconcurren\w*\b|\bconcurren[a-z]*[-_](?:[a-z]+[_-])*(?:limit|quota|exceed\w*|reach\w*)"
+priv const ACCOUNT_CAP: str = r"\b(?:overall|account|organization|team|workspace)\b[^\n]{0,40}\b(?:message |request )?rate.?limit\b|\byour\b[^\n]{0,30}\b(?:limit )?will reset\b"
+priv const CHINESE_QUOTA: str = r"(?:使用|用量).{0,30}?上限|(?:额度|配额)已?(?:用|耗)(?:完|尽)|限额.{0,30}重置|余额不足"
+priv const CHINESE_PASSING: str = r"速率.{0,30}上限|频率.{0,30}上限|每分钟.{0,30}上限|并发.{0,30}上限|使用.{0,30}(?:速率|频率|每分钟|并发).{0,30}上限"
+priv const CHINESE_THROTTLE: str = r"速率(?:限制|过快)|频率(?:过高|过快)|过于频繁|稍后[重再]试"
+priv const PER_MINUTE: str = r"\b(?:tpm|rpm)\b[^\n]{0,40}\b(?:exhaust\w*|exceed\w*|limit\w*|throttl\w*|reach\w*)\b|\b(?:exhaust\w*|exceed\w*|limit\w*|throttl\w*|reach\w*)\b[^\n]{0,40}\b(?:tpm|rpm)\b|\bRateLimitExceeded\.(?:Endpoint)?(?:TPM|RPM)\w*"
+priv const ZERO_ALLOWANCE: str = r"\bx-ratelimit-limit-[a-z0-9-]+:\s*0(?![\d.])"
+priv const USAGE_WORDS: str = r"usage.?limit|usage_limit_reached|usage_not_included|limit_reached|quota.?(?:exceeded|reached|insufficient)|额度不足|额度耗尽|resource.?exhausted|(?:daily|weekly) usage quota has been exhausted|insufficient.?(?:balance|quota)|balance.?exhausted|run out of credits|out of credits|out of (?:extra )?usage|spending[- _]?limit|personal-team-blocked|clinepass limit|free limit reached on model|access_terminated_error"
+priv const PAYMENT: str = r"\b(?:payment(?:\s+is)?[-_.\s]*required|deactivated_workspace|insufficient.?(?:balance|credits?|account.?funds)|requires?\s+more\s+credits|billing[-_.\s]*(?:verification|error|issue)|can only afford|positive\s+credit\s+balance\s+(?:is\s+)?required)\b"
+priv const BILLING_CODE: str = r"^billing_(?:error|not_configured)$|\b(?:type|code|param)=billing_(?:error|not_configured)(?=[\s)]|$)"
+/// A short window that Google says takes longer than this to open is no throttle.
+priv const LONG_DELAY_MS: u64 = 300_000
+
+/// DashScope words its limit per minute like an empty account; only the link to its manual tells them apart.
+fn is_dashscope_throttle(text: str) -> bool {
+    says(text, r"error-code[^()\s]*#token-limit") && says(text, r"\byou exceeded your current quota, please check your plan and billing details\b")
+}
+
+priv fn is_plan_cap(text: str) -> bool { says(text, PLAN_CAP) && !says(text, r"\bper\s+(?:second|minute)\b") }
+priv fn is_chinese_quota(text: str) -> bool { says(text, CHINESE_QUOTA) && !says(text, CHINESE_PASSING) }
+
+/// The JSON object in the text, if there is one.
+priv fn embedded(text: str) -> Option<std.json.Value> {
+    let from = (try text.find("{")).ok() ?? return .None
+    let to = (try text.rfind("}")).ok() ?? return .None
+    if to < from { return .None }
+    (try std.json.Value.parse(text[from..to + 1])).ok()
+}
+
+/// What Google's structured details say about an exhausted resource.
+priv fn google_limit(text: str) -> Option<Limit> {
+    if !says(text, "RESOURCE_EXHAUSTED") { return .None }
+    let body = embedded(text) ?? return .None
+    let error = omp.core.at(body, "error") ?? return .None
+    if std.text.ascii_upper_str(omp.core.text_or(error, "status", "").trim()) != "RESOURCE_EXHAUSTED" { return .None }
+    let details = omp.core.items_at(error, "details")
+    let is_short = false
+    for d in details {
+        if omp.core.text_or(d, "@type", "") != "type.googleapis.com/google.rpc.ErrorInfo" { continue }
+        match std.text.ascii_upper_str(omp.core.text_or(d, "reason", "").trim()) {
+            "MODEL_CAPACITY_EXHAUSTED" | "MODEL_CAPACITY_EXCEEDED" => return .Some(.Capacity),
+            "QUOTA_EXHAUSTED" | "INSUFFICIENT_G1_CREDITS_BALANCE" => return .Some(.Quota),
+            "RATE_LIMIT_EXCEEDED" => is_short = true,
+            _ => {},
+        }
+    }
+    for d in details {
+        if omp.core.text_or(d, "@type", "") != "type.googleapis.com/google.rpc.QuotaFailure" { continue }
+        for v in omp.core.items_at(d, "violations") {
+            let granted = match omp.core.at(v, "quotaValue") { .Some(.Str(s)) => s.clone(), .Some(n) => n.encode(), .None => "" }
+            if says(granted, r"^\s*0+(?:\.0+)?\s*$") { return .Some(.Quota) }
+            let names = "${omp.core.text_or(v, "quotaId", "")} ${omp.core.text_or(v, "quotaMetric", "")}"
+            if says(names, "perday|daily|per_day") { return .Some(.Quota) }
+            if says(names, "perminute|per_minute|persecond|per_second|per100seconds|per_100_seconds") { is_short = true }
+        }
+    }
+    let has_wait = details.any({ d => omp.core.text_or(d, "@type", "") == "type.googleapis.com/google.rpc.RetryInfo" })
+    let wait = told_wait_ms(text, 0)
+    if !is_short && !(has_wait && wait is .Some(_)) { return .None }
+    .Some(if (wait ?? 0) >= LONG_DELAY_MS { .Quota } else { .Rate })
+}
+
+/// What kind of limit the text tells of.
+fn limit_of(text: str) -> Limit {
+    if google_limit(text) is .Some(l) { return l }
+    if says(text, ZERO_ALLOWANCE) || is_chinese_quota(text) { return .Quota }
+    if is_dashscope_throttle(text) { return .Rate }
+    if says(text, CONCURRENT) { return .Concurrent }
+    // "Resource exhausted" alone is the status of a busy model and hides what else the text says.
+    let is_exhausted = says(text, "resource.?exhausted")
+    let rest = std.text.ascii_lower_str(text)
+    if is_exhausted { rest = swapped("resource.?exhausted", rest, "") }
+    if says(rest, "capacity|overloaded|529|503") { return .Capacity }
+    if is_plan_cap(text) || [ACCOUNT_RATE, SPENDING, BUDGET, FREE_PER_DAY, LONG_WINDOW, CLINE, CREDITS_REQUIRED, PREPAID].any({ p => says(text, p) }) { return .Quota }
+    if says(rest, "per minute|rate limit|too many requests|presque") || says(text, PER_MINUTE) { return .Rate }
+    if says(rest, "exhausted|quota|usage limit|out of credits|spending[- ]limit|access_terminated_error|insufficient.?balance") || says(text, CREDITS) { return .Quota }
+    if says(rest, "500|internal error|internal server error") { return .Server }
+    if is_exhausted { .Capacity } else { .Unknown }
+}
+
+/// The text with something else at the places where the pattern fits.
+fn swapped(pattern: str, text: str, put: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() && caught(pattern, text, from) is .Some(hit) && hit.end > from {
+        out.push(text[from..hit.end - hit.groups[0].len()])
+        out.push(put)
+        from = hit.end
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Nothing but a status and the words around it.
+fn is_opaque(text: str) -> bool {
+    let rest = text.clone()
+    for pattern in [r"^\S+ request failed:", r"\b(?:429|402)\b", r"\b(?:http|https|status|error|code|response|message)\b", r"\(?\bno body\b\)?"] { rest = swapped(pattern, rest, "") }
+    !says(rest, r"[a-z\d]{3,}") && !says(rest, CHINESE_QUOTA) && !says(rest, CHINESE_PASSING) && !says(rest, CHINESE_THROTTLE)
+}
+
+/// Words that only an exhausted account gets.
+priv fn speaks_of_usage(text: str, limit: Limit) -> bool {
+    if google_limit(text) is .Some(l) { return l == .Quota }
+    if is_dashscope_throttle(text) || (limit == .Rate && says(text, PER_MINUTE)) { return false }
+    is_chinese_quota(text) || is_plan_cap(text)
+        || [USAGE_WORDS, CREDITS_REQUIRED, PREPAID, CREDITS, BUDGET, SPENDING, ACCOUNT_RATE, FREE_PER_DAY, LONG_WINDOW, ZERO_ALLOWANCE].any({ p => says(text, p) })
+}
+
+priv fn is_payment_refusal(text: str, limit: Limit) -> bool {
+    if is_opaque(text) || says(text, BILLING_CODE) || says(text, PAYMENT) || limit == .Quota || limit == .Concurrent { return true }
+    let body = embedded(text) ?? return false
+    let error = omp.core.at(body, "error") ?? body
+    ["type", "code", "param"].any({ key => says(omp.core.text_or(error, key, ""), BILLING_CODE) })
+}
+
+/// Whether the account is at its limit. `status` is `0` when nobody knows it.
+fn is_usage_limit(status: u64, code: str, text: str, limit: Limit) -> bool {
+    if code == "usage_limit_reached" || (code == "insufficient_quota" && !is_dashscope_throttle(text)) { return true }
+    if status == 402 && (is_payment_refusal(text, limit) || (!code.is_empty() && !is_opaque(code) && is_payment_refusal(code, limit_of(code)))) { return true }
+    if limit == .Concurrent && status != 402 { return false }
+    speaks_of_usage(text, limit) || ((status == 403 || status == 0) && says(text, ACCOUNT_CAP))
+        || ((status == 429 || status == 402) && (limit == .Quota || is_opaque(text)))
+}
