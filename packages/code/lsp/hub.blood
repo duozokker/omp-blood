@@ -21,6 +21,10 @@ pub linear struct Hub {
     /// What servers have not said yet about files that were written.
     pub late: Vec<Inquest>
     pub notices: Vec<Notice>
+    /// What the servers' edits did to files, by session, for those that note it.
+    pub changed: Map<str, Vec<omp.files.SavedWrite>>
+    /// Whether `lspmux` is there, and when that was looked up.
+    pub mux: Option<(u64, Mux)>
 }
 
 /// The one place that keeps the servers. `f` must be short and call no service.
@@ -31,7 +35,7 @@ pub shareable service Servers {
 pub struct Keep { priv hub: std.sync.Shared<std.sync.Mutex<Hub>> }
 
 priv fn Keep.new() -> Keep {
-    Keep { hub: std.sync.Shared.new_mutex(Hub { clients: Vec.new_linear<Client>(), last_id: 0, failures: Map.new(), writes: Map.new(), tables: Map.new(), seen: Seen.new(), batches: Map.new(), written: Map.new(), late: [], notices: [] }) }
+    Keep { hub: std.sync.Shared.new_mutex(Hub { clients: Vec.new_linear<Client>(), last_id: 0, failures: Map.new(), writes: Map.new(), tables: Map.new(), seen: Seen.new(), batches: Map.new(), written: Map.new(), late: [], notices: [], changed: Map.new(), mux: .None }) }
 }
 
 priv fn Keep.release(move k: Keep) needs { std.sys.Process } {
@@ -153,6 +157,16 @@ pub fn request(id: u64, method: str, params: std.json.Value, until: u64) -> std.
     ask_once(id, method, params, until)?
 }
 
+/// Runs a command of the server. The edits it asks for meanwhile are noted for `session`.
+pub fn run_command(id: u64, params: std.json.Value, until: u64, session: str) -> std.json.Value
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let _ = with_client(id) { mut c, _now => c.commands.push(session.clone()) }
+    let answer = try request(id, "workspace/executeCommand", params, until)
+    let _ = with_client(id) { mut c, _now => if c.commands.find_index({ x => x == session }) is .Some(i) { let _ = try c.commands.remove(i) } }
+    answer?
+}
+
 /// Waits until the server has read its project, at most until `until`.
 pub fn wait_loaded(id: u64, until: u64) needs { Servers, std.sys.Clock, std.tasks.Tasks, omp.core.Front } fails { Fault } {
     loop {
@@ -195,19 +209,25 @@ pub fn acquire(s: Server, cwd: str, until: u64, patience: Option<u64> = .None) -
     needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
 {
     let key = key_of(s, cwd)
+    let has_waited = false
     loop {
         match claim(key) {
             .Ready(id) => return id,
-            .Failed(why) => fail fault("LSP server ${s.command} failed to initialize recently: $why"),
+            // Who waited for this very start hears what its starter hears.
+            .Failed(why) => fail if has_waited { fault(why) } else { fault("LSP server ${s.command} failed to initialize recently: $why") },
             .Free => break,
             .Starting(_) => {
+                has_waited = true
                 if omp.code.now_ms() >= until { fail Fault { kind: .Timeout, message: "The operation timed out." } }
                 nap(10)?
             },
         }
     }
-    let command = behind_rustup(s.started(), cwd)
-    let link = match (try omp.code.Link.start(command, started_args(s, std.sys.Process.pid().to_u64()), environment(cwd), cwd)) {
+    let real = behind_rustup(s.started(), cwd)
+    let (command, args, extra) = (if name_of(real) == "rust-analyzer" { mux_now() } else { Mux {} }).wrap(real, started_args(s, std.sys.Process.pid().to_u64()))
+    let env = environment(cwd)
+    if extra is .Some(one) { env.retain({ v => v.0 != one.0 }); env.push(one.clone()) }
+    let link = match (try omp.code.Link.start(command, args, env, cwd)) {
         .Ok(l) => move l,
         .Err(e) => {
             let why = "Failed to initialize LSP server $command: ${omp.files.os_words(e.kind, "spawn", command)}"
@@ -263,7 +283,7 @@ priv fn claim(key: str) -> Claim needs { Servers, std.sys.Clock, std.sys.Process
     Servers.with { mut h =>
         if h.find(key) is .Some(i) {
             h.clients[i].pump(now)
-            if h.clients[i].is_ready && h.clients[i].ended is .Some(_) {
+            if h.clients[i].is_ready && h.clients[i].ended is .Some(_) && !h.clients[i].is_hollow {
                 h.take(i, mut gone)
             } else if h.clients[i].is_ready {
                 h.clients[i].used_at = now
@@ -366,44 +386,53 @@ pub fn environment(cwd: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs 
 }
 
 /// Says goodbye and ends the process. Nobody finds the server any more from the first moment on.
-pub fn shutdown(id: u64) needs { Servers, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+pub fn shutdown(id: u64) needs { Servers, std.sys.Clock, std.sys.Process } { defer { take_leave(.Some(id)) } }
+
+/// Only called by a `defer`: there a scope that is cancelled already, as it is when a program closes, lets pipes be read and time pass.
+/// Otherwise the servers would be killed before they have read a word. `.None`: all servers, at the same time.
+priv fn take_leave(id: Option<u64>) needs { Servers, std.sys.Clock, std.sys.Process } {
     let gone = Vec.new_linear<Client>()
-    Servers.with { mut h => if h.at(id) is .Some(i) { h.take(i, mut gone) } }
-    gone.drain_with({ move c => part(move c) })
-}
-
-priv fn part(move c: Client) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    Servers.with { mut h => match id {
+        .Some(one) => if h.at(one) is .Some(i) { h.take(i, mut gone) },
+        .None => while !h.clients.is_empty() { h.take(0, mut gone) },
+    } }
     let now = omp.code.now_ms()
-    if c.is_ready {
-        if c.begin("shutdown", .Null, now) is .Ok(n) {
-            let until = now + SHUTDOWN_MS
-            let is_answered = false
-            while !is_answered && omp.code.now_ms() < until {
-                c.pump(omp.code.now_ms())
-                is_answered = c.take_answer(n) is .Some(_)
-                if !is_answered && !has_slept(5) { break }
-            }
-            if is_answered && c.ended is .None {
-                c.farewell()
-                let end = omp.code.now_ms() + EXIT_MS
-                while c.ended is .None && omp.code.now_ms() < end {
-                    c.pump(omp.code.now_ms())
-                    if !has_slept(5) { break }
-                }
-            }
-        }
+    let asked: Vec<Option<u64>> = []
+    for i in 0..gone.len() {
+        let n: Option<u64> = if gone[i].is_ready { gone[i].begin("shutdown", .Null, now).ok() } else { .None }
+        asked.push(n)
     }
-    Client.stop(move c)
-}
-
-pub fn client_ids() -> Vec<u64> needs { Servers } {
-    let out: Vec<u64> = []
-    Servers.with { mut h => for i in 0..h.clients.len() { out.push(h.clients[i].id) } }
-    out
+    let said: Vec<bool> = Vec.filled(asked.len(), false)
+    while omp.code.now_ms() < now + SHUTDOWN_MS {
+        let waits = false
+        for i in 0..gone.len() {
+            let .Some(n) = asked[i] else { continue }
+            if said[i] { continue }
+            gone[i].pump(omp.code.now_ms())
+            if gone[i].take_answer(n) is .Some(_) {
+                said[i] = true
+                if gone[i].ended is .None { gone[i].farewell() }
+            } else { waits = true }
+        }
+        if !waits { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let end = omp.code.now_ms() + EXIT_MS
+    while omp.code.now_ms() < end {
+        let waits = false
+        for i in 0..gone.len() {
+            if !said[i] || gone[i].ended is .Some(_) { continue }
+            gone[i].pump(omp.code.now_ms())
+            if gone[i].ended is .None { waits = true }
+        }
+        if !waits { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    gone.drain_with({ move c => Client.stop(move c) })
 }
 
 /// Ends every server with a goodbye: the last thing a program does with them.
-pub fn close_all() needs { Servers, std.sys.Clock, std.sys.Process, std.tasks.Tasks } { for id in client_ids() { shutdown(id) } }
+pub fn close_all() needs { Servers, std.sys.Clock, std.sys.Process } { defer { take_leave(.None) } }
 
 /// Ends the servers of `cwd` that the configuration no longer has in this form, and names their commands.
 pub fn shutdown_stale(cwd: str, servers: Vec<Server>) -> Vec<str> needs { Servers, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
@@ -457,7 +486,7 @@ pub fn tend() needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.s
             if !h.clients[i].asks.is_empty() { asking.push(h.clients[i].id) }
             let limit: Option<u64> = h.tables.lookup(h.clients[i].cwd).map({ move t => t.idle_ms })
             if limit is .Some(ms) && ms > 0 && h.clients[i].is_ready && !h.clients[i].is_busy() && now > h.clients[i].used_at + ms { idle.push(h.clients[i].id) }
-            if h.clients[i].is_ready && h.clients[i].ended is .Some(_) { idle.push(h.clients[i].id) }
+            if h.clients[i].is_ready && h.clients[i].ended is .Some(_) && !h.clients[i].is_hollow { idle.push(h.clients[i].id) }
         }
     }
     for id in asking { answer_asks(id) }

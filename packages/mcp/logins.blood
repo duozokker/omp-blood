@@ -3,9 +3,6 @@ namespace omp.mcp
 
 /// A token this close to its end is renewed first.
 priv const RENEW_BEFORE_MS: i64 = 300_000
-priv const LEASE_MS: i64 = 30_000
-/// How long to wait for another omp that is renewing the same login.
-priv const TURN_MS: u64 = 10_000
 priv const REJECTED: str = "oauth refresh failed: "
 priv const REFUSED_LOGIN: str = "MCP OAuth login was refused by its authorization server on refresh and has been cleared; log in again"
 
@@ -18,7 +15,7 @@ priv struct Turns { last: u64 = 0, is_busy: bool = false }
 priv fn no_turns() -> std.sync.Mutex<Turns> { std.sync.Mutex.new<Turns>(Turns {}) }
 
 /// Logins in `omp.auth`'s store. `profile` is the active profile, empty for the default one.
-pub layer Logins.Stored(profile: str): Logins needs { omp.auth.Book, omp.core.Front, http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+pub layer Logins.Stored(profile: str): Logins needs { omp.auth.Book, omp.core.Front, http.Client, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let turns: std.sync.Mutex<Turns> = no_turns()
     fn token(server: Server, is_refused: bool) -> Login { stored_token(server, credential_ids(server, profile), is_refused) }
     fn login(server: Server, refusal: Option<Fault>, go_on: || -> bool) -> SignedIn fails { Fault } {
@@ -81,14 +78,17 @@ priv fn was_rejected(ids: Vec<str>) -> bool needs { omp.auth.Book } {
     is_rejected
 }
 
-priv fn stored_token(s: Server, ids: Vec<str>, is_refused: bool) -> Login needs { omp.auth.Book, http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+/// What there is to say without a login: nothing, unless the provider has ended it.
+priv fn ended(ids: Vec<str>) -> Login needs { omp.auth.Book } { if was_rejected(ids) { Login { warning: REFUSED_LOGIN } } else { Login {} } }
+
+priv fn stored_token(s: Server, ids: Vec<str>, is_refused: bool) -> Login needs { omp.auth.Book, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let found: Option<omp.auth.Login> = .None
     for id in ids { if found is .None { found = newest(id) } }
-    let .Some(row) = found else { return if was_rejected(ids) { Login { warning: REFUSED_LOGIN } } else { Login {} } }
+    let .Some(row) = found else { return ended(ids) }
     let token_url = row.text("tokenUrl") ?? omp.core.text_or(s.auth, "tokenUrl", "")
     let hindrance = if row.refresh().is_empty() { "holds no refresh token to renew it" } else if token_url.is_empty() { "cannot be refreshed: no token endpoint is known for it" } else { "" }
     if hindrance.is_empty() && (is_refused || row.expires() <= wall_ms() + RENEW_BEFORE_MS) {
-        match renewed(row, s, token_url) { .Some(next) => row = next, .None => return Login { warning: REFUSED_LOGIN } }
+        match renewed(row, s, token_url, is_refused) { .Some(next) => row = next, .None => return ended(ids) }
     } else if !hindrance.is_empty() && row.expires() <= wall_ms() && omp.core.flag_at(row.data, "expiresInferred") == .Some(false) {
         // Only an end the provider itself named is believed.
         return Login { warning: "MCP OAuth login expired at ${iso_ms(row.expires())} and $hindrance; log in again" }
@@ -103,27 +103,21 @@ priv fn iso_ms(ms: i64) -> str {
 }
 
 /// The login with a new token, the old one when the provider cannot be asked now, or nothing when it is over.
-priv fn renewed(old: omp.auth.Login, s: Server, token_url: str) -> Option<omp.auth.Login> needs { omp.auth.Book, http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let owner = match (try std.sys.Random.bytes(16)) { .Ok(b) => std.enc.hex_str(b.view_of()), .Err(_) => return .Some(old.clone()) }
-    let until = now_ms() + TURN_MS
-    loop {
-        if omp.auth.Book.lease(old.id, owner, wall_ms() + LEASE_MS) is .Taken { .. } { break }
-        if now_ms() >= until || (try std.tasks.sleep(std.time.millis(50))) is .Err(_) { return .Some(old.clone()) }
-    }
-    defer omp.auth.Book.release(old.id, owner)
-    // Another omp may have renewed it while this one waited.
-    let .Some(row) = newest(old.provider) else { return .None }
-    if row.access() != old.access() { return .Some(row) }
-    match (try refreshed(row, s, token_url)) {
-        .Ok(data) => {
-            let next = row.clone()
-            next.data = data
-            if omp.auth.Book.swap(row.id, row.data, next.data, owner) { .Some(next) } else { newest(old.provider) }
-        },
-        .Err(f) => {
-            if !is_over(f.message) { return .Some(row) }
-            if omp.auth.Book.disable(row.id, "$REJECTED${f.message}", row.data, owner) { .None } else { newest(old.provider) }
-        },
+priv fn renewed(old: omp.auth.Login, s: Server, token_url: str, is_refused: bool) -> Option<omp.auth.Login> needs { omp.auth.Book, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let refused = if is_refused { old.access() } else { "" }
+    // The environment only matters to providers omp has rules for, and a server is none of them.
+    let said = provide { std.sys.Env.Empty } { try omp.auth.renew_by(old, refused, RENEW_BEFORE_MS, { l => answer_for(l, s, token_url) }) }
+    if said is .Ok(next) { return .Some(next.clone()) }
+    if said is .Err(e) && e.definitive == .Some(true) { return .None }
+    let now = newest(old.provider)
+    if now is .None { .Some(old.clone()) } else { now }
+}
+
+/// What the provider says to a request for a new token, and whether a refusal is its last word.
+priv fn answer_for(l: omp.auth.Login, s: Server, token_url: str) -> Result<std.json.Value, omp.auth.AuthError> needs { http.Client, std.sys.Clock } {
+    match (try refreshed(l, s, token_url)) {
+        .Ok(data) => .Ok(data),
+        .Err(f) => .Err(omp.auth.AuthError { message: f.message.clone(), definitive: .Some(is_over(f.message)) }),
     }
 }
 
