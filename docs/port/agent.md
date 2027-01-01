@@ -100,7 +100,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 
 ### Agent object, queues, pause, tool arguments
 
-- [ ] AGENT-054 (P1) The agent refuses a second concurrent run: `Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.` (`continue` while busy likewise). packages/agent/src/agent.ts:138
+- [x] AGENT-054 (P1) The agent refuses a second concurrent run: `Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.` (`continue` while busy likewise). packages/agent/src/agent.ts:138
 - [ ] AGENT-055 (P1) Two queues: steering (delivered at the next boundary inside the run) and follow-up (delivered only when the agent would stop). Each has mode `one-at-a-time` (default) or `all`. packages/agent/src/agent.ts:611
 - [ ] AGENT-056 (P1) Queued messages can be popped back last-in-first-out per queue (edit/dequeue key) and cleared per queue or all; clearing all also drops pending tool-choice directives. packages/agent/src/agent.ts:1972
 - [ ] AGENT-057 (P1) A queued batch dequeued but not yet in the transcript is restored to the front of its queue when the run aborts, and stays listed as pending until the request opens. packages/agent/src/agent.ts:1400
@@ -141,7 +141,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-083 (P1) Default trigger: context tokens > min(window − reserve, 690000); reserve = max(15% of window, `reserveTokens` default 16384); a defaulted reserve impossible for a small window becomes 15% (min 1). packages/agent/src/compaction/compaction.ts:437
 - [x] AGENT-084 (P1) Context tokens for the decision = max(provider-reported usage (`contextTokens`, else total minus orchestration), local estimate of stored conversation). packages/agent/src/compaction/compaction.ts:422
 - [x] AGENT-085 (P1) Checked after each finished turn (and `agent_end`), before a new prompt is sent (with pending message tokens), and mid-turn between tool results and the next request (`compaction.midTurnEnabled` default true; subagents always). packages/coding-agent/src/session/session-maintenance.ts:4195
-- [ ] AGENT-086 (P1) Context overflow error from the current model: drop the failed turn from context, try promotion, else run overflow maintenance and retry the turn automatically. packages/coding-agent/src/session/session-maintenance.ts:4578
+- [x] AGENT-086 (P1) Context overflow error from the current model: drop the failed turn from context, try promotion, else run overflow maintenance and retry the turn automatically. packages/coding-agent/src/session/session-maintenance.ts:4578
 - [x] AGENT-087 (P2) `compaction.thresholdTokens` > 0 wins (clamped to [1, window−1]; at or past the window falls back to the prompt budget); else `compaction.thresholdPercent` > 0 clamped 1–99% of window; both default -1. packages/agent/src/compaction/compaction.ts:437
 - [ ] AGENT-088 (P2) Per-model thresholds (`compaction.modelThresholds`, enabled by `modelThresholdsEnabled` default true) rescale from a model base window without capping requests. packages/coding-agent/src/session/model-compaction-threshold.ts:1
 - [x] AGENT-089 (P2) Stale usage from before the latest compaction is ignored so a fresh compaction does not immediately retrigger; after a pass pressure counts as resolved only at ≤ 0.8×threshold. packages/coding-agent/src/session/session-maintenance.ts:4406
@@ -153,7 +153,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-095 (P2) `length` with nothing delivered and room left: drop the turn, append a developer retry note (output tokens, attempt n of 3) and continue; window exhausted: compact and retry. packages/coding-agent/src/session/session-maintenance.ts:4862
 - [x] AGENT-096 (P2) After 3 empty `length` recoveries: `Length-stop recovery gave up after 3 consecutive \`length\` responses from <provider>/<model> with no text or tool call. Try switching models or raising the model's max output tokens.` packages/coding-agent/src/session/session-maintenance.ts:4853
 - [x] AGENT-097 (P2) HTTP 413/payload rejection with local headroom is not compacted: notice `The provider rejected the request size or media budget (HTTP 413), but ~N tokens of headroom remain locally — this is NOT necessarily a token-context problem. …`; usage-backed overflow without a method says it IS a token-context problem and names the settings. packages/coding-agent/src/session/session-maintenance.ts:408
-- [ ] AGENT-098 (P2) `contextPromotion.enabled` (default false): before compacting, switch temporarily to the model's configured promotion target if it has a strictly larger window and credentials. packages/coding-agent/src/session/session-maintenance.ts:5057
+- [x] AGENT-098 (P2) `contextPromotion.enabled` (default false): before compacting, switch temporarily to the model's configured promotion target if it has a strictly larger window and credentials. packages/coding-agent/src/session/session-maintenance.ts:5057
 - [ ] AGENT-099 (P2) Automatic maintenance emits `auto_compaction_start{reason: overflow|threshold|idle|incomplete, action: context-full|handoff|snapcompact|remote…}` and `auto_compaction_end{result,aborted,willRetry,errorMessage?,skipped?}`. packages/coding-agent/src/session/session-maintenance.ts:7085
 - [x] AGENT-100 (P2) After a successful automatic pass, an agent-authored auto-continue prompt resumes work (`compaction.autoContinue` default true), not when the last turn was a terminal text answer with nothing queued. packages/coding-agent/src/session/session-maintenance.ts:8375
 - [ ] AGENT-101 (P2) A user prompt submitted while compaction runs waits for it; Esc aborts the automatic pass (`aborted:true`, no commit). packages/coding-agent/src/session/session-maintenance.ts:2921
@@ -273,11 +273,11 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 
 ### Steering, follow-ups and queues
 
-- [ ] AGENT-200 (P1) Enter while streaming queues a steer (delivered at the next tool/model boundary); the follow-up key queues a message delivered after the run would stop. packages/coding-agent/src/session/agent-session.ts:13299
+- [x] AGENT-200 (P1) Enter while streaming queues a steer (delivered at the next tool/model boundary); the follow-up key queues a message delivered after the run would stop. packages/coding-agent/src/session/agent-session.ts:13299
 - [ ] AGENT-201 (P1) Queued chips stay listed until the transcript records them; `queue_update{steering,followUp,liveSteered}` is emitted only when the visible queue changes. packages/coding-agent/src/session/agent-session.ts:14697
 - [ ] AGENT-202 (P1) Dequeue shortcut pops the newest steer, else newest follow-up, with its hidden companions, back into the editor. packages/coding-agent/src/session/agent-session.ts:14855
 - [ ] AGENT-203 (P1) Esc takes queued user messages back to the editor (restoring text, rich text, images); queued non-user work (advisor cards, custom messages) is recorded in the transcript without starting a turn. packages/coding-agent/src/session/agent-session.ts:14618
-- [ ] AGENT-204 (P1) Submitting with an empty editor while streaming and input queued interrupts and sends the queue now. packages/coding-agent/src/session/agent-session.ts:14689
+- [x] AGENT-204 (P1) Submitting with an empty editor while streaming and input queued interrupts and sends the queue now. packages/coding-agent/src/session/agent-session.ts:14689
 - [ ] AGENT-205 (P2) Extension commands cannot be queued with steer/follow-up (error). packages/coding-agent/src/session/agent-session.ts:14099
 - [ ] AGENT-206 (P2) Messages queued while idle are drained automatically into a new turn. packages/coding-agent/src/session/agent-session.ts:13900
 - [ ] AGENT-207 (P2) Aside-mode messages (`steeringTarget: aside`) fold in non-interrupting and do not re-enable advisor auto-resume. packages/coding-agent/src/session/agent-session.ts:13660
