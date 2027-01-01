@@ -345,25 +345,25 @@ Tables that live in code and must be carried over as data: usage provider list a
 ### Auth broker: server
 
 - [ ] AUTH-243 (P2) `omp auth-broker serve [--bind=…] [--trust-proxy-headers]` serves the local store on 127.0.0.1:8765 by default, logs to console only, and exits 0 on SIGINT/SIGTERM after in-flight refreshes are saved packages/coding-agent/src/cli/auth-broker-cli.ts:210
-- [ ] AUTH-244 (P2) The bearer token is loaded or created in <config root>/auth-broker.token with mode 0600; every route except GET /v1/healthz needs `Authorization: Bearer`, else 401 {"error":"unauthorized"} packages/ai/src/auth-broker/server.ts:870
-- [ ] AUTH-245 (P2) GET /v1/healthz returns {ok:true,version}; every response carries the broker version header `OMP-Auth-Broker-Version` packages/ai/src/auth-broker/server.ts:75
-- [ ] AUTH-246 (P2) GET /v1/snapshot returns credentials (refresh tokens replaced by the sentinel) with ETag "<generation>" and Cache-Control no-store; If-None-Match plus wait long-polls up to 30s and answers 304 when unchanged packages/ai/src/auth-broker/server.ts:495
-- [ ] AUTH-247 (P2) GET /v1/snapshot/stream is SSE: a full `snapshot` event first, then per-credential deltas on change, `: keepalive` every 20s; server idle timeout 255s packages/ai/src/auth-broker/server.ts:775
+- [x] AUTH-244 (P2) The bearer token is loaded or created in <config root>/auth-broker.token with mode 0600; every route except GET /v1/healthz needs `Authorization: Bearer`, else 401 {"error":"unauthorized"} packages/ai/src/auth-broker/server.ts:870
+- [x] AUTH-245 (P2) GET /v1/healthz returns {ok:true,version}; every response carries the broker version header `OMP-Auth-Broker-Version` packages/ai/src/auth-broker/server.ts:75
+- [x] AUTH-246 (P2) GET /v1/snapshot returns credentials (refresh tokens replaced by the sentinel) with ETag "<generation>" and Cache-Control no-store; If-None-Match plus wait long-polls up to 30s and answers 304 when unchanged packages/ai/src/auth-broker/server.ts:495
+- [x] AUTH-247 (P2) GET /v1/snapshot/stream is SSE: a full `snapshot` event first, then per-credential deltas on change, `: keepalive` every 20s; server idle timeout 255s packages/ai/src/auth-broker/server.ts:775
 - [ ] AUTH-248 (P2) External changes to agent.db (another process logs in) are noticed by polling the change revision every 250ms packages/ai/src/auth-broker/server.ts:60
 - [ ] AUTH-249 (P2) GET /v1/usage?provider= returns {generatedAt,reports} without the raw upstream body and without device-bound providers; failure is 502 {error} packages/ai/src/auth-broker/server.ts:889
-- [ ] AUTH-250 (P2) GET /v1/usage/history?sinceMs&provider, GET /v1/usage/clients?sinceMs, POST /v1/usage/stale?provider and POST /v1/usage/observed (501 `broker store does not persist client usage`) serve usage bookkeeping packages/ai/src/auth-broker/server.ts:918
-- [ ] AUTH-251 (P2) GET /v1/credentials/disabled?provider lists disabled rows with their cause packages/ai/src/auth-broker/server.ts:972
-- [ ] AUTH-252 (P2) POST /v1/credential/{id}/refresh?reason=auth-recovery\|usage-probe force-refreshes and returns the entry; auth-recovery may reuse a just-minted token packages/ai/src/auth-broker/server.ts:978
-- [ ] AUTH-253 (P2) POST /v1/credential/{id}/disable and disable-if-matches (404 `No credential with id=N`, 409 `Credential id=N no longer matches`); POST/DELETE /v1/credential/{id}/block and DELETE …/blocks manage rate-limit blocks packages/ai/src/auth-broker/server.ts:1007
-- [ ] AUTH-254 (P2) POST /v1/credential uploads a credential and /v1/credential/adopt takes over a login the client holds; unknown routes are 404 `No route: M /path`, handler crashes 500 `internal error` packages/ai/src/auth-broker/server.ts:1116
-- [ ] AUTH-255 (P2) Bad bodies answer 400 `Request body required`, `Invalid JSON body: …` or the schema summary; unknown paths are logged as `<unrouted>` packages/ai/src/auth-broker/server.ts:160
-- [ ] AUTH-256 (P2) Codex meter block scopes are sent only to clients advertising that capability header; older clients see the legacy `shared` projection packages/ai/src/auth-broker/server.ts:136
+- [x] AUTH-250 (P2) GET /v1/usage/history?sinceMs&provider, GET /v1/usage/clients?sinceMs, POST /v1/usage/stale?provider and POST /v1/usage/observed (501 `broker store does not persist client usage`) serve usage bookkeeping packages/ai/src/auth-broker/server.ts:918
+- [x] AUTH-251 (P2) GET /v1/credentials/disabled?provider lists disabled rows with their cause packages/ai/src/auth-broker/server.ts:972
+- [x] AUTH-252 (P2) POST /v1/credential/{id}/refresh?reason=auth-recovery\|usage-probe force-refreshes and returns the entry; auth-recovery may reuse a just-minted token packages/ai/src/auth-broker/server.ts:978
+- [x] AUTH-253 (P2) POST /v1/credential/{id}/disable and disable-if-matches (404 `No credential with id=N`, 409 `Credential id=N no longer matches`); POST/DELETE /v1/credential/{id}/block and DELETE …/blocks manage rate-limit blocks packages/ai/src/auth-broker/server.ts:1007
+- [x] AUTH-254 (P2) POST /v1/credential uploads a credential and /v1/credential/adopt takes over a login the client holds; unknown routes are 404 `No route: M /path`, handler crashes 500 `internal error` packages/ai/src/auth-broker/server.ts:1116
+- [x] AUTH-255 (P2) Bad bodies answer 400 `Request body required`, `Invalid JSON body: …` or the schema summary; unknown paths are logged as `<unrouted>` packages/ai/src/auth-broker/server.ts:160
+- [x] AUTH-256 (P2) Codex meter block scopes are sent only to clients advertising that capability header; older clients see the legacy `shared` projection packages/ai/src/auth-broker/server.ts:136
 - [ ] AUTH-257 (P2) The broker refresher sweeps at start and every 60s, refreshing OAuth tokens expiring within 5 min in parallel; definitive failures disable the row, transient ones warn when the token lapses before the next sweep packages/ai/src/auth-broker/refresher.ts:20
 - [ ] AUTH-258 (P3) --trust-proxy-headers takes the peer address for logs from forwarding headers packages/ai/src/auth-broker/server.ts:881
 
 ### Auth broker: client
 
-- [ ] AUTH-259 (P2) Broker URL/token come from env, then config.yml, then the token file; a `!command` value in this startup path is not executed packages/ai/src/auth-broker/discover.ts:100
+- [x] AUTH-259 (P2) Broker URL/token come from env, then config.yml, then the token file; a `!command` value in this startup path is not executed packages/ai/src/auth-broker/discover.ts:100
 - [ ] AUTH-260 (P2) Client requests time out after 10s with 1 retry; a truncated body errors `Auth broker response body was cut off`, schema mismatch `Auth broker response failed schema validation` packages/ai/src/auth-broker/client.ts:121
 - [ ] AUTH-261 (P2) The stream client errors on non-2xx, missing body, non-SSE content, malformed JSON, schema failure or a first event that is not a snapshot packages/ai/src/auth-broker/client.ts:240
 - [ ] AUTH-262 (P2) Startup fetches a snapshot, retrying transient failures (no status, 5xx, 408, 429) with 500ms–8s backoff inside 30s when retry is enabled; a rejected token fails at once packages/ai/src/auth-broker/discover.ts:425
@@ -444,12 +444,12 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### CLI: auth-broker
 
-- [ ] AUTH-325 (P2) `omp auth-broker token [--regenerate] [--json]` prints or rotates the broker token packages/coding-agent/src/cli/auth-broker-cli.ts:1140
-- [ ] AUTH-326 (P2) `auth-broker login <provider>` runs the flow against the local store and prints `Credentials saved to <agent.db>`; unknown id lists all known ids packages/coding-agent/src/cli/auth-broker-cli.ts:250
-- [ ] AUTH-327 (P2) `auth-broker logout` and `list [--json]` remove stored credentials (`Logged out of <p>`, `No credentials stored.`) and list providers packages/coding-agent/src/cli/auth-broker-cli.ts:362
-- [ ] AUTH-328 (P2) `auth-broker status` prints `OK <url> (version=…)` with skew note, `FAILED <url>: …`, or `No auth-broker configured (set OMP_AUTH_BROKER_URL to enable).` packages/coding-agent/src/cli/auth-broker-cli.ts:1105
+- [x] AUTH-325 (P2) `omp auth-broker token [--regenerate] [--json]` prints or rotates the broker token packages/coding-agent/src/cli/auth-broker-cli.ts:1140
+- [x] AUTH-326 (P2) `auth-broker login <provider>` runs the flow against the local store and prints `Credentials saved to <agent.db>`; unknown id lists all known ids packages/coding-agent/src/cli/auth-broker-cli.ts:250
+- [x] AUTH-327 (P2) `auth-broker logout` and `list [--json]` remove stored credentials (`Logged out of <p>`, `No credentials stored.`) and list providers packages/coding-agent/src/cli/auth-broker-cli.ts:362
+- [x] AUTH-328 (P2) `auth-broker status` prints `OK <url> (version=…)` with skew note, `FAILED <url>: …`, or `No auth-broker configured (set OMP_AUTH_BROKER_URL to enable).` packages/coding-agent/src/cli/auth-broker-cli.ts:1105
 - [ ] AUTH-329 (P3) `login --via=user@host` runs ssh with `-L port:127.0.0.1:port`, ExitOnForwardFailure and OMP_AUTH_BROKER_CALLBACK_PORT; --dry-run prints the command; providers without a fixed callback port error `No known OAuth callback port for '<p>'. Use device-code flow on the broker host directly.` packages/coding-agent/src/cli/auth-broker-cli.ts:305
-- [ ] AUTH-330 (P3) `auth-broker import <file\|dir>` reads CLIProxyAPI JSON files (claude→anthropic, codex→openai-codex, filename fallback, expiry parsing), skips disabled unless --include-disabled, with --provider and --dry-run packages/coding-agent/src/cli/auth-broker-cli.ts:398
+- [x] AUTH-330 (P3) `auth-broker import <file\|dir>` reads CLIProxyAPI JSON files (claude→anthropic, codex→openai-codex, filename fallback, expiry parsing), skips disabled unless --include-disabled, with --provider and --dry-run packages/coding-agent/src/cli/auth-broker-cli.ts:398
 - [ ] AUTH-331 (P3) `auth-broker migrate --from-local` uploads local API keys (--include-env adds env keys, --include-oauth moves OAuth logins) without overwriting newer broker logins, retires the local copy only after the broker refreshed it, else keeps it with a stated reason packages/coding-agent/src/cli/auth-broker-cli.ts:895
 
 ### Session wiring: broker configuration

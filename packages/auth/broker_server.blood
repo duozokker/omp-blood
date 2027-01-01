@@ -1,0 +1,342 @@
+/// The auth broker: one machine keeps the logins and renews them, others borrow their access tokens (`auth-broker/server.ts`).
+///
+/// `BrokerDesk.new()`, then `serve_broker(site, desk, { url => … })`, which runs until `BrokerDesk.stop`.
+namespace omp.auth
+
+pub struct BrokerSite {
+    /// `host:port`, or a port of this machine; port 0 takes a free one.
+    pub bind: str = "127.0.0.1:8765"
+    /// Who knows it may ask. Empty lets everybody in.
+    pub token: str = ""
+    pub version: str = ""
+    /// A proxy in front names the callers, for the log.
+    pub trusts_proxy: bool = false
+    /// Logins are renewed before they run out.
+    pub sweeps: bool = true
+    pub sweep_ms: i64 = 60_000
+    pub keepalive_ms: i64 = 20_000
+    pub rules: UsageRules = UsageRules {}
+}
+
+priv const CAPS_HEADER: str = "OMP-Auth-Broker-Capabilities"
+priv const METERS: str = "codex-meter-block-scopes"
+priv const VERSION_HEADER: str = "OMP-Auth-Broker-Version"
+priv const CLIENT_HEADER: str = "x-omp-version"
+/// A login is renewed this long before its end, and looked for in the store this often.
+priv const SKEW_MS: i64 = 300_000
+priv const LOOK_MS: i64 = 250
+priv const LONGEST_WAIT_MS: i64 = 30_000
+priv const NEVER_SWEPT: i64 = 9_007_199_254_740_991
+
+/// Every route but the stream; `#` is a login's id.
+priv const BROKER_ROUTES: str = "GET /v1/snapshot|GET /v1/usage|GET /v1/usage/history|POST /v1/usage/observed|GET /v1/usage/clients|POST /v1/usage/stale|GET /v1/credentials/disabled|POST /v1/credential|POST /v1/credential/adopt|POST /v1/credential/#/refresh|POST /v1/credential/#/disable|POST /v1/credential/#/disable-if-matches|POST /v1/credential/#/block|DELETE /v1/credential/#/block|DELETE /v1/credential/#/blocks"
+
+/// What the server's tasks share: a number that grows with every change of the store, and when logins are renewed next.
+priv struct BrokerDeskState { generation: i64 = 1, revision: i64 = -1, looked_at: i64 = 0, next_sweep: i64 = 0, is_over: bool = false }
+pub struct BrokerDesk { priv state: std.sync.Shared<std.sync.Mutex<BrokerDeskState>> }
+
+pub fn BrokerDesk.new() -> BrokerDesk { BrokerDesk { state: std.sync.Shared.new_mutex(BrokerDeskState {}) } }
+/// Ends the server after the answers and renewals that are under way.
+pub fn BrokerDesk.stop(d: BrokerDesk) { std.sync.Shared.with_mutex(d.state) { mut s => s.is_over = true } }
+pub fn BrokerDesk.release(move d: BrokerDesk) { let BrokerDesk { state } = move d; std.sync.Shared.release_mutex(move state) }
+
+priv fn is_over_at(d: BrokerDesk) -> bool { std.sync.Shared.with_mutex(d.state) { mut s => s.is_over } }
+
+/// The generation now. Changes of other processes are seen within `LOOK_MS`, or at once when `is_due`.
+priv fn generation_at(d: BrokerDesk, is_due: bool) -> i64 needs { Book, std.sys.Clock } {
+    let now = now_ms().to_i64()
+    let waits = std.sync.Shared.with_mutex(d.state) { mut s => !is_due && now - s.looked_at < LOOK_MS }
+    let revision = if waits { -1 } else { Book.revision() }
+    std.sync.Shared.with_mutex(d.state) { mut s =>
+        if !waits {
+            if s.revision >= 0 && s.revision != revision { s.generation += 1 }
+            s.revision = revision
+            s.looked_at = now
+        }
+        s.generation
+    }
+}
+
+/// All logins at one moment, as one kind of client sees them.
+priv struct Shot { generation: i64, now: i64, schedule: std.json.Value, entries: Vec<(i64, std.json.Value)> }
+
+/// In how many milliseconds the broker renews the login, going by its rounds.
+priv fn rotates_in(l: Login, site: BrokerSite, next_sweep: i64, now: i64) -> Option<i64> {
+    if !site.sweeps || l.kind != .OAuth || omp.core.at(l.data, "expires") is .None || site.sweep_ms <= 0 { return .None }
+    let due = l.expires() - SKEW_MS
+    if due <= now && next_sweep <= now { return .Some(0) }
+    let from = std.num.max(now, due)
+    if next_sweep >= from { return .Some(std.num.max(0, next_sweep - now)) }
+    .Some(std.num.max(0, next_sweep + (from - next_sweep + site.sweep_ms - 1) / site.sweep_ms * site.sweep_ms - now))
+}
+
+priv fn take_shot(site: BrokerSite, desk: BrokerDesk, knows_meters: bool) -> Shot needs { Book, std.sys.Clock } {
+    let generation = generation_at(desk, true)
+    let now = now_ms().to_i64()
+    let next_sweep = if site.sweeps { std.sync.Shared.with_mutex(desk.state) { mut s => s.next_sweep } } else { NEVER_SWEPT }
+    let o = omp.core.Obj.new()
+    o.flag("enabled", site.sweeps)
+    o.int("intervalMs", if site.sweeps { site.sweep_ms } else { 0 })
+    o.int("skewMs", if site.sweeps { SKEW_MS } else { 0 })
+    o.int("nextSweepInMs", if site.sweeps { std.num.max(0, next_sweep - now) } else { NEVER_SWEPT })
+    let all = Book.blocks("")
+    let entries: Vec<(i64, std.json.Value)> = []
+    for l in served_logins() {
+        let e = wire_entry(l)
+        e.put("rotatesInMs", match rotates_in(l, site, next_sweep, now) { .Some(ms) => std.json.Value.from_i64(ms), .None => .Null })
+        let blocks = wire_blocks(all.filter({ b => b.login == l.id }), knows_meters)
+        if !blocks.is_empty() { e.list("blocks", blocks) }
+        entries.push((l.id, omp.core.Obj.done(move e)))
+    }
+    Shot { generation, now, schedule: omp.core.Obj.done(move o), entries }
+}
+
+/// The start of every message about the logins.
+priv fn shot_head(s: Shot, kind: str) -> omp.core.Obj {
+    let o = omp.core.Obj.new()
+    if !kind.is_empty() { o.text("kind", kind) }
+    o.int("generation", s.generation)
+    if kind.is_empty() || kind == "snapshot" { o.int("generatedAt", s.now) }
+    o.int("serverNowMs", s.now)
+    o.put("refresher", s.schedule.clone())
+    o
+}
+
+priv fn shot_json(s: Shot, kind: str) -> std.json.Value {
+    let o = shot_head(s, kind)
+    o.list("credentials", s.entries.map({ e => e.1.clone() }))
+    omp.core.Obj.done(move o)
+}
+
+/// What one request asks, apart from how it came.
+priv struct BrokerAsk { method: str, path: str, query: str = "", body: str = "", version: str = "", knows_meters: bool = false, etag: str = "", peer: str = "unknown" }
+priv struct Denied { status: u16, message: str }
+
+priv fn ask_in(site: BrokerSite, req: http.Request) -> BrokerAsk {
+    let caps = (req.header(CAPS_HEADER) ?? "").split(",")
+    BrokerAsk {
+        method: req.method().name().clone(), path: std.text.from_utf8_lossy(req.path()), query: std.text.from_utf8_lossy(req.query()), body: std.text.from_utf8_lossy(req.body_bytes())
+        version: req.header(CLIENT_HEADER) ?? "", knows_meters: caps.any({ c => c.trim() == METERS }), etag: req.header("If-None-Match") ?? "", peer: peer_of(site, req)
+    }
+}
+
+/// Who asks. Only a proxy that is trusted may say so; the HTTP package does not tell the address of the socket.
+priv fn peer_of(site: BrokerSite, req: http.Request) -> str {
+    if !site.trusts_proxy { return "unknown" }
+    match req.header("X-Forwarded-For") { .Some(all) if !all.is_empty() => all.split(",")[0].trim().clone(), _ => req.header("X-Real-IP") ?? "unknown" }
+}
+
+priv fn may_ask(token: str, header: str) -> bool {
+    if token.is_empty() { return true }
+    let words: str = header.trim().clone()
+    if words.len() < 8 || !(words.byte(6) == ' ' || words.byte(6) == '\t') { return false }
+    let scheme: str = words[0..6].clone()
+    let given: str = words[7..words.len()].clone()
+    std.text.ascii_lower_str(scheme) == "bearer" && same_text(given.trim(), token)
+}
+
+/// The route of a request with `#` for the login, and its id.
+priv fn route_of(method: str, path: str) -> (str, i64) {
+    let parts = path.split("/")
+    if parts.len() == 5 && parts[2] == "credential" && is_number_text(parts[3]) {
+        return ("$method /v1/credential/#/${parts[4]}", std.text.parse_i64(parts[3]) ?? 0)
+    }
+    ("$method $path", 0)
+}
+
+/// A path for the log. An unknown one may carry a secret.
+priv fn told_path(path: str) -> str {
+    let is_known = ["GET", "POST", "DELETE"].to_vec().any({ m => BROKER_ROUTES.split("|").contains(route_of(m, path).0) })
+    if is_known || path == "/v1/snapshot/stream" { path.clone() } else { "<unrouted>" }
+}
+
+priv fn reply_json(status: u16, v: std.json.Value) -> http.Response { http.Response.text(status, v.encode()).with_content_type("application/json") }
+priv fn reply_error(status: u16, message: str) -> http.Response { let o = omp.core.Obj.new(); o.text("error", message); reply_json(status, omp.core.Obj.done(move o)) }
+priv fn reply_ok() -> http.Response { http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json") }
+
+priv fn body_in(a: BrokerAsk, shape: str) -> std.json.Value fails { Denied } {
+    if a.body.is_empty() && shape != DISABLE_BODY { fail Denied { status: 400, message: "Request body required" } }
+    let v = std.json.Value.parse(if a.body.is_empty() { "{}" } else { a.body.clone() }) catch { e => fail Denied { status: 400, message: "Invalid JSON body: $e" } }
+    let faults = body_faults(shape, v)
+    if !faults.is_empty() { fail Denied { status: 400, message: faults } }
+    v
+}
+
+priv fn known(id: i64) -> Login needs { Book, std.sys.Clock } fails { Denied } {
+    for l in served_logins() { if l.id == id { return l.clone() } }
+    fail Denied { status: 404, message: "No credential with id=$id" }
+}
+
+priv fn listed_at(key: str, rows: Vec<std.json.Value>) -> http.Response needs { std.sys.Clock } {
+    let o = omp.core.Obj.new()
+    o.int("generatedAt", now_ms().to_i64())
+    o.list(key, rows.clone())
+    reply_json(200, omp.core.Obj.done(move o))
+}
+
+priv fn info(text: str, peer: str, fields: Vec<(str, str)>) needs { std.Log } { tell(.Info, text, peer, fields) }
+priv fn tell(level: std.log.Level, text: str, peer: str, fields: Vec<(str, str)>) needs { std.Log } {
+    let out: Vec<std.log.Field> = [std.log.Field.Str("peer", peer)]
+    for f in fields { if !f.1.is_empty() { out.push(.Str(f.0, f.1)) } }
+    std.Log.log(level, "", text, out)
+}
+
+/// The answer to everything but the stream and `/v1/healthz`.
+priv fn broker_answer(site: BrokerSite, desk: BrokerDesk, a: BrokerAsk) -> http.Response
+    needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    match move (try broker_reply(site, desk, a)) { .Ok(r) => move r, .Err(d) => reply_error(d.status, d.message) }
+}
+
+priv fn broker_reply(site: BrokerSite, desk: BrokerDesk, a: BrokerAsk) -> http.Response
+    needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Denied }
+{
+    let (route, id) = route_of(a.method, a.path)
+    let provider = param(a.query, "provider")
+    let since = std.text.parse_i64(param(a.query, "sinceMs")) ?? 0
+    match route {
+        "GET /v1/snapshot" => snapshot_answer(site, desk, a),
+        "GET /v1/usage" => {
+            let all = usage_reports(provider, UsageRules { is_background: true, ..site.rules.clone() })
+            // A login bound to this machine is the client's own business.
+            let rows = all.filter({ r => match policy(r.provider) { .Some(p) => !p.flag("deviceBound"), .None => true } }).map({ r => r.to_json() })
+            info("auth-broker usage served", a.peer, [("reports", "${rows.len()}")])
+            listed_at("reports", rows)
+        },
+        "GET /v1/usage/history" => {
+            let rows = Book.history(provider, since).map({ e => entry_json(UsagePage { now: 0 }, e) })
+            info("auth-broker usage history served", a.peer, [("entries", "${rows.len()}"), ("provider", provider.clone())])
+            listed_at("entries", rows)
+        },
+        "POST /v1/usage/observed" => {
+            let v = body_in(a, BURNT_BODY)?
+            let app = omp.core.text_or(v, "app", "")
+            Book.burn(omp.core.text_or(v, "installId", ""), omp.core.text_at(v, "hostname"), if a.version.is_empty() { .None } else { .Some(a.version.clone()) }, omp.core.items_at(v, "entries").map({ e => burn_from(e, app) }))
+            reply_ok()
+        },
+        "GET /v1/usage/clients" => listed_at("clients", Book.clients(since).map({ c => client_json(c) })),
+        "POST /v1/usage/stale" => {
+            invalidate_usage(provider)
+            info("auth-broker usage cache invalidated", a.peer, [("provider", provider.clone())])
+            reply_ok()
+        },
+        "GET /v1/credentials/disabled" => listed_at("disabled", Book.logins(provider, true).map({ l => disabled_json(l) })),
+        "POST /v1/credential" => upload_answer(a)?,
+        "POST /v1/credential/adopt" => adopt_answer(a)?,
+        "POST /v1/credential/#/refresh" => refresh_answer(a, id),
+        "POST /v1/credential/#/disable" | "POST /v1/credential/#/disable-if-matches" => disable_answer(a, id, route.ends_with("matches"))?,
+        "POST /v1/credential/#/block" => {
+            let v = body_in(a, BLOCK_BODY)?
+            let _ = known(id)?
+            Book.block(Block { login: id, provider_key: omp.core.text_or(v, "providerKey", ""), scope: omp.core.text_or(v, "blockScope", ""), until_ms: ms_at(v, "blockedUntilMs") ?? 0 })
+            info("auth-broker credential block upserted", a.peer, [("id", "$id"), ("blockScope", omp.core.text_or(v, "blockScope", ""))])
+            reply_ok()
+        },
+        "DELETE /v1/credential/#/block" => {
+            let v = body_in(a, UNBLOCK_BODY)?
+            let _ = known(id)?
+            Book.unblock(id, omp.core.text_or(v, "providerKey", ""), omp.core.text_or(v, "blockScope", ""))
+            info("auth-broker credential block deleted", a.peer, [("id", "$id")])
+            reply_ok()
+        },
+        "DELETE /v1/credential/#/blocks" => {
+            let _ = known(id)?
+            Book.unblock(id, "", "")
+            info("auth-broker credential blocks deleted", a.peer, [("id", "$id")])
+            reply_ok()
+        },
+        _ => reply_error(404, "No route: ${a.method} ${a.path}"),
+    }
+}
+
+/// `"12"`, also as the weak tag a proxy makes of it.
+priv fn tag_number(tag: str) -> Option<i64> {
+    let s = tag.trim()
+    if s.starts_with("W/") { s = s[2..s.len()].clone() }
+    let n: Option<i64> = try std.text.parse_i64(s.replace("\"", ""))
+    n
+}
+
+/// The logins now, or as soon as they are others than the client knows.
+priv fn snapshot_answer(site: BrokerSite, desk: BrokerDesk, a: BrokerAsk) -> http.Response needs { Book, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let wanted = std.num.parse_f64(param(a.query, "wait")) ?? 0.0
+    let wait = if wanted > 0.0 { std.num.min(wanted, LONGEST_WAIT_MS.to_f64()).to_i64() } else { 0 }
+    let until = now_ms().to_i64() + wait
+    let generation = generation_at(desk, true)
+    if wait > 0 && tag_number(a.etag) is .Some(had) {
+        while generation == had {
+            if now_ms().to_i64() >= until || is_over_at(desk) { return with_tag(http.Response.empty(304), generation) }
+            let .Ok(_) = try std.tasks.sleep(std.time.millis(50)) else { return with_tag(http.Response.empty(304), generation) }
+            generation = generation_at(desk, false)
+        }
+    }
+    let shot = take_shot(site, desk, a.knows_meters)
+    info("auth-broker snapshot served", a.peer, [("clientVersion", a.version.clone()), ("credentials", "${shot.entries.len()}"), ("generation", "${shot.generation}")])
+    with_tag(reply_json(200, shot_json(shot, "")), shot.generation)
+}
+
+priv fn with_tag(move r: http.Response, generation: i64) -> http.Response { r.with_header("ETag", "\"$generation\"").with_header("Cache-Control", "no-store").with_header("Vary", CAPS_HEADER) }
+
+priv fn refresh_answer(a: BrokerAsk, id: i64) -> http.Response needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    match (try renew_by_id(id, param(a.query, "reason"))) {
+        .Ok(l) => {
+            info("auth-broker credential refreshed", a.peer, [("id", "$id"), ("provider", l.provider.clone()), ("expires", "${l.expires()}")])
+            let o = omp.core.Obj.new()
+            o.put("entry", omp.core.Obj.done(wire_entry(l)))
+            reply_json(200, omp.core.Obj.done(move o))
+        },
+        .Err(e) => {
+            tell(.Warn, "auth-broker refresh failed", a.peer, [("id", "$id"), ("error", e.message.clone())])
+            reply_error(if e.message.contains("No credential with id") { 404 } else { 500 }, e.message)
+        },
+    }
+}
+
+priv fn disable_answer(a: BrokerAsk, id: i64, must_match: bool) -> http.Response needs { Book, std.Log, std.sys.Clock } fails { Denied } {
+    let v = body_in(a, if must_match { MATCH_BODY } else { DISABLE_BODY })?
+    let given = omp.core.text_or(v, "cause", "")
+    let cause = if given.is_empty() { "disabled via auth-broker" } else { given }
+    let l = known(id)?
+    if must_match {
+        let wanted = std.json.Value.parse(omp.core.text_or(v, "expectedData", "")) ?? .Null
+        let is_same = same_json(with_fields(wire_login(l), [("type", .Null)]), wanted)
+        if !is_same || !Book.disable(id, cause, l.data, "") {
+            info("auth-broker disable skipped: credential changed", a.peer, [("id", "$id"), ("cause", cause.clone())])
+            fail Denied { status: 409, message: "Credential id=$id no longer matches" }
+        }
+    } else if !Book.disable(id, cause, .Null, "") { fail Denied { status: 404, message: "No credential with id=$id" } }
+    info("auth-broker credential disabled", a.peer, [("id", "$id"), ("cause", cause.clone())])
+    reply_ok()
+}
+
+priv fn upload_answer(a: BrokerAsk) -> http.Response needs { Book, std.Log } fails { Denied } {
+    let v = body_in(a, UPLOAD_BODY)?
+    let provider = omp.core.text_or(v, "provider", "")
+    let saved: Result<Login, AuthError> = try { store_login(login_from(provider, omp.core.at(v, "credential") ?? .Null, "credential")?)? }
+    let l = match saved { .Ok(l) => l, .Err(e) => { tell(.Warn, "auth-broker upload failed", a.peer, [("provider", provider.clone()), ("error", e.message.clone())]); fail Denied { status: 500, message: e.message.clone() } } }
+    let rows = Book.logins(provider, false)
+    info("auth-broker credential upserted", a.peer, [("provider", provider.clone()), ("type", kind_text(l.kind)), ("providerTotal", "${rows.len()}")])
+    let o = omp.core.Obj.new()
+    o.list("entries", rows.map({ r => omp.core.Obj.done(wire_entry(r)) }))
+    reply_json(200, omp.core.Obj.done(move o))
+}
+
+priv fn adopt_answer(a: BrokerAsk) -> http.Response needs { Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Denied } {
+    let v = body_in(a, ADOPT_BODY)?
+    let provider = omp.core.text_or(v, "provider", "")
+    let lease = omp.core.at(v, "sourceLease") ?? .Null
+    let done: Result<Adoption, AuthError> = try { adopt_login(login_from(provider, omp.core.at(v, "credential") ?? .Null, "credential")?, ms_at(lease, "credentialId") ?? 0, omp.core.text_or(lease, "owner", ""))? }
+    match done {
+        .Ok(x) => {
+            info("auth-broker credential adoption", a.peer, [("provider", provider.clone()), ("outcome", x.outcome.clone()), ("reason", x.reason.clone())])
+            let o = omp.core.Obj.new()
+            o.text("outcome", x.outcome)
+            if !x.reason.is_empty() { o.text("reason", x.reason) }
+            reply_json(200, omp.core.Obj.done(move o))
+        },
+        .Err(e) => {
+            tell(.Warn, "auth-broker credential adoption undecided", a.peer, [("provider", provider.clone()), ("error", e.message.clone())])
+            fail Denied { status: 500, message: e.message.clone() }
+        },
+    }
+}
