@@ -7,6 +7,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const SDK = path.join(here, "sdk.mjs");
 const ARKTYPE = path.join(here, "arktype.mjs");
 const ZOD = path.join(here, "zod.mjs");
+const TUI = path.join(here, "tui.mjs");
 const TYPEBOX = path.join(here, "typebox.mjs");
 
 const HOST =
@@ -28,7 +29,7 @@ export function hostFile(specifier, importer = "An extension") {
 	const [, scope, name, rest = ""] = match;
 	if (name === "pi-tui") {
 		if (scope !== "oh-my-pi") throw new Error(noPiTui(specifier, importer));
-		throw new Error(`not ported yet: @oh-my-pi/pi-tui nodes in extensions (imported by ${importer})`);
+		return TUI;
 	}
 	if (name === "omptype") return rest === "/zod" ? ZOD : rest === "/typebox" ? TYPEBOX : ARKTYPE;
 	if (name === "pi-utils" && rest === "/chalk") return path.join(here, "chalk.mjs");
@@ -48,11 +49,17 @@ function withoutTypes(source, has) {
 }
 
 async function hookNode() {
-	const { registerHooks, stripTypeScriptTypes } = await import("node:module");
+	const { createRequire, registerHooks, stripTypeScriptTypes } = await import("node:module");
 	if (!registerHooks || !stripTypeScriptTypes) throw new Error(`Extensions need bun, or node 22.15 or later (this is node ${process.versions.node})`);
 	const known = new Map();
 	for (const file of [SDK, ARKTYPE, ZOD, TYPEBOX]) known.set(file, new Set(Object.keys(await import(pathToFileURL(file).href))));
-	const exported = specifier => known.get(hostFile(specifier)) ?? new Set();
+	const require = createRequire(import.meta.url);
+	const exported = specifier => {
+		const file = hostFile(specifier);
+		// Large and rarely used, so it is not read before somebody asks.
+		if (file === TUI && !known.has(TUI)) known.set(TUI, new Set(Object.keys(require(TUI))));
+		return known.get(file) ?? new Set();
+	};
 	const candidates = base => [".ts", ".js", ".mjs", ".mts", "/index.ts", "/index.js"].map(end => base + end);
 	registerHooks({
 		resolve(specifier, context, next) {
@@ -98,6 +105,7 @@ async function provideFor(file) {
 	if (seen.has(file) || !/\.[mc]?[jt]sx?$/.test(file) || !fs.existsSync(file)) return;
 	seen.add(file);
 	const loader = /x$/.test(file) ? "tsx" : "ts";
+	if (loader === "tsx") for (const name of JSX) await provide(name, file);
 	for (const { path: name } of new Bun.Transpiler({ loader }).scanImports(fs.readFileSync(file, "utf8"))) {
 		if (ANY.test(name)) await provide(name, file);
 		else if (/^\.{0,2}\//.test(name)) await provideFor(tryResolve(name, path.dirname(file)));
@@ -111,6 +119,9 @@ function tryResolve(name, from) {
 		return "";
 	}
 }
+
+/** Names bun itself puts into a file with JSX. */
+const JSX = ["jsx-runtime", "jsx-dev-runtime"].map(name => `@oh-my-pi/pi-tui/${name}`);
 
 /** Names that packages below `node_modules` ask for, where nothing is looked up. */
 const COMMON = ["oh-my-pi", "mariozechner", "earendil-works"].flatMap(scope =>
