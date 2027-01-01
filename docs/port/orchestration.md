@@ -307,12 +307,12 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-224 (P3) With an `ovnfs` binary (`ovnfs.path` or PATH) and backend auto, checkouts replace worktrees; name clashes error with the `ovnfs rm` hint. packages/coding-agent/src/worktree/ovnfs.ts:100
 
 ### Version control library (git / jj)
-- [ ] TASK-225 (P1) Repository discovery walks the filesystem (git dirs, linked worktrees, jj workspaces) without a subprocess; display prefers jj when roots tie. crates/vcs/src/lib.rs:7
-- [ ] TASK-226 (P1) git reads (head, branch, default branch, status summary/porcelain, diff, numstat, changed files, log, ls-files, show) match `git` output, honouring clean/smudge, autocrlf and eol filters. crates/vcs/src/git/filter.rs:1
-- [ ] TASK-227 (P1) Mutations: stage files and individual hunks, unstage, commit (with hooks and configured signing), branches, checkout, restore, reset, clean, stash push/pop, cherry-pick, apply/check patch (binary, 3-way), temp-index read/write tree, worktree add/remove/prune. crates/vcs/src/git/mutate.rs:1
-- [ ] TASK-228 (P1) Network and reftable work runs the `git` binary non-interactively (`GIT_TERMINAL_PROMPT=0`, askpass refused, ambient `GIT_DIR` vars stripped, bounded output, deadline then SIGTERM, SIGKILL); reads pass `--no-optional-locks` and run no repo-configured hooks or filesmonitor. crates/vcs/src/git/cli.rs:12
+- [x] TASK-225 (P1) Repository discovery walks the filesystem (git dirs, linked worktrees, jj workspaces) without a subprocess; display prefers jj when roots tie. crates/vcs/src/lib.rs:7
+- [x] TASK-226 (P1) git reads (head, branch, default branch, status summary/porcelain, diff, numstat, changed files, log, ls-files, show) match `git` output, honouring clean/smudge, autocrlf and eol filters. crates/vcs/src/git/filter.rs:1
+- [x] TASK-227 (P1) Mutations: stage files and individual hunks, unstage, commit (with hooks and configured signing), branches, checkout, restore, reset, clean, stash push/pop, cherry-pick, apply/check patch (binary, 3-way), temp-index read/write tree, worktree add/remove/prune. crates/vcs/src/git/mutate.rs:1
+- [x] TASK-228 (P1) Network and reftable work runs the `git` binary non-interactively (`GIT_TERMINAL_PROMPT=0`, askpass refused, ambient `GIT_DIR` vars stripped, bounded output, deadline then SIGTERM, SIGKILL); reads pass `--no-optional-locks` and run no repo-configured hooks or filesmonitor. crates/vcs/src/git/cli.rs:12
 - [ ] TASK-229 (P2) jj workspaces (no `.git`) support head, label, status, diff, numstat, log, ls-files in process; git-only diff options are rejected. crates/vcs/src/jj/ops.rs:1
-- [ ] TASK-230 (P2) VCS errors keep stderr/stdout for user messages. crates/vcs/src/error.rs:72
+- [x] TASK-230 (P2) VCS errors keep stderr/stdout for user messages. crates/vcs/src/error.rs:72
 
 ### `omp commit`
 - [ ] TASK-231 (P2) `omp commit` with `--push`, `--dry-run`, `--no-changelog`, `--legacy`, `-c/--context`, `-m/--model`; exit 1 when the fallback was used or aborted. packages/coding-agent/src/commands/commit.ts:15
