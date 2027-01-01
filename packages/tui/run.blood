@@ -50,9 +50,11 @@ pub struct Mouse {
 pub struct Window {
     pub cols: u64
     pub rows: u64
-    /// The width or height changed since the last frame. A transcript that should follow the new width is handed over
-    /// again in `done`, with `clear` set.
+    /// The window has a new width, or a multiplexer pushed rows away: a transcript that should follow is handed over again in `done`,
+    /// with `clear` set. It is said once the size stays; the frames before it show the page alone.
     pub resized: bool = false
+    /// The width is another one.
+    pub rewrapped: bool = false
     /// The last frame of this run: hand over all that is finished.
     pub last: bool = false
 }
@@ -70,6 +72,10 @@ pub struct Frame {
     pub over: bool = false
     /// Empties screen and scrollback first.
     pub clear: bool = false
+    /// `done` begins from the start again, below what is there.
+    pub again: bool = false
+    /// The program hands all over again when the width changes.
+    pub rebuilds: bool = false
     pub title: str = ""
     /// Sequences that move no cell: a bell, a notification, a clipboard write.
     pub raw: str = ""
@@ -77,6 +83,8 @@ pub struct Frame {
     pub pictures: str = ""
     /// Milliseconds until the next frame when nothing happens; 0 waits for an event.
     pub wake_in: u64 = 0
+    /// Milliseconds the next frame waits after this one while messages pour in, `tui.maxFps`. A key is answered at once.
+    pub gap: u64 = 16
 }
 
 pub enum Step {
@@ -145,8 +153,6 @@ pub fn Mailbox.close<Msg: std.Portable + std.Storable>(move b: Mailbox<Msg>) {
     std.sync.Channel.release(move inbox)
 }
 
-/// No more frames than this a second while messages pour in; a key is answered at once.
-priv const FRAME_NS: u64 = 16_000_000
 priv const MS: u64 = 1_000_000
 priv const ESC_NS: u64 = 20_000_000
 /// A program that took this long for a turn finds the keys of that time in one read.
@@ -158,15 +164,17 @@ priv const KITTY_ESC_NS: u64 = 1_000_000_000
 priv const QUIET_NS: u64 = 50_000_000
 priv const DRAIN_NS: u64 = 1_000_000_000
 
-/// The mouse and the alternate screen, with what undoes them if the program dies.
-priv const FULL_ON: [u8] = b"\x1b[?1049h\x1b[?1002h\x1b[?1006h"
-priv const FULL_OFF: [u8] = b"\x1b[?1006l\x1b[?1002l\x1b[?1049l"
+/// The window has its size when nothing changed it for so long.
+priv const SETTLE_NS: u64 = 100_000_000
+
+priv const MOUSE_ON: str = "\x1b[?1003h\x1b[?1006h"
+priv const MOUSE_OFF: str = "\x1b[?1006l\x1b[?1003l"
 
 /// The terminal's side of the loop.
 priv struct Desk {
     host: terminal.Host
     paint: Painter
-    modes: terminal.Modes
+    probe: Probe
     stream: terminal.InputStream
     bytes: std.bytes.Bytes
     gate: Gate = Gate {}
@@ -180,11 +188,84 @@ priv struct Desk {
     /// An environment variable decided about synchronized output.
     sync_fixed: bool
     resized: bool = false
+    rewrapped: bool = false
+    /// When the dragging of the window's edge is over; 0 is none going on.
+    settles: u64 = 0
+    /// Nothing is drawn while it is dragged.
+    in_place: bool = false
+    borrows: bool = false
+    rebuilds: bool = false
+    /// The page is somewhere else now.
+    lost: bool = false
+    /// It reached the bottom before the window grew.
+    was_full: bool = false
+    /// The next answer with a place is the cursor's.
+    wants_place: bool = true
+    /// Until then the terminal may say where the cursor is, and nothing is drawn.
+    asks: u64 = 0
+    /// Until then the first frame waits for what the terminal says of itself.
+    first: u64 = 0
+    /// Until then it may say it at all.
+    silent: u64 = 0
+    /// Screen and scrollback are emptied with the next frame on the normal screen.
+    clears: bool = false
+    /// What undoes a screen of its own, and progress at the taskbar, is known to the exit path.
+    knows_screen: bool = false
+    knows_progress: bool = false
+    knows_title: bool = false
     /// Something stood on the page or went into the scrollback.
     spoke: bool = false
     /// The last event of this read was a paste.
     pasted: bool = false
+    /// The terminal opened a second time, where writing never waits; -1 when it cannot be.
+    out: i32 = -1
+    /// The signal that came while the terminal took nothing.
+    cut: Option<i32> = .None
 }
+
+/// How long a terminal that takes nothing is waited for when the program ends anyway.
+priv const GRACE_NS: u64 = 1_000_000_000
+/// How long the loop looks away from the signals meanwhile.
+priv const GLANCE_MS: i32 = 50
+
+/// Waiting is switched off for an opening of our own only: the one on standard output belongs to the shell too.
+priv fn open_apart() -> i32 needs { std.os.Libc } {
+    if !std.os.linux() { return -1 }
+    try { std.os.Libc.open("/proc/self/fd/1", std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | O_NOCTTY, 0)? } catch { std.os.Errno { .. } => -1 }
+}
+priv const O_NOCTTY: i32 = 0x100
+
+/// Writes all of it. A terminal that takes nothing for a while (a paused one, a broken line) is waited for, and a signal ends that;
+/// with `last` it has a second. `false` when the terminal is gone or the wait was cut short.
+priv fn Desk.put(mut d: Desk, ears: Ears, text: str, last: bool) -> bool needs { std.sys.Signals, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let all = std.bytes.of_str(text)
+    if d.out < 0 { return d.host.write(all) }
+    // The library still looks whether the modes came back after a stop.
+    if !d.host.write([]) { return false }
+    let at: u64 = 0
+    let since = d.host.now()
+    while at < all.len() {
+        let (n, code) = try { (std.os.Libc.write(d.out, all[at..all.len()])?, 0i32) } catch { std.os.Errno { code } => (0i64, code) }
+        if n > 0 {
+            at += n.to_u64()
+            since = d.host.now()
+            continue
+        }
+        if code != std.os.EAGAIN && code != std.os.EINTR { return false }
+        let ready = std.os.term_poll(d.out, std.os.POLLOUT, GLANCE_MS)
+        if ready < 0 && ready != -std.os.EINTR { return false }
+        if ready > 0 { continue }
+        if ears.signalled() is .Some(signal) {
+            d.cut = .Some(signal)
+            return false
+        }
+        if last && d.host.now() > since + GRACE_NS { return false }
+    }
+    true
+}
+
+/// The end when something could not be written.
+priv fn Desk.lost_it(d: Desk) -> End { match d.cut { .Some(code) => .Signal { code }, .None => .Gone { why: "stdout failed" } } }
 
 fn stream_with(esc: u64) -> terminal.InputStream {
     terminal.InputStream.with_options(terminal.Decoder.Options { esc_timeout_ns: esc, max_string_bytes: 4096, keep_lock_mods: true })
@@ -198,7 +279,7 @@ pub fn run<S: std.Storable, Msg: std.Portable + std.Storable>(
     mut state: S, ears: Ears, box: Mailbox<Msg>, term: Terminal,
     view: |mut S, Window| -> Frame, on: |mut S, move Msg| -> Step, hear: |mut S, Input| -> Step,
 ) -> End needs { std.sys.Signals, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: true, probes: true, inline: 1 })
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: 1 })
     if !host.is_tty() {
         let _ = terminal.Host.close(move host)
         return .NoTerminal
@@ -206,21 +287,22 @@ pub fn run<S: std.Storable, Msg: std.Portable + std.Storable>(
     let size = host.size()
     let desk = Desk {
         host: move host, paint: Painter.new(size.ws_col.to_u64(), size.ws_row.to_u64(), term.can, term.mux), sync_fixed: term.sync_fixed
-        modes: terminal.Modes { kitty: 7, mouse: false }, stream: stream_with(ESC_NS), bytes: std.bytes.Bytes.new()
+        probe: probe_of(term), in_place: term.in_place, borrows: term.borrows, stream: stream_with(ESC_NS), bytes: std.bytes.Bytes.new()
     }
     // VS Code keeps the marks of an emptied scrollback, and behind ssh nobody knows the terminal.
     desk.paint.marks_again = term.id != "vscode" && !term.ssh
-    if !desk.host.write(std.bytes.of_str(cell_question(term))) {
+    desk.first = desk.host.now() + FIRST_NS
+    desk.silent = desk.host.now() + SILENT_NS
+    if !desk.turns([start_switch()]) || !desk.host.write(std.bytes.of_str(questions(term))) {
         let Desk { host, .. } = move desk
         let _ = terminal.Host.close(move host)
         return .Gone { why: "stdout failed" }
     }
+    desk.out = open_apart()
     let end = turn(mut state, mut desk, ears, box, view, on, hear)
     // Whatever finished last goes into the scrollback, the page stays above the prompt.
-    if !(end is .Gone { .. }) {
-        let _ = desk.show(view(mut state, desk.window(true)), true)
-        desk.drain()
-    }
+    if !(end is .Gone { .. }) && desk.cut is .None && desk.show(ears, view(mut state, desk.window(true)), true) { desk.drain() }
+    if desk.out >= 0 { let _ = try std.os.close(move std.os.from_raw(desk.out)) }
     let is_trace = desk.spoke || end is .Gone { .. }
     let Desk { host, .. } = move desk
     let _ = terminal.Host.close(move host)
@@ -259,6 +341,7 @@ priv fn turn<S: std.Storable, Msg: std.Portable + std.Storable>(
     let stale = true
     let urgent = true
     let drawn: u64 = 0
+    let gap: u64 = 16 * MS
     let wake_at: u64 = 0
     let scratch: [u8; 4096] = [0; 4096]
     loop {
@@ -270,16 +353,34 @@ priv fn turn<S: std.Storable, Msg: std.Portable + std.Storable>(
         }
         let now = desk.host.now()
         if wake_at != 0 && now >= wake_at { stale = true }
-        if stale && (urgent || now >= drawn + FRAME_NS) {
+        if desk.silent != 0 && (desk.probe.open == 0 || now >= desk.silent) {
+            desk.silent = 0
+            if !desk.turns(desk.probe.give_up()) { return .Gone { why: "stdout failed" } }
+            desk.told_keys()
+        }
+        if desk.first != 0 && (desk.probe.open == 0 || now >= desk.first) { desk.first = 0 }
+        if desk.settles != 0 && now >= desk.settles {
+            desk.settle()
+            stale = true
+            urgent = true
+        }
+        if desk.asks != 0 && now >= desk.asks {
+            desk.asks = 0
+            stale = true
+            urgent = true
+        }
+        let waits = desk.asks != 0 || desk.first != 0
+        if !waits && stale && (urgent || now >= drawn + gap) {
             let frame = view(mut state, desk.window(false))
             let wake_in = frame.wake_in
-            if !desk.show(frame, false) { return .Gone { why: "stdout failed" } }
+            gap = frame.gap * MS
+            if !desk.show(ears, frame, false) { return desk.lost_it() }
             stale = false
             urgent = false
             drawn = now
             wake_at = if wake_in == 0 { 0 } else { now + wake_in * MS }
         }
-        let own = if stale { drawn + FRAME_NS } else { wake_at }
+        let own = earliest([if waits { 0 } else if stale { drawn + gap } else { wake_at }, desk.settles, desk.asks, desk.first, desk.silent])
         let gate = desk.gate.due()
         let until = desk.stream.wait_deadline(if gate != 0 && (own == 0 || gate < own) { gate } else { own })
         desk.host.sync_input_deadline(desk.stream.deadline)
@@ -301,8 +402,17 @@ priv fn turn<S: std.Storable, Msg: std.Portable + std.Storable>(
             let n = desk.host.read(std.num.max(desk.host.now(), 1), mut scratch)
             if n < 0 { return .Gone { why: "stdin ended" } }
             report = desk.host.last_read_was_report()
-            if desk.gate.paste_until == 0 { if desk.cells.hear(std.text.from_utf8_lossy(scratch[0..n.to_u64()])) is .Some((width, height)) { said.push(.Cell { width, height }) } }
-            desk.bytes.push_bytes(if report { scratch[0..n.to_u64()].to_vec() } else { desk.gate.pass(scratch[0..n.to_u64()], desk.host.now(), stalled) })
+            let read = scratch[0..n.to_u64()].to_vec()
+            if desk.gate.paste_until == 0 && !report {
+                if desk.cells.hear(std.text.from_utf8_lossy(read.view_of())) is .Some((width, height)) { said.push(.Cell { width, height }) }
+                if desk.wants_place { if place_in(std.text.from_utf8_lossy(read.view_of())) is .Some((at, rest)) {
+                    desk.stands(at.row)
+                    stale = true
+                    urgent = true
+                    read = std.bytes.of_str(rest)
+                } }
+            }
+            desk.bytes.push_bytes(if report { read } else { desk.gate.pass(read.view_of(), desk.host.now(), stalled) })
         } else if desk.gate.due() != 0 {
             desk.bytes.push_bytes(desk.gate.pass([], desk.host.now()))
             // The host follows the bytes itself and holds a new size back while it believes in an open paste.
@@ -310,7 +420,7 @@ priv fn turn<S: std.Storable, Msg: std.Portable + std.Storable>(
         }
         let events = events_of(mut desk.stream, desk.bytes.view_of(), report, desk.host.now())
         for e in events {
-            if !desk.answered(e) { return .Gone { why: "stdout failed" } }
+            if !desk.answered(ears, e) { return desk.lost_it() }
             for input in desk.told(e) { if !(input is .Cell { .. } && desk.cells.scaled) { said.push(input.clone()) } }
         }
         for input in said {
@@ -322,17 +432,14 @@ priv fn turn<S: std.Storable, Msg: std.Portable + std.Storable>(
                 }
             }
         }
-        if desk.resized { 
-            stale = true
-            urgent = true
-        }
         terminal.compact_input(mut desk.stream, mut desk.bytes)
     }
 }
 
 priv fn Desk.window(mut d: Desk, last: bool) -> Window {
-    let w = Window { cols: d.paint.cols, rows: d.paint.rows, resized: d.resized, last }
+    let w = Window { cols: d.paint.cols, rows: d.paint.rows, resized: d.resized, rewrapped: d.rewrapped, last }
     d.resized = false
+    d.rewrapped = false
     w
 }
 
@@ -344,7 +451,51 @@ priv fn Desk.measure(mut d: Desk) needs { terminal.HostSys, std.os.Libc } {
 priv fn Desk.fit(mut d: Desk, cols: u64, rows: u64) {
     if cols == 0 || rows == 0 || (cols == d.paint.cols && rows == d.paint.rows) { return }
     d.paint.resize(cols, rows)
-    d.resized = true
+    d.settles = d.host.now() + SETTLE_NS
+    d.asks = 0
+    d.wants_place = false
+}
+
+/// The window stays as it is now.
+priv fn Desk.settle(mut d: Desk) {
+    d.settles = 0
+    let b = d.paint.settle() ?? return
+    d.lost = true
+    if d.in_place { return }
+    d.rewrapped = b.cols != d.paint.cols
+    d.resized = d.rewrapped || (b.shrank && d.paint.muxed())
+    d.was_full = b.full && b.grew && d.paint.mux == "tmux"
+}
+
+/// The cursor is in this row.
+priv fn Desk.stands(mut d: Desk, row: u64) {
+    let short = d.paint.stand(row)
+    // tmux grows before it says so: a page that stood at the bottom was pulled down with older rows, and a frame may have gone elsewhere.
+    if d.was_full && short && d.rebuilds { d.resized = true }
+    d.was_full = false
+    d.wants_place = false
+    d.asks = 0
+}
+
+/// The first of the times that are set, 0 when none is.
+fn earliest(times: [u64]) -> u64 {
+    let out: u64 = 0
+    for t in times { if t != 0 && (out == 0 || t < out) { out = t } }
+    out
+}
+
+/// Switches, each known to the exit path before it is on.
+priv fn Desk.turns(d: Desk, list: Vec<Switch>) -> bool needs { std.os.Libc, std.os.ExitCleanup } {
+    for s in list { if std.os.term_exit_step_for(1, 1, std.bytes.of_str(s.on), std.bytes.of_str(s.off)) != 0 { return false } }
+    true
+}
+
+/// The painter tells every screen how keys come, and the decoder how long half a key may last.
+priv fn Desk.told_keys(mut d: Desk) {
+    d.paint.kitty = d.probe.kitty
+    d.paint.other_keys = d.probe.other_keys
+    d.paint.wheel = d.probe.wheel
+    if d.probe.kitty != 0 { d.stream.cursor.options.esc_timeout_ns = KITTY_ESC_NS }
 }
 
 /// What the bytes read so far say, with the text of pastes taken out while the bytes are still there.
@@ -364,15 +515,17 @@ fn events_of(mut stream: terminal.InputStream, bytes: [u8], report: bool, now: u
 }
 
 /// Follows what an answer of the terminal allows. `false` when it is gone.
-priv fn Desk.answered(mut d: Desk, h: Heard) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    d.modes.hear(h.event, d.stream.cursor.form)
+priv fn Desk.answered(mut d: Desk, ears: Ears, h: Heard) -> bool needs { std.sys.Signals, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     match h.event {
         .Mode { mode, value } => if mode == 2026 && !d.sync_fixed { d.paint.can.sync = value == 1 || value == 2 }
         .Resize { cols, rows, .. } => d.fit(cols.to_u64(), rows.to_u64())
-        .KittyFlags { .. } => { d.stream.cursor.options.esc_timeout_ns = KITTY_ESC_NS }
+        // Only light or dark was said: the colour itself is asked for.
+        .Background { rgb: .None, .. } => if !d.put(ears, "\x1b]11;?\x1b\\", false) { return false }
         _ => {}
     }
-    d.host.apply(mut d.modes)
+    let ok = d.turns(d.probe.hear(h.event))
+    d.told_keys()
+    ok
 }
 
 priv fn Desk.told(mut d: Desk, h: Heard) -> Vec<Input> {
@@ -402,34 +555,70 @@ fn input_of(event: terminal.Event, text: str, after_paste: bool, kitty: bool) ->
     }
 }
 
+/// Nothing is drawn while the window's edge is dragged. tmux ends a synchronized frame early when its screens change.
+priv fn Desk.keeps_quiet(d: Desk) -> bool { d.in_place || (!d.borrows && d.paint.mux == "tmux" && d.rebuilds && d.paint.can.sync && !d.paint.is_aside()) }
+
+/// The exit path knows the way back from the alternate screen.
+priv fn Desk.know_screen(mut d: Desk) -> bool needs { std.os.Libc, std.os.ExitCleanup } {
+    if d.knows_screen { return true }
+    d.knows_screen = true
+    d.turns([Switch { on: "", off: "$MOUSE_OFF\x1b[?1049l" }])
+}
+
 /// Puts a frame on the screen. `false` when the terminal is gone.
-priv fn Desk.show(mut d: Desk, f: Frame, last: bool) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn Desk.show(mut d: Desk, ears: Ears, f: Frame, last: bool) -> bool needs { std.sys.Signals, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let out = ""
     if f.title != "" && f.title != d.title {
         d.title = f.title.clone()
+        if !d.knows_title {
+            d.knows_title = true
+            if !d.turns([Switch { on: "\x1b[22;0t", off: "\x1b[23;0t" }]) { return false }
+        }
         out.push("\x1b]0;${harmless(f.title)}\x07")
     }
-    out.push(f.raw)
-    let fills = f.full is .Some(_) && !last
-    if fills != d.full {
-        d.full = fills
-        // Known to the exit path before it is switched on, so a crash leaves the shell its screen.
-        if fills && std.os.term_exit_step_for(1, 1, FULL_ON, FULL_OFF) != 0 { return false }
-        if !fills { out.push("\x1b[?1006l\x1b[?1002l") }
+    if !d.knows_progress && f.raw.contains("\x1b]9;4;") {
+        d.knows_progress = true
+        if !d.turns([Switch { on: "", off: "\x1b]9;4;0;\x07" }]) { return false }
     }
-    if f.clear {
+    out.push(f.raw)
+    d.rebuilds = f.rebuilds
+    d.clears = d.clears || f.clear
+    if f.clear || f.again {
         d.waiting.clear()
-        out.push(d.paint.clear())
+        d.paint.let_go()
     }
     for l in f.done { d.waiting.push(l.clone()) }
     d.spoke = d.spoke || f.clear || !d.waiting.is_empty() || !f.page.is_empty()
-    out.push(match f.full {
-        .Some(lines) if !last => d.paint.draw_full(lines, f.cursor, f.pictures)
-        _ => {
-            let rows: Vec<Line> = std.mem.take(mut d.waiting)
-            d.paint.over = f.over
-            d.paint.draw(rows, f.page, f.cursor, f.pictures)
+    let fills = f.full is .Some(_) && !last
+    if d.full && !fills { out.push(MOUSE_OFF) }
+    let begins = fills && !d.full
+    d.full = fills
+    if fills {
+        if !d.know_screen() { return false }
+        let .Some(lines) = f.full else { return true }
+        out.push(d.paint.draw_full(lines, f.cursor, f.pictures))
+        if begins { out.push(MOUSE_ON) }
+    } else if d.settles != 0 && !last {
+        // What is finished waits until the window has its size.
+        if !d.keeps_quiet() {
+            if !d.know_screen() { return false }
+            out.push(d.paint.draw_aside(f.page, f.cursor, f.pictures))
+        } else if !d.paint.muxed() && !d.paint.is_aside() { out.push(d.paint.wipe()) }
+    } else if d.lost && !d.clears && !last {
+        out.push("${d.paint.home()}\x1b[6n")
+        d.lost = false
+        d.wants_place = true
+        d.asks = d.host.now() + PLACE_NS
+    } else {
+        d.lost = false
+        let lead = ""
+        if d.clears {
+            d.clears = false
+            lead = d.paint.clear()
         }
-    })
-    out == "" || d.host.write(std.bytes.of_str(out))
+        let rows: Vec<Line> = std.mem.take(mut d.waiting)
+        d.paint.over = f.over
+        out.push(d.paint.draw(rows, f.page, f.cursor, "$lead${f.pictures}"))
+    }
+    out == "" || d.put(ears, out, last)
 }
