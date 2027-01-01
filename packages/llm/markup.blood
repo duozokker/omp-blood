@@ -1,0 +1,391 @@
+/// Keeps live markup out of the prompt of a model whose reply text is parsed.
+///
+/// A file, page or message may hold markup the reader of replies acts on: a tool call written as text, the header of an edit, a
+/// reasoning tag. The model would only have to repeat it. So in the copy that is sent each such opener gets a zero-width space, and
+/// one is taken out again of what the model copies into arguments and text. The stored history stays as it is.
+///
+/// A turn with signed thinking on Anthropic Messages goes back as the model wrote it, since the signature may cover its text; what was
+/// taken out of it is noted in `restoredMarkup`. Mirrors upstream's `utils/tool-markup-defuse.ts`.
+namespace omp.llm
+
+priv const GAP: str = "\u{200b}"
+/// The bar in DeepSeek's own tokens.
+priv const BAR: str = "｜"
+/// Where a text block notes the gaps that were taken out of it.
+pub const RESTORED: str = "restoredMarkup"
+
+/// What has to follow an opener's first letters.
+priv enum Rest {
+    Exact { text: str },
+    /// `DSML` and a bar of either kind.
+    Dsml,
+    /// The same with its first bar, for a gap that the model moved.
+    BarredDsml,
+    /// A name of DeepSeek's chat template with at least one of its bars.
+    Template,
+    /// Anything of the shape `｜name｜>`, which DeepSeek's encoder reads as a token.
+    Token,
+    /// The same without the first bar, for a gap that the model moved.
+    TokenBody,
+    /// `:open`, `:find`, … of an edit.
+    Edit,
+    /// The same, but not at the start of a row: there it is an operation omp itself suggests.
+    QuotedEdit,
+}
+
+priv struct Opener { lead: str, rest: Rest }
+
+priv const TEMPLATE: [str; 16] = [
+    "tool_calls_begin", "tool_calls_end", "tool_call_begin", "begin_of_sentence", "end_of_sentence", "User", "Assistant", "search_begin"
+    "search_end", "fim_hole", "fim_begin", "fim_end", "tool_outputs_begin", "tool_outputs_end", "tool_output_begin", "tool_output_end"
+]
+
+priv fn exact(lead: str, rests: Vec<str>) -> Vec<Opener> { rests.map({ r => Opener { lead: lead.clone(), rest: .Exact { text: r.clone() } } }) }
+
+priv fn joined(lists: Vec<Vec<Opener>>) -> Vec<Opener> {
+    let out: Vec<Opener> = []
+    for l in lists { for o in l { out.push(o.clone()) } }
+    out
+}
+
+/// What is read as reasoning in a reply.
+priv fn thinking_openers() -> Vec<Opener> {
+    joined([exact("<", ["think>", "thinking>", "scratchpad>", "|channel>thought\n", "|channel|>analysis<|message|>", "/think>"]), exact("`", ["``thinking\n"])])
+}
+
+priv fn encoder_openers() -> Vec<Opener> { [Opener { lead: "<", rest: .Token }, Opener { lead: BAR, rest: .Exact { text: "DSML｜" } }] }
+
+/// What is read as a tool call, by the grammar the catalogue names for the model.
+priv fn call_openers(grammar: str) -> Vec<Opener> {
+    match grammar {
+        "dsml" => joined([[Opener { lead: "|", rest: .Dsml }, Opener { lead: BAR, rest: .Dsml }], exact("<", ["think>", "/think>", "|EOT|>"]), [Opener { lead: "<", rest: .Template }, Opener { lead: "<", rest: .Token }]]),
+        "kimi" => exact("<", ["|tool_calls_section_begin|>", "|tool_calls_section_end|>", "|tool_call_begin|>", "|tool_call_end|>", "|tool_call_argument_begin|>", "think>", "/think>", "|im_system|>"]),
+        "qwen" => exact("<", ["tool_calls>", "tool_call>"]),
+        _ => [],
+    }
+}
+
+/// Where DeepSeek puts the gap when it copies: only ever taken out there.
+priv fn moved_openers() -> Vec<Opener> { [Opener { lead: BAR, rest: .TokenBody }, Opener { lead: "</", rest: .BarredDsml }, Opener { lead: "<", rest: .BarredDsml }] }
+
+priv fn stands_at(text: str, at: u64, word: str) -> bool { std.text.matches_at(text, at, word) }
+
+priv fn past_gaps(text: str, from: u64) -> u64 {
+    let at = from
+    while stands_at(text, at, GAP) { at += GAP.len() }
+    at
+}
+
+priv fn is_word_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// A template name at `from`, whose `_` may be DeepSeek's `▁`; answers the place behind it.
+priv fn past_name(text: str, from: u64, name: str) -> Option<u64> {
+    let at = from
+    for i in 0..name.len() {
+        if name.byte(i) == '_' && stands_at(text, at, "▁") { at += 3 } else if at < text.len() && text.byte(at) == name.byte(i) { at += 1 } else { return .None }
+    }
+    .Some(at)
+}
+
+/// 1 to 64 letters of a token's name and then `｜>`.
+priv fn ends_token(text: str, from: u64, takes_gaps: bool) -> bool {
+    let at = from
+    for n in 0..65 {
+        if n > 0 && stands_at(text, at, "｜>") { return true }
+        if at >= text.len() { return false }
+        if is_word_byte(text.byte(at)) || text.byte(at) == '.' { at += 1 }
+        else if stands_at(text, at, BAR) || stands_at(text, at, "▁") || takes_gaps && stands_at(text, at, GAP) { at += 3 }
+        else { return false }
+    }
+    false
+}
+
+priv fn names_dsml(text: str, at: u64) -> bool { stands_at(text, at, "DSML|") || stands_at(text, at, "DSML｜") }
+
+priv fn names_edit(text: str, at: u64) -> bool {
+    for word in [":open", ":find", ":repn", ":rep", ":before", ":after"] {
+        let end = at + word.len()
+        if stands_at(text, at, word) && (end == text.len() || !is_word_byte(text.byte(end))) { return true }
+    }
+    false
+}
+
+priv fn opens_row(text: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && text.byte(i - 1) == '\\' { i -= 1 }
+    i == 0 || text.byte(i - 1) == '\n'
+}
+
+/// Whether the rest of the opener whose lead stands at `lead_at` follows at `at`.
+priv fn Rest.follows(r: Rest, text: str, lead_at: u64, at: u64) -> bool {
+    match r {
+        .Exact { text: word } => stands_at(text, at, word),
+        .Dsml => names_dsml(text, at),
+        .BarredDsml => stands_at(text, at, "|") && names_dsml(text, at + 1) || stands_at(text, at, BAR) && names_dsml(text, at + BAR.len()),
+        .Template => {
+            let has_bar = stands_at(text, at, BAR)
+            let from = if has_bar { at + BAR.len() } else { at }
+            TEMPLATE.to_vec().any({ name => match past_name(text, from, name) {
+                .Some(end) => stands_at(text, end, "｜>") || has_bar && stands_at(text, end, ">"),
+                .None => false,
+            } })
+        },
+        .Token => stands_at(text, at, BAR) && ends_token(text, at + BAR.len(), true),
+        .TokenBody => lead_at > 0 && text.byte(lead_at - 1) == '<' && ends_token(text, at, false),
+        .Edit => names_edit(text, at),
+        .QuotedEdit => !opens_row(text, lead_at) && names_edit(text, at),
+    }
+}
+
+/// The openers one kind of text is kept free of.
+priv struct Markup { openers: Vec<Opener>, moved: Vec<Opener> }
+
+/// Writes a gap behind every live opener, or takes one out behind every opener that has some. `.None` when nothing changes.
+priv fn Markup.pass(m: Markup, text: str, hides: bool) -> Option<str> {
+    let out = ""
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        // 0xEF starts DeepSeek's bar.
+        if c != '<' && c != '`' && c != '@' && c != '|' && c != 0xEF {
+            at += 1
+            continue
+        }
+        let step = opener_at(m.openers, text, at, hides)
+        if step == 0 && !hides { step = opener_at(m.moved, text, at, false) }
+        if step == 0 {
+            at += 1
+            continue
+        }
+        out.push(text[kept..at + step])
+        kept = at + step
+        if hides { out.push(GAP) } else { kept += GAP.len() }
+        at = kept
+    }
+    if kept == 0 { return .None }
+    out.push(text[kept..text.len()])
+    .Some(out)
+}
+
+/// Length of the opener standing at `at`, 0 for none. Without `hides` only one with a gap behind it counts.
+priv fn opener_at(list: [Opener], text: str, at: u64, hides: bool) -> u64 {
+    for o in list {
+        if !stands_at(text, at, o.lead) { continue }
+        let end = at + o.lead.len()
+        if !hides && !stands_at(text, end, GAP) { continue }
+        if o.rest.follows(text, at, past_gaps(text, end)) { return o.lead.len() }
+    }
+    0
+}
+
+/// The value with every text and field name in it changed, or `.None` when nothing changes.
+priv fn Markup.pass_value(m: Markup, v: std.json.Value, hides: bool) -> Option<std.json.Value> {
+    match v {
+        .Str(s) => match m.pass(s, hides) { .Some(x) => .Some(.Str(x)), .None => .None },
+        .List { items } => {
+            let changed = false
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let x = m.pass_value(items[i], hides)
+                if x is .Some(_) { changed = true }
+                out.push(x ?? items[i].clone())
+            }
+            if changed { .Some(omp.core.list(move out)) } else { .None }
+        },
+        .Object { .. } => {
+            let changed = false
+            let out = omp.core.Obj.new()
+            omp.core.each_field(v) { key, value =>
+                let k = m.pass(key, hides)
+                let x = m.pass_value(value, hides)
+                if k is .Some(_) || x is .Some(_) { changed = true }
+                out.put(k ?? key.clone(), x ?? value.clone())
+            }
+            if changed { .Some(omp.core.Obj.done(move out)) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Everything one request is kept free of.
+pub struct Shield {
+    /// Old reasoning too: this host reads tokens out of it.
+    priv covers_thinking: bool
+    priv content: Markup
+    /// The system prompt, where omp itself explains how to edit.
+    priv instructions: Markup
+    /// The edit tool's results.
+    priv edit_results: Markup
+    /// Names under which the edit tool goes, when its payload has headers.
+    priv edit_tools: Vec<str>
+}
+
+/// Whether the request goes to the makers' own endpoint, which never mixes reasoning into text.
+priv fn reaches_official(m: omp.core.Model) -> bool {
+    quirk(m, "officialEndpoint") && (m.provider != "anthropic" || m.api != "anthropic-messages" || omp.llm.wire.is_claude_api(omp.llm.wire.anthropic_url(m)))
+}
+
+/// The edit tool whose payload is steered by `@@:open`, `@@:find` … rows.
+priv fn has_edit_rows(t: omp.core.ToolSpec) -> bool { t.name == "edit" && match t.grammar { .Some((_, g)) => g.contains("@@:find"), .None => false } }
+
+/// What a reply of this model is read for, or nothing when none of its text is.
+pub fn Shield.of(req: omp.core.ModelRequest) -> Option<Shield> {
+    let m = req.model
+    let edit_tools: Vec<str> = []
+    for t in req.tools {
+        if !has_edit_rows(t) { continue }
+        edit_tools.push(t.name.clone())
+        if t.wire_name is .Some(w) { edit_tools.push(w.clone()) }
+    }
+    let grammar = quirk_text(m, "streamMarkupHealingPattern")
+    let calls = call_openers(grammar)
+    let thinks = !reaches_official(m)
+    let encodes = quirk(m, "neutralizeDeepseekSpecialTokens")
+    if calls.is_empty() && !thinks && !encodes && edit_tools.is_empty() { return .None }
+    let none: Vec<Opener> = []
+    let all = joined([calls.clone(), if thinks { thinking_openers() } else { none.clone() }, if encodes { encoder_openers() } else { none.clone() }])
+    let moved = if grammar == "dsml" || encodes { moved_openers() } else { none.clone() }
+    let edit: Vec<Opener> = [Opener { lead: "@@", rest: .Edit }]
+    let quoted: Vec<Opener> = [Opener { lead: "@@", rest: .QuotedEdit }]
+    .Some(Shield {
+        covers_thinking: encodes
+        content: Markup { openers: if !calls.is_empty() || !edit_tools.is_empty() { joined([all.clone(), edit]) } else { all.clone() }, moved: moved.clone() }
+        instructions: Markup { openers: all.clone(), moved: moved.clone() }
+        edit_results: Markup { openers: joined([all.clone(), quoted]), moved: moved.clone() }
+        edit_tools
+    })
+}
+
+/// A host signed reasoning of this turn and may check it against the rest.
+priv fn is_signed(m: omp.core.Message) -> bool {
+    m.content.any({ b => match b {
+        .Thinking { signature: .Some(s), .. } => !s.trim().is_empty(),
+        .Other(v) => omp.core.text_or(v, "type", "") == "redactedThinking",
+        _ => false,
+    } })
+}
+
+/// Arguments nobody could read quote the model's own reply. They stay, or the model would copy the harmless spelling next time.
+priv fn is_refused(c: omp.core.ToolCall) -> bool { omp.core.at(c.arguments, "__parseError") is .Some(_) }
+
+/// The text as the model wrote it; `.None` when that is how it stands here.
+priv fn Shield.as_written(s: Shield, text: str, carry: Vec<(str, std.json.Value)>) -> Option<str> {
+    let note = omp.core.field(carry, RESTORED) ?? return .None
+    // Somebody rewrote the text since.
+    if omp.core.uint_at(note, "length") != .Some(omp.util.utf16_len(text)) { return s.content.pass(text, true) }
+    let gaps = omp.core.items_at(note, "offsets").map({ v => v.as_u64() ?? 0 })
+    let out = ""
+    let next: u64 = 0
+    let unit: u64 = 0
+    for c in text.chars() {
+        while next < gaps.len() && gaps[next] <= unit {
+            out.push(GAP)
+            next += 1
+        }
+        out.push_char(c)
+        unit += if c > 0xffff { 2 } else { 1 }
+    }
+    while next < gaps.len() {
+        out.push(GAP)
+        next += 1
+    }
+    .Some(out)
+}
+
+/// Length and places of the gaps that `restored` lacks of `written`.
+priv fn gaps_taken_out(written: str, restored: str) -> std.json.Value {
+    let offsets: Vec<std.json.Value> = []
+    let at: u64 = 0
+    let unit: u64 = 0
+    for c in written.chars() {
+        let word = ""
+        word.push_char(c)
+        if stands_at(restored, at, word) {
+            at += word.len()
+            unit += if c > 0xffff { 2 } else { 1 }
+        } else { offsets.push(std.json.Value.from_u64(unit)) }
+    }
+    let o = omp.core.Obj.new()
+    o.put("length", std.json.Value.from_u64(omp.util.utf16_len(restored)))
+    o.list("offsets", offsets)
+    omp.core.Obj.done(move o)
+}
+
+priv fn Shield.hide_block(s: Shield, b: omp.core.Block, map: Markup, as_signed: bool) -> Option<omp.core.Block> {
+    match b {
+        .Text { text, carry } => match if as_signed { s.as_written(text, carry) } else { map.pass(text, true) } {
+            .Some(x) => .Some(.Text { text: x, carry: carry.clone() }),
+            .None => .None,
+        },
+        .Call(call) => {
+            if is_refused(call) { return .None }
+            // A header the model copied into an edit stays harmless for the edit's own reader.
+            let by = if s.edit_tools.contains(call.name) { s.instructions } else { map }
+            let arguments = by.pass_value(call.arguments, true) ?? return .None
+            let out = call.clone()
+            out.arguments = arguments
+            .Some(.Call { call: out })
+        },
+        .Thinking { text, signature, carry } => {
+            if !s.covers_thinking { return .None }
+            let x = map.pass(text, true) ?? return .None
+            .Some(.Thinking { text: x, signature: signature.clone(), carry: carry.clone() })
+        },
+        _ => .None,
+    }
+}
+
+/// The request as it is sent, or `.None` when there was nothing to hide.
+pub fn Shield.hide(s: Shield, req: omp.core.ModelRequest) -> Option<omp.core.ModelRequest> {
+    let out: Option<omp.core.ModelRequest> = .None
+    for i in 0..req.system.len() {
+        if s.instructions.pass(req.system[i], true) is .Some(x) {
+            let r = out ?? req.clone()
+            r.system[i] = x
+            out = .Some(r)
+        }
+    }
+    let refused: Vec<str> = []
+    for m in req.messages { for c in m.calls() { if is_refused(c) { refused.push(c.id.clone()) } } }
+    for i in 0..req.messages.len() {
+        let m = req.messages[i]
+        if m.role == .ToolResult && refused.contains(m.call_id) { continue }
+        let as_signed = req.model.api == "anthropic-messages" && m.role == .Assistant && m.api == req.model.api && is_signed(m)
+        let map = if m.role == .ToolResult && s.edit_tools.contains(m.tool) { s.edit_results } else { s.content }
+        for n in 0..m.content.len() {
+            if s.hide_block(m.content[n], map, as_signed) is .Some(b) {
+                let r = out ?? req.clone()
+                r.messages[i].content[n] = b
+                out = .Some(r)
+            }
+        }
+    }
+    out
+}
+
+pub fn Shield.restored_call(s: Shield, call: omp.core.ToolCall) -> omp.core.ToolCall {
+    let by = if s.edit_tools.contains(call.name) { s.instructions } else { s.content }
+    let arguments = by.pass_value(call.arguments, false) ?? return call.clone()
+    let out = call.clone()
+    out.arguments = arguments
+    out
+}
+
+/// The whole answer without the gaps the model copied. `had_gaps` tells whether the request had any.
+pub fn Shield.restore(s: Shield, reply: omp.core.Reply, had_gaps: bool) -> omp.core.Reply {
+    let out = reply.clone()
+    let notes = reply.message.api == "anthropic-messages" && is_signed(reply.message)
+    for i in 0..reply.message.content.len() {
+        match reply.message.content[i] {
+            .Call(call) => if had_gaps { out.message.content[i] = .Call { call: s.restored_call(call) } },
+            .Text { text, carry } => if s.content.pass(text, false) is .Some(x) {
+                let more = carry.clone()
+                if notes { more.push((RESTORED.clone(), gaps_taken_out(text, x))) }
+                out.message.content[i] = .Text { text: x, carry: more }
+            },
+            _ => {},
+        }
+    }
+    out
+}
