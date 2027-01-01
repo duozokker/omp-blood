@@ -1,0 +1,170 @@
+/// The run itself: every model after the other, its questions a few at a time.
+namespace omp.extras.bench
+
+@derive(Copy, Eq, Show)
+pub enum RowState { Queued, Running, Done }
+
+/// Where one model stands.
+pub struct Row {
+    pub target: Target
+    pub state: RowState = .Queued
+    /// By the number of the run; those at work are missing.
+    pub runs: Vec<Option<Run>> = []
+    pub phases: Vec<PhaseReport> = []
+    pub pairs: Vec<PairReport> = []
+    /// Questions, or pairs with `--cache`.
+    pub total: u64
+    pub done: u64 = 0
+    pub failed: u64 = 0
+    pub at_work: u64 = 0
+}
+
+pub fn Row.finished(r: Row) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for x in r.runs { if x is .Some(run) { out.push(run.clone()) } }
+    out
+}
+
+pub struct Bench { pub plan: Plan, pub rows: Vec<Row>, priv next: u64 = 0, priv printed: u64 = 0, priv started: u64 = 0 }
+
+pub fn Bench.new(plan: Plan, targets: Vec<Target>) -> Bench {
+    let total = match plan.cache { .Some(c) => c.pairs, .None => plan.runs }
+    Bench { plan: plan.clone(), rows: targets.map({ t => Row { target: t.clone(), total } }) }
+}
+
+priv fn new_id() -> str needs { std.sys.Clock, std.sys.Random } { match (try std.Uuid.v7()) { .Ok(u) => u.text().clone(), .Err(_) => "00000000-0000-7000-8000-000000000000" } }
+priv fn dice() -> u64 needs { std.sys.Random } { match (try std.sys.Random.bytes(1)) { .Ok(b) => b[0].to_u64(), .Err(_) => 0 } }
+
+/// Runs everything and prints what each run gave. `prefix` is the long text of `--cache`.
+pub fn run(bench: std.sync.Shared<std.sync.Mutex<Bench>>, prefix: str, color: bool) needs { Desk, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let (plan, targets) = std.sync.Shared.with_mutex(bench) { mut b => (b.plan.clone(), b.rows.map({ r => r.target.clone() })) }
+    for i in 0..targets.len() {
+        let t = targets[i].clone()
+        if !plan.is_json { Desk.say("${shade(t.label, "1", color)}${if t.selector == t.label { "" } else { shade(" (${t.selector})", "2", color) }}") }
+        std.sync.Shared.with_mutex(bench) { mut b => b.rows[i].state = .Running }
+        Desk.moved()
+        if !t.trouble.is_empty() {
+            let bad = Run { result: .Err(t.trouble.clone()) }
+            if !plan.is_json { Desk.say(run_line(bad, 0, plan.runs, plan.kinds.len() > 1, color)) }
+            std.sync.Shared.with_mutex(bench) { mut b =>
+                b.rows[i].runs = [.Some(bad.clone())]
+                b.rows[i].state = .Done
+            }
+            continue
+        }
+        if plan.cache is .Some(c) { run_pairs(bench, i, t, c, plan.max_tokens ?? 64, prefix) } else { run_steps(bench, i, t, plan, color) }
+        std.sync.Shared.with_mutex(bench) { mut b => b.rows[i].state = .Done }
+        if !plan.is_json && plan.cache is .Some(c) {
+            let pairs = std.sync.Shared.with_mutex(bench) { mut b => b.rows[i].pairs.clone() }
+            for n in 0..pairs.len() { Desk.say(pair_line(pairs[n], n, c.pairs, color)) }
+        }
+    }
+}
+
+priv fn run_steps(bench: std.sync.Shared<std.sync.Mutex<Bench>>, row: u64, t: Target, plan: Plan, color: bool) needs { Desk, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let offset: u64 = 0
+    for s in plan.steps {
+        if !plan.is_json && s.phase is .Some(p) { Desk.say("  ${shade(p.label(), "1", color)} ${shade("· ${s.width} concurrent · ${s.runs} runs", "2", color)}") }
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(bench) { mut b =>
+            b.next = 0
+            b.printed = 0
+            b.started = now
+            for _ in 0..s.runs { b.rows[row].runs.push(.None) }
+        }
+        scope {
+            let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..std.num.min(s.runs, s.width) { hands.push_linear(fork { work(bench, row, t, plan, s, offset, color) }) }
+            for h in move hands { std.tasks.Task.join_ok(move h) }
+        }
+        offset += s.runs
+        if plan.is_json || s.phase is .None || s.phase == .Some(.Prefill) { continue }
+        let last = std.sync.Shared.with_mutex(bench) { mut b => b.rows[row].phases[b.rows[row].phases.len() - 1].clone() }
+        Desk.say("    ${shade("aggregate", "2", color)} ${std.text.fmt_f64_fixed(last.together, 1)} tok/s ${shade("over ${short_ms(last.wall_ms)} wall", "2", color)}")
+    }
+}
+
+/// Takes questions of a step until there are none.
+priv fn work(bench: std.sync.Shared<std.sync.Mutex<Bench>>, row: u64, t: Target, plan: Plan, s: Step, offset: u64, color: bool) needs { Desk, std.sys.Clock, std.sys.Random } {
+    loop {
+        let i = std.sync.Shared.with_mutex(bench) { mut b =>
+            b.next += 1
+            if b.next <= s.runs { b.rows[row].at_work += 1 }
+            b.next - 1
+        }
+        if i >= s.runs { return }
+        Desk.moved()
+        let kind = s.kinds[i % s.kinds.len()]
+        let (result, _, _) = ask(request(t, [plan.question(kind, t.model.context_window, dice(), new_id())], plan.max_tokens ?? kind.most_tokens(), new_id()))
+        let run = Run { kind: .Some(kind), phase: s.phase, result }
+        // Runs end in any order; their lines come in that of their numbers, so whoever closes a gap prints what waited for it.
+        let now = std.sys.Clock.now()
+        let lines: Vec<str> = std.sync.Shared.with_mutex(bench) { mut b =>
+            b.rows[row].runs[offset + i] = .Some(run.clone())
+            b.rows[row].at_work -= 1
+            b.rows[row].done += 1
+            if run.result is .Err(_) { b.rows[row].failed += 1 }
+            let so_far: Vec<Run> = []
+            for n in offset..offset + s.runs { if b.rows[row].runs[n] is .Some(r) { so_far.push(r.clone()) } }
+            if s.phase is .Some(p) {
+                let report = phase_report(p, s.width, so_far, (now - b.started).to_f64() / 1_000_000.0)
+                b.rows[row].phases = b.rows[row].phases.filter({ x => x.phase != p })
+                b.rows[row].phases.push(report)
+            }
+            let out: Vec<str> = []
+            while b.printed < s.runs {
+                let .Some(r) = b.rows[row].runs[offset + b.printed].clone() else { break }
+                out.push(run_line(r, b.printed, s.runs, s.kinds.len() > 1, color))
+                b.printed += 1
+            }
+            out
+        }
+        if plan.is_json || lines.is_empty() { Desk.moved() } else { Desk.say(std.text.join(lines, "\n")) }
+    }
+}
+
+priv fn run_pairs(bench: std.sync.Shared<std.sync.Mutex<Bench>>, row: u64, t: Target, c: CachePlan, most: u64, prefix: str) needs { Desk, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let got = std.sync.Shared.new_mutex<Vec<(u64, PairReport)>>([])
+    defer std.sync.Shared.release_mutex(move got)
+    std.sync.Shared.with_mutex(bench) { mut b => b.next = 0 }
+    scope {
+        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..std.num.min(c.pairs, c.width) { hands.push_linear(fork { work_pairs(bench, row, t, c.pairs, most, prefix, got) }) }
+        for h in move hands { std.tasks.Task.join_ok(move h) }
+    }
+    let pairs = std.sync.Shared.with_mutex(got) { mut g => g.clone() }
+    pairs.sort_by({ a, b => if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater } })
+    std.sync.Shared.with_mutex(bench) { mut b => for (_, p) in pairs {
+        for h in [p.cold.clone(), p.warm.clone()] { b.rows[row].runs.push(.Some(Run { result: h.result.clone() })) }
+        b.rows[row].pairs.push(p.clone())
+    } }
+}
+
+priv fn work_pairs(bench: std.sync.Shared<std.sync.Mutex<Bench>>, row: u64, t: Target, count: u64, most: u64, prefix: str, got: std.sync.Shared<std.sync.Mutex<Vec<(u64, PairReport)>>>) needs { Desk, std.sys.Clock, std.sys.Random } {
+    loop {
+        let i = std.sync.Shared.with_mutex(bench) { mut b =>
+            b.next += 1
+            if b.next <= count { b.rows[row].at_work += 1 }
+            b.next - 1
+        }
+        if i >= count { return }
+        Desk.moved()
+        // Both halves keep the login, as a cache belongs to an account.
+        let (name, session) = (new_id(), new_id())
+        let halves: Vec<HalfReport> = []
+        for letter in ["A", "B"] {
+            let req = request(t, [stable_text(prefix, name), page("cache-suffix", "variant", letter)], most, session)
+            req.options.push(("promptCacheKey", .Str("bench-cache:$name")))
+            req.options.push(("statefulResponses", .Bool(false)))
+            let (result, usage, seen) = ask(req)
+            halves.push(HalfReport { is_warm: letter == "B", result, usage, seen })
+        }
+        std.sync.Shared.with_mutex(got) { mut g => g.push((i, PairReport { cold: halves[0].clone(), warm: halves[1].clone() })) }
+        std.sync.Shared.with_mutex(bench) { mut b =>
+            b.rows[row].at_work -= 1
+            b.rows[row].done += 1
+            for h in halves { if h.result is .Err(_) { b.rows[row].failed += 1 } }
+        }
+        Desk.moved()
+    }
+}
