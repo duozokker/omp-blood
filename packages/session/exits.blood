@@ -1,0 +1,283 @@
+/// A turn whose process ended in the middle of it: what it left open, and how the transcript is closed when the session
+/// is opened again or copied while its owner may still work.
+namespace omp.session
+
+priv const EVAL_STATE: str = "eval-state-context"
+const CUT_TURN: str = "Previous OMP process exited before completing the turn."
+
+/// A tool call without a result at the end of a branch.
+pub struct PendingCall {
+    pub id: str = ""
+    pub name: str
+    pub args: std.json.Value = .Null
+    /// When it began to run, as far as anybody noted it.
+    pub started: Option<str> = .None
+}
+
+/// The model to name in the closing record when the branch has no answer yet.
+pub struct AnswerModel { pub api: str, pub provider: str, pub model: str }
+
+priv struct ExitMark { kind: str, at: str, pending: bool }
+
+/// What precedes the closing record: the last answer, and when the process ended.
+priv struct CutTurn { answer: std.json.Value = .Null, at: str }
+
+priv fn has_role(e: omp.core.Entry, role: str) -> bool { e.kind == "message" && omp.core.text_or(message_of(e), "role", "") == role }
+
+priv fn note_data(e: omp.core.Entry, kind: str) -> Option<std.json.Value> {
+    if e.kind != "custom" || omp.core.text_or(e.body, "customType", "") != kind { .None } else { omp.core.at(e.body, "data") }
+}
+
+/// The notes of an exit are only believed when they are whole.
+priv fn names_pending(data: std.json.Value) -> bool {
+    let all = omp.core.items_at(data, "pendingToolCalls")
+    !all.is_empty() && all.all({ c => omp.core.text_at(c, "toolName") is .Some(_) })
+}
+
+priv fn exit_mark(e: omp.core.Entry) -> Option<ExitMark> {
+    let data = note_data(e, "session_exit") ?? return .None
+    let kind = omp.core.text_at(data, "kind") ?? return .None
+    let at = omp.core.text_at(data, "recordedAt") ?? return .None
+    if omp.core.text_at(data, "reason") is .None || !["normal", "signal", "fatal", "process_exit"].any({ k => k == kind }) { return .None }
+    .Some(ExitMark { kind, at, pending: names_pending(data) })
+}
+
+priv fn tool_calls_in(answer: std.json.Value) -> Vec<PendingCall> {
+    let out: Vec<PendingCall> = []
+    for part in omp.core.items_at(answer, "content") {
+        let (id, name) = (omp.core.text_at(part, "id"), omp.core.text_at(part, "name"))
+        if omp.core.text_or(part, "type", "") != "toolCall" || (id is .None && name is .None) { continue }
+        out.push(PendingCall { id: id ?? "", name: name ?? "unknown", args: omp.core.at(part, "arguments") ?? .Null })
+    }
+    out
+}
+
+/// The calls of the last answer that have no result, and calls somebody noted as started.
+pub fn pending_calls(branch: Vec<omp.core.Entry>) -> Vec<PendingCall> {
+    let first = branch.len()
+    while first > 0 {
+        if branch[first - 1].kind == "reset_boundary" { break }
+        first -= 1
+        if has_role(branch[first], "assistant") { break }
+    }
+    let out: Vec<PendingCall> = []
+    for e in branch[first..branch.len()] {
+        if has_role(e, "assistant") { out = tool_calls_in(message_of(e)) }
+        if has_role(e, "toolResult") {
+            let id = omp.core.text_or(message_of(e), "toolCallId", "")
+            out = out.filter({ c => c.id.is_empty() || c.id != id })
+        }
+        let data = note_data(e, "tool_execution_start") ?? continue
+        let id = omp.core.text_at(data, "toolCallId") ?? continue
+        let name = omp.core.text_at(data, "toolName") ?? continue
+        let started = omp.core.text_at(data, "startedAt") ?? e.time
+        let known = false
+        for i in 0..out.len() { if out[i].id == id {
+            out[i].started = .Some(started.clone())
+            known = true
+        } }
+        if !known { out.push(PendingCall { id, name, args: omp.core.at(data, "args") ?? .Null, started: .Some(started) }) }
+    }
+    out
+}
+
+/// The warning for a session that is opened again, if calls were left open.
+pub fn pending_warning(branch: Vec<omp.core.Entry>) -> Option<str> {
+    let all = pending_calls(branch)
+    if all.is_empty() { return .None }
+    let shown = all.map({ c =>
+        let text = if c.id.is_empty() { c.name.clone() } else { "${c.name} ${c.id}" }
+        let (command, path) = (omp.core.text_or(c.args, "command", ""), omp.core.text_or(c.args, "path", ""))
+        if !command.is_empty() { "$text command `$command`" } else if !path.is_empty() { "$text path `$path`" } else { text }
+    })
+    .Some("Previous session ended while ${all.len()} ${if all.len() == 1 { "tool call" } else { "tool calls" }} remained pending: ${std.text.join(shown, ", ")}. The prior OMP process exited before recording tool result(s).")
+}
+
+/// The place of the message that says how the branch ended. A command the person ran is none, and a snapshot of the eval
+/// runtime only counts when something could have started a turn around it.
+priv fn tail_of(branch: Vec<omp.core.Entry>) -> Option<u64> {
+    let snapshot: Option<u64> = .None
+    let prompted = false
+    let i = branch.len()
+    while i > 0 {
+        i -= 1
+        let e = branch[i].clone()
+        if e.kind == "reset_boundary" { return if prompted { snapshot } else { .None } }
+        if e.kind == "custom_message" {
+            if omp.core.text_or(e.body, "customType", "") != EVAL_STATE && omp.core.at(e.body, "excludeFromContext") != .Some(.Bool(true)) { prompted = true }
+            continue
+        }
+        if e.kind != "message" || has_role(e, "bashExecution") || has_role(e, "pythonExecution") { continue }
+        if is_eval_state(e) {
+            if snapshot is .None { snapshot = .Some(i) }
+            continue
+        }
+        let finished = has_role(e, "assistant") && omp.core.text_or(message_of(e), "stopReason", "") == "stop"
+        return if snapshot is .Some(_) && (prompted || !finished) { snapshot } else { .Some(i) }
+    }
+    snapshot
+}
+
+/// The snapshot in either form an entry can have.
+priv fn is_eval_state(e: omp.core.Entry) -> bool {
+    (has_role(e, "custom") && omp.core.text_or(message_of(e), "customType", "") == EVAL_STATE) || (e.kind == "custom_message" && omp.core.text_or(e.body, "customType", "") == EVAL_STATE)
+}
+
+priv fn last_exit(branch: Vec<omp.core.Entry>) -> Option<(u64, ExitMark)> {
+    let i = branch.len()
+    while i > 0 {
+        i -= 1
+        if branch[i].kind == "reset_boundary" { return .None }
+        if exit_mark(branch[i]) is .Some(mark) { return .Some((i, mark)) }
+    }
+    .None
+}
+
+/// `gone`: the process is known to have ended although it noted nothing, as after a crash.
+priv fn cut_turn(branch: Vec<omp.core.Entry>, gone: bool) -> Option<CutTurn> needs { std.sys.Clock } {
+    let tail = tail_of(branch) ?? return .None
+    let turn = CutTurn { at: now_iso() }
+    match last_exit(branch) {
+        .Some((place, mark)) if place > tail => {
+            if mark.kind == "normal" && !mark.pending { return .None }
+            turn.at = mark.at.clone()
+        },
+        _ => if !gone { return .None },
+    }
+    if has_role(branch[tail], "assistant") && tool_calls_in(message_of(branch[tail])).is_empty() { return .None }
+    let i = tail + 1
+    while i > 0 {
+        i -= 1
+        if branch[i].kind == "reset_boundary" { break }
+        if !has_role(branch[i], "assistant") { continue }
+        turn.answer = message_of(branch[i])
+        break
+    }
+    let stop = omp.core.text_or(turn.answer, "stopReason", "")
+    if has_role(branch[tail], "toolResult") && (stop == "error" || stop == "aborted") { .None } else { .Some(turn) }
+}
+
+/// The answer that closes a turn nobody finished, for the end of its branch.
+pub fn closing_answer(branch: Vec<omp.core.Entry>, model: Option<AnswerModel>, gone: bool) -> Option<std.json.Value> needs { std.sys.Clock } {
+    let turn = cut_turn(branch, gone) ?? return .None
+    let a = turn.answer
+    let by = if a == .Null { model.clone() ?? return .None } else { AnswerModel { api: omp.core.text_or(a, "api", ""), provider: omp.core.text_or(a, "provider", ""), model: omp.core.text_or(a, "model", "") } }
+    let usage = omp.core.Obj.new()
+    for key in ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] { usage.uint(key, 0) }
+    usage.put("cost", no_cost())
+    let o = omp.core.Obj.new()
+    o.text("role", "assistant")
+    o.list("content", [])
+    o.text("api", by.api); o.text("provider", by.provider); o.text("model", by.model)
+    o.put("usage", omp.core.Obj.done(move usage))
+    o.text("stopReason", "aborted")
+    o.text("errorMessage", CUT_TURN)
+    let at = millis_of(turn.at)
+    o.int("timestamp", if at == 0 { now_ms() } else { at })
+    .Some(omp.core.Obj.done(move o))
+}
+
+/// Whether the process that wrote the branch noted its end after the last message.
+priv fn exit_follows(branch: Vec<omp.core.Entry>) -> bool {
+    let i = branch.len()
+    while i > 0 {
+        i -= 1
+        if branch[i].kind == "message" || branch[i].kind == "reset_boundary" { return false }
+        if exit_mark(branch[i]) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn missing_result(id: str, name: str, text: str, details: Option<std.json.Value>) -> std.json.Value needs { std.sys.Clock } {
+    let part = omp.core.Obj.new()
+    part.text("type", "text")
+    part.text("text", text)
+    let o = omp.core.Obj.new()
+    o.text("role", "toolResult")
+    o.text("toolCallId", id)
+    o.text("toolName", name)
+    o.list("content", [omp.core.Obj.done(move part)])
+    if details is .Some(d) { o.put("details", d.clone()) }
+    o.flag("isError", true)
+    o.int("timestamp", now_ms())
+    omp.core.Obj.done(move o)
+}
+
+/// A call cut short by the output limit never ran: its arguments are incomplete.
+priv fn truncated_result(c: PendingCall) -> std.json.Value needs { std.sys.Clock } {
+    let details = omp.core.Obj.new()
+    details.flag("__synthetic", true)
+    details.text("source", "assistant_stop_length")
+    details.flag("executed", false)
+    missing_result(c.id, c.name, "Tool call was not executed because the assistant hit its output token limit (stop_reason: length) before the arguments could complete; the recorded arguments are truncated and unsafe to run. Do NOT retry by re-emitting the same large payload — split the work into several smaller tool calls (e.g. for `write`/`edit`, write the first chunk then append the rest with subsequent `edit` insert ops, or break the file into multiple `write` targets).", .Some(omp.core.Obj.done(move details)))
+}
+
+/// Results for the calls of the last answer that have none. In a copy the owner of the source may still be running them.
+pub fn results_for_pending(branch: Vec<omp.core.Entry>, in_copy: bool) -> Vec<std.json.Value> needs { std.sys.Clock } {
+    let out: Vec<std.json.Value> = []
+    let tail: Option<std.json.Value> = .None
+    let answer: Option<std.json.Value> = .None
+    let i = branch.len()
+    while i > 0 && answer is .None {
+        i -= 1
+        if branch[i].kind == "reset_boundary" { break }
+        if branch[i].kind != "message" { continue }
+        let m = message_of(branch[i])
+        if tail is .None { tail = .Some(m.clone()) }
+        if has_role(branch[i], "assistant") { answer = .Some(m) }
+    }
+    let last = answer ?? return out
+    let end = omp.core.text_or(tail ?? .Null, "role", "")
+    if !in_copy && end != "assistant" && end != "toolResult" { return out }
+    let pending = pending_calls(branch)
+    for c in tool_calls_in(last) {
+        for p in pending {
+            if c.id.is_empty() || p.id != c.id { continue }
+            out.push(if in_copy && p.started is .None && omp.core.text_or(last, "stopReason", "") == "length" {
+                truncated_result(c)
+            } else {
+                missing_result(c.id, c.name, if in_copy { "Owned by the parent session, which may still be running this tool; its outcome is unknown." } else { "Previous OMP process exited before this tool returned; its outcome is unknown." }, .None)
+            })
+        }
+    }
+    out
+}
+
+/// Call after a session is opened: closes the turn its last process left open. `model` and `gone` as in `closing_answer`.
+/// Answers whether there was one.
+pub fn Log.close_cut_turn(mut l: Log, model: Option<AnswerModel>, gone: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let branch = l.branch()
+    let answer = closing_answer(branch, model, gone) ?? return false
+    for r in results_for_pending(branch, false) { let _ = l.append("message", [("message", r.clone())]) }
+    let _ = l.append("message", [("message", answer)])
+    true
+}
+
+/// Gives the open calls of a fresh copy their results. A source whose process has ended keeps them for `close_cut_turn`.
+fn Log.settle_copy(mut l: Log) needs { std.sys.Clock, std.sys.Random } {
+    let branch = l.branch()
+    if branch.is_empty() || exit_follows(branch) { return }
+    for r in results_for_pending(branch, true) { l.insert(l.make("message", l.leaf, [("message", r.clone())])) }
+}
+
+/// Whether `--restore` has a turn to go on with: one that was cut, or one that `close_cut_turn` closed and nothing followed.
+pub fn has_restorable_turn(branch: Vec<omp.core.Entry>) -> bool needs { std.sys.Clock } {
+    let tail = tail_of(branch) ?? return false
+    for e in branch[tail + 1..branch.len()] { if exit_mark(e) is .Some(mark) { if mark.kind == "normal" { return false } } }
+    let m = message_of(branch[tail])
+    if omp.core.text_or(m, "errorMessage", "") != CUT_TURN || omp.core.text_or(m, "stopReason", "") != "aborted" { return cut_turn(branch, true) is .Some(_) }
+    !closes_only_a_snapshot(branch, tail)
+}
+
+/// Older versions took an idle snapshot for an open turn and closed it. Their record has no `completedAt`.
+priv fn closes_only_a_snapshot(branch: Vec<omp.core.Entry>, place: u64) -> bool needs { std.sys.Clock } {
+    if omp.core.at(message_of(branch[place]), "completedAt") is .Some(_) { return false }
+    let i = place
+    while i > 0 {
+        i -= 1
+        if branch[i].kind == "reset_boundary" { break }
+        if branch[i].kind != "message" && branch[i].kind != "custom_message" { continue }
+        return is_eval_state(branch[i]) && !has_restorable_turn(branch[0..i + 1].to_vec())
+    }
+    false
+}
