@@ -118,8 +118,8 @@ Paths are below upstream `packages/catalog/src`.
 
 ### Launch flags, slash commands and cycling
 
-- [ ] CAT-053 (P1) `--model <pattern>` picks the session model and overrides the `default` role for the run with that selector and thinking level (`--thinking` wins over a `:level`). packages/coding-agent/src/main.ts:1626
-- [ ] CAT-054 (P1) `--thinking` accepts `off minimal low medium high xhigh max persistent auto` (not `inherit`). packages/coding-agent/src/thinking/levels.ts:299
+- [x] CAT-053 (P1) `--model <pattern>` picks the session model and overrides the `default` role for the run with that selector and thinking level (`--thinking` wins over a `:level`). packages/coding-agent/src/main.ts:1626
+- [x] CAT-054 (P1) `--thinking` accepts `off minimal low medium high xhigh max persistent auto` (not `inherit`). packages/coding-agent/src/thinking/levels.ts:299
 - [ ] CAT-055 (P1) `/model` (alias `/models`) without argument opens the picker (non-TUI: prints the current model); with a selector switches and persists: `Model set to <provider>/<id>.`; unknown: `Unknown model: <sel>. Use ACP `session/setModel` for picker-driven selection or list available models with /model.` packages/coding-agent/src/slash-commands/builtin-modes.ts:556
 - [x] CAT-056 (P1) `/switch` changes the model for this session only (`Session-only model: <provider>/<id>.`), accepting fuzzy id, `provider/id`, `@role`, `:level`, `:speed`; alt+p opens the temporary picker. packages/coding-agent/src/slash-commands/builtin-modes.ts:596
 - [ ] CAT-057 (P1) Setting a model needs configured auth (`No API key for <provider>/<id>`), appends a `model_change` session entry (role, or `temporary`), records model usage and, if persisting, writes the role keeping its existing `:level`. packages/coding-agent/src/session/model-controls.ts:280
