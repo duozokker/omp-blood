@@ -1,0 +1,229 @@
+/// The body of a Responses request, with the fields in upstream's order.
+namespace omp.llm.wire
+
+/// What a later attempt changes because the endpoint refused it.
+pub struct ResponsesCuts {
+    /// No strict tool schemas.
+    pub strict: bool = false
+    /// The effort the endpoint takes instead: a word of its own, or `-` for none at all.
+    pub effort: str = ""
+    /// No sealed reasoning from earlier turns.
+    pub sealed: bool = false
+    /// This session already had an answer, so its items may go back as they came.
+    pub is_warm: bool = false
+}
+
+pub struct ResponsesBody {
+    pub json: std.json.Value
+    pub is_strict: bool = false
+}
+
+/// A free-form tool with its grammar. Codex-trained models like to end with a patch's last line whatever the format, so every
+/// grammar lets that line pass.
+priv fn custom_tool(t: omp.core.ToolSpec, grammar: (str, str)) -> std.json.Value {
+    let f = omp.core.Obj.new()
+    f.text("type", "grammar")
+    f.text("syntax", grammar.0)
+    f.text("definition", omp.llm.wire_grammar(grammar.0, grammar.1))
+    let o = omp.core.Obj.new()
+    o.text("type", "custom")
+    o.text("name", t.wire_name ?? t.name)
+    o.text("description", t.description)
+    o.put("format", omp.core.Obj.done(move f))
+    omp.core.Obj.done(move o)
+}
+
+pub struct ResponsesTools {
+    pub items: Vec<std.json.Value> = []
+    /// The tools behind `items`, place by place.
+    pub specs: Vec<omp.core.ToolSpec> = []
+    pub is_strict: bool = false
+}
+
+/// The tools for this endpoint, without those whose schema contradicts itself.
+pub fn responses_tools(m: omp.core.Model, tools: Vec<omp.core.ToolSpec>, no_strict: bool) -> ResponsesTools {
+    let out = ResponsesTools {}
+    let no_union = omp.llm.quirk(m, "rejectRootObjectUnion")
+    for t in tools {
+        if takes_custom_tools(m) && t.grammar is .Some(g) {
+            out.items.push(custom_tool(t, g))
+            out.specs.push(t.clone())
+            continue
+        }
+        let schema = omp.llm.responses_schema(omp.llm.wire_schema(t.parameters), false)
+        if no_union { schema = omp.llm.without_required_union(schema) }
+        if omp.llm.quirk_text(m, "toolSchemaFlavor") == "moonshot-mfjs" { schema = omp.llm.moonshot_schema(schema) }
+        let is_strict = false
+        if !no_strict && omp.llm.quirk_unless_off(m, "supportsStrictMode") && omp.llm.strict_schema(schema) is .Some(s) {
+            schema = s.clone()
+            is_strict = true
+        }
+        if omp.llm.contradicts_itself(schema) || no_union && omp.llm.has_root_union(schema) { continue }
+        let o = omp.core.Obj.new()
+        o.text("type", "function")
+        o.text("name", responses_tool_name(m, t.name))
+        o.text("description", t.description)
+        o.put("parameters", schema)
+        if is_strict {
+            o.flag("strict", true)
+            out.is_strict = true
+        }
+        out.items.push(omp.core.Obj.done(move o))
+        out.specs.push(t.clone())
+    }
+    out
+}
+
+/// The choice as this endpoint takes it. A named tool may narrow the list to itself.
+priv fn responses_choice(req: omp.core.ModelRequest, mut tools: ResponsesTools) -> Option<std.json.Value> {
+    let m = req.model
+    if !omp.llm.quirk(m, "supportsToolChoice") { return .None }
+    let is_forced = req.force_tool is .Some(_) || req.tool_choice == .Required
+    if is_forced && !omp.llm.quirk(m, "supportsForcedToolChoice") { return if tools.items.is_empty() { .None } else { .Some(.Str("auto")) } }
+    if tools.items.is_empty() { return .None }
+    let name = req.force_tool ?? (return match req.tool_choice { .Required => .Some(.Str("required")), .None => .Some(.Str("none")), .Auto => .None })
+    let at = omp.llm.index_where(tools.specs) { t => t.name == name || takes_custom_tools(m) && t.grammar is .Some(_) && t.wire_name == .Some(name.clone()) } ?? return .None
+    let kind = kind_of(tools.items[at])
+    if kind == "function" && !omp.llm.quirk(m, "supportsNamedToolChoice") {
+        tools.items = [tools.items[at].clone()]
+        tools.specs = [tools.specs[at].clone()]
+        return .Some(.Str("required"))
+    }
+    .Some(part_of(kind, "name", omp.core.text_or(tools.items[at], "name", "")))
+}
+
+priv fn put_responses_sampling(mut b: omp.llm.Node, req: omp.core.ModelRequest) {
+    let m = req.model
+    if output_limit(m, req.max_tokens, if omp.llm.quirk(m, "clampOutputToModelMax") && m.max_tokens > 0 { m.max_tokens } else { OUTPUT_CEILING }) is .Some(n) { b.set("max_output_tokens", std.json.Value.from_u64(n)) }
+    if omp.llm.quirk(m, "supportsSamplingParams") {
+        let allowed: Vec<str> = ["temperature", "top_p", "top_k"]
+        if omp.llm.quirk_value(m, "samplingParameters") is .Some(v) { allowed = omp.llm.strings_of(.Some(v)) }
+        if req.temperature is .Some(t) { if allowed.contains("temperature") { b.set("temperature", std.json.Value.from_f64(t)) } }
+        if req.top_p is .Some(p) { if allowed.contains("top_p") { b.set("top_p", std.json.Value.from_f64(p)) } }
+        if omp.llm.option(req, "topK") is .Some(k) { if allowed.contains("top_k") { b.set("top_k", k) } }
+        if omp.llm.option(req, "minP") is .Some(p) { b.set("min_p", p) }
+        if omp.llm.quirk(m, "supportsPenaltyAndStopParams") {
+            for (name, field) in [("presencePenalty", "presence_penalty"), ("repetitionPenalty", "repetition_penalty")] { if omp.llm.option(req, name) is .Some(v) { b.set(field, v) } }
+        }
+    }
+    let tier = (req.service_tier ?? "").clone()
+    if takes_service_tier(m, tier) { b.set("service_tier", .Str(tier)) }
+    let verbosity = omp.llm.option_text(req, "textVerbosity")
+    if !verbosity.is_empty() && omp.llm.quirk(m, "officialEndpoint") { b.set("text", only("verbosity", .Str(verbosity))) }
+}
+
+/// The `reasoning` field. Hosts without summaries get none; a caller that hides thinking asks for none.
+priv fn put_responses_reasoning(mut b: omp.llm.Node, req: omp.core.ModelRequest, plan: ChatPlan, cuts: ResponsesCuts) {
+    let m = plan.model
+    if m.reasoning {
+        if omp.llm.quirk(m, "includeEncryptedReasoning") { b.set("include", omp.core.list([.Str("reasoning.encrypted_content")])) }
+        let hides = omp.llm.option_on(req, "hideThinkingSummary") || !omp.llm.quirk(m, "supportsReasoningSummary")
+        let summary = if hides { "" } else { first_of(first_of(omp.llm.option_text(req, "reasoningSummary"), omp.llm.quirk_text(m, "reasoningSummaryDefault")), "auto") }
+        let r = omp.llm.Node {}
+        if plan.is_off {
+            if omp.llm.quirk_text(m, "reasoningDisableMode") == "openrouter-enabled-false" { r.set("enabled", .Bool(false)) } else if !plan.wire_effort.is_empty() && plan.names_effort { r.set("effort", .Str(plan.wire_effort.clone())) }
+        } else if plan.thinks && plan.names_effort {
+            r.set("effort", .Str(plan.wire_effort.clone()))
+            if !summary.is_empty() { r.set("summary", .Str(summary)) }
+        } else if !omp.llm.option_on(req, "hideThinkingSummary") {
+            // Without an effort the summary goes alone, and only when someone asked for it.
+            let asked = if plan.thinks && omp.llm.quirk(m, "supportsReasoningSummary") { first_of(omp.llm.option_text(req, "reasoningSummary"), omp.llm.quirk_text(m, "reasoningSummaryDefault")) } else { "" }
+            if !asked.is_empty() { r.set("summary", .Str(asked)) }
+        }
+        if cuts.effort == "-" { r.drop("effort") } else if !cuts.effort.is_empty() && r.has("effort") { r.set("effort", .Str(cuts.effort.clone())) }
+        if !r.fields.is_empty() { b.set("reasoning", r.done()) }
+    }
+    if omp.core.text_at(m.raw, "reasoningMode") is .Some(mode) {
+        let r = omp.llm.Node.of(b.get("reasoning") ?? .Null) ?? omp.llm.Node {}
+        r.set("mode", .Str(mode))
+        b.set("reasoning", r.done())
+    }
+}
+
+priv fn put_vercel(mut b: omp.llm.Node, m: omp.core.Model, retention: str) {
+    let routing = omp.llm.quirk_value(m, "vercelGatewayRouting") ?? return
+    let gateway = omp.llm.Node {}
+    for key in ["only", "order"] { if omp.core.at(routing, key) is .Some(v) { gateway.set(key, v) } }
+    if !gateway.fields.is_empty() { b.set("providerOptions", only("gateway", gateway.done())) }
+    if retention == "none" || omp.core.text_or(routing, "caching", "") != "auto" { return }
+    b.set("caching", .Str("auto"))
+    if omp.core.at(routing, "cacheAnchorItems") is .Some(n) { b.set("cache_anchor_items", n) }
+    if omp.core.text_at(routing, "cacheTtl") is .Some(ttl) { if ttl != "1h" || retention == "long" { b.set("cache_ttl", .Str(ttl)) } }
+}
+
+/// The last prompt that is the same in every session and folder; the cache ends there.
+priv fn steady_prompt(system: Vec<str>) -> u64 {
+    for i in 0..system.len() { if system[i].starts_with("<memories>") || system[i].starts_with("<project-context>") { return if i == 0 { system.len() - 1 } else { i - 1 } } }
+    system.len() - 1
+}
+
+priv fn developer_prompt(text: str, mark: Option<std.json.Value>) -> std.json.Value {
+    if mark is .Some(v) {
+        let part = omp.llm.Node.of(part_of("input_text", "text", text)) ?? omp.llm.Node {}
+        part.set("prompt_cache_breakpoint", v.clone())
+        return message("developer", omp.core.list([part.done()]))
+    }
+    message("developer", .Str(text.clone()))
+}
+
+/// The body, or why this request cannot be sent. `history` is what `replayable` answered.
+pub fn responses_body(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, history: Vec<omp.core.Message>, cuts: ResponsesCuts) -> Result<ResponsesBody, str> {
+    let m = req.model
+    let wish = match chat_wish(req) { .Ok(w) => w, .Err(why) => return .Err(why.clone()) }
+    let tools = responses_tools(m, req.tools, cuts.strict || config.no_strict)
+    let asked = responses_choice(req, mut tools)
+    if asked == .Some(.Str("auto")) && omp.llm.quirk(m, "disableReasoningOnToolChoice") && m.reasoning && !wish.effort.is_empty() && !wish.off { asked = .None }
+    // The history depends on whether the turn thinks as the caller wants it, before the endpoint has its say about the choice.
+    let wanted = match chat_plan(m, wish, chat_choice(req), false) { .Ok(p) => p, .Err(why) => return .Err(why.clone()) }
+    let plan = match chat_plan(m, wish, asked, false) { .Ok(p) => p, .Err(why) => return .Err(why.clone()) }
+    let filters = omp.llm.quirk(wanted.model, "filterReasoningHistory")
+    let may_fill = wanted.thinks && (!filters || omp.llm.quirk(wanted.model, "allowsSyntheticReasoningContentForToolCalls"))
+    let input = responses_input(m, req.tools, history, InputPlan {
+        is_native: cuts.is_warm || !omp.llm.quirk(m, "connectionBoundNativeHistory")
+        no_reasoning: filters
+        no_sealed: cuts.sealed
+        reasons_always: may_fill && omp.llm.quirk(wanted.model, "requiresReasoningContentForAllAssistantTurns")
+        reasons_on_calls: may_fill && omp.llm.quirk(wanted.model, "requiresReasoningContentForToolCalls")
+        strict_pairs: omp.llm.quirk(wanted.model, "strictResponsesPairing")
+    })
+    let retention = omp.llm.cache_wish(config, req, "short")
+    let marks = omp.llm.quirk(m, "supportsPromptCacheBreakpoints")
+    let b = omp.llm.Node {}
+    b.set("model", .Str(host_model_id(req, if wish.off || !m.reasoning { "" } else { wish.effort })))
+    let system = req.system.filter({ s => !s.trim().is_empty() })
+    let leads = m.reasoning && omp.llm.quirk(m, "supportsDeveloperRole") || omp.llm.quirk(m, "uncachedInstructions")
+    if leads && !system.is_empty() {
+        let mark: Option<std.json.Value> = .None
+        if marks && retention != "none" { mark = .Some(std.json.Value.parse(if retention == "long" { r#"{"mode":"explicit","ttl":"12h"}"# } else { r#"{"mode":"explicit"}"# }) ?? .Null) }
+        let whole: Vec<std.json.Value> = []
+        for i in 0..system.len() { whole.push(developer_prompt(system[i], if i == steady_prompt(system) { mark } else { .None })) }
+        for x in input { whole.push(x.clone()) }
+        input = whole
+    }
+    b.set("input", omp.core.list(move input))
+    if !leads && !system.is_empty() { b.set("instructions", .Str(std.text.join(system, "\n\n"))) }
+    b.set("stream", .Bool(true))
+    let key = prompt_cache_key(config, req)
+    if !key.is_empty() && !marks {
+        b.set("prompt_cache_key", .Str(key))
+        if retention == "long" && omp.llm.quirk(m, "supportsLongPromptCacheRetention") { b.set("prompt_cache_retention", .Str("24h")) }
+    }
+    if omp.llm.quirk(m, "isOpenRouterHost") && retention != "none" && !req.session_id.is_empty() {
+        b.set("session_id", .Str(if omp.util.utf16_len(req.session_id) <= 256 { req.session_id.clone() } else { "session_${omp.llm.hash36(req.session_id)}" }))
+    }
+    b.set("store", .Bool(stores_answers(req)))
+    if omp.llm.quirk(m, "supportsObfuscationOptOut") { b.set("stream_options", only("include_obfuscation", .Bool(false))) }
+    if omp.llm.quirk_text(m, "cacheControlFormat") == "anthropic" && retention != "none" { b.set("cache_control", std.json.Value.parse(if retention == "long" { r#"{"type":"ephemeral","ttl":"1h"}"# } else { r#"{"type":"ephemeral"}"# }) ?? .Null) }
+    put_responses_sampling(mut b, req)
+    if !req.tools.is_empty() { b.set("tools", omp.core.list(tools.items.clone())) }
+    if asked is .Some(c) { b.set("tool_choice", c.clone()) }
+    put_responses_reasoning(mut b, req, plan, cuts)
+    if omp.llm.quirk(m, "isVercelGatewayHost") { put_vercel(mut b, m, retention) } else { put_routing(mut b, m, false) }
+    let body = omp.core.Obj.new()
+    for (k, v) in b.fields { body.put(k, v.clone()) }
+    omp.llm.put_extra_fields(mut body, req)
+    .Ok(ResponsesBody { json: omp.core.Obj.done(move body), is_strict: tools.is_strict })
+}
+
+/// Whether the host keeps its answers because the user wants that. Only hosts whose row allows it.
+pub fn stores_answers(req: omp.core.ModelRequest) -> bool { omp.llm.quirk(req.model, "storeResponses") && omp.llm.option_on(req, "storeResponses") }
