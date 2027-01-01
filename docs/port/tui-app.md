@@ -734,7 +734,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-560 (P2) A click on the previewed status bar is replayed when the session is ready. packages/coding-agent/src/modes/interactive/frame.tsx:570
 - [ ] APP-561 (P2) A store that still fails at shutdown says `Session persistence is still failing at shutdown: <detail>. The session transcript is not durable; unsaved entries are lost.` on stderr. packages/coding-agent/src/modes/persistence-failure.ts:19
 - [ ] APP-562 (P2) A session file held or changed by another process is left alone, and the session goes on in a new file whose name is told. packages/coding-agent/src/modes/persistence-failure.ts:50
-- [ ] APP-563 (P2) Resuming a session that went on in another file opens the one with the newest turn and says so. packages/coding-agent/src/modes/persistence-failure.ts:73
+- [x] APP-563 (P2) Resuming a session that went on in another file opens the one with the newest turn and says so. packages/coding-agent/src/modes/persistence-failure.ts:73
 
 ### Status bar data
 
