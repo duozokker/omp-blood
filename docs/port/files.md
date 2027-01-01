@@ -418,7 +418,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-221 (P2) A move writes the new file with the old permissions, then deletes the source; deletes and writes use the extension fallbacks on permission errors. packages/coding-agent/src/edit/index.ts:1355, packages/coding-agent/src/edit/index.ts:1330
 - [x] FILE-222 (P2) Old and new texts kept in the details of a many-file edit are limited to 32,768 characters together; dropped ones set `snapshotsPruned`. packages/coding-agent/src/edit/index.ts:353
 - [x] FILE-223 (P2) With a language server the edit formats (when set) and appends diagnostics; patch warnings are listed as `patch: …` with the summary `Patch warnings: N`. packages/coding-agent/src/edit/index.ts:211, packages/coding-agent/src/edit/index.ts:251
-- [ ] FILE-224 (P2) When an edit makes a file stop parsing the result adds `Warning: <path> no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.` packages/coding-agent/src/edit/index.ts:967
+- [x] FILE-224 (P2) When an edit makes a file stop parsing the result adds `Warning: <path> no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.` packages/coding-agent/src/edit/index.ts:967
 - [x] FILE-225 (P2) An edit in a different git checkout than the session's adds a checkout notice naming the file. packages/coding-agent/src/edit/index.ts:861, packages/coding-agent/src/edit/checkout-notice.ts:1
 - [ ] FILE-226 (P2) In an editor session that offers file writes the change goes through the editor. packages/coding-agent/src/edit/index.ts:1389
 - [ ] FILE-227 (P2) Files of URL schemes: read-only ones fail with `<url> is read-only`, handler ones with `<url> is written through `write`, not edited`, unknown ones with `Unknown internal URL: <url>`. packages/coding-agent/src/edit/index.ts:1090
@@ -552,7 +552,7 @@ Copy verbatim. Sizes in bytes.
 ### Edit: diffs
 
 - [x] FILE-327 (P1) The diff shown to the user has rows `+N|text`, `-N|text`, ` N|text`; removed and context rows carry old line numbers, added rows new ones. Two context lines surround a change, a blank row marks a gap. crates/edit/src/diff_string.rs:79, crates/edit/src/diff_string.rs:276
-- [ ] FILE-328 (P2) The diff also shows the opening or closing line of the block around a change, found by syntax tree or, without a grammar, by scanning brackets outside strings and comments. crates/edit/src/diff_string.rs:188, crates/edit/src/diff_string.rs:466, crates/edit/src/diff_string.rs:529
+- [x] FILE-328 (P2) The diff also shows the opening or closing line of the block around a change, found by syntax tree or, without a grammar, by scanning brackets outside strings and comments. crates/edit/src/diff_string.rs:188, crates/edit/src/diff_string.rs:466, crates/edit/src/diff_string.rs:529
 - [x] FILE-329 (P2) The unified form uses 3 context lines, `@@ -a,b +c,d @@` headers with numbered rows, and "\ No newline at end of file". crates/edit/src/diff_string.rs:389
 
 ### Edit: hashline format
@@ -560,7 +560,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-330 (P2) `edit.mode: hashline` takes a text of sections `[PATH#TAG]` with ops below; the tag is the 4-digit hex tag printed by `read`, `grep` or the last edit. Prompt `hashline.md`, grammar `hashline.lark`; a short prompt `hashline-compact.md` exists. crates/edit/src/modes/hashline/mod.rs:68, crates/edit/src/modes/hashline/tokenizer.rs:568
 - [x] FILE-331 (P2) `PUT N.=M:` replaces lines N to M with the following `+` rows; `PUT N:` or `PUT N.=N:` one line. Line numbers always mean the file as it was read, not shifted by earlier hunks. crates/edit/src/modes/hashline/tokenizer.rs:433, crates/edit/src/modes/hashline/apply.rs:1145
 - [x] FILE-332 (P2) `PUT <N:` inserts before N, `PUT >N:` after N, `PUT <1:` at the top, `PUT >$:` at the end (before the final newline). crates/edit/src/modes/hashline/tokenizer.rs:433, crates/edit/src/modes/hashline/apply.rs:1222
-- [ ] FILE-333 (P2) `PUT N*:` replaces the syntax block that starts on line N, `PUT >N*:` inserts after it, `CUT N*` deletes it. crates/edit/src/modes/hashline/block.rs:109
+- [x] FILE-333 (P2) `PUT N*:` replaces the syntax block that starts on line N, `PUT >N*:` inserts after it, `CUT N*` deletes it. crates/edit/src/modes/hashline/block.rs:109
 - [x] FILE-334 (P2) `CUT N.=M` deletes lines and keeps them in a register; `CUT N.=M @name` in a named one (1 to 64 letters, digits, `_`, `-`). crates/edit/src/modes/hashline/tokenizer.rs:391, crates/edit/src/modes/hashline/clipboard.rs:107
 - [ ] FILE-335 (P2) `PUT <N @name`, `PUT >N @name`, `PUT N.=M @name` and `PUT N* @name` paste a register; `PUT >N` without colon pastes the unnamed one. crates/edit/src/modes/hashline/parser.rs:516, crates/edit/src/modes/hashline/clipboard.rs:146
 - [x] FILE-336 (P2) Named registers survive between calls and work across files; the unnamed one is cleared after each call. crates/edit/src/store.rs:60, crates/edit/src/modes/hashline/messages.rs:755
@@ -580,7 +580,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-347 (P2) Copied elision rows from `read` output are skipped with a warning. crates/edit/src/modes/hashline/parser.rs:365, crates/edit/src/modes/hashline/prefixes.rs:97
 - [x] FILE-348 (P2) A `+` row that is itself a valid op is written as text and reported in a warning. crates/edit/src/modes/hashline/messages.rs:269
 - [x] FILE-349 (P2) Two hunks for exactly the same range keep the last one with a warning; other overlaps fail with "anchor line N is already targeted by another hunk on line M. …". crates/edit/src/modes/hashline/parser.rs:623
-- [ ] FILE-350 (P2) A range that ends before it starts is refused with an explanation, a corrected count form and, if a block starts there, the block form. crates/edit/src/modes/hashline/messages.rs:168
+- [x] FILE-350 (P2) A range that ends before it starts is refused with an explanation, a corrected count form and, if a block starts there, the block form. crates/edit/src/modes/hashline/messages.rs:168
 - [x] FILE-351 (P2) `apply_patch` markers, unified-diff headers and headers without a verb are refused with the matching hashline form in the text. crates/edit/src/modes/hashline/parser.rs:805
 - [x] FILE-352 (P2) A range over 100,000 lines is refused. crates/edit/src/modes/hashline/parser.rs:26
 
@@ -600,12 +600,12 @@ Copy verbatim. Sizes in bytes.
 ### Edit: hashline boundaries
 
 - [x] FILE-363 (P2) A body that repeats the lines just outside its range is refused when it would duplicate or lose lines; the text names the lines and the range to use instead. crates/edit/src/modes/hashline/apply.rs:418, crates/edit/src/modes/hashline/apply.rs:1359
-- [ ] FILE-364 (P2) If the file parsed before and would not after the edit, and one small change of the range makes it parse, the edit is refused with that range ("Edit rejected: the file parses now but would not after this edit as written"). crates/edit/src/modes/hashline/apply.rs:807, crates/edit/src/modes/hashline/messages.rs:646
-- [ ] FILE-365 (P2) An insertion that breaks the file but fits past the closing brackets, inside the block or after it is refused with the line to use. crates/edit/src/modes/hashline/apply.rs:984
-- [ ] FILE-366 (P2) If no better reading exists the edit is applied with a warning naming the first syntax error near the edited lines. crates/edit/src/modes/hashline/apply.rs:1324, crates/edit/src/modes/hashline/messages.rs:698
-- [ ] FILE-367 (P2) A block op on a line that starts no block fails with the reason (blank, closing line, no grammar, embedded script), the next or enclosing block and the lines around; after-block inserts fall back to a plain insert with a warning. crates/edit/src/modes/hashline/block.rs:129, crates/edit/src/modes/hashline/messages.rs:338
-- [ ] FILE-368 (P2) A block op on a one-line statement is refused and names the plain form and the enclosing block. crates/edit/src/modes/hashline/messages.rs:1071
-- [ ] FILE-369 (P2) Successful block ops add a line such as "PUT 5*: → resolved lines 5-12 (8 lines)". crates/edit/src/modes/hashline/patcher.rs:843
+- [x] FILE-364 (P2) If the file parsed before and would not after the edit, and one small change of the range makes it parse, the edit is refused with that range ("Edit rejected: the file parses now but would not after this edit as written"). crates/edit/src/modes/hashline/apply.rs:807, crates/edit/src/modes/hashline/messages.rs:646
+- [x] FILE-365 (P2) An insertion that breaks the file but fits past the closing brackets, inside the block or after it is refused with the line to use. crates/edit/src/modes/hashline/apply.rs:984
+- [x] FILE-366 (P2) If no better reading exists the edit is applied with a warning naming the first syntax error near the edited lines. crates/edit/src/modes/hashline/apply.rs:1324, crates/edit/src/modes/hashline/messages.rs:698
+- [x] FILE-367 (P2) A block op on a line that starts no block fails with the reason (blank, closing line, no grammar, embedded script), the next or enclosing block and the lines around; after-block inserts fall back to a plain insert with a warning. crates/edit/src/modes/hashline/block.rs:129, crates/edit/src/modes/hashline/messages.rs:338
+- [x] FILE-368 (P2) A block op on a one-line statement is refused and names the plain form and the enclosing block. crates/edit/src/modes/hashline/messages.rs:1071
+- [x] FILE-369 (P2) Successful block ops add a line such as "PUT 5*: → resolved lines 5-12 (8 lines)". crates/edit/src/modes/hashline/patcher.rs:843
 - [x] FILE-370 (P2) An empty named register pastes nothing with a warning at a gap and is an error over a range; two pending unnamed cuts make an unnamed paste ambiguous and an error. crates/edit/src/modes/hashline/clipboard.rs:56
 - [x] FILE-371 (P2) A line beyond the end fails with "Line N does not exist (file has M lines)". crates/edit/src/modes/hashline/apply.rs:117
 
