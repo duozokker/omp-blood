@@ -1,0 +1,317 @@
+/// The slash commands that change how the chat goes on by itself: `/loop`, `/queue` and `/schedule`. `Panels.Modes` takes them
+/// out of what the screens ask for and leaves the rest to the `Panels` around it.
+///
+/// What starts without a key comes from `Chat.watch`: it says `app.idle` when nothing ran for a moment and a round may
+/// follow, and `app.due` when a kept prompt is due.
+namespace omp
+
+/// What the chat does by itself.
+struct Modes {
+    round: Option<omp.tasks.Loop> = .None
+    /// The next round passed its command and is booked; only its prompt has to go out.
+    passed: bool = false
+    /// Since when nothing runs.
+    idle_since: i64 = 0
+    /// When the next kept prompt goes out.
+    due: Option<i64> = .None
+}
+
+/// Time for the person to press Escape between two rounds.
+priv const BREATH_MS: i64 = 800
+
+layer omp.ui.screens.Panels.Modes(c: Chat): omp.ui.screens.Panels needs {
+    omp.ui.screens.Panels, omp.ui.screens.Chores, omp.shell.Shells, omp.auth.Book, http.Client, omp.session.Desk
+    omp.core.Front, omp.core.Session, omp.core.Settings
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.tasks.Tasks
+} {
+    fn start(name: str, args: str) -> omp.ui.Act {
+        match name {
+            "loop" => loop_command(c, args),
+            "queue" => queue_command(args),
+            "schedule" => schedule_command(c, args),
+            "app.sent" => take_loop_prompt(c, args),
+            "app.escape" => pause_loop(c),
+            "app.idle" => next_round(c, args == "draft"),
+            "app.due" => send_due(c),
+            _ => omp.ui.screens.Panels.start(name, args),
+        }
+    }
+    fn draw(panel: omp.ui.Panel) -> omp.ui.Drawing { omp.ui.screens.Panels.draw(panel) }
+    fn hear(input: omp.tui.Input, keys: omp.tui.Keymap) -> omp.ui.Act { omp.ui.screens.Panels.hear(input, keys) }
+    fn work(what: str) -> omp.ui.Act {
+        if what == "loop" { return prepare_round(c) }
+        if what.starts_with("schedule ") { return keep_for_reset(c, what[9..what.len()].clone()) }
+        omp.ui.screens.Panels.work(what)
+    }
+}
+
+/// What the watcher should have asked now: a name for `Screens.start`, or nothing.
+fn Chat.call_due(c: Chat, now: i64, is_busy: bool) -> str {
+    c.edit { mut h =>
+        if h.modes.due is .Some(at) { if at <= now {
+            h.modes.due = .None
+            return "app.due"
+        } }
+        if is_busy {
+            h.modes.idle_since = now
+            return ""
+        }
+        let goes_on = match h.modes.round { .Some(l) => !l.paused && !l.prompt.is_empty(), .None => false }
+        if !goes_on || !h.modes.passed && now - h.modes.idle_since < BREATH_MS { return "" }
+        h.modes.idle_since = now
+        "app.idle"
+    }
+}
+
+/// What the status band says the session is in.
+fn Chat.mode_now(c: Chat) -> omp.ui.Mode needs { std.sys.Clock } {
+    match c.edit({ mut h => h.modes.round.clone() }) { .Some(l) => loop_chip(l, omp.ui.now_ms()), .None => omp.ui.Mode {} }
+}
+
+// The loop.
+
+priv fn loop_command(c: Chat, args: str) -> omp.ui.Act needs { std.sys.Clock } {
+    let wish = match omp.tasks.parse_loop(args, omp.ui.now_ms()) { .Ok(l) => l.clone(), .Err(why) => return failed_act(why) }
+    if c.edit({ mut h => h.modes.round is .Some(_) }) {
+        if wish.prompt.is_empty() { return end_loop(c, "Loop mode disabled.") }
+        set_loop_prompt(c, wish.prompt)
+        return .Send { order: omp.ui.Order { text: wish.prompt.clone() } }
+    }
+    c.edit { mut h =>
+        h.modes.round = .Some(wish.clone())
+        h.modes.passed = false
+    }
+    if wish.prompt.is_empty() { .Say { text: "Loop mode enabled." } } else { .Send { order: omp.ui.Order { text: wish.prompt.clone(), note: "Loop mode enabled." } } }
+}
+
+priv fn end_loop(c: Chat, why: str) -> omp.ui.Act {
+    c.edit { mut h =>
+        h.modes.round = .None
+        h.modes.passed = false
+    }
+    .Say { text: why.clone() }
+}
+
+priv fn set_loop_prompt(c: Chat, prompt: str) {
+    c.edit { mut h =>
+        h.modes.passed = false
+        if h.modes.round is .Some(l) { h.modes.round = .Some(omp.tasks.Loop { prompt: prompt.clone(), paused: false, ..l.clone() }) }
+    }
+}
+
+/// Words of the person while nothing runs: a loop without a prompt repeats them.
+priv fn take_loop_prompt(c: Chat, text: str) -> omp.ui.Act {
+    if c.edit({ mut h => h.modes.round is .Some(l) && l.prompt.is_empty() }) { set_loop_prompt(c, text) }
+    .Done
+}
+
+/// Keeps the loop, but without a prompt: the next one the person sends takes it up.
+fn pause_loop(c: Chat) -> omp.ui.Act {
+    c.edit { mut h =>
+        let .Some(l) = h.modes.round.clone() else { return .Unknown }
+        h.modes.round = .Some(omp.tasks.Loop { prompt: "", paused: true, ..l })
+        h.modes.passed = false
+        .Done
+    }
+}
+
+/// Sends the prompt once more, or ends the loop. What takes time goes to the turn's task first.
+priv fn next_round(c: Chat, has_draft: bool) -> omp.ui.Act needs { omp.core.Session, omp.core.Settings, std.sys.Clock } {
+    let (round, passed) = c.edit({ mut h => (h.modes.round.clone(), h.modes.passed) })
+    let .Some(l) = round else { return .Unknown }
+    if l.paused || l.prompt.is_empty() { return .Unknown }
+    let now = omp.ui.now_ms()
+    let order = omp.ui.Order { text: l.prompt.clone() }
+    if passed {
+        if l.limit is .Some(.Time { until, .. }) { if now >= until { return end_loop(c, "Loop time limit reached. Loop mode disabled.") } }
+        if has_draft { return .Unknown }
+        c.edit({ mut h => h.modes.passed = false })
+        return .Send { order }
+    }
+    let between = omp.core.setting_text("loop.mode", "prompt")
+    if between == "reset" && omp.tasks.vibing() { return end_loop(c, "Exit vibe mode before using reset loops. Loop mode disabled.") }
+    let why = l.spent(now)
+    if !why.is_empty() { return end_loop(c, why) }
+    if has_draft { return .Unknown }
+    if l.gate is .Some(_) || between != "prompt" { return .Work { what: "loop" } }
+    book_round(c)
+    .Send { order }
+}
+
+priv fn book_round(c: Chat) {
+    c.edit { mut h =>
+        if h.modes.round is .Some(l) {
+            let booked = l.clone()
+            booked.count()
+            h.modes.round = .Some(booked)
+        }
+    }
+}
+
+/// In the turn's task: asks the loop's command, then folds the conversation or begins a new session, as `loop.mode` says. A
+/// command that ends the loop costs no round.
+priv fn prepare_round(c: Chat) -> omp.ui.Act needs {
+    omp.ui.screens.Chores, omp.shell.Shells, omp.session.Desk, omp.core.Front, omp.core.Session, omp.core.Settings
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads
+} {
+    let .Some(l) = c.edit({ mut h => h.modes.round.clone() }) else { return .Done }
+    if l.gate is .Some(gate) {
+        let verdict = ask_gate(gate)
+        // The person may have stopped the loop meanwhile, or given it another prompt.
+        let holds = c.edit({ mut h => match h.modes.round { .Some(x) => !x.paused && x.prompt == l.prompt, .None => false } })
+        if !holds || omp.core.Front.stopped() { return .Done }
+        if verdict is .Over { text } { return end_loop(c, text) }
+    }
+    book_round(c)
+    let between = omp.core.setting_text("loop.mode", "prompt")
+    let act: omp.ui.Act = if between == "compact" { omp.ui.screens.Chores.run("compact", "") } else if between == "reset" {
+        omp.session.Desk.start()
+        .Replay { messages: omp.core.Session.messages() }
+    } else { .Done }
+    c.edit({ mut h => h.modes.passed = h.modes.round is .Some(x) && !x.paused })
+    act
+}
+
+/// Runs the command in a shell of its own, so that a `cd` in it moves nobody.
+priv fn ask_gate(gate: omp.tasks.LoopTest) -> omp.tasks.LoopVerdict needs {
+    omp.shell.Shells, omp.session.Desk, omp.core.Front, omp.core.Session, omp.core.Settings
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads
+} {
+    let most = omp.core.setting_uint("loop.conditionTimeoutMs", 30_000)
+    let id = omp.core.Session.id()
+    let order = omp.shell.Order {
+        command: gate.command.clone(), cwd: omp.session.Desk.card().cwd, owner: "loop-condition:$id"
+        env: ["PI_SESSION_ID=$id", "PI_SESSION_FILE=${omp.core.Session.file()}"], timeout_ms: if most > 0 { .Some(most) } else { .None }
+    }
+    let started = match (try omp.shell.start_run(order)) {
+        .Ok(s) => s.number,
+        .Err(e) => return gate.judge(.None, "$e", .None),
+    }
+    while !(omp.shell.with_run(started, { mut r => r.settled }) ?? true) {
+        if omp.core.Front.stopped() { let _ = omp.shell.with_run(started, { mut r => r.cancel() }) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let (code, output, is_late) = omp.shell.with_run(started, { mut r => (r.code, r.output.text(), r.ending == .TimedOut) }) ?? (Option<i64>.None, "", false)
+    omp.shell.forget_run(started)
+    gate.judge(code.map({ move n => n.to_i32() }), output, if is_late { .Some(most) } else { .None })
+}
+
+/// What the status band says of the loop: its icon, the words and their colour.
+fn loop_chip(l: omp.tasks.Loop, now: i64) -> omp.ui.Mode {
+    let state = if l.paused { "Loop paused" } else if l.prompt.is_empty() { "Loop: next prompt repeats" } else { "Loop running" }
+    let limit = match l.limit {
+        .Some(.Count { all, left }) => " $left/$all",
+        .Some(.Time { until, .. }) => " ${time_left(until - now)} left",
+        .None => "",
+    }
+    let gate = match l.gate {
+        .Some(g) => {
+            let word = if g.until { "until" } else { "while" }
+            " $word: ${omp.util.truncate(omp.util.flatten_line(g.command), 38 - word.len())}"
+        },
+        .None => "",
+    }
+    omp.ui.Mode { text: "$state$limit$gate", icon: if l.paused { "pause" } else { "loop" }, color: if l.paused { "warning" } else { "customMessageLabel" } }
+}
+
+priv fn time_left(ms: i64) -> str {
+    let s = std.num.max(ms + 999, 0) / 1000
+    let (hours, minutes) = (s / 3600, s % 3600 / 60)
+    if hours > 0 { "${hours}h${if minutes > 0 { "${minutes}m" } else { "" }}" } else if minutes > 0 { "${minutes}m${if s % 60 > 0 { "${s % 60}s" } else { "" }}" } else { "${s}s" }
+}
+
+test "the loop's chip" {
+    let l = omp.tasks.Loop { limit: .Some(.Count { all: 20, left: 6 }), paused: true }
+    assert loop_chip(l, 0).text == "Loop paused 6/20" && loop_chip(l, 0).color == "warning"
+    let t = omp.tasks.Loop { prompt: "x", limit: .Some(.Time { ms: 600_000, until: 90_500 }), gate: .Some(omp.tasks.LoopTest { command: "bun test", until: true }) }
+    assert loop_chip(t, 1000).text == "Loop running 1m30s left until: bun test"
+    assert time_left(7_260_000) == "2h1m" && time_left(-5) == "0s" && time_left(3_600_000) == "1h"
+}
+
+// Prompts for later.
+
+priv fn queue_command(args: str) -> omp.ui.Act {
+    let texts = omp.tasks.queued_parts(args)
+    if texts.is_empty() { .Warn { text: "Usage: /queue <message> (or start a prompt with -> / =>)" } } else { .Queue { texts, told: true } }
+}
+
+priv fn zone_ms(at: i64) -> i64 needs { std.sys.Clock } { std.sys.Clock.zone_offset(std.time.Timestamp { ns: at * 1_000_000 }) ?? 0 }
+
+/// The prompts that are kept in the session's file.
+priv fn kept_prompts() -> omp.tasks.Later needs { omp.session.Desk } { omp.tasks.Later.of(omp.session.Desk.entries()) }
+
+/// Looks up when the next prompt goes out: another session has others.
+fn Chat.note_due(c: Chat) needs { omp.session.Desk } {
+    let all = kept_prompts().prompts
+    let next: Option<i64> = if all.is_empty() { .None } else { .Some(all[0].due) }
+    c.edit({ mut h => h.modes.due = next })
+}
+
+priv fn schedule_command(c: Chat, args: str) -> omp.ui.Act needs { omp.session.Desk, omp.core.Session, std.sys.Clock } {
+    let now = omp.ui.now_ms()
+    match omp.tasks.parse_schedule(args) {
+        .List => {
+            let all = kept_prompts()
+            let text = all.list(now, { at => zone_ms(at) })
+            if all.prompts.is_empty() { .Say { text } } else { c.room.show_text("Scheduled prompts", text) }
+        },
+        .Cancel { target } => {
+            let text = kept_prompts().cancel(target)
+            c.note_due()
+            .Say { text }
+        },
+        .Add { at, text } => {
+            if text.is_empty() { return .Back { text: "/schedule $args", why: "Write the prompt after the time, on the same or following lines. ${omp.tasks.SCHEDULE_USAGE}" } }
+            let word = std.text.lower(at)
+            if word == "reset" || word == "limit" { return .Work { what: "schedule $args" } }
+            keep_prompt(c, args, at, text, .None)
+        },
+    }
+}
+
+priv fn keep_prompt(c: Chat, args: str, at: str, text: str, reset: Option<i64>) -> omp.ui.Act needs { omp.session.Desk, omp.core.Session, std.sys.Clock } {
+    let now = omp.ui.now_ms()
+    match omp.tasks.later_time(at, now, { t => zone_ms(t) }, { => reset }) {
+        .Err(why) => .Back { text: "/schedule $args", why },
+        .Ok(due) => {
+            let told = kept_prompts().add(text, due, now, { t => zone_ms(t) })
+            c.note_due()
+            .Say { text: told }
+        },
+    }
+}
+
+/// `/schedule reset …`, in the turn's task: the provider has to be asked when its limit ends.
+priv fn keep_for_reset(c: Chat, args: str) -> omp.ui.Act needs {
+    omp.auth.Book, http.Client, omp.session.Desk, omp.core.Session, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks
+} {
+    let .Add { at, text } = omp.tasks.parse_schedule(args) else { return .Done }
+    let model = c.room.seat().model ?? c.stage.model.clone()
+    let reports = provide { std.sys.Env.Fixed(env_of(c.own)) } { omp.auth.usage_reports(model.provider, omp.auth.UsageRules {}) }
+    keep_prompt(c, args, at, text, limit_end(reports, model, omp.ui.now_ms()))
+}
+
+/// When the last limit that is used up ends; else the next one to end.
+priv fn limit_end(reports: Vec<omp.auth.UsageReport>, model: omp.core.Model, now: i64) -> Option<i64> {
+    let blocked: Option<i64> = .None
+    let soonest: Option<i64> = .None
+    for r in reports {
+        if r.provider != model.provider { continue }
+        for l in r.limits {
+            let of_model = l.in_scope("modelId")
+            if !of_model.is_empty() && of_model != model.id { continue }
+            let .Some(w) = l.window else { continue }
+            let at = w.resets_at ?? 0
+            if at <= now { continue }
+            if l.is_exhausted() { blocked = .Some(std.num.max(at, blocked ?? at)) } else { soonest = .Some(std.num.min(at, soonest ?? at)) }
+        }
+    }
+    if blocked is .Some(_) { blocked } else { soonest }
+}
+
+/// Sends the kept prompt whose time has come, behind a running turn.
+priv fn send_due(c: Chat) -> omp.ui.Act needs { omp.session.Desk, omp.core.Session, std.sys.Clock } {
+    let taken = kept_prompts().take_due(omp.ui.now_ms())
+    c.note_due()
+    match taken { .Some(p) => .Queue { texts: [p.text.clone()], told: false }, .None => .Unknown }
+}
