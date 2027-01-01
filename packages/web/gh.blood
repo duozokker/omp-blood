@@ -1,0 +1,187 @@
+/// `gh`: running it, its errors in plain words, and which repository is meant.
+namespace omp.web
+
+priv const NO_GH: str = "GitHub CLI (gh) is not installed. Install it from https://cli.github.com/."
+
+/// How one call of `gh` is meant.
+priv struct GhCall {
+    /// The caller named a repository, so a missing checkout is not the reason of a failure.
+    has_repo: bool = false
+    keeps_space: bool = false
+    /// Only reads, so it is tried once more when the connection dropped.
+    only_reads: bool = false
+}
+
+priv fn is_dropped(err: str) -> bool {
+    let e = err.trim()
+    for end in ["unexpected EOF", ": EOF", "TLS handshake timeout", "connection reset by peer", "forcibly closed by the remote host.", "i/o timeout"] { if e.ends_with(end) { return true } }
+    false
+}
+
+priv fn gh_run(cwd: str, args: Vec<str>, how: GhCall = GhCall {}) -> CliDone needs { Forge } fails { ForgeError } {
+    if !Forge.has("gh") { fail forge_error(NO_GH) }
+    let r = Forge.run("gh", cwd, args, FORGE_TIMEOUT_MS)?
+    if r.code != 0 && how.only_reads && is_dropped(r.err) { r = Forge.run("gh", cwd, args, FORGE_TIMEOUT_MS)? }
+    if !how.keeps_space { r.out = r.out.trim().clone(); r.err = r.err.trim().clone() }
+    r
+}
+
+priv fn gh_failure(args: Vec<str>, r: CliDone, how: GhCall) -> str {
+    let said = (if r.err.is_empty() { r.out } else { r.err }).trim()
+    if said.contains("gh auth login") || said.contains("not logged into any GitHub hosts") { return "GitHub CLI is not authenticated. Run `gh auth login`." }
+    let lost = said.contains("not a git repository") || said.contains("no git remotes found") || said.contains("unable to determine current repository")
+    if lost && !how.has_repo { return "GitHub repository context is unavailable. Pass `repo` explicitly or run the tool inside a GitHub checkout." }
+    if said.is_empty() { "GitHub CLI command failed: gh ${std.text.join(args, " ")}" } else { said.clone() }
+}
+
+/// One error of an answer: its message, else `Resource.field: code`.
+priv fn api_error(v: std.json.Value) -> str {
+    if v is .Str(s) { return s.trim().clone() }
+    if omp.core.text_at(v, "message") is .Some(m) { return m.trim().clone() }
+    let target = std.text.join([filled_at(v, "resource"), filled_at(v, "field")].to_vec().filter({ s => !s.is_empty() }), ".")
+    let code = filled_at(v, "code")
+    if target.is_empty() || code.is_empty() { "$target$code" } else { "$target: $code" }
+}
+
+priv fn gh_json_failure(args: Vec<str>, r: CliDone, how: GhCall) -> str {
+    let plain = gh_failure(args, r, how)
+    if plain != (if r.err.is_empty() { r.out } else { r.err }).trim() { return plain }
+    let v = std.json.Value.parse(r.out) ?? std.json.Value.Null
+    if !is_object(v) { return plain }
+    let more: Vec<str> = []
+    let found = omp.core.items_at(v, "errors").map({ e => api_error(e) })
+    found.insert(0, if omp.core.at(v, "message") is .Some(m) { api_error(m) } else { "" }) ?? ()
+    for m in found { if !m.is_empty() && !more.contains(m) && !plain.contains(m) { more.push(m.clone()) } }
+    if more.is_empty() { plain } else { "$plain\nGitHub details:\n${std.text.join(more.map({ m => "- $m" }), "\n")}" }
+}
+
+/// The answer of a reading command as JSON.
+priv fn gh_json(cwd: str, args: Vec<str>, has_repo: bool) -> std.json.Value needs { Forge } fails { ForgeError } {
+    let how = GhCall { has_repo, only_reads: true }
+    let r = gh_run(cwd, args, how)?
+    if r.code != 0 { fail forge_error(gh_json_failure(args, r, how)) }
+    if r.out.is_empty() { fail forge_error("GitHub CLI returned empty output.") }
+    std.json.Value.parse(r.out) ?? fail forge_error("GitHub CLI returned invalid JSON output.")
+}
+
+priv fn gh_text(cwd: str, args: Vec<str>, how: GhCall = GhCall {}) -> str needs { Forge } fails { ForgeError } {
+    let r = gh_run(cwd, args, how)?
+    if r.code != 0 { fail forge_error(gh_failure(args, r, how)) }
+    r.out
+}
+
+/// All rows of a list that comes in pages of 100. `list` names the field that holds them, empty when the answer is the list.
+priv fn gh_pages(cwd: str, args: Vec<str>, list: str) -> Vec<std.json.Value> needs { Forge } fails { ForgeError } {
+    let out: Vec<std.json.Value> = []
+    let page: u64 = 1
+    loop {
+        let asked = args.clone()
+        for a in ["-F", "per_page=100", "-F", "page=$page"] { asked.push(a.clone()) }
+        let v = gh_json(cwd, asked, true)?
+        let rows = if list.is_empty() { items_of(v) } else { omp.core.items_at(v, list) }
+        for r in rows { out.push(r.clone()) }
+        if rows.len() < 100 || (!list.is_empty() && (omp.core.uint_at(v, "total_count") ?? 0) <= out.len()) { break }
+        page += 1
+    }
+    out
+}
+
+// Repositories
+
+/// `[HOST/]OWNER/REPO`. The host is empty when none was named; `gh` then takes `GH_HOST`.
+pub struct RepoRef { pub host: str = "", pub slug: str }
+
+pub fn repo_ref(repo: str) -> RepoRef {
+    let parts = repo.split("/")
+    if parts.len() == 3 { RepoRef { host: parts[0].clone(), slug: "${parts[1]}/${parts[2]}" } } else { RepoRef { slug: repo.clone() } }
+}
+
+priv fn with_host(host: str, slug: str) -> str { if host.is_empty() { slug.clone() } else { "$host/$slug" } }
+
+pub fn default_gh_host() -> str needs { std.sys.Env } { (env("GH_HOST") ?? "github.com").lower() }
+
+/// `gh api --hostname … --method GET <path>`.
+priv fn api_args(r: RepoRef, path: str) -> Vec<str> {
+    let out: Vec<str> = ["api"]
+    if !r.host.is_empty() { out.push("--hostname"); out.push(r.host.clone()) }
+    for a in ["--method", "GET", "/repos/${r.slug}$path"] { out.push(a.clone()) }
+    out
+}
+
+/// Names the repository, unless `item` is an address that already does.
+priv fn add_repo(mut args: Vec<str>, repo: str, item: str = "") {
+    if !repo.is_empty() && !item.starts_with("https://") { args.push("--repo"); args.push(repo.clone()) }
+}
+
+pub fn is_same_repo(a: str, b: str) -> bool needs { std.sys.Env } {
+    let (x, y) = (repo_ref(a), repo_ref(b))
+    let usual = default_gh_host()
+    let (h, k) = (if x.host.is_empty() { usual.clone() } else { x.host.lower() }, if y.host.is_empty() { usual } else { y.host.lower() })
+    h == k && x.slug.lower() == y.slug.lower()
+}
+
+priv fn repo_of_address(address: str) -> Option<str> needs { std.sys.Env } {
+    let a = address.trim()
+    if !a.starts_with("https://") && !a.starts_with("http://") { return .None }
+    let rest = a[(a.find("://") ?? 0) + 3..a.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() < 3 || parts.any({ p => p.is_empty() }) { return .None }
+    let host = parts[0].lower()
+    let name = parts[2].split("?")[0].split("#")[0].clone()
+    .Some(with_host(if host == default_gh_host() { "" } else { host }, "${parts[1]}/$name"))
+}
+
+/// Repository and number of `https://host/owner/repo/<kind>/<n>…`.
+pub fn item_of_address(address: str, kind: str) -> Option<(str, u64)> {
+    let a = address.trim()
+    if !a.starts_with("https://") { return .None }
+    let rest = a[8..a.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() < 5 || parts[3] != kind || parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() { return .None }
+    .Some(("${parts[0]}/${parts[1]}/${parts[2]}", item_number(parts[4]) ?? return .None))
+}
+
+/// One line that `git` answers, or nothing.
+priv fn git_line(cwd: str, args: Vec<str>) -> Option<str> needs { Forge } {
+    let r = Forge.run("git", cwd, args, FORGE_TIMEOUT_MS) ?? return .None
+    if r.code != 0 { .None } else { filled(r.out) }
+}
+
+priv fn git_remotes(cwd: str) -> Vec<str> needs { Forge } {
+    match git_line(cwd, ["remote"]) { .Some(list) => list.split("\n").map({ r => r.trim().clone() }), .None => [] }
+}
+
+/// The repository of `origin` and the one it was forked from, as `gh` knows them.
+priv fn origin_repo(cwd: str) -> Option<(str, str)> needs { Forge, std.sys.Env } fails { ForgeError } {
+    let address = git_line(cwd, ["remote", "get-url", "origin"]) ?? return .None
+    let v = gh_json(cwd, ["repo", "view", address.clone(), "--json", "url,parent"], false)?
+    let repo = repo_of_address(omp.core.text_or(v, "url", "")) ?? return .None
+    let parent = deep(v, "parent")
+    let up = if is_object(parent) { with_host(repo_ref(repo).host, "${omp.core.text_or(deep(parent, "owner"), "login", "")}/${omp.core.text_or(parent, "name", "")}") } else { "" }
+    .Some((repo, up))
+}
+
+/// `origin` when `gh` picked an unrelated remote over it: it ranks `upstream` and `github` first and takes `origin` for a fork of them.
+priv fn unrelated_origin(cwd: str, picked: str) -> Option<str> needs { Forge, std.sys.Env } {
+    let remotes = git_remotes(cwd)
+    if !remotes.contains("origin") || !remotes.any({ r => r.lower() == "upstream" || r.lower() == "github" }) { return .None }
+    for r in remotes { if git_line(cwd, ["config", "--get", "remote.$r.gh-resolved"]) is .Some(_) { return .None } }
+    let (repo, up) = match (try origin_repo(cwd)) { .Ok(.Some(found)) => found, _ => return .None }
+    if is_same_repo(repo, picked) || (!up.is_empty() && is_same_repo(up, picked)) { .None } else { .Some(repo) }
+}
+
+/// The repository of the checkout in `cwd`, asked anew.
+priv fn checkout_repo(cwd: str) -> str needs { Forge, std.sys.Env } fails { ForgeError } {
+    let address = gh_text(cwd, ["repo", "view", "--json", "url", "-q", ".url"], GhCall { only_reads: true })?
+    if address.is_empty() { fail forge_error("repo must not be empty") }
+    let repo = repo_of_address(address) ?? fail forge_error("GitHub CLI returned an unrecognized repository URL: $address")
+    unrelated_origin(cwd, repo) ?? repo
+}
+
+/// The same, remembered for the folder. Failures are not remembered.
+priv fn usual_repo(cwd: str) -> str needs { Forge, ForgeMemory, std.sys.Env } fails { ForgeError } {
+    if ForgeMemory.repo_of("gh:$cwd") is .Some(known) { return known }
+    let repo = checkout_repo(cwd)?
+    ForgeMemory.learn_repo("gh:$cwd", repo)
+    repo
+}
