@@ -1,0 +1,287 @@
+/// The life of a started agent: its briefing, its turns, the limits on them, and the result for whoever started it.
+namespace omp.tasks
+
+/// One turn for the program to run with the agent loop, in the agent's own session.
+pub struct ChildRun {
+    pub id: str
+    pub depth: u64
+    pub agent: omp.prompt.AgentFile
+    pub cwd: str
+    /// Its transcript, to be opened or created.
+    pub file: str
+    /// Model patterns to try in order, and the role they came from.
+    pub models: Vec<str>
+    pub role: Option<str>
+    /// What to run on when none of them can be used.
+    pub fallback: Option<omp.core.Model>
+    /// Goes behind the blocks of the normal system prompt.
+    pub briefing: str
+    pub prompt: omp.core.Message
+    /// Whether it may start agents itself. Without it the `task` tool is left out.
+    pub may_spawn: bool
+    /// The last words after a run that was cut short: no tools.
+    pub last_words: bool = false
+    pub max_ms: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum EndKind { Done, Aborted, Failed }
+
+/// How such a turn ended.
+pub struct ChildEnd {
+    pub kind: EndKind
+    /// The last thing the agent said.
+    pub answer: str = ""
+    pub error: str = ""
+    /// `provider/id:level`, and whether it is not the one that was wanted.
+    pub model: str = ""
+    pub fallback: bool = false
+}
+
+/// The next agent that may start now, marked as running. `.None` when nobody waits or `task.maxConcurrency` are at work.
+pub fn next_child() -> Option<Assignment> needs { Crew, omp.core.Settings, std.sys.Clock } {
+    let most = omp.core.setting_uint("task.maxConcurrency", 32)
+    let now = wall()
+    at_table { mut t =>
+        if t.queue.is_empty() { return .None }
+        let busy: u64 = 0
+        for j in t.jobs { if j.state == .Running && !j.queued { busy += 1 } }
+        if most > 0 && busy >= most { return .None }
+        let a = t.queue.remove(0) ?? return .None
+        for i in 0..t.jobs.len() { if t.jobs[i].id == a.job { t.jobs[i].queued = false } }
+        for i in 0..t.members.len() { if t.members[i].id == a.agent {
+            let m = t.members[i].clone()
+            m.standing = .Running
+            m.seen_ms = now
+            m.started_ms = now
+            m.stop = ""
+            m.warned = false
+            m.progress = Progress {}
+            t.members[i] = m
+        } }
+        .Some(a)
+    }
+}
+
+/// Runs an assignment to its end. `run` does one turn with the agent loop; give it the layer [[omp.tasks.Front.Child]], through which
+/// the agent is watched, steered and stopped.
+pub fn work(a: Assignment, run: (ChildRun) -> ChildEnd) needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let m = find_member(a.agent) ?? return
+    let turn = ChildRun {
+        id: m.id.clone(), depth: m.depth, agent: m.agent.clone(), cwd: m.cwd.clone(), file: m.file.clone(), models: m.models.clone(), role: m.role.clone()
+        fallback: m.parent_ctx.model.clone(), briefing: briefing(m), prompt: a.prompt.clone()
+        may_spawn: may_spawn_at(m.depth) && !(m.agent.spawns.clone() ?? []).is_empty()
+    }
+    let end = run(turn)
+    let after = find_member(a.agent) ?? m
+    if over_budget(after) && end.kind == .Aborted {
+        // One more answer without tools, so that the work done so far is not lost.
+        change_member(m.id) { mut x =>
+            x.stop = ""
+            x.progress.last_words = true
+        }
+        let last = turn.clone()
+        last.last_words = true
+        last.prompt = omp.core.Message.user(system_text("subagent-yield-reminder", [("budgetStop", .Bool(true)), ("structured", .Bool(false))]), now_ms())
+        last.prompt.role = .Developer
+        end = run(last)
+        after = find_member(a.agent) ?? after
+    }
+    settle(a, after, end)
+}
+
+/// What the agent is told beyond the normal system prompt: its role, the shared background, its peers and how to finish.
+priv fn briefing(m: Member) -> str needs { Crew, omp.core.Settings } {
+    let rows: Vec<std.json.Value> = []
+    let parked: u64 = 0
+    let omitted: u64 = 0
+    if may_message(m.depth) {
+        rows.push(json_of([("id", .Str(MAIN)), ("displayName", .Str("main")), ("kind", .Str("main")), ("status", .Str("running"))]))
+        for standing in [Standing.Running, Standing.Idle] { for p in newest_first() {
+            if p.id == m.id || p.standing != standing { continue }
+            if rows.len() >= 32 {
+                omitted += 1
+                continue
+            }
+            rows.push(json_of([("id", .Str(p.id.clone())), ("displayName", .Str(p.agent.name.clone())), ("kind", .Str("sub")), ("status", .Str(standing.name())), ("activity", .Str(activity_of(p)))]))
+        } }
+        for p in newest_first() { if p.standing == .Parked { parked += 1 } }
+    }
+    system_text("subagent-system-prompt", [
+        ("agent", .Str(m.agent.role.clone())), ("context", .Str(m.wish.context.clone())), ("cwd", .Str(m.cwd.clone())), ("structured", .Bool(false))
+        ("pendingJobs", .Str(omp.core.setting_text("task.pendingJobs", "handoff"))), ("ircSelfId", .Str(if may_message(m.depth) { m.id.clone() } else { "" }))
+        ("ircPeers", omp.core.list(move rows)), ("ircParkedCount", std.json.Value.from_u64(parked)), ("ircOmittedCount", std.json.Value.from_u64(omitted))
+    ])
+}
+
+priv fn newest_first() -> Vec<Member> needs { Crew } {
+    let all = at_table { mut t => t.members.clone() }
+    let out: Vec<Member> = []
+    for i in 0..all.len() { out.push(all[all.len() - 1 - i].clone()) }
+    out
+}
+
+/// One line on what an agent is busy with.
+priv fn activity_of(m: Member) -> str { omp.util.truncate(omp.util.flatten_line(m.wish.task), 80) }
+
+/// How many requests a run should get by with; `0` for no bound.
+priv fn budget_of(agent: str) -> u64 needs { omp.core.Settings } {
+    if omp.core.Settings.value("task.agentSoftRequestBudget") is .Some(own) { if omp.core.uint_at(own, agent) is .Some(n) { return n } }
+    let wanted = omp.core.setting_uint("task.softRequestBudget", 200)
+    let most: u64 = if agent == "scout" || agent == "sonic" { 100 } else { 200 }
+    let known = ["scout", "sonic", "task", "reviewer", "security-reviewer"].to_vec().contains(agent)
+    if wanted == 0 || !known { wanted } else { std.num.min(wanted, most) }
+}
+
+priv fn over_budget(m: Member) -> bool needs { omp.core.Settings } {
+    let b = budget_of(m.agent.name)
+    b > 0 && m.progress.requests * 2 >= b * 3
+}
+
+/// Asks an agent to end; what it was doing is lost, its conversation is not. One that waits to start never does.
+priv fn stop_agent(id: str, reason: str) needs { Crew, std.sys.Clock } {
+    let now = wall()
+    at_table { mut t =>
+        for i in 0..t.queue.len() { if t.queue[i].agent == id {
+            let a = t.queue.remove(i) ?? break
+            for k in 0..t.jobs.len() { if t.jobs[k].id == a.job {
+                t.jobs[k].state = .Cancelled
+                t.jobs[k].queued = false
+                t.jobs[k].ended_ms = now
+                t.jobs[k].text = "Aborted before execution"
+            } }
+            break
+        } }
+        for i in 0..t.members.len() { if t.members[i].id == id && t.members[i].stop.is_empty() { t.members[i].stop = reason.clone() } }
+    }
+}
+
+priv const MAX_OUTPUT_BYTES: u64 = 500_000
+priv const MAX_OUTPUT_LINES: u64 = 5000
+
+/// The end of a text that is too long.
+priv fn tail_of(text: str, bytes: u64, lines: u64) -> str {
+    let from = text.len().saturating_sub(bytes)
+    while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+    let seen: u64 = 0
+    let i = text.len()
+    while i > from {
+        i -= 1
+        if text.byte(i) == '\n' {
+            seen += 1
+            if seen == lines { return text[i + 1..text.len()].clone() }
+        }
+    }
+    text[from..text.len()].clone()
+}
+
+/// Writes the result down and closes the job.
+priv fn settle(a: Assignment, m: Member, end: ChildEnd) needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let now = wall()
+    let p = m.progress
+    let max_ms = omp.core.setting_uint("task.maxRuntimeMs", 0)
+    let late = max_ms > 0 && now.saturating_sub(m.started_ms) >= max_ms
+    let r = RunResult {
+        id: m.id.clone(), agent: m.agent.name.clone(), origin: m.agent.origin.clone(), task: assignment_text(m.wish), output: end.answer.clone()
+        model: end.model.clone(), fallback: end.fallback, duration_ms: now.saturating_sub(m.started_ms), requests: p.requests, usage: p.usage, resumable: true
+    }
+    match end.kind {
+        .Done => if end.answer.trim().is_empty() {
+            r.output = "SYSTEM WARNING: Subagent ended without a final message."
+            r.error = .Some(r.output.clone())
+            r.exit = 1
+        },
+        .Failed => {
+            r.exit = 1
+            r.error = .Some(if end.error.is_empty() { "Subagent failed" } else { end.error.clone() })
+        },
+        .Aborted => {
+            r.exit = 1
+            r.aborted = true
+            r.abort_reason = if late { "Subagent runtime limit exceeded (task.maxRuntimeMs=$max_ms)" }
+                else if over_budget(m) { "Soft request budget exceeded (${p.requests} requests; budget ${budget_of(m.agent.name)}) — agent did not yield when force-stopped" }
+                else if m.stop.is_empty() { "Aborted with no reported cause" } else { m.stop.clone() }
+            if !end.answer.trim().is_empty() {
+                r.output = "[cancelled after ${p.requests} req, ${p.usage.total} tok — last activity: \"${omp.util.truncate(omp.util.flatten_line(end.answer), 500)}\"]"
+            }
+        },
+    }
+    // A conversation with a peer does not replace the report its parent got.
+    if a.first || (r.exit == 0 && a.sender == m.parent) {
+        if (try std.sys.Fs.write_atomic(m.output, r.output)) is .Ok(_) { r.path = m.output.clone() }
+    }
+    let most = std.text.parse_u64(std.sys.Env.var("PI_TASK_MAX_OUTPUT_BYTES") ?? "") ?? MAX_OUTPUT_BYTES
+    let lines = std.text.parse_u64(std.sys.Env.var("PI_TASK_MAX_OUTPUT_LINES") ?? "") ?? MAX_OUTPUT_LINES
+    r.output = tail_of(r.output, most, lines)
+    let blocking = a.first && (m.agent.blocking ?? false)
+    let text = if blocking { r.envelope() } else { "${r.envelope()}\n\n${follow_up(r, may_message(m.depth - 1))}" }
+    change_member(m.id) { mut x =>
+        x.standing = .Idle
+        x.stop = ""
+        x.seen_ms = now
+        x.progress.tool = ""
+    }
+    change_job(a.job) { mut j =>
+        j.state = if r.aborted { .Cancelled } else if r.exit != 0 || r.error is .Some(_) { .Failed } else { .Completed }
+        j.ended_ms = now
+        j.text = text.clone()
+        j.result = .Some(r.to_json(0))
+    }
+}
+
+/// What the agent loop of a started agent talks to: counts what it does, hands it messages and ends it when asked.
+pub layer omp.core.Front.Child(id: str): omp.core.Front needs { Crew, omp.core.Settings, std.sys.Clock } {
+    fn emit(event: omp.core.Event) { note_event(id, event) }
+    /// Nobody is there to ask. What needs no asking has been decided before.
+    fn approve(_prompt: omp.core.ApprovalPrompt) -> omp.core.ApprovalAnswer { omp.core.ApprovalAnswer { approval: .Once } }
+    fn stopped() -> bool { must_stop(id) }
+    fn take_steering() -> Vec<omp.core.Message> {
+        let out = take_letters(id)
+        if budget_notice(id) is .Some(text) { out.push(omp.core.Message.user(text, now_ms())) }
+        out
+    }
+}
+
+priv fn must_stop(id: str) -> bool needs { Crew, omp.core.Settings, std.sys.Clock } {
+    let m = find_member(id) ?? return true
+    if !m.stop.is_empty() { return true }
+    let max_ms = omp.core.setting_uint("task.maxRuntimeMs", 0)
+    (max_ms > 0 && wall().saturating_sub(m.started_ms) >= max_ms) || (over_budget(m) && !m.progress.last_words)
+}
+
+/// Said once, when a run has used up what it should need.
+priv fn budget_notice(id: str) -> Option<str> needs { Crew, omp.core.Settings } {
+    let m = find_member(id) ?? return .None
+    let b = budget_of(m.agent.name)
+    let n = m.progress.requests
+    if b == 0 || m.warned || n < b || !omp.core.setting_flag("task.softRequestBudgetNotice", true) { return .None }
+    change_member(id) { mut x => x.warned = true }
+    .Some("[budget notice] You have used $n requests in this run (soft budget: $b). Wrap up now: finish the current step and deliver your final report. At ${(b * 3 + 1) / 2} requests the run is force-stopped and you will be asked to report whatever you have.")
+}
+
+priv fn note_event(id: str, event: omp.core.Event) needs { Crew, std.sys.Clock } {
+    let now = wall()
+    match event {
+        .MessageEnd { message } => if message.role == .Assistant {
+            change_member(id) { mut m =>
+                m.progress.requests += 1
+                m.progress.usage = m.progress.usage.plus(message.usage)
+                m.progress.context = message.usage.total
+                m.seen_ms = now
+            }
+        },
+        .ToolStart { call } => change_member(id) { mut m =>
+            m.progress.tools += 1
+            m.progress.tool = call.name.clone()
+            m.progress.tool_args = omp.util.truncate(omp.util.flatten_line(call.arguments.encode()), 120)
+            m.seen_ms = now
+        },
+        .ToolEnd { call, .. } => change_member(id) { mut m =>
+            m.progress.tool = ""
+            m.progress.recent.insert(0, call.name.clone()) ?? ()
+            m.progress.recent.truncate(5)
+            m.seen_ms = now
+        },
+        _ => {},
+    }
+}

@@ -103,7 +103,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-040 (P1) Time the consumer spends on local work the provider waits for (tool bridges) does not count as provider silence. packages/ai/src/utils/event-stream.ts:207
 - [ ] WIRE-041 (P1) A caller abort yields an `error` event with `stopReason: "aborted"`, message = the abort reason text or `Request was aborted`, zero usage and the Abort flag. packages/ai/src/providers/register-builtins.ts:175
 - [ ] WIRE-042 (P1) Aborting `stallSignal` ends the request as a retryable stream-timeout error, not a caller abort. packages/ai/src/providers/register-builtins.ts:106
-- [ ] WIRE-043 (P2) Google Interactions uses 300000 ms for both timeouts. packages/ai/src/providers/register-builtins.ts:81
+- [x] WIRE-043 (P2) Google Interactions uses 300000 ms for both timeouts. packages/ai/src/providers/register-builtins.ts:81
 - [ ] WIRE-044 (P2) `onProviderRetry` receives `{at, attempt, maxAttempts?, status?, reason (first line, 200 chars), delayMs}`; observer errors are ignored. packages/ai/src/utils/retry-wait.ts:15
 - [ ] WIRE-045 (P3) Extensions can register custom API streams and replace the Bedrock/Cursor implementation; `createAssistantMessageEventStream()` is public. packages/ai/src/providers/register-builtins.ts:30
 
@@ -173,17 +173,17 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Tool schema normalization
 
-- [ ] WIRE-098 (P1) Zod/ArkType/JSON Schema tool parameters are turned into wire JSON Schema: empty schemas normalized, nullable-scalar `anyOf` collapsed, const unions folded to enums, declared objects closed, root exclusive-required unions flattened. packages/ai/src/utils/schema/wire.ts:600
-- [ ] WIRE-099 (P1) OpenAI strict mode: every object gets `additionalProperties:false` and all keys required; optional ones become nullable (`anyOf` with `{type:"null"}`); validation keywords are stripped and `default` is appended to the description as ` (default: X)`; `const` becomes `enum`. packages/ai/src/utils/schema/normalize.ts:1649
+- [x] WIRE-098 (P1) Zod/ArkType/JSON Schema tool parameters are turned into wire JSON Schema: empty schemas normalized, nullable-scalar `anyOf` collapsed, const unions folded to enums, declared objects closed, root exclusive-required unions flattened. packages/ai/src/utils/schema/wire.ts:600
+- [x] WIRE-099 (P1) OpenAI strict mode: every object gets `additionalProperties:false` and all keys required; optional ones become nullable (`anyOf` with `{type:"null"}`); validation keywords are stripped and `default` is appended to the description as ` (default: X)`; `const` becomes `enum`. packages/ai/src/utils/schema/normalize.ts:1649
 - [ ] WIRE-100 (P1) A schema that cannot be made strict is sent unchanged with `strict:false`; `strict:true` only when enforcement succeeded; an explicit `tool.strict:false` stays on the wire where the provider allows the key. packages/ai/src/utils/schema/normalize.ts:2073
 - [ ] WIRE-101 (P1) `PI_NO_STRICT` disables strict mode everywhere and keeps the `strict` key off the wire. packages/ai/src/utils/schema/adapt.ts:14
 - [ ] WIRE-102 (P1) OpenAI Responses schemas: `oneOf`, unsupported regex lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`) and `unevaluatedItems` are rewritten or removed; unsupported `patternProperties` patterns fall back to `.*`; bare open objects are kept valid. packages/ai/src/utils/schema/normalize.ts:1188
 - [x] WIRE-103 (P1) Google schemas drop the unsupported keyword set, turn `type:["T","null"]` into `nullable`, multi-types into `anyOf`, `const` into `enum`, add `properties:{}` to bare objects, and append dropped constraints to the description as `{key: value}`. packages/ai/src/utils/schema/normalize.ts:858
-- [ ] WIRE-104 (P1) `$ref`/`$defs` are inlined locally (cycles kept safe) where a provider needs it. packages/ai/src/utils/schema/dereference.ts:123
+- [x] WIRE-104 (P1) `$ref`/`$defs` are inlined locally (cycles kept safe) where a provider needs it. packages/ai/src/utils/schema/dereference.ts:123
 - [ ] WIRE-105 (P1) Tool schemas that fail the strict meta-check report the first violation instead of being sent broken. packages/ai/src/utils/schema/strict-tool-validation.ts:85
 - [ ] WIRE-106 (P2) MCP, Moonshot/Kimi (MFJS), Ollama, Cursor and grammar-constrained hosts each have their own sanitizer (keyword sets in `fields.ts`). packages/ai/src/utils/schema/normalize.ts:923
 - [x] WIRE-107 (P2) Ollama schemas are reduced to the keywords its template understands, open subschemas widened. packages/ai/src/utils/schema/normalize.ts:1012
-- [ ] WIRE-108 (P2) Grammar-based hosts get a schema without the keywords their grammar compiler rejects. packages/ai/src/utils/schema/normalize.ts:1102
+- [x] WIRE-108 (P2) Grammar-based hosts get a schema without the keywords their grammar compiler rejects. packages/ai/src/utils/schema/normalize.ts:1102
 - [ ] WIRE-109 (P2) Foundation-model (Apple) schemas are converted to its restricted form. packages/ai/src/utils/schema/foundation-models.ts:22
 - [ ] WIRE-110 (P2) Tool descriptions and schema descriptions can be stripped (deferred/description-in-prompt modes). packages/ai/src/utils/schema/wire.ts:687
 
@@ -328,40 +328,40 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-225 (P2) `dumpRefusals` saves refused requests and attaches a payload-free arrival timeline. packages/ai/src/types.ts:768
 
 ### OpenAI Chat Completions: request
-- [ ] WIRE-226 (P1) The body always carries model, messages and `stream: true`; `stream_options.include_usage` unless compat says streaming usage is unsupported; `store: false` when compat supports store. packages/ai/src/providers/openai-completions.ts:2487
-- [ ] WIRE-227 (P1) System prompts use role `developer` for reasoning models that support it, else `system`; they stay separate messages when compat allows several, otherwise they are joined with a blank line. packages/ai/src/providers/openai-completions.ts:2956
-- [ ] WIRE-228 (P1) The output cap goes into `max_tokens` or `max_completion_tokens` as compat says, clamped to the model and provider maximum; omitted when the model sets omitMaxOutputTokens, and omitted on OpenRouter unless the caller set it explicitly or compat always sends it. packages/ai/src/providers/openai-shared.ts:841
-- [ ] WIRE-229 (P1) Tools are sent as function tools; `strict: true` is added per tool when the provider supports strict mode, the tool does not opt out and its schema can be adapted; in all-strict mode one unadaptable tool turns strict off for all. packages/ai/src/providers/openai-completions.ts:3502
-- [ ] WIRE-230 (P1) Assistant history with tool calls sends `content: null` when there is no text, `tool_calls` with the arguments as a JSON string, followed by one `tool` message per result. packages/ai/src/providers/openai-completions.ts:3262
-- [ ] WIRE-231 (P1) Stored thinking is replayed in the field the backend expects (`reasoning_content`, `reasoning`, `reasoning_text`, a thinking content part, or plain text) according to compat; backends that require reasoning on tool-call turns get the stored text, a synthetic fallback or a placeholder rather than nothing. packages/ai/src/providers/openai-completions.ts:3103
-- [ ] WIRE-232 (P2) A sampling parameter (temperature, top_p, top_k) is sent only if the model accepts it; min_p and the penalties follow compat; stop sequences go as a string for one and as at most 4 entries otherwise. packages/ai/src/providers/openai-completions.ts:2523
+- [x] WIRE-226 (P1) The body always carries model, messages and `stream: true`; `stream_options.include_usage` unless compat says streaming usage is unsupported; `store: false` when compat supports store. packages/ai/src/providers/openai-completions.ts:2487
+- [x] WIRE-227 (P1) System prompts use role `developer` for reasoning models that support it, else `system`; they stay separate messages when compat allows several, otherwise they are joined with a blank line. packages/ai/src/providers/openai-completions.ts:2956
+- [x] WIRE-228 (P1) The output cap goes into `max_tokens` or `max_completion_tokens` as compat says, clamped to the model and provider maximum; omitted when the model sets omitMaxOutputTokens, and omitted on OpenRouter unless the caller set it explicitly or compat always sends it. packages/ai/src/providers/openai-shared.ts:841
+- [x] WIRE-229 (P1) Tools are sent as function tools; `strict: true` is added per tool when the provider supports strict mode, the tool does not opt out and its schema can be adapted; in all-strict mode one unadaptable tool turns strict off for all. packages/ai/src/providers/openai-completions.ts:3502
+- [x] WIRE-230 (P1) Assistant history with tool calls sends `content: null` when there is no text, `tool_calls` with the arguments as a JSON string, followed by one `tool` message per result. packages/ai/src/providers/openai-completions.ts:3262
+- [x] WIRE-231 (P1) Stored thinking is replayed in the field the backend expects (`reasoning_content`, `reasoning`, `reasoning_text`, a thinking content part, or plain text) according to compat; backends that require reasoning on tool-call turns get the stored text, a synthetic fallback or a placeholder rather than nothing. packages/ai/src/providers/openai-completions.ts:3103
+- [x] WIRE-232 (P2) A sampling parameter (temperature, top_p, top_k) is sent only if the model accepts it; min_p and the penalties follow compat; stop sequences go as a string for one and as at most 4 entries otherwise. packages/ai/src/providers/openai-completions.ts:2523
 - [ ] WIRE-233 (P2) When the history holds tool traffic but the caller gave no tool list at all, `tools: []` is still sent. packages/ai/src/providers/openai-completions.ts:2532
-- [ ] WIRE-234 (P2) Forced tool choice degrades by compat: a named choice without named support keeps only that tool and becomes `required`; without forced support it becomes `auto`; a choice naming a tool not in the list, or any forced or `none` choice without tools, is dropped. packages/ai/src/providers/openai-completions.ts:2553
-- [ ] WIRE-235 (P2) Compat `cacheControlFormat: anthropic` puts `cache_control: {type: ephemeral}` on the last non-empty text part of the newest user, assistant, developer or tool message. packages/ai/src/providers/openai-completions.ts:2761
-- [ ] WIRE-236 (P2) Images go as `image_url` with a data URL (or the given URL) and `detail` unless it is `original`; a model without image input gets a placeholder note instead, an unresolved blob reference gets its own placeholder, and empty user messages are skipped. packages/ai/src/providers/openai-completions.ts:3020
+- [x] WIRE-234 (P2) Forced tool choice degrades by compat: a named choice without named support keeps only that tool and becomes `required`; without forced support it becomes `auto`; a choice naming a tool not in the list, or any forced or `none` choice without tools, is dropped. packages/ai/src/providers/openai-completions.ts:2553
+- [x] WIRE-235 (P2) Compat `cacheControlFormat: anthropic` puts `cache_control: {type: ephemeral}` on the last non-empty text part of the newest user, assistant, developer or tool message. packages/ai/src/providers/openai-completions.ts:2761
+- [x] WIRE-236 (P2) Images go as `image_url` with a data URL (or the given URL) and `detail` unless it is `original`; a model without image input gets a placeholder note instead, an unresolved blob reference gets its own placeholder, and empty user messages are skipped. packages/ai/src/providers/openai-completions.ts:3020
 - [ ] WIRE-237 (P2) Backends that reject a user turn right after tool results get an assistant message `I have processed the tool results.` in between. packages/ai/src/providers/openai-completions.ts:2980
-- [ ] WIRE-238 (P2) Tool call ids are made unique and backend-safe: empty ids are generated as `call_<hash>`, ids are limited to 40 characters where required, Mistral ids are reshaped, and the matching results are remapped to the same ids. packages/ai/src/providers/openai-completions.ts:188
+- [x] WIRE-238 (P2) Tool call ids are made unique and backend-safe: empty ids are generated as `call_<hash>`, ids are limited to 40 characters where required, Mistral ids are reshaped, and the matching results are remapped to the same ids. packages/ai/src/providers/openai-completions.ts:188
 - [ ] WIRE-239 (P2) Compat extraBody keys are merged into the request body, and gateway routing preferences (OpenRouter `provider`, Vercel `providerOptions.gateway`) are added from the model's compat. packages/ai/src/providers/openai-shared.ts:875
-- [ ] WIRE-240 (P3) Gemini behind an OpenAI-compatible endpoint: thought signatures on tool calls and messages are stored and sent back in `extra_content` / `thought_signature`, and encrypted `reasoning_details` are replayed exactly as received. packages/ai/src/providers/openai-completions.ts:399
-- [ ] WIRE-241 (P3) LiteLLM `thinking_blocks` with signatures are collected and replayed as `thinking_blocks`. packages/ai/src/providers/openai-completions.ts:461
+- [x] WIRE-240 (P3) Gemini behind an OpenAI-compatible endpoint: thought signatures on tool calls and messages are stored and sent back in `extra_content` / `thought_signature`, and encrypted `reasoning_details` are replayed exactly as received. packages/ai/src/providers/openai-completions.ts:399
+- [x] WIRE-241 (P3) LiteLLM `thinking_blocks` with signatures are collected and replayed as `thinking_blocks`. packages/ai/src/providers/openai-completions.ts:461
 
 ### OpenAI Chat Completions: streaming and recovery
-- [ ] WIRE-242 (P1) Deltas build text, thinking and tool-call blocks; reasoning is read from `reasoning_content`, `reasoning` or `reasoning_text` without duplicating mirrored fields; tool-call argument fragments accumulate per call index/id and are parsed leniently. packages/ai/src/providers/openai-completions.ts:1498
-- [ ] WIRE-243 (P1) finish_reason maps: stop/end to stop; length/max_tokens/model_length to length; tool_calls/function_call to toolUse; null to stop. A stop with tool calls in the message becomes toolUse. packages/ai/src/providers/openai-completions.ts:3604
-- [ ] WIRE-244 (P1) Other finish reasons are errors with exact texts: `Provider finish_reason: content_filter`, `Provider finish_reason: network_error`, `Provider returned error finish_reason` (also `: insufficient_system_resource`, `: unknown`, `: other`, `: unspecified`), else `Provider finish_reason: <reason>`. packages/ai/src/providers/openai-completions.ts:3626
-- [ ] WIRE-245 (P1) Usage: cache reads are taken from cached_tokens, prompt_cache_hit_tokens, prompt_tokens_details.cached_tokens or cachedContentTokenCount (else the `fireworks-cached-prompt-tokens` header when the body does not report zero); reasoning and cache-write tokens are split out and cost is computed. packages/ai/src/providers/openai-completions.ts:2691
-- [ ] WIRE-246 (P1) A stream that produced content but ended with neither finish_reason nor `[DONE]` fails with `OpenAI completions stream closed before a finish_reason was received`; `[DONE]` alone counts as a normal stop. packages/ai/src/providers/openai-completions.ts:2123
+- [x] WIRE-242 (P1) Deltas build text, thinking and tool-call blocks; reasoning is read from `reasoning_content`, `reasoning` or `reasoning_text` without duplicating mirrored fields; tool-call argument fragments accumulate per call index/id and are parsed leniently. packages/ai/src/providers/openai-completions.ts:1498
+- [x] WIRE-243 (P1) finish_reason maps: stop/end to stop; length/max_tokens/model_length to length; tool_calls/function_call to toolUse; null to stop. A stop with tool calls in the message becomes toolUse. packages/ai/src/providers/openai-completions.ts:3604
+- [x] WIRE-244 (P1) Other finish reasons are errors with exact texts: `Provider finish_reason: content_filter`, `Provider finish_reason: network_error`, `Provider returned error finish_reason` (also `: insufficient_system_resource`, `: unknown`, `: other`, `: unspecified`), else `Provider finish_reason: <reason>`. packages/ai/src/providers/openai-completions.ts:3626
+- [x] WIRE-245 (P1) Usage: cache reads are taken from cached_tokens, prompt_cache_hit_tokens, prompt_tokens_details.cached_tokens or cachedContentTokenCount (else the `fireworks-cached-prompt-tokens` header when the body does not report zero); reasoning and cache-write tokens are split out and cost is computed. packages/ai/src/providers/openai-completions.ts:2691
+- [x] WIRE-246 (P1) A stream that produced content but ended with neither finish_reason nor `[DONE]` fails with `OpenAI completions stream closed before a finish_reason was received`; `[DONE]` alone counts as a normal stop. packages/ai/src/providers/openai-completions.ts:2123
 - [ ] WIRE-247 (P1) Timeouts: `OpenAI completions stream timed out while waiting for the first event` and `OpenAI completions stream stalled while waiting for the next event`; after finish_reason the reader waits at most 2500 ms for usage and `[DONE]`. packages/ai/src/providers/openai-completions.ts:971
-- [ ] WIRE-248 (P2) An error object or message inside the stream fails the turn; a numeric code 400-599 or type SERVICE_UNAVAILABLE/TOO_MANY_REQUESTS/REQUEST_TIMEOUT/SERVER_ERROR turns it into an HTTP error with that status (503/429/408/500). packages/ai/src/providers/openai-completions.ts:995
-- [ ] WIRE-249 (P2) `finish_reason` or `stop_reason` of `repetition`/`repetition_detected` empties the content and fails with `Provider reported a repetition stop: …`, classified as a thinking loop. packages/ai/src/providers/openai-completions.ts:3587
-- [ ] WIRE-250 (P2) Ollama-style hosts that end with `length` and no visible content are reported as an error telling the user the context is too small. packages/ai/src/providers/openai-completions.ts:2189
-- [ ] WIRE-251 (P2) A 400/422 that blames strict mode or tool schemas (or OpenRouter's bare `Provider returned error` without raw metadata) is retried once without strict tools, and the provider session stays non-strict. packages/ai/src/providers/openai-shared.ts:1596
+- [x] WIRE-248 (P2) An error object or message inside the stream fails the turn; a numeric code 400-599 or type SERVICE_UNAVAILABLE/TOO_MANY_REQUESTS/REQUEST_TIMEOUT/SERVER_ERROR turns it into an HTTP error with that status (503/429/408/500). packages/ai/src/providers/openai-completions.ts:995
+- [x] WIRE-249 (P2) `finish_reason` or `stop_reason` of `repetition`/`repetition_detected` empties the content and fails with `Provider reported a repetition stop: …`, classified as a thinking loop. packages/ai/src/providers/openai-completions.ts:3587
+- [x] WIRE-250 (P2) Ollama-style hosts that end with `length` and no visible content are reported as an error telling the user the context is too small. packages/ai/src/providers/openai-completions.ts:2189
+- [x] WIRE-251 (P2) A 400/422 that blames strict mode or tool schemas (or OpenRouter's bare `Provider returned error` without raw metadata) is retried once without strict tools, and the provider session stays non-strict. packages/ai/src/providers/openai-shared.ts:1596
 - [ ] WIRE-252 (P2) A `compiled grammar … too large` rejection likewise retries without strict tools when compat enables that retry. packages/ai/src/providers/openai-shared.ts:1542
-- [ ] WIRE-253 (P2) A rejected reasoning effort value is mapped to a supported one (or dropped), retried, and remembered per endpoint and model for the session unless it was an explicit disable. packages/ai/src/providers/openai-completions.ts:1253
-- [ ] WIRE-254 (P2) A 400 `thinking prefix changed` style rejection strips the bound thinking from the offending message and retries, remembering the dropped entries for the session. packages/ai/src/providers/openai-completions.ts:1224
-- [ ] WIRE-255 (P3) MiniMax-style hosts that stream `function.arguments` as objects have the fragments deep-merged into one argument object. packages/ai/src/providers/openai-completions.ts:796
-- [ ] WIRE-256 (P3) Encrypted reasoning traces and `reasoning_opaque` replay are held until the turn succeeds; failed or aborted turns do not persist them. packages/ai/src/providers/openai-completions.ts:2137
-- [ ] WIRE-257 (P3) Compat modelRouter records the model the router actually chose from the chunk's `model`. packages/ai/src/providers/openai-completions.ts:1725
+- [x] WIRE-253 (P2) A rejected reasoning effort value is mapped to a supported one (or dropped), retried, and remembered per endpoint and model for the session unless it was an explicit disable. packages/ai/src/providers/openai-completions.ts:1253
+- [x] WIRE-254 (P2) A 400 `thinking prefix changed` style rejection strips the bound thinking from the offending message and retries, remembering the dropped entries for the session. packages/ai/src/providers/openai-completions.ts:1224
+- [x] WIRE-255 (P3) MiniMax-style hosts that stream `function.arguments` as objects have the fragments deep-merged into one argument object. packages/ai/src/providers/openai-completions.ts:796
+- [x] WIRE-256 (P3) Encrypted reasoning traces and `reasoning_opaque` replay are held until the turn succeeds; failed or aborted turns do not persist them. packages/ai/src/providers/openai-completions.ts:2137
+- [x] WIRE-257 (P3) Compat modelRouter records the model the router actually chose from the chunk's `model`. packages/ai/src/providers/openai-completions.ts:1725
 
 ### OpenAI Responses: request and history
 - [ ] WIRE-258 (P1) The body has model, input, stream, store, instructions (or developer messages when compat wants the developer role), prompt_cache_key and `max_output_tokens` under the same output-cap rules as chat completions. packages/ai/src/providers/openai-responses.ts:2026
@@ -430,7 +430,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 ### OpenRouter, Copilot and attribution headers
 - [ ] WIRE-312 (P1) OpenRouter requests send HTTP-Referer, X-OpenRouter-Title, `X-OpenRouter-Categories: cli-agent`, `X-OpenRouter-Cache: true` with TTL 3600 and the omp User-Agent. packages/ai/src/utils/openrouter-headers.ts:3
 - [ ] WIRE-313 (P2) The openrouterVariant setting is appended to the model id, and Responses requests carry `session_id` (parent session first, hashed above 256 characters). packages/ai/src/providers/openai-shared.ts:606
-- [ ] WIRE-314 (P2) OpenRouter-reported cost overrides computed cost where given. packages/ai/src/providers/openai-shared.ts:496
+- [x] WIRE-314 (P2) OpenRouter-reported cost overrides computed cost where given. packages/ai/src/providers/openai-shared.ts:496
 - [ ] WIRE-315 (P2) GitHub Copilot requests add the editor headers, `X-Initiator` user or agent from the last message, a vision header when images are present, and count premium requests. packages/ai/src/providers/github-copilot-headers.ts:305
 - [ ] WIRE-316 (P2) Copilot's billed usage (AI units) reported in the stream is recorded on usage. packages/ai/src/providers/github-copilot-billing.ts:26
 
@@ -467,7 +467,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-344 (P2) Vertex with an API key uses the express endpoint `publishers/google/models/<id>`; otherwise project and location are required (`Vertex AI requires a project ID. …`, `Vertex AI requires a location. …`) and a Bearer token is used. packages/ai/src/providers/google-vertex.ts:130
 - [x] WIRE-345 (P2) Application Default Credentials: GOOGLE_CLOUD_ACCESS_TOKEN, GOOGLE_APPLICATION_CREDENTIALS (missing file is an error) or the gcloud file; service account, user refresh and impersonation types; none says to run `gcloud auth application-default login`. packages/ai/src/providers/google-auth.ts:318
 - [x] WIRE-346 (P2) Access tokens are cached and refreshed 60 s before expiry (GOOGLE_VERTEX_REFRESH_SKEW_MS). packages/ai/src/providers/google-auth.ts:11
-- [ ] WIRE-347 (P3) Gemini interactions transport (`/interactions:createPerUserQuota`, store false) for the AI Ultra plan; non-subscribers get the upgrade message; a non-completed status fails with `Gemini interaction ended with status <status>`. packages/ai/src/providers/google-interactions.ts:78
+- [x] WIRE-347 (P3) Gemini interactions transport (`/interactions:createPerUserQuota`, store false) for the AI Ultra plan; non-subscribers get the upgrade message; a non-completed status fails with `Gemini interaction ended with status <status>`. packages/ai/src/providers/google-interactions.ts:78
 - [x] WIRE-348 (P3) Partial streamed function-call arguments are assembled by path, and contradictory fragments are errors. packages/ai/src/providers/google-partial-args.ts:96
 
 ### Ollama
@@ -504,7 +504,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### GitLab Duo
 - [ ] WIRE-375 (P2) GitLab Duo exchanges the GitLab token for a direct-access token (cached 25 minutes) and routes the model through cloud.gitlab.com's Anthropic or OpenAI proxy. packages/ai/src/providers/gitlab-duo.ts:18
-- [ ] WIRE-376 (P2) Errors: `Missing GitLab access token. Run /login gitlab-duo or set GITLAB_TOKEN.`, `Unsupported GitLab Duo model: <id>`, missing token or headers in the direct-access response. packages/ai/src/providers/gitlab-duo.ts:104
+- [x] WIRE-376 (P2) Errors: `Missing GitLab access token. Run /login gitlab-duo or set GITLAB_TOKEN.`, `Unsupported GitLab Duo model: <id>`, missing token or headers in the direct-access response. packages/ai/src/providers/gitlab-duo.ts:104
 - [ ] WIRE-377 (P3) Duo Agent Platform workflows run over a WebSocket: create the workflow, send the goal, answer tool actions with host MCP tools, and map checkpoints to stream events. packages/ai/src/providers/gitlab-duo-workflow.ts:42
 - [ ] WIRE-378 (P3) The root namespace is discovered per account and workspace (or pinned by option/env) and the Duo settings it needs are enabled. packages/ai/src/providers/gitlab-duo-workflow.ts:137
 - [ ] WIRE-379 (P3) Idle 90 s; step-limit restarts up to 4, stall restarts up to 2 then `GitLab Duo Agent stopped making progress (…)`, generic errors retried once. packages/ai/src/providers/gitlab-duo-workflow.ts:72
@@ -513,10 +513,10 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-382 (P3) GITLAB_DUO_WORKFLOW_TRACE writes a protocol trace file. packages/ai/src/providers/gitlab-duo-workflow.ts:36
 
 ### Devin
-- [ ] WIRE-383 (P2) Devin chat posts gzip-able Connect protobuf to `/exa.api_server_pb.ApiServerService/GetChatMessage` after GetUserJwt and AssignModel. packages/ai/src/providers/devin.ts:91
-- [ ] WIRE-384 (P2) HTTP and trailer errors are reported with bounded detail (4096 and 2000 characters; HTML bodies summarised); an empty body and empty JWT are errors. packages/ai/src/providers/devin.ts:121
-- [ ] WIRE-385 (P2) Frames are limited to 16 MiB; tool call ids to 40 characters; large histories over 512 KiB have a recovery path. packages/ai/src/providers/devin.ts:120
-- [ ] WIRE-386 (P3) Connect frames are 5-byte prefixed with gzip and end-of-stream flags; error details decode Cursor/Devin error info. packages/ai/src/providers/connect-frame.ts:11
+- [x] WIRE-383 (P2) Devin chat posts gzip-able Connect protobuf to `/exa.api_server_pb.ApiServerService/GetChatMessage` after GetUserJwt and AssignModel. packages/ai/src/providers/devin.ts:91
+- [x] WIRE-384 (P2) HTTP and trailer errors are reported with bounded detail (4096 and 2000 characters; HTML bodies summarised); an empty body and empty JWT are errors. packages/ai/src/providers/devin.ts:121
+- [x] WIRE-385 (P2) Frames are limited to 16 MiB; tool call ids to 40 characters; large histories over 512 KiB have a recovery path. packages/ai/src/providers/devin.ts:120
+- [x] WIRE-386 (P3) Connect frames are 5-byte prefixed with gzip and end-of-stream flags; error details decode Cursor/Devin error info. packages/ai/src/providers/connect-frame.ts:11
 
 ### Antigravity CLI and Apple on-device
 - [ ] WIRE-387 (P2) Antigravity CLI runs Google's `agy` binary as an agent-protocol child; without sign-in it says `Antigravity CLI requires sign-in. Run /login antigravity-cli.`. packages/ai/src/providers/antigravity-cli.ts:81

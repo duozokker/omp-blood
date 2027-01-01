@@ -1,0 +1,321 @@
+/// Limits of a Claude subscription.
+namespace omp.auth
+
+priv const CLAUDE_URL: str = "https://api.anthropic.com"
+priv const CLAUDE_TRIES: u64 = 3
+
+/// The root of the API behind a base address that may end in `/v1` or `/api/oauth`.
+priv fn claude_root(url: str) -> str {
+    let u = url.trim()
+    let parts = u.split("://")
+    if parts.len() < 2 || parts[1].is_empty() { return CLAUDE_URL }
+    let tail = u[parts[0].len() + 3..u.len()].clone()
+    let rest = tail[0..std.num.min(tail.find("?") ?? tail.len(), tail.find("#") ?? tail.len())].clone()
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let low = std.text.ascii_lower_str(rest)
+    for end in ["/api/oauth", "/v1"] { if low.ends_with(end) { rest = rest[0..rest.len() - end.len()].clone(); break } }
+    "${std.text.ascii_lower_str(parts[0])}://$rest"
+}
+
+/// The configured server first, then Anthropic's own.
+priv fn claude_roots(url: str) -> Vec<str> {
+    let own = claude_root(url)
+    if own == CLAUDE_URL { [own] } else { [own, CLAUDE_URL] }
+}
+
+/// A subscription token signs in as omp itself, as in `omp.llm.wire`.
+priv fn claude_headers(token: str) -> Vec<(str, str)> {
+    [("Accept", "application/json, text/plain, */*"), ("anthropic-beta", "oauth-2025-04-20"), ("Content-Type", "application/json"), omp_agent(), bearer(token)]
+}
+
+/// The access token of a subscription; a plain API key has no such limits.
+priv fn claude_token(l: Login) -> str {
+    if l.kind == .OAuth { l.access() } else if l.key().contains("sk-ant-oat") { l.key() } else { "" }
+}
+
+priv fn is_absent(status: u64) -> bool { [404u64, 405, 410, 501].to_vec().contains(status) }
+priv fn is_passing(status: u64) -> bool { status == 408 || status >= 500 }
+
+/// `value` of `Retry-After`, seconds or a date, in milliseconds from now.
+priv fn retry_after_ms(value: str, now: i64) -> Option<i64> {
+    let v = value.trim()
+    if v.is_empty() { return .None }
+    if real(.Str(v.clone())) is .Some(s) { return .Some(at_least(s * 1000.0, 0.0).to_i64()) }
+    match http_date(v) { .Some(s) => .Some(std.num.max(s * 1000 - now, 0)), .None => .None }
+}
+
+priv struct ClaudePart { used: Option<f64>, resets_at: Option<i64>, kind: str = "", model: str = "" }
+
+priv fn bucket_at(payload: std.json.Value, key: str) -> Option<ClaudePart> {
+    let b = dig(payload, key)
+    let part = ClaudePart { used: real_at(b, "utilization"), resets_at: iso_at(b, "resets_at") }
+    if part.used is .None && part.resets_at is .None { .None } else { .Some(part) }
+}
+
+/// The newer list of limits beside the named buckets.
+priv fn claude_entries(payload: std.json.Value) -> Vec<ClaudePart> {
+    let out: Vec<ClaudePart> = []
+    for e in omp.core.items_at(payload, "limits") {
+        let kind = omp.core.text_or(e, "kind", "")
+        let part = ClaudePart { used: real_at(e, "percent"), resets_at: iso_at(e, "resets_at"), kind: kind.clone(), model: trimmed(omp.core.text_at(dig(e, "scope.model"), "display_name")) }
+        if !kind.is_empty() && (part.used is .Some(_) || part.resets_at is .Some(_)) { out.push(part) }
+    }
+    out
+}
+
+priv fn claude_limit(id: str, label: str, tier: str, is_week: bool, part: Option<ClaudePart>) -> Option<UsageLimit> {
+    let .Some(p) = part else { return .None }
+    let .Some(used) = p.used else { return .None }
+    let amount = percent_amount(used)
+    let window = if is_week { UsageWindow { id: "7d", label: "7 Day", duration_ms: .Some(7 * DAY_MS), resets_at: p.resets_at } }
+        else { UsageWindow { id: "5h", label: "5 Hour", duration_ms: .Some(5 * HOUR_MS), resets_at: p.resets_at } }
+    let status = usage_status(amount.used_fraction)
+    .Some(UsageLimit {
+        id: id.clone(), label: label.clone(), scope: usage_scope("anthropic", [("windowId", window.id.clone()), ("tier", tier.clone())], tier.is_empty()),
+        window: .Some(window), amount, status: .Some(status),
+    })
+}
+
+priv fn claude_shared(session: Option<ClaudePart>, week: Option<ClaudePart>) -> Vec<UsageLimit> {
+    let out: Vec<UsageLimit> = []
+    if claude_limit("anthropic:5h", "Claude 5 Hour", "", false, session) is .Some(l) { out.push(l.clone()) }
+    if claude_limit("anthropic:7d", "Claude 7 Day", "", true, week) is .Some(l) { out.push(l.clone()) }
+    out
+}
+
+priv fn claude_tier(name: str, part: Option<ClaudePart>) -> Option<UsageLimit> {
+    let slug = omp.util.slugify(name)
+    if slug.is_empty() { .None } else { claude_limit("anthropic:7d:$slug", "Claude 7 Day ($name)", slug, true, part) }
+}
+
+/// Dollars of an amount in small units; anything doubtful is no amount.
+priv fn dollars(minor: std.json.Value, exponent: std.json.Value, currency: std.json.Value, is_currency_needed: bool) -> Option<f64> {
+    let (.Some(n), .Some(e)) = (minor.as_i64(), exponent.as_i64()) else { return .None }
+    if n < 0 || n > 9_007_199_254_740_991 || e < 0 || e > 308 { return .None }
+    match currency { .Null => if is_currency_needed { return .None }, .Str(c) => if std.text.ascii_lower_str(c) != "usd" { return .None }, _ => return .None }
+    let by: f64 = 1.0
+    for _ in 0..e { by = by * 10.0 }
+    .Some(n.to_f64() / by)
+}
+
+/// Spending beyond the plan: what is used and, when there is one, the cap.
+priv fn claude_extra(payload: std.json.Value) -> Option<UsageLimit> {
+    let spend = dig(payload, "spend")
+    let old = dig(payload, "extra_usage")
+    let is_new = !(spend is .Null)
+    let block = if is_new { spend } else { old }
+    if omp.core.flag_at(block, if is_new { "enabled" } else { "is_enabled" }) != .Some(true) { return .None }
+    let .Some(cap) = omp.core.at(block, if is_new { "limit" } else { "monthly_limit" }) else { return .None }
+    let places = omp.core.at(old, "decimal_places") ?? std.json.Value.from_i64(2)
+    let used = if is_new { dollars(dig(spend, "used.amount_minor"), dig(spend, "used.exponent"), dig(spend, "used.currency"), true) }
+        else { dollars(dig(old, "used_credits"), places, dig(old, "currency"), false) }
+    let .Some(spent) = used else { return .None }
+    let scope = usage_scope("anthropic", [("windowId", "extra")], false)
+    if cap is .Null { return .Some(UsageLimit { id: "anthropic:extra", label: "Claude Extra Usage", scope, amount: UsageAmount { used, unit: "usd" } }) }
+    let limit = if is_new { dollars(dig(cap, "amount_minor"), dig(cap, "exponent"), dig(cap, "currency"), true) } else { dollars(cap, places, dig(old, "currency"), false) }
+    let .Some(most) = limit else { return .None }
+    if most <= 0.0 || !std.f64.is_finite(spent / most) { return .None }
+    let left = at_least(most - spent, 0.0)
+    let part = spent / most
+    .Some(UsageLimit {
+        id: "anthropic:extra", label: "Claude Extra Usage", scope,
+        amount: UsageAmount { used, limit, remaining: .Some(left), used_fraction: .Some(part), remaining_fraction: .Some(left / most), unit: "usd" },
+        status: .Some(usage_status(.Some(part))),
+    })
+}
+
+priv fn first_text(v: std.json.Value, paths: Vec<str>) -> str {
+    for p in paths { if dig(v, p) is .Str(s) && !s.trim().is_empty() { return s.trim() } }
+    ""
+}
+
+/// Reads the answer of the usage endpoint. Nothing when it tells no limit.
+priv fn claude_report(payload: std.json.Value, l: Login, endpoint: str, now: i64) -> Option<UsageReport> {
+    let entries = claude_entries(payload)
+    let session = bucket_at(payload, "five_hour")
+    if session is .None { session = entry_of(entries, "session") }
+    let week = bucket_at(payload, "seven_day")
+    if week is .None { week = entry_of(entries, "weekly_all") }
+    let limits = claude_shared(session, week)
+    if claude_tier("Opus", bucket_at(payload, "seven_day_opus")) is .Some(x) { limits.push(x.clone()) }
+    if claude_tier("Sonnet", bucket_at(payload, "seven_day_sonnet")) is .Some(x) { limits.push(x.clone()) }
+    let seen: Vec<str> = []
+    for e in entries {
+        if e.kind != "weekly_scoped" || e.model.is_empty() { continue }
+        let slug = omp.util.slugify(e.model)
+        if seen.contains(slug) { continue }
+        seen.push(slug)
+        if claude_tier(e.model, .Some(e.clone())) is .Some(x) { limits.push(x.clone()) }
+    }
+    if claude_extra(payload) is .Some(x) { limits.push(x.clone()) }
+    if limits.is_empty() { return .None }
+    let meta = claude_owner(payload, l, endpoint)
+    // Windows the account does not have now, such as those of a seat billed by use.
+    let idle: Vec<str> = []
+    if omp.core.at(payload, "limits") is .Some(.List(_)) {
+        for (id, field, kind) in [("5h", "five_hour", "session"), ("7d", "seven_day", "weekly_all")] {
+            if omp.core.at(payload, field) is .Some(.Null) && !omp.core.items_at(payload, "limits").any({ e => omp.core.text_or(e, "kind", "") == kind }) { idle.push(id.clone()) }
+        }
+    }
+    if !idle.is_empty() {
+        let o = omp.core.Obj.new()
+        o.list("idle", omp.core.texts(idle))
+        meta = with_fields(meta, [("inactiveSharedGates", dig(omp.core.Obj.done(move o), "idle"))])
+    }
+    .Some(UsageReport { provider: "anthropic", fetched_at: now, limits, metadata: meta })
+}
+
+priv fn entry_of(entries: Vec<ClaudePart>, kind: str) -> Option<ClaudePart> {
+    for e in entries { if e.kind == kind { return .Some(e.clone()) } }
+    .None
+}
+
+priv fn claude_owner(payload: std.json.Value, l: Login, endpoint: str) -> std.json.Value {
+    let account = first_text(payload, ["account_id", "accountId", "user_id", "userId", "account.uuid", "account.id", "user.uuid", "user.id"])
+    if account.is_empty() { account = trimmed(l.text("accountId")) }
+    let email = first_text(payload, ["email", "user_email", "userEmail", "account.email", "user.email"])
+    if email.is_empty() { email = trimmed(l.text("email")) }
+    metadata_of([("endpoint", endpoint.clone()), ("accountId", account), ("email", email), ("orgId", trimmed(l.text("orgId")))])
+}
+
+/// What one server said. `is_absent`: it does not know this endpoint, so the next one is asked.
+priv struct ClaudeAnswer { payload: Option<std.json.Value> = .None, is_absent: bool = false, refusal: Option<Found> = .None }
+
+priv fn has_usage(payload: std.json.Value) -> bool needs { std.sys.Clock } {
+    if ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"].to_vec().any({ k => real_at(dig(payload, k), "utilization") is .Some(_) }) { return true }
+    claude_entries(payload).any({ e => e.used is .Some(_) }) || claude_extra(payload) is .Some(_) || resets_in(payload, "", "") is .Some(_)
+}
+
+priv fn is_usage_answer(payload: std.json.Value) -> bool {
+    ["five_hour", "seven_day", "limits", "extra_usage", "spend", "cedar_ember", "juniper_tide"].to_vec().any({ k => omp.core.at(payload, k) is .Some(_) })
+}
+
+priv fn ask_claude(url: str, headers: Vec<(str, str)>) -> ClaudeAnswer needs { http.Client, std.sys.Clock } {
+    let last = ClaudeAnswer {}
+    for turn in 0..CLAUDE_TRIES {
+        let wait: i64 = 500
+        for _ in 0..turn { wait = wait * 2 }
+        match try call(.Get, url, headers, .None, PROBE_MS) {
+            .Ok(a) => {
+                if !is_good(a) {
+                    if is_absent(a.status) { return ClaudeAnswer { is_absent: true } }
+                    if !is_passing(a.status) { return ClaudeAnswer { refusal: .Some(refused(a)) } }
+                    wait = std.num.max(wait, retry_after_ms(a.headers.get("retry-after") ?? "", now_ms().to_i64()) ?? 0)
+                } else if a.text.trim().is_empty() {
+                    last.is_absent = true
+                    return last
+                } else if a.body is .Object { .. } {
+                    last.payload = .Some(a.body.clone())
+                    last.is_absent = !is_usage_answer(a.body)
+                    if has_usage(a.body) { return last }
+                } else if !(a.body is .Null) {
+                    last.is_absent = true
+                } else if !std.text.ascii_lower_str(a.headers.get("content-type") ?? "").contains("json") {
+                    // A web page, not a damaged answer.
+                    last.is_absent = true
+                    return last
+                }
+            },
+            // The whole probe has ten seconds.
+            .Err(e) => if e.code == "timeout" { return ClaudeAnswer {} },
+        }
+        if turn + 1 < CLAUDE_TRIES {
+            if wait > PROBE_MS.to_i64() { return ClaudeAnswer {} }
+            std.sys.Clock.sleep(std.time.millis(wait))
+        }
+    }
+    last
+}
+
+priv fn claude_usage(p: Probe) -> Found needs { http.Client, std.sys.Clock } {
+    let token = claude_token(p.login)
+    if token.is_empty() { return Found {} }
+    let headers = claude_headers(token)
+    let root = ""
+    let payload: std.json.Value = .Null
+    for r in claude_roots(p.base_url) {
+        let a = ask_claude("$r/api/oauth/usage", headers)
+        if a.refusal is .Some(f) { if root.is_empty() { return f.clone() } else { break } }
+        if a.payload is .Some(v) {
+            let is_full = has_usage(v)
+            if is_full || root.is_empty() { root = r.clone(); payload = v.clone() }
+            if is_full { break }
+        }
+        if !a.is_absent { break }
+    }
+    if root.is_empty() { return Found {} }
+    let endpoint = "$root/api/oauth/usage"
+    let org = trimmed(p.login.text("orgId"))
+    let resets = resets_in(payload, org, root)
+    if resets is .None { resets = claude_resets(p.login, p.base_url) }
+    let report = claude_report(payload, p.login, endpoint, now_ms().to_i64())
+    if report is .None && resets is .Some(x) && has_resets(x) {
+        report = .Some(UsageReport { provider: "anthropic", fetched_at: now_ms().to_i64(), limits: [], metadata: claude_owner(payload, p.login, endpoint) })
+    }
+    let .Some(r) = report else { return Found {} }
+    let out = r.clone()
+    let more = claude_sides(root, headers, out, p.before)
+    if resets is .Some(x) {
+        out.reset_credits = resets_json(x)
+        if org.is_empty() && !x.org.is_empty() { more.push(("orgId", .Str(x.org.clone()))) }
+    } else if p.before is .Some(b) { out.reset_credits = b.reset_credits.clone() }
+    out.metadata = with_fields(out.metadata, more)
+    Found { report: .Some(out) }
+}
+
+/// Plan, fast mode and who the account is. What cannot be asked now stays as it was.
+priv fn claude_sides(root: str, headers: Vec<(str, str)>, r: UsageReport, before: Option<UsageReport>) -> Vec<(str, std.json.Value)> needs { http.Client } {
+    let profile = good_body("$root/api/oauth/profile", headers)
+    let fast = dig(good_body("$root/api/claude_code_penguin_mode", headers), "enabled")
+    let old: std.json.Value = match before { .Some(b) => b.metadata.clone(), .None => .Null }
+    let out: Vec<(str, std.json.Value)> = []
+    if r.says("accountId").is_empty() { let id = first_text(profile, ["uuid", "account.uuid"]); if !id.is_empty() { out.push(("accountId", .Str(id))) } }
+    if r.says("email").is_empty() { let e = first_text(profile, ["email", "account.email"]); if !e.is_empty() { out.push(("email", .Str(e))) } }
+    let plan = claude_plan(profile)
+    if plan.is_empty() { plan = trimmed(omp.core.text_at(old, "subscriptionPlan")) }
+    if !plan.is_empty() { out.push(("subscriptionPlan", .Str(plan))) }
+    if !(fast is .Bool(_)) { fast = dig(old, "fastMode") }
+    if fast is .Bool(_) { out.push(("fastMode", fast)) }
+    // Such a seat has no allowance of its own: what it spends is the limit.
+    let spends_only = match dig(profile, "organization.rate_limit_tier") { .Str(tier) => std.json.Value.Bool(std.text.ascii_lower_str(tier).ends_with("_zero")), _ => dig(old, "spendOnly") }
+    if spends_only is .Bool(_) { out.push(("spendOnly", spends_only)) }
+    out
+}
+
+priv fn good_body(url: str, headers: Vec<(str, str)>) -> std.json.Value needs { http.Client } {
+    match try call(.Get, url, headers, .None, PROBE_MS) { .Ok(a) if is_good(a) => a.body.clone(), _ => .Null }
+}
+
+/// `Max 20x`, `Team 5x`, `Enterprise`; empty when the profile does not tell.
+priv fn claude_plan(profile: std.json.Value) -> str {
+    let tier = match dig(profile, "organization.rate_limit_tier") { .Str(s) => std.text.ascii_lower_str(s), _ => "" }
+    let times = ""
+    let start = (tier.find("max_") ?? tier.len()) + 4
+    if start < tier.len() {
+        let rest = tier[start..tier.len()].clone()
+        let n = std.text.skip_bytes(rest, 0, { b => b >= 48 && b <= 57 })
+        if n > 0 && rest[n..rest.len()].starts_with("x") { times = "${rest[0..n]}x" }
+    }
+    let plan = match dig(profile, "organization.organization_type") {
+        .Str(s) => match std.text.ascii_lower_str(s) { "claude_max" => "Max", "claude_pro" => "Pro", "claude_team" => "Team", "claude_enterprise" => "Enterprise", _ => "" },
+        _ => "",
+    }
+    if plan.is_empty() && !times.is_empty() { plan = "Max" }
+    if plan.is_empty() || times.is_empty() { plan } else { "$plan $times" }
+}
+
+/// Limits that came with the headers of a model answer.
+priv fn claude_header_report(headers: http.ClientHeaders, now: i64) -> Option<UsageReport> {
+    let limits = claude_shared(header_part(headers, "5h"), header_part(headers, "7d"))
+    if claude_tier("Fable", header_part(headers, "7d_oi")) is .Some(l) { limits.push(l.clone()) }
+    if limits.is_empty() { return .None }
+    .Some(UsageReport { provider: "anthropic", fetched_at: now, limits, metadata: metadata_of([("source", "ratelimit-headers")]) })
+}
+
+priv fn header_part(headers: http.ClientHeaders, window: str) -> Option<ClaudePart> {
+    let used = header_number(headers, "anthropic-ratelimit-unified-$window-utilization")
+    let at = header_number(headers, "anthropic-ratelimit-unified-$window-reset")
+    let percent: Option<f64> = match used { .Some(u) => .Some(u * 100.0), .None => .None }
+    let resets_at: Option<i64> = match at { .Some(s) if s > 0.0 => .Some((s * 1000.0).to_i64()), _ => .None }
+    if percent is .None && resets_at is .None { .None } else { .Some(ClaudePart { used: percent, resets_at }) }
+}

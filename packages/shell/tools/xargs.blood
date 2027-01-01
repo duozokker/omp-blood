@@ -1,0 +1,218 @@
+/// `xargs`: `crates/builtins/src/xargs.rs`. With `-I` and `-d` a line is taken as it is, quotes included; empty ones are left out.
+namespace omp.shell.tools
+
+/// What fits into one command: the argument list of a program and one string of it.
+priv const ARGS_ROOM: u64 = 2_000_000
+priv const ARG_ROOM: u64 = 131_071
+
+priv struct Xargs {
+    words: Vec<str>, each: Option<str> = .None, args: Option<u64> = .None, lines: Option<u64> = .None, chars: Option<u64> = .None
+    jobs: u64 = 1, exits: bool = false, asks: bool = false, shows: bool = false, room: u64 = ARGS_ROOM
+    stdin: i32, running: Vec<i32> = [], fatal: bool = false
+}
+
+priv fn xargs(mut h: Host, args: Vec<str>) needs { Machine } fails { Quit } {
+    let o = h.options(args, Grammar { short: "+a:d:n:L:P:s:I:i::x0prt", long: "arg-file:=a delimiter:=d exit=x max-args:=n max-lines:=L max-procs:=P interactive=p no-run-if-empty=r null=0 max-chars:=s verbose=t replace?=i" })?
+    let x = Xargs { words: o.rest.clone(), exits: o.has("x"), asks: o.has("p"), shows: o.has("t"), stdin: h.io.stdin }
+    if x.words.is_empty() { x.words.push("echo") }
+    let mark: Option<u8> = .None
+    let kinds: u64 = 0
+    if o.has("n") { kinds += 1 }
+    if o.has("L") { kinds += 1 }
+    if o.has("I") || o.has("i") { kinds += 1 }
+    for opt in o.list {
+        match opt.key {
+            "0" => mark = .Some(0),
+            "d" => mark = .Some(xargs_mark(mut h, opt.value)?),
+            "n" | "L" | "s" | "P" => {
+                let n = xargs_number(mut h, opt.key, opt.value)?
+                match opt.key { "n" => { x.args = .Some(n); x.lines = .None; if n != 1 { x.each = .None } }, "L" => { x.lines = .Some(n); x.args = .None; x.each = .None }, "s" => x.chars = .Some(n), _ => x.jobs = if n == 0 { std.u64.MAX } else { n } }
+            },
+            "I" | "i" => { x.each = .Some(if opt.key == "i" && opt.value.is_empty() { "{}" } else { opt.value.clone() }); x.args = .None; x.lines = .None },
+            _ => (),
+        }
+    }
+    if kinds > 1 && !(kinds == 2 && x.each.is_some() && x.args == .Some(1)) && !(kinds == 2 && x.each.is_some() && !o.has("L") && o.get("n") == .Some("1")) {
+        h.warn_raw("WARNING: -L, -n and -I/-i are mutually exclusive, but more than one were given; only the last option will be used\n")
+    }
+    if x.each.is_some() { x.args = .Some(1); if mark is .None { mark = .Some('\n') } }
+    for (k, v) in h.io.env { x.room = x.room.saturating_sub(k.len() + v.len() + 10) }
+    let input = match o.get("a") {
+        .None => {
+            // The commands do not read what is meant for `xargs`.
+            x.stdin = std.os.into_raw(std.os.open_bytes("/dev/null", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? { fail h.fatal("/dev/null: cannot be opened", 1) })
+            h.input()
+        },
+        .Some(path) => match move (try h.open(path)) { .Ok(f) => move f, .Err(e) => fail h.fatal("Cannot open input file ${q(path)}: ${errno_text(e)}", 1) },
+    }
+    let done = try xargs_all(mut h, mut x, mut input, mark, o.has("r"))
+    while !x.running.is_empty() { xargs_reap(mut h, mut x) }
+    if o.get("a") is .None { std.sys.close_raw(x.stdin) }
+    input.close()
+    done?
+}
+
+priv fn xargs_number(mut h: Host, key: str, text: str) -> u64 needs { std.os.Libc } fails { Quit } {
+    let n = std.num.parse_i64(text) ?? { fail h.usage("invalid number \"$text\" for -$key option", 1) }
+    let least: i64 = if key == "P" { 0 } else { 1 }
+    if n < least { fail h.usage("value $text for -$key option should be >= $least", 1) }
+    n.to_u64()
+}
+
+priv fn xargs_mark(mut h: Host, text: str) -> u8 needs { std.os.Libc } fails { Quit } {
+    if text.len() == 1 { return text.byte(0) }
+    if text.starts_with("\\") && text.len() > 1 {
+        let rest = text[1..text.len()].clone()
+        match rest { "a" => return 7, "b" => return 8, "f" => return 12, "n" => return 10, "r" => return 13, "t" => return 9, "v" => return 11, "\\" => return 92, "0" => return 0, _ => () }
+        let hexed = rest.starts_with("x")
+        let n: u64 = 0
+        let good = rest.len() > 1
+        let from: u64 = if hexed { 1 } else { 0 }
+        for i in from..rest.len() {
+            let digit = std.enc.hex_nibble(rest.byte(i)) ?? 99
+            if digit >= (if hexed { 16 } else { 8 }) { good = false; break }
+            n = n * (if hexed { 16 } else { 8 }) + digit.to_u64()
+        }
+        if good && n < 256 { return n.to_u8() }
+        fail h.fatal("Invalid escape sequence $text in input delimiter specification.", 1)
+    }
+    fail h.fatal("Invalid input delimiter specification $text: the delimiter must be either a single character or an escape sequence starting with \\.", 1)
+}
+
+priv struct Item { text: str, ends_line: bool }
+
+/// The next argument of white-space separated input, with quotes and backslashes.
+priv fn xargs_word(mut h: Host, mut input: Input, mut row: std.bytes.Bytes, mut at: u64, mut open: bool) -> Option<Item> needs { std.os.Libc } fails { Quit } {
+    loop {
+        if at >= row.len() {
+            row = std.bytes.Bytes.new()
+            at = 0
+            if !input.record('\n', mut row) { return .None }
+            open = input.open
+        }
+        while at < row.len() && is_space(row.view_of()[at]) { at += 1 }
+        if at < row.len() { break }
+    }
+    let out = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    while at < row.len() {
+        let c = row.view_of()[at]
+        if quote != 0 { if c == quote { quote = 0 } else { out.push_byte(c) } }
+        else if c == '"' || c == 39 { quote = c }
+        else if c == '\\' {
+            at += 1
+            if at < row.len() { out.push_byte(row.view_of()[at]) } else {
+                // An escaped line end belongs to the word.
+                let more = std.bytes.Bytes.new()
+                if !open && input.record('\n', mut more) { out.push_byte(10); open = input.open; row = move more; at = 0; continue }
+            }
+        }
+        else if is_space(c) { break }
+        else { out.push_byte(c) }
+        at += 1
+    }
+    if quote != 0 { fail h.fatal("unmatched ${if quote == '"' { "double" } else { "single" }} quote; by default quotes are special to xargs unless you use the -0 option", 1) }
+    .Some(Item { text: std.text.from_utf8_lossy(out.view_of()), ends_line: at >= row.len() })
+}
+
+priv fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+priv fn xargs_all(mut h: Host, mut x: Xargs, mut input: Input, mark: Option<u8>, never_empty: bool) needs { Machine } fails { Quit } {
+    let waiting: Vec<str> = []
+    let base: u64 = 0
+    let weight: u64 = 0
+    for w in x.words { base += w.len() + 1; weight += w.len() + 9 }
+    let size = base
+    let load = weight
+    let lines: u64 = 0
+    let any = false
+    let row = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let open = false
+    loop {
+        let item: Option<Item> = match mark {
+            .Some(m) => {
+                let one = std.bytes.Bytes.new()
+                let got = input.record(m, mut one)
+                if got && one.is_empty() { continue }
+                if got { .Some(Item { text: std.text.from_utf8_lossy(one.view_of()), ends_line: true }) } else { .None }
+            },
+            .None => match (try xargs_word(mut h, mut input, mut row, mut at, mut open)) {
+                .Ok(item) => item,
+                .Err(e) => { if !waiting.is_empty() { xargs_run(mut h, mut x, waiting)? }; fail e },
+            },
+        }
+        let .Some(it) = item else { break }
+        if h.tick() { return }
+        any = true
+        let more = it.text.len() + 1
+        let long = match x.chars { .Some(n) => size + more > n, .None => false }
+        if long || load + more + 8 > x.room {
+            if long && x.exits && (x.args.is_some() || x.lines.is_some()) { fail h.fatal("argument list too long", 1) }
+            if !waiting.is_empty() { xargs_run(mut h, mut x, waiting)?; waiting = []; size = base; load = weight; lines = 0 }
+            let alone = match x.chars { .Some(n) => base + more > n, .None => false }
+            if alone || it.text.len() > ARG_ROOM { fail h.fatal("argument line too long", 1) }
+        }
+        waiting.push(it.text)
+        size += more
+        load += more + 8
+        if it.ends_line { lines += 1 }
+        if x.args == .Some(waiting.len()) || x.lines == .Some(lines) { xargs_run(mut h, mut x, waiting)?; waiting = []; size = base; load = weight; lines = 0 }
+    }
+    if !waiting.is_empty() || (!any && !never_empty && x.each is .None) { xargs_run(mut h, mut x, waiting)? }
+}
+
+/// Runs one command with `more`, or starts it beside others with `-P`.
+priv fn xargs_run(mut h: Host, mut x: Xargs, more: Vec<str>) needs { Machine } fails { Quit } {
+    let argv: Vec<str> = [x.words[0].clone()]
+    for i in 1..x.words.len() { argv.push(match x.each { .Some(mark) if !mark.is_empty() => x.words[i].replace(mark, more[0]), _ => x.words[i].clone() }) }
+    if x.each is .None { for m in more { argv.push(m.clone()) } }
+    if x.asks {
+        h.warn_raw("${std.text.join(argv, " ")} ?...")
+        if !answer_yes(mut h) { return }
+    } else if x.shows { h.warn_raw("${std.text.join(argv, " ")}\n") }
+    h.flush()
+    let io = h.io.clone()
+    io.stdin = x.stdin
+    io.defer = true
+    if x.jobs > 1 {
+        if (try find_program(argv[0], io)) is .Ok(program) {
+            if (try start(program, argv, io)) is .Ok(pid) {
+                x.running.push(pid)
+                while x.running.len() >= x.jobs { xargs_reap(mut h, mut x) }
+                if x.fatal { fail Quit.Code { code: h.code } }
+                return
+            }
+        }
+    }
+    match (try ended(argv, io)) {
+        .Ok(end) => xargs_end(mut h, mut x, end),
+        .Err(e) => { h.error("${argv[0]}: ${errno_text(e)}"); h.code = if e.code == std.os.ENOENT { 127 } else { 126 }; x.fatal = true },
+    }
+    if h.tick() || x.fatal { fail Quit.Code { code: h.code } }
+}
+
+priv fn xargs_end(mut h: Host, mut x: Xargs, end: Ended) needs { std.os.Libc } {
+    if x.fatal { return }
+    if end.signal != 0 { h.error("${x.words[0]}: terminated by signal ${end.signal}"); h.code = 125; x.fatal = true }
+    else if end.code == 255 { h.error("${x.words[0]}: exited with status 255; aborting"); h.code = 124; x.fatal = true }
+    else if end.code != 0 { h.code = 123 }
+}
+
+/// Waits until one of the commands that run ends.
+priv fn xargs_reap(mut h: Host, mut x: Xargs) needs { Machine } {
+    loop {
+        for i in 0..x.running.len() {
+            let .Some(end) = poll_child(x.running[i]) else { continue }
+            let _ = x.running.remove(i) ?? 0
+            xargs_end(mut h, mut x, end)
+            return
+        }
+        if h.tick() {
+            for pid in x.running { let _ = wait_child(pid, h.io.cancel) }
+            x.running = []
+            return
+        }
+        std.time.sleep(std.time.millis(2))
+    }
+}

@@ -1,0 +1,121 @@
+/// How fast models answer: running sums in `agent.db`, halved at 256 samples so that old measurements fade.
+namespace omp.session
+
+/// One finished request.
+@derive(Copy)
+pub struct Timing {
+    pub tokens: f64
+    pub ms: f64
+    /// Time to the first token, 0 when unknown.
+    pub first_ms: f64
+}
+
+pub struct Speed {
+    /// `provider/model`, with `@tier` when the turn ran on a service tier of its own.
+    pub model: str
+    pub samples: f64
+    pub tokens_per_s: f64
+    pub first_ms: Option<f64>
+}
+
+struct Sums {
+    key: str
+    samples: f64
+    tokens: f64
+    ms: f64
+    first_samples: f64
+    first_ms: f64
+}
+
+pub fn speed_key(model: str, tier: str) -> str { if tier.is_empty() || tier == "auto" || tier == "default" { model.clone() } else { "$model@$tier" } }
+
+priv fn is_measure(t: Timing) -> bool { std.f64.is_finite(t.tokens) && t.tokens > 0.0 && std.f64.is_finite(t.ms) && t.ms > 0.0 }
+
+priv fn has_first(t: Timing) -> bool { t.first_ms > 0.0 && t.first_ms < t.ms }
+
+/// Adds one request to the sums of its model. A request without tokens or time is not counted.
+pub fn note_speed(agent: str, model: str, tier: str, t: Timing) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !is_measure(t) { return }
+    let first = has_first(t)
+    let args: Vec<bsqlite.OwnedVal> = [
+        text_val(speed_key(model, tier)), .Real(t.tokens), .Real(t.ms), .Real(if first { 1.0 } else { 0.0 }), .Real(if first { t.first_ms } else { 0.0 })
+    ]
+    with_agent_db(agent, { mut db =>
+        let _ = db.exec_params("INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms, updated_at)
+VALUES (?, 1, ?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
+ON CONFLICT(model_key) DO UPDATE SET
+	samples = (CASE WHEN model_perf.samples >= 256 THEN model_perf.samples / 2 ELSE model_perf.samples END) + 1,
+	output_tokens = (CASE WHEN model_perf.samples >= 256 THEN model_perf.output_tokens * 0.5 ELSE model_perf.output_tokens END) + excluded.output_tokens,
+	gen_ms = (CASE WHEN model_perf.samples >= 256 THEN model_perf.gen_ms * 0.5 ELSE model_perf.gen_ms END) + excluded.gen_ms,
+	ttft_samples = (CASE WHEN model_perf.samples >= 256 THEN model_perf.ttft_samples * 0.5 ELSE model_perf.ttft_samples END) + excluded.ttft_samples,
+	ttft_ms = (CASE WHEN model_perf.samples >= 256 THEN model_perf.ttft_ms * 0.5 ELSE model_perf.ttft_ms END) + excluded.ttft_ms,
+	updated_at = excluded.updated_at", args.view_of())?
+    })?
+}
+
+/// The speed of every measured model. The first call takes over the last 90 days from `stats`, the file of `omp stats`.
+pub fn speeds(agent: str, stats: str) -> Vec<Speed> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let cutoff = now_ms() - 7776000000
+    let rows = with_agent_db(agent, { mut db =>
+        take_over_history(mut db, stats, cutoff)?
+        db.query("SELECT model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms FROM model_perf
+WHERE model_key IS NOT NULL AND gen_ms > 0 AND output_tokens > 0")?.rows
+    })?
+    rows.map({ r => Speed {
+        model: text_col(r, 0), samples: real_col(r, 1), tokens_per_s: real_col(r, 2) * 1000.0 / real_col(r, 3)
+        first_ms: if real_col(r, 4) > 0.0 { .Some(real_col(r, 5) / real_col(r, 4)) } else { .None }
+    } })
+}
+
+/// Fills the sums once from the statistics database. The mark of an older import counts as done.
+priv fn take_over_history(mut db: bsqlite.Database, stats: str, cutoff: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let marks = db.query("SELECT key FROM meta WHERE key IN ('model_perf_backfill', 'model_perf_backfill_v2')")?.rows
+    if marks.any({ r => text_col(r, 0) == "model_perf_backfill_v2" }) { return }
+    let sums: Vec<Sums> = []
+    if marks.is_empty() {
+        if !(std.sys.Fs.exists(stats) ?? false) { return }
+        sums = history_sums(stats, cutoff)?
+    }
+    in_write(mut db, { mut d =>
+        for s in sums {
+            let args: Vec<bsqlite.OwnedVal> = [text_val(s.key), .Real(s.samples), .Real(s.tokens), .Real(s.ms), .Real(s.first_samples), .Real(s.first_ms)]
+            let _ = d.exec_params("INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms) VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(model_key) DO UPDATE SET samples = model_perf.samples + excluded.samples, output_tokens = model_perf.output_tokens + excluded.output_tokens,
+gen_ms = model_perf.gen_ms + excluded.gen_ms, ttft_samples = model_perf.ttft_samples + excluded.ttft_samples, ttft_ms = model_perf.ttft_ms + excluded.ttft_ms", args.view_of())?
+        }
+        let _ = d.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('model_perf_backfill_v2', 'complete')")?
+    })?
+}
+
+/// The newest 256 requests of each model since `cutoff`, out of at most 250,000 rows.
+priv fn history_sums(stats: str, cutoff: i64) -> Vec<Sums> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(stats)?
+    defer bsqlite.Database.close(move db)
+    let tier = if db.query("PRAGMA table_info(messages)")?.rows.any({ r => text_col(r, 1) == "service_tier" }) { "service_tier" } else { "NULL" }
+    let args: Vec<bsqlite.OwnedVal> = [.Int(cutoff)]
+    let rows = db.query_params("SELECT provider, model, output_tokens, duration, ttft, $tier FROM messages
+WHERE timestamp >= ? AND duration > 0 AND output_tokens > 0 AND stop_reason != 'error' ORDER BY timestamp DESC, rowid DESC LIMIT 250000", args.view_of())?.rows
+    let place: Map<str, u64> = Map.new()
+    let sums: Vec<Sums> = []
+    for r in rows {
+        let key = speed_key("${text_col(r, 0)}/${text_col(r, 1)}", text_col(r, 5))
+        let i = match place.lookup(key) {
+            .Some(i) => i,
+            .None => {
+                place.insert(key.clone(), sums.len())
+                sums.push(Sums { key: key.clone(), samples: 0.0, tokens: 0.0, ms: 0.0, first_samples: 0.0, first_ms: 0.0 })
+                sums.len() - 1
+            },
+        }
+        let t = Timing { tokens: real_col(r, 2), ms: real_col(r, 3), first_ms: real_col(r, 4) }
+        if sums[i].samples >= 256.0 || !is_measure(t) { continue }
+        sums[i].samples += 1.0
+        sums[i].tokens += t.tokens
+        sums[i].ms += t.ms
+        if has_first(t) {
+            sums[i].first_samples += 1.0
+            sums[i].first_ms += t.first_ms
+        }
+    }
+    sums
+}
