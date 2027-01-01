@@ -77,7 +77,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-028 (P2) `task.autoParallel` (`off`|`suggest`|`on`) asks the judge role which parts of a new top-level prompt can run concurrently; `suggest` reports, `on` tells the agent to delegate. packages/coding-agent/src/task/settings.ts:297
 - [ ] TASK-029 (P3) `task.steps` sends at most 4 prompts per agent (more steps are grouped), one after each delivered stage; earlier stages' reports reach the parent as progress messages, the last result is returned; progress persists in `task-steps` entries. packages/coding-agent/src/task/steps.ts:25
 - [ ] TASK-030 (P3) `task.perCallModel` (`off`|`eval`|`on`) plus `task.perCallModelAllow`: a per-call `provider/model-id[@upstream][:level]` must be a chat model approved by a non-project chat role, the agent's own frontmatter or the parent model; errors name the reason and forbid substitution; retry fallback, context promotion and prewalk are off for it. packages/coding-agent/src/task/model-approval.ts:359
-- [ ] TASK-031 (P3) `/`-command files for workflows are discovered and expanded with arguments (task commands). packages/coding-agent/src/task/commands.ts:119
+- [x] TASK-031 (P3) `/`-command files for workflows are discovered and expanded with arguments (task commands). packages/coding-agent/src/task/commands.ts:119
 
 ### Agent definitions
 - [x] TASK-032 (P1) Bundled agents `scout`, `reviewer`, `security-reviewer`, `task` (model `@task`, thinking auto, spawns `*`) and `sonic` (model `@smol`, thinking medium) with upstream descriptions and prompts. packages/coding-agent/src/task/agents.ts:45
@@ -87,13 +87,13 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [x] TASK-036 (P2) A broken agent file is logged and skipped, the others still load. packages/coding-agent/src/task/discovery.ts:15
 - [x] TASK-037 (P2) Claude-dialect plugin agents: `model` ignored, Claude tool names mapped, `skills` dropped, `${CLAUDE_PLUGIN_ROOT}`-style placeholders substituted in the prompt. packages/coding-agent/src/task/discovery.ts:64
 - [x] TASK-038 (P2) Read-only badge: an agent whose non-empty tool list is within read, wait, grep, glob, find, web_search, ast_grep, yield, ask, todo, recall, reflect, retain, memory_edit, checkpoint, rewind. packages/coding-agent/src/task/read-only-policy.ts:4
-- [ ] TASK-039 (P2) Model for a spawn: `task.agentModelOverrides.<agent>` over frontmatter `model` over the parent's model; candidates tried in order, a model without credentials falls back to the parent's; a user-tagged `^model` agent never substitutes ("is pinned by the user to … It was not started, because a user-tagged model never runs as another model. Tell the user."). packages/coding-agent/src/task/executor.ts:5890
+- [x] TASK-039 (P2) Model for a spawn: `task.agentModelOverrides.<agent>` over frontmatter `model` over the parent's model; candidates tried in order, a model without credentials falls back to the parent's; a user-tagged `^model` agent never substitutes ("is pinned by the user to … It was not started, because a user-tagged model never runs as another model. Tell the user."). packages/coding-agent/src/task/executor.ts:5890
 - [ ] TASK-040 (P2) Per-agent settings maps by exact agent name: agentServiceTierOverrides, agentCompactionThresholdOverrides, agentCacheRetentionOverrides, agentSpotlightOverrides, agentAccountPools, agentPrewalk, agentPrewalkAuto, agentAdvisor, agentMcp ("*", "none", list), agentSoftRequestBudget; invalid values error "Invalid task.<key>…". packages/coding-agent/src/task/settings.ts:866
 - [ ] TASK-041 (P2) `agents` hub / `/agents` creates an agent from a description with a model-written spec (architect prompt). packages/coding-agent/src/prompts/system/agent-creation-architect.md:3
 - [ ] TASK-042 (P3) Discovered definitions are cached on disk by file identity and in memory per cwd+extension roots; an explicit reload rescans and updates live tool descriptions. packages/coding-agent/src/task/discovery-cache.ts:13
 
 ### Subagent sessions
-- [ ] TASK-043 (P1) Child system prompt = agent body wrapped with Role, shared Context, approved plan (if any), working directory or worktree, peer roster and completion rules from `subagent-system-prompt.md`. packages/coding-agent/src/prompts/system/subagent-system-prompt.md:1
+- [x] TASK-043 (P1) Child system prompt = agent body wrapped with Role, shared Context, approved plan (if any), working directory or worktree, peer roster and completion rules from `subagent-system-prompt.md`. packages/coding-agent/src/prompts/system/subagent-system-prompt.md:1
 - [ ] TASK-044 (P1) Children run with approval mode `yolo` (user `tools.approval` policies still apply), no advisor, their own tool set, parent cwd, and an empty history: only assignment plus context. packages/coding-agent/src/task/executor.ts:1586
 - [x] TASK-045 (P1) The child's tool set is the agent's `tools` (all when unset); `yield` is added only when an output schema applies; `task` only if depth and `spawns` allow. packages/coding-agent/src/task/executor.ts:890
 - [x] TASK-046 (P1) Without a schema the child's last assistant message is the result verbatim; an empty one fails with "SYSTEM WARNING: Subagent ended without a final message." packages/coding-agent/src/task/executor.ts:883
@@ -149,12 +149,12 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 ### Agent lifecycle, park and revive
 - [x] TASK-091 (P1) The registry tracks every agent: id, kind main|sub|advisor, parent, status running|idle|parked|aborted, activity, session file; the root is `Main`; `aborted` is terminal for status updates. packages/coding-agent/src/registry/agent-registry.ts:5
 - [x] TASK-092 (P1) A finished child stays `idle` and messageable; it is parked (session disposed, transcript kept) after `task.agentIdleTtlMs` (420000; 0 off) or when more than `task.maxIdleAgents` (16; 0 off) are idle, oldest first. packages/coding-agent/src/registry/agent-lifecycle.ts:310
-- [ ] TASK-093 (P1) Messaging or resuming a parked agent reopens its transcript and revives it with the same prompt, tools, settings and model. packages/coding-agent/src/registry/agent-lifecycle.ts:581
-- [ ] TASK-094 (P2) Revival errors: `Unknown agent "x" — it was never registered or has been released. If a transcript exists, read history://x.`; being removed / still shutting down after kill; "has no persisted session contract"; "has no message history (truncated to header/session_init)"; isolated or workspace gone. packages/coding-agent/src/registry/agent-lifecycle.ts:540
+- [x] TASK-093 (P1) Messaging or resuming a parked agent reopens its transcript and revives it with the same prompt, tools, settings and model. packages/coding-agent/src/registry/agent-lifecycle.ts:581
+- [x] TASK-094 (P2) Revival errors: `Unknown agent "x" — it was never registered or has been released. If a transcript exists, read history://x.`; being removed / still shutting down after kill; "has no persisted session contract"; "has no message history (truncated to header/session_init)"; isolated or workspace gone. packages/coding-agent/src/registry/agent-lifecycle.ts:540
 - [x] TASK-095 (P2) Killing an agent (operator or `proc://id/kill`) releases it and leaves a tombstone; a later message can reopen it when its transcript can be resumed, else says why and points at history. packages/coding-agent/src/registry/agent-lifecycle.ts:1052
 - [x] TASK-096 (P2) Resuming a session scans its artifacts for persisted subagent transcripts and re-registers them as parked (roster lists them; ids not reused). packages/coding-agent/src/registry/persisted-scan.ts:385
 - [ ] TASK-097 (P2) A per-call-model worker revives only on its exact saved model, else "Cannot revive subagent … The agent was not revived." packages/coding-agent/src/task/persisted-revive.ts:340
-- [ ] TASK-098 (P2) Restored subagents are announced to the model after resume with `restored-subagents.md`. packages/coding-agent/src/task/restore.ts:18
+- [x] TASK-098 (P2) Restored subagents are announced to the model after resume with `restored-subagents.md`. packages/coding-agent/src/task/restore.ts:18
 - [ ] TASK-099 (P2) Ending the parent releases all its agents within a grace period. packages/coding-agent/src/registry/agent-lifecycle.ts:798
 
 ### Background jobs
@@ -208,7 +208,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [x] TASK-141 (P1) The result summarizes errors, remaining items with status and phase, "Overall: D/T done, N open.", the active phase and every phase's tasks; details carry `{op, phases}` and drive the TUI todo panel with completion transitions. packages/coding-agent/src/tools/todo.ts:789
 - [x] TASK-142 (P1) The list is restored from the branch's last non-view, non-error `todo` result or `user_todo_edit` entry (old `blocked` becomes pending). packages/coding-agent/src/tools/todo.ts:155
 - [x] TASK-143 (P1) `todo.reminders` (true): a turn ending with open items gets "You stopped with N incomplete todo item(s): … (Reminder i/3)" up to `todo.remindersMax` (3); silent when waiting on the user, background work will resume the run, or the previous reminder got no action. packages/coding-agent/src/session/todo-tracker.ts:333
-- [ ] TASK-144 (P2) `todo.midRunNudges` (off|capped|backoff, capped): after 12 mutating tool results without a todo update, a hidden `mid-run-todo-nudge` (max 2 per cycle; backoff doubles up to 4 times). packages/coding-agent/src/session/todo-tracker.ts:28
+- [x] TASK-144 (P2) `todo.midRunNudges` (off|capped|backoff, capped): after 12 mutating tool results without a todo update, a hidden `mid-run-todo-nudge` (max 2 per cycle; backoff doubles up to 4 times). packages/coding-agent/src/session/todo-tracker.ts:28
 - [ ] TASK-145 (P2) `todo.eager` (default|preferred|always): first non-question prompt of a session (not ending ? or !, not plan mode) gets a reminder, `always` forcing a `todo` call where the model supports it. packages/coding-agent/src/session/todo-tracker.ts:200
 - [x] TASK-146 (P2) Lenient arguments: JSON-encoded `op` unwrapped (3 levels), missing op inferred from `list`/`items`; unknown fields on init/append and JSON-object task strings are refused with the expected shape. packages/coding-agent/src/tools/todo.ts:555
 - [x] TASK-147 (P2) `/todo` command: edit (Markdown in editor), copy, export (default `TODO.md`), import, append, start, done, drop, rm with fuzzy task/phase matching; Markdown uses `# phase` and `- [ ] [x] [/] [-]`, parse errors name the line. packages/coding-agent/src/modes/controllers/todo-command-controller.ts:31
@@ -223,7 +223,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-154 (P1) Without a UI: abort "Ask tool requires interactive mode" (background-session hosts get the headless text telling the model to decide itself). packages/coding-agent/src/tools/ask.ts:591
 - [x] TASK-155 (P1) Form errors: "Error: ask takes one `html` string holding a <form>.", "Error: the form has no named controls. …", a fieldset of differently named radios is refused with the shared-name example. packages/coding-agent/src/tools/ask.ts:74
 - [x] TASK-156 (P2) `ask.timeout` seconds (0 = off, never in plan mode) submits current values as "No answer before the timeout; submitted the form's current values:"; unmet required fields give "The ask timed out before the user answered its required fields; no answer was given." packages/coding-agent/src/tools/ask.ts:73
-- [ ] TASK-157 (P2) `ask.notify` (on) sends a terminal notification "Waiting for input". packages/coding-agent/src/tools/ask.ts:519
+- [x] TASK-157 (P2) `ask.notify` (on) sends a terminal notification "Waiting for input". packages/coding-agent/src/tools/ask.ts:519
 - [x] TASK-158 (P2) `<booldeck yes no>` of `<card name>` swipes yes/no/skip with notes; mixing with other controls, unnamed or duplicate card names is refused. packages/coding-agent/src/tools/ask.ts:150
 - [x] TASK-159 (P2) Old `questions[{id,question,options,multi,recommended}]` arguments are converted to the form. packages/coding-agent/src/tools/ask.ts:89
 - [x] TASK-160 (P2) Hosts without the rich form UI ask field by field (select with "Other (type your own)", "Done selecting" for multi, input/editor with validation, Skip on cards). packages/coding-agent/src/tools/ask.ts:324
@@ -262,10 +262,10 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [x] TASK-185 (P2) A plan-mode turn ending without `ask` or `propose` gets the tool-decision reminder. packages/coding-agent/src/prompts/system/plan-mode-tool-decision-reminder.md:6
 - [ ] TASK-186 (P2) `modelRoles.plan` switches model/thinking on entering (deferred while streaming) and the previous selection is journaled and restored on exit. packages/coding-agent/src/plan-mode/model-transition.ts:4
 - [ ] TASK-187 (P2) The approved plan stays referenced: subagents get it in their prompt and reads of it survive pruning. packages/coding-agent/src/plan-mode/plan-protection.ts:21
-- [ ] TASK-188 (P2) `/plan-review` reopens the review of the latest plan. packages/coding-agent/src/slash-commands/builtin-modes.ts:413
+- [x] TASK-188 (P2) `/plan-review` reopens the review of the latest plan. packages/coding-agent/src/slash-commands/builtin-modes.ts:413
 - [x] TASK-189 (P2) `plan.autosave` (false) writes the approved plan to `plan.autosaveDir` (default `<project>/.omp/plans/`) as `UPPER_SNAKE_PLAN.md` (stem ≤32 cut at `_`), never overwriting (`-1`, `-2`…). packages/coding-agent/src/plan-mode/plan-autosave.ts:35
 - [ ] TASK-190 (P2) RPC and ACP hosts have their own not-approved notices; `--plan-yolo` auto-approves and refuses `/plan off`. packages/coding-agent/src/prompts/system/rpc-plan-not-approved.md:1
-- [ ] TASK-191 (P2) Plan state is persisted and restored on resume; a table of contents of the plan is shown in review. packages/coding-agent/src/plan-mode/journal.ts:1
+- [x] TASK-191 (P2) Plan state is persisted and restored on resume; a table of contents of the plan is shown in review. packages/coding-agent/src/plan-mode/journal.ts:1
 
 ### Vibe mode
 - [x] TASK-192 (P2) `/vibe [prompt]` makes the session a director with only `read`, `todo`, `vibe_spawn`, `vibe_send`, `vibe_wait`, `vibe_kill`, `vibe_list` and the `vibe-mode-active.md` prompt; blocked by plan, precise, goal modes. packages/coding-agent/src/slash-commands/builtin-modes.ts:419
@@ -420,11 +420,11 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 ### Judgment (judge role)
 - [ ] TASK-318 (P1) Model role `judge` accepts judge, tiny and chat models and is walked as a fallback chain; with no candidate it throws `judgment: no judge model available`, or `every judge candidate failed: <last>`. packages/coding-agent/src/judgment/index.ts:777
 - [ ] TASK-319 (P2) Question types: noul (yes/no probability), choice, score, box; answered natively by a jev judge backend, otherwise emulated by a chat/local model (16 answer tokens, 1024 with reasoning). packages/coding-agent/src/judgment/index.ts:162
-- [ ] TASK-320 (P2) `judgment.attemptTimeoutMs` (default 3000, positive integer) is the budget per native candidate including retries. packages/coding-agent/src/config/model-settings.ts:214
-- [ ] TASK-321 (P2) A candidate rejecting with 401/402/403/451 is skipped for the process; 404 or "model not served" 400 for 5 min; a timeout for 30 s per session; skipped reasons appear in the error. packages/coding-agent/src/judgment/index.ts:169
+- [x] TASK-320 (P2) `judgment.attemptTimeoutMs` (default 3000, positive integer) is the budget per native candidate including retries. packages/coding-agent/src/config/model-settings.ts:214
+- [x] TASK-321 (P2) A candidate rejecting with 401/402/403/451 is skipped for the process; 404 or "model not served" 400 for 5 min; a timeout for 30 s per session; skipped reasons appear in the error. packages/coding-agent/src/judgment/index.ts:169
 - [ ] TASK-322 (P2) Image inputs require non-empty base64 and an image MIME type and only image-capable candidates are used; box questions need a candidate that answers boxes. packages/coding-agent/src/judgment/index.ts:633
 - [ ] TASK-323 (P2) Answers are cached in SQLite `~/.omp/cache/judgment-cache.db` (env `OMP_JUDGMENT_CACHE_DB`) keyed by sha256 of the canonical state (stored zstd), model and question; busy database never blocks. packages/coding-agent/src/judgment/cache.ts:58
-- [ ] TASK-324 (P2) Judge usage and compact answers are journaled into the session's model-usage ledger with the leaf id. packages/coding-agent/src/judgment/index.ts:149
+- [x] TASK-324 (P2) Judge usage and compact answers are journaled into the session's model-usage ledger with the leaf id. packages/coding-agent/src/judgment/index.ts:149
 - [ ] TASK-325 (P3) Cache pruning keeps at most 10,000 samples per question in batches of 512 and drops states whose answers aged out. packages/coding-agent/src/judgment/cache-prune.ts:8
 - [ ] TASK-326 (P3) `--no-judge` restricts judge calls to the active session model's provider. packages/coding-agent/src/commands/launch-help.ts:103
 

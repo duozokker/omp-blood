@@ -130,8 +130,9 @@ priv fn cancelled_compaction(c: Cut, before: u64, focus: str) -> bool needs { Ro
 }
 
 /// Whether a method can run at all for this cause. Others are passed over without a word.
-priv fn usable(method: str, cause: Cause, model: omp.core.Model) -> bool {
+priv fn usable(method: str, cause: Cause, model: omp.core.Model) -> bool needs { omp.core.Settings } {
     match method {
+        "remote" => !omp.core.setting_text("compaction.remoteEndpoint", "").is_empty(),
         "handoff" => cause != .Overflow && omp.core.text_or(model.raw, "sideTurnCache", "always") == "always",
         "shake" | "smolscan" | "soft" => true,
         _ => false,
@@ -149,8 +150,8 @@ priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
         if !usable(method, cause, l.o.model) { continue }
         let more = i + 1 < lim.order.len()
         emit_start(cause.name(), method)
-        if method == "smolscan" {
-            let why = if role_model("smol") is .None { "smolscan requires a configured @smol model" } else { "not ported yet: smolscan" }
+        if method == "smolscan" && role_model("smol") is .None {
+            let why = "smolscan requires a configured @smol model"
             emit_end(method, Finish { skipped: true, error: "Auto-smolscan failed ($why); trying the next method." })
             continue
         }
@@ -164,7 +165,12 @@ priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
             emit_end(method, Finish { will_retry: retry, skipped: s.count() == 0 })
             return true
         }
-        let place = cut(omp.core.model_branch(omp.core.Session.branch()), lim, l.o.model)
+        let branch = omp.core.model_branch(omp.core.Session.branch())
+        let place = if method == "smolscan" { scan_cut(branch) } else { cut(branch, lim, l.o.model) }
+        if method == "smolscan" && place is .None {
+            emit_end(method, Finish { skipped: true, error: "Nothing to compact with smolscan (fewer than 2 turns)" })
+            continue
+        }
         let model = l.o.model.clone()
         if place is .None && rescue(mut l, false, { _ => cut(omp.core.model_branch(omp.core.Session.branch()), lim, model) is .Some(_) }) {
             place = cut(omp.core.model_branch(omp.core.Session.branch()), lim, l.o.model)
@@ -178,7 +184,7 @@ priv fn shrink(mut l: Loop, lim: Limits, cause: Cause, pending: u64) -> bool
             emit_end(method, Finish { aborted: true })
             return false
         }
-        let written = if method == "handoff" { hand_off(l, c, HANDOFF_FOCUS) } else { summarize_with(l, lim, c, "") }
+        let written = if method == "smolscan" { scan_turns(l, c, "") } else if method == "handoff" { hand_off(l, c, HANDOFF_FOCUS) } else { summarize_with(l, lim, c, "", method) }
         match written {
             .Stopped => {
                 emit_end(method, Finish { aborted: true })
@@ -224,16 +230,22 @@ priv fn projected(l: Loop, c: Cut, s: Summary) -> u64 needs { omp.util.tokens.To
 }
 
 /// Stores the compaction and reads the conversation back as the session now has it.
-priv fn commit(mut l: Loop, c: Cut, s: Summary, method: str, before: u64, after: u64) -> std.json.Value needs { omp.core.Session } {
+priv fn commit(mut l: Loop, c: Cut, s: Summary, method: str, before: u64, after: u64, manual: bool = false) -> std.json.Value needs { omp.core.Session } {
     let fields: Vec<(str, std.json.Value)> = [("summary", .Str(s.text.clone()))]
     if s.short is .Some(t) { fields.push(("shortSummary", .Str(t.clone()))) }
     fields.push(("firstKeptEntryId", .Str(c.kept.clone())))
     fields.push(("tokensBefore", std.json.Value.from_u64(before)))
     let shown = fields.clone()
-    shown.push(("details", file_details(c.files)))
+    if manual {
+        shown.push(("method", .Str(method.clone())))
+        shown.push(("tokensAfter", number(after)))
+    }
+    let details = match s.archive { .Some(a) => a.details.clone(), .None => file_details(c.files, s.scan) }
+    shown.push(("details", details.clone()))
+    if s.archive is .Some(a) { fields.push(("preserveData", a.preserved.clone())) }
     fields.push(("tokensAfter", std.json.Value.from_u64(after)))
     fields.push(("method", .Str(method.clone())))
-    fields.push(("details", file_details(c.files)))
+    fields.push(("details", details))
     let _ = omp.core.Session.append("compaction", fields)
     l.epoch += 1
     l.rows = omp.core.Session.messages()
@@ -263,10 +275,11 @@ priv fn writers(l: Loop, lim: Limits, focus: str) -> Vec<Writer> needs { omp.cor
 }
 
 /// A summary by the first model that manages one.
-priv fn summarize_with(l: Loop, lim: Limits, c: Cut, focus: str) -> Written
+priv fn summarize_with(l: Loop, lim: Limits, c: Cut, focus: str, method: str = "soft") -> Written
     needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let list = writers(l, lim, focus)
+    if method == "remote" { return summarize(Writer { method: "remote", reserve: lim.reserve ?? RESERVE, ..list[0].clone() }, c) }
     let out: Written = .Failed { why: "Compaction failed: no available model", failure: omp.core.Failure { kind: .ModelNotFound, final: true } }
     let retries = if omp.core.setting_flag("retry.enabled", true) { omp.core.setting_uint("retry.maxRetries", 10) } else { 0 }
     let base = omp.core.setting_uint("retry.baseDelayMs", 500)
@@ -299,10 +312,22 @@ priv fn summarize_with(l: Loop, lim: Limits, c: Cut, focus: str) -> Written
 }
 
 /// The model itself writes down where it stands: one more request on the live conversation, so that the provider's cache serves it.
-priv fn hand_off(l: Loop, c: Cut, focus: str) -> Written needs { omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Purse, std.sys.Clock, std.tasks.Tasks } {
+priv fn hand_off(l: Loop, c: Cut, focus: str) -> Written needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Purse, std.sys.Clock, std.tasks.Tasks } {
     let req = request_of(l)
     let prompt = handoff_prompt(focus)
     req.messages.push(omp.core.Message { role: .User, content: [omp.core.Block.text(prompt)], timestamp: now_ms(), carry: [("attribution", .Str("agent"))] })
+    let window = req.model.context_window
+    if window > 0 {
+        // Leave 64 tokens for framing variation and at least 1024 for the answer.
+        let tokens = head_tokens(req.system, req.tools, req.model)
+        for row in req.messages {
+            if tokens + 1088 > window { break }
+            tokens += message_tokens(row, req.model)
+        }
+        if tokens + 1088 > window {
+            return .Failed { why: "Handoff input does not fit ${req.model.key()}: at least $tokens prompt tokens leave no room for output in its $window-token window", failure: omp.core.Failure { kind: .ContextOverflow, final: true } }
+        }
+    }
     req.tool_choice = .None
     req.force_tool = .None
     match told(ask_aside(req, "compaction:handoff"), "Handoff generation failed") {
