@@ -32,7 +32,7 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - WebSocket: `needs { omp.net.Sockets }` (`packages/net`): `open`, `next(mut c, wait_ms)`, `send`, `close`. The app answers
   it with `Sockets.Live` over AWS-LC, tests with `Sockets.Live` over `tls.Unaudited`. Set `local: true` only for a server the user configured.
 - Keep to three `fork`s in one function. With a fourth, `bl check` and the package's tests pass and the build of the program
-  stops with "UseUninit: reading from an uninitialized or already-moved slot". Give one task two jobs, or split the function.
+  stops with "UseUninit: reading from an uninitialized or already-moved slot". Give one task two jobs, or split the function. The same words come for `f(g(x, f))` with a closure `f`: keep what `g` gives in a `let` first.
   It also comes from a `loop` that overwrites a captured argument and calls a function with a closure and services (`llm/wire/google.blood`):
   tests pass, the program does not build. Write it as a first call and a `while`.
   The same message comes from a `fork` in a loop that uses a closure parameter or a layer provided in that function. Put the loop in
@@ -74,6 +74,9 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   Write one layer that takes the choice as a parameter and looks it up in each function; see `app/ways.blood`. The same holds for a layer that can be off: pass an `Option`.
 - A layer cannot be provided inside a closure, and a failure cannot leave a `Shared.with` callback with `?`: call a function that provides, take the result out with `try`, and match outside.
 - A value filled inside the closure of a service call (`Servers.with { … }`) and then moved out, in a function that also passes a closure on, can stop the program build although the type check passes. Fetch the value in a function of its own.
+- More ways to "UseUninit" and "view_escapes" that only the program build refuses: a closure handed on inside a loop; a pair that is written again
+  in a loop that calls a closure; a closure written as an argument inside a large function. Put the call in a small function of its own, turn the loop
+  into a function that calls itself, and take what it keeps with `move`. Build with `--all-errors`, or each build shows only the first refusal.
 - `std.os.host_cpu()` counts as FFI: nothing that a worker's layer reaches (an `http.WorkerHandler`, for one) may call it, however deep. Ask for it outside and pass the text in, as `MediaCall.arch` does.
 - `Task.cancel` cancels the whole `scope` the task was forked in, not the task alone: `scope_token().is_cancelled()` is true from then on, and
   reads and writes on sockets fail. Cancel as the last thing in a scope, and put what still has to work (requests, goodbyes) behind it.
