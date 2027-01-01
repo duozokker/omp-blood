@@ -1,0 +1,233 @@
+/// The reports on this machine, `autoqa.db` beside the settings, and how they reach the collector.
+namespace omp.extras.qa
+
+priv const TABLE: str = "CREATE TABLE IF NOT EXISTS grievances (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    model TEXT NOT NULL,
+    version TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    report TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    pushed INTEGER NOT NULL DEFAULT 0,
+    push_error TEXT,
+    source TEXT
+)"
+priv const INDEX: str = "CREATE INDEX IF NOT EXISTS grievances_pushed_created_at_idx ON grievances (pushed, created_at, id)"
+priv const BATCH: i64 = 50
+priv const PATIENCE: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 5_000, idle_ms: 5_000 }
+priv const MAX_ERROR: u64 = 300
+
+/// One report as it is stored, shown and sent.
+@derive(Eq, Show)
+pub struct Grievance { pub tool: str, pub report: str, pub source: str, pub model: str, pub version: str }
+
+/// `~/.omp/autoqa.db`, or `$XDG_DATA_HOME/omp/autoqa.db` where that folder exists.
+pub fn store_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = omp.core.config_root()
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !base.is_empty() && omp.core.agent_dir() == std.path.join(root, "agent") {
+        let folder = std.path.join(base, "omp")
+        if omp.core.profile() is .Some(p) { folder = std.path.join(folder, "profiles/$p") }
+        if std.sys.Fs.exists(folder) ?? false { root = folder }
+    }
+    std.path.join(root, "autoqa.db")
+}
+
+/// Opens the store and makes what is missing in it, also in those of early versions.
+pub fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".") catch { _e => fail bsqlite.Error.Io }
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    db.set_busy_timeout(std.time.seconds(5))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    match (try prepare(mut db)) {
+        .Ok(_) => db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+priv fn prepare(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(TABLE)?
+    if !omp.session.has_column(mut db, "grievances", "created_at")? {
+        let _ = db.exec("ALTER TABLE grievances ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")?
+        let _ = db.exec("UPDATE grievances SET created_at = CURRENT_TIMESTAMP WHERE created_at = ''")?
+    }
+    for name in ["push_error", "source"] { if !omp.session.has_column(mut db, "grievances", name)? { let _ = db.exec("ALTER TABLE grievances ADD COLUMN $name TEXT")? } }
+    let _ = db.exec(INDEX)?
+}
+
+priv fn keep(mut db: bsqlite.Database, g: Grievance) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let vals: Vec<bsqlite.OwnedVal> = [omp.session.text_val(g.model), omp.session.text_val(g.version), omp.session.text_val(g.tool), omp.session.text_val(g.report), omp.session.text_val(g.source)]
+    let _ = db.exec_params("INSERT INTO grievances (model, version, tool, report, source, created_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)", vals.view_of())?
+}
+
+// Sending.
+
+priv struct Target { url: str, token: str }
+
+priv fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    let text = (std.sys.Env.var(name) ?? "").trim().clone()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// `PI_AUTO_QA_PUSH`: record and send without asking, for machines nobody sits at.
+priv fn is_forced() -> bool needs { std.sys.Env } {
+    let value = std.sys.Env.var("PI_AUTO_QA_PUSH") ?? ""
+    ["1", "Y", "y", "TRUE", "true", "YES", "yes", "ON", "on"].any({ w => value == w })
+}
+
+/// Where reports go; nowhere without the person's yes. `asked`: they typed the command, which is a yes.
+priv fn target(asked: bool) -> Option<Target> needs { omp.core.Settings, std.sys.Env } {
+    if !is_enabled() || !(asked || consent() == .Some(true) || is_forced()) { return .None }
+    let url = env_text("PI_AUTO_QA_PUSH_URL") ?? omp.core.setting_text("dev.autoqaPush.endpoint", "").trim().clone()
+    if url.is_empty() { return .None }
+    .Some(Target { url, token: env_text("PI_AUTO_QA_PUSH_TOKEN") ?? omp.core.setting_text("dev.autoqaPush.token", "") })
+}
+
+@derive(Eq, Show)
+pub struct Pushed {
+    pub pushed: u64 = 0
+    pub ok: bool = false
+    /// Nothing was tried.
+    pub skipped: bool = false
+    /// The collector will never take these; they are not sent again.
+    pub rejected: u64 = 0
+    pub error: str = ""
+}
+
+pub fn Pushed.to_json(p: Pushed) -> str {
+    let o = omp.core.Obj.new()
+    o.uint("pushed", p.pushed)
+    o.flag("ok", p.ok)
+    if p.skipped { o.flag("skipped", true) }
+    if p.rejected > 0 { o.uint("rejected", p.rejected) }
+    if !p.error.is_empty() { o.text("error", p.error) }
+    o.encode()
+}
+
+/// The number of this installation, the same for every profile: `~/.omp/install-id`. Made on first use.
+pub fn install_id() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let path = std.path.join(omp.core.base_root(), "install-id")
+    let old: str = std.sys.Fs.read_text(path) ?? ""
+    if (try std.Uuid.parse(old.trim())) is .Ok(_) && old.trim().len() == 36 { return old.trim().clone() }
+    let made = match (try std.Uuid.v4()) { .Ok(u) => u.text(), .Err(_) => return "00000000-0000-4000-8000-000000000000" }
+    if !old.trim().is_empty() { std.sys.Fs.remove(path) ?? () }
+    std.sys.Fs.make_dir_all(omp.core.base_root()) ?? ()
+    match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) {
+        .Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.write_text(path, "$made\n") ?? ()
+            made
+        },
+        // Another omp was faster.
+        .Err(_) => {
+            let theirs: str = (std.sys.Fs.read_text(path) ?? "").trim().clone()
+            if theirs.len() == 36 { theirs } else { made }
+        },
+    }
+}
+
+priv enum Outcome { Sent, Refused { why: str }, Later { why: str } }
+
+priv struct Row { id: i64, entry: std.json.Value }
+
+priv fn no_answer(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => "TimeoutError: The operation timed out.",
+            .Tls { detail, .. } => "Error: $detail",
+            .InvalidUrl { .. } => "TypeError: fetch() URL is invalid",
+            _ => "Error: Unable to connect. Is the computer able to access the url?",
+        },
+        .Response { .. } => "Error: The socket connection was closed unexpectedly.",
+    }
+}
+
+priv fn post(to: Target, id: str, rows: [Row]) -> Outcome needs { http.Client } {
+    let agent = omp.core.Obj.new()
+    agent.text("name", "omp")
+    agent.text("version", omp.core.VERSION)
+    let o = omp.core.Obj.new()
+    o.put("agent", omp.core.Obj.done(move agent))
+    o.text("installId", id)
+    o.text("platform", "linux")
+    o.text("arch", match std.os.host_cpu() { .Aarch64 => "arm64", _ => "x64" })
+    let entries: Vec<std.json.Value> = []
+    for r in rows { entries.push(r.entry.clone()) }
+    o.list("entries", move entries)
+    let q = http.ClientRequest { body: .Json { data: o.encode() }, timeout: PATIENCE, ..http.ClientRequest.new(.Post, to.url) }
+    q.headers.set("content-type", "application/json") ?? ()
+    if !to.token.is_empty() && (try q.headers.set("authorization", "Bearer ${to.token}")) is .Err(_) { return .Later { why: "TypeError: Header 'authorization' has invalid value" } }
+    let r = match (try http.Client.execute(q)) { .Ok(r) => r, .Err(e) => return .Later { why: no_answer(e) } }
+    if r.is_ok() { return .Sent }
+    let said = std.text.from_utf8_lossy(r.body).trim().clone()
+    if omp.util.utf16_len(said) > MAX_ERROR { said = "${omp.util.utf16_prefix(said, MAX_ERROR)}…" }
+    let why = if said.is_empty() { "HTTP ${r.status}" } else { "HTTP ${r.status}: $said" }
+    // These say that the reports themselves are wrong; everything else may go better next time.
+    if r.status == 400 || r.status == 413 || r.status == 422 { .Refused { why } } else { .Later { why } }
+}
+
+/// Sends `rows`. A refusal halves them until the report that is refused stands alone, and that one is set aside. False: try later.
+priv fn ship(mut db: bsqlite.Database, to: Target, id: str, rows: [Row], mut done: Pushed, told: |u64| -> ()) -> bool needs { http.Client, std.sys.Fs } fails { bsqlite.Error } {
+    match post(to, id, rows) {
+        .Sent => {
+            let vals: Vec<bsqlite.OwnedVal> = []
+            for r in rows { vals.push(.Int(r.id)) }
+            let _ = db.exec_params("UPDATE grievances SET pushed = 1 WHERE id IN (${omp.session.marks(vals.len())})", vals.view_of())?
+            done.pushed += rows.len
+            told(done.pushed)
+            true
+        },
+        .Later { why } => { done.error = why.clone(); false },
+        .Refused { why } => {
+            done.error = why.clone()
+            if rows.len == 1 {
+                let vals: Vec<bsqlite.OwnedVal> = [omp.session.text_val(why), .Int(rows[0].id)]
+                let _ = db.exec_params("UPDATE grievances SET pushed = -1, push_error = ? WHERE id = ?", vals.view_of())?
+                done.rejected += 1
+                return true
+            }
+            let half = rows.len / 2
+            ship(mut db, to, id, rows[0..half], mut done, told)? && ship(mut db, to, id, rows[half..rows.len], mut done, told)?
+        },
+    }
+}
+
+priv fn queued(mut db: bsqlite.Database, clean: Redactor) -> Vec<Row> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Row> = []
+    for r in db.query("SELECT id, model, version, tool, report, source FROM grievances WHERE pushed = 0 ORDER BY id ASC LIMIT $BATCH")?.rows {
+        // Once more: older versions stored reports as they came.
+        let (tool, report) = clean.normal(omp.session.text_col(r, 3), omp.session.text_col(r, 4))
+        let o = omp.core.Obj.new()
+        o.uint("id", omp.session.int_col(r, 0).to_u64())
+        o.text("model", omp.session.text_col(r, 1))
+        o.text("version", omp.session.text_col(r, 2))
+        o.text("tool", tool)
+        o.text("report", report)
+        let source = omp.session.text_col(r, 5)
+        if !source.is_empty() { o.text("source", source) }
+        out.push(Row { id: omp.session.int_col(r, 0), entry: o.done() })
+    }
+    out
+}
+
+priv fn count_queued(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT COUNT(*) FROM grievances WHERE pushed = 0")?.rows
+    if rows.is_empty() { 0 } else { omp.session.int_col(rows[0], 0).to_u64() }
+}
+
+priv fn ship_all(mut db: bsqlite.Database, to: Target, told: |u64| -> ()) -> Pushed needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let done = Pushed { ok: true }
+    let (id, clean) = (install_id(), Redactor.new(Person.here()))
+    let finished = try {
+        loop {
+            let rows = queued(mut db, clean)?
+            if rows.is_empty() { break }
+            if !ship(mut db, to, id, rows.view_of(), mut done, told)? { done.ok = false; break }
+        }
+    }
+    if finished is .Err(_) { return Pushed {} }
+    done
+}
