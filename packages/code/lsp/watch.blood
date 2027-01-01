@@ -1,0 +1,220 @@
+/// Waiting for what servers say about a file. One wait is a record that is looked at again and again, so several servers, and waits
+/// that go on after the caller has left, need no tasks of their own.
+namespace omp.code.lsp
+
+pub const SINGLE_WAIT_MS: u64 = 3_000
+priv const POLL_MS: u64 = 100
+/// A report without the document's version counts once no newer one has come for this long.
+priv const SETTLE_MS: u64 = 250
+/// How long an empty report of a new server, or for a document opened again, may be one from before it looked.
+priv const COLD_MS: u64 = 12_000
+
+/// One server's report on one file, awaited.
+pub struct Watch {
+    pub server: str
+    client: u64
+    path: str
+    /// TypeScript files outside any project draw complaints about the missing project.
+    drops_orphans: bool
+    /// Only reports behind this one count.
+    after: u64
+    version: Option<u64>
+    wait_ms: u64
+    until: u64
+    /// The pull that is under way, and when to send the next.
+    pull: Option<u64> = .None
+    next_pull: Option<u64> = .Some(0)
+    awaits_load: bool
+    /// The last report seen, and when it was first seen.
+    seen: u64 = 0
+    seen_at: u64 = 0
+    trouble: Option<Fault> = .None
+    /// `None` inside: no fresh report came.
+    pub outcome: Option<Result<Option<Vec<Diagnostic>>, Fault>> = .None
+}
+
+pub fn Watch.on(server: Server, client: u64, path: str, after: u64, version: Option<u64>, wait_ms: u64, is_orphan: bool) -> Watch needs { std.sys.Clock } {
+    Watch {
+        server: server.name.clone(), client, path: path.clone(), drops_orphans: is_orphan, after, version, wait_ms, until: omp.code.now_ms() + wait_ms
+        awaits_load: server.knows_project()
+    }
+}
+
+/// One look. Returns at once.
+pub fn Watch.look(mut w: Watch) needs { Servers, std.sys.Clock } {
+    if w.outcome is .Some(_) { return }
+    let next = w.clone()
+    let is_there = with_client(w.client) { mut c, now => next.step(mut c, now) }
+    if !is_there { next.outcome = .Some(.Err(fault("LSP client shutdown"))) }
+    w = next
+}
+
+priv fn Watch.step(mut w: Watch, mut c: Client, now: u64) {
+    let pulls = c.can_pull()
+    if c.ended is .Some(why) && w.pull is .None { w.outcome = .Some(.Err(fault(why))); return }
+    if w.awaits_load && pulls {
+        // A pull during the load is answered from half a project. The budget starts when the load is over.
+        if !c.is_loaded { w.until = std.num.max(w.until, now + w.wait_ms); return }
+        w.awaits_load = false
+    }
+    if w.pull is .Some(id) {
+        if c.take_answer(id) is .Some(answer) {
+            w.pull = .None
+            match answer {
+                .Ok(report) => {
+                    if omp.core.text_at(report, "kind") == .Some("full") && field(report, "items") is .List(_) {
+                        w.outcome = .Some(.Ok(.Some(c.keep_pull(w.path, diagnostics_of(field(report, "items")), w.version))))
+                        return
+                    }
+                    // No report is an answer too: a push already on its way gets a moment, not the whole budget.
+                    if report is .Null { w.until = std.num.min(w.until, now + SETTLE_MS) }
+                },
+                .Err(f) => {
+                    let again = f.code == CONTENT_MODIFIED || (f.code == SERVER_CANCELLED && omp.core.flag_at(f.data, "retriggerRequest") != .Some(false))
+                    if again { w.next_pull = .Some(now + POLL_MS) } else { w.trouble = .Some(f.clone()) }
+                },
+            }
+        }
+    } else if pulls && w.next_pull is .Some(at) && now >= at && now < w.until {
+        w.next_pull = .None
+        match c.begin("textDocument/diagnostic", object([("textDocument", object([("uri", text(to_uri(w.path)))]))]), now) {
+            .Ok(id) => w.pull = .Some(id),
+            .Err(f) => w.trouble = .Some(f),
+        }
+    }
+    if !pulls {
+        if c.reports.lookup(w.path) is .Some(r) && c.serial > w.after {
+            if w.version is .Some(v) && r.version == .Some(v) { w.outcome = .Some(.Ok(.Some(r.items.clone()))); return }
+            if w.seen != r.serial { w.seen = r.serial; w.seen_at = now } else if now >= w.seen_at + SETTLE_MS && !c.is_early(w.path, r, w.version, now) {
+                w.outcome = .Some(.Ok(.Some(r.items.clone())))
+                return
+            }
+        }
+    }
+    if now < w.until { return }
+    if w.pull is .Some(id) { c.give_up(id) }
+    w.outcome = .Some(w.last_resort(mut c, pulls, now))
+}
+
+/// At the end of the budget a push that came meanwhile stands in for the pull.
+priv fn Watch.last_resort(w: Watch, mut c: Client, pulls: bool, now: u64) -> Result<Option<Vec<Diagnostic>>, Fault> {
+    if pulls && c.serial > w.after && c.pushed.lookup(w.path) is .Some(r) {
+        let is_fresh = match r.version { .None => !c.is_early(w.path, r, w.version, now), .Some(v) => v >= (c.version_of(w.path) ?? 0) }
+        if is_fresh {
+            let all = match c.pulled.lookup(w.path) { .Some(p) => merged(p.items, r.items), .None => r.items.clone() }
+            c.keep_report(w.path, all, w.version)
+            return .Ok(.Some(all))
+        }
+    }
+    match w.trouble { .Some(f) => .Err(f.clone()), .None => .Ok(.None) }
+}
+
+pub fn Client.version_of(c: Client, path: str) -> Option<u64> { c.docs.lookup(path).map({ move d => d.version }) }
+
+priv fn Client.keep_report(mut c: Client, path: str, items: Vec<Diagnostic>, version: Option<u64>) {
+    c.serial += 1
+    c.reports.insert(path.clone(), Report { items: items.clone(), version: match version { .Some(v) => .Some(v), .None => c.version_of(path) }, serial: c.serial })
+}
+
+/// Keeps a pulled report; what the server pushed about the same text belongs to it.
+priv fn Client.keep_pull(mut c: Client, path: str, items: Vec<Diagnostic>, version: Option<u64>) -> Vec<Diagnostic> {
+    let at: Option<u64> = match version { .Some(v) => .Some(v), .None => c.version_of(path) }
+    c.pulled.insert(path.clone(), Report { items: items.clone(), version: at })
+    let all = items.clone()
+    if c.pushed.lookup(path) is .Some(p) { if p.version is .None || (p.version ?? 0) >= (c.version_of(path) ?? 0) { all = merged(items, p.items) } }
+    c.keep_report(path, all, version)
+    all
+}
+
+/// Whether a report may be one the server sent before it looked at the text.
+priv fn Client.is_early(c: Client, path: str, r: Report, version: Option<u64>, now: u64) -> bool {
+    let .Some(expected) = version else { return false }
+    if r.version is .Some(v) && v < expected { return true }
+    if !r.items.is_empty() { return false }
+    if c.docs.lookup(path) is .Some(d) && d.reopened_at is .Some(at) && now < at + COLD_MS { return true }
+    r.version is .None && now < c.started_at + COLD_MS
+}
+
+/// Looks at all waits until each has an outcome or `until` has come.
+pub fn settle(mut list: Vec<Watch>, until: u64) needs { Servers, std.sys.Clock, std.tasks.Tasks, omp.core.Front } fails { Fault } {
+    loop {
+        for i in 0..list.len() { list[i].look() }
+        if list.all({ w => w.outcome is .Some(_) }) || omp.code.now_ms() >= until { return }
+        nap(10)?
+    }
+}
+
+/// What a server said, without the complaints of files that belong to no project.
+pub fn Watch.kept(w: Watch, items: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    if !w.drops_orphans { return items.clone() }
+    let is_typescript = std.text.ascii_lower_str(w.server).contains("typescript")
+    items.filter { d => !((d.source == "typescript" || is_typescript) && is_project_complaint(d.code)) }
+}
+
+priv fn is_project_complaint(code: str) -> bool { match code { "1375" | "1378" | "2307" | "2580" | "2591" | "2792" | "2867" => true, _ => false } }
+
+/// Waits for clangd's report on a file it was told to build anew. It may report twice, first with the headers it had; only when the
+/// build has gone busy and idle and a question behind it is answered, the report is final.
+pub fn rebuilt_report(client: u64, path: str, version: u64, since: u64, until: u64) -> Option<Vec<Diagnostic>>
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    loop {
+        let is_done = false
+        let _ = with_client(client) { mut c, _now => if c.builds.lookup(path) is .Some((busy, idle)) { is_done = busy > since && idle > busy } }
+        if is_done { break }
+        if omp.code.now_ms() >= until { return .None }
+        nap(20)?
+    }
+    match (try request(client, "textDocument/documentSymbol", object([("textDocument", object([("uri", text(to_uri(path)))]))]), until)) {
+        .Ok(_) => {},
+        .Err(f) => return if f.kind == .Cancelled { fail f } else { .None },
+    }
+    let out: Option<Vec<Diagnostic>> = .None
+    let _ = with_client(client) { mut c, _now => if c.reports.lookup(path) is .Some(r) && r.version == .Some(version) { out = .Some(r.items.clone()) } }
+    out
+}
+
+/// Runs a checker that has no server: Biome or SwiftLint by their command lines. Failures read as nothing found, as upstream has it.
+pub fn lint(s: Server, path: str, cwd: str, ms: u64) -> Vec<Diagnostic> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let is_biome = s.cli is .Some(.Biome)
+    let args: Vec<str> = if is_biome { ["lint", "--reporter=json", path.clone()] } else { ["lint", "--quiet", "--reporter", "json", path.clone()] }
+    let r = omp.code.run_program(s.started(), args, cwd, environment(cwd), ms)
+    let .Ok(v) = try std.json.Value.parse(r.out) else { return [] }
+    if is_biome { biome_findings(v, path, cwd) } else { swiftlint_findings(v) }
+}
+
+priv fn biome_findings(v: std.json.Value, path: str, cwd: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for d in omp.core.items_at(v, "diagnostics") {
+        let place = field(d, "location")
+        let file = omp.core.text_or(place, "path", "")
+        if file.is_empty() || std.path.normalize(if file.starts_with("/") { file } else { std.path.join(cwd, file) }) != path { continue }
+        let start = one_based(field(place, "start"))
+        let end = if field(place, "end") is .Null { start } else { one_based(field(place, "end")) }
+        let severity: u64 = match omp.core.text_or(d, "severity", "") { "error" => 1, "info" => 3, "hint" => 4, _ => 2 }
+        out.push(Diagnostic { range: Range { start, end }, severity, message: omp.core.text_or(d, "message", ""), source: "biome", code: omp.core.text_or(d, "category", "") }.made())
+    }
+    out
+}
+
+priv fn one_based(v: std.json.Value) -> Position {
+    Position { line: std.num.max(omp.core.uint_at(v, "line") ?? 1, 1) - 1, column: std.num.max(omp.core.uint_at(v, "column") ?? 1, 1) - 1 }
+}
+
+priv fn swiftlint_findings(v: std.json.Value) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for d in items_of(v) {
+        let p = Position { line: std.num.max(omp.core.uint_at(d, "line") ?? 1, 1) - 1, column: std.num.max(omp.core.uint_at(d, "character") ?? 1, 1) - 1 }
+        let severity: u64 = if omp.core.text_at(d, "severity") == .Some("Error") { 1 } else { 2 }
+        out.push(Diagnostic { range: Range { start: p, end: p }, severity, message: omp.core.text_or(d, "reason", ""), source: "swiftlint", code: omp.core.text_or(d, "rule_id", "") }.made())
+    }
+    out
+}
+
+test "what Biome and SwiftLint print becomes diagnostics" {
+    let b = std.json.Value.parse(r#"{"diagnostics":[{"category":"lint/x","severity":"error","message":"m","location":{"path":"a.ts","start":{"line":3,"column":5},"end":{"line":3,"column":9}}},{"severity":"error","message":"n","location":{"path":"b.ts"}},{"severity":"error","message":"o"}]}"#)?
+    let found = biome_findings(b, "/w/a.ts", "/w")
+    assert found.len() == 1 && found[0].line("a.ts") == "a.ts:3:5 [error] [biome] m (lint/x)" && found[0].range.end.column == 8
+    let s = swiftlint_findings(std.json.Value.parse(r#"[{"character":null,"line":2,"reason":"r","rule_id":"id","severity":"Warning"}]"#)?)
+    assert s.len() == 1 && s[0].line("a.swift") == "a.swift:2:1 [warning] [swiftlint] r (id)"
+}
