@@ -241,8 +241,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-188 (P2) `ask.timeout` (number; default 0): Submit an ask form's current values (your preselected answers) after this many seconds (0 disables). Also bounds cfg:// approval prompts; an unanswered approval denies the write instead of auto-submitting. packages/coding-agent/src/modes/settings.ts:1969
 - [x] EXT-189 (P2) `ask.notify` (enum {"on", "off"}; default "on"): Notify when the ask tool is waiting for input. packages/coding-agent/src/modes/settings.ts:1999
 - [ ] EXT-190 (P2) `pty.notify` (enum {"on", "off"}; default "on"): Notify when an interactive console (bash `pty`) is waiting on you. packages/coding-agent/src/modes/settings.ts:2012
-- [ ] EXT-191 (P2) `recap.enabled` (boolean; default true): Generate a brief LLM recap of where things stand after the terminal has been idle. packages/coding-agent/src/modes/settings.ts:2025
-- [ ] EXT-192 (P2) `recap.idleSeconds` (number; default 240): Seconds to wait while idle before showing the recap. packages/coding-agent/src/modes/settings.ts:2037
+- [x] EXT-191 (P2) `recap.enabled` (boolean; default true): Generate a brief LLM recap of where things stand after the terminal has been idle. packages/coding-agent/src/modes/settings.ts:2025 — duels recap-show, recap-draft, recap-off
+- [x] EXT-192 (P2) `recap.idleSeconds` (number; default 240): Seconds to wait while idle before showing the recap. packages/coding-agent/src/modes/settings.ts:2037 — duels recap-show, recap-draft
 
 ### Settings keys: session, sampling, retry, providers
 
