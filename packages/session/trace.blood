@@ -1,0 +1,526 @@
+/// The timeline of a session: turns, model calls, tool calls, background jobs and subagents with start and end, put
+/// together from the transcripts. Shown by the exported page and by the dashboard of `omp stats`. Times are milliseconds.
+namespace omp.session
+
+/// One transcript: the main session (`parent` nothing, key `main`) or a child.
+pub struct Part {
+    pub key: str
+    pub parent: Option<str>
+    pub header: std.json.Value
+    pub entries: Vec<omp.core.Entry>
+}
+
+struct Span {
+    id: str
+    kind: str
+    start: f64
+    end: f64
+    label: str
+    call: str = ""
+    detail: str = ""
+    entry: str = ""
+    track: str = ""
+    model: str = ""
+    tokens: f64 = 0.0
+    cost: Option<f64> = .None
+    first: Option<f64> = .None
+    is_error: bool = false
+    /// Nothing says when it ended.
+    is_open: bool = false
+}
+
+struct Marker { time: f64, kind: str, label: str }
+
+struct Call { id: str, name: str, args: str, entry: str, after: f64 }
+
+struct Job { id: str, start: f64, label: str, entry: str, end: Option<f64> }
+
+struct Outcome { end: f64, is_error: bool, entry: str }
+
+/// What a `task` result says about one subagent.
+struct Report { child: str, agent: str, task: str, lasted: Option<f64>, entry: str, end: f64 }
+
+struct Track {
+    id: str
+    parent: Option<str>
+    label: str = ""
+    agent: str = ""
+    model: str = ""
+    file: str
+    spans: Vec<Span> = []
+    markers: Vec<Marker> = []
+    reports: Vec<Report> = []
+    requests: u64 = 0
+    calls: u64 = 0
+    cwd: Option<str> = .None
+    title: Option<str> = .None
+    began: Option<f64> = .None
+}
+
+/// A finite number of a field.
+pub fn number_at(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(x) = omp.core.at(v, key) else { return .None }
+    let .Some(n) = x.as_f64() else { return .None }
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+priv fn time_of(text: Option<str>) -> Option<f64> {
+    let .Some(t) = text else { return .None }
+    let ms = millis_of(t)
+    if ms == 0 { .None } else { .Some(ms.to_f64()) }
+}
+
+priv fn either(a: Option<f64>, b: Option<f64>) -> Option<f64> { if a is .Some(_) { a } else { b } }
+
+priv fn time_or(text: Option<str>, fallback: Option<f64>) -> Option<f64> { either(time_of(text), fallback) }
+
+/// One line of at most `max` characters, `…` at the cut.
+pub fn brief(text: str, max: u64) -> str {
+    let flat = std.text.join(text.split_whitespace(), " ")
+    if js_len(flat) > max { "${head(flat, max - 1)}…" } else { flat }
+}
+
+priv fn first_text(content: Option<std.json.Value>, max: u64) -> str {
+    let .Some(c) = content else { return "" }
+    if c.as_str() is .Some(s) { return brief(s, max) }
+    if c is .List { items } {
+        for i in 0..items.len() {
+            if omp.core.text_at(items[i], "type") != .Some("text") { continue }
+            let t = brief(omp.core.text_or(items[i], "text", ""), max)
+            if !t.is_empty() { return t }
+        }
+    }
+    ""
+}
+
+priv fn tokens_label(e: std.json.Value, key: str) -> str {
+    let .Some(n) = number_at(e, key) else { return "?" }
+    if n >= 1000.0 { "${std.f64.round(n / 1000.0).to_i64()}k" } else { js_number(n).encode() }
+}
+
+/// All tokens of a `usage`, summed up when it names no total.
+pub fn all_tokens(usage: std.json.Value) -> f64 {
+    if number_at(usage, "totalTokens") is .Some(n) { return n }
+    let sum = 0.0
+    for k in ["input", "output", "cacheRead", "cacheWrite"] { sum += number_at(usage, k) ?? 0.0 }
+    let more = omp.core.at(usage, "orchestration") ?? .Null
+    for k in ["input", "output", "cacheRead"] { sum += number_at(more, k) ?? 0.0 }
+    sum
+}
+
+/// The entries from the root to the last one in the file, in file order.
+priv fn last_chain(entries: Vec<omp.core.Entry>) -> Vec<omp.core.Entry> {
+    let places: Map<str, u64> = Map.new()
+    let next: Option<str> = .None
+    for i in 0..entries.len() {
+        if entries[i].id.is_empty() { continue }
+        places.insert(entries[i].id.clone(), i)
+        next = .Some(entries[i].id.clone())
+    }
+    let kept: Set<str> = Set.new()
+    while next is .Some(id) {
+        let .Some(i) = places.lookup(id) else { break }
+        if !kept.insert(id.clone()) { break }
+        next = entries[i].parent.clone()
+    }
+    entries.filter({ e => kept.contains(e.id) })
+}
+
+/// What a scan of one transcript has found so far.
+struct Scan {
+    track: Track
+    calls: Vec<Call> = []
+    starts: Map<str, (f64, str)> = Map.new()
+    outcomes: Map<str, Outcome> = Map.new()
+    jobs: Vec<Job> = []
+    turns: Vec<(f64, str, str)> = []
+    exit: Option<(f64, Vec<str>)> = .None
+    last: f64 = 0.0
+}
+
+priv fn Scan.end_job(mut s: Scan, id: str, at: f64) {
+    let i = s.jobs.len()
+    while i > 0 {
+        i -= 1
+        if s.jobs[i].id == id {
+            if s.jobs[i].end is .None { s.jobs[i].end = .Some(if at > s.jobs[i].start { at } else { s.jobs[i].start }) }
+            return
+        }
+    }
+}
+
+priv fn Scan.custom(mut s: Scan, e: omp.core.Entry, at: Option<f64>) {
+    let data = omp.core.at(e.body, "data") ?? .Null
+    match omp.core.text_or(e.body, "customType", "") {
+        "tool_execution_start" => {
+            let .Some(call) = omp.core.text_at(data, "toolCallId") else { return }
+            let .Some(start) = time_or(omp.core.text_at(data, "startedAt"), at) else { return }
+            let args = omp.core.at(data, "args") ?? .Null
+            let what = omp.core.text_at(args, "command") ?? omp.core.text_at(args, "path") ?? omp.core.text_or(data, "intent", "")
+            s.starts.insert(call, (start, brief(what, 160)))
+        },
+        "session_exit" => {
+            let .Some(when) = time_or(omp.core.text_at(data, "recordedAt"), at) else { return }
+            let open: Vec<str> = []
+            for p in omp.core.items_at(data, "pendingToolCalls") { if omp.core.text_at(p, "toolCallId") is .Some(id) { open.push(id) } }
+            s.exit = .Some((when, open))
+            s.track.markers.push(Marker { time: when, kind: "session_exit", label: omp.core.text_or(data, "kind", "exit") })
+        },
+        _ => (),
+    }
+}
+
+priv fn Scan.answer(mut s: Scan, e: omp.core.Entry, m: std.json.Value, at: Option<f64>) {
+    s.track.requests += 1
+    let usage = omp.core.at(m, "usage") ?? .Null
+    let lasted = number_at(m, "duration")
+    let done = number_at(m, "completedAt")
+    let (start, end) = match number_at(m, "timestamp") {
+        .Some(t) => (t, match done { .Some(d) => d, .None => match lasted { .Some(l) => t + l, .None => at ?? t } }),
+        .None => {
+            let .Some(d) = either(done, at) else { return }
+            (d - (lasted ?? 0.0), d)
+        },
+    }
+    if end < start { end = start }
+    let model = omp.core.text_or(m, "model", "")
+    if s.track.model.is_empty() { s.track.model = model.clone() }
+    s.track.spans.push(Span {
+        id: "${s.track.id}:${e.id}", kind: "model", start, end, label: brief(if model.is_empty() { "model" } else { model.clone() }, 80)
+        detail: first_text(omp.core.at(m, "content"), 160), entry: e.id.clone(), model, tokens: all_tokens(usage)
+        cost: number_at(omp.core.at(usage, "cost") ?? .Null, "total"), first: number_at(m, "ttft")
+        is_error: omp.core.text_at(m, "stopReason") == .Some("error") || !omp.core.text_or(m, "errorMessage", "").is_empty()
+    })
+    for b in omp.core.items_at(m, "content") {
+        if omp.core.text_at(b, "type") != .Some("toolCall") { continue }
+        let .Some(id) = omp.core.text_at(b, "id") else { continue }
+        let .Some(name) = omp.core.text_at(b, "name") else { continue }
+        let args = match omp.core.at(b, "arguments") ?? .Null { .Null => "", a => brief(a.encode(), 160) }
+        s.calls.push(Call { id, name, args, entry: e.id.clone(), after: end })
+    }
+}
+
+priv fn Scan.result(mut s: Scan, e: omp.core.Entry, m: std.json.Value, at: Option<f64>) {
+    let .Some(call) = omp.core.text_at(m, "toolCallId") else { return }
+    let .Some(end) = either(number_at(m, "timestamp"), at) else { return }
+    let tool = omp.core.text_or(m, "toolName", "tool")
+    s.outcomes.insert(call, Outcome { end, is_error: omp.core.flag_at(m, "isError") ?? false, entry: e.id.clone() })
+    let details = omp.core.at(m, "details") ?? .Null
+    let started = omp.core.at(details, "async") ?? .Null
+    if omp.core.text_at(started, "state") == .Some("running") {
+        if omp.core.text_at(started, "jobId") is .Some(id) {
+            s.jobs.push(Job { id, start: end, label: brief("$tool job", 80), entry: e.id.clone(), end: .None })
+        }
+    }
+    // A `wait` or a cancel that names a settled job stands in for its result message.
+    let process = omp.core.at(details, "proc") ?? .Null
+    let settled = if omp.core.text_at(details, "op") == .Some("wait") { omp.core.items_at(details, "jobs") }
+        else if omp.core.text_at(process, "op") == .Some("cancel") { omp.core.items_at(process, "jobs") } else { [] }
+    for j in settled {
+        let state = omp.core.text_or(j, "status", "")
+        if state != "completed" && state != "failed" && state != "cancelled" { continue }
+        let when = number_at(j, "settledAtMs") ?? end
+        s.end_job(omp.core.text_or(j, "id", ""), if when < end { when } else { end })
+    }
+    if tool != "task" { return }
+    for r in omp.core.items_at(details, "results") {
+        let .Some(child) = omp.core.text_at(r, "id") else { continue }
+        s.track.reports.push(Report {
+            child, agent: omp.core.text_or(r, "agent", ""), task: omp.core.text_or(r, "task", ""), lasted: number_at(r, "durationMs"), entry: e.id.clone(), end
+        })
+    }
+}
+
+priv fn Scan.entry(mut s: Scan, e: omp.core.Entry) {
+    let at = time_of(.Some(e.time.clone()))
+    if at is .Some(t) { if t > s.last { s.last = t } }
+    if e.kind == "custom" {
+        s.custom(e, at)
+        return
+    }
+    if e.kind == "message" {
+        let m = omp.core.at(e.body, "message") ?? .Null
+        match omp.core.text_or(m, "role", "") {
+            "assistant" => s.answer(e, m, at),
+            "toolResult" => s.result(e, m, at),
+            "user" => {
+                if omp.core.flag_at(m, "synthetic") == .Some(true) { return }
+                let .Some(t) = either(number_at(m, "timestamp"), at) else { return }
+                let label = first_text(omp.core.at(m, "content"), 80)
+                s.turns.push((t, if label.is_empty() { "user" } else { label }, e.id.clone()))
+            },
+            _ => (),
+        }
+        return
+    }
+    let .Some(t) = at else { return }
+    match e.kind {
+        "custom_message" => if omp.core.text_at(e.body, "customType") == .Some("async-result") {
+            for j in omp.core.items_at(omp.core.at(e.body, "details") ?? .Null, "jobs") { s.end_job(omp.core.text_or(j, "jobId", ""), t) }
+        },
+        "compaction" => s.track.markers.push(Marker { time: t, kind: "compaction", label: "compaction ${tokens_label(e.body, "tokensBefore")}→${tokens_label(e.body, "tokensAfter")}" }),
+        "model_change" => s.track.markers.push(Marker { time: t, kind: "model_change", label: omp.core.text_or(e.body, "model", "model change") }),
+        "mode_change" => s.track.markers.push(Marker { time: t, kind: "mode_change", label: omp.core.text_or(e.body, "mode", "mode change") }),
+        "reset_boundary" => s.track.markers.push(Marker { time: t, kind: "reset", label: "reset" }),
+        _ => (),
+    }
+}
+
+priv fn Scan.close_tools(mut s: Scan) {
+    for c in s.calls {
+        let (start, detail) = s.starts.lookup(c.id) ?? (c.after, "")
+        let found = s.outcomes.lookup(c.id)
+        let end = match found {
+            .Some(o) => o.end,
+            .None => {
+                let when = if s.last > 0.0 { s.last } else { start }
+                if s.exit is .Some(x) { if x.1.contains(c.id) { when = x.0 } }
+                when
+            },
+        }
+        s.track.spans.push(Span {
+            id: "${s.track.id}:${c.entry}:${c.id}", kind: "tool", start, end: if end > start { end } else { start }, label: brief(c.name, 80), call: c.id.clone()
+            detail: if detail.is_empty() { c.args.clone() } else { detail }, entry: match found { .Some(o) => o.entry.clone(), .None => c.entry.clone() }
+            is_error: match found { .Some(o) => o.is_error, .None => false }, is_open: found is .None
+        })
+    }
+    for i in 0..s.jobs.len() {
+        let j = s.jobs[i].clone()
+        let end = j.end ?? s.last
+        s.track.spans.push(Span {
+            id: "${s.track.id}:bg:$i:${j.id}", kind: "background", start: j.start, end: if end > j.start { end } else { j.start }
+            label: j.label.clone(), entry: j.entry.clone(), is_open: j.end is .None
+        })
+    }
+}
+
+/// A turn lasts until the last work that began before the next one is over.
+priv fn Scan.close_turns(mut s: Scan) {
+    let turns = s.turns.clone()
+    turns.sort_by({ a, b => order_of(a.0, b.0) })
+    let work = s.track.spans.clone()
+    for i in 0..turns.len() {
+        let (from, label, entry) = turns[i].clone()
+        let end = from
+        for w in work { if w.start >= from && (i + 1 == turns.len() || w.start < turns[i + 1].0) && w.end > end { end = w.end } }
+        s.track.spans.push(Span { id: "${s.track.id}:$entry", kind: "turn", start: from, end, label, entry })
+    }
+}
+
+priv fn order_of(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn sort_spans(mut spans: Vec<Span>) { spans.sort_by({ a, b => if a.start != b.start { order_of(a.start, b.start) } else { order_of(a.end, b.end) } }) }
+
+priv fn track_of(p: Part) -> Track {
+    let s = Scan { track: Track {
+        id: p.key.clone(), parent: p.parent.clone(), file: p.key.clone(), cwd: omp.core.text_at(p.header, "cwd"), title: omp.core.text_at(p.header, "title")
+        began: time_of(omp.core.text_at(p.header, "timestamp"))
+    } }
+    let planned = ""
+    for e in p.entries {
+        if e.kind != "session_init" { continue }
+        s.track.agent = omp.core.text_or(e.body, "agent", s.track.agent)
+        planned = omp.core.text_or(e.body, "resolvedModel", planned)
+    }
+    for e in last_chain(p.entries) { s.entry(e) }
+    if !planned.is_empty() { s.track.model = planned }
+    s.track.calls = s.calls.len()
+    s.close_tools()
+    s.close_turns()
+    sort_spans(mut s.track.spans)
+    s.track.markers.sort_by({ a, b => order_of(a.time, b.time) })
+    s.track.clone()
+}
+
+/// First start and last end of a track.
+priv fn extent(t: Track) -> Option<(f64, f64)> {
+    if t.spans.is_empty() { return .None }
+    let (from, to) = (t.spans[0].start, t.spans[0].end)
+    for s in t.spans { if s.end > to { to = s.end } }
+    .Some((from, to))
+}
+
+priv fn stem_of(key: str) -> str { match (try key.rfind("/")) { .Ok(i) => key[i + 1..key.len()].clone(), .Err(_) => key.clone() } }
+
+/// Puts a bar for every child on the track that started it.
+priv fn link(mut t: Track, children: Vec<Track>) {
+    let linked: Vec<str> = []
+    for r in t.reports.clone() {
+        let found = children.filter({ c => stem_of(c.id) == r.child })
+        if !found.is_empty() { linked.push(r.child.clone()) }
+        let known: Option<(f64, f64)> = if found.is_empty() { .None } else { extent(found[0]) }
+        if known is .None && r.lasted is .None { continue }
+        let (from, to) = known ?? (r.end - (r.lasted ?? 0.0), r.end)
+        t.spans.push(Span {
+            id: "${t.id}:${r.entry}:${r.child}", kind: "subagent", start: from, end: if to > from { to } else { from }, label: brief(if r.agent.is_empty() { r.child.clone() } else { r.agent.clone() }, 80)
+            detail: brief(r.task, 160), entry: r.entry.clone(), track: if found.is_empty() { "" } else { found[0].id.clone() }, model: if found.is_empty() { "" } else { found[0].model.clone() }
+        })
+    }
+    for c in children {
+        if linked.contains(stem_of(c.id)) { continue }
+        let .Some((from, to)) = extent(c) else { continue }
+        t.spans.push(Span {
+            id: "${t.id}:sub:${stem_of(c.id)}", kind: "subagent", start: from, end: to, label: brief(if c.agent.is_empty() { c.label.clone() } else { c.agent.clone() }, 80)
+            track: c.id.clone(), model: c.model.clone()
+        })
+    }
+    sort_spans(mut t.spans)
+}
+
+/// Appends the track of `p` and those of its children, each parent before its children.
+priv fn grow(p: Part, parts: Vec<Part>, mut out: Vec<Track>) -> Track {
+    let at = out.len()
+    let track = track_of(p)
+    out.push(track.clone())
+    let children: Vec<Track> = []
+    for c in parts {
+        let is_mine = match c.parent { .Some(k) => k == p.key, .None => false }
+        if !is_mine { continue }
+        let child = grow(c, parts, mut out)
+        let stem = stem_of(c.key)
+        child.label = if stem == "__advisor" || stem.starts_with("__advisor.") { "Advisor" } else { brief("${if child.agent.is_empty() { "agent" } else { child.agent }} $stem", 80) }
+        for i in 0..out.len() { if out[i].id == child.id { out[i].label = child.label.clone() } }
+        children.push(child)
+    }
+    link(mut track, children)
+    out[at] = track.clone()
+    track
+}
+
+priv fn Span.json(s: Span) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("id", s.id)
+    o.text("kind", s.kind)
+    o.put("start", js_number(s.start))
+    o.put("end", js_number(s.end))
+    o.text("label", s.label)
+    for (key, text) in [("toolCallId", s.call.clone()), ("detail", s.detail.clone()), ("entryId", s.entry.clone()), ("childTrackId", s.track.clone()), ("model", s.model.clone())] {
+        if !text.is_empty() { o.text(key, text) }
+    }
+    if s.tokens > 0.0 { o.put("tokens", js_number(s.tokens)) }
+    if s.cost is .Some(c) { o.put("cost", js_number(c)) }
+    if s.first is .Some(f) { o.put("ttft", js_number(f)) }
+    if s.is_error { o.flag("isError", true) }
+    if s.is_open { o.flag("unterminated", true) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn Track.json(t: Track) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("id", t.id)
+    for (key, text) in [("parentId", t.parent.clone()), ("label", .Some(t.label.clone())), ("agent", some_unless_empty(t.agent)), ("model", some_unless_empty(t.model)), ("file", .Some(t.file.clone()))] {
+        match text { .Some(x) => o.text(key, x), .None => o.null(key) }
+    }
+    o.list("spans", t.spans.map({ s => s.json() }))
+    o.list("markers", t.markers.map({ m =>
+        let x = omp.core.Obj.new()
+        x.put("time", js_number(m.time))
+        x.text("kind", m.kind)
+        x.text("label", m.label)
+        omp.core.Obj.done(move x)
+    }))
+    omp.core.Obj.done(move o)
+}
+
+pub fn some_unless_empty(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+/// The time that at least one bar covers.
+priv fn covered(tracks: Vec<Track>) -> f64 {
+    let all: Vec<(f64, f64)> = []
+    for t in tracks { for s in t.spans { all.push((s.start, s.end)) } }
+    all.sort_by({ a, b => order_of(a.0, b.0) })
+    let sum = 0.0
+    let until = 0.0
+    for (from, to) in all {
+        let start = if from > until { from } else { until }
+        if to > start {
+            sum += to - start
+            until = to
+        }
+    }
+    sum
+}
+
+struct ToolSum { tool: str, calls: u64, errors: u64, total: f64, longest: f64 }
+
+priv fn tool_sums(tracks: Vec<Track>) -> Vec<std.json.Value> {
+    let sums: Vec<ToolSum> = []
+    for t in tracks {
+        for s in t.spans {
+            if s.kind != "tool" { continue }
+            let i: u64 = 0
+            while i < sums.len() && sums[i].tool != s.label { i += 1 }
+            if i == sums.len() { sums.push(ToolSum { tool: s.label.clone(), calls: 0, errors: 0, total: 0.0, longest: 0.0 }) }
+            sums[i].calls += 1
+            if s.is_error { sums[i].errors += 1 }
+            sums[i].total += s.end - s.start
+            if s.end - s.start > sums[i].longest { sums[i].longest = s.end - s.start }
+        }
+    }
+    sums.sort_by({ a, b => order_of(b.total, a.total) })
+    sums.map({ x =>
+        let o = omp.core.Obj.new()
+        o.text("tool", x.tool)
+        o.uint("calls", x.calls)
+        o.uint("errors", x.errors)
+        o.put("totalMs", js_number(x.total))
+        o.put("maxMs", js_number(x.longest))
+        omp.core.Obj.done(move o)
+    })
+}
+
+/// The whole trace as the viewer reads it. `parts[0]` is the main session; `changed` its file time and `etag` a mark of
+/// the state, both nothing for an export.
+pub fn trace_of(parts: Vec<Part>, changed: Option<f64>, etag: str) -> std.json.Value {
+    let tracks: Vec<Track> = []
+    let main = grow(parts[0], parts, mut tracks)
+    tracks[0].label = "Main"
+    let (began, ended): (Option<f64>, Option<f64>) = (.None, .None)
+    let (tokens, cost) = (0.0f64, 0.0f64)
+    let (requests, calls) = (0u64, 0u64)
+    for t in tracks {
+        requests += t.requests
+        calls += t.calls
+        for s in t.spans {
+            if s.start < (began ?? s.start + 1.0) { began = .Some(s.start) }
+            if s.end > (ended ?? s.end - 1.0) { ended = .Some(s.end) }
+            if s.kind == "model" {
+                tokens += s.tokens
+                cost += s.cost ?? 0.0
+            }
+        }
+    }
+    let at = changed ?? (match extent(track_of(parts[0])) { .Some(x) => x.1, .None => main.began ?? 0.0 })
+    let start = began ?? main.began ?? at
+    let end = ended ?? start
+    let (in_model, in_tools, turns) = (0.0f64, 0.0f64, 0u64)
+    for s in main.spans {
+        match s.kind { "model" => { in_model += s.end - s.start }, "tool" => { in_tools += s.end - s.start }, "turn" => { turns += 1 }, _ => () }
+    }
+    let sum = omp.core.Obj.new()
+    sum.put("wallMs", js_number(end - start))
+    sum.put("modelMs", js_number(in_model))
+    sum.put("toolMs", js_number(in_tools))
+    let idle = end - start - covered(tracks)
+    sum.put("idleMs", js_number(if idle > 0.0 { idle } else { 0.0 }))
+    sum.uint("turns", turns)
+    sum.uint("requests", requests)
+    sum.uint("toolCalls", calls)
+    sum.uint("subagents", tracks.len() - 1)
+    sum.put("totalTokens", js_number(tokens))
+    sum.put("costTotal", js_number(cost))
+    // The catalog does not yet tell which free prices are unknown ones.
+    sum.uint("unpricedRequests", 0)
+    sum.list("toolStats", tool_sums(tracks))
+    let o = omp.core.Obj.new()
+    o.text("file", main.file)
+    match main.title { .Some(t) => o.text("title", t), .None => o.null("title") }
+    match main.cwd { .Some(t) => o.text("cwd", t), .None => o.null("cwd") }
+    o.put("startedAt", js_number(start))
+    o.put("endedAt", js_number(end))
+    o.put("mtimeMs", js_number(at))
+    o.text("etag", etag)
+    o.list("tracks", tracks.map({ t => t.json() }))
+    o.put("summary", omp.core.Obj.done(move sum))
+    omp.core.Obj.done(move o)
+}

@@ -1,0 +1,121 @@
+/// Logins with a pasted API key, and the calls that try a key out before it is stored.
+namespace omp.auth
+
+priv const KEY_WAIT_MS: u64 = 15_000
+
+/// Upstream's `ping`: the smallest request that a key pays for.
+priv fn ping(model: str, limit_field: str, limit: u64) -> omp.core.Obj {
+    let said = omp.core.Obj.new()
+    said.text("role", "user")
+    said.text("content", "ping")
+    let o = omp.core.Obj.new()
+    o.text("model", model)
+    o.list("messages", [omp.core.Obj.done(move said)])
+    o.uint(limit_field, limit)
+    move o
+}
+
+priv fn key_refused(label: str, a: Answer) -> AuthError {
+    let text = a.text.trim()
+    let code = refusal_code(a.body)
+    if code.is_empty() { code = scalar(dig(a.body, "detail.error_type")) }
+    if dig(a.body, "error.code") is .Str(own) { code = own.clone() }
+    AuthError { message: "$label API key validation failed (${a.status})${if text.is_empty() { "" } else { ": $text" }}", status: a.status, code }
+}
+
+/// Whether `GET url` accepts the key and, with `model`, lists it: a key of another plan does not.
+priv fn try_models(label: str, key: str, url: str, model: str = "", extra: Vec<(str, str)> = []) needs { http.Client } fails { AuthError } {
+    let headers = extra.clone()
+    headers.push(bearer(key))
+    let a = call(.Get, url, headers, .None, KEY_WAIT_MS)?
+    if !is_good(a) { fail key_refused(label, a) }
+    if model.is_empty() || omp.core.items_at(a.body, "data").any({ row => omp.core.text_at(row, "id") == .Some(model.clone()) }) { return }
+    fail AuthError { message: "$label API key validation failed: models endpoint does not list required model \"$model\"; the key is not entitled to this login", status: 403 }
+}
+
+priv fn try_chat(label: str, key: str, base: str, model: str, limit_field: str = "max_tokens", limit: u64 = 1, forgives_model: bool = false) needs { http.Client } fails { AuthError } {
+    let ask = ping(model, limit_field, limit)
+    ask.uint("temperature", 0)
+    let a = call(.Post, "$base/chat/completions", [bearer(key)], .Json { value: omp.core.Obj.done(move ask) }, KEY_WAIT_MS)?
+    if is_good(a) { return }
+    let refusal = key_refused(label, a)
+    // The key is good, only its owner may not use this model.
+    if forgives_model && a.status == 401 && refusal.code == "invalid_model" { return }
+    fail refusal
+}
+
+priv fn try_messages(label: str, key: str, base: str, model: str) needs { http.Client } fails { AuthError } {
+    let root = no_slash(base.trim())
+    if root.ends_with("/v1") { root = root[0..root.len() - 3].clone() }
+    let headers: Vec<(str, str)> = [("anthropic-version", "2023-06-01"), ("x-api-key", key.clone())]
+    let a = call(.Post, "$root/v1/messages", headers, .Json { value: omp.core.Obj.done(ping(model, "max_tokens", 1)) }, KEY_WAIT_MS)?
+    if !is_good(a) { fail key_refused(label, a) }
+}
+
+/// The list of models is public there, so the key answers one question.
+priv fn try_decision(label: str, key: str, url: str, model: str) needs { http.Client } fails { AuthError } {
+    let ask = omp.core.Obj.new()
+    ask.text("model", model)
+    ask.text("state", "API key validation.")
+    ask.put("questions", std.json.Value.parse("{\"valid\":{\"instructions\":\"Is this a connectivity test?\"}}") ?? .Null)
+    let a = call(.Post, url, [bearer(key)], .Json { value: omp.core.Obj.done(move ask) }, KEY_WAIT_MS)?
+    if !is_good(a) { fail key_refused(label, a) }
+}
+
+priv fn try_key(rule: std.json.Value, name: str, key: str) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let label = omp.core.text_or(rule, "label", name)
+    let model = omp.core.text_or(rule, "model", "")
+    let base = omp.core.text_or(rule, "baseUrl", "")
+    let url = omp.core.text_or(rule, "url", "")
+    match omp.core.text_or(rule, "kind", "") {
+        "chat-completions" => try_chat(label, key, base, model, omp.core.text_or(rule, "maxTokensField", "max_tokens"), omp.core.uint_at(rule, "maxTokens") ?? 1, omp.core.flag_at(rule, "tolerateModelDenied") ?? false)?,
+        "anthropic-messages" => try_messages(label, key, base, model)?,
+        "models-endpoint" => {
+            let own = no_slash((env(omp.core.text_or(rule, "baseUrlEnv", "")) ?? "").trim())
+            if !own.is_empty() {
+                let tail = omp.core.text_or(rule, "baseUrlAppend", "")
+                if !own.ends_with(tail) { own.push(tail) }
+                url = "$own${omp.core.text_or(rule, "baseUrlPath", "/models")}"
+            }
+            try_models(label, key, url, model, headers_hook(omp.core.text_or(rule, "headersHook", ""))?)?
+        },
+        "systemone" => try_decision(label, key, url, model)?,
+        other => fail AuthError.of("auth rules reference unknown validation \"$other\""),
+    }
+}
+
+/// `Bearer` at the start of a pasted key, in any case and as a word of its own.
+priv fn without_bearer(key: str) -> str {
+    if key.len() < 6 || std.text.ascii_lower_str(key[0..6].clone()) != "bearer" { return key.clone() }
+    let rest = key[6..key.len()].clone()
+    if rest.is_empty() || !is_word(std.bytes.of_str(rest)[0]) { rest.trim() } else { key.clone() }
+}
+
+priv fn is_word(b: u8) -> bool { b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+/// The key the person pasted, tried out where the rule says how. Empty when the provider also works without one.
+priv fn key_login(p: Policy, rule: std.json.Value) -> str needs { SignIn, http.Client, std.sys.Env, std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let page = omp.core.text_or(rule, "authUrl", "")
+    let instructions = omp.core.text_or(rule, "instructions", "")
+    if !page.is_empty() && !instructions.is_empty() { SignIn.show(page, .None, instructions) }
+    let fallback = omp.core.text_at(rule, "emptyFallback")
+    let key = asked(omp.core.text_or(rule, "prompt", ""), omp.core.text_or(rule, "placeholder", ""), fallback is .Some(_))?
+    if omp.core.text_at(rule, "normalize") == .Some("strip-bearer") && !key.is_empty() {
+        key = without_bearer(key)
+        if key.is_empty() { fail AuthError.of("${p.name} API key is empty after stripping Bearer prefix") }
+    }
+    if key.is_empty() { return fallback ?? fail AuthError.of("API key is required") }
+    let .Some(check) = omp.core.at(rule, "validate") else { return key }
+    let is_optional = omp.core.flag_at(check, "optional") ?? false
+    SignIn.progress(if is_optional { "Validating API key (optional)..." } else { "Validating API key..." })
+    match try try_key(check, p.name, key) {
+        .Ok(_) => {},
+        .Err(e) => {
+            // Only the provider's word that the key is wrong counts then.
+            let is_refused = e.status == 401 || (e.status == 403 && !(omp.core.flag_at(check, "trustForbidden") ?? false))
+            if !is_optional || is_refused { fail e }
+            SignIn.progress("Skipping ${p.name} validation endpoint; continuing with provided API key.")
+        },
+    }
+    key
+}
