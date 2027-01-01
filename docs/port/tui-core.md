@@ -143,9 +143,9 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Notifications
 
-- [ ] TUI-090 (P1) A notification is the bell, OSC 9 (`title: body`) or OSC 99 by terminal; `PI_NOTIFICATIONS=off|0|false` suppresses all. packages/tui/src/driver/notify.ts:36
+- [x] TUI-090 (P1) A notification is the bell, OSC 9 (`title: body`) or OSC 99 by terminal; `PI_NOTIFICATIONS=off|0|false` suppresses all. packages/tui/src/driver/notify.ts:36
 - [ ] TUI-091 (P2) On Linux with a session bus and only a bell, a desktop notification is sent too with `notify-send` (else `gdbus`), app `omp`, 5000 ms, urgency low/normal/critical; `PI_NO_DESKTOP_NOTIFY=1` disables. packages/tui/src/driver/desktop-notify.ts:46
-- [ ] TUI-092 (P2) Inside Herdr or cmux their own notify command is run; inside tmux the sequence is passthrough-wrapped plus BEL; Zellij gets sequence plus BEL. packages/tui/src/driver/mux/notify.ts:40
+- [x] TUI-092 (P2) Inside Herdr or cmux their own notify command is run; inside tmux the sequence is passthrough-wrapped plus BEL; Zellij gets sequence plus BEL. packages/tui/src/driver/mux/notify.ts:40
 - [ ] TUI-093 (P3) Rich OSC 99 (when the terminal answered `title` support) sends id, app name, actions, urgency, type, icon, sound, expiry, with title and body in 2048-byte chunks, unsafe text base64 (`e=1`). packages/tui/src/driver/notify.ts:155
 
 ### Driver lifecycle, disconnect, backpressure
@@ -188,13 +188,13 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Terminal images
 
-- [ ] TUI-120 (P1) Images are sized to fit `maxColumns`/`maxRows` keeping aspect with the cell pixel size (default 9×18); without bounds they take natural size. packages/tui/src/driver/images/fit.ts:53
-- [ ] TUI-121 (P1) Without an image protocol (or for non-placeholder images inside table cells) the fallback label, truncated to the width, is shown. packages/tui/src/driver/images/store.ts:236
-- [ ] TUI-122 (P2) Kitty: PNG transmitted `a=t,f=100,q=2` in 4096-byte base64 chunks, placed per row with source rectangles (`a=p,C=1`), deleted with `a=d,d=I`; non-PNG images are converted to PNG first; a failed conversion shows the label. packages/tui/src/driver/images/kitty.ts:24
-- [ ] TUI-123 (P2) Kitty placeholders (U+10EEEE with row/column diacritics, id in the foreground color) are used where supported, e.g. under tmux. packages/tui/src/driver/images/kitty.ts:119
-- [ ] TUI-124 (P2) iTerm2: `OSC 1337;File=inline=1;width=C;height=R:<base64>`, anchored on the last reserved row. packages/tui/src/driver/images/iterm.ts:12
-- [ ] TUI-125 (P2) Sixel: encoded to the pixel size with the terminal background (else black/white), "pending" rows reserve space until done, encode failure shows the label; sixel/iTerm images are never taller than the screen. packages/tui/src/driver/images/sixel.ts:20
-- [ ] TUI-126 (P2) At most `tui.maxInlineImages` (default 8) newest images stay live; older ones are deleted from the terminal and replaced by their label (not on iTerm2). packages/tui/src/driver/images/store.ts:309
+- [x] TUI-120 (P1) Images are sized to fit `maxColumns`/`maxRows` keeping aspect with the cell pixel size (default 9×18); without bounds they take natural size. packages/tui/src/driver/images/fit.ts:53
+- [x] TUI-121 (P1) Without an image protocol (or for non-placeholder images inside table cells) the fallback label, truncated to the width, is shown. packages/tui/src/driver/images/store.ts:236
+- [x] TUI-122 (P2) Kitty: PNG transmitted `a=t,f=100,q=2` in 4096-byte base64 chunks, placed per row with source rectangles (`a=p,C=1`), deleted with `a=d,d=I`; non-PNG images are converted to PNG first; a failed conversion shows the label. packages/tui/src/driver/images/kitty.ts:24
+- [x] TUI-123 (P2) Kitty placeholders (U+10EEEE with row/column diacritics, id in the foreground color) are used where supported, e.g. under tmux. packages/tui/src/driver/images/kitty.ts:119
+- [x] TUI-124 (P2) iTerm2: `OSC 1337;File=inline=1;width=C;height=R:<base64>`, anchored on the last reserved row. packages/tui/src/driver/images/iterm.ts:12
+- [x] TUI-125 (P2) Sixel: encoded to the pixel size with the terminal background (else black/white), "pending" rows reserve space until done, encode failure shows the label; sixel/iTerm images are never taller than the screen. packages/tui/src/driver/images/sixel.ts:20
+- [x] TUI-126 (P2) At most `tui.maxInlineImages` (default 8) newest images stay live; older ones are deleted from the terminal and replaced by their label (not on iTerm2). packages/tui/src/driver/images/store.ts:309
 - [ ] TUI-127 (P2) An image whose top has scrolled off the viewport is replaced by blank rows rather than drawn partially (sixel is cut in 6-pixel bands). packages/tui/src/driver/images/anchor.ts:65
 - [ ] TUI-128 (P2) tmux passthrough wraps image and notification sequences (`ESC P tmux; … ESC \` with doubled ESC); screen uses its own DCS wrap; kitty under tmux needs `allow-passthrough`. packages/tui/src/driver/mux/tmux.ts:98
 - [ ] TUI-129 (P3) On a local kitty-capable terminal images are sent as a file path (`t=f`) after a probe succeeds; files over 400 MiB or changed are sent inline. packages/tui/src/driver/images/store.ts:572
@@ -280,27 +280,27 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Composer: editing, completion popup, history
 
-- [ ] TUI-188 (P1) Enter submits; a raw LF Enter, shift+enter, ctrl+j, alt+enter insert a newline; with shift+enter bound to submit, a trailing `\` then Enter submits. packages/coding-agent/src/ui/composer/composer.tsx:2595
-- [ ] TUI-189 (P1) Submit expands chips to their text, waits for loading attachments, clears the draft and hands text plus images and audio to the app; an empty draft is sent only if the app accepts it. packages/coding-agent/src/ui/composer/composer.tsx:2864
-- [ ] TUI-190 (P1) Up in an empty draft recalls previous prompts (up to 100); while browsing, up moves only from the first row and down only from the last; history entries restore chips and attachments. packages/coding-agent/src/ui/composer/composer.tsx:2056
-- [ ] TUI-191 (P1) With the completion list open: up/down wrap, page keys jump by the visible maximum, Enter accepts and (for a slash command) runs it, Tab or Right at line end completes, Escape closes. packages/coding-agent/src/ui/composer/composer.tsx:2660
-- [ ] TUI-192 (P1) The list opens as you type from the autocomplete provider; stale requests are dropped, the highlighted item is kept across refreshes, a paste closes it. packages/coding-agent/src/ui/composer/composer.tsx:2086
-- [ ] TUI-193 (P1) The composer keeps its own kill ring (60) that carries chips; yank, yank-pop, word and line kills behave as in the field, and a selection is what gets killed. packages/coding-agent/src/ui/composer/composer.tsx:2764
-- [ ] TUI-194 (P1) The exit chord also bound to delete-forward deletes forward while the draft has text. packages/coding-agent/src/ui/composer/composer.tsx:2851
-- [ ] TUI-195 (P1) While dictating, submit is swallowed. packages/coding-agent/src/ui/composer/composer.tsx:2613
-- [ ] TUI-196 (P2) Tab with no list accepts a predicted prompt, else lists predictions, else completes the ghost word with a space, else forces completion; Right accepts without the space. packages/coding-agent/src/ui/composer/composer.tsx:2812
+- [x] TUI-188 (P1) Enter submits; a raw LF Enter, shift+enter, ctrl+j, alt+enter insert a newline; with shift+enter bound to submit, a trailing `\` then Enter submits. packages/coding-agent/src/ui/composer/composer.tsx:2595
+- [x] TUI-189 (P1) Submit expands chips to their text, waits for loading attachments, clears the draft and hands text plus images and audio to the app; an empty draft is sent only if the app accepts it. packages/coding-agent/src/ui/composer/composer.tsx:2864
+- [x] TUI-190 (P1) Up in an empty draft recalls previous prompts (up to 100); while browsing, up moves only from the first row and down only from the last; history entries restore chips and attachments. packages/coding-agent/src/ui/composer/composer.tsx:2056
+- [x] TUI-191 (P1) With the completion list open: up/down wrap, page keys jump by the visible maximum, Enter accepts and (for a slash command) runs it, Tab or Right at line end completes, Escape closes. packages/coding-agent/src/ui/composer/composer.tsx:2660
+- [x] TUI-192 (P1) The list opens as you type from the autocomplete provider; stale requests are dropped, the highlighted item is kept across refreshes, a paste closes it. packages/coding-agent/src/ui/composer/composer.tsx:2086
+- [x] TUI-193 (P1) The composer keeps its own kill ring (60) that carries chips; yank, yank-pop, word and line kills behave as in the field, and a selection is what gets killed. packages/coding-agent/src/ui/composer/composer.tsx:2764
+- [x] TUI-194 (P1) The exit chord also bound to delete-forward deletes forward while the draft has text. packages/coding-agent/src/ui/composer/composer.tsx:2851
+- [x] TUI-195 (P1) While dictating, submit is swallowed. packages/coding-agent/src/ui/composer/composer.tsx:2613
+- [x] TUI-196 (P2) Tab with no list accepts a predicted prompt, else lists predictions, else completes the ghost word with a space, else forces completion; Right accepts without the space. packages/coding-agent/src/ui/composer/composer.tsx:2812
 - [ ] TUI-197 (P2) With an `@` mention open and nothing picked, Tab/Shift+Tab cycle its scopes; on a model row Shift+Left/Right changes the thinking effort. packages/coding-agent/src/ui/composer/composer.tsx:2760
 - [ ] TUI-198 (P2) Undo and redo step through draft snapshots including chips and attachments. packages/coding-agent/src/ui/composer/composer.tsx:763
-- [ ] TUI-199 (P2) ctrl+] / ctrl+alt+] jump to the next or previous occurrence of the next typed character; a control key cancels. packages/coding-agent/src/ui/composer/composer.tsx:2572
+- [x] TUI-199 (P2) ctrl+] / ctrl+alt+] jump to the next or previous occurrence of the next typed character; a control key cancels. packages/coding-agent/src/ui/composer/composer.tsx:2572
 - [ ] TUI-200 (P2) Backspace or backward kill at offset 0 cancels a pending compaction marker. packages/coding-agent/src/ui/composer/composer.tsx:2835
 
 ### Composer: modes, chips, ghosts
 
-- [ ] TUI-201 (P1) A draft starting `!`/`!!` is bash mode, `$`/`$$` Python, `?` a /btw question: sigil and border take the mode colour (dimmed for the excluded doubles) and a title says `Runs in your shell` / `Runs in Python` / `Asks a /btw side question` (`· not sent to the model`). packages/coding-agent/src/ui/composer/composer.tsx:420
-- [ ] TUI-202 (P1) A paste over 10 lines or 1000 characters collapses into a text chip `📄 #N` showing `+N lines` or `N chars`; it expands to the full text on submit. packages/coding-agent/src/ui/composer/attachments.ts:35
-- [ ] TUI-203 (P1) Chips (paste, image, video, audio, file, skill, mention, secret) are atomic: the caret never rests inside, one delete removes the whole, copy/cut/yank keep them, numbering is compacted after removal. packages/coding-agent/src/ui/composer/atom-doc.ts:100
-- [ ] TUI-204 (P1) Above the composer one card per attachment is shown (hidden when none): title token, preview lines or picture with pixel size, `Loading…` with progress; a failed load removes the chip; a submit waits for loads. packages/coding-agent/src/ui/composer/chips.tsx:30
-- [ ] TUI-205 (P1) The dim ghost at the line end is, in order: selected completion hint, shown prediction, ` Tab N more`, the command's argument hint, the word completion. packages/coding-agent/src/ui/composer/composer.tsx:1665
+- [x] TUI-201 (P1) A draft starting `!`/`!!` is bash mode, `$`/`$$` Python, `?` a /btw question: sigil and border take the mode colour (dimmed for the excluded doubles) and a title says `Runs in your shell` / `Runs in Python` / `Asks a /btw side question` (`· not sent to the model`). packages/coding-agent/src/ui/composer/composer.tsx:420
+- [x] TUI-202 (P1) A paste over 10 lines or 1000 characters collapses into a text chip `📄 #N` showing `+N lines` or `N chars`; it expands to the full text on submit. packages/coding-agent/src/ui/composer/attachments.ts:35
+- [x] TUI-203 (P1) Chips (paste, image, video, audio, file, skill, mention, secret) are atomic: the caret never rests inside, one delete removes the whole, copy/cut/yank keep them, numbering is compacted after removal. packages/coding-agent/src/ui/composer/atom-doc.ts:100
+- [x] TUI-204 (P1) Above the composer one card per attachment is shown (hidden when none): title token, preview lines or picture with pixel size, `Loading…` with progress; a failed load removes the chip; a submit waits for loads. packages/coding-agent/src/ui/composer/chips.tsx:30
+- [x] TUI-205 (P1) The dim ghost at the line end is, in order: selected completion hint, shown prediction, ` Tab N more`, the command's argument hint, the word completion. packages/coding-agent/src/ui/composer/composer.tsx:1665
 - [ ] TUI-206 (P2) Images restored from history are re-linked so their chips open the file again. packages/coding-agent/src/ui/composer/composer.tsx:1889
 - [ ] TUI-207 (P2) Magic keywords in prose (not in code) glow with a moving 14-stop HSL gradient, 1800 ms per sweep, still under reduced motion; `magicKeywords.enabled` and per-word settings gate them. packages/coding-agent/src/ui/composer/magic-keywords.ts:40
 - [ ] TUI-208 (P2) `->` / `=>` queue shorthand opens the body on the next line under a dim `Queueing ➤` header with list markers accented. packages/coding-agent/src/ui/composer/queue-shorthand.ts:10
@@ -338,8 +338,8 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 ### Symbols, spinners, key labels
 
 - [ ] TUI-233 (P1) `symbolPreset` `unicode` (default) | `nerd` | `ascii` picks ~330 glyphs (symbols.json); theme JSON may set `symbols.preset`, `overrides` (unknown keys logged and ignored) and `spinnerFrames` (array or `{status,activity}`); setting beats theme. packages/tui/src/theme/symbols.ts:88
-- [ ] TUI-234 (P1) Loading spinner is `⣾⣽⣻⢿⡿⣟⣯⣷` (ascii `[|] [/] [-] [\]`, nerd circle frames) at about 80 ms; activity spinner `⠙⠸⢰⣠⣄⡆⠇⠋` at about 33 ms. packages/tui/src/theme/data/symbols.json:1
-- [ ] TUI-235 (P1) Box chrome uses rounded corners `╭╮╰╯` with sharp tees/cross; markdown tables use sharp corners; overrides of `boxRound.*` restyle borders. packages/tui/src/theme/symbols.ts:70
+- [x] TUI-234 (P1) Loading spinner is `⣾⣽⣻⢿⡿⣟⣯⣷` (ascii `[|] [/] [-] [\]`, nerd circle frames) at about 80 ms; activity spinner `⠙⠸⢰⣠⣄⡆⠇⠋` at about 33 ms. packages/tui/src/theme/data/symbols.json:1
+- [x] TUI-235 (P1) Box chrome uses rounded corners `╭╮╰╯` with sharp tees/cross; markdown tables use sharp corners; overrides of `boxRound.*` restyle borders. packages/tui/src/theme/symbols.ts:70
 - [x] TUI-236 (P1) Key labels: modifiers in order ctrl, alt, shift, super, using preset glyphs (mac variants on darwin) joined with `+` after letter labels; named keys (esc, enter, space, tab, arrows…) use glyphs, Home/End/PgUp/PgDn/Ins words; bare single letters stay as written, else uppercased; several keys join with `/`. packages/tui/src/theme/keys.ts:95
 - [ ] TUI-237 (P2) Emoji-like glyphs get text presentation: fallback glyph when the terminal draws bare forms wrong, VS16 for wide icon groups; `status.done` equals `status.success` unless overridden. packages/tui/src/theme/symbols.ts:40
 - [ ] TUI-238 (P2) A double-press hint repeats the label (`label label`, or joined by the key joiner for glyphs). packages/tui/src/theme/keys.ts:152
@@ -433,32 +433,32 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Widgets: menus, pickers, settings, buttons
 
-- [ ] TUI-302 (P1) Widget keys default: up, down, pageUp, pageDown, enter (confirm), escape (cancel); overrides come from the `tui.select.*`/`tui.editor.*` keybindings. packages/tui/src/term/keymap.ts:1
-- [ ] TUI-303 (P1) Picker: rounded sheet with title, `> query` search row, `❯` pointer, label column 32 wide with muted detail, max 10 rows with scrollbar, preview, notes and key-hint row; up/down wrap, page by rows, home/end, Enter activates, action keys run; empty `No items` (`Loading…` while loading). packages/tui/src/term/painters/picker.ts:1
+- [x] TUI-302 (P1) Widget keys default: up, down, pageUp, pageDown, enter (confirm), escape (cancel); overrides come from the `tui.select.*`/`tui.editor.*` keybindings. packages/tui/src/term/keymap.ts:1
+- [x] TUI-303 (P1) Picker: rounded sheet with title, `> query` search row, `❯` pointer, label column 32 wide with muted detail, max 10 rows with scrollbar, preview, notes and key-hint row; up/down wrap, page by rows, home/end, Enter activates, action keys run; empty `No items` (`Loading…` while loading). packages/tui/src/term/painters/picker.ts:1
 - [ ] TUI-304 (P1) Settings window: fullscreen frame with page tabs (shrink to icons), sections, sidebar when wide, value column, hint block, footer; ↑/↓ rows, PgUp/PgDn sections, Enter/Space toggle/cycle/open, ←/→ pages, Esc closes editor then window; `No settings available`/`No matching settings`. packages/tui/src/term/painters/prefs.ts:1
-- [ ] TUI-305 (P2) Picker mouse: press selects (again activates), wheel moves selection, motion hovers. packages/tui/src/term/widgets/picker.ts:1
+- [x] TUI-305 (P2) Picker mouse: press selects (again activates), wheel moves selection, motion hovers. packages/tui/src/term/widgets/picker.ts:1
 - [ ] TUI-306 (P2) Menu: Enter/Space/↓ open, ↑/↓ move over choosable rows, Enter/Space choose (toggling check/radio), Esc closes; rows with headers, separators, shortcuts, muted detail, disabled dim. packages/tui/src/term/widgets/menu.ts:1
 - [ ] TUI-307 (P2) Settings option menus show 10 rows (multi-select 12; Space/Enter toggle, ←/→ and 1–9 reorder ordered lists), `No matches` while filtering. packages/tui/src/term/widgets/prefs.ts:1
-- [ ] TUI-308 (P2) Tabs step with ←/→/Tab/Shift+Tab (wrap, skip muted); button groups move focus likewise and run with Enter/Space. packages/tui/src/term/widgets/tabs.ts:1
-- [ ] TUI-309 (P2) Lists mark the selected item with a pointer, show `… N more` past `max`; single-line inputs scroll horizontally around the caret and turn pasted newlines into spaces. packages/tui/src/term/painters/list.ts:1
+- [x] TUI-308 (P2) Tabs step with ←/→/Tab/Shift+Tab (wrap, skip muted); button groups move focus likewise and run with Enter/Space. packages/tui/src/term/widgets/tabs.ts:1
+- [x] TUI-309 (P2) Lists mark the selected item with a pointer, show `… N more` past `max`; single-line inputs scroll horizontally around the caret and turn pasted newlines into spaces. packages/tui/src/term/painters/list.ts:1
 - [ ] TUI-310 (P2) Toasts are one-row notices with `[ Undo ]`-style action; their lifetime belongs to the program. packages/tui/src/term/painters/toast.ts:1
-- [ ] TUI-311 (P2) Durations read `850ms`, `4.2s`, `1m 5s`, `2h 3m` or clock `0:04`, `2:03:00`; rates one decimal (none from 100). packages/tui/src/term/painters/elapsed.ts:1
+- [x] TUI-311 (P2) Durations read `850ms`, `4.2s`, `1m 5s`, `2h 3m` or clock `0:04`, `2:03:00`; rates one decimal (none from 100). packages/tui/src/term/painters/elapsed.ts:1
 - [ ] TUI-312 (P3) Native Tern surfaces (TSP protocol): a terminal answering `hello` renders the same node tree natively; others use this renderer; an optimistic start that is not confirmed falls back. packages/tui/src/host.ts:1
 - [ ] TUI-313 (P3) A loop watchdog logs `ui.loop-blocked` on event-loop stalls so typed bursts are not mistaken for pastes. packages/tui/src/host.ts:1
 
 ### Data painters used by tool cards
 
 - [ ] TUI-314 (P1) `card` is a rounded box with head in the top edge and border in the status colour; collapsed with a preview keeps N rows then `… N more lines`; the generic `tool` has a head line (status, title, target, meta, badges, exit code) over its body. packages/tui/src/term/painters/card.ts:22
-- [ ] TUI-315 (P1) `section`s show `▸`/`▾` and run time, children indented two cells; a collapsed one shows its head only. packages/tui/src/term/painters/section.ts:1
-- [ ] TUI-316 (P1) `code`: highlighted source with optional line numbers (dim `…` where numbers jump, marked lines `*`), wrap under the gutter or cut. packages/tui/src/term/painters/code.ts:1
-- [ ] TUI-317 (P1) `diff`: gutter rows `-12│old` `+13│new`, context muted and highlighted, `…` between hunks, wrapping under the gutter; accepts unified or compact text. packages/tui/src/term/painters/diff.ts:1
-- [ ] TUI-318 (P1) `editor`/`input` paint: word wrap with grapheme fallback, block/underline/bar caret, inverse selection, dim ghost text, right-aligned placeholder, windowed by maxLines. packages/tui/src/term/painters/editor.ts:1
-- [ ] TUI-319 (P1) `image` draws through kitty/iTerm2/SIXEL at natural size, only shrinking; otherwise the muted `alt` text in the same rows. packages/tui/src/term/painters/image.ts:1
-- [ ] TUI-320 (P2) `table`: header, rule, rows; lowest-priority columns hide first, then widest shrink (gap 2, min 3). packages/tui/src/term/painters/table.ts:13
-- [ ] TUI-321 (P2) `tree` uses `├─ └─ │` with `▾`/`▸` fold marks; `checklist` draws phased todos (`I. Name 1/3`, `☑` struck done, `☐` accent/error/warning/dim) in full, hud (`☑ 4/13`) and reminder forms. packages/tui/src/term/painters/checklist.ts:1
+- [x] TUI-315 (P1) `section`s show `▸`/`▾` and run time, children indented two cells; a collapsed one shows its head only. packages/tui/src/term/painters/section.ts:1
+- [x] TUI-316 (P1) `code`: highlighted source with optional line numbers (dim `…` where numbers jump, marked lines `*`), wrap under the gutter or cut. packages/tui/src/term/painters/code.ts:1
+- [x] TUI-317 (P1) `diff`: gutter rows `-12│old` `+13│new`, context muted and highlighted, `…` between hunks, wrapping under the gutter; accepts unified or compact text. packages/tui/src/term/painters/diff.ts:1
+- [x] TUI-318 (P1) `editor`/`input` paint: word wrap with grapheme fallback, block/underline/bar caret, inverse selection, dim ghost text, right-aligned placeholder, windowed by maxLines. packages/tui/src/term/painters/editor.ts:1
+- [x] TUI-319 (P1) `image` draws through kitty/iTerm2/SIXEL at natural size, only shrinking; otherwise the muted `alt` text in the same rows. packages/tui/src/term/painters/image.ts:1
+- [x] TUI-320 (P2) `table`: header, rule, rows; lowest-priority columns hide first, then widest shrink (gap 2, min 3). packages/tui/src/term/painters/table.ts:13
+- [x] TUI-321 (P2) `tree` uses `├─ └─ │` with `▾`/`▸` fold marks; `checklist` draws phased todos (`I. Name 1/3`, `☑` struck done, `☐` accent/error/warning/dim) in full, hud (`☑ 4/13`) and reminder forms. packages/tui/src/term/painters/checklist.ts:1
 - [ ] TUI-322 (P2) `kv` grid (key column at most 40%) or inline ` · `; `json` tree with inline containers up to 60 chars, previews to 100, `{…}` nesting, coloured by type, 10-item list windows. packages/tui/src/term/painters/json.ts:31
-- [ ] TUI-323 (P2) `progress` bar `████░░░░ 42% label` (track ≤24, indeterminate slider), `meter` bar/ring `○◔◑◕●`/`▰▱` with threshold colours. packages/tui/src/term/painters/progress.ts:12
-- [ ] TUI-324 (P2) `chart`: sparklines `▁…█` (bucket means), bar charts 3/5/8 rows with mark lines, heatmaps `░▒▓█`, scatter shows only summary. packages/tui/src/term/painters/chart.ts:1
+- [x] TUI-323 (P2) `progress` bar `████░░░░ 42% label` (track ≤24, indeterminate slider), `meter` bar/ring `○◔◑◕●`/`▰▱` with threshold colours. packages/tui/src/term/painters/progress.ts:12
+- [x] TUI-324 (P2) `chart`: sparklines `▁…█` (bucket means), bar charts 3/5/8 rows with mark lines, heatmaps `░▒▓█`, scatter shows only summary. packages/tui/src/term/painters/chart.ts:1
 - [ ] TUI-325 (P2) `agent` rows: status spinner, name, `⟦type⟧`, badges, task, current tool or `3 req · 9.0s`, retry warning, indented children. packages/tui/src/term/painters/agent.ts:1
 - [ ] TUI-326 (P2) `button` draws `[label]` by variant (primary, danger, quiet, pressed, disabled); `badge`, `icon`, `kbd`, `web` (`▣ title`) and `doc` (Markdown with listed comments) are single-purpose. packages/tui/src/term/painters/button.ts:1
 

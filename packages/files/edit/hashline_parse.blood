@@ -1,0 +1,519 @@
+/// Turns the rows of a hashline section into edits of numbered lines. Common slips of models are repaired with a warning.
+namespace omp.files.edit
+
+/// What an op on a syntax block does.
+@derive(Copy, Eq, Show)
+pub enum BlockVerb { Replace, InsertAfter, Cut, PasteAfter }
+
+/// One step of an edit. A replacement is an insert for each new line and a delete for each old one.
+@derive(Eq, Show)
+pub enum Act {
+    /// `replaces` tells the body of a replacement from a plain insertion.
+    Insert { at: Cursor, text: str, replaces: bool }
+    Delete { line: u64 }
+    /// Copies lines to a register. Their deletes follow.
+    Cut { lines: LineRange, register: Option<str> }
+    /// `at` is a gap, or the lines the register replaces.
+    Paste { at: Locator, register: Option<str> }
+    Block { line: u64, verb: BlockVerb, body: Vec<str>, register: Option<str> }
+}
+
+@derive(Eq, Show)
+pub struct LineEdit {
+    /// The row of the payload that asked for it.
+    pub row: u64
+    pub act: Act
+}
+
+/// What a section does to the file as a whole.
+@derive(Eq, Show)
+pub enum WholeFile { Remove, MoveTo(str) }
+
+pub struct ParsedPatch { pub edits: Vec<LineEdit> = [], pub whole: Option<WholeFile> = .None, pub warnings: Vec<str> = [] }
+
+/// The longest range one op may name.
+priv const MAX_RANGE_LINES: u64 = 100000
+
+priv const REPEATED_RANGE: str = "Multiple hunks targeted the same exact range; kept only the last. Issue one `PUT` or `CUT` hunk per range."
+priv const BARE_BODY: str = "Auto-prefixed bare body row(s) with `+`. Body rows must be `+TEXT` literal lines."
+priv const COPIED_ROWS: str = "Recovered top-level `N:TEXT` snapshot row(s) as single-line `PUT N.=N:` replacements. Use explicit `PUT` headers for reliable edits."
+priv const BARE_RANGE: str = "Recovered a bare `N.=M:` header as `PUT N.=M:`. Prefix replacement ranges with `PUT`."
+priv const READ_ROWS_IGNORED: str = "Ignored copied read-output elision row(s). Re-read elided ranges before editing them."
+priv const EMPTY_PUT: str = "Interpreted an empty `PUT` body as deletion. Use `CUT N.=M` or `CUT N*` for bodyless deletes."
+priv const CUT_COLON: str = "Ignored a trailing `:` on bodyless `CUT`. Prefer `CUT N.=M` / `CUT N*` without a colon."
+priv const BARE_BULLETS: str = "Auto-prefixed bare `- ` bullet row(s) as literal content. `-` rows never remove lines — the range does that; always prefix literal body rows with `+`: `+- item`."
+priv const OLD_ROWS_IGNORED: str = "Ignored unified-diff `-old` row(s); the range already removes old content, so only `+new` rows were kept."
+
+priv const MINUS_ROW: str = "`-` rows are not valid; the range already names the lines being changed. For Markdown bullets or other literal `-` lines, prefix the literal row with `+`: `+- item`."
+priv const REM_BODY: str = "`REM` deletes the whole file and takes no body rows or line ops other than bodyless `CUT`s. Issue it alone under the header, or after the `CUT`s that capture lines to move."
+priv const MOVE_BODY: str = "`MV DEST` does not take body rows. Put line edits above the `MV` row; the destination path follows `MV` on the same line."
+priv const CUT_BODY: str = "`CUT` deletes (and captures) the named lines and takes no body rows. To write new content, use `PUT N.=M:` with `+TEXT` rows."
+priv const REGISTER_COLON: str = "`PUT … @name` pastes the register and never takes `:` — the colon promises body rows. Drop the colon (`PUT >40 @name`), or drop `@name` and write `+TEXT` body rows."
+priv const REGISTER_BODY: str = "A register `PUT` pastes captured lines and takes no `+` body rows. To write literal text, drop the `@name` and use `PUT …:` with body rows."
+priv const PASTE_BODY: str = "`PUT` without `:` is clipboard-backed and takes no body rows. Add `:` after the locator to write literal content (`PUT >40:` then `+TEXT` rows)."
+priv const PASTE_OVER: str = "Colonless `PUT` is clipboard-backed, and span targets need a named register (`PUT 5.=9 @name`); the anonymous register pastes only at gaps (`PUT >40`). To write literal content, add `:` and `+TEXT` body rows."
+priv const EMPTY_INSERT: str = "`PUT <N:` / `PUT >N:` promises body rows and got none. Write `+TEXT` rows, or drop the `:` to paste a register (`PUT >N` = anonymous, `PUT >N @name` = named)."
+priv const TWO_FILE_OPS: str = "only one file-level op (`REM` or `MV`) per section. Merge them under one header."
+
+/// `text` as a JSON string.
+priv fn quoted_json(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+priv fn row_error(row: u64, message: str) -> EditError { parse_error("line $row: $message") }
+
+/// A range whose end lies before its start: most often the end was meant as a count.
+priv fn backward_range(row: u64, op: OpRow, r: LineRange) -> EditError {
+    let verb = if op.verb == .Cut { "CUT" } else { "PUT" }
+    let tail = match op.register { .Some(name) => " @$name", .None => if op.verb == .Cut { "" } else { ":" } }
+    let text = "Invalid absolute range: start ${r.first}, end ${r.last}. The value after `.=` is an absolute source line, not a line count or replacement length. For one line use `$verb ${r.first}$tail`."
+    let end = r.first + r.last - 1
+    row_error(row, if r.last > 0 { "$text For ${r.last} lines starting at ${r.first}, use `$verb ${r.first}.=$end$tail`." } else { text })
+}
+
+priv fn check_range(row: u64, op: OpRow, r: LineRange) fails { EditError } {
+    if r.last < r.first { fail backward_range(row, op, r) }
+    if r.count() > MAX_RANGE_LINES {
+        let what = if op.verb == .Cut { "cut" } else { "replace" }
+        fail row_error(row, "$what range spans ${r.count()} lines; the maximum is $MAX_RANGE_LINES. Split it into smaller hunks.")
+    }
+}
+
+/// Why an op takes no body rows.
+priv fn no_body_reason(op: OpRow) -> Option<str> {
+    match op.verb {
+        .Cut => .Some(CUT_BODY),
+        .Rem | .Move => .None,
+        .Put => if op.register.is_some() { .Some(REGISTER_BODY) } else if !op.colon { .Some(PASTE_BODY) } else { .None },
+    }
+}
+
+/// Whether a bare row looks like an op or a file header with a tag.
+priv fn is_header_like(row: str) -> bool {
+    let line = js_trim(row)
+    if line.starts_with("[") && line.ends_with("]") && line.len() > 7 {
+        let hash = line.rfind("#") ?? return false
+        let path = line[1..std.num.max(hash, 1)].clone()
+        return !path.is_empty() && !path.contains("]") && is_tag(line[hash + 1..line.len() - 1].clone())
+    }
+    let start = js_trim_start(row)
+    for verb in ["PUT", "CUT", "REM", "MV"] {
+        if rest_after(start, verb) is .Some(rest) { if rest.is_empty() || js_trim_start(rest).len() < rest.len() { return true } }
+    }
+    false
+}
+
+priv fn not_a_header(row: str, in_body: bool) -> str {
+    let hint = if in_body { " If it is file content, prefix the row with `+`." } else { "" }
+    "${quoted_json(row)} is not a valid op or file header; nothing was applied. Ops: `PUT N.=M:`, `PUT N*:`, `PUT <N:`, `PUT >N:`, `CUT N.=M`, `CUT N*`, `REM`, `MV DEST`. File header: `[PATH#TAG]` on its own line.$hint"
+}
+
+/// The start of a unified hunk header, `@@ -1,2 +4,3 @@`.
+pub fn is_unified_header(line: str) -> bool {
+    let rest = rest_after(line, "@@") ?? return false
+    for _ in 0..2 {
+        let range = after_blanks(rest) ?? return false
+        if range.starts_with("-") || range.starts_with("+") { range = after(range, 1) }
+        let (_, tail) = leading_digits(range) ?? return false
+        let (_, end) = leading_digits(rest_after(tail, ",") ?? return false) ?? return false
+        rest = end
+    }
+    (after_blanks(rest) ?? return false).starts_with("@@")
+}
+
+/// The first 48 characters, as JSON.
+priv fn shown_start(line: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in line.chars() {
+        if n == 48 { return quoted_json("$out…") }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    quoted_json(out)
+}
+
+priv fn all_digits(text: str) -> bool { match leading_digits(text) { .Some((_, rest)) => rest.is_empty(), .None => false } }
+
+/// Why a bare row belongs to another patch format, or lacks its verb.
+priv fn foreign_row(row: str) -> Option<str> {
+    let line = js_trim_start(row)
+    for mark in ["*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:"] {
+        if line.starts_with(mark) {
+            return .Some("apply_patch sentinel ${shown_start(line)} is not valid in hashline. File sections start with `[path#HASH]` (no `Update File:` / `Add File:` keyword). Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` ops.")
+        }
+    }
+    if line.starts_with("@@") {
+        if is_unified_header(line) { return .Some("unified-diff hunk header (`@@ -N,M +N,M @@`) is not valid in hashline. Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` ops.") }
+        return .Some("`@@`-bracketed hunk header ${shown_start(line)} is not valid in hashline. Drop the `@@ ... @@` brackets and write a header such as `PUT N.=M:`.")
+    }
+    let words = words_of(line)
+    if words.len() == 1 && all_digits(words[0]) {
+        let n = words[0].clone()
+        return .Some("hunk headers need a verb and both endpoints. Use `PUT $n.=$n:` to replace, or `CUT $n.=$n` to delete.")
+    }
+    let end = line.len()
+    while end > 0 && line.byte(end - 1) == ':' { end -= 1 }
+    let pieces = words_of(line[0..end].clone())
+    if pieces.len() == 2 && all_digits(pieces[0]) && all_digits(pieces[1]) {
+        return .Some("bare range hunk header ${quoted_json(line)} is not valid. Hunk headers need a verb: use `PUT N.=M:` or `CUT N.=M`.")
+    }
+    .None
+}
+
+/// `5.=9:` without its verb.
+priv fn bare_range(row: str) -> Option<LineRange> {
+    let line = js_trim(row)
+    if !line.ends_with(":") { return .None }
+    let (first, rest) = leading_digits(js_trim_start(after_range_sign(line[0..line.len() - 1].clone()).0))?
+    let (last, end) = leading_digits(after_range_sign(rest).0)?
+    if !after_range_sign(end).0.is_empty() { return .None }
+    let range = LineRange { first: number_of(first)?, last: number_of(last)? }
+    if range.first == 0 || range.last == 0 || range.first > MAX_LINE || range.last > MAX_LINE { .None } else { .Some(range) }
+}
+
+/// `12:text` or `12|text`, a row as `read` shows it.
+priv fn read_row(row: str) -> Option<(u64, str)> {
+    let (line, rest) = line_prefix(js_trim_start(row))?
+    .Some((line, rest_after(rest, ":") ?? rest_after(rest, "|") ?? return .None))
+}
+
+priv fn is_bullet(row: str) -> bool {
+    let text = rest_after(js_trim_start(row), "- ") ?? return false
+    !text.is_empty() && js_trim_start(text).len() == text.len()
+}
+
+/// A quoted text or a number, as the values of a map with numbers for keys.
+priv fn is_literal_value(text: str) -> bool {
+    let v = js_trim(text)
+    while v.ends_with(",") { v = v[0..v.len() - 1].clone() }
+    v = js_trim(v)
+    if v.len() >= 2 { for q in ["\"", "'"] { if v.starts_with(q) && v.ends_with(q) { return true } } }
+    (try std.num.parse_f64(v)) is .Ok(_)
+}
+
+/// A body row. `bare` ones came without their `+`.
+priv struct BodyRow { text: str, row: u64, bare: bool = false, minus: bool = false }
+
+/// Drops the line numbers of bare rows when all of them have one. Rows like `1: "one",` stay: they are a map.
+priv fn unnumber_bare(rows: Vec<BodyRow>) -> Vec<str> {
+    let bare = rows.filter({ r => r.bare && !is_blank(r.text) })
+    let copied = bare.all({ r => without_number(r.text) != r.text }) && bare.any({ r => !is_literal_value(without_number(r.text)) })
+    rows.map({ r => if copied && r.bare && !is_blank(r.text) { without_number(r.text) } else { r.text.clone() } })
+}
+
+/// The op whose body is being read. Blank rows wait until a further body row shows that they belong to it.
+priv struct OpenOp { op: OpRow, row: u64, body: Vec<BodyRow> = [], blanks: Vec<BodyRow> = [] }
+
+/// An op that is whole without a body, even while more of the payload arrives.
+priv fn OpenOp.complete(o: OpenOp) -> bool {
+    if !o.body.is_empty() || o.op.verb == .Cut || o.op.register.is_some() { return true }
+    !o.op.colon && (match o.op.at { .Gap(_) | .AfterBlock(_) => true, _ => false })
+}
+
+priv struct PatchParser {
+    out: ParsedPatch = ParsedPatch {}
+    open: Option<OpenOp> = .None
+    done: bool = false
+    /// Rows with `#` outside of an op: comments when an op follows, content otherwise.
+    comments: Vec<(u64, str)> = []
+    /// Lines that copied rows replace.
+    copied: Vec<u64> = []
+}
+
+priv fn PatchParser.warn(mut p: PatchParser, text: str) { if !p.out.warnings.contains(text) { p.out.warnings.push(text.clone()) } }
+priv fn PatchParser.add(mut p: PatchParser, row: u64, act: Act) { p.out.edits.push(LineEdit { row, act: act.clone() }) }
+priv fn PatchParser.delete(mut p: PatchParser, row: u64, lines: LineRange) { for line in lines.first..lines.last + 1 { p.add(row, .Delete { line }) } }
+
+/// Only deletes, which is all that `REM` allows besides itself.
+priv fn PatchParser.only_cuts(p: PatchParser) -> bool {
+    p.out.edits.all({ e => match e.act { .Cut | .Delete => true, .Block { verb } => verb == .Cut, _ => false } })
+}
+
+priv fn PatchParser.read_comments(mut p: PatchParser) fails { EditError } {
+    let rows = p.comments.clone()
+    p.comments = []
+    for (row, text) in rows { p.read_bare(row, text)? }
+}
+
+/// Ends the open op where a section ends.
+priv fn PatchParser.close_section(mut p: PatchParser) fails { EditError } {
+    if p.done { return }
+    p.read_comments()?
+    p.close_op()?
+}
+
+priv fn PatchParser.read(mut p: PatchParser, row: u64, text: str) fails { EditError } {
+    if p.done { return }
+    match parse_patch_row(text) {
+        .Begin => p.read_comments()?,
+        .End => {
+            p.read_comments()?
+            p.done = true
+        },
+        .Abort => p.done = true,
+        .Header => p.close_section()?,
+        .Blank => {
+            p.read_comments()?
+            p.read_blank(row, "")
+        },
+        .Literal(body) => {
+            p.read_comments()?
+            p.read_literal(row, body)?
+        },
+        .Raw(raw) => {
+            if p.open.is_none() && js_trim_start(raw).starts_with("#") {
+                p.comments.push((row, raw.clone()))
+                return
+            }
+            p.read_comments()?
+            p.read_bare(row, raw)?
+        },
+        .Op(op) => {
+            p.comments = []
+            p.read_op(row, op)?
+        },
+    }
+}
+
+priv fn PatchParser.read_op(mut p: PatchParser, row: u64, op: OpRow) fails { EditError } {
+    if op.at is .Lines(lines) { check_range(row, op, lines)? }
+    if op.colon && op.verb == .Cut { p.warn(CUT_COLON) }
+    if op.colon && op.register.is_some() { fail row_error(row, REGISTER_COLON) }
+    p.close_op()?
+    match op.verb {
+        .Rem => p.set_whole(row, .Remove)?,
+        .Move => p.set_whole(row, .MoveTo(op.to.clone()))?,
+        _ => p.open = .Some(OpenOp { op: op.clone(), row }),
+    }
+}
+
+priv fn PatchParser.set_whole(mut p: PatchParser, row: u64, whole: WholeFile) fails { EditError } {
+    if p.out.whole.is_some() { fail row_error(row, TWO_FILE_OPS) }
+    if whole == .Remove && !p.only_cuts() { fail row_error(row, REM_BODY) }
+    p.out.whole = .Some(whole.clone())
+}
+
+/// Adds a row to the body of the open op, after the blanks before it.
+priv fn PatchParser.push_body(mut p: PatchParser, body: BodyRow) {
+    let .Some(open) = p.open.take() else { return }
+    open.body.append_cloned(open.blanks)
+    open.blanks = []
+    open.body.push(body.clone())
+    p.open = .Some(move open)
+}
+
+priv fn PatchParser.read_literal(mut p: PatchParser, row: u64, text: str) fails { EditError } {
+    let .Some(open) = p.open else {
+        fail row_error(row, if p.out.whole.is_some() { MOVE_BODY } else { "payload line has no preceding hunk header. Got ${quoted_json("+$text")}." })
+    }
+    if no_body_reason(open.op) is .Some(why) { fail row_error(row, why) }
+    if parse_op(text).is_some() {
+        p.out.warnings.push("line $row: body row `+$text` is itself a valid hunk header, so it was inserted into the file as literal text rather than executed. Ops are never `+`-prefixed; if you meant to write an operation, write your own rather than one copied from file or page text.")
+    }
+    p.push_body(BodyRow { text: text.clone(), row })
+}
+
+priv fn PatchParser.read_blank(mut p: PatchParser, row: u64, text: str) {
+    let .Some(open) = p.open.take() else { return }
+    if no_body_reason(open.op).is_none() && !open.body.is_empty() { open.blanks.push(BodyRow { text: text.clone(), row, bare: true }) }
+    p.open = .Some(move open)
+}
+
+/// A row that is neither an op nor marked as body.
+priv fn PatchParser.read_bare(mut p: PatchParser, row: u64, text: str) fails { EditError } {
+    if p.open.is_none() && is_read_metadata(text) {
+        p.warn(READ_ROWS_IGNORED)
+        return
+    }
+    if foreign_row(text) is .Some(why) { fail row_error(row, why) }
+    if p.out.whole.is_some() { fail row_error(row, MOVE_BODY) }
+    if p.open is .Some(open) {
+        if is_blank(text) {
+            p.read_blank(row, text)
+            return
+        }
+        if no_body_reason(open.op) is .Some(why) { fail row_error(row, why) }
+        if is_header_like(text) { fail row_error(row, not_a_header(text, true)) }
+        let minus = js_trim_start(text).starts_with("-")
+        if !minus { p.warn(BARE_BODY) }
+        p.push_body(BodyRow { text: text.clone(), row, bare: true, minus })
+        return
+    }
+    if is_blank(text) { return }
+    if bare_range(text) is .Some(lines) {
+        let op = OpRow { verb: .Put, at: .Lines(lines), colon: true }
+        check_range(row, op, lines)?
+        p.open = .Some(OpenOp { op, row })
+        p.warn(BARE_RANGE)
+        return
+    }
+    if read_row(text) is .Some((line, body)) {
+        if p.copied.contains(line) {
+            fail row_error(row, "two or more pasted `$line:TEXT` read-output rows name line $line. Such rows are recovered as single-line `PUT $line.=$line:` replacements, so repeating a number would keep only the last row and drop the rest. Write the hunk explicitly: one `PUT $line.=M:` header covering exactly the lines that change, followed by `+TEXT` body rows holding their complete final content.")
+        }
+        p.copied.push(line)
+        p.add(row, .Insert { at: .Before(line), text: body, replaces: true })
+        p.add(row, .Delete { line })
+        p.warn(COPIED_ROWS)
+        return
+    }
+    if is_header_like(text) { fail row_error(row, not_a_header(text, false)) }
+    fail row_error(row, "payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, or `PUT <N:`/`PUT >N:` above the body. Got ${quoted_json(text)}.")
+}
+
+/// Bare `-` rows are the bullets of a list, or the old side of a diff, which is dropped.
+priv fn PatchParser.without_minus(mut p: PatchParser, rows: Vec<BodyRow>) -> Vec<BodyRow> fails { EditError } {
+    let minus = rows.filter({ r => r.minus })
+    if minus.is_empty() { return rows.clone() }
+    let bullets = minus.all({ r => is_bullet(r.text) })
+    let marked = rows.filter({ r => !r.bare })
+    if bullets && (marked.is_empty() || marked.any({ r => is_bullet(r.text) })) {
+        p.warn(BARE_BULLETS)
+        return rows.clone()
+    }
+    if !marked.is_empty() && !bullets {
+        p.warn(OLD_ROWS_IGNORED)
+        return rows.filter({ r => !r.minus })
+    }
+    fail row_error(minus[0].row, MINUS_ROW)
+}
+
+/// Turns the open op into edits.
+priv fn PatchParser.close_op(mut p: PatchParser) fails { EditError } {
+    let .Some(open) = p.open.take() else { return }
+    let rows = p.without_minus(open.body)?
+    let body = unnumber_bare(rows)
+    let op = open.op.clone()
+    let row = open.row
+    let register = op.register.clone()
+    if op.verb == .Cut {
+        match op.at {
+            .Lines(lines) => {
+                p.add(row, .Cut { lines, register })
+                p.delete(row, lines)
+            },
+            .Block(line) => p.add(row, .Block { line, verb: .Cut, body: [], register }),
+            _ => {},
+        }
+        return
+    }
+    let pastes = register.is_some() || (!op.colon && body.is_empty())
+    match op.at {
+        .Lines(lines) => {
+            if register.is_some() {
+                p.add(row, .Paste { at: op.at, register })
+                return
+            }
+            if pastes { fail row_error(row, PASTE_OVER) }
+            if body.is_empty() { p.warn(EMPTY_PUT) }
+            for text in body { p.add(row, .Insert { at: .Before(lines.first), text: text.clone(), replaces: true }) }
+            p.delete(row, lines)
+        },
+        .Block(line) => {
+            if pastes && register.is_none() { fail row_error(row, PASTE_OVER) }
+            if body.is_empty() && register.is_none() { p.warn(EMPTY_PUT) }
+            p.add(row, .Block { line, verb: .Replace, body, register })
+        },
+        .AfterBlock(line) => {
+            if !pastes && body.is_empty() { fail row_error(row, EMPTY_INSERT) }
+            p.add(row, .Block { line, verb: if pastes { .PasteAfter } else { .InsertAfter }, body, register })
+        },
+        .Gap(at) => {
+            if pastes {
+                p.add(row, .Paste { at: op.at, register })
+                return
+            }
+            if body.is_empty() { fail row_error(row, EMPTY_INSERT) }
+            for text in body { p.add(row, .Insert { at, text: text.clone(), replaces: false }) }
+        },
+        .File => {},
+    }
+}
+
+/// `streaming` drops an op that is still being written.
+priv fn PatchParser.finish(mut p: PatchParser, streaming: bool) -> ParsedPatch fails { EditError } {
+    p.read_comments()?
+    let whole = match p.open { .Some(open) => !streaming || open.complete(), .None => true }
+    if whole { p.close_op()? } else { p.open = .None }
+    if p.out.whole is .Some(w) { if w == .Remove && !p.only_cuts() { fail parse_error(REM_BODY) } }
+    p.settle_overlaps()?
+    p.out.clone()
+}
+
+/// The lines one op consumes.
+priv struct Consumer { row: u64, lines: Vec<u64> = [], clipboard: bool = false }
+
+priv fn consumers_of(edits: Vec<LineEdit>) -> Vec<Consumer> {
+    let out: Vec<Consumer> = []
+    for e in edits {
+        let lines: Vec<u64> = []
+        let clipboard = false
+        match e.act {
+            .Cut => clipboard = true,
+            .Paste { at } => {
+                let .Lines(r) = at else { continue }
+                clipboard = true
+                for n in r.first..r.last + 1 { lines.push(n) }
+            },
+            .Delete { line } => lines.push(line),
+            _ => continue,
+        }
+        if out.is_empty() || out[out.len() - 1].row != e.row { out.push(Consumer { row: e.row }) }
+        let last = out.len() - 1
+        out[last].clipboard = out[last].clipboard || clipboard
+        out[last].lines.append_cloned(lines)
+    }
+    out.retain({ c => !c.lines.is_empty() })
+    out
+}
+
+/// Each line may be consumed once. Of two replacements of the same range the last one counts.
+priv fn PatchParser.settle_overlaps(mut p: PatchParser) fails { EditError } {
+    let consumers = consumers_of(p.out.edits)
+    let owner: std.Map<u64, u64> = std.Map.new()
+    let dropped: Vec<u64> = []
+    for i in 0..consumers.len() {
+        let c = consumers[i].clone()
+        let earlier: Vec<u64> = []
+        let first: u64 = 0
+        for line in c.lines {
+            if (try owner.get(line)) is .Ok(o) {
+                if first == 0 { first = line }
+                if !earlier.contains(o) { earlier.push(o) }
+            }
+        }
+        if !earlier.is_empty() {
+            let before = consumers[earlier[0]].clone()
+            if earlier.len() > 1 || before.clipboard || before.lines != c.lines {
+                let prior = if earlier.len() == 1 { "${before.row}" } else { "an earlier line" }
+                fail row_error(c.row, "anchor line $first is already targeted by another hunk on line $prior. Issue ONE hunk per range; payload is only the final desired content, never a before/after pair.")
+            }
+            dropped.push(before.row)
+            p.warn(REPEATED_RANGE)
+        }
+        for line in c.lines { owner.insert(line, i) }
+    }
+    if !dropped.is_empty() { p.out.edits.retain({ e => !dropped.contains(e.row) }) }
+}
+
+/// The rows of a payload. A last row without content is none.
+priv fn payload_rows(text: str) -> Vec<str> {
+    let rows = text.split("\n").map({ r => if r.ends_with("\r") { r[0..r.len() - 1].clone() } else { r.clone() } })
+    if text.is_empty() || text.ends_with("\n") { rows.truncate(rows.len() - 1) }
+    rows
+}
+
+/// Reads the body of a section. Each row number in `starts` began a section of its own for the same file, so no op goes on across it.
+pub fn parse_line_patch(body: str, starts: Vec<u64>, streaming: bool) -> ParsedPatch fails { EditError } {
+    let rows = payload_rows(body)
+    if streaming && !starts.is_empty() {
+        // The last of the joined sections counts once it has an op.
+        let from = std.num.min(starts[starts.len() - 1] - 1, rows.len())
+        if !rows.slice(from, rows.len()).any({ r => parse_op(r).is_some() }) { rows.truncate(from) }
+    }
+    let p = PatchParser {}
+    for i in 0..rows.len() {
+        if starts.contains(i + 1) { p.close_section()? }
+        p.read(i + 1, rows[i])?
+    }
+    p.finish(streaming)?
+}
