@@ -6,8 +6,9 @@ priv const DECISION_FILES: [str; 3] = ["architecture.md", "product.md", "style.m
 priv const FILE_LINES: u64 = 120
 priv const KINDS: str = " architecture_decision product_decision style_decision constraint rejected_approach correction "
 
-/// The models are asked through `omp.core.Side`, which has no tools. What the tool would be called with is the answer instead.
-priv const AS_JSON: str = "There are no tools in this conversation. Answer with the JSON object of the arguments and nothing else"
+/// What the two calls have to answer with.
+priv const DELTAS_SCHEMA: str = r#"{"type":"object","properties":{"deltas":{"type":"array","items":{"type":"object","properties":{"kind":{"enum":["architecture_decision","product_decision","style_decision","constraint","rejected_approach","correction"]},"statement":{"type":"string"},"rejectedAlternative":{"type":"string"},"rationale":{"type":"string"},"source":{"enum":["explicit_user","contextual_resolution"]},"evidence":{"type":"string"},"friction":{"type":"object","properties":{"corrective":{"type":"boolean"},"regression":{"type":"boolean"},"subtle":{"type":"boolean"}},"required":["corrective","regression","subtle"]}},"required":["kind","statement","source","evidence","friction"]}}},"required":["deltas"]}"#
+priv const FILES_SCHEMA: str = r#"{"type":"object","properties":{"files":{"type":"array","items":{"type":"object","properties":{"name":{"enum":["architecture.md","product.md","style.md"]},"content":{"type":"string"}},"required":["name","content"]}}},"required":["files"]}"#
 
 /// A prompt with what was said just before it.
 pub struct Prompted { pub prompt: str, pub before: str, pub answer: str }
@@ -66,37 +67,71 @@ priv fn note_prompts(ctx: omp.core.ToolContext) needs { omp.core.Settings, omp.c
 
 priv fn context_line(text: str, most: u64) -> str { prefix(swap(swap(text, r"(?s)(```|~~~).*?\1", "[code omitted]"), r"\s+", " ").trim(), most) }
 
-/// Looks for decisions in the prompts that wait, and works all of them into the files when it is time.
-priv fn settle_decisions(ctx: omp.core.ToolContext) needs { omp.core.Settings, omp.core.Side, Desk, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+/// Looks for decisions in the prompts that wait. Without a model they are dropped.
+priv fn settle_decisions(ctx: omp.core.ToolContext, decider: Option<omp.core.Model>) needs { omp.core.Settings, omp.core.Side, Desk, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if ctx.depth > 0 { return }
     let prompts: Vec<Prompted> = []
     change({ mut h =>
         prompts = h.prompts.clone()
         h.prompts = []
     })
-    for p in prompts { find_decisions(p, ctx) }
-    let _ = merge_decisions(ctx, false)
+    let m = decider ?? return
+    for p in prompts { find_decisions(p, ctx, m) }
 }
 
-priv fn decision_model() -> str needs { omp.core.Settings } {
-    let named = omp.core.setting_text("sharpshooter.model", "")
-    if named.is_empty() { "smol" } else { named }
+/// How often the app calls [[tend_decisions]].
+pub const DECISIONS_BEAT_MS: i64 = 60000
+
+/// Works the waiting decisions into the files when it is time. The app calls it at the start of a session and then once a minute, beside
+/// the conversation. `decider` is the model of `sharpshooter.model`, else of the role `smol`.
+pub fn tend_decisions(ctx: omp.core.ToolContext, decider: Option<omp.core.Model>) needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if ctx.depth == 0 && backend() == "sharpshooter" { let _ = merge_decisions(ctx, decider, false) }
 }
 
-priv fn find_decisions(p: Prompted, ctx: omp.core.ToolContext) needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+/// Asks with one tool that has to be called. Answers the arguments of every such call.
+priv fn called_with(m: omp.core.Model, purpose: str, system: str, prompt: str, tool: omp.core.ToolSpec, most: u64) -> Vec<std.json.Value> needs { omp.core.Side } fails { Trouble } {
+    let q = omp.core.SideQuestion { role: m.key(), purpose: purpose.clone(), system: system.clone(), prompt: prompt.clone(), tool: .Some(tool.clone()), most_tokens: most }
+    let reply = omp.core.Side.put(q)
+    if reply.failure is .Some(_) || reply.message.stop is .Error { fail trouble(reply.message.error ?? "sharpshooter consolidation model error") }
+    if reply.message.stop is .Length && tool.name == "replace_memory_files" {
+        fail trouble("sharpshooter consolidation response truncated at the $most-token output limit before replace_memory_files completed")
+    }
+    let out: Vec<std.json.Value> = []
+    for c in reply.message.calls() { if c.name == tool.name { out.push(c.arguments.clone()) } }
+    out
+}
+
+priv fn memory_prompt(name: str, vars: std.json.Value) -> str fails { Trouble } { omp.prompt.asset_text("memories/$name", vars) ?? fail trouble("the prompt memories/$name is missing") }
+
+/// Room for three whole files and the thinking, as far as the model and its window have it.
+priv fn merge_budget(m: omp.core.Model, prompt: u64) -> u64 {
+    let budget: i64 = 32768
+    if m.max_tokens > 0 && m.max_tokens.to_i64() < budget { budget = m.max_tokens.to_i64() }
+    if m.context_window > 0 {
+        let left = m.context_window.to_i64() - (prompt + (prompt + 9) / 10 + 1024).to_i64()
+        if left < budget { budget = left }
+    }
+    if budget < 1024 { 1024 } else { budget.to_u64() }
+}
+
+priv fn find_decisions(p: Prompted, ctx: omp.core.ToolContext, m: omp.core.Model) needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let vars = omp.core.Obj.new()
     vars.text("prompt", p.prompt)
     if !p.before.is_empty() { vars.text("previousHuman", p.before) }
     if !p.answer.is_empty() { vars.text("assistantContext", p.answer) }
-    let form = r#"{"deltas":[{"kind":"","statement":"","rejectedAlternative":"","rationale":"","source":"","evidence":"","friction":{"corrective":false,"regression":false,"subtle":false}}]}"#
-    let v = (try ask_model(decision_model(), "sharpshooter-extract-system.md", omp.core.Obj.new().done(), "$AS_JSON, in this form: $form", "sharpshooter-extract-input.md", vars.done(), "sharpshooter extraction")).ok() ?? return
-    for raw in omp.core.items_at(v, "deltas") {
+    let calls = (try asked_for_decisions(vars.done(), m)).ok() ?? return
+    for v in calls { for raw in omp.core.items_at(v, "deltas") {
         let .Some(d) = admitted(raw, p.prompt, ctx.session_id, std.sys.Clock.wall().ns / 1000000) else { continue }
         let word = swap(swap(ctx.session_id, "[^A-Za-z0-9_-]+", "-"), r"\A-+|-+\z", "")
         let nonce = match (try std.Uuid.v4()) { .Ok(u) => u.text()[0..4].clone(), .Err(_) => "0000" }
         let name = "${left_pad(base36((std.sys.Clock.wall().ns / 1000000).to_u64()), 10)}-$nonce.json"
         let _ = try write_text(std.path.join(decisions_dir(ctx.cwd), "queue/${if word.is_empty() { "session" } else { word }}/$name"), d.encode())
-    }
+    } }
+}
+
+priv fn asked_for_decisions(vars: std.json.Value, m: omp.core.Model) -> Vec<std.json.Value> needs { omp.core.Side } fails { Trouble } {
+    let tool = omp.core.ToolSpec { name: "record_deltas", description: "Record every durable project-decision delta supported by the current user prompt.", parameters: std.json.Value.parse(DELTAS_SCHEMA) ?? .Null }
+    called_with(m, "sharpshooter:extract", memory_prompt("sharpshooter-extract-system.md", omp.core.Obj.new().done())?, memory_prompt("sharpshooter-extract-input.md", vars)?, tool, 2048)?
 }
 
 priv fn left_pad(text: str, width: u64) -> str { if text.len() >= width { text.clone() } else { "${"0".repeat(width - text.len())}$text" } }
@@ -206,17 +241,17 @@ priv fn next_merge(state: std.json.Value, minutes: u64) -> i64 {
 }
 
 /// Works the waiting decisions into the files. Answers what went wrong, or an empty text. Only one process at a time does it.
-priv fn merge_decisions(ctx: omp.core.ToolContext, forced: bool) -> str needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn merge_decisions(ctx: omp.core.ToolContext, decider: Option<omp.core.Model>, forced: bool) -> str needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let dir = decisions_dir(ctx.cwd)
     if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { return "$e" }
-    omp.util.with_file_lock(std.path.join(dir, "consolidate"), { => merge_locked(ctx, forced) }, omp.util.LockPatience { tries: 2, pause_ms: 1 }) catch {
+    omp.util.with_file_lock(std.path.join(dir, "consolidate"), { => merge_locked(ctx, decider, forced) }, omp.util.LockPatience { tries: 2, pause_ms: 1 }) catch {
         // Another process does it.
         omp.util.LockBusy { .. } => "",
         e => "$e",
     }
 }
 
-priv fn merge_locked(ctx: omp.core.ToolContext, forced: bool) -> str needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn merge_locked(ctx: omp.core.ToolContext, decider: Option<omp.core.Model>, forced: bool) -> str needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let state = state_of(ctx.cwd)
     let now = std.sys.Clock.wall().ns / 1000000
     if !forced && now < next_merge(state, omp.core.setting_uint("sharpshooter.intervalMinutes", 5)) { return "" }
@@ -229,14 +264,16 @@ priv fn merge_locked(ctx: omp.core.ToolContext, forced: bool) -> str needs { omp
         write_state(ctx.cwd, next.done())
         return ""
     }
-    match (try rewrite_files(ctx.cwd, all)) {
+    // They wait for a model.
+    let m = decider ?? return ""
+    match (try rewrite_files(ctx.cwd, all, m)) {
         .Ok(_) => {
             next.uint("lastConsolidatedAt", now.to_u64())
             let r = omp.core.Obj.new()
             r.uint("at", now.to_u64())
             r.uint("sessions", sessions_of(all).len())
             r.uint("deltas", all.len())
-            r.text("model", decision_model())
+            r.text("model", m.id)
             next.put("lastResult", r.done())
             write_state(ctx.cwd, next.done())
             for d in all { let _ = try std.sys.Fs.remove(d.file) }
@@ -268,7 +305,7 @@ priv fn indented(v: std.json.Value) -> str {
     std.text.join(lines, "\n")
 }
 
-priv fn rewrite_files(cwd: str, all: Vec<Decision>) needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+priv fn rewrite_files(cwd: str, all: Vec<Decision>, m: omp.core.Model) needs { omp.core.Side, std.sys.Fs, std.sys.Env } fails { Trouble } {
     let vars = omp.core.Obj.new()
     for word in ["architecture", "product", "style"] { vars.text(word, decision_file(cwd, "$word.md")) }
     let docs: Vec<str> = []
@@ -280,9 +317,12 @@ priv fn rewrite_files(cwd: str, all: Vec<Decision>) needs { omp.core.Settings, o
     vars.text("sessions", told_decisions(all))
     let limits = omp.core.Obj.new()
     limits.uint("maxFileLines", FILE_LINES)
-    let form = r#"{"files":[{"name":"architecture.md","content":""},{"name":"product.md","content":""},{"name":"style.md","content":""}]}"#
-    let v = ask_model(decision_model(), "sharpshooter-consolidate-system.md", limits.done(), "$AS_JSON, in this form: $form", "sharpshooter-consolidate-input.md", vars.done(), "sharpshooter consolidation")?
-    let files = new_files(v, DECISION_FILES.any({ n => !decision_file(cwd, n).trim().is_empty() }))?
+    let system = memory_prompt("sharpshooter-consolidate-system.md", limits.done())?
+    let prompt = memory_prompt("sharpshooter-consolidate-input.md", vars.done())?
+    let tool = omp.core.ToolSpec { name: "replace_memory_files", description: "Replace complete sharpshooter memory files after consolidating queued decision deltas.", parameters: std.json.Value.parse(FILES_SCHEMA) ?? .Null }
+    let calls = called_with(m, "sharpshooter:consolidate", system, prompt, tool, merge_budget(m, omp.core.token_estimate(system) + omp.core.token_estimate(prompt)))?
+    if calls.len() != 1 { fail trouble("sharpshooter consolidation must call replace_memory_files exactly once") }
+    let files = new_files(calls[0], DECISION_FILES.any({ n => !decision_file(cwd, n).trim().is_empty() }))?
     for (name, text) in files { write_text(std.path.join(decisions_dir(cwd), name), text) catch { e => fail trouble("$e") } }
 }
 
@@ -334,11 +374,11 @@ priv fn decision_stats(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
     std.text.join(out, "\n")
 }
 
-priv fn decision_diagnosis(cwd: str) -> str needs { omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn decision_diagnosis(cwd: str, decider: Option<omp.core.Model>) -> str needs { omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let state = state_of(cwd)
     let minutes = omp.core.setting_uint("sharpshooter.intervalMinutes", 5)
     let due = next_merge(state, minutes) - std.sys.Clock.wall().ns / 1000000
-    std.text.join(["# Sharpshooter Diagnostics", "", "- Model: ${decision_model()}", "- Interval: $minutes minutes", "- Lock: ${std.path.join(decisions_dir(cwd), "consolidate")}", "- Due in: ${if due > 0 { (due + 999) / 1000 } else { 0 }} seconds", last_error_line(state)], "\n")
+    std.text.join(["# Sharpshooter Diagnostics", "", "- Model: ${match decider { .Some(m) => m.key(), .None => "unavailable" }}", "- Interval: $minutes minutes", "- Lock: ${std.path.join(decisions_dir(cwd), "consolidate")}", "- Due in: ${if due > 0 { (due + 999) / 1000 } else { 0 }} seconds", last_error_line(state)], "\n")
 }
 
 priv fn decision_queue(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
