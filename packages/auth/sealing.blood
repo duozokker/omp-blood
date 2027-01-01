@@ -1,0 +1,81 @@
+/// Whether stored logins are sealed, and under which key: `auth.encrypt`, the vault and what the store already is.
+namespace omp.auth
+
+/// What `Book.File` needs to open the store. Without a key sealed logins are left out; with one and without `seals` they are opened for good.
+pub struct StoreKey { pub key: Option<MasterKey> = .None, pub seals: bool = false }
+
+/// `OMP_AUTH_ENCRYPT`, else `auth.encrypt` of the user's main config. Nothing keeps the store as it is.
+priv fn sealing_wish() -> Option<bool> needs { std.sys.Env, std.sys.Fs } {
+    if env("OMP_AUTH_ENCRYPT") is .Some(v) && !v.is_empty() { return .Some(["1", "y", "yes", "true", "on", "Y", "YES", "TRUE", "ON"].to_vec().contains(v)) }
+    let config: std.json.Value = main_config() catch { _ => return .None }
+    let nested = dig(config, "auth.encrypt")
+    (if nested is .Null { omp.core.at(config, "auth.encrypt") ?? .Null } else { nested }).as_bool()
+}
+
+/// Whether the vault answers here without asking anybody: never over SSH, in CI or on Linux without a display.
+priv fn has_quiet_vault() -> bool needs { Vault, std.sys.Env } {
+    for name in ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "CI"] { if !(env(name) ?? "").is_empty() { return false } }
+    if std.os.target() is .Linux && (env("DISPLAY") ?? "").is_empty() && (env("WAYLAND_DISPLAY") ?? "").is_empty() { return false }
+    (try Vault.read()) is .Ok(_)
+}
+
+/// The key of the vault. With `creates`, one is made when there is none; two first runs at once agree on one.
+priv fn master_key(creates: bool) -> Option<MasterKey> needs { Vault, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let held: Option<str> = match try Vault.read() { .Ok(k) => k.clone(), .Err(_) => return .None }
+    if held is .Some(text) { return MasterKey.parse(text) }
+    if !creates { return .None }
+    // With another home macOS has no keychain there and would put up a window.
+    if std.os.target() is .MacOs && (try std.sys.Fs.stat(std.path.join(omp.core.user_home(), "Library/Keychains/login.keychain-db"))) is .Err(_) { return .None }
+    let root = omp.core.base_root()
+    let made: Option<Option<str>> = try {
+        std.sys.Fs.make_dir_all(root)?
+        omp.util.with_file_lock(std.path.join(root, "credential-key"), { =>
+            if Vault.read()? is .None { Vault.write(std.enc.base64_str(random_bytes(32)?.view_of(), .Standard))? }
+            // What the vault gives back counts, not what it was given.
+            Vault.read()?
+        })?
+    }
+    match made { .Some(.Some(text)) => MasterKey.parse(text), _ => .None }
+}
+
+/// How many logins the file has and how many of them are sealed.
+priv fn sealed_count(path: str) -> (i64, i64) needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Err(_) { return (0, 0) }
+    let db = match move (try bsqlite.Database.open(path)) { .Ok(d) => move d, .Err(_) => return (0, 0) }
+    defer bsqlite.Database.close(move db)
+    (first_int(mut db, "SELECT count(*) FROM auth_credentials") ?? 0, first_int(mut db, "SELECT count(*) FROM auth_credentials WHERE salt IS NOT NULL") ?? 0)
+}
+
+/// How to open the store `path`: `let k = store_key(path)`, then `Book.File(path, k.key, k.seals)`. A store with sealed logins stays
+/// sealed and one with open logins stays open unless `auth.encrypt` says otherwise; an empty one is sealed where the vault answers
+/// without asking. Without a vault logins are written as they are.
+pub fn store_key(path: str) -> StoreKey needs { Vault, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (here, sealed_here) = sealed_count(path)
+    let (beside, sealed_beside) = sealed_count(own_path(path))
+    let has_sealed = sealed_here + sealed_beside > 0
+    let wish = sealing_wish()
+    let seals = wish ?? (has_sealed || here + beside == 0 && has_quiet_vault())
+    if !seals && !has_sealed { return StoreKey {} }
+    let key = master_key(seals)
+    StoreKey { seals: seals && key is .Some(_), key }
+}
+
+/// Writes every sealed row that `key` opens as plain text. The others stay as they are.
+priv fn unseal_rows(mut db: bsqlite.Database, key: MasterKey) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        for table in SEALED_TABLES {
+            if tx.query_params("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", [t(table)])?.is_empty() { continue }
+            for row in tx.query("SELECT id, data, salt FROM $table WHERE salt IS NOT NULL")?.rows {
+                let .Some(plain) = key.open(Sealed { data: row.vals[1].as_str() ?? "", salt: row.vals[2].as_str() ?? "" }) else { continue }
+                let _ = tx.exec_params("UPDATE $table SET data = ?, salt = NULL WHERE id = ?", [t(plain), row.vals[0].clone()])?
+            }
+        }
+    })?
+}
+
+/// Notes that logins are there which cannot be opened.
+priv fn note_sealed(mut db: bsqlite.Database, key: Option<MasterKey>, mut notes: Vec<LogNote>) needs { std.sys.Fs } {
+    for r in read_rows(mut db, "WHERE disabled_cause IS NULL AND salt IS NOT NULL", []) ?? [] {
+        if opened(r, key).data is .Null { notes.push(.Sealed { has_key: key is .Some(_) }); return }
+    }
+}
