@@ -146,7 +146,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Service tier and premium accounting
 
-- [ ] WIRE-077 (P2) Family of a model: Devin lane models → `devin`; OpenRouter/Stencil by model class; `openai`/`openai-codex` → openai; `anthropic-messages` → anthropic; `google`/`google-vertex` → google; OpenAI models on other relays (not Fireworks, not Copilot) → openai. packages/ai/src/types.ts:244
+- [x] WIRE-077 (P2) Family of a model: Devin lane models → `devin`; OpenRouter/Stencil by model class; `openai`/`openai-codex` → openai; `anthropic-messages` → anthropic; `google`/`google-vertex` → google; OpenAI models on other relays (not Fireworks, not Copilot) → openai. packages/ai/src/types.ts:244
 - [x] WIRE-078 (P2) `service_tier` is sent only where realized: never `auto`; OpenAI all; OpenRouter flex/scale/priority; Google flex/priority; Vertex/Fireworks priority; Codex gates `priority`/`scale`/`ultrafast` by the model's advertised list; unsupported `ultrafast` degrades to `priority`. packages/ai/src/types.ts:309
 - [ ] WIRE-079 (P2) Anthropic `priority` becomes `speed:"fast"` on first-party hosts; fast-mode SKUs always send it; Stencil never. packages/ai/src/types.ts:184
 - [ ] WIRE-080 (P2) A served/realized `priority` (and OpenAI `ultrafast`) counts 1 premium request; cost multiplier is the catalog's `serviceTierCost`, else 0.5 flex / 2 priority for OpenAI. packages/ai/src/types.ts:474
@@ -321,7 +321,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-218 (P2) Server-side `fallbacks`: `fallback` blocks mark the model switch, `model` and per-iteration cost reflect the serving model, tool events are held until safe. packages/ai/src/providers/anthropic.ts:1375
 - [ ] WIRE-219 (P2) A thinking block wrapped in `<thinking>` text is unwrapped and unsigned; signatures name `upstreamModel` and mark narration. packages/ai/src/providers/anthropic.ts:1121
 - [ ] WIRE-220 (P2) Message threads (`statefulResponses`/`PI_ANTHROPIC_MESSAGE_THREADS`) continue with `previous_message_id` for 270 s and replay unthreaded on thread errors. packages/ai/src/providers/anthropic-threads.ts:57
-- [ ] WIRE-221 (P2) Subscription slow mode reads `anthropic-ratelimit-unified-slow-*` headers, sends `anthropic-usage-limit: slow` and waits for capacity. packages/ai/src/providers/anthropic-slow-mode.ts:120
+- [x] WIRE-221 (P2) Subscription slow mode reads `anthropic-ratelimit-unified-slow-*` headers, sends `anthropic-usage-limit: slow` and waits for capacity. packages/ai/src/providers/anthropic-slow-mode.ts:120
 - [ ] WIRE-222 (P2) Cache keepalive touches `/v1/messages/cache_touch` every 30 s within 60 min of activity, giving up after 3 failures. packages/ai/src/providers/anthropic-cache-keepalive.ts:29
 - [ ] WIRE-223 (P2) `prewarm` sends a non-streaming `max_tokens:0` request and returns usage with `stopReason:"length"`; budget thinking, forced tool choice or structured output are errors. packages/ai/src/providers/anthropic.ts:954
 - [ ] WIRE-224 (P2) On-demand compaction (`compact-2026-09-04`) returns a signed summary payload, stop details `compaction`. packages/ai/src/providers/anthropic.ts:1295
@@ -532,14 +532,14 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 ### Dialects (text-encoded tool calling)
 - [ ] WIRE-395 (P2) For models used without native tool calling, a dialect renders the tool catalog and calling instructions into the system prompt from its embedded markdown and template. packages/ai/src/dialect/catalog.ts:24
 - [ ] WIRE-396 (P2) History tool calls and results are rewritten into the dialect's own text blocks; consecutive results are merged into one turn. packages/ai/src/dialect/history.ts:16
-- [ ] WIRE-397 (P2) A streaming scanner turns the dialect's markup in the reply text into normal thinking, text and tool-call events, holding back partial opening tags. packages/ai/src/dialect/owned-stream.ts:72
+- [x] WIRE-397 (P2) A streaming scanner turns the dialect's markup in the reply text into normal thinking, text and tool-call events, holding back partial opening tags. packages/ai/src/dialect/owned-stream.ts:72
 - [ ] WIRE-398 (P2) At stream end an unfinished in-band call gets invalid arguments `Incomplete in-band tool call`; the stop reason is toolUse with calls, length if truncated, else stop. packages/ai/src/dialect/owned-stream.ts:358
 - [ ] WIRE-399 (P2) String parameter values are coerced to the schema's types (numbers, booleans, objects, arrays) while schema strings stay strings; call ids are minted. packages/ai/src/dialect/coercion.ts:85
 - [ ] WIRE-400 (P2) `glm` dialect: `<tool_call>name` with `<arg_key>/<arg_value>` pairs. packages/ai/src/dialect/glm.ts:76
 - [ ] WIRE-401 (P2) `hermes` and `qwen3` dialects: JSON `{name, arguments}` inside `<tool_call>`, results in `<tool_response>`. packages/ai/src/dialect/hermes.ts:32
 - [ ] WIRE-402 (P2) `anthropic`, `minimax` and `xml` dialects: `<invoke>`/`<parameter>` blocks with their wrappers. packages/ai/src/dialect/anthropic.ts:80
-- [ ] WIRE-403 (P2) `kimi` and `deepseek` dialects: their special-token tool sections, with `functions.NAME:INDEX` ids for Kimi. packages/ai/src/dialect/kimi.ts:44
-- [ ] WIRE-404 (P2) Thinking tags and fences in plain text are split into thinking blocks, including an implied closing tag. packages/ai/src/dialect/thinking.ts:63
+- [x] WIRE-403 (P2) `kimi` and `deepseek` dialects: their special-token tool sections, with `functions.NAME:INDEX` ids for Kimi. packages/ai/src/dialect/kimi.ts:44
+- [x] WIRE-404 (P2) Thinking tags and fences in plain text are split into thinking blocks, including an implied closing tag. packages/ai/src/dialect/thinking.ts:63
 - [ ] WIRE-405 (P2) Tool examples can be rendered into the prompt in the dialect's call syntax. packages/ai/src/dialect/examples.ts:14
 - [ ] WIRE-406 (P3) `harmony`, `gemma`, `gemini` and `qwen-xml` scanners parse their formats. packages/ai/src/dialect/harmony.ts:46
 
