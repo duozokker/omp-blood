@@ -1,0 +1,204 @@
+/// Merge requests in worktrees of their own, and pushing them back.
+namespace omp.web
+
+/// The local branch of a merge request. The project is part of the name: numbers repeat between projects.
+priv fn mr_branch(project: str, number: u64) -> str { "mr-${fingerprint(project.lower(), 7)}-$number" }
+
+/// An address without login, fragment and secret parameters.
+priv fn safe_address(address: str) -> str {
+    let at = address.find("://") ?? return address.clone()
+    let plain = address.split("#")[0].clone()
+    let (front, query) = match (try plain.split_once("?")) { .Ok(p) => (p.before.clone(), p.after.clone()), _ => (plain.clone(), "") }
+    let rest = front[at + 3..front.len()].clone()
+    let host_end = rest.find("/") ?? rest.len()
+    if (try rest[0..host_end].rfind("@")) is .Ok(i) { rest = rest[i + 1..rest.len()].clone() }
+    let shown = query.split("&").map({ q =>
+        let name = q.split("=")[0]
+        if ["key", "token", "secret", "auth"].any({ w => name.lower().contains(w) }) { "$name=%5Bredacted%5D" } else { q.clone() }
+    })
+    "${front[0..at]}://$rest${if query.is_empty() { "" } else { "?${std.text.join(shown, "&")}" }}"
+}
+
+/// The project a merge request comes from. `data` is empty when a remote is known already.
+priv struct LabSource { project: str, data: std.json.Value, is_fork: bool }
+
+priv fn is_remote_of(address: str, s: LabSource) -> bool {
+    for key in ["http_url_to_repo", "ssh_url_to_repo"] { if omp.core.text_or(s.data, key, "") == address { return true } }
+    !s.project.is_empty() && (git_address(address) ?? "").lower() == s.project.lower()
+}
+
+/// The remotes and their addresses, `origin` first.
+priv fn remote_addresses(root: str) -> Vec<(str, str)> needs { Forge } {
+    let names = git_remotes(root)
+    let out: Vec<(str, str)> = []
+    for pass in [true, false] { for r in names { if (r == "origin") == pass { if git_line(root, ["remote", "get-url", r.clone()]) is .Some(a) { out.push((r.clone(), a.clone())) } } } }
+    out
+}
+
+priv fn known_remote(root: str, s: LabSource) -> Option<(str, str)> needs { Forge } {
+    let all = remote_addresses(root)
+    for (name, address) in all { if is_remote_of(address, s) { return .Some((name.clone(), address.clone())) } }
+    // A clone of a plain folder names no project, so there is nothing to compare.
+    if !s.is_fork && s.data is .Null && !all.is_empty() && all[0].0 == "origin" && git_address(all[0].1) is .None { return .Some(all[0].clone()) }
+    .None
+}
+
+priv fn lab_source(cwd: str, root: str, p: LabPlace, mr: std.json.Value) -> LabSource needs { Forge, std.sys.Env } fails { ForgeError } {
+    let (from, to) = (omp.core.uint_at(mr, "source_project_id"), omp.core.uint_at(mr, "target_project_id"))
+    if from is .Some(id) && to is .Some(other) && id != other {
+        let data = lab_get(cwd, p.host, "projects/$id")?
+        let path = omp.core.text_or(data, "path_with_namespace", "")
+        return LabSource { project: if path.is_empty() { "" } else { "${p.host}/$path" }, data, is_fork: true }
+    }
+    let s = LabSource { project: p.full(), data: .Null, is_fork: false }
+    if known_remote(root, s) is .None { s.data = lab_get(cwd, p.host, p.api())? }
+    s
+}
+
+priv fn lab_remote(root: str, s: LabSource) -> (str, str) needs { Forge } fails { ForgeError } {
+    if known_remote(root, s) is .Some(found) { return found }
+    let name = omp.core.text_or(s.data, "path_with_namespace", "")
+    let address = clone_address(git_line(root, ["remote", "get-url", "origin"]) ?? "", omp.core.text_or(s.data, "http_url_to_repo", ""), omp.core.text_or(s.data, "ssh_url_to_repo", ""))
+    if address.is_empty() { fail forge_error("Could not determine a clone URL for ${if name.is_empty() { "MR source" } else { name }}.") }
+    add_remote(root, if name.is_empty() { "fork" } else { name.split("/")[0].clone() }, address)?
+}
+
+priv fn check_out_mr(args: std.json.Value, mr: str, cwd: str) -> Checkout needs { Forge, ForgeMemory, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ForgeError } {
+    if mr.starts_with("-") { fail forge_error("Invalid MR identifier '$mr'. Pass an MR IID, URL, or branch name.") }
+    let p = lab_project(args, item_of(mr, "merge_requests").0, cwd)?
+    let n = mr_number(cwd, p, mr)?
+    let v = lab_get(cwd, p.host, p.api("merge_requests/$n"))?
+    if filled_at(v, "source_branch").is_empty() { fail forge_error("source branch must not be empty") }
+    let root = checkout_root(cwd)?
+    let source = lab_source(cwd, root, p, v)?
+    let turn = checkout_turn(root)?
+    let result = try placed_mr(v, p, n, source, root, is_set(args, "force"))
+    std.sys.Fs.Lock.release(move turn)
+    result?
+}
+
+/// Puts a worktree that exists already on the new head. Changes in it are never thrown away.
+priv fn move_worktree(path: str, commit: str) needs { Forge } fails { ForgeError } {
+    if !git_do(path, ["status", "--porcelain"])?.is_empty() { fail forge_error("Existing MR worktree at $path has uncommitted changes; commit or discard them before passing force=true.") }
+    let _ = git_do(path, ["reset", "--hard", commit.clone()])?
+    ()
+}
+
+priv fn placed_mr(v: std.json.Value, p: LabPlace, asked: u64, source: LabSource, root: str, force: bool) -> Checkout
+    needs { Forge, omp.core.Settings, std.sys.Fs, std.sys.Env } fails { ForgeError }
+{
+    let number = omp.core.uint_at(v, "iid") ?? asked
+    let (project, head) = (p.full().lower(), filled_at(v, "source_branch"))
+    let branch = mr_branch(project, number)
+    let known = worktrees_of(root)?
+    let owner = branch_setting(root, branch, "ompMrProject").lower()
+    if !owner.is_empty() && owner != project { fail forge_error("Local branch $branch belongs to $owner, not $project; refusing to overwrite its MR metadata.") }
+    let (remote, address) = lab_remote(root, source)?
+    let start = "refs/remotes/$remote/$head"
+    git_do(root, ["fetch", remote.clone(), "+refs/heads/$head:$start"], FETCH_TIMEOUT_MS)?
+    let fetched = git_do(root, ["rev-parse", "--verify", start.clone()])?
+    let wanted = omp.core.text_or(v, "sha", omp.core.text_or(deep(v, "diff_refs"), "head_sha", ""))
+    if !wanted.is_empty() && wanted != fetched { fail forge_error("Fetched $remote/$head (${short_sha(fetched, 12)}) does not match MR !$number head commit (${short_sha(wanted, 12)}).") }
+    let present = ""
+    for w in known { if w.branch == branch { present = w.path.clone() } }
+    if present.is_empty() { place_branch(root, branch, start, fetched, force)? } else if force && git_line(root, ["rev-parse", "refs/heads/$branch"]) != .Some(fetched) { move_worktree(present, start)? }
+    let url = omp.core.text_or(v, "web_url", p.web("merge_requests/$number"))
+    for (key, value) in [
+        ("remote", remote.clone()), ("merge", "refs/heads/$head"), ("pushRemote", remote.clone()), ("ompMrProject", project.clone()), ("ompMrSourceProject", source.project.lower()), ("ompMrHeadRef", head.clone())
+        ("ompMrUrl", url.clone()), ("ompMrIsCrossRepository", "${source.is_fork}"), ("ompMrAllowCollaboration", "${is_set(v, "allow_collaboration")}")
+    ] { if !value.is_empty() { git_do(root, ["config", "branch.$branch.$key", value.clone()])? } }
+    let id = fingerprint(known[0].path, 7)
+    let path = if present.is_empty() { add_worktree(root, branch, std.path.join(worktrees_dir(), "$branch-$id"), known)? } else { std.sys.Fs.resolve(present) ?? present }
+    let data = omp.core.Obj.new()
+    omp.core.each_field(v) { k, x => if k != "iid" && k != "web_url" { data.put(k, x.clone()) } }
+    data.uint("iid", number)
+    data.text("web_url", url)
+    data.flag("is_fork", source.is_fork)
+    data.text("project", p.full())
+    Checkout { data: omp.core.Obj.done(move data), branch, path, remote, address, head, is_reused: !present.is_empty() }
+}
+
+priv fn mr_checkout_text(c: Checkout) -> str {
+    let n = omp.core.uint_at(c.data, "iid") ?? 0
+    let out: Vec<str> = [if c.is_reused { "# Merge Request !$n Worktree" } else { "# Checked Out Merge Request !$n" }, ""]
+    for (label, key) in [("Title", "title"), ("URL", "web_url"), ("Target branch", "target_branch")] { field_at(mut out, label, c.data, key) }
+    for (label, value) in [("Source branch", c.head.clone()), ("Local branch", c.branch.clone()), ("Worktree", c.path.clone()), ("Remote", c.remote.clone()), ("Remote URL", safe_address(c.address))] { field(mut out, label, value) }
+    field_at(mut out, "Cross repository", c.data, "is_fork")
+    field_at(mut out, "Allow collaboration", c.data, "allow_collaboration")
+    out.push("")
+    out.push(if c.is_reused { "Reused the existing MR worktree." } else { "Created a dedicated worktree for this MR and configured the local branch to push back to the MR source branch." })
+    lines_text(out)
+}
+
+priv fn mr_checkout(args: std.json.Value, cwd: str) -> ForgeAnswer needs { Forge, ForgeMemory, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ForgeError } {
+    let wanted = names_at(args, "mr")
+    if wanted.is_empty() { wanted.push("") }
+    let done: Vec<Checkout> = []
+    let failures: Vec<(str, str)> = []
+    for mr in wanted { match (try check_out_mr(args, mr, cwd)) { .Ok(c) => done.push(c), .Err(e) => failures.push((mr.clone(), e.message)) } }
+    let failed = checkout_failures(failures, "MR", done.is_empty())?
+    let repo = filled_at(args, "repo")
+    let rows = done.map({ c => checkout_row(c, "mrIid", omp.core.uint_at(c.data, "iid") ?? 0, omp.core.text_or(c.data, "web_url", "")) })
+    let o = omp.core.Obj.new()
+    o.list("checkouts", rows)
+    if wanted.len() > 1 {
+        o.text_opt("repo", filled(if repo.is_empty() && failed.is_empty() { omp.core.text_or(done[0].data, "project", "") } else { repo }))
+        return ForgeAnswer { text: counted_checkouts("Merge Request", done.map({ c => mr_checkout_text(c) }), done.filter({ c => c.is_reused }).len(), wanted.len(), failed), details: omp.core.Obj.done(move o) }
+    }
+    let c = done[0].clone()
+    for (key, value) in [("repo", omp.core.text_or(c.data, "project", "")), ("branch", c.branch.clone()), ("worktreePath", c.path.clone()), ("remote", c.remote.clone()), ("remoteBranch", c.head.clone())] { o.text(key, value) }
+    ForgeAnswer { text: mr_checkout_text(c), details: with_source(omp.core.Obj.done(move o), omp.core.text_or(c.data, "web_url", "")) }
+}
+
+/// The branch a push is for, and the project it must belong to when the call names one.
+priv fn mr_to_push(args: std.json.Value, root: str, cwd: str) -> (str, str) needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env } fails { ForgeError } {
+    let named = names_at(args, "mr")
+    if named.len() > 1 { fail forge_error("mr_push accepts a single MR identifier.") }
+    let (branch, repo) = (filled_at(args, "ref"), filled_at(args, "repo"))
+    if branch.is_empty() && !named.is_empty() {
+        let p = lab_project(args, item_of(named[0], "merge_requests").0, cwd)?
+        let n = mr_number(cwd, p, named[0])?
+        return (mr_branch(p.full(), n), p.full().lower())
+    }
+    if branch.is_empty() { branch = current_branch(root)? }
+    (branch, if repo.is_empty() { "" } else { lab_project(args, "", cwd)?.full().lower() })
+}
+
+/// Fails unless a push goes to the project the merge request comes from: settings of a checkout may have been changed since.
+priv fn check_destination(remote: str, address: str, expected: str) fails { ForgeError } {
+    if expected.is_empty() { return }
+    if git_address(address) is .Some(found) {
+        if found.lower() != expected { fail forge_error("Push destination for remote '$remote' ($found) does not match MR source project '$expected'; refusing to push.") }
+        return
+    }
+    if address.starts_with("/") || address.starts_with("./") || address.starts_with("../") { return }
+    fail forge_error("Cannot verify push destination for remote '$remote' (${safe_address(address)}) against MR source project '$expected'; refusing to push.")
+}
+
+priv fn mr_push(args: std.json.Value, cwd: str) -> ForgeAnswer needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ForgeError } {
+    let root = checkout_root(cwd)?
+    let (branch, expected) = mr_to_push(args, root, cwd)?
+    if !has_branch(root, branch) { fail forge_error("local branch $branch does not exist") }
+    let head = branch_setting(root, branch, "ompMrHeadRef")
+    if head.is_empty() { fail forge_error("branch $branch has no MR push metadata; check it out via op: mr_checkout first") }
+    let url = branch_setting(root, branch, "ompMrUrl")
+    let (of_url, number) = item_of(url, "merge_requests")
+    let project = filled(branch_setting(root, branch, "ompMrProject").lower()) ?? of_url.lower()
+    if !expected.is_empty() && !project.is_empty() && expected != project { fail forge_error("Branch $branch is linked to $project, not $expected; refusing to push.") }
+    let remote = filled(branch_setting(root, branch, "pushRemote")) ?? branch_setting(root, branch, "remote")
+    if remote.is_empty() { fail forge_error("branch $branch has no configured push remote") }
+    let address = git_line(root, ["config", "--get", "remote.$remote.pushurl"]) ?? git_line(root, ["remote", "get-url", remote.clone()]) ?? ""
+    if address.is_empty() { fail forge_error("Remote '$remote' has no configured push URL; refusing to push.") }
+    check_destination(remote, address, filled(branch_setting(root, branch, "ompMrSourceProject").lower()) ?? project)?
+    let is_forced = is_set(args, "forceWithLease")
+    push_branch(root, branch, remote, head, is_forced)?
+    if number is .Some(n) { forget_item(n, of_url) }
+
+    let out: Vec<str> = ["# Pushed Merge Request Branch", ""]
+    for (label, value) in [("Local branch", branch.clone()), ("Remote", remote.clone()), ("Remote branch", head.clone()), ("Remote URL", safe_address(address)), ("MR", url.clone()), ("Force with lease", "$is_forced")] { field(mut out, label, value) }
+    out.push("Pushed $branch to $remote:$head.")
+    let o = omp.core.Obj.new()
+    o.text_opt("repo", filled(of_url))
+    for (key, value) in [("branch", branch.clone()), ("remote", remote.clone()), ("remoteBranch", head.clone())] { o.text(key, value) }
+    ForgeAnswer { text: lines_text(out), details: with_source(omp.core.Obj.done(move o), url) }
+}
