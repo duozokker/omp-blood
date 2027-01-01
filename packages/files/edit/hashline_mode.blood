@@ -15,12 +15,17 @@ priv fn apply_tagged(mut store: omp.files.SnapshotStore, path: str, key: str, ta
     let blocks = edits.any({ e => e.act is .Block { line: _ } })
     if blocks && !live && before.is_none() { fail stale_tag(mut store, path, key, now, tag, named) }
     let base = match before { .Some(b) if !live => b.text.clone(), _ => now.clone() }
-    let plain = resolve_blocks(edits, base.split("\n"), false, mut warnings)?
+    let code = CodeKind.of(path)
+    let resolved = resolve_blocks(edits, base, code, false, mut warnings)?
+    let plain = resolved.edits.clone()
     check_pastes(plain, clip)?
     let check = SeenCheck { path: path.clone(), key: key.clone(), tag: tag.clone(), text: base.clone(), named: named.clone(), edits: edits.clone(), columns: columns ?? 0 }
+    // An insertion behind a block leaves its lines alone.
+    for b in resolved.blocks { if b.verb == .Replace || b.verb == .Cut { check.named.append_cloned(range_lines(b.lines)) } }
+    check.named = sorted_set(check.named)
     if live {
         if columns.is_some() { check.run(mut store)? }
-        let applied = apply_lines(now, plain, mut clip)?
+        let applied = apply_lines(now, plain, resolved.blocks, code, mut clip)?
         warnings.append_cloned(applied.warnings)
         applied.warnings = warnings
         return applied
@@ -28,14 +33,14 @@ priv fn apply_tagged(mut store: omp.files.SnapshotStore, path: str, key: str, ta
     // Without a line to find again, the tag is the only sign that the model has seen the file.
     if plain.is_empty() || (named.is_empty() && before.is_none()) { fail stale_tag(mut store, path, key, now, tag, named) }
     if named.is_empty() {
-        let applied = apply_lines(now, plain, mut clip)?
+        let applied = apply_lines(now, plain, resolved.blocks, code, mut clip)?
         warnings.push("Applied the `PUT <1:`/`PUT >$:` edit despite a stale snapshot tag (file changed since your read) — head/tail position is content-independent. Re-read if the drift was unexpected.")
         warnings.append_cloned(applied.warnings)
         applied.warnings = warnings
         return applied
     }
     let newest = match (store.head(key), before) { (.Some(h), .Some(b)) => h.text == b.text, _ => false }
-    let found: Option<AppliedLines> = if before.is_some() { recover_edits(base, now, newest, plain, mut clip) } else { .None }
+    let found: Option<AppliedLines> = if before.is_some() { recover_edits(base, now, newest, plain, resolved.blocks, code, mut clip) } else { .None }
     let .Some(applied) = found else { fail stale_tag(mut store, path, key, now, tag, named) }
     if columns.is_some() {
         check.now = .Some(now.clone())
@@ -95,9 +100,21 @@ priv fn HashlineCall.claim(mut c: HashlineCall, key: str, path: str) fails { Edi
     c.files.insert(key.clone(), path.clone())
 }
 
+/// A range that ends before it starts may mean the block that begins there.
+priv fn HashSection.with_block_hint(s: HashSection, e: EditError, rules: Rules) -> EditError needs { std.sys.Fs } {
+    let (line, form) = e.block_form ?? return e.clone()
+    let target = (try rules.resolve(s.path)).ok() ?? return e.clone()
+    let found = (try rules.read(target)).ok() ?? return e.clone()
+    let text = match found { .Some(source) => source.text.clone(), .None => return e.clone() }
+    let tree = CodeKind.of(s.path).tree(text) ?? return e.clone()
+    let b = tree.block_at(text, line.to_u32()) ?? return e.clone()
+    if b.lines.start.to_u64() != line || b.lines.end <= b.lines.start { return e.clone() }
+    EditError { kind: e.kind.clone(), message: "${e.message} The syntactic block beginning at $line ends at ${b.lines.end}, so `$form` is also valid." }
+}
+
 priv fn HashlineCall.stage(mut c: HashlineCall, s: HashSection, rules: Rules, session: str) -> Staged
     needs { std.sys.Fs, std.sys.Random, omp.files.FileState } fails { EditError } {
-    let parsed = s.parse(false)?
+    let parsed = match (try s.parse(false)) { .Ok(p) => p, .Err(e) => return fail s.with_block_hint(e, rules) }
     let removes = parsed.whole == .Some(.Remove)
     let warnings = parsed.warnings.clone()
     let target = rules.resolve(s.path)?
@@ -130,6 +147,7 @@ priv fn HashlineCall.stage(mut c: HashlineCall, s: HashSection, rules: Rules, se
     if removes { f.op = .Delete } else if applied.first.is_some() { f.first = applied.first }
     f.move_to = to
     f.warnings = warnings
+    f.lead = applied.blocks.map({ b => b.told() })
     f.tagged = true
     f.registers = .Some(c.clip.named.clone())
     f
@@ -228,7 +246,7 @@ priv fn preview_tagged(s: HashSection, rules: Rules, streaming: bool, session: s
     let out = Shown { path: path.clone(), op: .Some(if removes { .Delete } else { .Update }) }
     if parsed.whole is .Some(.MoveTo(to)) { if !streaming { out.rename = .Some(to.clone()) } }
     if streaming {
-        let (diff, first) = arriving_diff(source.text, parsed.edits, mut clip)
+        let (diff, first) = arriving_diff(path, source.text, parsed.edits, mut clip)
         if diff.is_empty() && parsed.whole.is_none() { fail apply_error("No changes would be made to $path.") }
         out.diff = .Some(diff)
         out.first = first
@@ -241,17 +259,17 @@ priv fn preview_tagged(s: HashSection, rules: Rules, streaming: bool, session: s
         out.diff = .Some("")
         return out
     }
-    let diff = LineDiff.of(source.text, applied.text).numbered(2, false)
+    let diff = LineDiff.in_file(path, source.text, applied.text).numbered(2, false)
     out.diff = .Some(diff.diff)
     out.first = if applied.first.is_some() { applied.first } else { diff.first }
     out
 }
 
 /// The rows an edit adds and removes, op by op, while it is still being written.
-priv fn arriving_diff(text: str, edits: Vec<LineEdit>, mut clip: Clipboard) -> (str, Option<u64>) {
+priv fn arriving_diff(path: str, text: str, edits: Vec<LineEdit>, mut clip: Clipboard) -> (str, Option<u64>) {
     let lines = text.split("\n")
     let unused: Vec<str> = []
-    let blocks = (try resolve_blocks(edits, lines, true, mut unused)).ok() ?? []
+    let blocks = match (try resolve_blocks(edits, text, if edits.any({ e => e.act is .Block { line: _ } }) { CodeKind.of(path) } else { CodeKind {} }, true, mut unused)) { .Ok(r) => r.edits.clone(), .Err(_) => [] }
     let trial = clip.clone()
     let plain: Vec<LineEdit> = []
     match (try resolve_pastes(blocks, lines, mut trial, true, mut unused)) {
