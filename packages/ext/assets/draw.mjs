@@ -209,11 +209,11 @@ export function place(slot, key, content, options) {
 	const name = `${slot}:${key}`;
 	placed.get(name)?.close();
 	placed.delete(name);
-	const show = rows => tell("ui", { slot, key, rows, options });
+	const show = (rows, drawn) => tell("ui", { slot, key, rows, options, drawn });
 	if (content === undefined || content === null) return show(null);
-	if (typeof content !== "function") return show([content].flat().flatMap(line => String(line).split("\n")));
+	if (typeof content !== "function") return show([content].flat().map(String));
 	try {
-		placed.set(name, new View(host => content(host, themeNow()), { onRows: show, onError: error => reportError("<ui>", slot, error) }));
+		placed.set(name, new View(host => content(host, themeNow()), { onRows: rows => show(rows, true), onError: error => reportError("<ui>", slot, error) }));
 	} catch (error) {
 		show(null);
 		reportError("<ui>", slot, error);
