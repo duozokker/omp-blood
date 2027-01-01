@@ -1,0 +1,340 @@
+/// The cache of fetched issues, pull requests and diffs: `~/.omp/cache/github-cache.db`. Every job opens the file, does its work and
+/// closes it. A file that cannot be used means no cache, never a failed read.
+namespace omp.web
+
+/// Which view: `kind` is `issue`, `pr` or `pr-diff` on GitHub, `gl-issue`, `mr` or `mr-diff` on GitLab. `auth` tells the accounts apart.
+priv struct ViewKey { auth: str, repo: str, kind: str, number: u64, comments: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum Freshness { Missed, Fresh, Refreshed, Stale, Off }
+
+/// A view with its age.
+pub struct ForgeView { pub view: FreshView, pub freshness: Freshness, pub at: i64 }
+
+priv struct CachedView { view: FreshView, at: i64, revision: str }
+
+priv const VIEWS_SCHEMA: str = "
+CREATE TABLE IF NOT EXISTS github_view_cache (
+    auth_key TEXT NOT NULL, repo TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('issue','pr','pr-diff','mr','mr-diff','gl-issue')),
+    number INTEGER NOT NULL, include_comments INTEGER NOT NULL, fetched_at INTEGER NOT NULL,
+    payload TEXT NOT NULL, rendered TEXT NOT NULL, source_url TEXT, revision TEXT,
+    PRIMARY KEY (auth_key, repo, kind, number, include_comments)
+);
+CREATE TABLE IF NOT EXISTS github_view_cache_generation (
+    auth_key TEXT NOT NULL, repo TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('issue','pr','pr-diff')),
+    number INTEGER NOT NULL, include_comments INTEGER NOT NULL, fetched_at INTEGER NOT NULL, retained_at INTEGER NOT NULL,
+    payload TEXT NOT NULL, rendered TEXT NOT NULL, source_url TEXT,
+    PRIMARY KEY (auth_key, repo, kind, number, include_comments, fetched_at)
+);
+CREATE TABLE IF NOT EXISTS github_forge_index (
+    auth_key TEXT NOT NULL, repo TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('pr','issue')),
+    number INTEGER NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL, author TEXT NOT NULL, updated_at TEXT NOT NULL, fetched_at INTEGER NOT NULL,
+    PRIMARY KEY (auth_key, repo, kind, number)
+);
+CREATE INDEX IF NOT EXISTS idx_github_view_cache_fetched ON github_view_cache(fetched_at);
+CREATE INDEX IF NOT EXISTS idx_github_view_cache_generation_retained ON github_view_cache_generation(retained_at);
+CREATE INDEX IF NOT EXISTS idx_github_forge_index_repo ON github_forge_index(auth_key, repo, fetched_at DESC);
+"
+
+priv const OF_KEY: str = "auth_key = ? AND repo = ? AND kind = ? AND number = ? AND include_comments = ?"
+
+priv fn cache_path() -> str needs { std.sys.Env } { env("OMP_GITHUB_CACHE_DB") ?? std.path.join(omp.core.config_root(), "cache/github-cache.db") }
+
+priv fn open_cache() -> bsqlite.Database needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let path = cache_path()
+    if !(std.sys.Fs.exists(path) ?? false) {
+        if (try std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")) is .Err(_) { fail bsqlite.Error.Io }
+        // Issue texts can be private: only the owner may read the file.
+        if (try omp.util.write_file_atomically(path, "")) is .Err(_) { fail bsqlite.Error.Io }
+    }
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    match (try prepare_cache(mut db)) {
+        .Ok(_) => db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+priv fn prepare_cache(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.seconds(5))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let version = db.query("PRAGMA user_version")?.rows[0].vals[0].as_i64() ?? 0
+    if version >= 6 { return }
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    // Before version 5 the kinds were others; the rows can be fetched again.
+    if version < 5 { let _ = db.exec("DROP TABLE IF EXISTS github_view_cache")? }
+    let _ = db.exec(VIEWS_SCHEMA)?
+    if !db.query("PRAGMA table_info(github_view_cache)")?.rows.any({ r => column_text(r, 1) == "revision" }) { let _ = db.exec("ALTER TABLE github_view_cache ADD COLUMN revision TEXT")? }
+    let _ = db.exec("PRAGMA user_version = 6")?
+}
+
+priv fn column_text(r: bsqlite.OutRow, i: u64) -> str { match r.vals[i] { .Text(b) => std.text.from_utf8_lossy(b.view_of()), _ => "" } }
+
+priv fn text_arg(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn int_arg(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+
+/// Runs the statements in one transaction; nothing happens when the cache cannot be used.
+priv fn change_cache(steps: Vec<(str, Vec<bsqlite.OwnedVal>)>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let done: Result<(), bsqlite.Error> = try {
+        let db = open_cache()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        defer { if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") } }
+        for (sql, args) in steps { let _ = db.exec_params(sql, args.view_of())? }
+        let _ = db.exec("COMMIT")?
+    }
+    done is .Ok(_)
+}
+
+/// The rows of one question, none when the cache cannot be used.
+priv fn cache_rows(sql: str, args: Vec<bsqlite.OwnedVal>) -> Vec<bsqlite.OutRow> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let found: Result<Vec<bsqlite.OutRow>, bsqlite.Error> = try {
+        let db = open_cache()?
+        defer bsqlite.Database.close(move db)
+        db.query_params(sql, args.view_of())?.rows
+    }
+    match move found { .Ok(rows) => rows, .Err(_) => [] }
+}
+
+/// A repository as it stands in a row: small letters, and no host when it is the one `gh` takes anyway.
+priv fn row_repo(repo: str, kind: str) -> str needs { std.sys.Env } {
+    let lower = repo.lower()
+    if kind == "mr" || kind == "mr-diff" || kind == "gl-issue" { return lower }
+    let r = repo_ref(lower)
+    if r.host == default_gh_host() { r.slug } else { lower }
+}
+
+priv fn key_args(k: ViewKey) -> Vec<bsqlite.OwnedVal> needs { std.sys.Env } {
+    [text_arg(k.auth), text_arg(row_repo(k.repo, k.kind)), text_arg(k.kind), int_arg(k.number.to_i64()), int_arg(if k.comments { 1 } else { 0 })]
+}
+
+priv fn read_cached(k: ViewKey) -> Option<CachedView> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let rows = cache_rows("SELECT fetched_at, payload, rendered, source_url, revision FROM github_view_cache WHERE $OF_KEY", key_args(k))
+    if rows.is_empty() { return .None }
+    let r = rows[0]
+    let payload = std.json.Value.parse(column_text(r, 1)) ?? return .None
+    .Some(CachedView { view: FreshView { text: column_text(r, 2), payload, address: column_text(r, 3) }, at: r.vals[0].as_i64() ?? 0, revision: column_text(r, 4) })
+}
+
+priv fn write_cached(k: ViewKey, v: FreshView, at: i64, revision: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let args = key_args(k)
+    for a in [int_arg(at), text_arg(v.payload.encode()), text_arg(v.text), or_null(v.address), or_null(revision)] { args.push(a.clone()) }
+    let steps: Vec<(str, Vec<bsqlite.OwnedVal>)> = [("INSERT OR REPLACE INTO github_view_cache (auth_key, repo, kind, number, include_comments, fetched_at, payload, rendered, source_url, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args)]
+    if k.kind == "issue" || k.kind == "pr" { if omp.core.text_at(v.payload, "title") is .Some(_) { steps.push(index_step(k.auth, row_repo(k.repo, k.kind), known_item(k.kind, k.number, v.payload), at)) } }
+    let _ = change_cache(steps)
+}
+
+priv fn or_null(s: str) -> bsqlite.OwnedVal { if s.is_empty() { .Null } else { text_arg(s) } }
+
+// What fills `#123`
+
+/// An issue or pull request seen before.
+pub struct KnownItem { pub kind: str, pub number: u64, pub title: str, pub state: str = "", pub author: str = "", pub updated: str = "" }
+
+priv fn known_item(kind: str, number: u64, v: std.json.Value) -> KnownItem {
+    let author = omp.core.text_or(deep(v, "author"), "login", omp.core.text_or(v, "author", ""))
+    KnownItem { kind: kind.clone(), number, title: omp.core.text_or(v, "title", ""), state: omp.core.text_or(v, "state", ""), author, updated: omp.core.text_or(v, "updatedAt", omp.core.text_or(v, "updated_at", "")) }
+}
+
+priv fn index_step(auth: str, repo: str, i: KnownItem, at: i64) -> (str, Vec<bsqlite.OwnedVal>) {
+    let args: Vec<bsqlite.OwnedVal> = [text_arg(auth), text_arg(repo), text_arg(i.kind), int_arg(i.number.to_i64()), text_arg(i.title), text_arg(i.state), text_arg(i.author), text_arg(i.updated), int_arg(at)]
+    ("INSERT OR REPLACE INTO github_forge_index (auth_key, repo, kind, number, title, state, author, updated_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", args)
+}
+
+/// Keeps the items of a list for the completion of `#123`.
+pub fn learn_items(repo: str, items: Vec<KnownItem>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let auth = gh_account() ?? return
+    if !items.is_empty() { let _ = change_cache(items.map({ i => index_step(auth, row_repo(repo, "pr"), i, now_ms()) })) }
+}
+
+/// The 200 items of a repository changed last, and when the newest of them was fetched.
+pub fn known_items(repo: str) -> (Vec<KnownItem>, Option<i64>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let auth = gh_account() ?? return ([], .None)
+    let rows = cache_rows("SELECT kind, number, title, state, author, updated_at, fetched_at FROM github_forge_index WHERE auth_key = ? AND repo = ? ORDER BY updated_at DESC, number DESC LIMIT 200", [text_arg(auth), text_arg(row_repo(repo, "pr"))])
+    let latest: Option<i64> = .None
+    for r in rows { let at = r.vals[6].as_i64() ?? 0; if at > (latest ?? 0) { latest = .Some(at) } }
+    (rows.map({ r => KnownItem { kind: column_text(r, 0), number: (r.vals[1].as_i64() ?? 0).to_u64(), title: column_text(r, 2), state: column_text(r, 3), author: column_text(r, 4), updated: column_text(r, 5) } }), latest)
+}
+
+// Accounts
+
+/// A short name for the account behind a program: a fingerprint of its tokens and its settings file. Without either nothing is cached,
+/// so no row is ever shown to another account.
+priv fn account_of(host: str, variables: Vec<str>, settings: str, title: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let parts: Vec<str> = ["host:$host"]
+    for name in variables { if std.sys.Env.var(name) is .Some(v) { if !v.is_empty() { parts.push("$name:$v") } } }
+    let text: Option<str> = try std.sys.Fs.read_text(settings)
+    if text is .Some(t) { parts.push("$title:$t") }
+    if parts.len() == 1 { return .None }
+    .Some("$host:${fingerprint(std.text.join(parts.map({ p => "${p.len()}:$p" }), "|"), 16)}")
+}
+
+priv fn gh_account() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let folder = match env("GH_CONFIG_DIR") { .Some(d) => d, .None => std.path.join(env("XDG_CONFIG_HOME") ?? std.path.join(omp.core.user_home(), ".config"), "gh") }
+    account_of(default_gh_host(), ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"], std.path.join(folder, "hosts.yml"), "hosts")
+}
+
+// Forgetting
+
+/// Forgets what was fetched about one number, in `repo` or everywhere, after something changed it.
+pub fn forget_item(number: u64, repo: str = "") needs { ForgeMemory, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    ForgeMemory.note_change()
+    let n = int_arg(number.to_i64())
+    if repo.is_empty() {
+        let _ = change_cache([("DELETE FROM github_view_cache WHERE number = ?", [n.clone()]), ("DELETE FROM github_forge_index WHERE number = ?", [n])])
+        return
+    }
+    let (hub, lab) = (text_arg(row_repo(repo, "pr")), text_arg(row_repo(repo, "mr")))
+    let _ = change_cache([("DELETE FROM github_view_cache WHERE number = ? AND repo IN (?, ?)", [n.clone(), hub.clone(), lab]), ("DELETE FROM github_forge_index WHERE number = ? AND repo = ?", [n, hub])])
+}
+
+/// Forgets a whole repository, or everything.
+pub fn forget_repo(repo: str = "") needs { ForgeMemory, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    ForgeMemory.note_change()
+    if repo.is_empty() {
+        let _ = change_cache([("DELETE FROM github_view_cache", []), ("DELETE FROM github_forge_index", [])])
+        return
+    }
+    let (hub, lab) = (text_arg(row_repo(repo, "pr")), text_arg(row_repo(repo, "mr")))
+    let _ = change_cache([("DELETE FROM github_view_cache WHERE repo IN (?, ?)", [hub.clone(), lab]), ("DELETE FROM github_forge_index WHERE repo = ?", [hub])])
+}
+
+/// Forgets the pull requests of a repository after a push; issues stay.
+pub fn forget_requests(repo: str) needs { ForgeMemory, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    ForgeMemory.note_change()
+    let (hub, lab) = (text_arg(row_repo(repo, "pr")), text_arg(row_repo(repo, "mr")))
+    let _ = change_cache([
+        ("DELETE FROM github_view_cache WHERE (repo = ? AND kind IN ('pr', 'pr-diff')) OR (repo = ? AND kind IN ('mr', 'mr-diff'))", [hub.clone(), lab])
+        ("DELETE FROM github_forge_index WHERE repo = ? AND kind = 'pr'", [hub])
+    ])
+}
+
+// Looking up
+
+@derive(Copy)
+priv struct Lifetimes { soft: i64, hard: i64, is_on: bool }
+
+priv fn lifetimes() -> Lifetimes needs { omp.core.Settings } {
+    Lifetimes {
+        soft: (omp.core.setting_uint("github.cache.softTtlSec", 300) * 1_000).to_i64(), hard: (omp.core.setting_uint("github.cache.hardTtlSec", 604_800) * 1_000).to_i64()
+        is_on: omp.core.setting_flag("github.cache.enabled", true)
+    }
+}
+
+priv fn sweep(now: i64, hard: i64) needs { ForgeMemory, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !ForgeMemory.is_sweep_due(now) { return }
+    let old = int_arg(now - hard)
+    let _ = change_cache([
+        ("DELETE FROM github_view_cache WHERE fetched_at < ?", [old.clone()])
+        ("DELETE FROM github_view_cache_generation WHERE retained_at < ?", [old.clone()])
+        ("DELETE FROM github_forge_index WHERE fetched_at < ?", [old])
+    ])
+}
+
+/// Something open can be merged or closed at any moment, often by the agent itself.
+priv fn is_open(v: std.json.Value) -> bool { let s = omp.core.text_or(v, "state", "").lower(); s == "open" || s == "opened" }
+
+priv fn fetch_view(cwd: str, k: ViewKey) -> FreshView needs { Forge, std.sys.Env } fails { ForgeError } {
+    match k.kind {
+        "issue" => fetch_issue(cwd, k.repo, k.number, k.comments)?,
+        "pr" => fetch_pr(cwd, k.repo, k.number, k.comments)?,
+        "pr-diff" => fetch_diff(cwd, k.repo, k.number)?,
+        "mr" => fetch_mr(cwd, k.repo, k.number, k.comments)?,
+        "mr-diff" => fetch_mr_diff(cwd, k.repo, k.number)?,
+        _ => fetch_lab_issue(cwd, k.repo, k.number)?,
+    }
+}
+
+priv fn revision_of(cwd: str, k: ViewKey) -> Option<str> needs { Forge, std.sys.Env } {
+    if k.kind == "mr-diff" { mr_diff_revision(cwd, k.repo, k.number) } else { diff_revision(cwd, k.repo, k.number) }
+}
+
+/// Fetches and keeps a view. A diff is kept only when the commits it lies between are the same before and after.
+priv fn fetch_and_keep(cwd: str, k: ViewKey, freshness: Freshness, revision: str) -> ForgeView needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ForgeError } {
+    let changes = ForgeMemory.changes()
+    let view = fetch_view(cwd, k)?
+    let at = now_ms()
+    let keeps = true
+    if !revision.is_empty() {
+        match revision_of(cwd, k) {
+            .Some(after) => if after != revision { fail forge_error("Diff revision changed while fetching; try again.") },
+            .None => { keeps = false },
+        }
+    }
+    if keeps && changes == ForgeMemory.changes() { write_cached(k, view, at, revision) }
+    ForgeView { view, freshness, at }
+}
+
+/// The view, from the cache while it is young enough; a failed refresh shows the old one.
+priv fn look_up(cwd: str, k: ViewKey) -> ForgeView needs { Forge, ForgeMemory, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ForgeError } {
+    let life = lifetimes()
+    let now = now_ms()
+    if !life.is_on || k.auth.is_empty() || k.repo.is_empty() { return ForgeView { view: fetch_view(cwd, k)?, freshness: if k.repo.is_empty() { .Missed } else { .Off }, at: now } }
+    sweep(now, life.hard)
+    let is_diff = k.kind.ends_with("-diff")
+    let revision = ""
+    if is_diff {
+        revision = revision_of(cwd, k) ?? ""
+        if revision.is_empty() { return ForgeView { view: fetch_view(cwd, k)?, freshness: .Missed, at: now_ms() } }
+    }
+    let .Some(was) = read_cached(k) else { return fetch_and_keep(cwd, k, .Missed, revision)? }
+    let age = now - was.at
+    if age > life.hard {
+        let _ = change_cache([("DELETE FROM github_view_cache WHERE $OF_KEY", key_args(k))])
+        return fetch_and_keep(cwd, k, .Missed, revision)?
+    }
+    let soft = if is_open(was.view.payload) { std.num.min(life.soft, 15_000) } else { life.soft }
+    if if is_diff { was.revision == revision } else { age <= soft } { return ForgeView { view: was.view, freshness: .Fresh, at: was.at } }
+    if is_diff { return fetch_and_keep(cwd, k, .Refreshed, revision)? }
+    fetch_and_keep(cwd, k, .Refreshed, "") ?? ForgeView { view: was.view, freshness: .Stale, at: was.at }
+}
+
+/// How old a view is, in words.
+priv fn age_note(v: ForgeView, now: i64) -> str {
+    if v.freshness == .Missed || v.freshness == .Refreshed { return "Fetched live" }
+    if v.freshness == .Off { return "Cache disabled; fetched live" }
+    let s = std.num.max(0, (now - v.at + 500) / 1_000)
+    let old = if s < 60 { "${s}s ago" } else { if s < 3_600 { "${(s + 30) / 60}m ago" } else { "${(s + 1_800) / 3_600}h ago" } }
+    if v.freshness == .Stale { "WARNING: showing cached content from $old; live refresh failed" } else { "Cached: $old" }
+}
+
+// Pinned diffs of `/review`
+
+/// Keeps one diff for good under the time it was fetched, so that a later refresh does not change what a review points at. Gives the
+/// number to read it with (`?at=`): the next free one when another diff took that time.
+pub fn pin_diff(repo: str, number: u64, diff: str, at: i64) -> Option<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let k = ViewKey { auth: gh_account() ?? return .None, repo: repo.clone(), kind: "pr-diff", number }
+    for id in at..at + 1_000 {
+        let args = key_args(k)
+        args.push(int_arg(id))
+        let was = cache_rows("SELECT rendered FROM github_view_cache_generation WHERE $OF_KEY AND fetched_at = ?", args)
+        if was.is_empty() {
+            for a in [int_arg(now_ms()), text_arg("{}"), text_arg(diff)] { args.push(a.clone()) }
+            let sql = "INSERT INTO github_view_cache_generation (auth_key, repo, kind, number, include_comments, fetched_at, retained_at, payload, rendered) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            return if change_cache([(sql, args)]) { .Some(id) } else { .None }
+        }
+        if column_text(was[0], 0) == diff {
+            args.insert(0, int_arg(now_ms())) ?? ()
+            return if change_cache([("UPDATE github_view_cache_generation SET retained_at = ? WHERE $OF_KEY AND fetched_at = ?", args)]) { .Some(id) } else { .None }
+        }
+    }
+    .None
+}
+
+/// A diff kept with `pin_diff`, while it is not too old.
+priv fn pinned_diff(repo: str, number: u64, at: i64) -> Option<ForgeView> needs { ForgeMemory, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let life = lifetimes()
+    sweep(now_ms(), life.hard)
+    if !life.is_on { return .None }
+    let args = key_args(ViewKey { auth: gh_account() ?? return .None, repo: repo.clone(), kind: "pr-diff", number })
+    args.push(int_arg(at))
+    let rows = cache_rows("SELECT rendered, retained_at FROM github_view_cache_generation WHERE $OF_KEY AND fetched_at = ?", args)
+    if rows.is_empty() || now_ms() - (rows[0].vals[1].as_i64() ?? 0) > life.hard { return .None }
+    .Some(ForgeView { view: FreshView { text: column_text(rows[0], 0) }, freshness: .Fresh, at })
+}

@@ -1,0 +1,590 @@
+/// The daemon's loop: connections, their requests, the units, and when it is time to go.
+namespace omp.daemon
+
+/// A line may carry a whole environment.
+const MOST_LINE: u64 = 16_777_216
+/// Who does not read what it asked for is cut off here.
+const MOST_WAITING: u64 = 67_108_864
+/// How often processes are looked at while some run, and how often anything is.
+const BUSY_MS: u64 = 15
+const CALM_MS: u64 = 100
+/// The one who started the daemon gets this long to connect.
+const FIRST_MS: u64 = 3_000
+/// The last answers get this long to go out.
+const FAREWELL_MS: u64 = 1_000
+
+pub struct Settings {
+    /// Which program this is, see [[omp.daemon.build_id]].
+    pub build: str
+    pub place: Place
+    /// Listen there instead of on the socket.
+    pub tcp: Option<(str, u16)> = .None
+    /// How long it stays when nobody needs it; `.None` is for ever.
+    pub idle_exit_ms: Option<u64> = .Some(3_000)
+    /// How long units wait for clients that lost their connection.
+    pub lease_grace_ms: u64 = 15_000
+}
+
+/// What the environment says.
+pub fn Settings.here(build: str) -> Settings needs { std.sys.Env } fails { DaemonError } {
+    Settings {
+        build: build.clone(), place: Place.here(), tcp: tcp_address()?, idle_exit_ms: grace_ms("OMP_DAEMON_IDLE_GRACE_MS", 3_000, true)
+        lease_grace_ms: grace_ms("OMP_DAEMON_RESUME_LEASE_GRACE_MS", 15_000, false) ?? 15_000
+    }
+}
+
+priv linear struct Peer {
+    id: u64
+    fd: std.os.Fd
+    into: std.bytes.Bytes
+    out: std.bytes.Bytes
+    /// It said hello with the right token.
+    known: bool
+    build: str
+    has_program: bool
+    watches: bool
+    /// The unit it is a raw line to; empty while it speaks the protocol.
+    tunnel: str
+    /// Closes when everything is out.
+    ending: bool
+    gone: bool
+}
+
+priv linear struct Daemon {
+    settings: Settings
+    token: str
+    started_ms: u64
+    table: Table
+    peers: Vec<Peer>
+    tasks: Vec<Task>
+    ids: u64
+    /// A client was here, so the first wait is over.
+    served: bool
+    /// Since when nobody needs it.
+    idle_since: Option<u64>
+    /// Somebody asked it to end.
+    leaving: bool
+}
+
+/// Runs the daemon until nobody needs it any more, a client ends it, or `is_over` says so. `ready` is called once it can be
+/// reached. The caller holds the lock.
+pub fn serve(s: Settings, ready: || -> () from { ready }, is_over: || -> bool from { is_over })
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, pty.PtySys, std.os.Libc } fails { DaemonError }
+{
+    let token = s.place.secret() catch { e => fail DaemonError { message: "$e" } }
+    prepare_store(s.place.database()) catch { e => fail DaemonError { message: "Cannot open ${s.place.database()}: ${bsqlite.error_text(e)}" } }
+    let listener = listen(s)?
+    defer std.sys.Net.close_quiet(move listener)
+    defer { if s.tcp is .None { let _ = try std.sys.Fs.remove(s.place.socket()) } }
+    let poller = std.sys.Poll.open() catch { e => fail DaemonError { message: "$e" } }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch { e => fail DaemonError { message: "$e" } }
+    let table = Table {
+        place: s.place.clone(), units: [], lives: Vec.new_linear<Live>(), subscriptions: Map.new(), readers: Map.new(), hold_until: 0
+        lease_grace: s.lease_grace_ms, closing: false, events: [], raw: []
+    }
+    let d = Daemon { settings: s.clone(), token, started_ms: unix_ms(), table: move table, peers: Vec.new_linear<Peer>(), tasks: [], ids: 0, served: false, idle_since: .None, leaving: false }
+    d.table.restore()
+    ready()
+    let events: Vec<std.sys.PollEvent> = []
+    while !d.leaving && !is_over() {
+        let wait = if d.table.lives.len_linear() > 0 || !d.tasks.is_empty() || d.has_mail() { BUSY_MS } else { CALM_MS }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(wait * 1_000_000))
+        d.welcome(listener, mut poller)
+        d.turn()
+        if d.is_unneeded() { break }
+    }
+    d.close_down()
+    let Daemon { table: rest, peers, .. } = move d
+    let Table { lives, .. } = move rest
+    lives.drain_with(|move one| drop_live(move one))
+    peers.drain_with(|move p| hang_up(move p))
+}
+
+priv fn drop_live(move one: Live) needs { std.sys.Process, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let Live { link, .. } = move one
+    Link.leave(move link)
+}
+
+priv fn hang_up(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn listen(s: Settings) -> std.os.Fd from {} needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns } fails { DaemonError } {
+    let .Some((host, port)) = s.tcp else {
+        // The lock is ours, so whatever is there belongs to a daemon that is gone.
+        let _ = try std.sys.Fs.remove(s.place.socket())
+        return omp.collab.listen_local(s.place.socket()) catch { e => fail DaemonError { message: "$e" } }
+    }
+    let found = std.sys.Dns.resolve(host) catch { _ => fail DaemonError { message: "Cannot resolve $host" } }
+    let ip = std.sys.IpAddr.parse(if found.is_empty() { host } else { found[0] }) catch { _ => fail DaemonError { message: "Cannot resolve $host" } }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, port), std.sys.ListenOptions { backlog: 16 }) catch { e => fail DaemonError { message: "$e" } }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    move fd
+}
+
+// Connections.
+
+fn Daemon.welcome(mut d: Daemon, listener: std.os.Fd, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    loop {
+        let came = if d.settings.tcp is .Some(_) { try std.sys.Net.accept(listener) } else { try std.sys.Unix.accept(listener) }
+        match move came {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                d.ids += 1
+                let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: d.ids }, std.sys.Interest.of(.Readable))
+                d.peers.push_linear(Peer { id: d.ids, fd: move fd, into: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), known: false, build: "", has_program: false, watches: false, tunnel: "", ending: false, gone: false })
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+fn Daemon.has_mail(d: Daemon) -> bool {
+    for n in 0..d.peers.len_linear() { if !d.peers[n].out.is_empty() || d.peers[n].ending { return true } }
+    false
+}
+
+fn Daemon.seat(d: Daemon, conn: u64) -> Option<u64> {
+    for n in 0..d.peers.len_linear() { if d.peers[n].id == conn { return .Some(n) } }
+    .None
+}
+
+/// Takes in what a connection sent.
+fn Peer.read(mut p: Peer) needs { std.sys.Net } {
+    while p.into.len() <= MOST_LINE {
+        match (try std.sys.Net.recv_upto(p.fd, mut p.into, 262_144)) {
+            .Ok(0) => {
+                p.gone = true
+                return
+            },
+            .Ok(_) => {},
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { p.gone = true }
+                return
+            },
+        }
+    }
+    // A raw line has no lines to be too long.
+    if p.tunnel.is_empty() && std.bytes.find_byte_opt(p.into.view_of(), 10) is .None { p.gone = true }
+}
+
+/// Hands over as much as it takes.
+fn Peer.write(mut p: Peer) needs { std.sys.Net } {
+    let at: u64 = 0
+    while at < p.out.len() {
+        match (try std.sys.Net.send_from(p.fd, p.out, at)) {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { p.gone = true }
+                break
+            },
+        }
+    }
+    p.out.consume(at)
+    if p.out.len() > MOST_WAITING || (p.ending && p.out.is_empty()) { p.gone = true }
+}
+
+fn Peer.say(mut p: Peer, line: str) {
+    if !p.tunnel.is_empty() { return }
+    p.out.push_str(line)
+    p.out.push_byte(10)
+}
+
+fn Peer.next_line(mut p: Peer) -> Option<str> {
+    let end = std.bytes.find_byte_opt(p.into.view_of(), 10)?
+    let text = std.text.from_utf8_lossy(p.into.view_range(0, end))
+    p.into.consume(end + 1)
+    .Some(text)
+}
+
+priv fn good(id: str, value: std.json.Value) -> str {
+    let o = omp.core.Obj.new()
+    o.text("id", id)
+    o.flag("ok", true)
+    o.put("result", value.clone())
+    omp.core.Obj.encode(move o)
+}
+
+priv fn bad(id: str, why: str) -> str {
+    let o = omp.core.Obj.new()
+    o.text("id", id)
+    o.flag("ok", false)
+    o.text("error", why)
+    omp.core.Obj.encode(move o)
+}
+
+fn Daemon.answer(mut d: Daemon, conn: u64, line: str) { if d.seat(conn) is .Some(n) { d.peers[n].say(line) } }
+
+// One turn.
+
+fn Daemon.turn(mut d: Daemon)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, pty.PtySys, std.os.Libc }
+{
+    for n in 0..d.peers.len_linear() {
+        d.peers[n].read()
+        loop {
+            if !d.peers[n].tunnel.is_empty() || d.peers[n].ending { break }
+            let line = d.peers[n].next_line() ?? break
+            if line.trim().is_empty() { continue }
+            if d.peers[n].known { d.take_request(n, line) } else { d.greet(n, line) }
+        }
+        d.feed_unit(n)
+    }
+    d.table.turn(mono())
+    d.look_at_tasks()
+    d.deliver()
+    d.part()
+}
+
+/// The first line of a connection: who it is, and whether it knows the secret.
+fn Daemon.greet(mut d: Daemon, n: u64, line: str) needs { std.sys.Process } {
+    let v = std.json.Value.parse(line) ?? .Null
+    let client = omp.core.at(v, "client") ?? .Null
+    let version = omp.core.uint_at(v, "v")
+    let program = omp.core.at(client, "exe")
+    let why = if version is .None || omp.core.text_at(v, "token") is .None || !(client is .Object { .. }) { "Malformed daemon hello" } else if omp.core.uint_at(client, "pid") is .None || omp.core.text_at(client, "build") is .None || !(program is .Some(.List(_))) {
+        "Malformed daemon hello client"
+    } else if version != .Some(PROTOCOL) { "Daemon protocol $PROTOCOL does not match client protocol ${version ?? 0}" } else if omp.core.text_or(v, "token", "") != d.token { "Daemon authentication failed" } else { "" }
+    let o = omp.core.Obj.new()
+    if !why.is_empty() {
+        o.text("error", why)
+        d.peers[n].say(omp.core.Obj.encode(move o))
+        d.peers[n].ending = true
+        return
+    }
+    d.served = true
+    d.peers[n].known = true
+    d.peers[n].build = omp.core.text_or(client, "build", "")
+    d.peers[n].has_program = !omp.core.items_at(client, "exe").is_empty()
+    let me = omp.core.Obj.new()
+    me.uint("pid", std.sys.Process.pid().to_u64())
+    me.text("build", d.settings.build)
+    me.uint("startedAt", d.started_ms)
+    o.uint("v", PROTOCOL)
+    o.put("daemon", omp.core.Obj.done(move me))
+    o.put("caps", empty())
+    d.peers[n].say(omp.core.Obj.encode(move o))
+}
+
+fn Daemon.take_request(mut d: Daemon, n: u64, line: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, pty.PtySys, std.os.Libc }
+{
+    let v = std.json.Value.parse(line) ?? .Null
+    let id = omp.core.text_or(v, "id", "unknown")
+    let conn = d.peers[n].id
+    let .Some(op) = omp.core.text_at(v, "op") else {
+        d.peers[n].say(bad(id, "Malformed daemon request"))
+        return
+    }
+    if d.leaving {
+        d.peers[n].say(bad(id, "Daemon is restarting"))
+        return
+    }
+    match op {
+        "ping" => {
+            let o = omp.core.Obj.new()
+            o.uint("pid", std.sys.Process.pid().to_u64())
+            o.text("build", d.settings.build)
+            d.peers[n].say(good(id, omp.core.Obj.done(move o)))
+        },
+        "watch" => {
+            d.peers[n].watches = true
+            d.peers[n].say(good(id, empty()))
+        },
+        "cancel" => {
+            let asked = omp.core.text_or(v, "requestId", "")
+            let hit = false
+            for i in 0..d.tasks.len() { if d.tasks[i].conn == conn && d.tasks[i].id == asked && d.tasks[i].aim is .Wait { .. } | .Logs { .. } { hit = true } }
+            if hit { d.cancel(conn, asked) }
+            let o = omp.core.Obj.new()
+            o.flag("cancelled", hit)
+            d.peers[n].say(good(id, omp.core.Obj.done(move o)))
+        },
+        "attach" => match d.attachable(omp.core.at(v, "unit") ?? .Null) {
+            .Ok((unit, value)) => {
+                d.peers[n].say(good(id, value))
+                d.peers[n].tunnel = unit
+            },
+            .Err(why) => d.peers[n].say(bad(id, why)),
+        },
+        "upgrade" => d.upgrade(n, id),
+        "shutdown" => {
+            d.peers[n].say(good(id, empty()))
+            d.leaving = true
+        },
+        _ => match (try d.table.ask(conn, op, v, mono())) {
+            .Ok(.Now { value }) => d.peers[n].say(good(id, value)),
+            .Ok(.Later { aim, ms }) => d.tasks.push(Task { conn, id, aim, until: mono() + ms }),
+            .Err(e) => d.peers[n].say(bad(id, e.message)),
+        },
+    }
+}
+
+fn Daemon.cancel(mut d: Daemon, conn: u64, id: str) {
+    for task in d.tasks.clone() {
+        if task.conn != conn || task.id != id { continue }
+        let (unit, what) = match task.aim { .Wait { unit, .. } => (unit.clone(), "wait cancelled"), .Logs { unit, .. } => (unit.clone(), "logs request cancelled"), _ => continue }
+        let key = match d.table.find(unit) { .Some(i) => d.table.units[i].card.key.clone(), .None => unit }
+        d.answer(conn, bad(id, "Unit $key $what"))
+    }
+    d.tasks = d.tasks.filter({ t => t.conn != conn || t.id != id })
+}
+
+fn Daemon.attachable(d: Daemon, what: std.json.Value) -> Result<(str, std.json.Value), str> {
+    let i = match (try d.table.look_up(what)) { .Ok(i) => i, .Err(e) => return .Err(e.message.clone()) }
+    let c = d.table.units[i].card
+    if d.table.units[i].lister != 0 || c.state.is_over() { return .Err("Unit ${c.key} does not accept tunnels") }
+    .Ok((c.id.clone(), d.table.card_answer(i)))
+}
+
+/// A newer client wants its own build here. This daemon cannot turn into it and keep its processes, so it goes only while
+/// it has none to lose, and the client starts the next one.
+fn Daemon.upgrade(mut d: Daemon, n: u64, id: str) {
+    let why = if !d.peers[n].has_program { "no-exe" } else if !is_newer(d.peers[n].build, d.settings.build) { "not-newer" } else if d.table.units.any({ u => u.lister == 0 && !u.card.state.is_over() && u.card.policy.survive != "detached" }) {
+        "busy"
+    } else { "" }
+    let o = omp.core.Obj.new()
+    o.flag("reexec", why.is_empty())
+    if !why.is_empty() { o.text("reason", why) }
+    d.peers[n].say(good(id, omp.core.Obj.done(move o)))
+    if why.is_empty() { d.leaving = true }
+}
+
+/// Passes on what came over a raw line.
+fn Daemon.feed_unit(mut d: Daemon, n: u64) {
+    if d.peers[n].tunnel.is_empty() || d.peers[n].into.is_empty() { return }
+    if d.table.live_of(d.peers[n].tunnel) is .Some(at) { d.table.lives[at].input.push_bytes(d.peers[n].into.view_of()) }
+    d.peers[n].into.consume(d.peers[n].into.len())
+}
+
+fn Daemon.look_at_tasks(mut d: Daemon) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, pty.PtySys } {
+    let waiting = std.mem.take(mut d.tasks)
+    let left: Vec<Task> = []
+    for task in waiting {
+        let one = task.clone()
+        match (try d.table.step(mut one, mono())) {
+            .Ok(.None) => left.push(one),
+            .Ok(.Some(value)) => d.answer(one.conn, good(one.id, value)),
+            .Err(e) => {
+                if one.aim is .Ready { lease, .. } { d.table.unlease(mono(), 0, { id, _ => id == lease }) }
+                d.answer(one.conn, bad(one.id, e.message))
+            },
+        }
+    }
+    d.tasks = left
+}
+
+/// Hands events and raw output to the connections they are for.
+fn Daemon.deliver(mut d: Daemon) {
+    for (conn, line) in std.mem.take(mut d.table.events) {
+        for n in 0..d.peers.len_linear() { if d.peers[n].id == conn || (conn == 0 && d.peers[n].watches) { d.peers[n].say(line) } }
+    }
+    for (unit, data) in std.mem.take(mut d.table.raw) {
+        for n in 0..d.peers.len_linear() { if d.peers[n].tunnel == unit && !d.peers[n].ending { d.peers[n].out.push_bytes(data.view_of()) } }
+    }
+    for n in 0..d.peers.len_linear() {
+        if d.peers[n].tunnel.is_empty() { continue }
+        let runs = match d.table.find(d.peers[n].tunnel) { .Some(i) => !d.table.units[i].card.state.is_over(), .None => false }
+        if !runs { d.peers[n].ending = true }
+    }
+}
+
+/// Sends what waits and takes leave of connections that ended.
+fn Daemon.part(mut d: Daemon) needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let n: u64 = 0
+    while n < d.peers.len_linear() {
+        d.peers[n].write()
+        if !d.peers[n].gone {
+            n += 1
+            continue
+        }
+        let conn = d.peers[n].id
+        if move (try d.peers.swap_remove(n)) is .Ok(p) { hang_up(move p) }
+        d.table.unlease(mono(), d.settings.lease_grace_ms, { _, by => by == conn })
+        for (owner, reader) in d.table.readers.clone().entries() { if reader.0 == conn { let _ = d.table.readers.remove(owner) } }
+        loop {
+            let mine: Option<u64> = .None
+            for i in 0..d.table.units.len() { if d.table.units[i].lister == conn { mine = .Some(i) } }
+            d.table.drop_unit(mine ?? break)
+        }
+        // A start that began goes on, or a unit that was stopped for it would stay away.
+        d.tasks = d.tasks.filter({ t => t.conn != conn || t.aim is .Open { .. } | .Restart { .. } })
+        for i in 0..d.tasks.len() { if d.tasks[i].conn == conn { d.tasks[i].conn = 0 } }
+    }
+}
+
+fn Daemon.is_unneeded(mut d: Daemon) -> bool needs { std.sys.Clock } {
+    let now = mono()
+    if d.peers.len_linear() > 0 || !d.tasks.is_empty() || d.table.is_needed(now) {
+        d.idle_since = .None
+        return false
+    }
+    let since = d.idle_since ?? now
+    d.idle_since = .Some(since)
+    let .Some(grace) = d.settings.idle_exit_ms else { return false }
+    now >= since + if d.served { grace } else { std.num.max(grace, FIRST_MS) }
+}
+
+/// Ends every unit that does not outlive the daemon, and lets the last answers out.
+fn Daemon.close_down(mut d: Daemon)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, pty.PtySys, std.os.Libc }
+{
+    d.leaving = true
+    d.table.closing = true
+    d.tasks = []
+    let now = mono()
+    for id in d.table.units.map({ u => u.card.id.clone() }) {
+        let i = d.table.find(id) ?? continue
+        if d.table.units[i].lister != 0 {
+            d.table.drop_unit(i)
+            continue
+        }
+        // What was asked to stop is stopped all the same.
+        if d.table.units[i].card.policy.survive == "detached" && d.table.units[i].stopping.is_empty() {
+            d.table.refresh(i, now)
+            d.table.save(i)
+        } else { d.table.stop(i, 2_000, "daemon exited", now) }
+    }
+    loop {
+        d.turn()
+        let busy = d.table.units.any({ u => !u.card.state.is_over() && (u.card.policy.survive != "detached" || !u.stopping.is_empty()) })
+        if !busy && (!d.has_mail() || mono() > now + FAREWELL_MS) { break }
+        std.sys.Clock.sleep(std.time.millis(BUSY_MS.to_i64()))
+    }
+}
+
+// After a daemon before this one.
+
+/// How long what a crashed daemon left gets to end, and how long until it must be over.
+priv const LEFT_TERM_MS: u64 = 500
+priv const LEFT_KILL_MS: u64 = 1_500
+
+/// Ends the processes that a crashed daemon left behind, those of its units that were not to outlive it.
+priv fn end_left(left: Vec<Kept>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let members: Vec<omp.shell.Proc> = []
+    for k in left {
+        let pid = k.card.pids[0]
+        let found = kin_now(pid, k.began, true)
+        signal_all(first_told(k.program, pid, found), 15)
+        members.append_cloned(found)
+    }
+    for (signal, ms) in [(0i32, LEFT_TERM_MS), (9, LEFT_KILL_MS)] {
+        if signal > 0 { signal_all(still_there(members), signal) }
+        let until = mono() + ms
+        while mono() < until && !still_there(members).is_empty() { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+}
+
+/// Whether the process of a stored unit runs on under the next daemon.
+priv fn Kept.goes_on(k: Kept) -> bool { k.card.policy.survive == "detached" && k.card.state != .Stopping }
+
+/// Reads the units of the last daemon. Detached ones run on and are taken back; the others are ended. Only a process that
+/// its row proves to be omp's gets a signal. If one still runs then, the board says that it is left.
+pub fn Table.restore(mut t: Table) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let rows = stored_units(t.place.database())
+    end_left(rows.filter({ k => k.card.kind == "proc" && !k.card.state.is_over() && !k.goes_on() && k.proves() }))
+    // Only now, or the clients of the others would lose the time that this took.
+    let now = mono()
+    for k in rows {
+        if k.card.kind != "proc" || (k.program is .None && !k.card.adopted) {
+            let _ = try forget_unit(t.place.database(), k.card.id)
+            continue
+        }
+        let c = k.card.clone()
+        c.leases = 0
+        c.idle_ms = .None
+        let u = Unit { card: c, program: k.program.clone(), began: k.began, offset: k.offset, capable: k.capable, subscription: k.subscription.clone(), pending: k.pending.clone(), lines: Lines.new(), used: now }
+        if !u.card.owner.is_empty() && k.capable { t.subscriptions.insert(u.card.owner.clone(), k.subscription.clone()) }
+        u.forget_output()
+        let was_live = !u.card.state.is_over()
+        let pid = if u.card.pids.is_empty() { 0 } else { u.card.pids[0] }
+        let runs = was_live && is_same(pid, u.began)
+        if runs && k.goes_on() {
+            u.proven = k.proves()
+            if u.card.state == .Ready {
+                u.ready_log = .None
+                u.log_ready = true
+                u.port_ready = true
+            }
+            u.card.supervised = false
+            u.not_before = now + t.lease_grace
+            t.units.push(u)
+            let i = t.units.len() - 1
+            t.read_detached(i, true, now)
+            let notify = match t.units[i].program { .Some(p) => p.notify.clone(), .None => "" }
+            if !notify.is_empty() { if omp.shell.watch_for(notify, false, false, now) is .Ok(w) { t.units[i].watches.push(w) } }
+            t.save(i)
+            continue
+        }
+        if was_live {
+            u.card.state = .Exited
+            u.card.pids = []
+            u.card.exited_ms = .Some(unix_ms())
+            u.card.exit_reason = if runs { "daemon exited; process $pid still runs" } else { "daemon exited" }
+            u.card.pending = []
+            u.began = .None
+            if !u.card.owner.is_empty() && u.capable && u.pending.is_empty() { u.pending.push(completion_of(u.card)) }
+        }
+        t.units.push(u)
+        t.save(t.units.len() - 1)
+    }
+}
+
+// The program.
+
+/// Takes the lock that only one daemon holds. Nothing when another one has it, or is about to take it back.
+priv fn take_lock(p: Place) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    omp.collab.private_dir(p.dir)?
+    let fd = std.sys.Fs.open(p.lock(), .ReadWriteCreate)?
+    let held = try std.sys.Fs.lock(fd, .RangeExclusive { start: 0, len: 0 })
+    let theirs = match p.replacing() { .Some(pid) => pid != std.sys.Process.pid().to_u64(), .None => false }
+    if held is .Err(_) || theirs {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let _ = try std.sys.Fs.remove(p.handover())
+    .Some(move fd)
+}
+
+/// What hears the signals that end the daemon.
+priv linear struct Ear { signals: Option<std.sys.SignalWatcher> }
+
+/// True once a signal asked the daemon to end.
+priv fn was_told(ear: Ear) -> bool needs { std.sys.Signals } {
+    match ear.signals { .Some(s) => (std.sys.Signals.try_recv(s) ?? .None) is .Some(_), .None => false }
+}
+
+/// Everything the program `omp __omp_worker_daemon` does. Answers its exit code and what it has to say about a failure.
+pub fn run_daemon(build: str) -> (u8, str)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Signals, pty.PtySys
+        std.os.Libc
+    }
+{
+    let place = Place.here()
+    let lock = match move (try take_lock(place)) {
+        .Ok(.Some(fd)) => move fd,
+        .Ok(.None) => return (0, ""),
+        .Err(e) => return (1, "$e"),
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let ear = Ear { signals: move (try std.sys.Signals.open([.Term, .Hup, .Int])).ok() }
+    let started = std.sync.Shared.new_mutex<bool>(false)
+    defer started.release_mutex()
+    let done = try {
+        serve(Settings.here(build)?, || {
+            std.sync.Shared.with_mutex(started) { mut b => b = true }
+            let _ = try std.sys.Fs.remove(place.failure())
+            let _ = try std.sys.Fs.remove(place.claim())
+        }, || was_told(ear))?
+    }
+    let Ear { signals } = move ear
+    if move signals is .Some(s) { let _ = try std.sys.Signals.close(move s) }
+    let .Err(e) = done else { return (0, "") }
+    if std.sync.Shared.with_mutex(started, { mut b => b }) { return (1, e.message) }
+    // The first failure of its kind is told; repeats only count up, and hold clients back.
+    let f = place.record_failure(place.address(), e.message, "")
+    (1, if f.attempts > 1 { "" } else { f.describe(place) })
+}

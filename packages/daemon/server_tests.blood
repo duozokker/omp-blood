@@ -1,0 +1,512 @@
+/// A daemon on a real socket in a temp folder, with real programs; the cases are upstream's `proc-units.test.ts`,
+/// `unit-lifecycle.test.ts`, `proc-adopt.test.ts`, `board-register.test.ts` and `store.test.ts`.
+///
+/// Unlike upstream this port signals a process that is not its child only if its start is the recorded one; for the others the
+/// tests ask that they live on.
+namespace omp.daemon
+
+priv const LEASE_GRACE: u64 = 400
+
+priv fn who() -> Caller { Caller { build: "0.0.0-test", program: [] } }
+
+/// Runs `job` with a client of a daemon in `dir`. Ending it ends the daemon.
+@inline
+priv fn with_daemon(dir: str, job: |mut Client| -> () from { job })
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let p = Place { dir: dir.clone() }
+    omp.collab.private_dir(dir)?
+    let over = std.sync.Shared.new_mutex<bool>(false)
+    let up = std.sync.Shared.new_mutex<bool>(false)
+    defer over.release_mutex()
+    defer up.release_mutex()
+    scope {
+        let a = fork {
+            (try serve(Settings { build: "0.0.0-test", place: Place { dir: dir.clone() }, idle_exit_ms: .None, lease_grace_ms: LEASE_GRACE }, || std.sync.Shared.with_mutex(up, { mut u => u = true }), || std.sync.Shared.with_mutex(over, { mut o => o }))) is .Ok(_)
+        }
+        for _ in 0..1000u64 {
+            if std.sync.Shared.with_mutex(up, { mut u => u }) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let there = match move (Client.probe(p, who())) {
+            .Some(c) => {
+                job(mut c)
+                Client.close(move c)
+                true
+            },
+            .None => false,
+        }
+        std.sync.Shared.with_mutex(over) { mut o => o = true }
+        let fine = std.tasks.Task.join_ok(move a)
+        assert there && fine
+    }
+}
+
+priv layer Real = { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks }
+
+/// Sends a request written as JSON. A refusal is a text.
+priv fn ask(mut c: Client, request: str) -> std.json.Value needs { std.sys.Net, std.sys.Clock } {
+    let v = std.json.Value.parse(request) ?? .Null
+    match (try c.ask(omp.core.text_or(v, "op", ""), { mut o => omp.core.each_field(v, { k, x => if k != "op" { o.put(k, x.clone()) } }) })) { .Ok(r) => r, .Err(e) => .Str(e.message.clone()) }
+}
+
+priv fn refused(v: std.json.Value, why: str) -> bool { (v.as_str() ?? "").contains(why) }
+
+priv fn nobody() -> Card { Card { id: "", kind: "", scope: .Global, key: "", label: "", generation: "", created_ms: 0, started_ms: 0, policy: Policy {} } }
+priv fn unit_in(v: std.json.Value) -> Card { Card.from_json(omp.core.at(v, "unit") ?? .Null) ?? nobody() }
+priv fn look(mut c: Client, key: str) -> Card needs { std.sys.Net, std.sys.Clock } { unit_in(ask(mut c, "{\"op\":\"describe\",\"unit\":\"$key\"}")) }
+priv fn stop(mut c: Client, key: str) -> std.json.Value needs { std.sys.Net, std.sys.Clock } { ask(mut c, "{\"op\":\"stop\",\"unit\":\"$key\",\"timeoutMs\":1000}") }
+priv fn exit_of(mut c: Client, key: str, ms: u64) -> Card needs { std.sys.Net, std.sys.Clock } { unit_in(ask(mut c, "{\"op\":\"wait\",\"unit\":\"$key\",\"for\":\"exit\",\"timeoutMs\":$ms}")) }
+
+/// Whether `text` shows up in the lines of a unit.
+priv fn prints(mut c: Client, key: str, text: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    omp.core.flag_at(ask(mut c, "{\"op\":\"wait\",\"unit\":\"$key\",\"for\":\"ready\",\"pattern\":\"$text\",\"timeoutMs\":8000}"), "matched") ?? false
+}
+
+priv fn log_of(mut c: Client, key: str, more: str) -> str needs { std.sys.Net, std.sys.Clock } { omp.core.text_or(ask(mut c, "{\"op\":\"logs\",\"unit\":\"$key\",\"lines\":100,\"timeoutMs\":0$more}"), "text", "") }
+
+priv fn sh(key: str, script: str) -> Order {
+    Order { scope: .Global, key: key.clone(), program: .Some(Program { application: "/bin/sh", args: ["-c", script.clone()], env: [("PATH", "/usr/local/bin:/usr/bin:/bin")], cwd: "/tmp" }) }
+}
+
+priv fn with_policy(o: Order, policy: str) -> Order { Order { policy: std.json.Value.parse(policy) ?? .Null, ..o.clone() } }
+
+priv fn ready_on(o: Order, log: str, ms: u64) -> Order {
+    let p = o.program.clone() ?? Program { application: "", cwd: "" }
+    Order { program: .Some(Program { ready: .Some(Ready { log: log.clone(), timeout_ms: ms }), ..p }), ..o.clone() }
+}
+
+priv fn heard(mut c: Client, until: u64) -> str needs { std.sys.Net, std.sys.Clock } { match (try c.peer.line(MOST_LINE, until)) { .Ok(.Some(line)) => line.clone(), _ => "" } }
+
+/// The first event called `word` that comes within five seconds.
+priv fn told(mut c: Client, word: str) -> std.json.Value needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..500u64 {
+        for e in c.take_events() ?? [] { if omp.core.text_or(e, "ev", "") == word { return e.clone() } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .Null
+}
+
+/// Opens it; a refusal is a unit without an id whose label says why.
+priv fn open(mut c: Client, o: Order) -> Opened needs { std.sys.Net, std.sys.Clock } {
+    match (try c.open(o)) { .Ok(x) => x.clone(), .Err(e) => Opened { card: Card { label: e.message.clone(), ..nobody() }, lease: "", created: false } }
+}
+
+priv fn lives(c: Card) -> bool needs { std.sys.Fs } { !c.pids.is_empty() && is_same(c.pids[0], .None) }
+
+priv fn is_gone(pid: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500u64 {
+        if !is_same(pid, .None) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn write_down(said: std.sync.Shared<std.sync.Mutex<str>>, line: str) { std.sync.Shared.with_mutex(said) { mut s => s = "$s$line\n" } }
+
+/// A process the daemon knows nothing of.
+priv fn stranger() -> std.sys.IoChild from {} needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sleep")
+    cmd.args = ["60"]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+test "readiness, logs, waits, input, signals and ends of a service" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        with_daemon(t.path().clone(), { mut c =>
+            let web = open(mut c, ready_on(sh("web", "echo booting; sleep 0.2; echo \"listening on 8123\"; exec sleep 30"), "listening on (\\d+)", 5_000))
+            assert web.created && web.card.state == .Ready && web.card.ready_match == "listening on 8123" && web.card.pending.is_empty() && !web.lease.is_empty()
+            let again = open(mut c, sh("web", "echo other"))
+            assert !again.created && again.card.id == web.card.id && again.card.pids == web.card.pids
+            let slow = open(mut c, ready_on(sh("slow", "echo booting; exec sleep 30"), "^never$", 300)).card
+            assert slow.state == .Starting && slow.pending == ["log"] && lives(slow)
+
+            let _ = open(mut c, ready_on(sh("counter", "i=1; while [ $$i -le 20 ]; do echo \"line $$i\"; i=$$((i+1)); done; exec sleep 30"), "^line 20$", 5_000))
+            assert log_of(mut c, "counter", ",\"head\":true").starts_with("line 1\nline 2\n") && log_of(mut c, "counter", "").ends_with("line 19\nline 20\n")
+            assert log_of(mut c, "counter", ",\"grep\":\"^line 1\\\\d$\"").split("\n").len() == 11
+            assert look(mut c, "counter").output_bytes == 151
+
+            let _ = open(mut c, sh("exiter", "echo \"port=4321\"; read go; exit 4"))
+            let hit = ask(mut c, "{\"op\":\"wait\",\"unit\":\"exiter\",\"for\":\"ready\",\"pattern\":\"port=(\\\\d+)\",\"timeoutMs\":5000}")
+            assert omp.core.text_or(hit, "match", "") == "port=4321"
+            let late = ask(mut c, r#"{"op":"wait","unit":"exiter","for":"ready","pattern":"^never$","timeoutMs":150}"#)
+            assert omp.core.flag_at(late, "matched") == .Some(false) && unit_in(late).state == .Running
+            let _ = ask(mut c, "{\"op\":\"send\",\"unit\":\"exiter\",\"data\":\"go\\n\"}")
+            let over = exit_of(mut c, "exiter", 5_000)
+            assert over.state == .Failed && over.exit_code == .Some(4)
+
+            let _ = open(mut c, ready_on(sh("trapper", "trap 'echo caught-term; exit 7' TERM; echo armed; while :; do sleep 0.05; done"), "^armed$", 5_000))
+            assert ask(mut c, r#"{"op":"send","unit":"trapper","signal":"SIGTERM"}"#).as_str() is .None
+            assert exit_of(mut c, "trapper", 5_000).exit_code == .Some(7) && log_of(mut c, "trapper", "").contains("caught-term")
+            assert refused(ask(mut c, r#"{"op":"send","unit":"trapper","data":"late"}"#), "is failed")
+            assert refused(ask(mut c, r#"{"op":"send","unit":"trapper","signal":"SIGTERM"}"#), "is failed")
+            assert refused(ask(mut c, r#"{"op":"describe","unit":"nobody"}"#), "Unknown unit nobody") && refused(ask(mut c, r#"{"op":"dance","unit":"web"}"#), "Unknown daemon operation dance")
+
+            let first = web.card.pids[0]
+            let after = unit_in(stop(mut c, "web"))
+            assert after.state == .Exited && after.exit_reason == "stopped" && is_gone(first)
+        })?
+    }
+}
+
+test "a generation that is over is not stopped, a stop reaches descendants, and waits are cancelled" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let note = std.path.join(t.path().clone(), "child")
+        with_daemon(std.path.join(t.path().clone(), "d"), { mut c =>
+            let before = open(mut c, sh("gen", "exec sleep 30")).card
+            let now = unit_in(ask(mut c, r#"{"op":"restart","unit":"gen"}"#))
+            assert now.generation != before.generation && is_gone(before.pids[0])
+            assert unit_in(ask(mut c, "{\"op\":\"stop\",\"unit\":\"gen\",\"generation\":\"${before.generation}\",\"timeoutMs\":1000}")).state == .Running && lives(now)
+            assert unit_in(ask(mut c, "{\"op\":\"stop\",\"unit\":\"gen\",\"generation\":\"${now.generation}\",\"timeoutMs\":1000}")).state == .Exited && is_gone(now.pids[0])
+
+            // A child in a session of its own that ignores TERM.
+            for on_terminal in [false, true] {
+                let o = ready_on(sh("deep-$on_terminal", "setsid sh -c 'trap \"\" TERM; echo $$$$ > $note; while :; do sleep 0.05; done' & while [ ! -s $note ]; do sleep 0.02; done; echo up; wait"), "up", 5_000)
+                let p = o.program.clone() ?? Program { application: "", cwd: "" }
+                let made = open(mut c, Order { program: .Some(Program { pty: on_terminal, ..p }), ..o })
+                let child = std.text.parse_u64((std.sys.Fs.read_text(note) ?? "").trim()) ?? 0
+                assert made.card.state == .Ready && child > 1 && is_same(child, .None)
+                assert unit_in(ask(mut c, "{\"op\":\"stop\",\"unit\":\"deep-$on_terminal\",\"timeoutMs\":300}")).state == .Exited && is_gone(child)
+                let _ = try std.sys.Fs.remove(note)
+            }
+
+            let _ = open(mut c, sh("quiet", "exec sleep 30"))
+            let until = std.sys.Clock.now() + 5_000_000_000
+            let _ = try c.peer.send(r#"{"id":"wait-1","op":"wait","unit":"quiet","for":"ready","pattern":"^never$","timeoutMs":60000}"#, until)
+            let _ = try c.peer.send(r#"{"id":"x","op":"cancel","requestId":"wait-1"}"#, until)
+            let first = heard(mut c, until)
+            let lines = "$first${heard(mut c, until)}"
+            assert lines.contains("wait cancelled") && lines.contains(r#"{"cancelled":true}"#)
+        })?
+    }
+}
+
+test "leases, policies, places and the environment of a unit" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place { dir: t.path().clone() }
+        with_daemon(t.path().clone(), { mut c =>
+            let leased = open(mut c, sh("leased", "exec sleep 30"))
+            let _ = ask(mut c, "{\"op\":\"release\",\"lease\":\"${leased.lease}\"}")
+            assert exit_of(mut c, "leased", 5_000).exit_reason == "idle" && is_gone(leased.card.pids[0])
+
+            let moded = open(mut c, sh("moded", "exec sleep 30"))
+            assert unit_in(ask(mut c, r#"{"op":"mode","unit":"moded","mode":"persist"}"#)).policy.hold == "persist"
+            let _ = ask(mut c, "{\"op\":\"release\",\"lease\":\"${moded.lease}\"}")
+            assert exit_of(mut c, "moded", 300).state == .Running
+            let _ = ask(mut c, r#"{"op":"mode","unit":"moded","mode":"session"}"#)
+            assert exit_of(mut c, "moded", 5_000).exit_reason == "idle"
+
+            // A lease that goes with its connection leaves time to come back.
+            if move (Client.probe(p, who())) is .Some(other) {
+                let held = open(mut other, sh("graced", "exec sleep 30"))
+                let from = unix_ms()
+                Client.close(move other)
+                let over = exit_of(mut c, "graced", 8_000)
+                assert held.created && over.exit_reason == "idle" && (over.exited_ms ?? 0) >= from + LEASE_GRACE
+            } else { assert false }
+
+            let _ = open(mut c, with_policy(sh("flaky", "echo attempt; exit 3"), r#"{"restart":"on-failure"}"#))
+            let _ = open(mut c, with_policy(sh("oneshot", "echo done; exit 0"), r#"{"restart":"on-failure"}"#))
+            let text = ""
+            for _ in 0..400u64 {
+                text = log_of(mut c, "flaky", "")
+                if text.contains("restarting in 4000ms") { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert text.contains("restarting in 2000ms") && text.contains("restarting in 4000ms") && text.contains("exited with code 3") && unit_in(stop(mut c, "flaky")).state == .Exited
+            let once = exit_of(mut c, "oneshot", 5_000)
+            assert once.state == .Exited && once.exit_code == .Some(0) && once.restarts == 0
+
+            let keep = r#"{"cap":2,"hold":"persist"}"#
+            for key in ["old", "newer", "old", "third"] {
+                let _ = open(mut c, Order { lease: false, scope: .Project { dir: "/p" }, ..with_policy(sh(key, "exec sleep 60"), keep) })
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert look(mut c, "newer").exit_reason == "evicted" && look(mut c, "old").state == .Running && look(mut c, "third").state == .Running
+
+            let link = std.path.join(t.path(), "link")
+            std.sys.Fs.symlink("/tmp", link) ?? ()
+            let there = sh("linked", "echo here; exec sleep 60")
+            assert open(mut c, Order { program: there.program.map({ move x => Program { cwd: link.clone(), ..x } }), ..there.clone() }).created && prints(mut c, "linked", "^here$")
+
+            let plain = open(mut c, sh("env", "echo \"marker=$$OMP_UNIT_MARKER home=$${HOME-unset}\"; read hold"))
+            assert plain.created && prints(mut c, "env", "^marker= home=unset$")
+            assert open(mut c, sh("bad name", "true")).card.label == "Service name must be 1-48 letters, numbers, dots, underscores, or hyphens"
+        })?
+        // The daemon is gone, and with it everything it held.
+        for k in stored_units(p.database()) { assert k.card.state.is_over() && k.card.pids.is_empty() }
+    }
+}
+
+test "a detached unit has no input, hears signals, and keeps its log" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        with_daemon(t.path().clone(), { mut c =>
+            let o = with_policy(sh("bg", "while :; do echo tick; sleep 0.05; done"), r#"{"hold":"detached"}"#)
+            let p = o.program.clone() ?? Program { application: "", cwd: "" }
+            assert open(mut c, Order { program: .Some(Program { pty: true, ..p }), ..o.clone() }).card.label == "A detached service cannot allocate a PTY"
+            let first = open(mut c, sh("bg", "while :; do echo tick; sleep 0.05; done")).card
+            let there = unit_in(ask(mut c, r#"{"op":"mode","unit":"bg","mode":"detached"}"#))
+            assert there.policy.hold == "detached" && there.policy.survive == "detached" && there.pids != first.pids && is_gone(first.pids[0])
+            assert prints(mut c, "bg", "^tick$") && log_of(mut c, "bg", "").contains("tick")
+            assert refused(ask(mut c, r#"{"op":"mode","unit":"bg","mode":"session"}"#), "must remain persistent") && refused(ask(mut c, r#"{"op":"send","unit":"bg","data":"x"}"#), "has no stdin")
+            let _ = ask(mut c, r#"{"op":"send","unit":"bg","signal":"SIGTERM"}"#)
+            assert exit_of(mut c, "bg", 5_000).state.is_over() && is_gone(there.pids[0])
+        })?
+    }
+}
+
+test "how a service ends reaches its owner until the owner says so, and notes reach it too" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        with_daemon(t.path().clone(), { mut c =>
+            let _ = ask(mut c, r#"{"op":"subscribe","subscriptionId":"sub-1","owners":["owner-a"]}"#)
+            let noisy = Order { owner: "owner-a", ..sh("noisy", "echo 'ok one'; echo 'ERROR disk full'; echo 'ok two'; exec sleep 30") }
+            let p = noisy.program.clone() ?? Program { application: "", cwd: "" }
+            let _ = open(mut c, Order { program: .Some(Program { notify: "ERROR", ..p }), ..noisy })
+            let note = told(mut c, "notify")
+            assert omp.core.items_at(note, "lines").map({ l => l.as_str() ?? "" }) == ["ERROR disk full"] && omp.core.text_or(note, "pattern", "") == "ERROR"
+            let job = Order { owner: "owner-a", ..sh("job", "echo finished") }
+            let _ = open(mut c, job)
+            let done = told(mut c, "completed")
+            let id = omp.core.text_or(done, "completionId", "")
+            assert !id.is_empty() && unit_in(done).exit_code == .Some(0)
+            assert open(mut c, job).card.label == "Service job has unacknowledged completion notifications"
+            let _ = ask(mut c, r#"{"op":"subscribe","subscriptionId":"sub-1","owners":["owner-a"],"replays":["owner-a"]}"#)
+            assert omp.core.text_or(told(mut c, "completed"), "completionId", "") == id
+            let _ = ask(mut c, "{\"op\":\"subscribe\",\"subscriptionId\":\"sub-1\",\"owners\":[],\"acks\":[\"$id\"]}")
+            assert open(mut c, job).created
+        })?
+    }
+}
+
+test "an adopted process keeps running, its output file is the log, a stop ends it, and letting go leaves it alone" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place { dir: std.path.join(t.path(), "daemon") }
+        let out = std.path.join(t.path(), "nohup.out")
+        let go = std.path.join(t.path(), "go")
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "echo before; while [ ! -e '$go' ]; do sleep 0.05; done; echo after; sleep 62 & wait"]
+        // It does not lead a group, like a job of a script.
+        let web = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: out.clone(), append: true }, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move web)
+        let other = stranger()?
+        defer std.sys.IoChild.abort(move other)
+        let third = stranger()?
+        defer std.sys.IoChild.abort(move third)
+        let pids = [web.pid().to_u64(), other.pid().to_u64(), third.pid().to_u64()]
+        for _ in 0..500u64 { if (std.sys.Fs.read_text(out) ?? "").contains("before") { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+        with_daemon(p.dir, { mut c =>
+            let keep = r#"{"hold":"persist"}"#
+            let order = Order { adopt: .Some(pids[0]), program: .None, ..with_policy(sh("web", ""), keep) }
+            let adopted = open(mut c, order).card
+            assert adopted.adopted && adopted.pids == [pids[0]] && adopted.state == .Running && adopted.output_bytes == 7
+            assert (std.sys.Fs.read_link(std.path.join(p.dir, "units/${adopted.id}/output.log")) ?? "") == out
+            assert open(mut c, order).card.label.contains("already exists")
+            assert refused(ask(mut c, r#"{"op":"restart","unit":"web"}"#), "was adopted and has no command to restart")
+            std.sys.write_text(go, "") ?? ()
+            assert prints(mut c, "web", "^after$") && log_of(mut c, "web", "").contains("before") && look(mut c, "web").output_bytes == 13 && is_same(pids[0], .None)
+            let family = kin_now(pids[0], began_ms(pids[0]), false)
+            assert family.len() == 2 && unit_in(stop(mut c, "web")).state.is_over()
+            for m in family { assert is_gone(m.pid) }
+
+            for (key, pid) in [("left", pids[1]), ("later", pids[2])] { assert open(mut c, Order { adopt: .Some(pid), program: .None, ..with_policy(sh(key, ""), keep) }).created }
+            assert ask(mut c, r#"{"op":"detach","unit":"left"}"#).as_str() is .None && refused(ask(mut c, r#"{"op":"describe","unit":"left"}"#), "Unknown unit left")
+        })?
+        // The next daemon knows the one it was told to keep, and still may end it.
+        with_daemon(p.dir, { mut c =>
+            assert refused(ask(mut c, r#"{"op":"describe","unit":"left"}"#), "Unknown unit left") && look(mut c, "later").adopted && look(mut c, "later").state == .Running
+            assert is_same(pids[1], .None) && is_same(pids[2], .None)
+            assert unit_in(stop(mut c, "later")).state.is_over() && is_gone(pids[2])
+        })?
+        assert is_same(pids[1], .None)
+    }
+}
+
+/// A stored unit that runs as `pid`, as a daemon that crashed leaves it.
+priv fn left_by_crash(key: str, pid: u64, survive: str, began: Option<u64>) -> Kept {
+    let policy = Policy { hold: if survive == "detached" { "detached" } else { "leases" }, survive: survive.clone() }
+    Kept { card: Card { id: "id-$key", kind: "proc", key: key.clone(), label: key.clone(), state: .Running, pids: [pid], policy, ..nobody() }, program: sh(key, "exec sleep 60").program, began }
+}
+
+test "a process that is not provably the recorded one is listed and read, and never signalled" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place { dir: t.path().clone() }
+        let one = stranger()?
+        defer std.sys.IoChild.abort(move one)
+        let two = stranger()?
+        defer std.sys.IoChild.abort(move two)
+        let three = stranger()?
+        defer std.sys.IoChild.abort(move three)
+        let pids = [one.pid().to_u64(), two.pid().to_u64(), three.pid().to_u64()]
+        // Rows without a start time, with another one, from before the boot, and of the numbers 0 and 1.
+        omp.collab.private_dir(p.dir)?
+        prepare_store(p.database()) ?? ()
+        let other = began_ms(pids[2]).map({ move at => at - 500 })
+        let rows = [
+            left_by_crash("untimed", pids[1], "detached", .None), left_by_crash("untimed-left", pids[1], "exec", .None), left_by_crash("other", pids[2], "detached", other)
+            left_by_crash("other-left", pids[2], "exec", other), left_by_crash("old", pids[2], "detached", began_ms(pids[2])), left_by_crash("old-left", pids[2], "exec", began_ms(pids[2]))
+            left_by_crash("zero", 0, "detached", .Some(0)), left_by_crash("zero-left", 0, "exec", .Some(0)), left_by_crash("init-left", 1, "exec", began_ms(1)),
+        ]
+        for k in rows { save_unit(p.database(), k) ?? () }
+        // One that a user handed over, whose number belongs to another process now.
+        let given = left_by_crash("given", pids[0], "detached", began_ms(pids[0]).map({ move at => at - 500 }))
+        save_unit(p.database(), Kept { card: Card { adopted: true, ..given.card.clone() }, program: .None, ..given.clone() }) ?? ()
+        if move (try open_store(p.database())) is .Ok(db) {
+            let _ = try db.exec("UPDATE units SET updated_at = 1000 WHERE key LIKE 'old%'")
+            bsqlite.Database.close(move db)
+        }
+        with_daemon(p.dir, { mut c =>
+            for pid in [0u64, 1, std.sys.Process.pid().to_u64()] { assert open(mut c, Order { adopt: .Some(pid), program: .None, ..sh("me", "") }).card.id.is_empty() }
+
+            for (key, pid) in [("untimed-left", pids[1]), ("other-left", pids[2]), ("old-left", pids[2]), ("init-left", 1u64)] {
+                let left = look(mut c, key)
+                assert left.state == .Exited && left.exit_reason == "daemon exited; process $pid still runs"
+            }
+            assert look(mut c, "zero").state.is_over() && look(mut c, "zero-left").exit_reason == "daemon exited"
+            for key in ["untimed", "other", "old", "given"] {
+                assert refused(stop(mut c, key), "is not provably the one that was recorded") && refused(ask(mut c, "{\"op\":\"send\",\"unit\":\"$key\",\"signal\":\"SIGKILL\"}"), "is not provably the one that was recorded")
+                assert look(mut c, key).state == .Running
+            }
+            assert refused(ask(mut c, r#"{"op":"restart","unit":"untimed"}"#), "is not provably the one that was recorded")
+            assert ask(mut c, r#"{"op":"send","unit":"zero","signal":"SIGKILL"}"#).as_str() is .Some(_) && stop(mut c, "zero").as_str() is .None
+            assert refused(ask(mut c, r#"{"op":"detach","unit":"untimed"}"#), "not an adopted process")
+        })?
+        for pid in pids { assert is_same(pid, .None) }
+    }
+}
+
+test "units of an earlier daemon are ended or taken back, stopped, signalled and started again" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place { dir: t.path().clone() }
+        // A real daemon starts three that outlive it.
+        with_daemon(p.dir, { mut c =>
+            for key in ["stopped", "sent", "again"] { assert open(mut c, with_policy(sh(key, "sleep 61 & echo up; while :; do sleep 0.1; done"), r#"{"hold":"detached"}"#)).created && prints(mut c, key, "^up$") }
+        })?
+        with_daemon(p.dir, { mut c => assert open(mut c, with_policy(sh("held", "exec sleep 60"), r#"{"hold":"leases","survive":"detached"}"#)).created })?
+        let crashed = stranger()?
+        defer std.sys.IoChild.abort(move crashed)
+        let pid = crashed.pid().to_u64()
+        save_unit(p.database(), left_by_crash("crashed", pid, "exec", began_ms(pid))) ?? ()
+        let from = unix_ms()
+        with_daemon(p.dir, { mut c =>
+            // Its clients get time to come back; then it is as idle as any other.
+            let held = exit_of(mut c, "held", 20_000)
+            assert held.exit_reason == "idle" && (held.exited_ms ?? 0) >= from + LEASE_GRACE
+            assert is_gone(pid) && look(mut c, "crashed").exit_reason == "daemon exited"
+            for key in ["stopped", "sent", "again"] { assert look(mut c, key).state == .Running && lives(look(mut c, key)) }
+            let first = look(mut c, "stopped").pids[0]
+            let family = kin_now(first, began_ms(first), true)
+            assert family.len() >= 2
+            assert unit_in(stop(mut c, "stopped")).state.is_over() && is_gone(first)
+            for m in family { assert is_gone(m.pid) }
+            let second = look(mut c, "sent").pids[0]
+            let _ = ask(mut c, r#"{"op":"send","unit":"sent","signal":"SIGKILL"}"#)
+            assert exit_of(mut c, "sent", 5_000).state.is_over() && is_gone(second)
+            let third = look(mut c, "again").pids[0]
+            let back = unit_in(ask(mut c, r#"{"op":"restart","unit":"again"}"#))
+            assert is_gone(third) && back.state == .Running && back.pids != [third] && lives(back)
+            assert unit_in(stop(mut c, "again")).state.is_over()
+        })?
+    }
+}
+
+test "processes that sessions list, and the board as text" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place { dir: t.path().clone() }
+        let me = std.sys.Process.pid()
+        with_daemon(p.dir, { mut c =>
+            if move (Client.probe(p, who())) is .Some(owner) {
+                let made = unit_in(ask(mut owner, "{\"op\":\"register\",\"kind\":\"external\",\"scope\":{\"kind\":\"global\"},\"key\":\"pty:1\",\"label\":\"pty: vim\",\"pid\":$me}"))
+                assert !made.supervised && made.pids == [me.to_u64()]
+                assert refused(ask(mut c, "{\"op\":\"unregister\",\"unit\":\"${made.id}\"}"), "not registered by this connection") && (c.units() ?? []).len() == 1
+                // Taking it off the board leaves the process alone: it is this test.
+                Client.close(move owner)
+            } else { assert false }
+            for _ in 0..200u64 { if (c.units() ?? []).is_empty() { break } else { std.sys.Clock.sleep(std.time.millis(10)) } }
+            assert (c.units() ?? []).is_empty()
+            let _ = open(mut c, ready_on(sh("web", "echo up; exec sleep 30"), "up", 5_000))
+            let said: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+            defer said.release_mutex()
+            let listed = ps(PsOrder { dir: "/tmp" }, p, who(), { line => write_down(said, line) })
+            assert listed == (0, "")
+            let stopped = ps(PsOrder { action: "stop", name: "web", dir: "/tmp" }, p, who(), { line => write_down(said, line) })
+            assert stopped == (0, "")
+            assert ps(PsOrder { action: "stop", name: "none", dir: "/tmp" }, p, who(), { line => write_down(said, line) }) == (1, "No unit named none. Run `omp ps --all` to list units.")
+            let text = std.sync.Shared.with_mutex(said, { mut s => s.clone() })
+            assert text.contains("daemon pid $me · 0.0.0-test\n\nglobal\n  KIND  NAME  STATE") && text.contains("  proc  web   ready") && text.contains("Stopped proc web: exited")
+        })?
+    }
+}
+
+test "a daemon that nobody needs goes, one that holds a unit stays" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place { dir: t.path().clone() }
+        let up = std.sync.Shared.new_mutex<bool>(false)
+        defer up.release_mutex()
+        scope {
+            let a = fork { (try serve(Settings { build: "0.0.0-test", place: p.clone(), idle_exit_ms: .Some(150) }, || std.sync.Shared.with_mutex(up, { mut u => u = true }), || false)) is .Ok(_) }
+            for _ in 0..1000u64 { if std.sync.Shared.with_mutex(up, { mut u => u }) { break } else { std.sys.Clock.sleep(std.time.millis(10)) } }
+            if move (Client.probe(p, who())) is .Some(c) {
+                let keeper = open(mut c, with_policy(sh("keeper", "exec sleep 60"), r#"{"hold":"persist"}"#)).card
+                Client.close(move c)
+                std.sys.Clock.sleep(std.time.millis(600))
+                if move (Client.probe(p, who())) is .Some(back) {
+                    let now = look(mut back, "keeper")
+                    assert now.state == .Running && now.pids == keeper.pids && now.leases == 0 && now.idle_ms is .None
+                    let _ = stop(mut back, "keeper")
+                    Client.close(move back)
+                } else { assert false }
+            } else { assert false }
+            // Nobody ends it from here.
+            assert std.tasks.Task.join_ok(move a)
+        }
+        if move (Client.probe(p, who())) is .Some(late) {
+            Client.close(move late)
+            assert false
+        }
+    }
+}
+
+test "a daemon that cannot start says why, and is not started again at once" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("omp-dt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place { dir: t.path().clone() }
+        std.sys.write_text(p.database(), "not a sqlite database, not a sqlite database, not a sqlite database")?
+        let done = try serve(Settings { build: "0.0.0-test", place: p.clone() }, || {}, || true)
+        let why = match done { .Err(e) => e.message.clone(), .Ok(_) => "" }
+        assert why.starts_with("Cannot open ${p.database()}")
+        let first = p.record_failure(p.address(), why, "")
+        assert first.describe(p).starts_with("The omp daemon failed to start at ${p.socket()}: $why. Runtime dir: ${p.dir}.") && first.retry_ms() == first.last_ms + 5_000
+        let held = match move (try Client.reach(p, Caller { build: "0.0.0-test", program: ["/bin/false"] })) {
+            .Ok(c) => {
+                Client.close(move c)
+                ""
+            },
+            .Err(e) => e.message,
+        }
+        assert held.contains("Next start attempt after") && held.ends_with("remove ${p.failure()} to retry now.")
+        let again = p.record_failure(p.address(), why, "")
+        assert again.attempts == 2 && again.retry_ms() == again.last_ms + 10_000 && again.describe(p).contains(" 2 times since ")
+        assert p.record_failure(p.address(), "other", "EADDRINUSE").attempts == 1
+    }
+}

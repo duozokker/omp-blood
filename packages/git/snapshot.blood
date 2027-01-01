@@ -1,0 +1,179 @@
+/// What somebody changed in a copied checkout: the state it opened in, the state it is in now, and the difference as
+/// patches. A state is a git tree of everything that is not ignored, so edits made before the copy never count as new.
+namespace omp.git
+
+/// The most uncommitted content a state takes in.
+pub const SNAPSHOT_LIMIT: u64 = 1_073_741_824
+
+pub struct Snapshot {
+    /// What HEAD was; none before the first commit.
+    pub commit: Option<str> = .None
+    /// Committed, staged, edited and untracked files as they lay in the checkout.
+    pub tree: str
+    pub untracked: Vec<str> = []
+}
+
+/// The state a copy opened in, with the repositories that lie inside it without being submodules.
+pub struct Baseline { pub root: Snapshot, pub nested: Vec<(str, Snapshot)> = [] }
+
+@derive(Eq, Show)
+pub struct NestedPatch { pub path: str, pub patch: Vec<u8> }
+
+pub struct Delta {
+    pub patch: Vec<u8> = []
+    /// The state the copy is in now.
+    pub tree: str = ""
+    pub nested: Vec<NestedPatch> = []
+}
+
+pub fn Delta.is_empty(d: Delta) -> bool { is_blank(d.patch) && d.nested.is_empty() }
+
+priv fn size_of(root: str, paths: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for p in paths { if (try std.sys.Fs.lstat(std.path.join(root, p))) is .Ok(s) { if s.kind is .File { total += s.len } } }
+    total
+}
+
+/// Files git neither tracks nor ignores. A repository inside this one is not its content.
+priv fn Repo.untracked(r: Repo) -> Vec<str> needs { std.sys.Process } fails { Trouble } { r.files(true)?.filter({ p => !p.ends_with("/") }) }
+
+/// The files as they are now, as a tree. The index, HEAD and the files stay untouched.
+pub fn Repo.state_tree(r: Repo) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } { r.tree_with(r.untracked()?)? }
+
+priv fn Repo.tree_with(r: Repo, untracked: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let own = std.path.join(r.dir, "index")
+    if !is_file(own) { return with_index(r, r.empty_tree()?, { index => r.add_all(index, untracked)? })? }
+    with_file(r, "state", std.sys.Fs.read(own) catch { e => fail io_trouble(e) }, { index =>
+        // Git trusts entries that are older than their index, so the copy has to be as old as the original.
+        if stat_of(own) is .Some(s) { std.sys.Fs.set_times(index, .Omit, .At { value: s.modified }) ?? () }
+        r.add_all(index, untracked)?
+    })?
+}
+
+priv fn Repo.add_all(r: Repo, index: str, untracked: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let how = How { env: index_env(index) }
+    let _ = git_ok(r.root, ["-c", "core.splitIndex=false", "add", "-u"], how)?
+    if !untracked.is_empty() {
+        with_file(r, "paths", bytes_of(std.text.join(untracked, "\0")), { list =>
+            let _ = git_ok(r.root, ["-c", "core.splitIndex=false", "--literal-pathspecs", "add", "--pathspec-from-file=$list", "--pathspec-file-nul"], how)?
+        })?
+    }
+    r.write_tree(index)?
+}
+
+/// The present state of a checkout. Fails when it holds more uncommitted content than `limit` bytes.
+pub fn Repo.snapshot(r: Repo, limit: u64 = SNAPSHOT_LIMIT) -> Snapshot needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let untracked = r.untracked()?
+    let commit = r.head().commit
+    let edited = r.changed(Diff { base: .Some(if commit is .Some(_) { "HEAD" } else { r.empty_tree()? }), renames: false })?
+    let bytes = size_of(r.root, untracked) + size_of(r.root, edited)
+    if bytes > limit {
+        let (has, most) = (omp.util.format_bytes(bytes), omp.util.format_bytes(limit))
+        fail Trouble { kind: .TooLarge, err: "Working tree at ${r.root} carries $has of uncommitted content, over the $most isolation-snapshot budget. Isolated task snapshots buffer this content in memory, so proceeding would exhaust the host. Commit or gitignore the bulk (untracked files that aren't ignored are the usual culprit), or set `task.isolation.enabled: false` to run tasks without isolation." }
+    }
+    Snapshot { commit, tree: r.tree_with(untracked)?, untracked }
+}
+
+/// What changed in `r` since `from`, as a patch for the checkout at `home`, and the state `r` is in.
+priv fn Repo.changes_since(r: Repo, from: Snapshot, home: str) -> (Vec<u8>, str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let now = r.state_tree()?
+    if now == from.tree { return ([], now) }
+    // An untracked file that came with the copy and is gone at home, such as a lock: the patch cannot change or delete it
+    // there. Edited here it is a new file, deleted here it is nothing.
+    let gone = from.untracked.filter({ p => (try std.sys.Fs.lstat(std.path.join(home, p))).is_err() })
+    if !gone.is_empty() {
+        let touched = r.changed(Diff { base: .Some(from.tree.clone()), head: .Some(now.clone()), renames: false })?
+        gone = gone.filter({ p => touched.contains(p) })
+    }
+    let base = if gone.is_empty() { from.tree.clone() } else { r.combined(from.tree, "", gone)? }
+    (r.patch(Diff { base: .Some(base), head: .Some(now.clone()), binary: true })?, now)
+}
+
+/// The tree `base` with these paths as `other` has them; paths it does not have are left out. An empty `other` has none.
+pub fn Repo.combined(r: Repo, base: str, other: str, paths: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let listed = if other.is_empty() || paths.is_empty() { [] } else { nul_parts(r.read(["ls-tree", "-r", "-z", "--full-tree", other.clone()])?) }
+    with_index(r, base, { index =>
+        let how = How { env: index_env(index) }
+        with_file(r, "paths", bytes_of(std.text.join(paths, "\0")), { list =>
+            let _ = git_ok(r.root, ["--literal-pathspecs", "rm", "-f", "--cached", "-q", "--ignore-unmatch", "--pathspec-from-file=$list", "--pathspec-file-nul"], how)?
+        })?
+        let words: Vec<str> = []
+        for entry in listed {
+            // `<mode> <type> <id>\t<path>`
+            let parts = entry.split_once("\t") ?? continue
+            if !paths.contains(parts.after) { continue }
+            let meta = parts.before.split(" ")
+            words.push("--cacheinfo"); words.push("${meta[0]},${meta[2]},${parts.after}")
+            if words.len() > 400 { r.add_entries(words, how)?; words = [] }
+        }
+        r.add_entries(words, how)?
+        r.write_tree(index)?
+    })?
+}
+
+priv fn Repo.add_entries(r: Repo, entries: Vec<str>, how: How) needs { std.sys.Process } fails { Trouble } {
+    if entries.is_empty() { return }
+    let words: Vec<str> = ["update-index", "--add"]
+    words.append_cloned(entries)
+    let _ = git_ok(r.root, words, how)?
+}
+
+priv fn real_common(dir: str) -> str needs { std.sys.Fs } {
+    let r = find(dir) ?? return ""
+    std.sys.Fs.resolve(r.common) ?? r.common
+}
+
+/// Repositories below the root that are no submodules. Worktrees of `own` (real git folders) are none of them: a copy
+/// carries every one that lies in its tree, and their `.git` still leads to the original.
+priv fn nested_repos(r: Repo, own: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let submodules = r.submodules()?
+    let out: Vec<str> = []
+    let queue: Vec<str> = [""]
+    let i: u64 = 0
+    while i < queue.len() {
+        let at = queue[i].clone()
+        i += 1
+        for e in std.sys.Fs.list(if at.is_empty() { r.root.clone() } else { std.path.join(r.root, at) }) ?? [] {
+            if !(e.kind is .Dir) || e.name == "node_modules" || e.name == ".git" { continue }
+            let path = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+            let dir = std.path.join(r.root, path)
+            if submodules.contains(path) || (try std.sys.Fs.lstat(std.path.join(dir, ".git"))).is_err() { queue.push(path); continue }
+            if find(dir) is .Some(f) { if f.root == dir && !own.contains(real_common(dir)) { out.push(path) } }
+        }
+    }
+    out
+}
+
+/// The state of the copy `r` of the checkout at `home`. Take it from the copy, not from the original: others may go on
+/// working there, and what they write would look like this copy's changes.
+pub fn baseline_of(r: Repo, home: Repo, limit: u64 = SNAPSHOT_LIMIT) -> Baseline needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let root = r.snapshot(limit)?
+    let nested: Vec<(str, Snapshot)> = []
+    for path in nested_repos(r, [real_common(r.root), real_common(home.root)])? {
+        nested.push((path.clone(), require(std.path.join(r.root, path))?.snapshot(limit)?))
+    }
+    Baseline { root, nested }
+}
+
+/// What changed in the copy `r` since `from`, for the checkout `home` it was made from.
+pub fn delta_of(r: Repo, home: Repo, from: Baseline) -> Delta needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    // A patch names a submodule's new commit by its id only, and the copy that has the commit is about to go. What was
+    // added in the copy has no checkout at home; its commits go to the repository itself.
+    let modules = home.submodules()?
+    for path in r.submodules()? { if !modules.contains(path) { modules.push(path.clone()) } }
+    for path in modules {
+        let there = std.path.join(r.root, path)
+        if (try std.sys.Fs.lstat(std.path.join(there, ".git"))).is_err() { continue }
+        let at_home = std.path.join(home.root, path)
+        copy_objects(there, if (try std.sys.Fs.lstat(std.path.join(at_home, ".git"))).is_ok() { at_home } else { home.root.clone() })?
+    }
+    let (patch, tree) = r.changes_since(from.root, home.root)?
+    let nested: Vec<NestedPatch> = []
+    for (path, state) in from.nested {
+        let dir = std.path.join(r.root, path)
+        if (try std.sys.Fs.lstat(std.path.join(dir, ".git"))).is_err() { continue }
+        let (change, _) = require(dir)?.changes_since(state, std.path.join(home.root, path))?
+        if !is_blank(change) { nested.push(NestedPatch { path: path.clone(), patch: change }) }
+    }
+    Delta { patch, tree, nested }
+}

@@ -1,0 +1,677 @@
+/// The units of a daemon, and what becomes of each: started, ready, over, started again.
+namespace omp.daemon
+
+/// Crashes in a row wait longer and longer; who ran this long begins anew.
+const BACKOFF_MS: u64 = 1_000
+const MOST_BACKOFF_MS: u64 = 30_000
+const STABLE_MS: u64 = 30_000
+/// Finished services a scope keeps for their logs.
+const MOST_FINISHED: u64 = 10
+/// How often a detached unit's log is read.
+const LOOK_MS: u64 = 250
+/// How often the port of a starting service is tried.
+const PROBE_MS: u64 = 100
+/// The last lines in which patterns are looked for.
+const RECENT_BYTES: u64 = 65_536
+/// A process is over but something holds its output open: silence this long means done.
+const HELD_MS: u64 = 2_000
+/// After a daemon was away, only the end of a detached unit's output is read.
+const TAIL_BYTES: u64 = 1_048_576
+
+/// A unit in the table. Moments are milliseconds of the monotonic clock, those on its card of the calendar.
+pub struct Unit {
+    card: Card
+    program: Option<Program> = .None
+    began: Option<u64> = .None
+    offset: u64 = 0
+    capable: bool = false
+    subscription: str = ""
+    pending: Vec<std.json.Value> = []
+    /// The lease and the connection that holds it.
+    leases: Vec<(str, u64)> = []
+    used: u64 = 0
+    /// It does not idle before this: who held it may come back.
+    not_before: u64 = 0
+    idle_at: Option<u64> = .None
+    /// The connection that only listed it here.
+    lister: u64 = 0
+    /// None while it takes no output of its own, as a detached one.
+    log: Option<UnitLog> = .None
+    ready_log: Option<regex.Matcher> = .None
+    log_ready: bool = true
+    port_ready: bool = true
+    probe_at: u64 = 0
+    lines: Lines
+    recent: str = ""
+    /// At most one.
+    watches: Vec<omp.shell.Watch> = []
+    look_at: u64 = 0
+    fails: u64 = 0
+    restart_at: Option<u64> = .None
+    /// Why it is being stopped; empty while nobody asked.
+    stopping: str = ""
+    kill_at: Option<u64> = .None
+    give_up_at: Option<u64> = .None
+    /// Who got the first signal.
+    told: Vec<omp.shell.Proc> = []
+    /// Its process is no child of this daemon, but known by its start: an earlier daemon started it and [[Kept.proves]] said so,
+    /// or a user handed it over.
+    proven: bool = false
+    /// The adopted process was let go while requests still held it.
+    left: bool = false
+}
+
+/// A process the daemon started, and the unit it runs for.
+pub linear struct Live {
+    unit: str
+    link: Link
+    /// Input that waits until the process takes it.
+    input: std.bytes.Bytes
+    /// What is left of a question to the terminal.
+    asked: str
+    ended: Option<Ended>
+    ended_at: u64
+    open: bool
+}
+
+/// The table, and what its units say to the world.
+pub linear struct Table {
+    place: Place
+    units: Vec<Unit>
+    lives: Vec<Live>
+    /// Who wants to hear of an owner's units: the subscription, and the connection that reads now.
+    subscriptions: Map<str, str>
+    readers: Map<str, (u64, str)>
+    /// Units that came back wait for their clients until then.
+    hold_until: u64
+    lease_grace: u64
+    /// Nothing starts again and nothing idles any more.
+    closing: bool
+    /// For connections, oldest first: to everybody who watches (0), or to one.
+    events: Vec<(u64, str)>
+    /// Raw output of units for the connections that are attached to them.
+    raw: Vec<(str, Vec<u8>)>
+}
+
+priv fn mono() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+pub fn Table.find(t: Table, id: str) -> Option<u64> {
+    for i in 0..t.units.len() { if t.units[i].card.id == id { return .Some(i) } }
+    .None
+}
+
+/// The unit that `kind`, `scope` and `key` name. Of several the newest counts: a live one.
+pub fn Table.find_named(t: Table, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..t.units.len() { if t.units[i].lister == 0 && t.units[i].card.identity() == name { found = .Some(i) } }
+    found
+}
+
+/// Finds what a request means: an id, the name of a service, or kind, scope and key.
+pub fn Table.look_up(t: Table, v: std.json.Value) -> u64 fails { DaemonError } {
+    if v is .Str(name) {
+        if t.find(name) is .Some(i) { return i }
+        let named: Vec<u64> = []
+        let names: Vec<str> = []
+        for i in 0..t.units.len() {
+            if t.units[i].card.kind != "proc" { continue }
+            names.push(t.units[i].card.key.clone())
+            if t.units[i].card.key == name { named.push(i) }
+        }
+        if named.len() == 1 { return named[0] }
+        fail DaemonError { message: "Unknown unit $name${if names.is_empty() { "" } else { ". Available: ${std.text.join(names, ", ")}" }}" }
+    }
+    let kind = omp.core.text_or(v, "kind", "")
+    let key = omp.core.text_or(v, "key", "")
+    let .Some(scope) = Scope.from_json(omp.core.at(v, "scope") ?? .Null) else { fail DaemonError { message: "Malformed daemon request" } }
+    t.find_named(identity(kind, scope, key)) ?? { fail DaemonError { message: "Unknown $kind unit $key in ${scope.key()}" } }
+}
+
+/// Tells everybody who watches.
+pub fn Table.show(mut t: Table, i: u64, removed: bool) {
+    let o = omp.core.Obj.new()
+    o.text("ev", "unit")
+    o.put("unit", t.units[i].card.to_json())
+    if removed { o.flag("removed", true) }
+    t.events.push((0, omp.core.Obj.encode(move o)))
+}
+
+pub fn Table.save(mut t: Table, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let u = t.units[i]
+    if u.lister != 0 || u.left { return }
+    let k = Kept { card: u.card.clone(), program: u.program.clone(), began: u.began, offset: u.offset, capable: u.capable, subscription: u.subscription.clone(), pending: u.pending.clone() }
+    let _ = try save_unit(t.place.database(), k)
+}
+
+/// A unit changed its state.
+pub fn Table.changed(mut t: Table, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    t.save(i)
+    t.show(i, false)
+}
+
+/// Takes a unit off the board, with its logs.
+pub fn Table.drop_unit(mut t: Table, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let id = t.units[i].card.id.clone()
+    t.units[i].card.idle_ms = .None
+    t.units[i].card.leases = 0
+    if t.units[i].lister == 0 {
+        let _ = try forget_unit(t.place.database(), id)
+        let _ = try std.sys.Fs.remove_tree(t.place.logs(id))
+    }
+    t.show(i, true)
+    let _ = try t.units.remove(i)
+}
+
+// Leases.
+
+pub fn Table.lease(mut t: Table, i: u64, conn: u64) -> str needs { std.sys.Random } {
+    let id = new_id()
+    t.units[i].leases.push((id.clone(), conn))
+    t.units[i].card.leases = t.units[i].leases.len()
+    t.units[i].idle_at = .None
+    t.units[i].card.idle_ms = .None
+    t.show(i, false)
+    id
+}
+
+/// Gives back the leases that `gone` picks by id and connection.
+pub fn Table.unlease(mut t: Table, now: u64, grace: u64, gone: (str, u64) -> bool) {
+    for i in 0..t.units.len() {
+        let kept = t.units[i].leases.filter({ l => !gone(l.0, l.1) })
+        if kept.len() == t.units[i].leases.len() { continue }
+        t.units[i].leases = kept
+        t.units[i].card.leases = t.units[i].leases.len()
+        t.units[i].used = now
+        t.units[i].not_before = now + grace
+        t.show(i, false)
+    }
+}
+
+/// Stops units that nobody holds, when their time has come.
+pub fn Table.idle(mut t: Table, i: u64, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let u = t.units[i]
+    let waits = u.card.state == .Running || u.card.state == .Ready
+    if t.closing || u.card.policy.hold != "leases" || !u.leases.is_empty() || u.lister != 0 || !waits || !t.may_end(i) {
+        t.units[i].idle_at = .None
+        t.units[i].card.idle_ms = .None
+        return
+    }
+    match u.idle_at {
+        .None => {
+            let at = std.num.max(std.num.max(now + u.card.policy.idle_ms, t.hold_until), u.not_before)
+            t.units[i].idle_at = .Some(at)
+            t.units[i].card.idle_ms = .Some(unix_ms() + (at - now))
+        },
+        .Some(at) => if now >= at { t.stop(i, 2_000, "idle", now) },
+    }
+}
+
+/// Makes room for one more unit in a scope of at most `cap`. False while the one that has to go is still there.
+pub fn Table.make_room(mut t: Table, scope: str, cap: Option<u64>, now: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let most = cap ?? return true
+    if most == 0 { return true }
+    let live: u64 = 0
+    let oldest: Option<u64> = .None
+    for i in 0..t.units.len() {
+        let u = t.units[i]
+        if u.card.kind != "proc" || u.card.scope.key() != scope || u.card.state.is_over() { continue }
+        if u.card.state == .Stopping {
+            if u.stopping == "evicted" { return false }
+            continue
+        }
+        live += 1
+        if u.leases.is_empty() && t.may_end(i) && (oldest is .None || u.used < t.units[oldest ?? 0].used) { oldest = .Some(i) }
+    }
+    if live < most { return true }
+    let victim = oldest ?? return true
+    t.stop(victim, 2_000, "evicted", now)
+    false
+}
+
+// Starting.
+
+/// Readiness of a program that has not printed anything yet.
+pub fn Unit.forget_output(mut u: Unit) {
+    let ready: Option<Ready> = match u.program { .Some(p) => p.ready.clone(), .None => .None }
+    u.log_ready = match ready { .Some(r) => r.log.is_empty(), .None => true }
+    u.port_ready = match ready { .Some(r) => r.port == 0, .None => true }
+    u.ready_log = .None
+    if ready is .Some(r) { if !r.log.is_empty() { u.ready_log = pattern_of(r.log).ok() } }
+    u.lines = Lines.new()
+    u.recent = ""
+}
+
+/// `^` and `$` hold at every line.
+priv fn pattern_of(pattern: str) -> Result<regex.Matcher, str> {
+    match (try regex.Matcher.compile("(?m)$pattern", regex.CompileOptions { budget: .Runtime })) { .Ok(m) => .Ok(m), .Err(e) => .Err(e.why.clone()) }
+}
+
+pub fn Unit.say_pending(mut u: Unit) {
+    u.card.pending = []
+    if u.card.state != .Starting { return }
+    if !u.log_ready { u.card.pending.push("log") }
+    if !u.port_ready { u.card.pending.push("port") }
+}
+
+/// Starts a unit's program. A program that cannot be started is a failed unit, and its log says why.
+pub fn Table.launch(mut t: Table, i: u64, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, pty.PtySys } {
+    let .Some(p) = t.units[i].program.clone() else { return }
+    let detached = t.units[i].card.policy.survive == "detached"
+    let dir = t.place.logs(t.units[i].card.id)
+    let c = t.units[i].card
+    t.units[i].card = Card {
+        id: c.id.clone(), kind: c.kind.clone(), scope: c.scope.clone(), key: c.key.clone(), label: c.label.clone(), generation: new_id()
+        state: if p.ready is .Some(_) { .Starting } else { .Running }, created_ms: c.created_ms, started_ms: unix_ms(), restarts: c.restarts, owner: c.owner.clone()
+        leases: c.leases, policy: c.policy.clone(), command: c.command.clone(), cwd: c.cwd.clone()
+    }
+    t.units[i].stopping = ""
+    t.units[i].kill_at = .None
+    t.units[i].give_up_at = .None
+    t.units[i].restart_at = .None
+    t.units[i].began = .None
+    t.units[i].proven = false
+    t.units[i].offset = 0
+    t.units[i].look_at = now + LOOK_MS
+    t.units[i].forget_output()
+    t.units[i].say_pending()
+    t.units[i].watches = []
+    if !p.notify.is_empty() { if omp.shell.watch_for(p.notify, false, false, now) is .Ok(w) { t.units[i].watches.push(w) } }
+    if detached { t.units[i].log = .None }
+    match move (try start_program(p, detached, log_file(dir))) {
+        .Ok(link) => {
+            let pid = link.pid()
+            t.units[i].card.pids = [pid]
+            t.units[i].began = began_ms(pid)
+            t.lives.push_linear(Live { unit: t.units[i].card.id.clone(), link: move link, input: std.bytes.Bytes.new(), asked: "", ended: .None, ended_at: 0, open: !detached })
+            t.changed(i)
+        },
+        .Err(e) => {
+            t.changed(i)
+            let why = "$e"
+            if detached { t.units[i].log = (try UnitLog.open(dir, false)).ok() }
+            t.units[i].write_log("Service launch failed: $why\n")
+            t.settle(i, .None, why, now)
+        },
+    }
+}
+
+pub fn Unit.write_log(mut u: Unit, text: str) needs { std.sys.Fs } {
+    let .Some(log) = std.mem.take(mut u.log) else { return }
+    log.append(std.bytes.of_str(text).view_of())
+    u.log = .Some(log)
+}
+
+/// Starts it once more under its name, with a log of its own.
+pub fn Table.launch_again(mut t: Table, i: u64, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, pty.PtySys } {
+    t.units[i].log = if t.units[i].card.policy.survive == "detached" { .None } else { (try UnitLog.open(t.place.logs(t.units[i].card.id), false)).ok() }
+    t.units[i].capable = !t.units[i].card.owner.is_empty() && t.subscriptions.lookup(t.units[i].card.owner) is .Some(_)
+    t.units[i].subscription = t.subscriptions.lookup(t.units[i].card.owner) ?? ""
+    t.launch(i, now)
+}
+
+// Output.
+
+/// Takes in what a unit printed: its lines, whether that makes it ready, and what its owner wants to hear.
+pub fn Table.hear(mut t: Table, i: u64, piece: [u8], now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if piece.len() == 0 { return }
+    t.units[i].card.output_bytes += piece.len()
+    let data: Vec<u8> = piece.to_vec()
+    t.raw.push((t.units[i].card.id.clone(), data))
+    t.units[i].take_lines(piece)
+    if t.units[i].ready_log is .Some(m) {
+        let text = t.units[i].seen()
+        if first_match(m, text) is .Some(hit) {
+            t.units[i].log_ready = true
+            t.units[i].ready_log = .None
+            t.units[i].card.ready_match = hit
+            t.units[i].say_pending()
+        }
+    }
+    t.look_if_ready(i)
+    // What is printed while the owner is away is neither reported nor counted.
+    if !t.units[i].watches.is_empty() && t.reader_of(i) != 0 { t.units[i].watches[0].hear(piece, now) }
+}
+
+pub fn Unit.take_lines(mut u: Unit, piece: [u8]) {
+    u.recent.push(u.lines.feed(piece))
+    if u.recent.len() > RECENT_BYTES {
+        let cut = u.recent.len() - RECENT_BYTES
+        while cut < u.recent.len() && u.recent.byte(cut) & 0xC0 == 0x80 { cut += 1 }
+        u.recent = u.recent[cut..u.recent.len()].clone()
+    }
+}
+
+/// The text in which patterns are looked for.
+pub fn Unit.seen(u: Unit) -> str { "${u.recent}${u.lines.rest()}" }
+
+/// The first place where `m` matches, at most 500 characters of it.
+priv fn first_match(m: regex.Matcher, text: str) -> Option<str> {
+    let hit = m.find_bytes_at(std.bytes.of_str(text), 0)?
+    .Some(omp.util.utf16_prefix(text[hit.lo..hit.hi], 500))
+}
+
+pub fn Table.look_if_ready(mut t: Table, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if t.units[i].card.state != .Starting || !t.units[i].log_ready || !t.units[i].port_ready { return }
+    t.units[i].card.state = .Ready
+    t.units[i].card.ready_ms = .Some(unix_ms())
+    t.units[i].say_pending()
+    t.changed(i)
+}
+
+/// The connection that reads for a unit's owner; 0 for none.
+pub fn Table.reader_of(t: Table, i: u64) -> u64 { match t.readers.lookup(t.units[i].card.owner) { .Some((conn, _)) => conn, .None => 0 } }
+
+pub fn Table.report(mut t: Table, i: u64, now: u64) {
+    if t.units[i].watches.is_empty() { return }
+    let conn = t.reader_of(i)
+    for r in t.units[i].watches[0].take_reports(now) {
+        if conn == 0 { continue }
+        let o = omp.core.Obj.new()
+        o.text("ev", "notify")
+        o.text("owner", t.units[i].card.owner)
+        o.put("unit", t.units[i].card.to_json())
+        o.text("pattern", t.units[i].watches[0].pattern)
+        o.list("lines", omp.core.texts(r.lines))
+        o.uint("omitted", r.omitted)
+        o.flag("stopped", r.stopped)
+        t.events.push((conn, omp.core.Obj.encode(move o)))
+    }
+}
+
+/// Reads what a detached unit wrote into its log. After a daemon was away (`catch_up`) only the end, and nobody hears it.
+pub fn Table.read_detached(mut t: Table, i: u64, catch_up: bool, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if t.units[i].card.policy.survive != "detached" || t.units[i].log is .Some(_) { return }
+    let path = log_file(t.place.logs(t.units[i].card.id))
+    let size = size_of(path)
+    let own = !t.units[i].card.adopted
+    let cut = size < t.units[i].offset
+    if cut {
+        t.units[i].offset = 0
+        if !own { t.units[i].card.output_bytes = 0 }
+        t.units[i].lines = Lines.new()
+        t.units[i].recent = ""
+    }
+    if catch_up || cut {
+        let start = std.num.max(t.units[i].offset, size.saturating_sub(TAIL_BYTES))
+        t.units[i].card.output_bytes += start - t.units[i].offset
+        t.units[i].offset = start
+    }
+    while t.units[i].offset < size {
+        let piece = read_part(path, t.units[i].offset, std.num.min(262_144, size - t.units[i].offset))
+        if piece.is_empty() { break }
+        t.units[i].offset += piece.len()
+        if catch_up {
+            t.units[i].card.output_bytes += piece.len()
+            t.units[i].take_lines(piece.view_of())
+        } else { t.hear(i, piece.view_of(), now) }
+    }
+    if own && size >= MOST_LOG {
+        // The process goes on at the end of the file, wherever that is.
+        empty_file(path)
+        t.units[i].offset = 0
+        t.save(i)
+    }
+}
+
+priv fn empty_file(path: str) needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadWrite)) else { return }
+    let _ = try std.sys.Fs.truncate(fd, 0)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+// Ends.
+
+/// A unit's process is over. Starts it again when its policy says so.
+pub fn Table.settle(mut t: Table, i: u64, code: Option<i64>, error: str, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if t.units[i].card.state.is_over() || t.units[i].card.state == .Restarting { return }
+    t.read_detached(i, false, now)
+    if !t.units[i].watches.is_empty() {
+        if t.units[i].stopping.is_empty() { t.units[i].watches[0].finish(now) } else { t.units[i].watches[0].stop() }
+        t.report(i, now)
+        t.units[i].watches = []
+    }
+    let asked = !t.units[i].stopping.is_empty()
+    t.units[i].card.pids = []
+    t.units[i].card.exited_ms = .Some(unix_ms())
+    t.units[i].card.exit_code = code
+    t.units[i].card.exit_reason = if error.is_empty() { t.units[i].stopping.clone() } else { error.clone() }
+    t.units[i].card.pending = []
+    t.units[i].card.idle_ms = .None
+    t.units[i].idle_at = .None
+    t.units[i].began = .None
+    t.units[i].kill_at = .None
+    t.units[i].give_up_at = .None
+    t.units[i].told = []
+    let failed = !error.is_empty() || (code ?? 0) != 0
+    let restart = t.units[i].card.policy.restart.clone()
+    if !asked && !t.closing && t.units[i].program is .Some(_) && (restart == "always" || (restart == "on-failure" && failed)) {
+        let ran = unix_ms().saturating_sub(t.units[i].card.started_ms)
+        t.units[i].fails = if ran >= STABLE_MS { 0 } else { t.units[i].fails + 1 }
+        t.units[i].card.restarts += 1
+        t.units[i].card.ready_ms = .None
+        t.units[i].card.ready_match = ""
+        t.units[i].card.state = .Restarting
+        let wait = std.num.min(BACKOFF_MS << std.num.min(t.units[i].fails, 5), MOST_BACKOFF_MS)
+        let with_code = match code { .Some(n) => " with code $n", .None => "" }
+        t.units[i].write_log("\n[service exited$with_code; restarting in ${wait}ms]\n")
+        t.units[i].restart_at = .Some(now + wait)
+        t.changed(i)
+        return
+    }
+    t.units[i].card.state = if failed && !asked { .Failed } else { .Exited }
+    t.finish(i, !asked)
+}
+
+/// Says that a unit is over, to its owner too unless somebody asked for it.
+pub fn Table.finish(mut t: Table, i: u64, tell_owner: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let owner = t.units[i].card.owner.clone()
+    t.units[i].log = .None
+    if tell_owner && !owner.is_empty() && t.subscriptions.lookup(owner) is .Some(_) {
+        let done = completion_of(t.units[i].card)
+        t.units[i].pending.push(done.clone())
+        let conn = t.reader_of(i)
+        t.changed(i)
+        if conn != 0 { t.events.push((conn, done.encode())) }
+    } else { t.changed(i) }
+    t.forget_old(t.units[i].card.scope.key())
+}
+
+priv fn completion_of(c: Card) -> std.json.Value needs { std.sys.Random } {
+    let o = omp.core.Obj.new()
+    o.text("ev", "completed")
+    o.text("completionId", new_id())
+    o.text("owner", c.owner)
+    o.put("unit", c.to_json())
+    omp.core.Obj.done(move o)
+}
+
+/// Only the latest finished services of a scope stay, and those whose end somebody still has to hear of.
+pub fn Table.forget_old(mut t: Table, scope: str) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let count: u64 = 0
+        let oldest: Option<u64> = .None
+        for i in 0..t.units.len() {
+            let u = t.units[i]
+            if u.card.kind != "proc" || u.lister != 0 || !u.card.state.is_over() || !u.pending.is_empty() || u.card.scope.key() != scope { continue }
+            count += 1
+            if oldest is .None || (u.card.exited_ms ?? 0) < (t.units[oldest ?? 0].card.exited_ms ?? 0) { oldest = .Some(i) }
+        }
+        if count <= MOST_FINISHED { return }
+        t.drop_unit(oldest ?? return)
+    }
+}
+
+/// The unit's process if this daemon started it and has not reaped it; 0 otherwise. Only such a process is ever signalled,
+/// and one that [[Table.reached]] proves by its start.
+pub fn Table.own_pid(t: Table, i: u64) -> u64 {
+    let n = t.live_of(t.units[i].card.id) ?? return 0
+    if t.lives[n].ended is .Some(_) { return 0 }
+    let pid = t.lives[n].link.pid()
+    if pid > 1 && t.units[i].card.pids.contains(pid) { pid } else { 0 }
+}
+
+/// Whom a signal for the unit reaches right now.
+pub fn Table.reached(t: Table, i: u64, group: bool) -> Vec<omp.shell.Proc> needs { std.sys.Fs, std.sys.Process } {
+    let own = t.own_pid(i)
+    if own > 1 { return members_now(own, group) }
+    let u = t.units[i]
+    if !u.proven || u.card.pids.is_empty() { return [] }
+    kin_now(u.card.pids[0], u.began, group)
+}
+
+/// Whether the daemon may end the unit: it started its process, the process still is the recorded one, or there is none that
+/// runs. One without a recorded start, or with another, belongs to somebody else.
+pub fn Table.may_end(t: Table, i: u64) -> bool needs { std.sys.Fs } {
+    let u = t.units[i]
+    if u.card.state.is_over() || u.restart_at is .Some(_) || t.live_of(u.card.id) is .Some(_) { return true }
+    if !u.proven || u.card.pids.is_empty() { return false }
+    match began_ms(u.card.pids[0]) { .Some(at) => u.began == .Some(at), .None => true }
+}
+
+pub fn Table.assert_may_end(t: Table, i: u64) needs { std.sys.Fs } fails { DaemonError } {
+    if t.may_end(i) { return }
+    let c = t.units[i].card
+    let who = if c.pids.is_empty() { "its process" } else { "process ${c.pids[0]}" }
+    fail DaemonError { message: "Unit ${c.key}: $who is not provably the one that was recorded, so it gets no signal; end it yourself" }
+}
+
+/// Asks a unit to end: TERM now, KILL after `wait_ms`, and a second later it counts as over whatever happened. Nothing
+/// happens to one that the daemon may not end.
+pub fn Table.stop(mut t: Table, i: u64, wait_ms: u64, why: str, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let state = t.units[i].card.state
+    if state.is_over() || state == .Stopping || !t.may_end(i) { return }
+    t.units[i].idle_at = .None
+    t.units[i].card.idle_ms = .None
+    t.units[i].stopping = why.clone()
+    if t.units[i].restart_at is .Some(_) {
+        t.units[i].restart_at = .None
+        t.units[i].card.state = .Exited
+        t.units[i].card.exited_ms = .Some(unix_ms())
+        t.units[i].card.exit_reason = why.clone()
+        t.finish(i, false)
+        return
+    }
+    t.units[i].card.state = .Stopping
+    t.changed(i)
+    // Unlike a launched process an adopted one need not lead its group: first only its tree is asked.
+    let members = t.reached(i, !t.units[i].card.adopted)
+    let pids = t.units[i].card.pids
+    signal_all(first_told(t.units[i].program, if pids.is_empty() { 0 } else { pids[0] }, members), 15)
+    t.units[i].told = members
+    t.units[i].kill_at = .Some(now + wait_ms)
+    t.units[i].give_up_at = .Some(now + wait_ms + 1_000)
+}
+
+/// Carries a stop on that takes longer.
+pub fn Table.press(mut t: Table, i: u64, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, pty.PtySys, std.os.Libc } {
+    if t.units[i].kill_at is .Some(at) && now >= at {
+        t.units[i].kill_at = .None
+        signal_all(still_there(t.units[i].told), 9)
+        signal_all(t.reached(i, true), 9)
+    }
+    if t.units[i].give_up_at is .Some(at) && now >= at {
+        t.let_go(t.units[i].card.id.clone(), false)
+        t.settle(i, .None, "", now)
+    }
+}
+
+/// Ends what connects the daemon with a unit's process, if anything does; with `alive` nothing that still runs is touched.
+pub fn Table.let_go(mut t: Table, id: str, alive: bool) needs { std.sys.Process, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    for n in 0..t.lives.len_linear() {
+        if t.lives[n].unit != id { continue }
+        if move (try t.lives.swap_remove(n)) is .Ok(one) {
+            let Live { link, ended, .. } = move one
+            // Once a leader is reaped, the number of its group may belong to somebody else.
+            if alive || ended is .Some(_) { Link.leave(move link) } else { Link.close(move link) }
+        }
+        return
+    }
+}
+
+// One turn.
+
+/// Reads from the processes and notices who ended.
+pub fn Table.look_at_lives(mut t: Table, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, pty.PtySys, std.os.Libc } {
+    let n: u64 = 0
+    while n < t.lives.len_linear() {
+        let id = t.lives[n].unit.clone()
+        let .Some(i) = t.find(id) else {
+            t.let_go(id, false)
+            continue
+        }
+        let piece = std.bytes.Bytes.new()
+        if t.lives[n].open {
+            // As much as there is, but others have to get their turn too.
+            while piece.len() < 1_048_576 {
+                let before = piece.len()
+                t.lives[n].open = t.lives[n].link.read(mut piece)
+                if !t.lives[n].open || piece.len() == before { break }
+            }
+        }
+        if !piece.is_empty() {
+            let reply = if t.lives[n].link.is_terminal() { omp.shell.terminal_replies(mut t.lives[n].asked, std.text.from_utf8_lossy(piece.view_of())) } else { "" }
+            t.lives[n].input.push_str(reply)
+            if std.mem.take(mut t.units[i].log) is .Some(log) {
+                log.append(piece.view_of())
+                t.units[i].log = .Some(log)
+            }
+            t.hear(i, piece.view_of(), now)
+        }
+        if !t.lives[n].input.is_empty() {
+            let sent = t.lives[n].link.write(t.lives[n].input.view_of()) ?? t.lives[n].input.len()
+            t.lives[n].input.consume(sent)
+        }
+        if t.lives[n].ended is .None {
+            t.lives[n].ended = t.lives[n].link.ended()
+            t.lives[n].ended_at = now
+        }
+        // Something it left behind may hold its output open.
+        if t.lives[n].ended is .Some(e) && piece.is_empty() && (!t.lives[n].open || now >= t.lives[n].ended_at + HELD_MS) {
+            t.let_go(id, true)
+            t.settle(i, e.code, "", now)
+            continue
+        }
+        n += 1
+    }
+}
+
+/// Whatever is due for the units.
+pub fn Table.turn(mut t: Table, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, pty.PtySys, std.os.Libc } {
+    t.look_at_lives(now)
+    for id in t.units.map({ x => x.card.id.clone() }) {
+        let i = t.find(id) ?? continue
+        if t.units[i].lister != 0 || t.units[i].card.state.is_over() { continue }
+        if t.units[i].card.policy.survive == "detached" && now >= t.units[i].look_at && t.units[i].card.state != .Restarting {
+            t.units[i].look_at = now + LOOK_MS
+            t.refresh(i, now)
+        }
+        if t.units[i].card.state == .Starting && !t.units[i].port_ready && now >= t.units[i].probe_at {
+            t.units[i].probe_at = now + PROBE_MS
+            let ready: Option<Ready> = match t.units[i].program { .Some(p) => p.ready.clone(), .None => .None }
+            if ready is .Some(r) { if listener_at(addresses_of(r), r.port) is .Some(_) {
+                t.units[i].port_ready = true
+                t.units[i].say_pending()
+                t.look_if_ready(i)
+            } }
+        }
+        t.report(i, now)
+        t.press(i, now)
+        if t.units[i].restart_at is .Some(at) && now >= at && !t.closing { t.launch_again(i, now) }
+        t.idle(i, now)
+    }
+}
+
+/// Catches up with a detached unit. One that this daemon did not start ends without anybody telling.
+pub fn Table.refresh(mut t: Table, i: u64, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let u = t.units[i]
+    if u.card.policy.survive != "detached" || u.card.state.is_over() || u.card.state == .Restarting { return }
+    t.read_detached(i, false, now)
+    for n in 0..t.lives.len_linear() { if t.lives[n].unit == t.units[i].card.id { return } }
+    let pids = t.units[i].card.pids
+    if pids.is_empty() || !is_same(pids[0], t.units[i].began) { t.settle(i, .None, "", now) }
+}
+
+/// Whether something here needs the daemon.
+pub fn Table.is_needed(t: Table, now: u64) -> bool {
+    now < t.hold_until || t.units.any({ u => u.lister == 0 && !u.card.state.is_over() && u.card.policy.hold != "detached" })
+}

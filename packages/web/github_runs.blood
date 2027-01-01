@@ -1,0 +1,432 @@
+/// `run_watch` of the `github` tool: follows GitHub Actions until they end, and brings the logs of what failed.
+namespace omp.web
+
+priv const QUICK_WAIT_MS: u64 = 3_000
+priv const SLOW_WAIT_MS: u64 = 15_000
+/// After this long the quick waits end: a long build must not use up the quota of the API.
+priv const QUICK_FOR_MS: i64 = 60_000
+priv const NO_RUNS_MS: i64 = 90_000
+/// How long a failure waits for others that come with it.
+priv const GRACE_MS: u64 = 5_000
+priv const MOST_FAILED_POLLS: u64 = 5
+priv const LOG_ERROR_BYTES: u64 = 512
+
+priv const FAILED_JOB: [str; 4] = ["failure", "timed_out", "cancelled", "action_required"]
+
+/// A run as the API describes it, with its jobs.
+priv struct WatchedRun { run: std.json.Value, jobs: Vec<std.json.Value> }
+
+/// What is watched. Without a run it is all runs of a commit.
+priv struct Watched { repo: str, run: str = "", branch: str = "", commit: str = "" }
+
+priv struct JobLog { run: std.json.Value, job: std.json.Value, full: str, tail: str, reason: str, is_cut: bool }
+
+priv fn has_failed(job: std.json.Value) -> bool { let end = filled_at(job, "conclusion"); FAILED_JOB.any({ x => x == end }) }
+
+priv fn is_done(r: WatchedRun) -> bool { filled_at(r.run, "status") == "completed" }
+
+priv fn run_id(run: std.json.Value) -> u64 { omp.core.uint_at(run, "id") ?? 0 }
+
+priv fn job_name(job: std.json.Value) -> str { filled(filled_at(job, "name")) ?? "job-${run_id(job)}" }
+
+priv fn pause_since(began: i64) -> u64 needs { std.sys.Clock } { if now_ms() - began < QUICK_FOR_MS { QUICK_WAIT_MS } else { SLOW_WAIT_MS } }
+
+/// A time of the API. What has not happened yet is given as the year 1.
+priv fn real_time(v: std.json.Value, key: str) -> str {
+    let t = filled_at(v, key)
+    if (unix_time(t) ?? 0) > 0 { t } else { "" }
+}
+
+priv fn steps_of(job: std.json.Value) -> Vec<std.json.Value> { omp.core.items_at(job, "steps").filter({ s => (omp.core.uint_at(s, "number") ?? 0) > 0 }) }
+
+priv fn step_name(step: std.json.Value) -> str { filled(filled_at(step, "name")) ?? "step-${omp.core.uint_at(step, "number") ?? 0}" }
+
+// Asking
+
+priv fn jobs_of(cwd: str, repo: str, id: u64) -> Vec<std.json.Value> needs { Forge } fails { ForgeError } {
+    let r = repo_ref(repo)
+    gh_pages(cwd, api_args(r, "/actions/runs/$id/jobs"), "jobs")?.filter({ j => omp.core.uint_at(j, "id") is .Some(_) })
+}
+
+/// The runs as they are now. `known` holds the jobs of runs that have ended; a run started again loses its entry.
+priv fn look_at(cwd: str, w: Watched, mut known: Map<u64, Vec<std.json.Value>>) -> Vec<WatchedRun> needs { Forge } fails { ForgeError } {
+    let r = repo_ref(w.repo)
+    if !w.run.is_empty() {
+        let run = gh_json(cwd, api_args(r, "/actions/runs/${w.run}"), true)?
+        let jobs = jobs_of(cwd, w.repo, item_number(w.run) ?? 0)?
+        if omp.core.uint_at(run, "id") is .None { fail forge_error("GitHub Actions run response did not include a run ID.") }
+        return [WatchedRun { run, jobs }]
+    }
+    // Only by commit: runs of a tag or a pull request name another branch.
+    let asked = api_args(r, "/actions/runs")
+    for a in ["-F", "head_sha=${w.commit}", "-F", "per_page=100"] { asked.push(a.clone()) }
+    let out: Vec<WatchedRun> = []
+    for run in omp.core.items_at(gh_json(cwd, asked, true)?, "workflow_runs") {
+        let id = omp.core.uint_at(run, "id") ?? continue
+        let is_over = filled_at(run, "status") == "completed"
+        if !is_over { let _ = known.remove(id) }
+        let jobs = match known.get_cloned(id) { .Some(j) => j, .None => jobs_of(cwd, w.repo, id)? }
+        if is_over { known.insert(id, jobs.clone()) }
+        out.push(WatchedRun { run: run.clone(), jobs })
+    }
+    out
+}
+
+/// `success`, `failure` or `pending` for all runs together.
+priv fn outcome_of(runs: Vec<WatchedRun>) -> str {
+    let result = if runs.is_empty() { "pending" } else { "success" }
+    for r in runs {
+        if r.jobs.any({ j => has_failed(j) }) { return "failure" }
+        let end = if is_done(r) { filled_at(r.run, "conclusion") } else { "" }
+        if FAILED_JOB.any({ x => x == end }) || end == "startup_failure" { return "failure" }
+        if !["success", "neutral", "skipped"].to_vec().contains(end) { result = "pending" }
+    }
+    result
+}
+
+priv fn failed_jobs(runs: Vec<WatchedRun>) -> Vec<(std.json.Value, std.json.Value)> {
+    let out: Vec<(std.json.Value, std.json.Value)> = []
+    for r in runs { for j in r.jobs { if has_failed(j) { out.push((r.run.clone(), j.clone())) } } }
+    out
+}
+
+priv fn block_text(text: str) -> str { omp.util.sanitize_text(even_text(text)).trim_end().clone() }
+
+priv fn log_of(cwd: str, repo: str, run: std.json.Value, job: std.json.Value, tail: u64) -> JobLog needs { Forge } fails { ForgeError } {
+    let r = repo_ref(repo)
+    let asked: Vec<str> = ["api"]
+    if !r.host.is_empty() { asked.push("--hostname"); asked.push(r.host.clone()) }
+    asked.push("/repos/${r.slug}/actions/jobs/${run_id(job)}/logs")
+    let how = GhCall { has_repo: true, only_reads: true }
+    let with_escapes = asked.clone()
+    with_escapes.push("--allow-escape-sequences")
+    let done = gh_run(cwd, with_escapes, how)?
+    // An older `gh` does not know the flag.
+    if done.code != 0 && done.err.starts_with("unknown flag: --allow-escape-sequences") { done = gh_run(cwd, asked, how)? }
+    let full = if done.code == 0 { block_text(done.out) } else { "" }
+    let lines = full.split("\n")
+    let from = if lines.len() > tail { lines.len() - tail } else { 0 }
+    let said = shown_text(done.err)
+    let reason = if !full.is_empty() { "" } else if done.code == 0 { "gh returned empty log content (exit code 0)." } else { "gh failed with exit code ${done.code}${if said.is_empty() { "." } else { ": $said" }}" }
+    if reason.len() > LOG_ERROR_BYTES { reason = "${reason[0..std.text.floor_char_boundary(reason, LOG_ERROR_BYTES - 3)]}…" }
+    JobLog { run: run.clone(), job: job.clone(), full, tail: std.text.join(lines[from..lines.len()].to_vec(), "\n").trim_end().clone(), reason, is_cut: done.is_cut }
+}
+
+// Texts
+
+priv fn job_lines(jobs: Vec<std.json.Value>) -> Vec<str> {
+    if jobs.is_empty() { return ["## Jobs", "", "No jobs reported yet."] }
+    let out: Vec<str> = ["## Jobs (${jobs.len()})", ""]
+    for j in jobs {
+        out.push("- [${filled(filled_at(j, "conclusion")) ?? filled(filled_at(j, "status")) ?? "unknown"}] ${job_name(j)}")
+        for s in steps_of(j) {
+            let end = filled_at(s, "conclusion")
+            if !FAILED_JOB.any({ x => x == end }) && end != "startup_failure" { continue }
+            out.push("  Failed step: #${omp.core.uint_at(s, "number") ?? 0} ${omp.util.single_line(omp.util.sanitize_text(step_name(s))).trim()}")
+            break
+        }
+        field(mut out, "  Started", real_time(j, "started_at"))
+        field(mut out, "  Completed", real_time(j, "completed_at"))
+        field(mut out, "  URL", filled_at(j, "html_url"))
+    }
+    out
+}
+
+priv fn run_fields(mut out: Vec<str>, run: std.json.Value, fields: Vec<(str, str)>) {
+    for (label, key) in fields { field(mut out, label, if key == "head_sha" { short_sha(filled_at(run, key), 12) } else { filled_at(run, key) }) }
+}
+
+priv fn run_lines(r: WatchedRun) -> Vec<str> {
+    let name = filled_at(r.run, "name")
+    let out: Vec<str> = ["### Run #${run_id(r.run)}${if name.is_empty() { "" } else { " - $name" }}", ""]
+    run_fields(mut out, r.run, [
+        ("Title", "display_title"), ("Branch", "head_branch"), ("Commit", "head_sha"), ("Status", "status"), ("Conclusion", "conclusion"), ("Created", "created_at")
+        ("Updated", "updated_at"), ("URL", "html_url")
+    ])
+    out.push("")
+    for l in job_lines(r.jobs) { out.push(l.clone()) }
+    out
+}
+
+/// The logs of the failed jobs: their last lines, or everything for the saved file.
+priv fn log_lines(logs: Vec<JobLog>, tail: u64, is_full: bool) -> Vec<str> {
+    let out: Vec<str> = ["## Failed Jobs", ""]
+    for l in logs {
+        out.push("### ${job_name(l.job)} [${filled(filled_at(l.job, "conclusion")) ?? "failed"}]")
+        out.push("Run: #${run_id(l.run)}")
+        field(mut out, "Workflow", filled_at(l.run, "name"))
+        field(mut out, "Started", real_time(l.job, "started_at"))
+        field(mut out, "Completed", real_time(l.job, "completed_at"))
+        field(mut out, "URL", filled_at(l.job, "html_url"))
+        out.push("")
+        let text = if is_full { l.full.clone() } else { l.tail.clone() }
+        if text.is_empty() {
+            out.push(if is_full { "Full log unavailable." } else { "Log tail unavailable." })
+            field(mut out, "Reason", l.reason)
+        } else {
+            out.push(if is_full { if l.is_cut { "Partial log (capture truncated):" } else { "Full log:" } } else { if l.is_cut { "Last $tail captured log lines (log capture truncated):" } else { "Last $tail log lines:" } })
+            out.push("```text")
+            out.push(text)
+            out.push("```")
+        }
+        out.push("")
+    }
+    out
+}
+
+/// The head of a text, up to the jobs. `poll` counts the looks while the watch goes on and is 0 at its end.
+priv fn watch_head(w: Watched, runs: Vec<WatchedRun>, poll: u64) -> Vec<str> {
+    let failed = failed_jobs(runs).len()
+    let title = if poll > 0 { "# Watching GitHub Actions" } else { "# GitHub Actions" }
+    let out: Vec<str> = [if w.run.is_empty() { "$title for ${short_sha(w.commit, 12)}" } else { "$title Run #${w.run}" }, "", "Repository: ${w.repo}"]
+    if w.run.is_empty() {
+        field(mut out, "Branch", w.branch)
+        out.push("Commit: ${w.commit}")
+        if poll > 0 { out.push("Poll: $poll") }
+        out.push("Runs: ${runs.len()}")
+        if poll > 0 { out.push("Completed runs: ${runs.filter({ r => is_done(r) }).len()}/${runs.len()}") }
+    } else {
+        run_fields(mut out, runs[0].run, [
+            ("Workflow", "name"), ("Title", "display_title"), ("Branch", "head_branch"), ("Status", "status"), ("Conclusion", "conclusion"), ("Created", "created_at")
+            ("Updated", "updated_at"), ("URL", "html_url")
+        ])
+        if poll > 0 { out.push("Poll: $poll") }
+    }
+    if poll > 0 && failed > 0 { out.push("Failed jobs: $failed") }
+    out
+}
+
+priv fn add_runs(mut out: Vec<str>, w: Watched, runs: Vec<WatchedRun>) {
+    for r in runs {
+        out.push("")
+        for l in if w.run.is_empty() { run_lines(r) } else { job_lines(r.jobs) } { out.push(l.clone()) }
+    }
+}
+
+priv fn progress_text(w: Watched, runs: Vec<WatchedRun>, poll: u64, note: str) -> str {
+    let out = watch_head(w, runs, poll)
+    if !note.is_empty() { out.push(""); out.push("Note: $note") }
+    if runs.is_empty() { out.push(""); out.push("Waiting for workflow runs for this commit.") }
+    add_runs(mut out, w, runs)
+    lines_text(out)
+}
+
+priv fn end_text(w: Watched, runs: Vec<WatchedRun>, logs: Vec<JobLog>, tail: u64, is_full: bool) -> str {
+    let out = watch_head(w, runs, 0)
+    add_runs(mut out, w, runs)
+    out.push("")
+    let is_good = if w.run.is_empty() { outcome_of(runs) == "success" } else { ["success", "neutral", "skipped"].to_vec().contains(filled_at(runs[0].run, "conclusion")) }
+    if !logs.is_empty() {
+        for l in log_lines(logs, tail, is_full) { out.push(l.clone()) }
+        out.push(if w.run.is_empty() { "Workflow runs for this commit failed." } else { "Run failed." })
+    } else if is_good {
+        out.push(if w.run.is_empty() { "All workflow runs for this commit passed." } else { "All jobs passed." })
+    } else {
+        out.push(if w.run.is_empty() { "Workflow runs for this commit did not complete successfully." } else { "Run completed without successful jobs, but no failed job logs were available." })
+    }
+    lines_text(out)
+}
+
+// Details, for the view in the terminal
+
+priv fn put_length(mut o: omp.core.Obj, v: std.json.Value, now: i64) {
+    let from = unix_time(real_time(v, "started_at")) ?? return
+    let to = unix_time(real_time(v, "completed_at")) ?? now
+    o.int("durationSeconds", std.num.max(0i64, to - from))
+}
+
+priv fn job_details(job: std.json.Value, now: i64) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.uint("id", run_id(job))
+    o.text("name", job_name(job))
+    for key in ["status", "conclusion"] { o.text_opt(key, filled(filled_at(job, key))) }
+    put_length(mut o, job, now)
+    if omp.core.at(job, "steps") is .Some(.List { .. }) {
+        o.list("steps", steps_of(job).map({ s =>
+            let t = omp.core.Obj.new()
+            t.uint("number", omp.core.uint_at(s, "number") ?? 0)
+            t.text("name", step_name(s))
+            for key in ["status", "conclusion"] { t.text_opt(key, filled(filled_at(s, key))) }
+            put_length(mut t, s, now)
+            omp.core.Obj.done(move t)
+        }))
+    }
+    o.text_opt("url", filled(filled_at(job, "html_url")))
+    omp.core.Obj.done(move o)
+}
+
+priv fn run_details(r: WatchedRun, now: i64) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.uint("id", run_id(r.run))
+    for (name, key) in [("workflowName", "name"), ("displayTitle", "display_title"), ("status", "status"), ("conclusion", "conclusion"), ("branch", "head_branch"), ("headSha", "head_sha"), ("url", "html_url")] {
+        o.text_opt(name, filled(filled_at(r.run, key)))
+    }
+    o.list("jobs", r.jobs.map({ j => job_details(j, now) }))
+    omp.core.Obj.done(move o)
+}
+
+priv fn log_details(l: JobLog) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.uint("runId", run_id(l.run))
+    o.text_opt("workflowName", filled(filled_at(l.run, "name")))
+    o.text("jobName", job_name(l.job))
+    o.text_opt("conclusion", filled(filled_at(l.job, "conclusion")))
+    o.text_opt("tail", if l.full.is_empty() { .None } else { .Some(l.tail.clone()) })
+    o.flag("available", !l.full.is_empty())
+    o.text_opt("unavailableReason", filled(l.reason))
+    omp.core.Obj.done(move o)
+}
+
+/// `poll` is 0 when it is not told.
+priv fn watch_details(w: Watched, runs: Vec<WatchedRun>, state: str, poll: u64, note: str, logs: Vec<JobLog>, artifact: str) -> std.json.Value needs { std.sys.Clock } {
+    let now = now_s()
+    let is_commit = w.run.is_empty()
+    let branch = if is_commit { w.branch } else { filled_at(runs[0].run, "head_branch") }
+    let commit = if is_commit { w.commit } else { filled_at(runs[0].run, "head_sha") }
+    let o = omp.core.Obj.new()
+    let view = omp.core.Obj.new()
+    view.text("mode", if is_commit { "commit" } else { "run" })
+    view.text("state", state)
+    o.text("repo", w.repo)
+    view.text("repo", w.repo)
+    for (key, value) in [("branch", branch.clone()), ("headSha", commit.clone())] { o.text_opt(key, filled(value)); view.text_opt(key, filled(value)) }
+    o.list("runIds", runs.map({ r => std.json.Value.from_u64(run_id(r.run)) }))
+    if is_commit {
+        o.text("status", if !runs.is_empty() && runs.all({ r => is_done(r) }) { "completed" } else { "in_progress" })
+        o.text("conclusion", outcome_of(runs))
+    } else {
+        o.uint("runId", run_id(runs[0].run))
+        for key in ["status", "conclusion"] { o.text_opt(key, filled(filled_at(runs[0].run, key))) }
+    }
+    o.list("failedJobs", omp.core.texts(failed_jobs(runs).map({ f => if is_commit { "${filled(filled_at(f.0, "name")) ?? "run ${run_id(f.0)}"}: ${job_name(f.1)}" } else { job_name(f.1) } })))
+    if poll > 0 { view.uint("pollCount", poll) }
+    view.text_opt("note", filled(note))
+    if is_commit { view.list("runs", runs.map({ r => run_details(r, now) })) } else { view.put("run", run_details(runs[0], now)) }
+    view.list("failedLogs", logs.map({ l => log_details(l) }))
+    o.put("watch", omp.core.Obj.done(move view))
+    o.text_opt("artifactId", filled(artifact))
+    omp.core.Obj.done(move o)
+}
+
+// Watching
+
+/// Waits in small pieces, so that a stop is noticed.
+priv fn wait_for(ms: u64) needs { omp.core.Front, std.sys.Clock } fails { ForgeError } {
+    let left = ms
+    while left > 0 {
+        if omp.core.Front.stopped() { fail forge_error("Operation aborted") }
+        let part = std.num.min(left, 100u64)
+        std.sys.Clock.sleep(std.time.millis(part.to_i64()))
+        left -= part
+    }
+}
+
+priv fn is_rate_limited(message: str) -> bool { let m = message.lower(); m.contains("rate limit") || m.contains("http 429") || m.contains("abuse detection") }
+
+/// The repository and number of a run, out of its address or its number.
+priv fn named_run(text: str) -> (str, str) fails { ForgeError } {
+    if text.is_empty() || is_digits(text) { return ("", text.clone()) }
+    let parts = text.split("/")
+    if text.starts_with("https://") && parts.len() >= 8 && parts[5] == "actions" && parts[6] == "runs" && is_digits(parts[7]) && !parts[2].is_empty() && !parts[3].is_empty() && !parts[4].is_empty() {
+        return ("${parts[2]}/${parts[3]}/${parts[4]}", parts[7].clone())
+    }
+    fail forge_error("run must be a numeric workflow run ID or a full GitHub Actions run URL")
+}
+
+/// The repository, and the run or the commit that is meant.
+priv fn what_to_watch(args: std.json.Value, cwd: str) -> Watched needs { Forge, std.sys.Env } fails { ForgeError } {
+    let (named, run) = named_run(filled_at(args, "run"))?
+    let given = filled_at(args, "repo")
+    if !given.is_empty() && !named.is_empty() && !is_same_repo(given, named) { fail forge_error("run URL repository does not match the provided repo") }
+    let repo = if !given.is_empty() { given } else if !named.is_empty() { named } else { checkout_repo(cwd)? }
+    if !run.is_empty() { return Watched { repo, run } }
+    let branch = filled_at(args, "branch")
+    if !branch.is_empty() {
+        let v = gh_json(cwd, api_args(repo_ref(repo), "/branches/${encoded(branch)}"), true)?
+        let commit = filled_at(deep(v, "commit"), "sha")
+        if commit.is_empty() { fail forge_error("head SHA for branch $branch must not be empty") }
+        return Watched { repo, branch, commit }
+    }
+    // The commit of the checkout only counts for its own repository.
+    let here = checkout_repo(cwd) ?? ""
+    if here.is_empty() || !is_same_repo(here, repo) {
+        fail forge_error("Cannot infer the watched commit for $repo: current checkout is ${if here.is_empty() { "not a GitHub repository" } else { here }}. Pass `branch` or `run` to scope the watch.")
+    }
+    branch = current_branch(cwd)?
+    Watched { repo, branch, commit: git_line(cwd, ["rev-parse", "HEAD"]) ?? fail forge_error("Current git HEAD is unavailable. Pass `run` explicitly.") }
+}
+
+priv fn run_watch(call: omp.core.ToolCall, cwd: str, keep: |str| -> Option<str>) -> ForgeAnswer needs { Forge, omp.core.Front, std.sys.Clock, std.sys.Env } fails { ForgeError } {
+    // Bad arguments are told before anything is asked.
+    let _ = named_run(filled_at(call.arguments, "run"))?
+    let w = what_to_watch(call.arguments, cwd)?
+    let tail = count_arg(call.arguments, "tail", 15, 200)?
+    let began = now_ms()
+    let known: Map<u64, Vec<std.json.Value>> = Map.new()
+    let (poll, failures, has_runs, settled) = (0u64, 0u64, false, "")
+    loop {
+        poll += 1
+        let runs = match (try look_at(cwd, w, mut known)) {
+            .Ok(r) => r,
+            .Err(e) => {
+                failures += 1
+                if !is_rate_limited(e.message) || failures > MOST_FAILED_POLLS { fail e }
+                wait_for(SLOW_WAIT_MS)?
+                continue
+            },
+        }
+        failures = 0
+        if !runs.is_empty() { has_runs = true }
+        tell_progress(call, w, runs, poll, "")
+        let outcome = if w.run.is_empty() || runs.any({ r => r.jobs.any({ j => has_failed(j) }) }) { outcome_of(runs) } else if is_done(runs[0]) { "over" } else { "pending" }
+        if outcome == "failure" { return failed_watch(call, w, runs, poll, tail, cwd, keep)? }
+        if outcome == "over" { return ForgeAnswer { text: end_text(w, runs, [], tail, false), details: watch_end(w, runs, [], "") } }
+        if outcome == "success" {
+            // Others may still start for the same commit, so the same runs have to pass twice.
+            let ids = runs.map({ r => run_id(r.run) })
+            ids.sort()
+            let mark = std.text.join(ids.map({ i => "$i" }), ",")
+            if mark == settled { return ForgeAnswer { text: end_text(w, runs, [], tail, false), details: watch_end(w, runs, [], "") } }
+            settled = mark
+            tell_progress(call, w, runs, poll, "All known workflow runs completed successfully. Waiting ${pause_since(began) / 1_000}s to ensure no additional runs appear for this commit.")
+        } else {
+            settled = ""
+            if w.run.is_empty() && !has_runs && now_ms() - began >= NO_RUNS_MS {
+                return ForgeAnswer {
+                    text: "No workflow runs found for ${w.repo}@${short_sha(w.commit, 12)} after ${(now_ms() - began + 500) / 1_000}s ($poll polls). The commit may not trigger any GitHub Actions workflows, or Actions may be disabled for this repository. Pass `run` to watch a specific run."
+                    details: watch_details(w, runs, "completed", poll, "", [], ""), useless: true
+                }
+            }
+        }
+        wait_for(pause_since(began))?
+    }
+}
+
+priv fn watch_end(w: Watched, runs: Vec<WatchedRun>, logs: Vec<JobLog>, artifact: str) -> std.json.Value needs { std.sys.Clock } {
+    with_source(watch_details(w, runs, "completed", 0, "", logs, artifact), if w.run.is_empty() { "" } else { filled_at(runs[0].run, "html_url") })
+}
+
+priv fn tell_progress(call: omp.core.ToolCall, w: Watched, runs: Vec<WatchedRun>, poll: u64, note: str) needs { omp.core.Front, std.sys.Clock } {
+    let partial = omp.core.ToolResult { content: [omp.core.Block.text(progress_text(w, runs, poll, note))], details: .Some(watch_details(w, runs, "watching", poll, note, [], "")) }
+    omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial })
+}
+
+/// Waits a little for further failures, then brings the logs. A retry may have cleared them by then; the first look counts in that case.
+priv fn failed_watch(call: omp.core.ToolCall, w: Watched, first: Vec<WatchedRun>, poll: u64, tail: u64, cwd: str, keep: |str| -> Option<str>) -> ForgeAnswer
+    needs { Forge, omp.core.Front, std.sys.Clock } fails { ForgeError }
+{
+    let runs = first.clone()
+    if w.run.is_empty() || !is_done(first[0]) {
+        tell_progress(call, w, runs, poll, "Failure detected. Waiting ${GRACE_MS / 1_000}s to capture concurrent failures before fetching logs.")
+        wait_for(GRACE_MS)?
+        let known: Map<u64, Vec<std.json.Value>> = Map.new()
+        let again = look_at(cwd, w, mut known) ?? []
+        if !failed_jobs(again).is_empty() { runs = again }
+    }
+    let logs: Vec<JobLog> = []
+    for (run, job) in failed_jobs(runs) { logs.push(log_of(cwd, w.repo, run, job, tail)?) }
+    let kept = keep(end_text(w, runs, logs, tail, true)) ?? ""
+    let label = if logs.all({ l => l.full.is_empty() }) { "Failed-job log diagnostics" } else if logs.all({ l => !l.full.is_empty() && !l.is_cut }) { "Full failed-job logs" } else { "Partial failed-job logs" }
+    let text = end_text(w, runs, logs, tail, false)
+    ForgeAnswer { text: with_kept(text, label, kept), details: watch_end(w, runs, logs, kept) }
+}

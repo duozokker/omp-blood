@@ -1,0 +1,300 @@
+/// One debug session: the adapter it talks to, and what is known of the program. Nothing here waits.
+namespace omp.code.dap
+
+/// Program output that is kept, in bytes.
+priv const OUTPUT_MAX: u64 = 131_072
+/// How long an adapter that closed its output may take to end, so that its last words are known.
+priv const ENDING_MS: u64 = 200
+
+pub struct Fault {
+    pub message: str
+    /// The call's time ran out, or the person stopped it: nothing that goes on without the answer may go on.
+    pub is_over: bool = false
+}
+pub fn fault(message: str) -> Fault { Fault { message: message.clone() } }
+
+@derive(Eq, Show)
+pub enum Group { Source(str), Function, Instruction, Data }
+
+/// A breakpoint of any kind, as it was asked for and, when the adapter has answered, what it said.
+pub struct Mark {
+    /// The function's name, the instruction's address or the id of the data.
+    pub key: str = ""
+    pub line: std.json.Value = .Null
+    pub offset: std.json.Value = .Null
+    pub access: Option<str> = .None
+    pub condition: Option<str> = .None
+    pub hits: Option<str> = .None
+    pub id: std.json.Value = .Null
+    pub is_verified: bool = false
+    pub message: Option<str> = .None
+}
+
+/// A request of the adapter to this side.
+pub struct Ask { pub seq: u64, pub command: str, pub args: std.json.Value }
+
+pub linear struct Session {
+    pub id: str
+    pub adapter: Adapter
+    pub cwd: str
+    pub program: Option<str>
+    /// The session it is a part of; empty for the first one.
+    pub parent: str
+    pub children: Vec<str>
+    /// The port further sessions connect to; 0 for none.
+    pub port: u64
+    /// `launching`, `configuring`, `running`, `stopped` or `terminated`.
+    pub status: str
+    pub launched: str
+    pub used: str
+    pub used_at: u64
+    pub marks: Vec<(Group, Vec<Mark>)>
+    pub output: str
+    output_bytes: u64
+    is_cut: bool
+    /// Where the program stands: `threadId`, `frameId`, `stopReason` and so on, under their names in `summary`.
+    pub stop: std.json.Value
+    pub threads: Vec<std.json.Value>
+    pub exit_code: std.json.Value
+    pub capabilities: std.json.Value
+    pub is_initialized: bool
+    pub needs_done: bool
+    pub has_sent_done: bool
+    /// Somebody changes breakpoints: each request replaces the whole list, so two at once would lose some.
+    pub is_changing: bool
+    /// How often this session or one below it stopped or ended.
+    pub outcomes: u64
+    pub stops: u64
+    pub asks: Vec<Ask>
+    /// Why no answer can come any more.
+    pub closed: Option<str>
+    pub has_exited: bool
+    priv closing_at: Option<u64>
+    /// At most one each. A session that belongs to another has only a socket.
+    priv process: Vec<omp.code.Link>
+    priv socket: Vec<omp.code.Socket>
+    /// Programs started for the adapter in place of a terminal.
+    priv programs: Vec<omp.code.Link>
+    priv last_seq: u64
+    priv waiting: Map<u64, str>
+    priv answers: Map<u64, Result<std.json.Value, Fault>>
+}
+
+pub fn Session.over(id: str, adapter: Adapter, cwd: str, program: Option<str>, parent: str, port: u64, now: u64, wall: str) -> Session {
+    Session {
+        id: id.clone(), adapter: adapter.clone(), cwd: cwd.clone(), program: program.clone(), parent: parent.clone(), children: [], port, status: "launching", launched: wall.clone()
+        used: wall.clone(), used_at: now, marks: [], output: "", output_bytes: 0, is_cut: false, stop: omp.code.lsp.empty_object(), threads: [], exit_code: .Null, capabilities: .Null
+        is_initialized: false, needs_done: false, has_sent_done: false, is_changing: false, outcomes: 0, stops: 0, asks: [], closed: .None, has_exited: false, closing_at: .None
+        process: Vec.new_linear<omp.code.Link>(), socket: Vec.new_linear<omp.code.Socket>(), programs: Vec.new_linear<omp.code.Link>(), last_seq: 0, waiting: Map.new(), answers: Map.new()
+    }
+}
+
+/// Ends the adapter and what was started for it.
+pub fn Session.close(move s: Session) needs { std.sys.Process, std.sys.Net } {
+    let Session { process, socket, programs, .. } = move s
+    socket.drain_with({ move x => omp.code.Socket.close(move x) })
+    process.drain_with({ move x => omp.code.Link.stop(move x) })
+    programs.drain_with({ move x => omp.code.Link.stop(move x) })
+}
+
+pub fn Session.is_alive(s: Session) -> bool { !s.has_exited }
+
+priv fn Session.write(mut s: Session, move o: omp.core.Obj) {
+    let body = omp.core.Obj.encode(move o)
+    if !s.socket.is_empty() { s.socket[0].queue(body) } else if !s.process.is_empty() { s.process[0].queue(body) }
+}
+
+/// Sends a request and answers its number. `args` may be `Null`.
+pub fn Session.begin(mut s: Session, command: str, args: std.json.Value) -> Result<u64, Fault> {
+    if s.has_exited { return .Err(fault("DAP adapter ${s.adapter.name} is not running")) }
+    if s.closed is .Some(why) { return .Err(fault(why)) }
+    s.last_seq += 1
+    let o = omp.core.Obj.new()
+    o.uint("seq", s.last_seq)
+    o.text("type", "request")
+    o.text("command", command)
+    if !(args is .Null) { o.put("arguments", args.clone()) }
+    s.write(move o)
+    s.waiting.insert(s.last_seq, command.clone())
+    .Ok(s.last_seq)
+}
+
+pub fn Session.take_answer(mut s: Session, n: u64) -> Option<Result<std.json.Value, Fault>> { s.answers.remove(n) }
+pub fn Session.give_up(mut s: Session, n: u64) { let _ = s.waiting.remove(n); let _ = s.answers.remove(n) }
+
+/// Answers a request of the adapter.
+pub fn Session.reply(mut s: Session, a: Ask, answer: Result<std.json.Value, Fault>) {
+    s.last_seq += 1
+    let o = omp.core.Obj.new()
+    o.uint("seq", s.last_seq)
+    o.text("type", "response")
+    o.uint("request_seq", a.seq)
+    o.flag("success", answer is .Ok(_))
+    o.text("command", a.command)
+    match answer {
+        .Ok(body) => o.put("body", body.clone()),
+        .Err(f) => {
+            o.text("message", f.message)
+            o.put("body", omp.code.lsp.object([("error", omp.code.lsp.object([("id", omp.code.lsp.number(1)), ("format", omp.code.lsp.text(f.message))]))]))
+        },
+    }
+    s.write(move o)
+}
+
+pub fn Session.adopt(mut s: Session, move l: omp.code.Link) { s.programs.push_linear(move l) }
+
+/// Moves the pipes and takes in what has come. Answers, in order, whether the program stopped (`true`) or ended (`false`).
+pub fn Session.pump(mut s: Session, now: u64) -> Vec<bool> needs { std.sys.Net } {
+    let turns: Vec<bool> = []
+    let is_up = true
+    if !s.process.is_empty() {
+        is_up = s.process[0].pump()
+        if s.socket.is_empty() { for m in s.process[0].messages() { s.receive(m, mut turns) } } else { let _ = s.process[0].take_text() }
+    }
+    if !s.socket.is_empty() {
+        is_up = s.socket[0].pump()
+        for m in s.socket[0].messages() { s.receive(m, mut turns) }
+    }
+    for i in 0..s.programs.len() {
+        let _ = s.programs[i].pump()
+        let t = s.programs[i].take_text()
+        s.keep_output(t)
+    }
+    s.look_at_end(is_up, now, mut turns)
+    turns
+}
+
+priv fn Session.look_at_end(mut s: Session, is_up: bool, now: u64, mut turns: Vec<bool>) {
+    if s.has_exited { return }
+    let code: Option<i64> = if s.process.is_empty() { .None } else { s.process[0].exit_code(0) }
+    if code is .Some(n) {
+        let words = s.process[0].stderr_text().trim().clone()
+        s.end(if words.is_empty() { "DAP adapter exited unexpectedly (code $n)" } else { "DAP adapter exited (code $n): $words" }, mut turns)
+    } else if !is_up && s.process.is_empty() {
+        s.end("DAP adapter exited unexpectedly (code null)", mut turns)
+    } else if !is_up && s.closed is .None {
+        match s.closing_at {
+            .None => s.closing_at = .Some(now),
+            .Some(at) => if now >= at + ENDING_MS { s.shut("DAP connection closed: ${s.adapter.name} transport ended") },
+        }
+    }
+}
+
+priv fn Session.end(mut s: Session, why: str, mut turns: Vec<bool>) {
+    s.has_exited = true
+    s.shut(why)
+    s.status = "terminated"
+    turns.push(false)
+}
+
+/// Nobody waits for an answer that cannot come.
+priv fn Session.shut(mut s: Session, why: str) {
+    s.closed = .Some(why.clone())
+    for n in s.waiting.keys() { s.answers.insert(n, .Err(fault(why))) }
+    s.waiting = Map.new()
+}
+
+priv fn Session.receive(mut s: Session, raw: str, mut turns: Vec<bool>) {
+    let .Ok(m) = try std.json.Value.parse(raw) else { return }
+    match omp.core.text_or(m, "type", "") {
+        "response" => {
+            let n = omp.core.uint_at(m, "request_seq") ?? 0
+            let .Some(command) = s.waiting.remove(n) else { return }
+            s.answers.insert(n, if omp.core.flag_at(m, "success") == .Some(true) { .Ok(omp.code.lsp.field(m, "body")) } else { .Err(fault(omp.core.text_at(m, "message") ?? "DAP request $command failed")) })
+        },
+        "event" => s.hear(omp.core.text_or(m, "event", ""), omp.code.lsp.field(m, "body"), mut turns),
+        _ => s.asks.push(Ask { seq: omp.core.uint_at(m, "seq") ?? 0, command: omp.core.text_or(m, "command", ""), args: omp.code.lsp.field(m, "arguments") }),
+    }
+}
+
+priv fn Session.hear(mut s: Session, event: str, body: std.json.Value, mut turns: Vec<bool>) {
+    match event {
+        "output" => s.keep_output(omp.core.text_or(body, "output", "")),
+        "initialized" => {
+            s.is_initialized = true
+            if !s.has_sent_done && s.status == "launching" { s.status = "configuring" }
+        },
+        "stopped" => {
+            s.status = "stopped"
+            s.stops += 1
+            s.stop = picked_fields(body, [("threadId", "threadId"), ("reason", "stopReason"), ("text", "stopDescription"), ("description", "stopDescription")])
+            turns.push(true)
+        },
+        "continued" => { s.status = "running"; s.stop = picked_fields(body, [("threadId", "threadId")]) },
+        "exited" | "terminated" => {
+            if event == "exited" { s.exit_code = omp.code.lsp.field(body, "exitCode") }
+            s.status = "terminated"
+            turns.push(false)
+        },
+        _ => {},
+    }
+}
+
+/// The fields of `v` that are there, under new names.
+priv fn picked_fields(v: std.json.Value, names: Vec<(str, str)>) -> std.json.Value {
+    let out = omp.code.lsp.empty_object()
+    for (from, to) in names { let x = omp.code.lsp.field(v, from); if !(x is .Null) { out = omp.code.lsp.with_field(out, to, x) } }
+    out
+}
+
+/// The program stands in this frame.
+pub fn Session.stand_in(mut s: Session, frame: std.json.Value) {
+    if !(frame is .Object { .. }) { return }
+    for name in ["frameId", "frameName", "instructionPointerReference", "source", "line", "column"] { s.stop = without_field(s.stop, name) }
+    s.stop = merged(s.stop, picked_fields(frame, [
+        ("id", "frameId"), ("name", "frameName"), ("instructionPointerReference", "instructionPointerReference"), ("source", "source"), ("line", "line"), ("column", "column"),
+    ]))
+}
+
+priv fn without_field(v: std.json.Value, name: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(v) { k, x => if k != name { o.put(k, x.clone()) } }
+    omp.core.Obj.done(move o)
+}
+
+priv fn Session.keep_output(mut s: Session, words: str) {
+    if words.is_empty() { return }
+    s.output_bytes += words.len()
+    s.output.push(words)
+    if s.output.len() > OUTPUT_MAX {
+        s.output = newest(s.output)
+        s.is_cut = true
+    }
+}
+
+/// The last bytes of an output that is too long. A character that is cut through becomes U+FFFD.
+pub fn newest(output: str) -> str { std.text.from_utf8_lossy(std.bytes.of_str(output)[output.len() - OUTPUT_MAX..output.len()]) }
+
+pub fn Session.marks_of(s: Session, g: Group) -> Vec<Mark> { match s.marks.find({ x => x.0 == g }) { .Some(x) => x.1.clone(), .None => [] } }
+
+pub fn Session.set_marks(mut s: Session, g: Group, list: Vec<Mark>) {
+    match s.marks.find_index({ x => x.0 == g }) {
+        .Some(i) => if list.is_empty() { let _ = try s.marks.remove(i) } else { s.marks[i] = (g.clone(), list.clone()) },
+        .None => if !list.is_empty() { s.marks.push((g.clone(), list.clone())) },
+    }
+}
+
+/// What a tool's details tell of the session.
+pub fn Session.summary(s: Session) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("id", s.id)
+    o.text("adapter", s.adapter.name)
+    o.text("cwd", s.cwd)
+    o.text_opt("program", s.program)
+    o.text("status", s.status)
+    o.text("launchedAt", s.launched)
+    o.text("lastUsedAt", s.used)
+    omp.core.each_field(s.stop) { k, v => o.put(k, v.clone()) }
+    let (files, lines): (u64, u64) = (0, 0)
+    for (g, list) in s.marks { if g is .Source(_) { files += 1; lines += list.len() } }
+    o.uint("breakpointFiles", files)
+    o.uint("breakpointCount", lines)
+    o.uint("functionBreakpointCount", s.marks_of(.Function).len())
+    o.uint("outputBytes", s.output_bytes)
+    o.flag("outputTruncated", s.is_cut)
+    if !(s.exit_code is .Null) { o.put("exitCode", s.exit_code.clone()) }
+    o.flag("needsConfigurationDone", s.needs_done && !s.has_sent_done)
+    if !s.parent.is_empty() { o.text("parentSessionId", s.parent) }
+    if !s.children.is_empty() { o.list("childSessionIds", omp.core.texts(s.children)) }
+    omp.core.Obj.done(move o)
+}
