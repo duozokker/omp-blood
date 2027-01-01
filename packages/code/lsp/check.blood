@@ -1,0 +1,282 @@
+/// `diagnostics`: what the servers say about files, and what the project's own checker says about all of it.
+namespace omp.code.lsp
+
+priv const TARGETS_MAX: u64 = 20
+
+/// What the servers said about one file, and what each of them did.
+priv struct Inquiry {
+    list: Vec<Diagnostic> = []
+    reported: Vec<str> = []
+    failed: Vec<str> = []
+    /// No fresh report within the wait: the file is not verified, which is not clean.
+    unreported: Vec<str> = []
+    /// Servers that were still reading the project, with their progress.
+    indexing: Vec<(str, str)> = []
+    /// The call's time ran out meanwhile.
+    is_late: bool = false
+}
+
+pub fn Job.diagnose(j: Job, mut table: Table, checks: bool) -> omp.core.ToolResult
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let file = j.file ?? ""
+    if file == "*" {
+        if !checks { return j.answer("Workspace diagnostics are disabled (lsp.workspaceDiagnostics). Pass a file path or glob instead of \"*\".", false) }
+        let (what, said) = check_project(j.cwd, j.until)?
+        return j.answer("Workspace diagnostics ($what):\n$said", true)
+    }
+    if file.is_empty() { return j.answer("Error: file parameter required. Use `*` for workspace-wide diagnostics or a path/glob for specific files.", false) }
+    let (targets, is_cut) = targets_of(file, j.cwd)?
+    if targets.is_empty() { return j.answer("No files matched pattern: $file", true) }
+    let is_many = targets.len() > 1 || is_cut
+    let out: Vec<str> = []
+    if is_cut { out.push("$WARNING Pattern matched more than $TARGETS_MAX files; showing first $TARGETS_MAX. Narrow the glob or use workspace diagnostics.") }
+    let names: Vec<str> = []
+    let (asked, failed, homeless): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..targets.len() {
+        if is_many && omp.code.now_ms() >= j.until {
+            out.push("$WARNING Deadline reached; unverified: ${std.text.join(targets.slice(i, targets.len()), ", ")}")
+            break
+        }
+        let path = j.path(targets[i])
+        let servers = table.servers_for(path)
+        if servers.is_empty() {
+            homeless += 1
+            out.push("$BAD ${targets[i]}: ${table.explain_none(path)}")
+            continue
+        }
+        for s in servers { if !names.contains(s.name) { names.push(s.name.clone()) } }
+        let q = j.inquire(servers, path, is_many)?
+        asked += q.reported.len() + q.failed.len() + q.unreported.len()
+        failed += q.failed.len()
+        for l in q.lines(omp.files.display_path(path, j.cwd), is_many) { out.push(l.clone()) }
+    }
+    keep_table(j.cwd, table)
+    let r = j.answer(std.text.join(out, "\n"), !(asked > 0 && failed == asked) && homeless < targets.len(), .Some(std.text.join(names, ", ")))
+    let d = omp.core.Obj.new()
+    d.text("action", j.action)
+    d.text("serverName", std.text.join(names, ", "))
+    d.flag("success", !r.is_error)
+    r.details = .Some(omp.core.Obj.done(move d))
+    r
+}
+
+priv fn Job.inquire(j: Job, servers: Vec<Server>, path: str, is_many: bool) -> Inquiry
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let q = Inquiry {}
+    let doc = document_path(j.cwd, path)
+    for i in 0..servers.len() {
+        let s = servers[i].clone()
+        if s.cli is .Some(_) {
+            let now = omp.code.now_ms()
+            for d in lint(s, doc, j.cwd, if j.until > now { j.until - now } else { 0 }) ?? [] { q.list.push(d.clone()) }
+            q.reported.push(s.name.clone())
+            continue
+        }
+        match (try j.report_of(s, path, doc)) {
+            .Ok((items, progress)) => {
+                if progress is .Some(p) { q.indexing.push((s.name.clone(), p.clone())) }
+                let is_empty = match items { .Some(l) => l.is_empty(), .None => true }
+                // A server that is still reading has not looked at the file yet when it finds nothing.
+                if items is .None || (progress is .Some(_) && is_empty) { q.unreported.push(s.name.clone()); continue }
+                for d in items ?? [] { q.list.push(d.clone()) }
+                q.reported.push(s.name.clone())
+            },
+            .Err(f) => {
+                if is_many && f.kind != .Cancelled && omp.code.now_ms() + 5 >= j.until {
+                    for k in i..servers.len() { q.unreported.push(servers[k].name.clone()) }
+                    q.is_late = true
+                    break
+                }
+                j.pass_end(f, s.name)?
+                q.failed.push(s.name.clone())
+            },
+        }
+    }
+    q
+}
+
+/// A report on the file as it is now. One from an earlier call does not count: a file it depends on may have changed.
+priv fn Job.report_of(j: Job, s: Server, path: str, doc: str) -> (Option<Vec<Diagnostic>>, Option<str>)
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let id = acquire_for(s, j.cwd, path, j.until)?
+    sync_all(id, true)?
+    let (pulls, builds, names_versions, serial, since): (bool, bool, bool, u64, u64) = (false, false, false, 0, 0)
+    let _ = with_client(id) { mut c, _now => pulls = c.can_pull(); builds = !c.builds.is_empty(); names_versions = c.names_versions; serial = c.serial; since = c.build_serial }
+    let is_rebuilt = false
+    if pulls { let _ = sync_file(id, doc)? }
+    else if builds { is_rebuilt = refresh(id, doc, .Rebuild)? }
+    // A push server need not say again what it said about the same text. Opening makes it speak, and with a version in the
+    // report it is known to be the new one; without, the empty one that closing brings could be taken for it.
+    else { let _ = refresh(id, doc, if names_versions { .Reopen } else { .Use })? }
+    let version: Option<u64> = .None
+    let _ = with_client(id) { mut c, _now => version = c.version_of(doc) }
+    let now = omp.code.now_ms()
+    let wait = std.num.min(if s.knows_project() { j.wait_ms } else { SINGLE_WAIT_MS }, j.seconds * 1000)
+    let items: Option<Vec<Diagnostic>> = .None
+    if is_rebuilt && version is .Some(v) {
+        items = rebuilt_report(id, doc, v, since, std.num.min(now + wait, j.until))?
+    } else {
+        let waits: Vec<Watch> = [Watch.on(s, id, doc, serial, version, wait, false)]
+        settle(mut waits, j.until)?
+        if waits[0].outcome is .Some(.Ok(.None)) && omp.code.now_ms() >= j.until { waits[0].outcome = .None }
+        match waits[0].outcome { .Some(.Ok(x)) => items = x.clone(), .Some(.Err(f)) => fail f.clone(), .None => fail Fault { kind: .Timeout, message: "The operation timed out." } }
+    }
+    let progress: Option<str> = .None
+    let _ = with_client(id) { mut c, _now => progress = c.busy_with() }
+    (items, progress)
+}
+
+priv fn Inquiry.lines(q: Inquiry, file: str, is_many: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = sorted_unique(q.list)
+    if q.reported.is_empty() && q.unreported.is_empty() {
+        out.push("$BAD $file: all language servers failed (${std.text.join(q.failed, ", ")})")
+    } else if !list.is_empty() {
+        out.push(if is_many { "$BAD $file: ${summary_of(list)}" } else { "${summary_of(list)}:" })
+        let lines: Vec<str> = []
+        for d in list { lines.push(d.line(file)) }
+        out.push(grouped(lines))
+    } else if !q.reported.is_empty() {
+        let said = if !q.unreported.is_empty() { "no issues from ${std.text.join(q.reported, ", ")}" } else if is_many { "no issues" } else { "OK" }
+        out.push(if is_many { "${if q.unreported.is_empty() { GOOD } else { WARNING }} $file: $said" } else { said })
+    }
+    let silent = q.unreported.filter { n => !q.indexing.any({ x => x.0 == n }) }
+    if !silent.is_empty() { out.push("$WARNING $file: no diagnostics report yet from ${std.text.join(silent, ", ")}; retry once it finishes analyzing") }
+    for (name, progress) in q.indexing {
+        out.push("$WARNING $file: $name is still indexing ($progress); ${if q.unreported.contains(name) { "diagnostics not available yet" } else { "diagnostics may be incomplete" }}, retry once it finishes")
+    }
+    if !q.failed.is_empty() && !(q.reported.is_empty() && q.unreported.is_empty()) { out.push("$WARNING $file: some servers failed (${std.text.join(q.failed, ", ")})") }
+    out
+}
+
+/// The files an argument names: a path, a pattern, or several with `;` between, and whether there are more.
+pub fn targets_of(file: str, cwd: str) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front } fails { Fault } {
+    let parts: Vec<str> = []
+    for p in file.split(";") { if !p.trim().is_empty() { parts.push(p.trim().clone()) } }
+    if parts.len() < 2 || is_there(omp.files.absolute(file, cwd)) { parts = [file.clone()] }
+    let out: Vec<str> = []
+    for p in parts {
+        if out.len() >= TARGETS_MAX { return (out, true) }
+        let is_pattern = p.contains("*") || p.contains("?") || p.contains("[") || p.contains("{")
+        if !is_pattern || is_there(omp.files.absolute(p, cwd)) { if !out.contains(p) { out.push(p.clone()) }; continue }
+        // Like the scanner upstream uses: hidden files are passed over, ignored ones are not.
+        let pattern = (try omp.files.Pattern.parse(p)).map_err({ move e => fault(e.message) })?
+        // A name alone stands for the folder itself, not for any depth.
+        let is_flat = !p.contains("/") && !p.contains("**")
+        let found: Vec<str> = []
+        let room = TARGETS_MAX - out.len()
+        let _ = (try omp.files.walk_tree(cwd, omp.files.WalkOptions { gitignore: false, node_modules: true }) { f =>
+            if f.kind == .Dir { return if !is_flat && pattern.reaches_below(f.path) { .Enter } else { .Pass } }
+            if f.kind == .File && pattern.matches(f.path) { found.push(f.path.clone()) }
+            if found.len() > room { .Stop } else { .Enter }
+        }).map_err({ move e => fault(omp.files.os_words(e.kind, "open", cwd)) })?
+        let is_cut = found.len() > room
+        for f in found { if out.len() < TARGETS_MAX && !out.contains(f) { out.push(f.clone()) } }
+        if is_cut { return (out, true) }
+    }
+    (out, false)
+}
+
+/// A language found at the root, and the command that checks it. Without a command, `skipped` says why.
+priv struct Checker { what: str, command: Vec<str>, skipped: str = "" }
+
+priv fn has(cwd: str, name: str) -> bool needs { std.sys.Fs } { is_there(std.path.join(cwd, name)) }
+
+/// All languages of the root: a mixed one is not verified by checking the first.
+priv fn checkers(cwd: str, until: u64) -> Vec<Checker> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, omp.core.Front } {
+    let out: Vec<Checker> = []
+    if has(cwd, "Cargo.toml") { out.push(Checker { what: "Rust (cargo check)", command: ["cargo", "check", "--message-format=short"] }) }
+    if has(cwd, "tsconfig.json") {
+        // Never by a package runner: `npx tsc` without a local `typescript` fetches an unrelated package of that name.
+        out.push(match find_program("tsc", [cwd.clone()]) {
+            .Some(tsc) => Checker { what: "TypeScript (tsc --noEmit)", command: [tsc, "--noEmit"] },
+            .None => Checker { what: "TypeScript (tsc --noEmit)", command: [], skipped: "TypeScript check skipped: no `tsc` in node_modules/.bin or on PATH, so the workspace was not type checked. Install `typescript` to enable it." },
+        })
+    }
+    if has(cwd, "go.work") {
+        let command: Vec<str> = ["go", "build"]
+        let r = run_checker(["go", "work", "edit", "-json"], cwd, until)
+        if r.code == .Some(0) { for p in go_patterns(r.out) { command.push(p.clone()) } }
+        if command.len() == 2 { command.push("./...") }
+        out.push(Checker { what: "Go workspace (go build)", command })
+    } else if has(cwd, "go.mod") { out.push(Checker { what: "Go (go build)", command: ["go", "build", "./..."] }) }
+    if has(cwd, "pyproject.toml") || has(cwd, "pyrightconfig.json") { out.push(Checker { what: "Python (pyright)", command: ["pyright"] }) }
+    if out.is_empty() {
+        out.push(Checker { what: "Unknown project type", command: [], skipped: "Cannot detect project type. Supported: Rust (Cargo.toml), TypeScript (tsconfig.json), Go (go.work/go.mod), Python (pyproject.toml)" })
+    }
+    out
+}
+
+/// What `go build` takes for the modules of a workspace.
+priv fn go_patterns(listing: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(listing) ?? .Null
+    for e in omp.core.items_at(v, "Use") {
+        let dir = omp.core.text_or(e, "DiskPath", "").trim().replace("\\", "/")
+        if dir.is_empty() { continue }
+        while dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
+        if dir.is_empty() { dir = "." }
+        let p = if dir == "." { "./..." } else if dir.ends_with("/...") { dir.clone() } else if dir.starts_with("/") || dir.starts_with("./") || dir.starts_with("../") { "$dir/..." } else { "./$dir/..." }
+        if !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+priv fn run_checker(command: Vec<str>, cwd: str, until: u64) -> omp.code.Run needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, omp.core.Front } {
+    let now = omp.code.now_ms()
+    let program = if command[0].contains("/") { command[0].clone() } else { find_program(command[0], []) ?? return omp.code.Run { fault: "Executable not found in $$PATH: \"${command[0]}\"" } }
+    omp.code.run_while(program, command.slice(1, command.len()), cwd, std.sys.Env.vars(), if until > now { until - now } else { 0 }) { !omp.core.Front.stopped() }
+}
+
+priv const OUTPUT_LINES: u64 = 50
+
+/// Checks the whole project: what was run, and what it said.
+pub fn check_project(cwd: str, until: u64) -> (str, str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, omp.core.Front } fails { Fault } {
+    let all = checkers(cwd, until)
+    let names: Vec<str> = []
+    let said: Vec<str> = []
+    for c in all {
+        names.push(c.what.clone())
+        let words = c.skipped.clone()
+        if !c.command.is_empty() {
+            let r = run_checker(c.command, cwd, until)
+            if omp.core.Front.stopped() || std.tasks.scope_cancelled() { fail cancelled() }
+            if r.is_late { fail Fault { kind: .Timeout, message: "The operation timed out." } }
+            words = checker_words(c.command, r)
+        }
+        said.push(if all.len() == 1 { words } else { "=== ${c.what} ===\n$words" })
+    }
+    (std.text.join(names, " + "), std.text.join(said, "\n\n"))
+}
+
+/// A checker that failed without a word has checked nothing; that must not read as clean.
+priv fn checker_words(command: Vec<str>, r: omp.code.Run) -> str {
+    let name = std.text.join(command, " ")
+    if !r.fault.is_empty() { return "Failed to run $name: Error: ${r.fault}" }
+    let all = "${r.out}${r.err}".trim().clone()
+    if all.is_empty() {
+        if r.code == .Some(0) { return "No issues found" }
+        let how = if r.signal > 0 { "was killed by ${signal_name(r.signal)}" } else { "exited with code ${r.code ?? -1}" }
+        return "Failed to run $name: the checker $how without reporting anything, so the workspace was not verified"
+    }
+    let lines = all.split("\n")
+    if lines.len() <= OUTPUT_LINES { return all }
+    "${std.text.join(lines.slice(0, OUTPUT_LINES), "\n")}\n[…${lines.len() - OUTPUT_LINES}ln elided…]"
+}
+
+priv fn signal_name(n: u64) -> str {
+    match n { 1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 4 => "SIGILL", 6 => "SIGABRT", 7 => "SIGBUS", 8 => "SIGFPE", 9 => "SIGKILL", 11 => "SIGSEGV", 13 => "SIGPIPE", 15 => "SIGTERM", _ => "signal $n" }
+}
+
+test "a silent failure of a checker is not a clean project" {
+    let cmd: Vec<str> = ["x", "y"]
+    assert checker_words(cmd, omp.code.Run { code: .Some(0) }) == "No issues found"
+    assert checker_words(cmd, omp.code.Run { code: .Some(137), signal: 9 }) == "Failed to run x y: the checker was killed by SIGKILL without reporting anything, so the workspace was not verified"
+    assert checker_words(cmd, omp.code.Run { code: .Some(2), out: "a\n", err: "b\n" }) == "a\nb"
+    let long = checker_words(cmd, omp.code.Run { code: .Some(1), out: "l\n".repeat(60) })
+    assert long.ends_with("l\n[…10ln elided…]")
+    assert go_patterns(r#"{"Use":[{"DiskPath":"."},{"DiskPath":"./a/"},{"DiskPath":"b"},{"DiskPath":"../c"},{"DiskPath":"/d"},{"DiskPath":"b"},{"X":1}]}"#) == ["./...", "./a/...", "./b/...", "../c/...", "/d/..."]
+}

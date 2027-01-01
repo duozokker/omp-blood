@@ -1,0 +1,249 @@
+/// The `wait` tool: nothing happens until a job of the caller ends, an answer it asked for arrives, or the time is up.
+namespace omp.tasks
+
+priv const SHORT_WAIT_MS: u64 = 5000
+priv const LONG_WAIT_MS: u64 = 240_000
+/// Waits that follow each other this closely count as one.
+priv const STREAK_MS: u64 = 60_000
+/// How long a wait that has a result stays for others that are about to end.
+priv const SETTLE_MS: u64 = 1500
+
+/// How long a wait lasts.
+priv struct Span { ms: u64, top_ms: u64, short: bool }
+
+/// `90s`, `1h30m`; `.None` when it is not a duration.
+priv fn duration_ms(text: str) -> Option<u64> {
+    let total: u64 = 0
+    let number: Option<u64> = .None
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' {
+            number = .Some((number ?? 0) * 10 + (c - '0').to_u64())
+            continue
+        }
+        let n = number ?? return .None
+        total += n * match c { 'h' => 3_600_000, 'm' => 60_000, 's' => 1000, _ => { return .None } }
+        number = .None
+    }
+    if number is .Some(_) || total == 0 { .None } else { .Some(total) }
+}
+
+priv fn idle_setting() -> str needs { omp.core.Settings } { omp.core.setting_text("wait.idleTimeout", "ladder") }
+
+/// `.None` waits for as long as it takes.
+priv fn span_of(for_reply: bool, again: bool, ends_turn: bool) -> Option<Span> needs { omp.core.Settings } {
+    let setting = if for_reply { "ladder" } else { idle_setting() }
+    if setting == "none" { return .None }
+    if duration_ms(setting) is .Some(ms) { return .Some(Span { ms, top_ms: ms, short: false }) }
+    let long = again || (ends_turn && !for_reply)
+    .Some(Span { ms: if long { LONG_WAIT_MS } else { SHORT_WAIT_MS }, top_ms: LONG_WAIT_MS, short: !long })
+}
+
+priv fn wait_spec(ctx: omp.core.ToolContext) -> omp.core.ToolSpec needs { omp.core.Settings } {
+    let setting = idle_setting()
+    omp.core.ToolSpec {
+        name: "wait", label: "Wait", strict: true, parameters: schema(r#"{"type":"object","properties":{},"additionalProperties":false}"#)
+        description: told("wait", [
+            ("endTurn", .Bool(ctx.interactive && ctx.depth == 0)), ("externalHost", .Bool(!ctx.interactive)), ("subagent", .Bool(ctx.depth > 0))
+            ("ladder", .Bool(setting == "ladder")), ("untilNews", .Bool(setting == "none"))
+            ("longest", .Str(omp.util.format_duration(duration_ms(setting) ?? LONG_WAIT_MS)))
+        ])
+    }
+}
+
+priv fn ticked(ids: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for id in ids { out.push("`$id`") }
+    std.text.join(out, ", ")
+}
+
+/// Who can still answer the caller, and why the others cannot.
+priv struct Replies { from: Vec<str> = [], blocked: Vec<(str, Vec<str>)> = [], stopped: Vec<str> = [], parent_only: bool = false }
+
+priv fn replies_for(ctx: omp.core.ToolContext) -> Replies needs { Crew } {
+    let r = Replies {}
+    let asked = asked_by(ctx.agent, omp.shell.owner_of(ctx))
+    for id in asked {
+        if blocked_via(id, ctx.agent) is .Some(via) { r.blocked.push((id.clone(), via)) } else if id == MAIN { r.from.push(id.clone()) } else {
+            let m = find_member(id) ?? continue
+            if m.standing == .Running { r.from.push(id.clone()) } else { r.stopped.push(id.clone()) }
+        }
+    }
+    // Whoever started an agent may write to it at any time.
+    if find_member(ctx.agent) is .Some(me) { if !asked.contains(me.parent) {
+        if blocked_via(me.parent, ctx.agent) is .Some(via) { r.blocked.push((me.parent.clone(), via)) } else {
+            let works = match find_member(me.parent) { .Some(p) => p.standing == .Running, .None => true }
+            if works {
+                r.parent_only = r.from.is_empty()
+                r.from.push(me.parent.clone())
+            }
+        }
+    } }
+    r
+}
+
+priv fn waiting_on_you(blocked: Vec<(str, Vec<str>)>) -> str {
+    let out: Vec<str> = []
+    for (id, via) in blocked { out.push("`$id` is waiting on you${if via.is_empty() { "" } else { " (via ${ticked(via)})" }}") }
+    std.text.join(out, "; ")
+}
+
+priv fn no_reply(r: Replies) -> str {
+    if !r.blocked.is_empty() { return "${waiting_on_you(r.blocked)}, so it cannot reply before you act. Answer it first, or finish without its reply." }
+    if !r.stopped.is_empty() { return "${ticked(r.stopped)} finished its turn without replying. Ask again, or finish without the answer." }
+    "no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own."
+}
+
+/// The caller's jobs that run or have a result for it. Results of commands are handed out here, so `commands` keeps them.
+priv fn open_rows(owner: str, mut commands: Vec<Row>) -> Vec<Row> needs { Crew, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<Row> = []
+    for x in agent_rows(owner) { if x.state == .Running || (!x.told && x.state != .Cancelled) { out.push(x.clone()) } }
+    for j in omp.shell.take_finished(owner) {
+        let x = bash_row(j)
+        x.told = false
+        commands.push(x)
+    }
+    out.append_cloned(commands)
+    for j in omp.shell.jobs_of(owner) { if j.state == .Running { out.push(bash_row(j)) } }
+    out
+}
+
+priv fn split_rows(rows: Vec<Row>) -> (u64, u64) {
+    let over: u64 = 0
+    let open: u64 = 0
+    for x in rows { if x.state == .Running { open += 1 } else if !x.held { over += 1 } }
+    (over, open)
+}
+
+priv fn interrupted() -> omp.core.ToolResult {
+    let out = omp.core.ToolResult.text("Wait interrupted by message.")
+    out.details = .Some(json_of([("op", .Str("wait")), ("jobs", omp.core.list([]))]))
+    out
+}
+
+priv fn wait(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+    needs { Crew, omp.core.Front, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let begun = wall()
+    let owner = omp.shell.owner_of(ctx)
+    let before = take_streak(owner, begun)
+    if has_letters(ctx.agent) { return interrupted() }
+    let commands: Vec<Row> = []
+    let rows = open_rows(owner, mut commands)
+    let held: Vec<str> = []
+    for x in rows { if x.held { held.push(x.id.clone()) } }
+    let (over, open) = split_rows(rows)
+    if over > 0 { return report(Report { rows: shown(rows), op: "wait", begun }) }
+    let for_reply = rows.is_empty()
+    let replies = replies_for(ctx)
+    if for_reply && replies.from.is_empty() {
+        let out = omp.core.ToolResult.text("Nothing to wait for: ${no_reply(replies)}${finished_earlier(owner, begun)}")
+        out.details = .Some(jobs_json("wait", [], begun))
+        out.useless = replies.blocked.is_empty() && replies.stopped.is_empty()
+        return out
+    }
+    let on: Vec<str> = if for_reply { replies.from.clone() } else { [] }
+    if !for_reply {
+        for x in rows { if x.kind == "task" && x.state == .Running { on.push(x.agent.clone()) } }
+        // Only agents can end this wait: one that waits for the caller never would.
+        if on.len() == open { for id in on { if blocked_via(id, ctx.agent) is .Some(via) {
+            let out = omp.core.ToolResult.text("${waiting_on_you([(id.clone(), via)])}, so its job cannot finish before you act. Answer it first, or go on without its result.")
+            out.details = .Some(jobs_json("wait", rows, begun))
+            return out
+        } } } else { on = [] }
+    }
+    now_waits(ctx.agent, on)
+    defer now_waits(ctx.agent, [])
+    let span = span_of(for_reply, before > 0, ctx.interactive && ctx.depth == 0)
+    let timer = std.time.Timer.start()
+    let news_at: Option<u64> = .None
+    let seen = ""
+    loop {
+        let spent = timer.elapsed_ms()
+        rows = open_rows(owner, mut commands)
+        let (ready, left) = split_rows(rows)
+        if ready > 0 {
+            let since = news_at ?? spent
+            news_at = .Some(since)
+            if left == 0 || spent >= since + SETTLE_MS || has_letters(ctx.agent) { return report(Report { rows: shown(rows), op: "wait", begun, held: held.clone() }) }
+        } else {
+            if has_letters(ctx.agent) || omp.core.Front.stopped() { return interrupted() }
+            if for_reply {
+                let now = replies_for(ctx)
+                if now.from.is_empty() { return omp.core.ToolResult.text(no_reply(now)) }
+            } else if rows.is_empty() { return omp.core.ToolResult.text("Nothing to wait for: ${no_reply(Replies {})}") }
+            if span is .Some(s) { if spent >= s.ms { return elapsed(rows, replies, s, before, owner, begun, ctx) } }
+            let line = counts_of(rows)
+            if line != seen {
+                seen = line
+                let partial = omp.core.ToolResult.text("")
+                partial.details = .Some(jobs_json("wait", rows, wall()))
+                omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial })
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+/// Everything but what a wave holds back.
+priv fn shown(rows: Vec<Row>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for x in rows { if !x.held { out.push(x.clone()) } }
+    out
+}
+
+/// Changes when an agent got further.
+priv fn counts_of(rows: Vec<Row>) -> str {
+    let out = ""
+    for x in rows { out.push("${x.id} ${x.state.name()} ${if x.kind == "task" { x.more.clone() } else { "" }}\n") }
+    out
+}
+
+/// The time is up and nothing came.
+priv fn elapsed(rows: Vec<Row>, replies: Replies, span: Span, before: u64, owner: str, begun: u64, ctx: omp.core.ToolContext) -> omp.core.ToolResult needs { Crew, std.sys.Clock } {
+    let ends_turn = ctx.interactive && ctx.depth == 0
+    let what = if !rows.is_empty() { "No job finished" } else if replies.parent_only { "No message from `${replies.from[0]}`" } else { "No reply" }
+    let line = told("wait-elapsed", [
+        ("what", .Str(what)), ("duration", .Str(omp.util.format_duration(span.ms))), ("blocking", .Str("")), ("short", .Bool(span.short)), ("endTurn", .Bool(ends_turn))
+        ("watchedOnly", .Bool(false)), ("top", .Str(omp.util.format_duration(span.top_ms)))
+    ]).trim()
+    let out = if rows.is_empty() { omp.core.ToolResult.text(line) } else {
+        let body = Report { rows: shown(rows), op: "wait", begun, elapsed: true }
+        let r = report(body)
+        r.content = [omp.core.Block.text("${report_text(body, wall())}\n\n$line")]
+        r
+    }
+    if rows.is_empty() { out.details = .Some(jobs_json("wait", [], begun)) }
+    out.useless = true
+    let waited = before + span.ms
+    at_table { mut t => t.idle.push(IdleStreak { owner: owner.clone(), ended_ms: wall(), waited_ms: waited }) }
+    if before > 0 && !span.short {
+        out.content.push(omp.core.Block.text(told(if ctx.depth > 0 { "wait-idle-fork" } else { "wait-idle" }, [("waited", .Str(omp.util.format_duration(waited))), ("endTurn", .Bool(ends_turn))]).trim()))
+    }
+    out
+}
+
+/// How long the waits right before this one took in vain.
+priv fn take_streak(owner: str, now: u64) -> u64 needs { Crew } {
+    at_table { mut t =>
+        for i in 0..t.idle.len() { if t.idle[i].owner == owner {
+            let s = t.idle.remove(i) ?? return 0
+            return if now < s.ended_ms + STREAK_MS { s.waited_ms } else { 0 }
+        } }
+        0
+    }
+}
+
+/// Jobs whose rows are gone read as missing, so this says where their results went.
+priv fn finished_earlier(owner: str, now: u64) -> str needs { Crew } {
+    let out = ""
+    let shown: u64 = 0
+    let all = agent_jobs(owner)
+    for i in 0..all.len() {
+        let j = all[all.len() - 1 - i].clone()
+        if shown == 3 || !is_gone(j, now) || now.saturating_sub(j.ended_ms) > 600_000 { continue }
+        shown += 1
+        out.push("\n- ${describe_gone(j, now)}")
+    }
+    if out.is_empty() { "" } else { "\nFinished earlier:$out" }
+}

@@ -1,0 +1,296 @@
+/// Finds memories for a question: full-text search and embeddings name candidates, words, importance, age and trust score them.
+namespace omp.memory
+
+/// A memory that answers a question.
+pub struct Recalled {
+    pub id: str
+    /// At most 500 characters, around the words of the question.
+    pub content: str
+    pub source: str = ""
+    pub time: str = ""
+    pub importance: f64 = 0.5
+    pub score: f64 = 0.0
+    /// `working`, `episodic` or `fact`.
+    pub store: str = "working"
+    /// Whether `content` is only a part.
+    pub cut: bool = false
+}
+
+/// What a question looks at besides its words.
+pub struct Ask {
+    pub query: str
+    pub top: u64 = 5
+    /// The question as an embedding and the model that made it; without one only words count.
+    pub vector: Vec<f64> = []
+    pub model: str = ""
+    /// Below this likeness an embedding alone does not make a memory relevant.
+    pub floor: f64 = 0.0
+    pub facts: bool = true
+}
+
+priv const PREVIEW: u64 = 500
+priv const SCAN: u64 = 500
+
+/// A question with its time and words worked out.
+priv struct Search {
+    ask: Ask
+    bank: str
+    now: str
+    now_ms: i64
+    groups: Vec<Vec<str>>
+    words: Vec<str>
+    weights: Weights
+    /// The time a question speaks about, or now, and how much nearness to it counts.
+    at: i64
+    at_weight: f64
+    wants_current: bool
+}
+
+priv struct Row { id: str, content: str, search: str, source: str, time: str, importance: f64, veracity: str, event: str, rowid: i64, tier: i64, summary_of: str }
+
+/// A row and how the two searches rank it.
+priv struct Candidate { row: Row, episodic: bool, text: f64, vector: f64 }
+
+/// The best memories of a bank for a question. An absent bank has none.
+pub fn recall(bank: Bank, ask: Ask) -> Vec<Recalled> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if ask.top == 0 || !exists(bank) { return [] }
+    let s = search_for(bank.name, ask, omp.session.now_iso())
+    with_bank(bank, { mut db =>
+        let found = ranked(mut db, s, ask.top * 2)?
+        if ask.facts { found.append_cloned(facts_for(mut db, s, fact_limit(ask.top))?) }
+        let best = varied(move found, ask.top)
+        count_recalls(mut db, s, best)?
+        best
+    })?
+}
+
+priv fn fact_limit(top: u64) -> u64 {
+    let half = (top + 1) / 2
+    let want: u64 = if half < 3 { 3 } else { half }
+    if want < top { want } else { top }
+}
+
+priv fn search_for(bank: str, ask: Ask, now: str) -> Search {
+    let now_ms = omp.session.millis_of(now)
+    let groups = query_groups(ask.query)
+    let current = has_word(std.text.lower(ask.query), " now current currently latest recent today active present ")
+    let day = day_in(ask.query, now_ms)
+    Search {
+        ask: ask.clone(), bank: bank.clone(), now: now.clone(), now_ms, words: flat(groups), groups, weights: weights_for(ask.query)
+        at: match day { .Some(d) => d * DAY_MS, .None => now_ms }
+        at_weight: if day is .Some(_) { 0.35 } else if current { 0.45 } else { 0.0 }, wants_current: current
+    }
+}
+
+/// Whether one of the words stands alone in the text, as `\b` cuts it.
+priv fn has_word(low: str, words: str) -> bool {
+    let from: u64 = 0
+    for i in 0..low.len() + 1 {
+        if i < low.len() && (alnum(low.byte(i)) || low.byte(i) == '_') { continue }
+        if i > from && in_words(words, std.text.from_utf8_lossy(std.bytes.of_str(low)[from..i])) { return true }
+        from = i + 1
+    }
+    false
+}
+
+/// Rows of this bank, of its channel or global, neither replaced nor over.
+priv fn visible(alias: str) -> str { "(${alias}valid_until IS NULL OR ${alias}valid_until > ?) AND ${alias}superseded_by IS NULL AND (${alias}session_id = ? OR ${alias}scope = 'global' OR ${alias}channel_id = ?)" }
+
+priv fn visible_args(s: Search) -> Vec<bsqlite.OwnedVal> { [text(s.now), text(s.bank), text(s.bank)] }
+
+/// What full-text search finds for any of the words: key and rank, best first. 1 is the best rank and 0 the worst.
+///
+/// Blood's SQLite does not read `a OR b`. Upstream's rank of such a question is the sum of the ranks of its words, so each is asked alone.
+priv fn search_text(mut db: bsqlite.Database, s: Search, table: str, key: str, rank: str, rest: str, limit: u64) -> Vec<(str, f64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Vec<(i64, str, f64)> = []
+    let first = s.words.clone()
+    first.truncate(12)
+    if first.is_empty() && !s.ask.query.trim().is_empty() { first.push(s.ask.query.trim().clone()) }
+    for w in first {
+        for r in rows(mut db, "SELECT $table.rowid, CAST($table.$key AS TEXT), $rank FROM $table $rest", [text("\"${w.replace("\"", "\"\"")}\""), text(s.now), text(s.bank)])? {
+            let rowid = omp.session.int_col(r, 0)
+            let score = omp.session.real_col(r, 2)
+            let known = false
+            for i in 0..found.len() { if found[i].0 == rowid {
+                found[i].2 += score
+                known = true
+            } }
+            if !known { found.push((rowid, omp.session.text_col(r, 1), score)) }
+        }
+    }
+    found.sort_by { a, b => if a.2 < b.2 { .Less } else if a.2 > b.2 { .Greater } else if key == "id" { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    found.truncate(limit)
+    if found.is_empty() { return [] }
+    let low = found[0].2
+    let high = found[found.len() - 1].2
+    let range = if high == low { 1.0 } else { high - low }
+    found.map({ f => (f.1.clone(), 1.0 - (f.2 - low) / range) })
+}
+
+priv fn ranked(mut db: bsqlite.Database, s: Search, top: u64) -> Vec<Recalled> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let limit: u64 = if top * 3 > 50 { top * 3 } else { 50 }
+    let found: Vec<Recalled> = []
+    let covers: Vec<(str, str)> = []
+    for episodic in [false, true] {
+        for c in candidates(mut db, s, episodic, limit)? {
+            if scored(s, c) is .Some(r) {
+                if episodic { covers.push((c.row.id.clone(), c.row.summary_of.clone())) }
+                found.push(r)
+            }
+        }
+    }
+    found.sort_by { a, b => by_score(a, b) }
+    // A summary gives way to a memory it was made from.
+    let working = found.filter({ r => r.store == "working" }).map({ r => r.id.clone() })
+    let covered = covers.filter({ c => c.1.split(",").any({ id => working.contains(id.trim()) }) }).map({ c => c.0.clone() })
+    if !covered.is_empty() { found = found.filter({ r => r.store == "working" || !covered.contains(r.id) }) }
+    if s.words.len() >= 4 && found.len() > top { found = covering(found, s.words, top) }
+    varied(move found, top)
+}
+
+/// The rows full-text search and embeddings name, or the newest when they name none.
+priv fn candidates(mut db: bsqlite.Database, s: Search, episodic: bool, limit: u64) -> Vec<Candidate> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = if episodic { "episodic_memory" } else { "working_memory" }
+    let (fts, key, rank) = if episodic { ("fts_episodes", "rowid", "bm25(fts_episodes)") } else { ("fts_working", "id", "bm25(fts_working, 0.0, 1.0)") }
+    let rest = "WHERE $fts MATCH ?1 AND EXISTS (SELECT 1 FROM $table m WHERE m.$key = $fts.$key AND m.superseded_by IS NULL AND (m.valid_until IS NULL OR m.valid_until > ?2)) AND ?3 = ?3"
+    let hits = search_text(mut db, s, fts, key, rank, rest, limit)?
+    let keys = hits.map({ h => h.0.clone() })
+    let near = if s.ask.vector.is_empty() { [] } else { nearest(mut db, s, table, limit)? }
+    let out: Vec<Candidate> = []
+    for r in load_rows(mut db, s, episodic, keys, near.map({ n => n.0.clone() }))? {
+        let place = (try keys.index_of(if episodic { "${r.rowid}" } else { r.id.clone() }))
+        let like = 0.0
+        for (id, x) in near { if id == r.id { like = x } }
+        out.push(Candidate { text: match place { .Ok(i) => hits[i].1, .Err(_) => 0.0 }, vector: like, episodic, row: r.clone() })
+    }
+    out
+}
+
+priv fn load_rows(mut db: bsqlite.Database, s: Search, episodic: bool, keys: Vec<str>, ids: Vec<str>) -> Vec<Row> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (table, search, extra) = if episodic { ("episodic_memory", "content", "m.rowid, m.tier, m.summary_of") } else { ("working_memory", "embed_text", "m.rowid, 1, ''") }
+    let columns = "SELECT m.id, m.content, m.$search, m.source, m.timestamp, m.importance, m.veracity, m.event_date, $extra FROM $table m WHERE "
+    let args: Vec<bsqlite.OwnedVal> = []
+    let found: Vec<bsqlite.OutRow> = []
+    if keys.is_empty() && ids.is_empty() {
+        found = rows(mut db, "$columns${visible("m.")} ORDER BY m.timestamp DESC LIMIT $SCAN", visible_args(s))?
+    } else {
+        let key = if episodic { "CAST(m.rowid AS TEXT)" } else { "m.id" }
+        for k in keys { args.push(text(k)) }
+        for i in ids { args.push(text(i)) }
+        for v in visible_args(s) { args.push(v.clone()) }
+        found = rows(mut db, "$columns($key IN (${marks(keys.len())}) OR m.id IN (${marks(ids.len())})) AND ${visible("m.")}", args)?
+    }
+    found.map({ r =>
+        let content = omp.session.text_col(r, 1)
+        let other = omp.session.text_col(r, 2)
+        Row {
+            id: omp.session.text_col(r, 0), search: if other.is_empty() { content.clone() } else { other }, content, source: omp.session.text_col(r, 3)
+            time: omp.session.text_col(r, 4), importance: match r.vals[5] { .Null => 0.5, _ => omp.session.real_col(r, 5) }, veracity: omp.session.text_col(r, 6)
+            event: omp.session.text_col(r, 7), rowid: omp.session.int_col(r, 8), tier: omp.session.int_col(r, 9), summary_of: omp.session.text_col(r, 10)
+        }
+    })
+}
+
+priv fn trust_weight(veracity: str) -> f64 {
+    match veracity { "stated" | "true" | "likely_true" => 1.0, "inferred" => 0.7, "tool" => 0.5, "imported" => 0.6, "false" => 0.0, _ => 0.8 }
+}
+
+/// The share of the question a memory has to cover at least.
+priv fn least_relevance(words: u64) -> f64 { match words { 0 | 1 => 0.08, 2 => 0.18, 3 => 0.34, _ => 0.22 } }
+
+priv fn scored(s: Search, c: Candidate) -> Option<Recalled> {
+    let covers = relevance(s.groups, c.row.search)
+    if covers < least_relevance(s.words.len()) && c.vector < s.ask.floor { return .None }
+    if covers == 0.0 && c.vector <= 0.0 { return .None }
+    let w = s.weights
+    let base = if c.episodic {
+        let sum = c.vector * w.vector + c.text * w.text + c.row.importance * w.importance
+        if covers * 0.8 > sum { covers * 0.8 } else { sum }
+    } else {
+        let word = if c.text * 0.6 > covers { c.text * 0.6 } else { covers }
+        let sum = word * ((1.0 - w.importance) * 0.6) + c.row.importance * w.importance + word * word * 0.08
+        if c.vector > 0.0 { sum * 0.8 + c.vector * 0.2 } else { sum }
+    }
+    let score = base * (0.7 + 0.3 * closeness(c.row.time, s.at, 72.0))
+    if s.at_weight > 0.0 {
+        let near = closeness(c.row.time, s.at, 24.0)
+        let event = closeness(c.row.event, s.at, 48.0)
+        score *= 1.0 + s.at_weight * (if event > near { event } else { near })
+    }
+    if c.episodic { score *= match c.row.tier { 1 => 1.0, 2 => 0.85, _ => 0.7 } }
+    score *= trust_weight(c.row.veracity)
+    if s.wants_current {
+        let low = std.text.lower(c.row.search)
+        if has_word(low, " current currently latest now active present ") { score *= 1.35 }
+        if has_word(low, " was previous previously legacy old stale former deprecated ") { score *= 0.72 }
+    }
+    let shown = preview(c.row.content, PREVIEW, s.groups)
+    .Some(Recalled {
+        id: c.row.id.clone(), content: shown.text, cut: shown.cut, source: c.row.source.clone(), time: c.row.time.clone(), importance: c.row.importance
+        score: round4(score), store: if c.episodic { "episodic" } else { "working" }
+    })
+}
+
+/// Counts what recall handed out.
+priv fn count_recalls(mut db: bsqlite.Database, s: Search, found: Vec<Recalled>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for (store, table) in [("working", "working_memory"), ("episodic", "episodic_memory")] {
+        let ids = found.filter({ r => r.store == store })
+        if ids.is_empty() { continue }
+        let args: Vec<bsqlite.OwnedVal> = [text(s.now)]
+        for r in ids { args.push(text(r.id)) }
+        for v in visible_args(s) { args.push(v.clone()) }
+        let _ = db.exec_params("UPDATE $table SET recall_count = COALESCE(recall_count, 0) + 1, last_recalled = ? WHERE id IN (${marks(ids.len())}) AND ${visible("")}", args.view_of())?
+    }
+}
+
+/// Facts of this bank whose memory still holds.
+priv fn fact_visible(shared: str, bank: str, now: str) -> str { "(facts.session_id = $bank$shared) AND NOT EXISTS (SELECT 1 FROM working_memory w WHERE w.id = facts.source_msg_id AND (w.superseded_by IS NOT NULL OR (w.valid_until IS NOT NULL AND w.valid_until <= $now)))" }
+
+/// Facts a model took out of stored memories. A fact disappears with the memory it came from.
+priv fn facts_for(mut db: bsqlite.Database, s: Search, top: u64) -> Vec<Recalled> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let shared = if omp.session.has_column(mut db, "facts", "scope")? { " OR facts.scope = 'global'" } else { "" }
+    let hits = search_text(mut db, s, "fts_facts", "rowid", "bm25(fts_facts)", "JOIN facts ON facts.rowid = fts_facts.rowid WHERE fts_facts MATCH ?1 AND ${fact_visible(shared, "?3", "?2")}", top * 3)?
+    let keys = hits.map({ h => h.0.clone() })
+    let ranks = hits.map({ h => h.1 })
+    if keys.is_empty() {
+        let few = s.words.clone()
+        few.truncate(6)
+        for w in few {
+            let like = "%$w%"
+            for r in rows(mut db, "SELECT CAST(rowid AS TEXT) FROM facts WHERE (subject LIKE ? OR predicate LIKE ? OR object LIKE ?) AND ${fact_visible(shared, "?", "?")} LIMIT $top", [text(like), text(like), text(like), text(s.bank), text(s.now)])? {
+                push_new(mut keys, omp.session.text_col(r, 0))
+            }
+        }
+        // All the same rank, which counts as the best.
+        ranks = keys.map({ _k => 1.0 })
+    }
+    if keys.is_empty() { return [] }
+    let args: Vec<bsqlite.OwnedVal> = keys.map({ k => text(k) })
+    args.push(text(s.bank))
+    args.push(text(s.now))
+    let out: Vec<Recalled> = []
+    for r in rows(mut db, "SELECT CAST(rowid AS TEXT), fact_id, subject, predicate, object, timestamp, confidence FROM facts WHERE CAST(rowid AS TEXT) IN (${marks(keys.len())}) AND ${fact_visible(shared, "?", "?")} ORDER BY confidence DESC", args)? {
+        let (subject, predicate, object) = (omp.session.text_col(r, 2), omp.session.text_col(r, 3), omp.session.text_col(r, 4))
+        let confidence = omp.session.real_col(r, 6)
+        let rank = match (try keys.index_of(omp.session.text_col(r, 0))) { .Ok(i) => ranks[i], .Err(_) => 0.0 }
+        let about = fact_text(subject, predicate, object)
+        let score = round4(relevance(fact_groups(s.ask.query, about), about) * (0.7 + confidence * 0.2 + rank * 0.1))
+        if score <= 0.0 { continue }
+        out.push(Recalled {
+            id: omp.session.text_col(r, 1), content: if object.is_empty() { "$subject $predicate".trim() } else { object }, source: "facts"
+            time: omp.session.text_col(r, 5), importance: confidence, score, store: "fact"
+        })
+    }
+    out.sort_by { a, b => by_score(a, b) }
+    out.truncate(top)
+    out
+}
+
+/// What a fact is searched by; a bare `fact` or `entity` as subject or predicate says nothing.
+priv fn fact_text(subject: str, predicate: str, object: str) -> str {
+    if object.trim().is_empty() { return "$subject $predicate".trim().clone() }
+    let parts: Vec<str> = []
+    for p in [subject.clone(), predicate.clone()] { if !p.trim().is_empty() && !in_words(" entity fact ", std.text.lower(p.trim())) { parts.push(p.clone()) } }
+    parts.push(object.trim().clone())
+    std.text.join(parts, " ")
+}

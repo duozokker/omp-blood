@@ -1,0 +1,472 @@
+/// The actions that look at one place in a file, and the edits a server computes from there.
+namespace omp.code.lsp
+
+/// What the server must offer for an action, and the request.
+priv fn provider_of(action: str) -> (str, str) {
+    match action {
+        "definition" => ("definitionProvider", "textDocument/definition"), "type_definition" => ("typeDefinitionProvider", "textDocument/typeDefinition")
+        "implementation" => ("implementationProvider", "textDocument/implementation"), "references" => ("referencesProvider", "textDocument/references")
+        "hover" => ("hoverProvider", "textDocument/hover"), "code_actions" => ("codeActionProvider", "textDocument/codeAction")
+        "symbols" => ("documentSymbolProvider", "textDocument/documentSymbol"), "rename" => ("renameProvider", "textDocument/rename"), _ => ("", ""),
+    }
+}
+
+/// The server that was chosen, and why better ones were passed over.
+priv struct Chosen { server: Server, id: u64, notes: Vec<str> }
+
+/// The first server that offers the action. When none says so, the first that started is asked anyway.
+priv fn Job.choose(j: Job, candidates: Vec<Server>, path: str) -> (Option<Chosen>, Vec<str>)
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let (capability, method) = provider_of(j.action)
+    let notes: Vec<str> = []
+    let first: Option<(Server, u64)> = .None
+    for s in candidates {
+        match (try acquire_for(s, j.cwd, path, j.until)) {
+            .Ok(id) => {
+                let can = capability.is_empty()
+                let _ = with_client(id) { mut c, _now => can = can || c.can(capability, method) }
+                if can { return (.Some(Chosen { server: s.clone(), id, notes: notes.clone() }), notes) }
+                if first is .None { first = .Some((s.clone(), id)) }
+                notes.push("${s.name}: does not implement $method")
+            },
+            .Err(f) => {
+                j.pass_end(f, s.name)?
+                if candidates.len() == 1 { fail f }
+                notes.push("${s.name}: failed to start (${f.message})")
+            },
+        }
+    }
+    match first { .Some((s, id)) => (.Some(Chosen { server: s.clone(), id, notes: notes.clone() }), notes), .None => (.None, notes) }
+}
+
+priv fn Job.unsupported(j: Job, path: str, servers: str, notes: Vec<str>) -> omp.core.ToolResult {
+    let lines: Vec<str> = []
+    for n in notes { let l = "  $n"; if !lines.contains(l) { lines.push(l) } }
+    j.answer("No configured language server for ${shown_ending(path)} supports ${j.action}:\n${std.text.join(lines, "\n")}", false, .Some(servers.clone()))
+}
+
+/// What an action found, and what the call says about it.
+priv struct Sight {
+    words: str
+    success: bool = true
+    /// Nothing worth keeping.
+    useless: bool = false
+    /// A question about a symbol had no answer.
+    is_empty: bool = false
+    /// The files the answer names.
+    files: Vec<str> = []
+}
+
+pub fn Job.look(j: Job, candidates: Vec<Server>, path: str) -> omp.core.ToolResult
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let name = candidates[0].name.clone()
+    let (chosen, notes) = match (try j.choose(candidates, path)) { .Ok(x) => x, .Err(f) => { j.pass_end(f, name)?; return j.failed(f, name) } }
+    let .Some(c) = chosen else {
+        let names: Vec<str> = []
+        for s in candidates { names.push(s.name.clone()) }
+        return j.unsupported(path, std.text.join(names, ", "), notes)
+    }
+    match (try j.look_with(c, path)) {
+        .Ok(r) => r,
+        .Err(f) => {
+            j.pass_end(f, c.server.name)?
+            // An applied action also resolves and runs commands; a missing method there is not the action's.
+            let (_, method) = provider_of(j.action)
+            if !method.is_empty() && f.is_unknown_method() && !(j.action == "code_actions" && j.apply == .Some(true)) {
+                let all = c.notes.clone()
+                all.push("${c.server.name}: does not implement $method")
+                return j.unsupported(path, c.server.name, all)
+            }
+            j.failed(f, c.server.name)
+        },
+    }
+}
+
+priv fn Job.failed(j: Job, f: Fault, server: str) -> omp.core.ToolResult { j.answer("LSP error: ${f.message}", false, .Some(server.clone())) }
+
+priv fn is_indexed(action: str) -> bool { match action { "definition" | "type_definition" | "implementation" | "references" | "rename" | "hover" => true, _ => false } }
+
+priv fn Job.look_with(j: Job, c: Chosen, path: str) -> omp.core.ToolResult
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let (id, s) = (c.id, c.server.clone())
+    let (root, is_rust) = ("", s.name == "rust-analyzer")
+    let _ = with_client(id) { mut k, _now => root = k.cwd.clone(); is_rust = is_rust || k.is_rust() }
+    let doc = document_path(root, path)
+    let is_project = s.knows_project()
+    let crosses_files = is_indexed(j.action) || j.action == "code_actions"
+    let needs_index = is_indexed(j.action) && is_project
+    let was_synced = sync_file(id, doc)?
+    if needs_index && is_rust && has_crate_above(doc) { wait_indexed(id, j.until)? }
+    if j.line is .Some(_) && j.symbol is .None && is_project && (j.action == "references" || j.action == "rename" || j.action == "definition") {
+        fail Fault { kind: .Told, message: "symbol is required for project-aware ${j.action}; pass symbol=<name>, optionally symbol#N for repeated occurrences" }
+    }
+    let at = Position { line: 0, column: 0 }
+    let found_line: Option<u64> = .None
+    if j.action != "symbols" && j.action != "reload" {
+        if j.line is .None && j.symbol is .Some(spec) {
+            at = place_in(doc, spec)?
+            found_line = .Some(at.line + 1)
+        } else {
+            let line = std.num.max(j.line ?? 1, 1)
+            at = Position { line: line - 1, column: column_on(doc, line, j.symbol)? }
+        }
+    }
+    if needs_index && !is_rust { wait_indexed(id, j.until)? }
+    if crosses_files {
+        // Places and edits are computed from every open document. Who writes must not go on with one that cannot be read.
+        let writes = j.action == "rename" || (j.action == "code_actions" && j.apply == .Some(true))
+        sync_all(id, !writes)?
+    }
+    let p = Place { id, server: s, doc: doc.clone(), at, symbol: match j.symbol { .Some(x) => .Some(Wanted.of(x).name), .None => .None }, root: root.clone(), was_synced }
+    let r = match j.action {
+        "definition" => j.find_places(p, "textDocument/definition", "definition")?,
+        "type_definition" => j.find_places(p, "textDocument/typeDefinition", "type definition")?,
+        "implementation" => j.find_places(p, "textDocument/implementation", "implementation")?,
+        "references" => j.references(p)?,
+        "hover" => {
+            let contents = field(request(id, "textDocument/hover", p.params(), j.until)?, "contents")
+            Sight { words: if contents is .Null || contents == .Str("") { "No hover information" } else { hover_text(contents) } }
+        },
+        "symbols" => j.file_symbols(p)?,
+        "code_actions" => j.code_actions(p)?,
+        "rename" => {
+            let .Some(new_name) = j.new_name else {
+                let r = j.answer("Error: new_name parameter required for rename", false)
+                r.details = .Some(object([("action", text(j.action)), ("serverName", text(p.server.name)), ("success", .Bool(false))]))
+                return r
+            }
+            j.rename(p, new_name)?
+        },
+        _ => Sight { words: j.reload_one(p.server, id)? },
+    }
+    let words = match found_line { .Some(n) => "${j.symbol ?? ""} at line $n:\n${r.words}", .None => r.words.clone() }
+    let useless = r.useless
+    let is_busy = false
+    let _ = with_client(id) { mut k, _now => is_busy = k.busy_with() is .Some(_) }
+    if crosses_files && is_busy {
+        words.push("\nnote: ${p.server.name} is still indexing; results may be incomplete")
+    } else if is_rust && r.is_empty && lacks_crate(id, doc, j.until)? {
+        words.push("\nnote: rust-analyzer loaded no crate that contains this file, so it cannot resolve its symbols; check `cargo metadata` in its checkout and whether a `mod` declares the file")
+        useless = false
+    }
+    if crosses_files {
+        let takes = false
+        let _ = with_client(id) { mut k, _now => takes = k.takes_folders() }
+        if !takes && foreign_checkout(root, doc) is .Some(checkout) && !shows_checkout(r.files, doc, checkout) {
+            words.push("\nnote: ${p.server.name} indexes $root only and cannot load the checkout $checkout; these results may describe $root's copy of the code")
+        }
+    }
+    let out = j.answer(words, r.success, .Some(p.server.name))
+    out.useless = useless
+    out
+}
+
+priv struct Place { id: u64, server: Server, doc: str, at: Position, symbol: Option<str>, root: str, was_synced: bool }
+
+priv fn Place.document(p: Place) -> (str, std.json.Value) { ("textDocument", object([("uri", text(to_uri(p.doc)))])) }
+priv fn Place.params(p: Place) -> std.json.Value { object([p.document(), ("position", p.at.to_json())]) }
+
+priv fn has_crate_above(path: str) -> bool needs { std.sys.Fs } { marker_dir(path, ["Cargo.toml", "rust-analyzer.toml"]) is .Some(_) }
+
+priv fn lacks_crate(id: u64, doc: str, until: u64) -> bool
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    match (try request(id, "rust-analyzer/analyzerStatus", object([("textDocument", object([("uri", text(to_uri(doc)))]))]), std.num.min(until, omp.code.now_ms() + 1_000))) {
+        .Ok(v) => v is .Str(t) && t.contains("Does not belong to any crate"),
+        .Err(f) => if f.kind == .Cancelled { fail f } else { false },
+    }
+}
+
+/// An answer that names another file of the checkout shows that the server has loaded it.
+priv fn shows_checkout(files: Vec<str>, doc: str, checkout: str) -> bool needs { std.sys.Fs } {
+    let own = real_path(doc)
+    for f in files {
+        let real = real_path(f)
+        if real != own && omp.files.edit.Checkout.of(parent_of(real)) is .Some(c) && c.root == checkout { return true }
+    }
+    false
+}
+
+priv fn paths_of(list: Vec<Location>) -> Vec<str> { let out: Vec<str> = []; for l in list { if !out.contains(l.path) { out.push(l.path.clone()) } }; out }
+
+priv fn Job.find_places(j: Job, p: Place, method: str, what: str) -> Sight
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let list = locations_of(request(p.id, method, p.params(), j.until)?)
+    if list.is_empty() { return Sight { words: "No $what found", useless: true, is_empty: true } }
+    let words = "Found ${list.len()} $what(s):"
+    for l in list { words.push("\n${l.with_context(j.cwd)}") }
+    if what == "definition" { words.push(off_target(list, p, j.cwd)) }
+    Sight { words, files: paths_of(list) }
+}
+
+/// Names places whose line does not have the symbol: a server without the project's build answers like that.
+priv fn off_target(list: Vec<Location>, p: Place, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Some(name) = p.symbol else { return "" }
+    let misses: Vec<str> = []
+    for l in list {
+        let line = lines_near(l.path, l.range.start.line + 1, 0)
+        if !line.is_empty() && !has_word(line[0], name) { misses.push(l.show(cwd)) }
+    }
+    if misses.is_empty() { return "" }
+    let n = misses.len()
+    misses.truncate(3)
+    let has_build = is_there(std.path.join(cwd, "compile_commands.json")) || is_there(std.path.join(cwd, "build/compile_commands.json"))
+    let hint = if p.server.name == "clangd" && !has_build { "; clangd has no compile_commands.json and is parsing with fallback flags" } else { "" }
+    "\n⚠ $n location(s) do not mention $name (${std.text.join(misses, ", ")})$hint"
+}
+
+priv fn has_word(line: str, name: str) -> bool {
+    let bytes = std.bytes.of_str(line)
+    let at: u64 = 0
+    while at + name.len() <= line.len() {
+        let i = std.bytes.find(bytes, at, line.len(), name)
+        if i >= line.len() { return false }
+        let end = i + name.len()
+        if (i == 0 || !is_word_byte(line.byte(i - 1))) && (end == line.len() || !is_word_byte(line.byte(end))) { return true }
+        at = i + 1
+    }
+    false
+}
+
+priv const CONTEXT_MAX: u64 = 50
+
+priv fn Job.references(j: Job, p: Place) -> Sight
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let list: Vec<Location> = []
+    // A server that has just started may know only the place that was asked about.
+    for i in 0..3 {
+        list = locations_of(request(p.id, "textDocument/references", object([p.document(), ("position", p.at.to_json()), ("context", object([("includeDeclaration", .Bool(true))]))]), j.until)?)
+        if !p.server.knows_project() || i == 2 { break }
+        let is_own = list.len() == 1 && list[0].path == p.doc && !p.at.is_before(list[0].range.start) && !list[0].range.end.is_before(p.at)
+        if !list.is_empty() && !is_own { break }
+        wait_indexed(p.id, j.until)?
+        nap(250)?
+    }
+    let missing = missing_places(p, list, j.cwd, "are not in the result")
+    let tail = match missing { .Some(m) => "\n$m", .None => "" }
+    if list.is_empty() { return Sight { words: "No references found$tail", useless: missing is .None, is_empty: true } }
+    let words = "Found ${list.len()} reference(s):"
+    for i in 0..list.len() {
+        if i == CONTEXT_MAX { words.push("\n  ... ${list.len() - CONTEXT_MAX} additional reference(s) shown without context") }
+        words.push(if i < CONTEXT_MAX { "\n${list[i].with_context(j.cwd)}" } else { "\n  ${list[i].show(j.cwd)}" })
+    }
+    words.push(off_target(list, p, j.cwd))
+    words.push(tail)
+    Sight { words, files: paths_of(list) }
+}
+
+/// Times a name stands in files of the same kind where the answer has no place: an incomplete index says nothing by itself.
+priv fn missing_places(p: Place, list: Vec<Location>, cwd: str, place: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, omp.core.Front } {
+    let name = p.symbol ?? return .None
+    let ending = shown_ending(p.doc)
+    if ending.is_empty() { return .None }
+    for i in 0..name.len() { if !is_word_byte(name.byte(i)) { return .None } }
+    let root = real_path(foreign_checkout(p.root, p.doc) ?? p.root)
+    let covered: Set<str> = Set.new()
+    let real: Map<str, str> = Map.new()
+    for l in list {
+        if real.lookup(l.path) is .None { real.insert(l.path.clone(), real_path(l.path)) }
+        for n in l.range.start.line..l.range.end.line + 1 { let _ = covered.insert("${real.lookup(l.path) ?? ""}:${n + 1}") }
+    }
+    let (total, files, examples): (u64, u64, Vec<str>) = (0, 0, [])
+    let hits: u64 = 0
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    let end = try omp.files.walk_tree(root, omp.files.WalkOptions { hidden: true, gitignore: true, deadline }) { f =>
+        if f.kind != .File || !f.path.ends_with(ending) || hits >= 2_000 { return .Enter }
+        let full = std.path.join(root, f.path)
+        let .Ok(.Some(body)) = try read_disk(full) else { return .Enter }
+        if !body.contains(name) { return .Enter }
+        let is_new = true
+        let n: u64 = 0
+        for line in body.split("\n") {
+            n += 1
+            if !has_word(line, name) { continue }
+            hits += 1
+            if covered.contains("$full:$n") { continue }
+            total += 1
+            if is_new { files += 1; is_new = false }
+            if examples.len() < 5 { examples.push("${omp.files.display_path(full, cwd)}:$n") }
+        }
+        .Enter
+    }
+    // An unfinished count proves nothing.
+    if end is .Err(_) || hits >= 2_000 || total == 0 || std.sys.Clock.now() >= deadline { return .None }
+    .Some("⚠ $total textual occurrence(s) of $name in $files file(s) $place (comments and strings included; the server's index may be incomplete): ${std.text.join(examples, ", ")}")
+}
+
+priv fn Job.file_symbols(j: Job, p: Place) -> Sight
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let list = items_of(request(p.id, "textDocument/documentSymbol", object([p.document()]), j.until)?)
+    if list.is_empty() { return Sight { words: "No symbols found", useless: true } }
+    let shown = omp.files.display_path(p.doc, j.cwd)
+    let query = (j.query ?? "").trim().clone()
+    let needle = query.lower()
+    let lines: Vec<str> = []
+    if !(field(list[0], "selectionRange") is .Null) {
+        if needle.is_empty() { for s in list { for l in symbol_lines(s, 0) { lines.push(l.clone()) } } } else { matching_symbols(list, needle, "", mut lines) }
+    } else {
+        for s in list {
+            let name = omp.core.text_or(s, "name", "")
+            if !needle.is_empty() && !name.lower().contains(needle) && !omp.core.text_or(s, "containerName", "").lower().contains(needle) { continue }
+            lines.push("${kind_sign(omp.core.uint_at(s, "kind") ?? 0)} $name @ line ${Range.of(field(field(s, "location"), "range")).start.line + 1}")
+        }
+    }
+    if lines.is_empty() { return Sight { words: "No symbols matching \"$query\" in $shown", useless: true } }
+    Sight { words: "Symbols${if needle.is_empty() { "" } else { " matching \"$query\"" }} in $shown:\n${std.text.join(lines, "\n")}" }
+}
+
+priv fn files_of_edit(edit: std.json.Value) -> Vec<str> { let out: Vec<str> = []; for (path, _) in edited_files(edit) { out.push(path.clone()) }; out }
+
+priv fn Job.rename(j: Job, p: Place, new_name: str) -> Sight
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let edit: std.json.Value = .Null
+    // For a file it does not have open the server answers from its index, which may be older than the file. Such files are
+    // opened and the question is asked again.
+    loop {
+        edit = request(p.id, "textDocument/rename", object([p.document(), ("position", p.at.to_json()), ("newName", text(new_name))]), j.until)?
+        let opened = false
+        for path in files_of_edit(edit) { if path.starts_with("/") && open_file(p.id, path)? { opened = true } }
+        if !opened { break }
+    }
+    if edit is .Null { return Sight { words: "Rename returned no edits" } }
+    if j.apply == .Some(false) {
+        let words = "Rename preview:"
+        for l in edit_lines(edit, j.cwd) { words.push("\n  $l") }
+        return Sight { words, files: files_of_edit(edit) }
+    }
+    let words = "Applied rename:"
+    for l in apply_with_servers(edit, j.cwd)? { words.push("\n  $l") }
+    if missing_places(p, [], j.cwd, "remain after the rename") is .Some(m) { words.push("\n$m") }
+    Sight { words, files: files_of_edit(edit) }
+}
+
+priv fn action_line(a: std.json.Value, i: u64) -> str {
+    let kind = omp.core.text_or(a, "kind", "")
+    let off = field(a, "disabled")
+    "$i: [${if kind.is_empty() { "action" } else { kind }}] ${omp.core.text_or(a, "title", "")}${if omp.core.flag_at(a, "isPreferred") == .Some(true) { " (preferred)" } else { "" }}${if off is .Null { "" } else { " (disabled: ${omp.core.text_or(off, "reason", "")})" }}"
+}
+
+priv fn Job.code_actions(j: Job, p: Place) -> Sight
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let known = j.context_of(p)?
+    let only: Vec<Option<str>> = if j.apply != .Some(true) && !(j.query ?? "").is_empty() { [j.query.clone()] } else { [.None, .Some("source")] }
+    let list: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
+    for kind in only {
+        // Servers offer whole-file actions only when asked for their kind.
+        let context: Vec<(str, std.json.Value)> = [("diagnostics", omp.core.list(known.clone()))]
+        if kind is .Some(k) { context.push(("only", omp.core.list(omp.core.texts([k.clone()])))) }
+        context.push(("triggerKind", number(1)))
+        let params = object([p.document(), ("range", Range { start: p.at, end: p.at }.to_json()), ("context", object(context))])
+        let is_second = !list.is_empty()
+        for a in items_of(request(p.id, "textDocument/codeAction", params, j.until)?) { if seen.insert(a.encode()) || !is_second { list.push(a.clone()) } }
+    }
+    let wants = j.apply == .Some(true)
+    if list.is_empty() { return Sight { words: "No code actions available", success: !wants } }
+    let lines = ""
+    for i in 0..list.len() { lines.push("\n  ${action_line(list[i], i)}") }
+    if !wants {
+        let files: Vec<str> = []
+        for a in list { for f in files_of_edit(field(a, "edit")) { files.push(f.clone()) } }
+        return Sight { words: "${list.len()} code action(s):$lines", files }
+    }
+    let query = (j.query ?? "").trim().clone()
+    let .Some(pick) = pick_action(list, query) else {
+        return Sight { words: "${if query.is_empty() { "apply=true needs query (an action's title or index) to choose among" } else { "No code action matches \"$query\". Available actions:" }}$lines", success: false }
+    }
+    j.apply_action(p, pick)?
+}
+
+/// By number, or by a part of the title. Without a wish it is the only action, or the only one the server prefers.
+priv fn pick_action(list: Vec<std.json.Value>, query: str) -> Option<std.json.Value> {
+    if query.is_empty() {
+        if list.len() == 1 { return .Some(list[0].clone()) }
+        let preferred = list.filter { a => omp.core.flag_at(a, "isPreferred") == .Some(true) }
+        return if preferred.len() == 1 { .Some(preferred[0].clone()) } else { .None }
+    }
+    if digits_end(query, 0) == query.len() {
+        let n: Option<u64> = try std.num.parse_u64(query)
+        return if (n ?? list.len()) < list.len() { .Some(list[n ?? 0].clone()) } else { .None }
+    }
+    let needle = query.lower()
+    for a in list { if omp.core.text_or(a, "title", "").lower().contains(needle) { return .Some(a.clone()) } }
+    .None
+}
+
+priv fn Job.apply_action(j: Job, p: Place, pick: std.json.Value) -> Sight
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let title = omp.core.text_or(pick, "title", "")
+    let action = pick.clone()
+    let trouble: Option<Fault> = .None
+    // A bare command has its name where an action has an object.
+    let is_command = field(pick, "command") is .Str(_)
+    if !is_command && field(action, "edit") is .Null {
+        match (try request(p.id, "codeAction/resolve", pick, j.until)) {
+            .Ok(v) => action = v,
+            .Err(f) => { j.pass_end(f, p.server.name)?; trouble = .Some(f) },
+        }
+    }
+    let edit: std.json.Value = if is_command { .Null } else { field(action, "edit") }
+    let edits = if edit is .Null { [] } else { apply_with_servers(edit, j.cwd)? }
+    let command = if is_command { action.clone() } else { field(action, "command") }
+    let ran = omp.core.text_or(command, "command", "")
+    if !ran.is_empty() {
+        let args = field(command, "arguments")
+        let _ = request(p.id, "workspace/executeCommand", object([("command", text(ran)), ("arguments", if args is .Null { omp.core.list([]) } else { args })]), j.until)?
+    }
+    if edits.is_empty() && ran.is_empty() {
+        if trouble is .Some(f) { fail fault("codeAction/resolve failed for \"$title\": ${f.message}") }
+        return Sight { words: "Action \"$title\" has no workspace edit or command to apply", success: false }
+    }
+    let words = "Applied \"${omp.core.text_or(action, "title", title)}\":"
+    if !edits.is_empty() { words.push("\n  Workspace edit:"); for e in edits { words.push("\n    $e") } }
+    if !ran.is_empty() { words.push("\n  Executed command(s):\n    $ran") }
+    Sight { words, files: files_of_edit(edit) }
+}
+
+/// The diagnostics a server gets with a question for actions: those at the symbol, on the line, or of the whole file. Fixes for
+/// others would be offered too.
+priv fn Job.context_of(j: Job, p: Place) -> Vec<std.json.Value>
+    needs { Servers, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks, omp.core.Front } fails { Fault }
+{
+    let list: Vec<Diagnostic> = []
+    let (is_stale, version, serial, is_waiting): (bool, Option<u64>, u64, bool) = (false, .None, 0, false)
+    let _ = with_client(p.id) { mut c, _now =>
+        version = c.version_of(p.doc)
+        match c.reports.lookup(p.doc) {
+            .Some(r) => {
+                is_stale = match r.version { .Some(v) => v < (version ?? 0), .None => false }
+                if !is_stale { list = r.items.clone() }
+            },
+            .None => is_waiting = c.can_pull() || c.pushed.lookup(p.doc) is .Some(_),
+        }
+        serial = if p.was_synced { 0 } else { c.serial }
+    }
+    if p.was_synced || is_stale || is_waiting {
+        // The question itself still needs time.
+        let now = omp.code.now_ms()
+        let left = if j.until > now { j.until - now } else { 0 }
+        let most = if p.server.knows_project() { j.wait_ms } else { SINGLE_WAIT_MS }
+        let wait = std.num.min(most, std.num.min(if left > 1_000 { left - 1_000 } else { 0 }, left / 2))
+        if wait > 0 {
+            let waits: Vec<Watch> = [Watch.on(p.server, p.id, p.doc, 0, version, wait, false)]
+            settle(mut waits, now + wait + 50)?
+            list = match waits[0].outcome { .Some(.Ok(.Some(items))) => items.clone(), _ => [] }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for d in list {
+        let fits = if j.symbol is .Some(_) { d.range.covers(p.at) } else if j.line is .Some(_) { d.range.touches(p.at.line) } else { true }
+        if fits { out.push(d.raw.clone()) }
+    }
+    out
+}
