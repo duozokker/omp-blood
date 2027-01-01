@@ -262,7 +262,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 
 ### eval: Python kernel
 
-- [x] CODE-176 (P1) The kernel is `python -u runner.py` (asset, copied verbatim) speaking NDJSON: requests `{id,code,cwd,filename,env}`, `tool`, `tool_cancel`, `memory`, `interrupt`, `exit`; frames started, stdout, stderr, view, image, status, reply, error, done{status,executionCount,cancelled}. packages/coding-agent/src/eval/py/runner.py:1
+- [x] CODE-176 (P1) The kernel is `python -u runner.py` (asset, copied; unlike upstream it hands on what child processes wrote before it answers a cell) speaking NDJSON: requests `{id,code,cwd,filename,env}`, `tool`, `tool_cancel`, `memory`, `interrupt`, `exit`; frames started, stdout, stderr, view, image, status, reply, error, done{status,executionCount,cancelled}. packages/coding-agent/src/eval/py/runner.py:1
 - [ ] CODE-177 (P1) Interpreter order: `python.interpreter` (exact), active `VIRTUAL_ENV`/`CONDA_PREFIX`, `./.venv`, `./venv`, `~/.omp/python-env`, `python`, `python3`; a working one must pass the version probe (≥3.9) before use. packages/coding-agent/src/eval/py/runtime.ts:200, packages/coding-agent/src/eval/py/kernel.ts:173
 - [x] CODE-178 (P1) The kernel environment is filtered by an allow list (PATH, HOME, locale, TERM, TMPDIR, XDG_*, SSH_*, CONDA_*, VIRTUAL_ENV, PYTHONPATH, LD_LIBRARY_PATH, `LC_`/`XDG_`/`PI_` prefixes, Windows set) minus provider API keys; `eval.envPassthrough.names/prefixes` add more. packages/coding-agent/src/eval/py/runtime.ts:1
 - [ ] CODE-179 (P1) Startup times out after 10 s. packages/coding-agent/src/eval/py/kernel.ts:62

@@ -4,11 +4,16 @@ namespace omp.llm
 /// How long a server may stay silent; `0` waits for ever.
 pub struct Patience { pub first_ms: u64, pub idle_ms: u64 }
 
-/// How long one read may wait. The body survives it, so whoever reads then asks whether the limit that counts is over.
-pub fn Patience.one_read(p: Patience) -> u64 { if p.first_ms == 0 || p.idle_ms == 0 { p.first_ms + p.idle_ms } else { std.num.min(p.first_ms, p.idle_ms) } }
+/// How long one read may wait. The client takes a single limit for the whole answer and lets a read be tried again after
+/// it, so a short one lets the caller apply the limit that counts at the moment.
+pub fn Patience.slice_ms(p: Patience) -> u64 {
+    let shortest: u64 = 4_000
+    for ms in [p.first_ms, p.idle_ms] { if ms > 0 && ms < shortest { shortest = ms } }
+    std.num.max(shortest / 4, 50)
+}
 
-/// How long the server may stay silent before or after the first sign of an answer.
-pub fn Patience.limit(p: Patience, has_progress: bool) -> u64 { if has_progress { p.idle_ms } else { p.first_ms } }
+/// What an answer may take to close after its end: some servers never do.
+const LAST_WORDS_MS: u64 = 2_500
 
 pub linear struct EventStream {
     priv body: http.BodyHandle
@@ -22,6 +27,8 @@ pub linear struct EventStream {
     priv patience: Patience
     priv has_progress: bool
     priv heard: std.time.Timer
+    /// Since the answer was complete.
+    priv ended: Option<std.time.Timer>
 }
 
 priv const FIRST_EVENT: str = "Provider stream timed out while waiting for the first event"
@@ -48,32 +55,40 @@ pub fn EventStream.open(request: http.ClientRequest, patience: Patience) -> Even
         connect_ms: 30_000
         headers_ms: patience.first_ms
         total_ms: 0
-        idle_ms: patience.one_read()
+        idle_ms: patience.slice_ms()
     }
     let heard = std.time.Timer.start()
     let opened = match (try http.Client.open(r)) {
         .Ok(o) => o,
-        .Err(e) => fail if is_silence(e) { Trouble { message: FIRST_EVENT.clone(), failure: omp.core.Failure { kind: .Timeout }, is_transient: true } } else { transport_trouble(e) },
+        .Err(e) => fail match e {
+            .Request { kind: .Timeout { phase: .Header | .Idle }, .. } => Trouble { message: FIRST_EVENT.clone(), failure: omp.core.Failure { kind: .Timeout }, is_transient: true }
+            .Request { kind: .Transport { .. }, .. } => lost_unanswered(body_len(request.body), heard.elapsed_ms())
+            _ => transport_trouble(e)
+        },
     }
     let is_ok = opened.is_ok()
     let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
     if !is_ok {
-        let text = read_all(mut body, ERROR_BODY_MAX, patience.first_ms)
+        let text = read_all(mut body, ERROR_BODY_MAX, patience)
         http.Client.close_body(move body) ?? ()
         let verdict: Option<bool> = match headers.get("x-should-retry") ?? "" { "true" => .Some(true), "false" => .Some(false), _ => .None }
         let t = http_trouble(status.to_u64(), with_zero_allowance(headers, status, text), retry_after_ms(headers, std.sys.Clock.wall()), verdict)
+        t.hear_wait(now_ms())
         for h in headers.entries() { t.headers.push((h.name.clone(), headers.get(h.name) ?? "")) }
         fail t
     }
     let is_whole = std.text.ascii_lower_str(headers.get("content-type") ?? "").contains("application/json")
     EventStream {
         body: move body, headers, parser: omp.util.SseReader.new(), chunk: [], at: 0, is_done: false, is_whole
-        patience: patience.clone(), has_progress: false, heard
+        patience: patience.clone(), has_progress: false, heard, ended: .None
     }
 }
 
-/// Nothing came within one read.
-pub fn is_silence(e: http.ClientError) -> bool {
+priv fn body_len(b: http.ClientBody) -> u64 {
+    match b { .Empty => 0, .Bytes { data } => data.len(), .Text { data } | .Json { data } => data.len() }
+}
+
+priv fn is_silence(e: http.ClientError) -> bool {
     match e { .Request { kind: .Timeout { phase: .Header | .Idle }, .. } => true, _ => false }
 }
 
@@ -111,9 +126,10 @@ pub fn retry_after_ms(headers: http.ClientHeaders, now: std.time.Timestamp) -> O
     if longest > 0.0 { .Some((longest + 0.999).to_u64()) } else { .None }
 }
 
-/// What is left of a body, up to `max` bytes and until it is silent for `patience_ms` (`0`: however long).
-pub fn read_all(mut body: http.BodyHandle, max: u64, patience_ms: u64) -> str needs { http.Client, std.sys.Clock } {
+/// A body to its end, its first `max` bytes, or until nothing came for the longer limit of `p`.
+pub fn read_all(mut body: http.BodyHandle, max: u64, p: Patience) -> str needs { http.Client, std.sys.Clock } {
     let bytes: Vec<u8> = []
+    let limit = if p.first_ms == 0 || p.idle_ms == 0 { 0 } else { std.num.max(p.first_ms, p.idle_ms) }
     let heard = std.time.Timer.start()
     loop {
         match (try http.Client.read_body(mut body, 8_192)) {
@@ -122,7 +138,7 @@ pub fn read_all(mut body: http.BodyHandle, max: u64, patience_ms: u64) -> str ne
                 if c.done || bytes.len() >= max { break () }
                 heard = std.time.Timer.start()
             },
-            .Err(e) => if !is_silence(e) || (patience_ms > 0 && heard.elapsed_ms() >= patience_ms) { break () },
+            .Err(e) => if !is_silence(e) || limit > 0 && heard.elapsed_ms() >= limit { break () },
         }
     }
     std.bytes.to_str(bytes.view_of()) ?? ""
@@ -133,7 +149,7 @@ pub fn EventStream.next(mut s: EventStream) -> Option<omp.util.SseEvent> needs {
     if s.is_whole {
         if s.is_done { return .None }
         s.is_done = true
-        return .Some(omp.util.SseEvent { event: "", data: read_all(mut s.body, WHOLE_BODY_MAX, s.patience.first_ms) })
+        return .Some(omp.util.SseEvent { event: "", data: read_all(mut s.body, WHOLE_BODY_MAX, s.patience) })
     }
     loop {
         match (try s.parser.step(s.chunk.view_of(), mut s.at)) {
@@ -142,8 +158,12 @@ pub fn EventStream.next(mut s: EventStream) -> Option<omp.util.SseEvent> needs {
             .Err(e) => fail event_too_long(e.limit),
         }
         if s.is_done { return last_event(mut s.parser)? }
+        if s.ended is .Some(t) && t.elapsed_ms() >= LAST_WORDS_MS {
+            s.is_done = true
+            return .None
+        }
         // Keep-alive bytes hold the socket open; only progress holds the request open.
-        let limit = s.patience.limit(s.has_progress)
+        let limit = if s.has_progress { s.patience.idle_ms } else { s.patience.first_ms }
         if limit > 0 && s.heard.elapsed_ms() >= limit { fail s.silent() }
         match (try http.Client.read_body(mut s.body, 16_384)) {
             .Ok(c) => {
@@ -151,7 +171,11 @@ pub fn EventStream.next(mut s: EventStream) -> Option<omp.util.SseEvent> needs {
                 s.chunk = c.data
                 s.at = 0
             },
-            .Err(e) => if !is_silence(e) { fail transport_trouble(e) },
+            .Err(e) => {
+                if !is_silence(e) { fail transport_trouble(e) }
+                s.chunk = []
+                s.at = 0
+            },
         }
     }
 }
@@ -173,6 +197,9 @@ pub fn EventStream.progress(mut s: EventStream) needs { std.sys.Clock } {
     s.has_progress = true
     s.heard = std.time.Timer.start()
 }
+
+/// The answer is complete. What may follow, such as the usage, has a moment left.
+pub fn EventStream.finishing(mut s: EventStream) needs { std.sys.Clock } { if s.ended is .None { s.ended = .Some(std.time.Timer.start()) } }
 
 priv fn EventStream.silent(s: EventStream) -> Trouble {
     Trouble { message: if s.has_progress { IDLE.clone() } else { FIRST_EVENT.clone() }, failure: omp.core.Failure { kind: .Timeout }, is_transient: !s.has_progress }

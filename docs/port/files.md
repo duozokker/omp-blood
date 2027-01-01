@@ -126,9 +126,9 @@ Copy verbatim. Sizes in bytes.
 
 ### read: tool shape and approval
 
-- [ ] FILE-001 (P1) The `read` tool takes exactly one parameter `path` (string, described "Local path, internal URI, or URL; selectors inline."); label `Read`, load mode `essential`, strict schema. packages/coding-agent/src/tools/read.ts:1015
-- [ ] FILE-002 (P1) The tool description is `prompts/tools/read.md` rendered with `IS_HL_MODE` (hashline display on) and `HAS_LINE_NUMBERS`, so the `:raw` line and the "Selected file: `[foo.ts#1A2B]`" bullet change with the edit mode. packages/coding-agent/src/tools/read.ts:1669
-- [ ] FILE-003 (P1) Approval tier of a read is `read`; an internal URL uses the tier of its scheme; a PDF page image path (`x.pdf:page3.png`) without a selector is `exec`. packages/coding-agent/src/tools/read.ts:1595
+- [x] FILE-001 (P1) The `read` tool takes exactly one parameter `path` (string, described "Local path, internal URI, or URL; selectors inline."); label `Read`, load mode `essential`, strict schema. packages/coding-agent/src/tools/read.ts:1015
+- [x] FILE-002 (P1) The tool description is `prompts/tools/read.md` rendered with `IS_HL_MODE` (hashline display on) and `HAS_LINE_NUMBERS`, so the `:raw` line and the "Selected file: `[foo.ts#1A2B]`" bullet change with the edit mode. packages/coding-agent/src/tools/read.ts:1669
+- [x] FILE-003 (P1) Approval tier of a read is `read`; an internal URL uses the tier of its scheme; a PDF page image path (`x.pdf:page3.png`) without a selector is `exec`. packages/coding-agent/src/tools/read.ts:1595
 - [x] FILE-004 (P1) The approval prompt shows `Path: <path>` cut for the prompt, or `Path: (missing)` when `path` is empty. packages/coding-agent/src/tools/read.ts:1639
 - [ ] FILE-005 (P2) Remembered approvals for a read are keyed by its folder (file or missing selector stripped); public http(s) URLs are never remembered; a PDF page image keeps its own key. packages/coding-agent/src/tools/read.ts:1615
 - [ ] FILE-006 (P2) A read waits for earlier calls of the same batch that touch the same file (a read after a write in one turn sees the write); a single web URL waits for nothing; a `;` list waits for everything. packages/coding-agent/src/tools/read.ts:1648
@@ -147,14 +147,14 @@ Copy verbatim. Sizes in bytes.
 
 ### read: selector grammar
 
-- [ ] FILE-016 (P1) `:N` one line, `:N-` from N to the end, `:N-M` inclusive, `:N+K` K lines from N, `:N..M` same as `N-M`; an `L` before numbers is accepted; matching ignores case. packages/utils/src/read-selector.ts:12
+- [x] FILE-016 (P1) `:N` one line, `:N-` from N to the end, `:N-M` inclusive, `:N+K` K lines from N, `:N..M` same as `N-M`; an `L` before numbers is accepted; matching ignores case. packages/utils/src/read-selector.ts:12
 - [x] FILE-017 (P1) `:-N` reads the last N lines (a trailing newline does not count as a line); `:-0` fails with "Tail selector -0 is invalid; use :-N with N >= 1 to read the last N lines.". packages/coding-agent/src/tools/path-utils.ts:191
 - [x] FILE-018 (P1) Commas join ranges and single lines (`:5-16,960-973`, `:19,59`, `:1-5,-10`); overlapping and adjacent ranges are sorted and merged. packages/coding-agent/src/tools/line-ranges.ts:35
 - [x] FILE-019 (P1) `:raw`, `:conflicts`, `:img` are keywords; `raw` combines with a range on either side (`:raw:2-4`, `:2-4:raw`). packages/coding-agent/src/tools/read-selector.ts:43
 - [x] FILE-020 (P1) Errors: "Line selector 0 is invalid; lines are 1-indexed. Use :1.", "Invalid range 5+0: count must be >= 1.", "Invalid range 10-5: end must be >= start.". packages/coding-agent/src/tools/line-ranges.ts:13
 - [ ] FILE-021 (P1) Two selector-like chunks that cannot combine fail with "Invalid selector ':<sel>'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).". packages/coding-agent/src/tools/read-selector.ts:93
 - [x] FILE-022 (P1) A file whose real name ends like a selector (`a:12`) wins over the selector: the literal path is probed first (`lstat`; ENOENT, ENOTDIR and ENAMETOOLONG mean missing). packages/coding-agent/src/tools/path-utils.ts:271
-- [ ] FILE-023 (P2) List chunks joined by colons are folded: `f:10:20` becomes range 10-20 only inside a list, `f:1-5,:9-12` drops the repeated colon, and `raw` on each chunk (`:raw:1-5,raw:9-12`) is hoisted to one `:raw`. packages/utils/src/read-selector.ts:49
+- [x] FILE-023 (P2) List chunks joined by colons are folded: `f:10:20` becomes range 10-20 only inside a list, `f:1-5,:9-12` drops the repeated colon, and `raw` on each chunk (`:raw:1-5,raw:9-12`) is hoisted to one `:raw`. packages/utils/src/read-selector.ts:49
 - [ ] FILE-024 (P2) When the folded path does not exist but the unfolded one does, the unfolded split is used. packages/coding-agent/src/tools/path-utils.ts:279
 - [x] FILE-025 (P2) `f:12:40` on an existing `f` fails with "Invalid line selector ':12:40'. Use :12 for a single line or :12-40 for a range." (range hint only when the second number is larger). packages/coding-agent/src/tools/read.ts:3121
 - [ ] FILE-026 (P2) Internal URLs peel selectors only when the scheme declares `selectors: lines`; a scheme with a port authority and no path (`ssh://host:22`) keeps the colon as port. packages/utils/src/read-selector.ts:107
@@ -162,7 +162,7 @@ Copy verbatim. Sizes in bytes.
 
 ### read: path resolution
 
-- [ ] FILE-028 (P1) Relative paths resolve against the session working directory; `~`, `~/`, `file://` URLs, a leading `@` before an absolute/home/URL path and a stray leading `:` before a path are expanded. packages/coding-agent/src/tools/path-utils.ts:118
+- [x] FILE-028 (P1) Relative paths resolve against the session working directory; `~`, `~/`, `file://` URLs, a leading `@` before an absolute/home/URL path and a stray leading `:` before a path are expanded. packages/coding-agent/src/tools/path-utils.ts:118
 - [x] FILE-029 (P1) `/` alone (or only slashes) means the workspace root for file tools, not the filesystem root. packages/coding-agent/src/tools/path-utils.ts:353
 - [x] FILE-030 (P1) Unicode spaces in a path are normalized to a plain space. packages/coding-agent/src/tools/path-utils.ts:42
 - [x] FILE-031 (P1) A missing path is searched as a unique suffix in the workspace (`**/<path>`, hidden files included, 5 s limit); exactly one hit is read and the text starts with "[Path 'x' not found; resolved to 'y' via suffix match]". packages/coding-agent/src/tools/path-utils.ts:1369, packages/coding-agent/src/tools/read-format.ts:781
@@ -186,11 +186,11 @@ Copy verbatim. Sizes in bytes.
 
 ### read: text output and limits
 
-- [ ] FILE-046 (P1) A bare read returns at most `read.defaultLimit` lines (default 300, clamped 1..3000) and ends with "[N more lines in file. Use :301- to continue]". packages/coding-agent/src/tools/read.ts:1692, packages/coding-agent/src/tools/read.ts:3892
+- [x] FILE-046 (P1) A bare read returns at most `read.defaultLimit` lines (default 300, clamped 1..3000) and ends with "[N more lines in file. Use :301- to continue]". packages/coding-agent/src/tools/read.ts:1692, packages/coding-agent/src/tools/read.ts:3892
 - [x] FILE-047 (P1) A single range shows 1 line before (when it starts after line 1) and 3 lines after; `:raw` shows exactly the asked lines. packages/coding-agent/src/tools/read-format.ts:359
 - [x] FILE-048 (P1) An open range or bare read never returns more than 3000 lines. packages/coding-agent/src/tools/streaming-output.ts:13
 - [ ] FILE-049 (P1) The byte budget is max(50 KiB, lines*512) capped by the artifact threshold (default 50 KB) minus room for line prefixes (at most half the threshold). packages/coding-agent/src/tools/read.ts:3567
-- [ ] FILE-050 (P1) Lines wider than `tools.outputMaxColumns` (default 768) are cut and end in `…`, and the result notes "Some lines truncated to 768 chars. Use :raw:12-12 to read line 12 whole; cut lines run to line 40, each read the same way". packages/coding-agent/src/tools/read.ts:4040, packages/coding-agent/src/tools/output-meta-format.ts:249
+- [x] FILE-050 (P1) Lines wider than `tools.outputMaxColumns` (default 768) are cut and end in `…`, and the result notes "Some lines truncated to 768 chars. Use :raw:12-12 to read line 12 whole; cut lines run to line 40, each read the same way". packages/coding-agent/src/tools/read.ts:4040, packages/coding-agent/src/tools/output-meta-format.ts:249
 - [x] FILE-051 (P1) A start line past the end returns "Line 900 is beyond end of file (120 lines total). Use :1- to read from the start, or :120 to read the last line."; an empty file says "The file is empty.". packages/coding-agent/src/tools/read.ts:3654
 - [x] FILE-052 (P1) Truncated results end with a bracket notice such as "[Showing lines 1-300 of 900 (50KB limit). Use :301- to continue]". packages/coding-agent/src/tools/output-meta-format.ts:187
 - [ ] FILE-053 (P1) With line prefixes on, a cut block shows its opening or closing line as well (tree-sitter block boundaries, else a bracket scanner that skips strings and comments), gaps are shown as `…`. packages/coding-agent/src/utils/block-context.ts:313
@@ -254,9 +254,9 @@ Copy verbatim. Sizes in bytes.
 
 ### read: JSON queries
 
-- [ ] FILE-099 (P1) `file.json?q=<jq filter>` runs a jq filter; it applies to `.json`, `.jsonl`, `.ndjson` names and to files whose content starts with `{` or `[`; `query` is an alias of `q`. packages/coding-agent/src/tools/read-json.ts:110
+- [x] FILE-099 (P1) `file.json?q=<jq filter>` runs a jq filter; it applies to `.json`, `.jsonl`, `.ndjson` names and to files whose content starts with `{` or `[`; `query` is an alias of `q`. packages/coding-agent/src/tools/read-json.ts:110
 - [x] FILE-100 (P1) JSON query output is pretty-printed with 2 spaces, key order and number spelling kept; `compact=true` prints one line per value, `raw=true` prints strings without quotes. packages/coding-agent/src/tools/read-json.ts:172, packages/coding-agent/src/tools/read-json.ts:368
-- [ ] FILE-101 (P1) JSON results are paged by `offset` and `limit` (default 100, at most 1000) and end with `[N more items; append ?q=…&limit=…&offset=… to continue]`. packages/coding-agent/src/tools/read-json.ts:56, packages/coding-agent/src/tools/read-json.ts:140, packages/coding-agent/src/tools/read-json.ts:244
+- [x] FILE-101 (P1) JSON results are paged by `offset` and `limit` (default 100, at most 1000) and end with `[N more items; append ?q=…&limit=…&offset=… to continue]`. packages/coding-agent/src/tools/read-json.ts:56, packages/coding-agent/src/tools/read-json.ts:140, packages/coding-agent/src/tools/read-json.ts:244
 - [x] FILE-102 (P2) An offset past the end prints `[offset N is past the last result (M total)]`. packages/coding-agent/src/tools/read-json.ts:257
 - [ ] FILE-103 (P2) jq runs with a 30 second limit (`JSON query timed out after 30 seconds`); a failure prints `Failed to execute JSON query: <stderr>` with stderr cut to 512 bytes per line and 8 KiB in all. packages/coding-agent/src/tools/read-json.ts:59, packages/coding-agent/src/tools/read-json.ts:66, packages/coding-agent/src/tools/read-json.ts:328, packages/coding-agent/src/tools/read-json.ts:332
 - [x] FILE-104 (P2) A successful query that wrote to stderr gets the extra line `[jq stderr: <text>]`. packages/coding-agent/src/tools/read-json.ts:343
@@ -267,13 +267,13 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-106 (P1) A path to a SQLite database (`.sqlite`, `.sqlite3`, `.db`, `.db3`, or any file with the SQLite magic) lists the tables as `name (N rows)`, or `(no tables)`. packages/coding-agent/src/tools/sqlite-reader.ts:635
 - [x] FILE-107 (P1) `db.sqlite:table` prints the CREATE statement, a blank line, `Sample rows:` and an ASCII table of 5 rows, with a hint to continue with `?limit=20&offset=5` when more exist. packages/coding-agent/src/tools/sqlite-reader.ts:386, packages/coding-agent/src/tools/sqlite-reader.ts:650
 - [x] FILE-108 (P1) `db.sqlite:table:key` prints one row by primary key, else by ROWID; a miss says `No row found in table '<t>' for key '<k>'.` packages/coding-agent/src/tools/sqlite-reader.ts:448, packages/coding-agent/src/tools/read-sqlite.ts:107
-- [ ] FILE-109 (P1) `db.sqlite:table?limit=&offset=&order=col[:asc or desc]&where=` queries a table; `limit` defaults to 20 and is capped at 500. packages/coding-agent/src/tools/sqlite-reader.ts:13, packages/coding-agent/src/tools/sqlite-reader.ts:168
+- [x] FILE-109 (P1) `db.sqlite:table?limit=&offset=&order=col[:asc or desc]&where=` queries a table; `limit` defaults to 20 and is capped at 500. packages/coding-agent/src/tools/sqlite-reader.ts:13, packages/coding-agent/src/tools/sqlite-reader.ts:168
 - [x] FILE-110 (P1) `db.sqlite?q=SELECT …` runs read-only SQL over the whole database, at most 1000 rows; it takes only `limit` and `offset` besides. packages/coding-agent/src/tools/sqlite-reader.ts:17, packages/coding-agent/src/tools/sqlite-reader.ts:523, packages/coding-agent/src/tools/sqlite-reader.ts:354
 - [ ] FILE-111 (P2) Row counts are probed only to 50,000 and shown as `50000+`, or as `~N` from `sqlite_stat1`. packages/coding-agent/src/tools/sqlite-reader.ts:399, packages/coding-agent/src/tools/sqlite-reader.ts:626
 - [x] FILE-112 (P2) Result tables are at most 120 columns wide, columns 3 to 40; when the columns do not fit, rows are printed as vertical blocks `── Row 1 ──`. packages/coding-agent/src/tools/sqlite-reader.ts:18, packages/coding-agent/src/tools/sqlite-reader.ts:136
 - [ ] FILE-113 (P2) Cells show `NULL`, `<BLOB 12B>`, line breaks as `\n`; no rows is `(no rows)`, rows without named columns `(rows returned without named columns)`; large integers stay exact. packages/coding-agent/src/tools/sqlite-reader.ts:116, packages/coding-agent/src/tools/sqlite-reader.ts:132
 - [x] FILE-114 (P2) Parameter errors: `SQLite limit must be a positive integer; got '<v>'` style text, `Unsupported SQLite query parameter '<k>'`, `SQLite query parameters require a table selector or q=SELECT...`, `SQLite row lookups cannot be combined with query parameters`, `SQLite query parameter 'q' cannot be empty`. packages/coding-agent/src/tools/sqlite-reader.ts:166, packages/coding-agent/src/tools/sqlite-reader.ts:357, packages/coding-agent/src/tools/sqlite-reader.ts:363, packages/coding-agent/src/tools/sqlite-reader.ts:373, packages/coding-agent/src/tools/sqlite-reader.ts:383
-- [ ] FILE-115 (P2) `where` with a comment or `;` fails with `SQLite 'where' clause must not contain comments or statement terminators; use '?q=SELECT ...' for raw SQL`; the words LIMIT, OFFSET, UNION, INTERSECT, EXCEPT, ATTACH, DETACH, PRAGMA are refused too. packages/coding-agent/src/tools/sqlite-reader.ts:262
+- [x] FILE-115 (P2) `where` with a comment or `;` fails with `SQLite 'where' clause must not contain comments or statement terminators; use '?q=SELECT ...' for raw SQL`; the words LIMIT, OFFSET, UNION, INTERSECT, EXCEPT, ATTACH, DETACH, PRAGMA are refused too. packages/coding-agent/src/tools/sqlite-reader.ts:262
 - [x] FILE-116 (P2) Schema errors: `SQLite table '<t>' not found`, `SQLite order column '<c>' not found in table schema`, `SQLite order direction must be 'asc' or 'desc'; got '<d>'`. packages/coding-agent/src/tools/sqlite-reader.ts:177, packages/coding-agent/src/tools/sqlite-reader.ts:243
 - [ ] FILE-117 (P2) Row-key access fails for composite keys (`has a composite primary key; use '?where=' instead`), tables WITHOUT ROWID (`does not expose ROWID; use '?where=' instead`) and tables that shadow all ROWID aliases. packages/coding-agent/src/tools/sqlite-reader.ts:195, packages/coding-agent/src/tools/sqlite-reader.ts:448
 - [x] FILE-118 (P2) `?q=` with bound parameters fails with `SQLite raw queries do not support bound parameters`; `?q=` together with a table with `SQLite ?q= queries run against the whole database; drop ':<t>' from the path`. packages/coding-agent/src/tools/sqlite-reader.ts:348, packages/coding-agent/src/tools/sqlite-reader.ts:531
@@ -284,7 +284,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-120 (P1) Listing rows are `name/` for folders and `name (size)` for files, sorted by name without case; an empty folder says `(empty archive directory)`. packages/utils/src/ar/open.ts:98, packages/utils/src/ar/reader.ts:121, packages/coding-agent/src/tools/read-archive.ts:146
 - [x] FILE-121 (P1) Archive listings show at most 500 entries and end with `[N more entries in listing. Use :M- to continue]`; several ranges fail with `Multi-range line selectors are not supported for archive directory listings.` packages/coding-agent/src/tools/read-archive.ts:136, packages/coding-agent/src/tools/read-archive.ts:149
 - [x] FILE-122 (P1) A missing member fails with `Path '<path>' not found inside archive`; a binary member returns `[Cannot read binary archive entry '<e>' (<size>)]`. packages/coding-agent/src/tools/read-archive.ts:128, packages/coding-agent/src/tools/read-archive.ts:227
-- [ ] FILE-123 (P1) Archive types by extension: zip family (zip jar war ear apk whl ipa xpi vsix nupkg cbz), tar, tar.gz/tgz, tar.bz2/tbz2/tbz, tar.xz/txz, tar.zst/tzst, asar; the longest extension wins. packages/utils/src/ar/registry.ts:33, packages/utils/src/ar/registry.ts:61
+- [x] FILE-123 (P1) Archive types by extension: zip family (zip jar war ear apk whl ipa xpi vsix nupkg cbz), tar, tar.gz/tgz, tar.bz2/tbz2/tbz, tar.xz/txz, tar.zst/tzst, asar; the longest extension wins. packages/utils/src/ar/registry.ts:33, packages/utils/src/ar/registry.ts:61
 - [ ] FILE-124 (P2) Further readable archives: rar/cbr, 7z, iso, cab, cpio, rpm, ar/a/lib, deb, lzh/lha, arj, tar.Z, and single-file gz, bz2, xz, zst, Z, lzma (one member named after the file without its extension; a tar inside is opened as tar). packages/utils/src/ar/registry.ts:42, packages/utils/src/ar/registry.ts:106
 - [ ] FILE-125 (P2) The archive format can be found from the content alone (magic bytes, and a ZIP end record behind a self-extracting stub). packages/utils/src/ar/registry.ts:205, packages/utils/src/ar/registry.ts:241
 - [x] FILE-126 (P2) Members that are PDF, office documents, images or JSON are handled like the same file on disk; JSON queries on a folder fail with `JSON selectors require a text archive member, not a directory.` packages/coding-agent/src/tools/read-archive.ts:130, packages/coding-agent/src/tools/read-archive.ts:208
@@ -319,16 +319,16 @@ Copy verbatim. Sizes in bytes.
 ### conflicts: detection
 
 - [x] FILE-148 (P1) A read window that contains git conflict markers registers each block under a session-wide number and appends a warning block with ids, both sides (6 lines each, then `… (N more lines)`) and how to resolve them. packages/coding-agent/src/tools/read.ts:3936, packages/coding-agent/src/tools/conflict-detect.ts:757, packages/coding-agent/src/tools/conflict-detect.ts:933
-- [ ] FILE-149 (P1) A marker counts only at column 0 and as the marker alone or marker, one space, label. packages/coding-agent/src/tools/conflict-detect.ts:173
+- [x] FILE-149 (P1) A marker counts only at column 0 and as the marker alone or marker, one space, label. packages/coding-agent/src/tools/conflict-detect.ts:173
 - [x] FILE-150 (P1) `<path>:conflicts` lists every block of a file: `⚠ N unresolved conflicts in <path>`, labels of ours/theirs/base, notices and one row `#id  Lstart-end  (3-way)`; without any: `No unresolved git merge conflicts in <path>.` packages/coding-agent/src/tools/conflict-detect.ts:881, packages/coding-agent/src/tools/read.ts:4086
-- [ ] FILE-151 (P2) In the warning equal sides are folded to `=== base ≡ ours`, `=== base ≡ theirs`, `>>> theirs ≡ ours`; an empty side is `(empty)`. packages/coding-agent/src/tools/conflict-detect.ts:848
+- [x] FILE-151 (P2) In the warning equal sides are folded to `=== base ≡ ours`, `=== base ≡ theirs`, `>>> theirs ≡ ours`; an empty side is `(empty)`. packages/coding-agent/src/tools/conflict-detect.ts:848
 - [ ] FILE-152 (P2) The scan stops at 10 MiB and says at which line; blocks after it are neither counted nor registered. packages/coding-agent/src/tools/conflict-detect.ts:126, packages/coding-agent/src/tools/conflict-detect.ts:165
-- [ ] FILE-153 (P2) A block keeps its number while its text is the same, also when it moves; a changed block gets a new number and the old one is dropped. packages/coding-agent/src/tools/conflict-detect.ts:190, packages/coding-agent/src/tools/conflict-detect.ts:212
+- [x] FILE-153 (P2) A block keeps its number while its text is the same, also when it moves; a changed block gets a new number and the old one is dropped. packages/coding-agent/src/tools/conflict-detect.ts:190, packages/coding-agent/src/tools/conflict-detect.ts:212
 
 ### conflicts: conflict:// URLs
 
 - [x] FILE-154 (P1) `conflict://<N>` reads one block, `/ours`, `/theirs`, `/base` one side; reading `conflict://*` fails with `Reading `conflict://*` is not supported — wildcards are write-only. …`. packages/coding-agent/src/tools/conflict-uri.ts:90
-- [ ] FILE-155 (P1) Writing `conflict://<N>` replaces only the marker block and answers `Resolved conflict #N at lines a–b in <path>.`, with the new hashline header on top when anchors are shown. packages/coding-agent/src/tools/conflict-uri.ts:146, packages/coding-agent/src/tools/conflict-uri.ts:171
+- [x] FILE-155 (P1) Writing `conflict://<N>` replaces only the marker block and answers `Resolved conflict #N at lines a–b in <path>.`, with the new hashline header on top when anchors are shown. packages/coding-agent/src/tools/conflict-uri.ts:146, packages/coding-agent/src/tools/conflict-uri.ts:171
 - [x] FILE-156 (P1) Content lines that are exactly `@ours`, `@theirs`, `@base` or `@both` expand to that recorded side; `@base` on a two-way block fails with `Conflict #N has no base section (2-way merge). …`. packages/coding-agent/src/tools/conflict-detect.ts:710, packages/coding-agent/src/tools/conflict-detect.ts:736
 - [x] FILE-157 (P1) Writing `conflict://*` resolves all registered blocks, bottom up per file; the answer counts conflicts and files, lists `<path>: N conflicts`, and names failed files, whose blocks stay registered. packages/coding-agent/src/tools/conflict-uri.ts:326, packages/coding-agent/src/tools/conflict-uri.ts:461, packages/coding-agent/src/tools/conflict-uri.ts:485
 - [x] FILE-158 (P2) `conflict://*` with lines `<id>: @side` (also `#<id> = @side`) resolves only these; unknown ids fail with `Bulk directive references unknown conflict id(s) …`, a doubled id with `Bulk directive lists conflict #N twice — each id may appear once.` packages/coding-agent/src/tools/conflict-uri.ts:208, packages/coding-agent/src/tools/conflict-uri.ts:254, packages/coding-agent/src/tools/conflict-uri.ts:368
@@ -342,11 +342,11 @@ Copy verbatim. Sizes in bytes.
 
 ### tool output: limits and notices
 
-- [ ] FILE-166 (P1) Default text limits of tool results are 3000 lines, 50 KiB, and 512 characters per line where a tool sets no other cap. packages/coding-agent/src/tools/streaming-output.ts:13
-- [ ] FILE-167 (P1) Cut output says `[Showing lines a-b of N. Use :M- to continue]`, with `(50KB limit)` when bytes were the reason. packages/coding-agent/src/tools/output-meta-format.ts:206, packages/coding-agent/src/tools/output-meta-format.ts:212
+- [x] FILE-166 (P1) Default text limits of tool results are 3000 lines, 50 KiB, and 512 characters per line where a tool sets no other cap. packages/coding-agent/src/tools/streaming-output.ts:13
+- [x] FILE-167 (P1) Cut output says `[Showing lines a-b of N. Use :M- to continue]`, with `(50KB limit)` when bytes were the reason. packages/coding-agent/src/tools/output-meta-format.ts:206, packages/coding-agent/src/tools/output-meta-format.ts:212
 - [ ] FILE-168 (P1) Tool output above `tools.artifactSpillThreshold` (50 KB) is saved in the session as `local://<N>.log`; the model gets the first `tools.artifactHeadBytes` (20 KB) and last `tools.artifactTailBytes` (20 KB, at most `tools.artifactTailLines` 500 lines) and `Read local://<N>.log for full output`. packages/coding-agent/src/tools/settings.ts:150, packages/coding-agent/src/tools/settings.ts:176, packages/coding-agent/src/tools/settings.ts:198, packages/coding-agent/src/tools/settings.ts:244, packages/coding-agent/src/tools/output-meta-format.ts:112
 - [ ] FILE-169 (P1) The removed middle is marked `[…Nln elided…]`, or `[…NB elided…]` when it is one line or less. packages/coding-agent/src/tools/streaming-output.ts:619
-- [ ] FILE-170 (P1) A head and tail result says `Showing lines 1-a and b-c of N; M middle lines (<size>) elided`. packages/coding-agent/src/tools/output-meta-format.ts:195
+- [x] FILE-170 (P1) A head and tail result says `Showing lines 1-a and b-c of N; M middle lines (<size>) elided`. packages/coding-agent/src/tools/output-meta-format.ts:195
 - [ ] FILE-171 (P2) Command output lines are cut at `tools.outputMaxColumns` (768, 0 = off) with `…`, and the notice names the cap in characters or bytes and how to read the first cut line whole. packages/coding-agent/src/tools/settings.ts:222, packages/coding-agent/src/tools/output-meta-format.ts:251, packages/coding-agent/src/tools/output-meta-format.ts:259
 - [ ] FILE-172 (P2) Saved output is itself capped at `tools.artifactMaxBytes` (16 MB, 0 = none): 3 MiB head and a rolling tail around `[ARTIFACT TRUNCATED: kept first X + last Y of Z; W elided from the middle]`; the notice then says `Read … for a head/tail sample of the output; X from its middle was not saved`. packages/coding-agent/src/tools/settings.ts:265, packages/coding-agent/src/tools/streaming-output.ts:30, packages/coding-agent/src/tools/streaming-output.ts:1628, packages/coding-agent/src/tools/output-meta-format.ts:110
 - [ ] FILE-173 (P2) A failed save is reported as `Full output was not saved completely (artifact open failed)` (or write, flush, end) and never promises a link. packages/coding-agent/src/tools/output-meta-format.ts:225
@@ -358,7 +358,7 @@ Copy verbatim. Sizes in bytes.
 
 ### write: tool shape and approval
 
-- [ ] FILE-179 (P1) The `write` tool takes `{path, content}` (strings), label `Write`, strict schema, load mode `essential`; its description is `prompts/tools/write.md`, short when `help://` is readable. packages/coding-agent/src/tools/write.ts:142, packages/coding-agent/src/tools/write.ts:436
+- [x] FILE-179 (P1) The `write` tool takes `{path, content}` (strings), label `Write`, strict schema, load mode `essential`; its description is `prompts/tools/write.md`, short when `help://` is readable. packages/coding-agent/src/tools/write.ts:142, packages/coding-agent/src/tools/write.ts:436
 - [x] FILE-180 (P1) Approval tier is `write`, or the write tier of an internal URL scheme; the prompt shows `Path: …` and `Content:` with the text cut at 2000 characters. packages/coding-agent/src/tools/write.ts:396, packages/coding-agent/src/tools/write.ts:405
 - [ ] FILE-181 (P2) A write waits for earlier calls of the same batch that touch the same file. packages/coding-agent/src/tools/write.ts:622
 
@@ -366,16 +366,16 @@ Copy verbatim. Sizes in bytes.
 
 - [x] FILE-182 (P1) A write creates missing parent folders and replaces the file; the answer is `Successfully wrote N bytes to <path>` with a path relative to the working directory. packages/coding-agent/src/tools/write.ts:796, packages/coding-agent/src/tools/file-write-fallback.ts:388
 - [x] FILE-183 (P1) When hashline anchors are shown, the answer starts with the header `[path#TAG]` of the new content so it can be edited without another read. packages/coding-agent/src/tools/write.ts:795, packages/coding-agent/src/tools/write-content.ts:84
-- [ ] FILE-184 (P1) While it runs the tool shows `Writing N bytes to <path>...`. packages/coding-agent/src/tools/write.ts:638
+- [x] FILE-184 (P1) While it runs the tool shows `Writing N bytes to <path>...`. packages/coding-agent/src/tools/write.ts:638
 - [x] FILE-185 (P1) An existing file keeps CRLF line endings (decided by its first line break) and its UTF-8 BOM; the answer adds `Note: kept the replaced file's CRLF line endings and UTF-8 BOM.` packages/coding-agent/src/tools/write.ts:282, packages/coding-agent/src/tools/write.ts:305, packages/coding-agent/src/tools/write.ts:316
 - [x] FILE-186 (P1) Content starting with `#!` (not `#![`) makes the file executable and adds `[Notice: Made executable via chmod +x]`. packages/coding-agent/src/tools/write.ts:262, packages/coding-agent/src/tools/write.ts:82
-- [ ] FILE-187 (P1) Copied anchor prefixes (`12:text`, `[path#TAG]`) are removed when they provably come from a read, and the answer says `Note: auto-stripped hashline display prefixes from content before writing.`; numbered lists and plain text stay as they are. packages/coding-agent/src/tools/write-content.ts:31, packages/coding-agent/src/tools/write-content.ts:57, packages/coding-agent/src/tools/write.ts:83
+- [x] FILE-187 (P1) Copied anchor prefixes (`12:text`, `[path#TAG]`) are removed when they provably come from a read, and the answer says `Note: auto-stripped hashline display prefixes from content before writing.`; numbered lists and plain text stay as they are. packages/coding-agent/src/tools/write-content.ts:31, packages/coding-agent/src/tools/write-content.ts:57, packages/coding-agent/src/tools/write.ts:83
 - [x] FILE-188 (P1) Content ending in an omp truncation notice is refused when it covers less than the file: `Refusing to overwrite '<path>' with an incomplete read projection: …`; a new file is refused with `Refusing to create '<path>' from an incomplete read projection: …`. packages/coding-agent/src/tools/write.ts:217, packages/coding-agent/src/tools/write.ts:231, packages/coding-agent/src/tools/write.ts:244
-- [ ] FILE-189 (P1) Files that look auto-generated are refused while `edit.blockAutoGenerated` is on (default). packages/coding-agent/src/tools/write.ts:750, packages/coding-agent/src/tools/auto-generated-guard.ts:7
+- [x] FILE-189 (P1) Files that look auto-generated are refused while `edit.blockAutoGenerated` is on (default). packages/coding-agent/src/tools/write.ts:750, packages/coding-agent/src/tools/auto-generated-guard.ts:7
 - [x] FILE-190 (P2) Content that already contains a CR, and binary targets, are written as given. packages/coding-agent/src/tools/write.ts:289, packages/coding-agent/src/tools/write.ts:309
 - [ ] FILE-191 (P2) The same check for a column-cap notice always refuses and advises raw mode or edit. packages/coding-agent/src/tools/write.ts:243
 - [x] FILE-192 (P2) An empty write to a missing path that ends in a read selector fails with `write target '<p>' ends with a read-tool selector ':<sel>' and no such file exists — refusing to create a literal file by that name. …`; a `;` list of selectors is refused too. packages/coding-agent/src/tools/write.ts:109, packages/coding-agent/src/tools/write.ts:135
-- [ ] FILE-193 (P2) A path like `foo://bar` with an unknown scheme fails with `Unknown URI-like write target '<p>'. … Prefix the path with './' to write it as a filesystem path.`, and suggests `scheme://` for `scheme:/`. packages/coding-agent/src/tools/write.ts:93
+- [x] FILE-193 (P2) A path like `foo://bar` with an unknown scheme fails with `Unknown URI-like write target '<p>'. … Prefix the path with './' to write it as a filesystem path.`, and suggests `scheme://` for `scheme:/`. packages/coding-agent/src/tools/write.ts:93
 - [ ] FILE-194 (P2) Special files are refused: `Cannot write '<p>': it is a <kind>, not a regular file or directory.`; on Linux also a file another process holds open for execution. packages/coding-agent/src/tools/write.ts:739, packages/coding-agent/src/tools/write.ts:745, packages/coding-agent/src/tools/file-write-fallback.ts:362
 - [ ] FILE-195 (P2) With a language server the write may be formatted and diagnosed; a changed result adds `Note: the file on disk was reformatted on write and differs from what was sent …`, any other change `Note: the file on disk changed after write …`. packages/coding-agent/src/tools/write.ts:84, packages/coding-agent/src/tools/write.ts:457, packages/coding-agent/src/tools/write.ts:864
 - [ ] FILE-196 (P2) In an editor session that offers `writeTextFile` the text goes to the editor instead of the disk. packages/coding-agent/src/tools/write.ts:758, packages/coding-agent/src/tools/write.ts:818
@@ -384,17 +384,17 @@ Copy verbatim. Sizes in bytes.
 
 ### write: archives, SQLite and URLs
 
-- [ ] FILE-199 (P2) `archive.zip:dir/file` writes one member (creating the archive when missing) through a temp file and a rename; writable are zip, tar, tar.gz, tar.zst and asar, others fail with `Writing entries inside <format> archives is not supported (read-only format).` packages/coding-agent/src/tools/write.ts:497, packages/coding-agent/src/tools/write.ts:516, packages/utils/src/ar/write.ts:9
+- [x] FILE-199 (P2) `archive.zip:dir/file` writes one member (creating the archive when missing) through a temp file and a rename; writable are zip, tar, tar.gz, tar.zst and asar, others fail with `Writing entries inside <format> archives is not supported (read-only format).` packages/coding-agent/src/tools/write.ts:497, packages/coding-agent/src/tools/write.ts:516, packages/utils/src/ar/write.ts:9
 - [x] FILE-200 (P2) Member path errors: `Archive write path must target a file, not a directory`, `Archive path cannot contain '..'`, `Archive write path must target a file inside the archive`. packages/coding-agent/src/tools/write.ts:348
 - [x] FILE-201 (P2) `db.sqlite:table` with a JSON5 object inserts a row (`Inserted row into <t>`); with a key it updates (`Updated row '<k>' in <t>`); empty content with a key deletes (`Deleted row '<k>' from <t>`); a miss says `No row updated in …` or `No row deleted from …`. packages/coding-agent/src/tools/write.ts:369
-- [ ] FILE-202 (P2) SQLite write errors: `SQLite write paths do not support query parameters`, `SQLite write path must target a table`, `SQLite deletes require a row key in the path`, `SQLite write content must be valid JSON5: …`, `SQLite write content must be a JSON object`, `SQLite database '<p>' not found`. packages/coding-agent/src/tools/write.ts:357, packages/coding-agent/src/tools/write.ts:371, packages/coding-agent/src/tools/write.ts:380, packages/coding-agent/src/tools/write.ts:595
+- [x] FILE-202 (P2) SQLite write errors: `SQLite write paths do not support query parameters`, `SQLite write path must target a table`, `SQLite deletes require a row key in the path`, `SQLite write content must be valid JSON5: …`, `SQLite write content must be a JSON object`, `SQLite database '<p>' not found`. packages/coding-agent/src/tools/write.ts:357, packages/coding-agent/src/tools/write.ts:371, packages/coding-agent/src/tools/write.ts:380, packages/coding-agent/src/tools/write.ts:595
 - [ ] FILE-203 (P2) Row writes check column names (`SQLite table '<t>' has no column named '<c>'`) and value types (`only accepts JSON scalar values or null`), use bound values, a 3 second busy wait and enforced foreign keys. packages/coding-agent/src/tools/sqlite-reader.ts:289, packages/coding-agent/src/tools/sqlite-reader.ts:298, packages/coding-agent/src/tools/write.ts:599
 - [ ] FILE-204 (P2) A write to an internal URL goes to the scheme's handler; some schemes take the text unchanged, some only coordinate and touch no file (these also work in plan mode). packages/coding-agent/src/tools/write.ts:634, packages/coding-agent/src/tools/write.ts:646, packages/coding-agent/src/tools/write.ts:654
 
 ### plan mode guard
 
-- [ ] FILE-205 (P1) In plan mode every write outside the session's `local://` folder fails with `Plan mode: the working tree is read-only. Write your plan to a local://<slug>-plan.md file instead.` packages/coding-agent/src/tools/plan-mode-guard.ts:68, packages/coding-agent/src/tools/plan-mode-guard.ts:79
-- [ ] FILE-206 (P2) Plan mode also refuses `Plan mode: renaming files is not allowed.` and `Plan mode: deleting files is not allowed.`; the local folder check follows symlinks. packages/coding-agent/src/tools/plan-mode-guard.ts:74, packages/coding-agent/src/tools/plan-mode-guard.ts:34
+- [x] FILE-205 (P1) In plan mode every write outside the session's `local://` folder fails with `Plan mode: the working tree is read-only. Write your plan to a local://<slug>-plan.md file instead.` packages/coding-agent/src/tools/plan-mode-guard.ts:68, packages/coding-agent/src/tools/plan-mode-guard.ts:79
+- [x] FILE-206 (P2) Plan mode also refuses `Plan mode: renaming files is not allowed.` and `Plan mode: deleting files is not allowed.`; the local folder check follows symlinks. packages/coding-agent/src/tools/plan-mode-guard.ts:74, packages/coding-agent/src/tools/plan-mode-guard.ts:34
 
 ### edit: tool shape and modes
 
@@ -642,7 +642,7 @@ Copy verbatim. Sizes in bytes.
 ### grep: call and scope
 
 - [x] FILE-390 (P1) Tool `grep` takes `pattern` (required), `path`, `case` (default true: case-sensitive), `gitignore` (default true), `skip`; a wrong `skip` fails with "Skip must be a non-negative number", an empty pattern with "Pattern must not be empty". packages/coding-agent/src/tools/grep.ts:72, packages/coding-agent/src/tools/grep.ts:561
-- [ ] FILE-391 (P1) `path` is a list separated by `;` of files, folders, globs or URLs; without it the working folder is searched. Hidden files are searched too. packages/coding-agent/src/tools/grep.ts:571, packages/coding-agent/src/tools/grep.ts:740
+- [x] FILE-391 (P1) `path` is a list separated by `;` of files, folders, globs or URLs; without it the working folder is searched. Hidden files are searched too. packages/coding-agent/src/tools/grep.ts:571, packages/coding-agent/src/tools/grep.ts:740
 - [x] FILE-392 (P1) A bare glob `*.ts` matches at any depth, `dir/*.ts` only direct children, `dir/**/*.ts` recursively. crates/xfs/src/glob.rs:1, packages/coding-agent/src/prompts/tools/grep.md:3
 - [x] FILE-393 (P1) An entry `!glob` excludes files and folders below the searched paths, unless a file of that literal name exists. packages/coding-agent/src/tools/search-exclusions.ts:23, packages/coding-agent/src/tools/search-exclusions.ts:58
 - [x] FILE-394 (P1) Missing paths among several are skipped with "Skipped missing paths: a, b"; if all are missing the call fails with "Path not found: …; list each target in the semicolon-delimited `path`". packages/coding-agent/src/tools/grep.ts:673, packages/coding-agent/src/tools/grep.ts:1077
@@ -662,7 +662,7 @@ Copy verbatim. Sizes in bytes.
 
 ### grep: limits and output
 
-- [ ] FILE-405 (P1) Results of a folder search are grouped as a path tree: `# dir/`, `## file.ts`, then rows `*12:text` for matches and ` 11:text` for context; a gap is `...`. Without edit tags the separator is `|`. packages/coding-agent/src/tools/grouped-file-output.ts:42, packages/coding-agent/src/tools/match-line-format.ts:5, packages/coding-agent/src/tools/grep.ts:1210
+- [x] FILE-405 (P1) Results of a folder search are grouped as a path tree: `# dir/`, `## file.ts`, then rows `*12:text` for matches and ` 11:text` for context; a gap is `...`. Without edit tags the separator is `|`. packages/coding-agent/src/tools/grouped-file-output.ts:42, packages/coding-agent/src/tools/match-line-format.ts:5, packages/coding-agent/src/tools/grep.ts:1210
 - [ ] FILE-406 (P1) With edit tags on, the file line ends in `#TAG` (single file: `[path#TAG]`), and the shown lines count as seen for later edits. packages/coding-agent/src/tools/grep.ts:1158, packages/coding-agent/src/tools/grouped-file-output.ts:112, packages/coding-agent/src/tools/grep.ts:1349
 - [x] FILE-407 (P1) A page shows 20 files; more give "Showing files 1-20 of N. Use skip=20 for the next page, or narrow paths/pattern." packages/coding-agent/src/tools/grep.ts:84, packages/coding-agent/src/tools/grep.ts:1017
 - [x] FILE-408 (P1) At most 10 matches per file in a multi-file search and 50 in one file; the notice names the files cut and how to see more. packages/coding-agent/src/tools/grep.ts:87, packages/coding-agent/src/tools/grep.ts:1256
@@ -674,12 +674,12 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-414 (P2) Long lines are cut to a window around the first match, with ` [col N]` appended. crates/xfs/src/grep/render.rs:1, packages/coding-agent/src/tools/grep.ts:1230
 - [ ] FILE-415 (P2) A search over 30 s fails with "Grep timed out after 30s; narrow paths or pattern, or scope with `glob` first". packages/coding-agent/src/tools/grep.ts:105, packages/coding-agent/src/tools/grep.ts:822
 - [ ] FILE-416 (P2) Text over the byte limit is cut from the end; the notices always fit. packages/coding-agent/src/tools/grep.ts:1280
-- [ ] FILE-417 (P2) `grep.contextBefore` and `grep.contextAfter` (default 0) add context lines. packages/coding-agent/src/tools/grep.ts:613, packages/coding-agent/src/tools/settings.ts:733
+- [x] FILE-417 (P2) `grep.contextBefore` and `grep.contextAfter` (default 0) add context lines. packages/coding-agent/src/tools/grep.ts:613, packages/coding-agent/src/tools/settings.ts:733
 - [ ] FILE-418 (P2) Results come in path order and are the same on every run. crates/xfs/src/grep/mod.rs:14
 
 ### glob
 
-- [ ] FILE-419 (P1) Tool `glob` takes `path`, `hidden` (default true), `gitignore` (default true), `limit` (default and maximum 200); an unknown argument fails with "glob has no `x` argument; put the glob in `path`". packages/coding-agent/src/tools/glob.ts:39, packages/coding-agent/src/tools/glob.ts:220, packages/coding-agent/src/tools/glob.ts:326
+- [x] FILE-419 (P1) Tool `glob` takes `path`, `hidden` (default true), `gitignore` (default true), `limit` (default and maximum 200); an unknown argument fails with "glob has no `x` argument; put the glob in `path`". packages/coding-agent/src/tools/glob.ts:39, packages/coding-agent/src/tools/glob.ts:220, packages/coding-agent/src/tools/glob.ts:326
 - [x] FILE-420 (P1) Results are newest first, printed as a tree grouped by folder; folders end in `/`. packages/coding-agent/src/tools/glob.ts:381, packages/coding-agent/src/tools/glob.ts:700
 - [x] FILE-421 (P1) Nothing found answers "No files found matching pattern". packages/coding-agent/src/tools/glob.ts:369
 - [x] FILE-422 (P1) A missing path fails with "Path not found: x"; several missing with "None of the N paths exist:" and a list; some missing are noted as skipped. packages/coding-agent/src/tools/glob.ts:295, packages/coding-agent/src/tools/glob.ts:541
@@ -696,7 +696,7 @@ Copy verbatim. Sizes in bytes.
 
 - [x] FILE-431 (P1) `.ignore` beats `.gitignore` beats `.git/info/exclude` beats git's global excludes; per kind the nearest folder with a matching rule decides, and within a file the last matching line. crates/xfs/src/ignore.rs:5
 - [x] FILE-432 (P1) `.gitignore` also works outside a repository; the exclude file and the global file only inside one. crates/xfs/src/ignore.rs:14
-- [ ] FILE-433 (P1) Glob syntax: `?` one byte, `*` without `/`, leading `**/`, trailing `/**`, middle `/**/`, classes with `!` or `^`, `{a,b}` with empty alternatives, `\c` literal. crates/xfs/src/pattern.rs:1
+- [x] FILE-433 (P1) Glob syntax: `?` one byte, `*` without `/`, leading `**/`, trailing `/**`, middle `/**/`, classes with `!` or `^`, `{a,b}` with empty alternatives, `\c` literal. crates/xfs/src/pattern.rs:1
 - [ ] FILE-434 (P2) Ignore files of parent folders up to the repository root apply too, except rules that would ignore the search root itself. crates/xfs/src/ignore.rs:17
 - [ ] FILE-435 (P2) In a linked worktree or submodule the exclude file of the real git folder is used. crates/xfs/src/ignore.rs:5
 - [ ] FILE-436 (P2) Folder listings are reused between searches only while the folder's times and inode are unchanged and older than 50 ms; at most 64 MiB; never on network mounts. crates/xfs/src/walk/cache.rs:1
@@ -742,8 +742,8 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-461 (P1) A trailing line selector (`:10-20`, `:raw`) is split off only for schemes that declare line selectors; `mcp://` takes the whole text as the address. packages/coding-agent/src/internal-urls/router.ts:291, packages/coding-agent/src/internal-urls/mcp-protocol.ts:242
 - [x] FILE-462 (P1) A tool that addresses whole files refuses a selector: "<tool> does not accept the trailing selector ":N" — it addresses a whole file. Remove ":N", or if the filename truly ends with it, percent-encode the ":" as %3A." packages/coding-agent/src/internal-urls/router.ts:292
 - [ ] FILE-463 (P1) The system prompt lists only the schemes usable in this session (for example `ssh://` only when `ssh` is installed, `issue://` and `pr://` only when `gh` is available), each with its own short text. packages/coding-agent/src/internal-urls/router.ts:461, packages/coding-agent/src/internal-urls/ssh-protocol.ts:416, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:489
-- [ ] FILE-464 (P1) `..` in a file-backed address is refused: "Path traversal (..) is not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:73
-- [ ] FILE-465 (P1) A symbolic link that leads out of the scheme's root is refused: "x:// URL escapes x root: …", for reading and for creating. packages/coding-agent/src/internal-urls/filesystem-resource.ts:88
+- [x] FILE-464 (P1) `..` in a file-backed address is refused: "Path traversal (..) is not allowed in x:// URLs". packages/coding-agent/src/internal-urls/filesystem-resource.ts:73
+- [x] FILE-465 (P1) A symbolic link that leads out of the scheme's root is refused: "x:// URL escapes x root: …", for reading and for creating. packages/coding-agent/src/internal-urls/filesystem-resource.ts:88
 - [ ] FILE-466 (P2) The host part keeps its upper and lower case and is percent-decoded. packages/coding-agent/src/internal-urls/parse.ts:92
 - [ ] FILE-467 (P2) A selector on a device address (`proc://`, …) is refused with the text "…on a device URL. Remove it." packages/coding-agent/src/internal-urls/router.ts:289
 - [ ] FILE-468 (P2) An action that needs a real file on an address without one answers "Cannot <action> x:// URL: no local file backs <url>. Use `read <url>` to inspect it." packages/coding-agent/src/internal-urls/router.ts:352
@@ -982,11 +982,11 @@ Copy verbatim. Sizes in bytes.
 ### approval: modes and policies
 
 - [ ] FILE-643 (P1) `tools.approvalMode` is `yolo` by default; the others are `write`, `always-ask` and `always-ask-cached`; an unknown value counts as `yolo`, a call without settings as `always-ask`. packages/coding-agent/src/tools/settings.ts:451, packages/coding-agent/src/tools/approval.ts:117
-- [ ] FILE-644 (P1) Each call has a tier read, write or exec; `yolo` runs all, `write` runs read and write, `always-ask` runs only read without asking. packages/coding-agent/src/tools/approval.ts:213, packages/coding-agent/src/tools/approval.ts:547
-- [ ] FILE-645 (P1) `--auto-approve` style contexts force `yolo` but still honour `deny` entries of `tools.approval`. packages/coding-agent/src/tools/approval.ts:117, packages/coding-agent/src/tools/approval.ts:484
-- [ ] FILE-646 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
+- [x] FILE-644 (P1) Each call has a tier read, write or exec; `yolo` runs all, `write` runs read and write, `always-ask` runs only read without asking. packages/coding-agent/src/tools/approval.ts:213, packages/coding-agent/src/tools/approval.ts:547
+- [x] FILE-645 (P1) `--auto-approve` style contexts force `yolo` but still honour `deny` entries of `tools.approval`. packages/coding-agent/src/tools/approval.ts:117, packages/coding-agent/src/tools/approval.ts:484
+- [x] FILE-646 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
 - [ ] FILE-647 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
-- [ ] FILE-648 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
+- [x] FILE-648 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
 - [ ] FILE-649 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
 - [ ] FILE-650 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
 
