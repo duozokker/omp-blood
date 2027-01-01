@@ -1,0 +1,141 @@
+/// Parallel: the search API with a key, else Stencil's account, else the public MCP server.
+namespace omp.web
+
+priv const PARALLEL_URL: str = "https://api.parallel.ai/v1/search"
+priv const PARALLEL_MCP: str = "https://mcp.parallel.ai/mcp"
+
+/// Another deployment of Stencil Cloud can be named in the environment.
+priv fn stencil_url() -> str needs { std.sys.Env } {
+    if env("STENCIL_SEARCH_URL") is .Some(u) { return u.clone() }
+    let origin = env("STENCIL_CLOUD_URL") ?? "https://cloud.stencil.so"
+    while origin.ends_with("/") { origin = origin[0..origin.len() - 1].clone() }
+    if origin.ends_with("/v1") { origin = origin[0..origin.len() - 3].clone() }
+    "$origin/v1/search"
+}
+
+priv fn stencil_open() -> bool needs { Access, Pauses, std.sys.Clock } { Access.has("stencil") && Pauses.until("stencil") <= now_ms() }
+
+priv fn parallel_keyless() -> bool needs { Access, Pauses, std.sys.Clock } { !Access.has("parallel") && !stencil_open() }
+
+priv fn parallel_body(a: Ask, words: str, after: str) -> omp.core.Obj {
+    let include = site_hosts(a.query.sites)
+    let exclude = site_hosts(a.query.not_sites)
+    let policy = omp.core.Obj.new()
+    if !include.is_empty() { policy.list("include_domains", omp.core.texts(include)) } else if !exclude.is_empty() { policy.list("exclude_domains", omp.core.texts(exclude)) }
+    if !after.is_empty() { policy.text("after_date", after) }
+    let o = omp.core.Obj.new()
+    o.text("objective", words)
+    o.list("search_queries", omp.core.texts([words.clone()]))
+    o.text("mode", "fast")
+    o.uint("max_chars_total", 100_000)
+    if !include.is_empty() || !exclude.is_empty() || !after.is_empty() {
+        let settings = omp.core.Obj.new()
+        settings.put("source_policy", omp.core.Obj.done(move policy))
+        o.put("advanced_settings", omp.core.Obj.done(move settings))
+    }
+    o
+}
+
+/// The reason inside an error body, else the body itself.
+priv fn parallel_detail(text: str) -> str {
+    let v = std.json.Value.parse(text) ?? return text.trim()
+    if first_text(v, ["message", "detail", "error"]) is .Some(t) { return t.clone() }
+    first_text(omp.core.at(v, "error") ?? .Null, ["message", "detail"]) ?? text.trim()
+}
+
+priv fn Ask.parallel_refusal(a: Ask, g: Got) -> SearchError {
+    let detail = parallel_detail(g.text)
+    let message = if detail.is_empty() { "Parallel API error (${g.status})" } else { "Parallel API error (${g.status}): $detail" }
+    a.known_refusal(g.status, message) ?? a.failure(message, g.status)
+}
+
+priv fn Ask.parallel_answer(a: Ask, v: std.json.Value) -> SearchAnswer needs { std.sys.Clock } fails { SearchError } {
+    if !is_object(v) { fail a.failure("Parallel search returned an invalid response payload.") }
+    let found: Vec<Source> = []
+    for r in omp.core.items_at(v, "results") {
+        let url = omp.core.text_at(r, "url") ?? continue
+        if url.is_empty() { continue }
+        let texts: Vec<str> = []
+        for x in omp.core.items_at(r, "excerpts") { if x is .Str(s) { texts.push(s.clone()) } }
+        found.push(Source { title: omp.core.text_or(r, "title", url), url, snippet: some_text(std.text.join(texts, "\n\n")) }.dated(omp.core.text_at(r, "publish_date")))
+    }
+    // The service knows whole domains only and takes no count, so what is out of scope must not use up the places.
+    let now = now_s()
+    let ranked = found.filter({ s => a.query.in_scope(s, now) })
+    for s in found { if !a.query.in_scope(s, now) { ranked.push(s.clone()) } }
+    let out = a.answer(first_of(ranked, a.count(10, 40)))
+    out.request_id = some_text(omp.core.text_or(v, "search_id", ""))
+    out
+}
+
+priv fn Ask.parallel_mcp(a: Ask, words: str, query: str) -> SearchAnswer needs { http.Client, std.sys.Clock } fails { SearchError } {
+    let args = omp.core.Obj.new()
+    args.text("objective", words)
+    args.list("search_queries", omp.core.texts([query.clone()]))
+    let id = "${now_ms()}"
+    let g = a.send(Req.json(PARALLEL_MCP, [("Accept", "application/json, text/event-stream"), ("User-Agent", "omp/${omp.core.VERSION}")], tool_call("web_search", move args, id)))?
+    if !g.is_good() {
+        if a.known_refusal(g.status, g.text) is .Some(e) { fail e.clone() }
+        if g.status == 429 { fail a.failure("parallel: MCP rate limit reached (429); configure a Parallel API key for higher limits", 429) }
+        fail a.failure("Parallel MCP request failed (${g.status}): ${g.text}", g.status)
+    }
+    let result = a.rpc_result(g, id)?
+    a.check_result(result)?
+    if omp.core.at(result, "structuredContent") is .Some(v) { return a.parallel_answer(v)? }
+    for t in result_texts(result) { if (try std.json.Value.parse(t)) is .Ok(v) { return a.parallel_answer(v)? } }
+    a.answer([])
+}
+
+/// `.None`: Stencil does not run this search and the next way may be tried.
+priv fn Ask.parallel_stencil(a: Ask, body: str) -> Option<SearchAnswer> needs { http.Client, Access, Pauses, std.sys.Clock, std.sys.Env } fails { SearchError } {
+    let key = Access.credential("stencil", "") ?? return .None
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("Content-Type", "application/json"), bearer(key.token.expose()), ("User-Agent", "omp/${omp.core.VERSION}"),
+        ("X-Stencil-Client", "omp/${omp.core.VERSION} (linux-x64)")]
+    if !a.session.is_empty() { headers.push(("X-Session-ID", a.session.clone())) }
+    let g = a.send(Req { method: .Post, url: stencil_url(), headers, body: body.clone() })?
+    if g.is_good() { return .Some(a.parallel_answer(a.read_json(g, "Parallel search")?)?) }
+    let error = omp.core.at(std.json.Value.parse(g.text) ?? .Null, "error") ?? .Null
+    if g.status == 400 || g.status == 413 || g.status == 422 {
+        fail a.failure("Stencil Cloud search refused the request (${g.status}): ${omp.core.text_or(error, "message", omp.core.clip(g.text, 300))}", g.status)
+    }
+    let pause = stencil_pause(g.status, omp.core.text_or(error, "type", ""), g.header("retry-after"))
+    if pause > 0 { Pauses.set("stencil", now_ms() + pause) }
+    .None
+}
+
+/// Milliseconds: long when the account has no access, short when a limit was met.
+priv fn stencil_pause(status: u64, code: str, retry_after: str) -> i64 {
+    if status == 401 || status == 403 || status == 404 { return 6 * 3_600_000 }
+    if status == 402 || (status == 429 && code != "rate_limited") || code == "product_unavailable" {
+        let s = std.num.parse_i64(retry_after) ?? 0
+        return if s > 0 { s * 1000 } else { 600_000 }
+    }
+    0
+}
+
+priv fn search_parallel(a: Ask) -> SearchAnswer needs { http.Client, Access, Pauses, std.sys.Clock, std.sys.Env } fails { SearchError } {
+    let plain = Syntax { phrases: true, negation: true, alternatives: true }
+    let words = a.words(plain)
+    let after = a.after()
+    let body = omp.core.Obj.encode(parallel_body(a, words, after))
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("Content-Type", "application/json")]
+    let signed = a.send_signed("parallel", { c =>
+        let all = headers.clone()
+        all.push(("x-api-key", secret_of(c)))
+        Req { method: .Post, url: PARALLEL_URL, headers: all, body: body.clone() }
+    })?
+    if signed is .Some(g) {
+        if !g.is_good() { fail a.parallel_refusal(g) }
+        let v = std.json.Value.parse(g.text) ?? fail a.failure("Parallel search returned invalid JSON: ${omp.core.clip(g.text, 100)}")
+        return a.parallel_answer(v)?
+    }
+    // A key that cannot be read must not turn into an anonymous search.
+    if Access.has("parallel") { fail a.failure("Parallel credentials could not be resolved. Check your configured API key or credential helper.") }
+    if stencil_open() {
+        if a.parallel_stencil(body)? is .Some(found) { return found.clone() }
+        if !a.keyless_ok { fail a.failure("Stencil Cloud did not run this search, and providers.webKeyless is off, so Parallel's public MCP may not.") }
+    }
+    let query = a.words(Syntax { site: true, dates: true, ..plain })
+    if a.query.after.is_empty() && !after.is_empty() { query = "$query after:$after" }
+    a.parallel_mcp(words, query)?
+}

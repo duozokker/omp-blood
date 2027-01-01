@@ -1,0 +1,263 @@
+/// The running JavaScript host: one child process, started when the first module is loaded.
+namespace omp.ext
+
+/// How long one look holds the host for other callers.
+priv const LOOK_NS: u64 = 5_000_000
+/// How long the host gets to run its shutdown handlers' last writes and end.
+priv const GRACE_MS: u64 = 1_000
+
+/// A question of an extension that omp answers.
+pub struct Ask { pub id: u64, pub what: str, pub args: std.json.Value }
+
+/// What one look at the host brought the caller.
+pub enum Look {
+    Nothing,
+    /// The answer to the caller's request.
+    Answer { value: std.json.Value },
+    /// The request failed in the host.
+    Failed { message: str },
+    /// A partial result of the caller's tool.
+    Update { partial: std.json.Value },
+    /// A question this caller has to answer with `reply`.
+    Ask { ask: Ask },
+    /// Something the host told, for whoever looks first.
+    Told { news: std.json.Value },
+    /// The host is not running; no answer will come.
+    Gone { why: str },
+}
+
+pub struct HostOptions {
+    /// Where the host's own files are laid out, e.g. `~/.omp/cache/extension-host`.
+    pub cache: str
+    pub cwd: str
+    /// Programs that may run it, best first.
+    pub runtimes: Vec<str> = ["bun", "node"]
+}
+
+/// The line to the JavaScript host. The functions of this package use it; nothing else has to.
+pub shareable service Host default Host.None {
+    /// Starts the host unless it runs.
+    fn open() fails { HostFault };
+    /// Sends a request and answers its number.
+    fn post(request: std.json.Value) -> u64 fails { HostFault };
+    /// Sends something that gets no answer.
+    fn send(message: std.json.Value);
+    /// One short look at what the host says. `id` 0 waits for nothing of its own.
+    fn look(id: u64) -> Look;
+    /// Forgets a request nobody waits for any more.
+    fn forget(id: u64);
+    /// What is registered now, as the host describes it.
+    fn registry() -> std.json.Value { .Null }
+    /// How many extensions may handle the event; 0 when none does.
+    fn listeners(_event: str) -> u64 { 0 }
+    fn keep_registry(_registry: std.json.Value) {}
+    /// Ends the host. What was registered stays known, so that gates stay closed.
+    fn kill(why: str);
+}
+
+pub layer Host.None: Host {
+    fn open() fails { HostFault } { fail HostFault { message: "extensions are not available here" } }
+    fn post(_request: std.json.Value) -> u64 fails { HostFault } { fail HostFault { message: "extensions are not available here" } }
+    fn send(_message: std.json.Value) {}
+    fn look(_id: u64) -> Look { .Gone { why: "extensions are not available here" } }
+    fn forget(_id: u64) {}
+    fn kill(_why: str) {}
+}
+
+priv linear struct Room {
+    /// The one child, or none.
+    pipes: Vec<Pipe>
+    next: u64
+    /// Messages nobody has taken yet, oldest first.
+    mail: Vec<std.json.Value>
+    /// Requests whose answers are still wanted.
+    open: Vec<u64>
+    registry: std.json.Value
+    /// Taken from `registry`: the events somebody handles, and how many extensions there are.
+    handlers: Vec<str>
+    extensions: u64
+    why: str
+}
+
+/// Ends the host with the layer.
+pub layer Host.Live(options: HostOptions): Host needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let room: std.sync.Shared<std.sync.Mutex<Room>> = Room.shared()
+    defer Room.release(move room)
+
+    fn open() fails { HostFault } { Room.start(room, options)? }
+    fn post(request: std.json.Value) -> u64 fails { HostFault } { Room.post(room, request)? }
+    fn send(message: std.json.Value) { Room.send(room, message) }
+    fn look(id: u64) -> Look { Room.look(room, id) }
+    fn forget(id: u64) { std.sync.Shared.with_mutex(room) { mut r => r.open = without(r.open, id) } }
+    fn registry() -> std.json.Value { std.sync.Shared.with_mutex(room) { mut r => r.registry.clone() } }
+    fn listeners(event: str) -> u64 { std.sync.Shared.with_mutex(room) { mut r => if r.handlers.contains(event) { r.extensions } else { 0 } } }
+    fn keep_registry(registry: std.json.Value) { std.sync.Shared.with_mutex(room) { mut r => r.know(registry) } }
+    fn kill(why: str) { std.sync.Shared.with_mutex(room) { mut r => r.close(why, 0) } }
+}
+
+priv fn without(ids: Vec<u64>, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in ids { if i != id { out.push(i) } }
+    out
+}
+
+priv fn Room.shared() -> std.sync.Shared<std.sync.Mutex<Room>> {
+    std.sync.Shared.new_mutex(Room { pipes: Vec.new_linear<Pipe>(), next: 1, mail: [], open: [], registry: .Null, handlers: [], extensions: 0, why: "it was not started" })
+}
+
+priv fn Room.release(move room: std.sync.Shared<std.sync.Mutex<Room>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move room, |move r| {
+        r.close("omp is closing", GRACE_MS)
+        let Room { pipes, .. } = move r
+        pipes.drain_with(|move p| Pipe.stop(move p, 0))
+    })
+}
+
+priv fn Room.close(mut r: Room, why: str, grace_ms: u64) needs { std.sys.Process } {
+    while (try r.pipes.pop_linear()) is .Ok(p) {
+        Pipe.stop(move p, grace_ms)
+        r.why = why.clone()
+    }
+}
+
+priv fn Room.start(room: std.sync.Shared<std.sync.Mutex<Room>>, o: HostOptions) needs { std.sys.Fs, std.sys.Process } fails { HostFault } {
+    std.sync.Shared.with_mutex(room) { mut r => try r.launch(o) }?
+}
+
+priv fn Room.launch(mut r: Room, o: HostOptions) needs { std.sys.Fs, std.sys.Process } fails { HostFault } {
+    if r.pipes.len() > 0 { return }
+    let entry = lay_out(o.cache)?
+    for name in o.runtimes {
+        // Node says on every start that taking types out of TypeScript is experimental.
+        let args: Vec<str> = if name == "node" { ["--disable-warning=ExperimentalWarning", entry.clone()] } else { [entry.clone()] }
+        let started = move (try Pipe.start(name, args, o.cwd))
+        match move started {
+            .Ok(pipe) => {
+                r.pipes.push_linear(move pipe)
+                r.mail = []
+                r.open = []
+                return
+            },
+            .Err(e) => if !(e.kind is .NotFound) { fail HostFault { message: "$name could not be started: ${e.kind.message()}" } },
+        }
+    }
+    fail HostFault { message: "extensions need bun or node, and neither is installed" }
+}
+
+priv fn Room.post(room: std.sync.Shared<std.sync.Mutex<Room>>, request: std.json.Value) -> u64 needs { std.sys.Process, std.sys.Clock } fails { HostFault } {
+    std.sync.Shared.with_mutex(room) { mut r =>
+        let id = r.next
+        r.next += 1
+        r.open.push(id)
+        let o = omp.core.Obj.new()
+        o.uint("id", id)
+        omp.core.each_field(request) { k, v => o.put(k, v.clone()) }
+        r.write(omp.core.Obj.done(move o))
+        if r.pipes.len() == 0 { Result<u64, HostFault>.Err(HostFault { message: r.why.clone() }) } else { Result<u64, HostFault>.Ok(id) }
+    }?
+}
+
+priv fn Room.send(room: std.sync.Shared<std.sync.Mutex<Room>>, message: std.json.Value) needs { std.sys.Process, std.sys.Clock } {
+    std.sync.Shared.with_mutex(room) { mut r => r.write(message) }
+}
+
+priv fn Room.write(mut r: Room, message: std.json.Value) needs { std.sys.Process, std.sys.Clock } {
+    let .Ok(pipe) = move (try r.pipes.pop_linear()) else { return }
+    let p = move pipe
+    let sent = try p.send(message)
+    r.pipes.push_linear(move p)
+    if sent is .Err(f) { r.close(f.message, 0) }
+}
+
+priv fn Room.look(room: std.sync.Shared<std.sync.Mutex<Room>>, id: u64) -> Look needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(room) { mut r =>
+        if r.take(id) is .Some(found) { return found.clone() }
+        r.listen(if id == 0 { 0 } else { LOOK_NS })
+        if r.take(id) is .Some(found) { return found.clone() }
+        if r.pipes.len() == 0 { .Gone { why: r.why.clone() } } else { .Nothing }
+    }
+}
+
+priv fn Room.listen(mut r: Room, ns: u64) needs { std.sys.Process } {
+    let .Ok(pipe) = move (try r.pipes.pop_linear()) else { return }
+    let p = move pipe
+    match (try p.hear(ns)) {
+        .Err(f) => {
+            Pipe.stop(move p, 0)
+            r.why = f.message.clone()
+        },
+        .Ok(heard) => {
+            for m in heard.messages { if omp.core.text_or(m, "tell", "") == "exit" { p.close_input() } else { r.mail.push(m.clone()) } }
+            if !heard.printed.is_empty() {
+                let o = omp.core.Obj.new()
+                o.text("tell", "print")
+                o.text("stream", "stdout")
+                o.text("text", heard.printed)
+                r.mail.push(omp.core.Obj.done(move o))
+            }
+            if heard.is_open { r.pipes.push_linear(move p) } else {
+                r.why = p.farewell()
+                Pipe.stop(move p, 0)
+            }
+        },
+    }
+}
+
+priv fn Room.know(mut r: Room, registry: std.json.Value) {
+    r.registry = registry.clone()
+    r.handlers = []
+    for h in omp.core.items_at(registry, "handlers") { if h is .Str(name) { r.handlers.push(name.clone()) } }
+    r.extensions = omp.core.items_at(registry, "extensions").len()
+}
+
+/// The oldest message that is for this caller: what belongs to its request, or what belongs to nobody.
+priv fn Room.take(mut r: Room, id: u64) -> Option<Look> {
+    let found: Option<Look> = .None
+    let rest: Vec<std.json.Value> = []
+    for m in r.mail {
+        if found is .Some(_) { rest.push(m.clone()); continue }
+        let owner = omp.core.uint_at(m, "id") ?? 0
+        let tell = omp.core.text_or(m, "tell", "")
+        if tell == "registry" { r.know(omp.core.at(m, "registry") ?? .Null); continue }
+        if tell == "ready" { continue }
+        if owner != 0 && owner != id {
+            if r.open.contains(owner) { rest.push(m.clone()) }
+            continue
+        }
+        found = .Some(sorted(m, owner, tell))
+        if owner != 0 && tell.is_empty() { r.open = without(r.open, owner) }
+    }
+    r.mail = rest
+    found
+}
+
+priv fn sorted(m: std.json.Value, owner: u64, tell: str) -> Look {
+    if omp.core.uint_at(m, "ask") is .Some(ask) && tell.is_empty() {
+        return .Ask { ask: Ask { id: ask, what: omp.core.text_or(m, "what", ""), args: omp.core.at(m, "args") ?? .Null } }
+    }
+    if tell == "update" && owner != 0 { return .Update { partial: omp.core.at(m, "partial") ?? .Null } }
+    if owner == 0 { return .Told { news: m.clone() } }
+    match omp.core.text_at(m, "error") {
+        .Some(message) => .Failed { message },
+        .None => .Answer { value: omp.core.at(m, "value") ?? .Null },
+    }
+}
+
+/// Writes the host's files into a folder named after their content and answers the path of the first one to run.
+/// Every start compares them, because whoever could change them would run code as the user.
+pub fn lay_out(cache: str) -> str needs { std.sys.Fs } fails { HostFault } {
+    let files = host_files()
+    let all = ""
+    for (name, text) in files {
+        all.push("$name\0")
+        all.push(text)
+    }
+    let folder = std.path.join(cache, std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(all)), .UrlNoPad))
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    for (name, text) in files {
+        let path = std.path.join(folder, name)
+        if ((try std.sys.Fs.read_text(path)).ok() ?? "") == text { continue }
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))) is .Err(e) { fail HostFault { message: "the files of the extension host could not be written to $folder: ${e.kind.message()}" } }
+    }
+    std.path.join(folder, "host.mjs")
+}

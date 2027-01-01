@@ -1,0 +1,111 @@
+/// Cherry-picks and stashes that leave no trace when they do not fit: no markers in files, no half-merged index, as
+/// upstream's own git work does and git's commands do not.
+namespace omp.git
+
+/// The tree of `theirs` merged into `ours`, or none for a conflict. `base` is the commit that `theirs` started from.
+pub fn Repo.merged_tree(r: Repo, base: str, ours: str, theirs: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let words: Vec<str> = ["merge-tree", "--write-tree", "--no-messages", "--merge-base=$base", ours.clone(), theirs.clone()]
+    let ran = git(r.root, words)?
+    if ran.code == 0 { return .Some(ran.text().trim()) }
+    if ran.code == 1 { return .None }
+    // Before 2.40 git cannot be told the base.
+    if ran.code == 129 { return r.patched_tree(base, ours, theirs)? }
+    fail Trouble { kind: .Command, command: "git ${std.text.join(words, " ")}", code: ran.code, out: ran.text(), err: ran.err.clone() }
+}
+
+/// The same through a patch. It does not follow files that `ours` renamed.
+pub fn Repo.patched_tree(r: Repo, base: str, ours: str, theirs: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let change = r.patch(Diff { base: .Some(base.clone()), head: .Some(theirs.clone()), binary: true })?
+    with_index(r, ours, { index =>
+        match (try r.apply(change, Apply { cached: true, index: index.clone(), three_way: true })) {
+            .Ok(_) => .Some(r.write_tree(index)?),
+            .Err(t) => if t.kind == .PatchFailed { .None } else { fail t.clone() },
+        }
+    })?
+}
+
+priv fn overwrites(files: Vec<str>) -> Trouble {
+    Trouble { kind: .Refused, command: "git cherry-pick", err: "your local changes to the following files would be overwritten by the cherry-pick:\n\t${std.text.join(files, "\n\t")}\nCommit or discard them, then retry." }
+}
+
+/// Puts one commit on top of HEAD, with its message and author. Files it does not touch may have changes; in those it does
+/// touch the changes are merged in. Fails with `.Conflict` or `.EmptyPick` and then has changed nothing.
+pub fn Repo.cherry_pick(r: Repo, rev: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let picked = r.commit_details(rev)?
+    let head = r.head().commit ?? fail Trouble { kind: .NotFound, err: "HEAD has no commit" }
+    let base = if picked.parents.is_empty() { r.commit_tree(r.empty_tree()?, [], "empty")? } else { picked.parents[0].clone() }
+    let tree = r.merged_tree(base, head, picked.id)? ?? fail Trouble { kind: .Conflict, command: "git cherry-pick", err: "merge conflict" }
+    if r.resolve("$head^{tree}") == .Some(tree.clone()) { fail Trouble { kind: .EmptyPick, command: "git cherry-pick", err: "cherry-pick of ${picked.id} is empty" } }
+    let paths = r.changed(Diff { base: .Some(head.clone()), head: .Some(tree.clone()), renames: false })?
+    let edited = r.local_edits(head, tree, paths)?
+    let made = r.commit_tree(tree, [head.clone()], picked.message, .Some(Author { name: picked.author, email: picked.email, date: picked.date }))?
+    let subject = picked.message.split("\n")[0].clone()
+    let _ = r.change(["update-ref", "-m", "cherry-pick: $subject", "HEAD", made, head.clone()])?
+    r.move_files(head, tree, paths, edited)?
+}
+
+/// What the edited ones among `paths` become, or a failure that names those in the way.
+priv fn Repo.local_edits(r: Repo, head: str, tree: str, paths: Vec<str>) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let _ = git(r.root, ["update-index", "-q", "--refresh"])?
+    let staged = r.changed(Diff { cached: true, files: paths.clone(), renames: false })?
+    if !staged.is_empty() { fail overwrites(staged) }
+    let out: Vec<(str, Vec<u8>)> = []
+    let blocked: Vec<str> = []
+    for path in r.changed(Diff { files: paths.clone(), renames: false })? {
+        match r.merged_file(head, tree, path)? { .Some(bytes) => out.push((path.clone(), bytes.clone())), .None => blocked.push(path.clone()) }
+    }
+    for path in r.files(true)? { if paths.contains(path) { blocked.push(path.clone()) } }
+    if !blocked.is_empty() { fail overwrites(blocked) }
+    out
+}
+
+/// The edited file with the step from `head` to `tree` merged in. None for a conflict, or when one side has no such file.
+priv fn Repo.merged_file(r: Repo, head: str, tree: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let full = std.path.join(r.root, path)
+    if !is_file(full) || r.resolve("$head:$path") is .None || r.resolve("$tree:$path") is .None { return .None }
+    // As a checkout would write them, so that line ends and filters agree with the file.
+    let before = git_ok(r.root, ["cat-file", "--filters", "$head:$path"])?.out.clone()
+    let after = git_ok(r.root, ["cat-file", "--filters", "$tree:$path"])?.out.clone()
+    with_file(r, "base", before, { base => with_file(r, "theirs", after, { theirs =>
+        let ran = git(r.root, ["merge-file", "-p", "-q", full.clone(), base.clone(), theirs.clone()])?
+        if ran.code == 0 { .Some(ran.out.clone()) } else { .None }
+    })? })?
+}
+
+/// Takes index and files from `head` to `tree`.
+priv fn Repo.move_files(r: Repo, head: str, tree: str, paths: Vec<str>, edited: Vec<(str, Vec<u8>)>) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if edited.is_empty() { let _ = r.change(["read-tree", "-m", "-u", head.clone(), tree.clone()])?; return }
+    let words: Vec<str> = ["restore", "--source=$tree", "--staged", "--worktree", "--"]
+    for path in paths { if !edited.any({ e => e.0 == path }) { words.push(literal(path)) } }
+    if words.len() > 5 { let _ = r.change(words)? }
+    let _ = r.change(["read-tree", tree.clone()])?
+    for (path, bytes) in edited { if (try std.sys.Fs.write(std.path.join(r.root, path), bytes)) is .Err(e) { fail io_trouble(e) } }
+}
+
+/// Puts everything uncommitted away, untracked files too, ignored ones not. False when there was nothing.
+pub fn Repo.stash_push(r: Repo, message: str = "WIP") -> bool needs { std.sys.Process } fails { Trouble } {
+    let before = r.resolve("refs/stash")
+    let _ = r.change(["stash", "push", "-q", "-u", "-m", message.clone()])?
+    r.resolve("refs/stash") != before
+}
+
+/// Brings the last stash back, with `index` what was staged too. False when it does not fit; then nothing has changed.
+pub fn Repo.stash_pop(r: Repo, index: bool = false) -> bool needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let top = r.resolve("refs/stash") ?? return false
+    let parents = r.commit_details(top)?.parents
+    if parents.len() > 2 {
+        for path in nul_parts(r.read(["ls-tree", "-r", "-z", "--name-only", parents[2].clone()])?) {
+            if (try std.sys.Fs.lstat(std.path.join(r.root, path))).is_ok() { return false }
+        }
+    }
+    let now = r.change(["stash", "create"])?.trim()
+    if now.is_empty() { now = r.head().commit ?? return false }
+    if r.merged_tree(parents[0], now, top)? is .None { return false }
+    if index {
+        let staged = r.commit_tree(r.write_tree()?, [], "index")?
+        if r.merged_tree(parents[0], staged, parents[1])? is .None { return false }
+    }
+    let words: Vec<str> = ["stash", "pop", "-q"]
+    if index { words.push("--index") }
+    git(r.root, words)?.code == 0
+}

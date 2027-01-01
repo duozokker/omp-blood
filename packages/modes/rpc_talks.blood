@@ -1,0 +1,492 @@
+/// The commands of RPC mode that read or change the conversation on disk.
+///
+/// A `Host` hands a command to `talk_command(kind, args, log, place)` first; `.None` means the command is not one of these.
+/// What the host does around them: a `provider`/`modelId` pair is checked before and bound after, and after a change it
+/// takes the model, the thinking level and the todo list from the new branch. `navigate` is `navigate_tree`.
+namespace omp.modes
+
+pub fn talk_command(kind: str, args: std.json.Value, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, place: omp.session.Place) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HostError }
+{
+    let entry = omp.core.text_or(args, "entryId", "")
+    .Some(match kind {
+        "new_session" => new_talk(args, log, place)?,
+        "switch_session" => {
+            switch_file(asked_file(args, log, place)?, log, place)?
+            one("cancelled", .Bool(false))
+        },
+        "open_session" => open_talk(args, log, place)?,
+        "clear_context" => std.sync.Shared.with_mutex(log) { mut l =>
+            let dropped = omp.session.conversation(l.branch()).len()
+            let _ = l.append("reset_boundary", [])
+            one("droppedCount", std.json.Value.from_u64(dropped))
+        },
+        "branch" => branch_off(entry, log, place)?,
+        "fork" => {
+            fork_talk(omp.core.text_at(args, "entryId"), log, place)?
+            one("cancelled", .Bool(false))
+        },
+        "set_label" => {
+            if !std.sync.Shared.with_mutex(log, { mut l => l.label(entry, omp.core.text_or(args, "label", "")) }) { fail refused("Entry $entry not found") }
+            .Null
+        },
+        "get_entries" => std.sync.Shared.with_mutex(log) { mut l => try entries_since(l, omp.core.text_at(args, "since")) }?,
+        "get_tree" => std.sync.Shared.with_mutex(log) { mut l => tree_json(l) },
+        "get_branch_messages" => std.sync.Shared.with_mutex(log) { mut l => asked_so_far(l) },
+        "get_last_assistant_text" => std.sync.Shared.with_mutex(log) { mut l => last_reply_text(omp.session.conversation(l.branch())) },
+        "set_session_name" => {
+            let name = omp.core.text_or(args, "name", "")
+            let (done, id, title) = std.sync.Shared.with_mutex(log) { mut l => (l.rename(name, "user", ""), if l.file.is_empty() { "" } else { l.id() }, l.title.clone()) }
+            if !done { fail refused("Session name cannot be empty") }
+            // The title in the file counts; the index only makes lists fast.
+            if !id.is_empty() { let _ = try omp.session.save_titles(place.agent, [(id, title)]) }
+            .Null
+        },
+        _ => return .None,
+    })
+}
+
+priv fn leaf_json(l: omp.session.Log) -> std.json.Value { match l.leaf { .Some(id) => .Str(id.clone()), .None => .Null } }
+
+// Other sessions.
+
+/// Notes that the session is open now, here and for `--continue` in this terminal.
+priv fn activated(mut l: omp.session.Log, place: omp.session.Place, fresh: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if l.file.is_empty() { return }
+    let _ = l.append("custom", [("customType", .Str("session_activation"))])
+    if omp.core.text_at(l.header, "origin") is .None { omp.session.leave_crumb(place.agent, place.terminal, l.cwd, l.file, fresh) }
+}
+
+/// A new session under `id` (or one of its own) in `dir`; `parent` is the file it is linked to.
+priv fn begin_talk(id: str, dir: str, parent: str, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, place: omp.session.Place) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    std.sync.Shared.with_mutex(log) { mut l =>
+        let next = if id.is_empty() { omp.session.create(l.cwd, dir, place.agent) } else { omp.session.create_as(id, l.cwd, dir, place.agent) }
+        if !parent.is_empty() { next.header = omp.session.with_field(omp.session.with_field(next.header, "parentSession", .Str(parent.clone())), "forkTrigger", .Str("linked")) }
+        if l.file.is_empty() { next.file = "" }
+        l = move next
+        l.force()
+        activated(mut l, place, true)
+    }
+}
+
+/// Refuses an id that is none, or that a session has already; `dir` is looked at beside all projects.
+priv fn claim(id: str, dir: str, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, place: omp.session.Place) needs { std.sys.Fs } fails { HostError } {
+    let taken = omp.session.claim_id(id, dir, false, place.agent) catch { e => fail refused(e.message()) }
+    let is_own = std.sync.Shared.with_mutex(log) { mut l => l.id() == id }
+    let beside = omp.session.session_files(dir).any({ f => f.ends_with("_$id.jsonl") })
+    if is_own || beside || taken is .Some(_) { fail refused("Session id $id is already in use.") }
+}
+
+priv fn new_talk(args: std.json.Value, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, place: omp.session.Place) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HostError } {
+    let dir = std.sync.Shared.with_mutex(log) { mut l => l.dir.clone() }
+    let id = omp.core.text_or(args, "sessionId", "")
+    if given(args, "sessionId") { claim(id, dir, log, place)? }
+    begin_talk(id, dir, omp.core.text_or(args, "parentSession", ""), log, place)
+    one("cancelled", .Bool(false))
+}
+
+/// The file of the session that `id` names, or of the copy it went on in.
+priv fn file_named(id: str, dir: str, only_here: bool, place: omp.session.Place) -> Option<str> needs { std.sys.Fs } {
+    let .Some(found) = omp.session.find_named(id, dir, place.agent, only_here) else { return .None }
+    .Some(match omp.session.find_continuation(found.path, true) { .Some(c) => c.session.path.clone(), .None => found.path.clone() })
+}
+
+/// What `switch_session` opens.
+priv fn asked_file(args: std.json.Value, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, place: omp.session.Place) -> str needs { std.sys.Fs } fails { HostError } {
+    if omp.core.text_at(args, "sessionPath") is .Some(path) { return path.clone() }
+    let id = omp.core.text_or(args, "sessionId", "")
+    let dir = std.sync.Shared.with_mutex(log) { mut l => l.dir.clone() }
+    file_named(id, dir, false, place) ?? fail refused("Session ${std.json.Value.Str(id.clone()).encode()} not found")
+}
+
+/// Opens `file` in place of the session that is open. A file that does not exist yet becomes a new session.
+priv fn switch_file(file: str, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, place: omp.session.Place) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HostError } {
+    let cwd = std.sync.Shared.with_mutex(log) { mut l => l.cwd.clone() }
+    let path = std.path.normalize(std.path.join(cwd, file))
+    let next = if std.sys.Fs.exists(path) ?? false { omp.session.open(path, cwd, place.agent) catch { e => fail refused(e.message()) } } else {
+        let l = omp.session.create(cwd, std.path.parent(path) ?? cwd, place.agent)
+        l.file = path.clone()
+        l
+    }
+    std.sync.Shared.with_mutex(log) { mut l =>
+        l = move next
+        activated(mut l, place, false)
+    }
+}
+
+/// `open_session`: the newest session of a folder or the one with an id, else a new one there.
+priv fn open_talk(args: std.json.Value, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, place: omp.session.Place) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HostError } {
+    let (file, own_id, cwd, own_dir, silent) = std.sync.Shared.with_mutex(log) { mut l => (l.file.clone(), l.id(), l.cwd.clone(), l.dir.clone(), l.branch().is_empty() || omp.session.conversation(l.branch()).is_empty()) }
+    if file.is_empty() { fail refused("open_session requires session persistence (omit --no-session)") }
+    let wanted = omp.core.text_at(args, "sessionDir")
+    let dir = match wanted { .Some(d) => std.path.normalize(std.path.join(cwd, d)), .None => own_dir }
+    let (resume, is_open): (Option<str>, bool) = match omp.core.text_at(args, "sessionId") {
+        .None => {
+            if wanted is .None { fail refused("sessionDir or sessionId is required") }
+            match newest(dir) { .Some(f) => (.Some(f.clone()), f == file), .None => (.None, silent && (std.path.parent(file) ?? "") == dir) }
+        },
+        .Some(id) => {
+            if !omp.session.is_session_id(id) { fail refused(omp.session.BadId { id: id.clone() }.message()) }
+            match file_named(id, dir, wanted is .Some(_), place) { .Some(f) => (.Some(f.clone()), f == file), .None => (.None, own_id == id) }
+        },
+    }
+    if !is_open {
+        if resume is .Some(f) { switch_file(f, log, place)? } else {
+            let id = omp.core.text_or(args, "sessionId", "")
+            if !id.is_empty() { claim(id, dir, log, place)? }
+            begin_talk(id, dir, "", log, place)
+        }
+    }
+    let (now_id, now_file) = std.sync.Shared.with_mutex(log) { mut l => (l.id(), l.file.clone()) }
+    let o = omp.core.Obj.new()
+    o.flag("cancelled", false)
+    o.flag("resumed", resume is .Some(_))
+    o.text("sessionId", now_id)
+    o.text("sessionFile", now_file)
+    omp.core.Obj.done(move o)
+}
+
+/// The newest session of a folder that holds a conversation, or the copy it went on in.
+priv fn newest(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let best: Option<omp.session.Info> = .None
+    for i in omp.session.list_dir(dir) {
+        if i.is_empty() { continue }
+        if best is .Some(b) { if b.modified >= i.modified { continue } }
+        best = .Some(i.clone())
+    }
+    let .Some(found) = best else { return .None }
+    .Some(match omp.session.find_recent_continuation(found.path) { .Some(c) => c.session.path.clone(), .None => found.path.clone() })
+}
+
+// Branches.
+
+priv fn is_said(e: omp.core.Entry) -> bool { e.kind == "message" || e.kind == "custom_message" }
+
+/// The message in an entry: what was sent, or what an extension or a skill added.
+priv fn words_in(e: omp.core.Entry) -> std.json.Value { if e.kind == "message" { omp.session.message_of(e) } else { e.body.clone() } }
+
+/// A request as it was typed; empty for anything else.
+pub fn typed(e: omp.core.Entry) -> str {
+    if !omp.session.is_request(e) { return "" }
+    let m = words_in(e)
+    if omp.core.text_at(m, "customType") == .Some("skill-prompt") {
+        let about = omp.core.at(m, "details") ?? .Null
+        for key in ["__queueChipText", "prompt"] {
+            let text = omp.core.text_or(about, key, "").trim()
+            if !text.is_empty() { return text }
+        }
+        let name = omp.core.text_or(about, "name", "").trim()
+        let words = "${if name.is_empty() { "" } else { "/skill:$name " }}${omp.core.text_or(about, "args", "").trim()}".trim()
+        if !words.is_empty() { return words }
+    }
+    match omp.core.at(m, "content") {
+        .Some(.Str(s)) => s.clone(),
+        .Some(v) => {
+            let out = ""
+            for b in omp.core.items_at(one("x", v.clone()), "x") { out.push(omp.core.text_or(b, "text", "")) }
+            out
+        },
+        .None => "",
+    }
+}
+
+/// Notes that upstream hides beside the request they were written for.
+priv const COMPANIONS: [str; 5] = ["image-attachment-description", "video-attachment", "audio-attachment", "image-attachment", "session-agent-notice"]
+
+priv const KEYWORD_NOTICES: [str; 5] = ["ultrathink-notice", "chillax-notice", "orchestrate-notice", "workflow-notice", "jevify-notice"]
+
+/// Whether a hidden note was written for the request after it.
+priv fn belongs_to_next(e: omp.core.Entry) -> bool {
+    if omp.core.flag_at(e.body, "promptPrelude") == .Some(true) { return true }
+    if omp.core.flag_at(e.body, "display") != .Some(false) { return false }
+    let kind = omp.core.text_or(e.body, "customType", "")
+    if kind == "session-agent-notice" { return true }
+    omp.core.text_at(e.body, "attribution") == .Some("user") && (COMPANIONS.any({ k => k == kind }) || KEYWORD_NOTICES.any({ k => k == kind }))
+}
+
+/// Where the conversation goes on when a request is taken back: before it and the hidden notes written for it.
+pub fn before_request(l: omp.session.Log, e: omp.core.Entry) -> Option<str> {
+    let parent = e.parent.clone()
+    let at = e.parent.clone()
+    loop {
+        let .Some(id) = at else { return parent }
+        let .Some(row) = l.find(id) else { return parent }
+        at = row.parent.clone()
+        if ["message", "reset_boundary", "compaction", "branch_summary"].any({ k => k == row.kind }) { return parent }
+        if row.kind != "custom_message" || omp.core.flag_at(row.body, "excludeFromContext") == .Some(true) { continue }
+        let by_person = omp.core.text_at(row.body, "attribution") == .Some("user") && omp.session.is_request(row)
+        if by_person || omp.core.flag_at(row.body, "display") == .Some(true) || omp.core.flag_at(row.body, "promptPrelude") == .Some(false) { return parent }
+        if belongs_to_next(row) { parent = row.parent.clone() }
+    }
+}
+
+priv fn calls_in(e: omp.core.Entry) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in omp.core.items_at(omp.session.message_of(e), "content") { if omp.core.text_at(b, "type") == .Some("toolCall") { out.push(omp.core.text_or(b, "id", "")) } }
+    out
+}
+
+priv fn answers_call(e: omp.core.Entry) -> str {
+    let m = omp.session.message_of(e)
+    if e.kind == "message" && omp.core.text_at(m, "role") == .Some("toolResult") { omp.core.text_or(m, "toolCallId", "") } else { "" }
+}
+
+priv fn ends_batch(e: omp.core.Entry) -> bool { ["compaction", "branch_summary", "reset_boundary"].any({ k => k == e.kind }) }
+
+/// The entry to cut at so that no tool call in `id`'s answer loses a recorded result.
+pub fn whole_calls(l: omp.session.Log, id: str) -> str {
+    let way = l.path_to(.Some(id.clone()))
+    let open: Vec<str> = []
+    let answered: Vec<str> = []
+    let i = way.len()
+    while i > 0 {
+        i -= 1
+        if ends_batch(way[i]) { break }
+        if way[i].kind != "message" { continue }
+        let call = answers_call(way[i])
+        if call.is_empty() {
+            if omp.core.text_at(omp.session.message_of(way[i]), "role") == .Some("assistant") { for c in calls_in(way[i]) { if !answered.contains(c) { open.push(c.clone()) } } }
+            break
+        }
+        answered.push(call)
+    }
+    if open.is_empty() { return id.clone() }
+    let active = l.branch()
+    let on_way = way.len() <= active.len() && active[way.len() - 1].id == id
+    let children = if on_way { Map.new<str, Vec<str>>() } else { l.tree().children }
+    let last = id.clone()
+    let at = id.clone()
+    let n = way.len()
+    while !open.is_empty() {
+        let next: Option<omp.core.Entry> = .None
+        if on_way {
+            if n < active.len() { next = .Some(active[n].clone()) }
+            n += 1
+        } else {
+            let below = children.lookup(at) ?? []
+            if below.len() == 1 { next = l.find(below[0]) }
+            for c in below { if l.find(c) is .Some(e) { if open.contains(answers_call(e)) { next = .Some(e.clone()) } } }
+        }
+        let .Some(e) = next else { break }
+        if e.kind == "message" {
+            let call = answers_call(e)
+            let left = open.filter({ c => c != call })
+            if left.len() == open.len() { break }
+            open = left
+            last = e.id.clone()
+        } else if ends_batch(e) { break }
+        at = e.id.clone()
+    }
+    last
+}
+
+/// `branch`: a new session up to before a request, whose text goes back to the editor.
+priv fn branch_off(id: str, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, place: omp.session.Place) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HostError } {
+    let text: Option<str> = std.sync.Shared.with_mutex(log) { mut l =>
+        let .Some(e) = l.find(id) else { return .None }
+        if !is_said(e) || !omp.session.is_request(e) { return .None }
+        match before_request(l, e) {
+            .Some(leaf) => { let _ = l.split_at(leaf, "rewind") },
+            .None => {
+                let (title, source) = (l.title.clone(), l.title_source.clone())
+                l.start(place.agent, l.file.clone(), "rewind")
+                if !title.is_empty() { let _ = l.rename(title, source, "") }
+            },
+        }
+        activated(mut l, place, false)
+        .Some(typed(e))
+    }
+    let .Some(words) = text else { fail refused("Invalid entry ID for branching") }
+    let o = omp.core.Obj.new()
+    o.text("text", words)
+    o.flag("cancelled", false)
+    omp.core.Obj.done(move o)
+}
+
+priv fn fork_talk(id: Option<str>, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, place: omp.session.Place) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HostError } {
+    let done = std.sync.Shared.with_mutex(log) { mut l =>
+        let went = match id {
+            .Some(at) => match l.find(at) { .Some(e) => is_said(e) && l.split_at(whole_calls(l, at), "fork"), .None => false },
+            .None => {
+                let _ = l.fork()
+                true
+            },
+        }
+        if went { activated(mut l, place, false) }
+        went
+    }
+    if !done { fail refused("Invalid entry ID for forking: ${id ?? ""}") }
+}
+
+/// What a model said about the entries a person leaves.
+pub enum Left {
+    Told { summary: str, details: std.json.Value },
+    Failed { why: str },
+    Stopped,
+}
+
+/// `navigate_tree`. `summarize` is asked about the entries that are left, with the client's own instructions, when the
+/// client wants a summary; it runs without the log held.
+pub fn navigate(args: std.json.Value, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, summarize: |Vec<omp.core.Entry>, str| -> Left from { summarize }) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { HostError }
+{
+    let id = omp.core.text_or(args, "entryId", "")
+    let (found, old, to) = std.sync.Shared.with_mutex(log) { mut l =>
+        let e = l.find(id)
+        let to: Option<str> = match e { .Some(x) => if omp.session.is_request(x) { before_request(l, x) } else { .Some(whole_calls(l, id)) }, .None => .None }
+        (e, l.leaf.clone(), to)
+    }
+    let .Some(e) = found else { fail HostError { message: "Entry $id not found", code: "entry_not_found" } }
+    let asked = omp.session.is_request(e)
+    if !asked && to == old { return one("cancelled", .Bool(false)) }
+    if !answers_call(e).is_empty() && omp.core.text_at(omp.session.message_of(e), "toolName") == .Some("ask") {
+        fail HostError { message: "Re-answering an ask is not available over RPC; select another entry", code: "ask_reanswer_unsupported" }
+    }
+    let told: Option<(str, std.json.Value)> = .None
+    if omp.core.flag_at(args, "summarize") == .Some(true) {
+        let left = std.sync.Shared.with_mutex(log) { mut l => left_below(l.branch(), l.path_to(to)) }
+        if !left.is_empty() {
+            let answer = summarize(left, omp.core.text_or(args, "customInstructions", ""))
+            match answer {
+                .Told { summary, details } => told = .Some((summary.clone(), details.clone())),
+                .Failed { why } => fail refused(why),
+                .Stopped => {
+                    let o = omp.core.Obj.new()
+                    o.flag("cancelled", true)
+                    o.flag("aborted", true)
+                    return omp.core.Obj.done(move o)
+                },
+            }
+        }
+    }
+    let moved = std.sync.Shared.with_mutex(log) { mut l =>
+        if l.leaf != old { return false }
+        match told { .Some((summary, details)) => l.branch_summary(to, summary, details, false) is .Some(_), .None => l.go_to(to) }
+    }
+    if !moved { fail HostError { message: "Cannot navigate the session tree while session maintenance or user work is still running", code: "session_busy" } }
+    let o = omp.core.Obj.new()
+    o.flag("cancelled", false)
+    if asked { o.text("editorText", typed(e)) }
+    omp.core.Obj.done(move o)
+}
+
+/// The entries of `old` below the last one both ways share.
+priv fn left_below(old: Vec<omp.core.Entry>, way: Vec<omp.core.Entry>) -> Vec<omp.core.Entry> {
+    let shared: u64 = 0
+    while shared < old.len() && shared < way.len() && old[shared].id == way[shared].id { shared += 1 }
+    let out: Vec<omp.core.Entry> = []
+    for i in shared..old.len() { out.push(old[i].clone()) }
+    out
+}
+
+// What is there.
+
+priv fn entries_since(l: omp.session.Log, since: Option<str>) -> std.json.Value fails { HostError } {
+    let first = match since {
+        .Some(id) => match l.place(id) { .Some(i) => i + 1, .None => fail HostError { message: "Unknown entries cursor: $id", code: "unknown_since" } },
+        .None => 0,
+    }
+    let all: Vec<std.json.Value> = []
+    for i in first..l.entries.len() { all.push(l.entries[i].body.clone()) }
+    let o = omp.core.Obj.new()
+    o.list("entries", move all)
+    o.put("leafId", leaf_json(l))
+    omp.core.Obj.done(move o)
+}
+
+/// Children stand after their parent in the file, so the last entry is built first.
+priv fn tree_json(l: omp.session.Log) -> std.json.Value {
+    let t = l.tree()
+    let done: Map<str, std.json.Value> = Map.new()
+    let i = l.entries.len()
+    while i > 0 {
+        i -= 1
+        let id = l.entries[i].id.clone()
+        let o = omp.core.Obj.new()
+        o.put("entry", l.entries[i].body.clone())
+        o.list("children", take_all(mut done, t.children.lookup(id) ?? []))
+        if t.labels.lookup(id) is .Some(label) { o.text("label", label) }
+        done.insert(id, omp.core.Obj.done(move o))
+    }
+    let o = omp.core.Obj.new()
+    o.list("tree", take_all(mut done, t.roots))
+    o.put("leafId", leaf_json(l))
+    omp.core.Obj.done(move o)
+}
+
+priv fn take_all(mut from: Map<str, std.json.Value>, ids: Vec<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for id in ids { if from.remove(id) is .Some(v) { out.push(v) } }
+    out
+}
+
+priv fn asked_so_far(l: omp.session.Log) -> std.json.Value {
+    let all: Vec<std.json.Value> = []
+    for e in l.entries {
+        let text = typed(e)
+        if text.is_empty() { continue }
+        let o = omp.core.Obj.new()
+        o.text("entryId", e.id)
+        o.text("text", text)
+        all.push(omp.core.Obj.done(move o))
+    }
+    one("messages", omp.core.list(move all))
+}
+
+priv fn last_reply_text(messages: Vec<std.json.Value>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let m = messages[i].clone()
+        let parts = omp.core.items_at(m, "content")
+        if omp.core.text_at(m, "role") != .Some("assistant") || (omp.core.text_at(m, "stopReason") == .Some("aborted") && parts.is_empty()) { continue }
+        let text = ""
+        for b in parts { if omp.core.text_at(b, "type") == .Some("text") { text.push(omp.core.text_or(b, "text", "")) } }
+        if !text.trim().is_empty() { o.text("text", text.trim()) }
+        break
+    }
+    omp.core.Obj.done(move o)
+}
+
+/// `get_session_stats`; `tokens` of `window` is how full the context is, a window of 0 when the model's is not known.
+pub fn talk_stats(l: omp.session.Log, tokens: u64, window: u64) -> std.json.Value {
+    let t = l.totals()
+    let o = omp.core.Obj.new()
+    if !l.file.is_empty() { o.text("sessionFile", l.file) }
+    o.text("sessionId", l.id())
+    o.uint("userMessages", t.user)
+    o.uint("assistantMessages", t.assistant)
+    o.uint("toolCalls", t.tool_calls)
+    o.uint("toolResults", t.tool_results)
+    o.uint("totalMessages", t.messages)
+    let used = omp.core.Obj.new()
+    for (key, n) in [("input", t.used.input), ("output", t.used.output), ("reasoning", t.used.reasoning), ("cacheRead", t.used.cache_read), ("cacheWrite", t.used.cache_write), ("total", t.used.total)] {
+        used.put(key, omp.session.js_number(n))
+    }
+    o.put("tokens", omp.core.Obj.done(move used))
+    o.put("cost", omp.session.js_number(t.used.cost))
+    o.put("premiumRequests", omp.session.js_number(t.used.premium_requests))
+    if t.missing_tokens > 0 { o.uint("tokensMissingCalls", t.missing_tokens) }
+    if t.credits is .Some(c) {
+        let paid = omp.core.Obj.new()
+        for (key, n) in [("cost", c.cost), ("committedCost", c.committed), ("acuCost", c.acu)] { paid.put(key, omp.session.js_number(n)) }
+        o.put("credits", omp.core.Obj.done(move paid))
+    }
+    if !t.routed.is_empty() { o.put("routedModels", counts_json(t.routed)) }
+    if !t.refused_edits.is_empty() { o.put("editRejections", counts_json(t.refused_edits)) }
+    if window > 0 {
+        let full = omp.core.Obj.new()
+        full.uint("tokens", tokens)
+        full.uint("contextWindow", window)
+        full.put("percent", omp.session.js_number(tokens.to_f64() / window.to_f64() * 100.0))
+        o.put("contextUsage", omp.core.Obj.done(move full))
+    }
+    omp.core.Obj.done(move o)
+}
+
+priv fn counts_json(all: Map<str, u64>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    for (k, n) in all.entries() { o.uint(k, n) }
+    omp.core.Obj.done(move o)
+}

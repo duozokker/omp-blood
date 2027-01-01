@@ -1,0 +1,348 @@
+/// Finds the shared sessions on this machine: `omp collab list` and `omp collab link`.
+///
+/// Every host listens on a socket of its own, and a small file in `<config root>/run/collab-hosts` says where. The file
+/// has no link and no key; whoever reads it can ask the host for them. Files of hosts that died are removed by the next
+/// who lists.
+namespace omp.collab
+
+pub const REGISTRY_VERSION: u64 = 1
+
+/// The folder is the same for every profile, so that all see each other's hosts.
+pub fn registry_dir() -> str needs { std.sys.Env } { std.path.join(std.path.join(omp.core.base_root(), "run"), "collab-hosts") }
+
+/// What a host tells about itself. Never a link.
+pub struct Listing {
+    pub instance: str
+    /// Grows with every room that this program opens.
+    pub generation: u64
+    pub pid: u64
+    pub session: str
+    pub title: Option<str> = .None
+    pub cwd: str
+    /// Provider and id.
+    pub model: Option<(str, str)> = .None
+    pub started_ms: i64
+    /// The host included.
+    pub participants: u64
+    pub is_connected: bool
+    pub needs_input: bool = false
+    /// `approval`, `ask` or `dialog`; the outer none when the host does not say.
+    pub input_kind: Option<Option<str>> = .Some(.None)
+    /// None when the host does not say.
+    pub is_busy: Option<bool> = .None
+    pub access: Access
+}
+
+pub fn Access.name(a: Access) -> str { match a { .View => "view", .Control => "control" } }
+
+priv fn Access.read(name: str) -> Option<Access> { match name { "view" => .Some(.View), "control" => .Some(.Control), _ => .None } }
+
+/// A title without end must not hide its host.
+priv fn short(text: str) -> str { if text.len() <= 1024 { text.clone() } else { first_units(text, 1024).0 } }
+
+priv fn text_or_null(v: Option<str>) -> std.json.Value { match v { .Some(s) => .Str(s.clone()), .None => .Null } }
+
+/// As it is listed with `--json`. `is_wire` is the form a host sends, where unknown fields are missing.
+pub fn Listing.to_json(l: Listing) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("instanceId", l.instance)
+    o.uint("generation", l.generation)
+    o.uint("pid", l.pid)
+    o.text("sessionId", short(l.session))
+    o.put("sessionName", match l.title { .Some(t) => .Str(short(t)), .None => .Null })
+    o.text("cwd", short(l.cwd))
+    match l.model {
+        .Some((provider, id)) => {
+            let m = omp.core.Obj.new()
+            m.text("provider", short(provider))
+            m.text("id", short(id))
+            o.put("model", omp.core.Obj.done(move m))
+        },
+        .None => o.null("model"),
+    }
+    o.int("startedAt", l.started_ms)
+    o.uint("participants", l.participants)
+    o.flag("relayConnected", l.is_connected)
+    o.flag("inputRequired", l.needs_input)
+    if l.input_kind is .Some(kind) { o.put("inputKind", text_or_null(kind)) }
+    match l.is_busy { .Some(b) => o.flag("busy", b), .None => o.null("busy") }
+    o.text("access", l.access.name())
+    omp.core.Obj.done(move o)
+}
+
+/// A host's answer, or nothing when it is not one. Older and newer programs leave fields out or know more kinds.
+pub fn Listing.from_json(v: std.json.Value) -> Option<Listing> {
+    let busy = omp.core.at(v, "busy") ?? .Null
+    let model = omp.core.at(v, "model") ?? return .None
+    let title = omp.core.at(v, "sessionName") ?? return .None
+    let l = Listing {
+        instance: omp.core.text_at(v, "instanceId")?, generation: omp.core.uint_at(v, "generation")?, pid: omp.core.uint_at(v, "pid")?
+        session: omp.core.text_at(v, "sessionId")?, title: title.as_str(), cwd: omp.core.text_at(v, "cwd")?
+        started_ms: (omp.core.at(v, "startedAt")?).as_i64()?, participants: omp.core.uint_at(v, "participants")?
+        is_connected: omp.core.flag_at(v, "relayConnected")?, needs_input: omp.core.flag_at(v, "inputRequired")?
+        is_busy: busy.as_bool(), access: Access.read(omp.core.text_or(v, "access", ""))?
+    }
+    if !is_instance(l.instance) || l.generation == 0 || !(busy.is_null() || busy.is_bool()) || !(title.is_null() || title.is_str()) { return .None }
+    if !model.is_null() { l.model = .Some((omp.core.text_at(model, "provider")?, omp.core.text_at(model, "id")?)) }
+    l.input_kind = match omp.core.at(v, "inputKind") {
+        .Some(.Null) => .Some(.None),
+        .Some(.Str(k)) => if ["approval", "ask", "dialog"].any({ x => x == k }) { .Some(.Some(k.clone())) } else { .None },
+        .Some(_) => return .None,
+        .None => .None,
+    }
+    .Some(l)
+}
+
+priv fn is_instance(id: str) -> bool {
+    if id.len() < 8 || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x7A) || b == 0x2D) { return false }
+    }
+    true
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(n) catch { _ => fail std.sys.io(.Invalid, "random numbers") }
+    std.enc.hex_str(bytes.view_of())
+}
+
+/// A name for this program among the hosts; it stays the same over all its rooms.
+pub fn new_instance() -> str needs { std.sys.Random } fails { std.sys.IoError } { random_hex(8)? }
+
+// The host's side.
+
+/// A host that can be found. End it with `Published.withdraw`.
+pub struct Published {
+    pub endpoint: str
+    priv file: str
+    priv token: str
+    priv listener: std.os.Fd
+}
+
+/// Lets others find the host `instance`. `serve` answers them.
+pub fn publish(dir: str, instance: str) -> Published from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError }
+{
+    if !is_instance(instance) { fail std.sys.io(.Invalid, instance) }
+    private_dir(dir)?
+    // A name of its own for every room, so that who removes a dead one never hits its successor.
+    let name = random_hex(8)?
+    let token = random_hex(32)?
+    let path = endpoint(dir, name)
+    let listener = listen_local(path)?
+    let o = omp.core.Obj.new()
+    o.uint("version", REGISTRY_VERSION)
+    o.text("instanceId", instance)
+    o.uint("pid", std.sys.Process.pid().to_u64())
+    o.text("endpoint", path)
+    o.int("createdAt", std.sys.Clock.wall().ns / 1_000_000)
+    o.text("token", token)
+    let file = std.path.join(dir, "$name.json")
+    write_private(file, omp.core.Obj.encode(move o)) catch { e => {
+        std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Fs.remove(path)
+        fail e
+    } }
+    Published { endpoint: path, file, token, listener: move listener }
+}
+
+/// Writes a file that only its owner may read. Nobody sees it half written.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    f.write_all(std.bytes.of_str(text).view_of()) catch { e => {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    } }
+    std.sys.AtomicFile.commit(move f)?
+}
+
+pub fn Published.withdraw(move p: Published) needs { std.sys.Fs, std.sys.Net } {
+    let Published { endpoint: path, file, listener, .. } = move p
+    let _ = try std.sys.Fs.remove(file)
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Answers whoever asks, until `is_over`. `listing` gives none while the host cannot speak for its session; `link` gives
+/// the browser link for an access.
+pub fn Published.serve(p: Published, listing: || -> Option<Listing> from { listing }, link: Access -> str from { link }, is_over: || -> bool from { is_over })
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock }
+{
+    loop {
+        let over = is_over()
+        if over { return }
+        match move accept_local(p.listener) {
+            .Some(peer) => {
+                let until = std.sys.Clock.now() + 1_000_000_000
+                let asked = peer.line(4_096, until) ?? .None
+                if asked is .Some(text) { let _ = try peer.send(p.reply(text, listing, link), until) }
+                LocalPeer.close(move peer)
+            },
+            .None => std.sys.Clock.sleep(std.time.millis(20)),
+        }
+    }
+}
+
+priv fn refusal(error: str) -> str { "{\"ok\":false,\"v\":$REGISTRY_VERSION,\"error\":\"$error\"}" }
+
+priv fn same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() { diff = diff | (a.byte(i) ^ b.byte(i)) }
+    diff == 0
+}
+
+priv fn Published.reply(p: Published, text: str, listing: || -> Option<Listing> from { listing }, link: Access -> str from { link }) -> str {
+    let v = std.json.Value.parse(text.trim()) ?? .Null
+    if !v.is_object() { return refusal("malformed_request") }
+    if omp.core.uint_at(v, "v") != .Some(REGISTRY_VERSION) { return refusal("unsupported_protocol") }
+    if !same(p.token, omp.core.text_or(v, "token", "")) { return refusal("authentication_failed") }
+    let now = listing()
+    let .Some(l) = now else { return refusal("snapshot_unavailable") }
+    let op = omp.core.text_or(v, "op", "")
+    if op == "snapshot" { return "{\"ok\":true,\"v\":$REGISTRY_VERSION,\"snapshot\":${l.to_json().encode()}}" }
+    if op != "link" { return refusal("invalid_operation") }
+    let .Some(access) = Access.read(omp.core.text_or(v, "access", "")) else { return refusal("invalid_access") }
+    // A link belongs to the room that was listed, not to the one after it.
+    if omp.core.uint_at(v, "generation") != .Some(l.generation) { return refusal("stale_generation") }
+    if access == .Control && l.access != .Control { return refusal("access_unavailable") }
+    let url = link(access)
+    if url.is_empty() { return refusal("access_unavailable") }
+    let o = omp.core.Obj.new()
+    o.flag("ok", true)
+    o.uint("v", REGISTRY_VERSION)
+    o.text("url", url)
+    omp.core.Obj.encode(move o)
+}
+
+// The side of those who look.
+
+/// The file of a host.
+priv struct Card { version: u64, instance: str, pid: u64, endpoint: str, token: str }
+
+priv fn read_card(text: str) -> Option<Card> {
+    let v = (try std.json.Value.parse(text)).ok()?
+    let card = Card {
+        version: omp.core.uint_at(v, "version")?, instance: omp.core.text_at(v, "instanceId")?, pid: omp.core.uint_at(v, "pid")?
+        endpoint: omp.core.text_at(v, "endpoint")?, token: omp.core.text_at(v, "token")?
+    }
+    if omp.core.at(v, "createdAt") is .None || !is_instance(card.instance) || card.pid == 0 || card.endpoint.is_empty() || card.token.is_empty() { return .None }
+    .Some(card)
+}
+
+priv enum Reply { Good { value: std.json.Value }, Dead, Silent { error: str } }
+
+priv fn ask_host(card: Card, fields: Vec<(str, std.json.Value)>, wait_ms: u64) -> Reply needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    match move (try call_local(card.endpoint)) {
+        .Err(.Dead) => .Dead,
+        .Err(.Trouble { message }) => .Silent { error: message },
+        .Ok(peer) => {
+            let o = omp.core.Obj.new()
+            o.uint("v", REGISTRY_VERSION)
+            o.text("token", card.token)
+            for (k, v) in fields { o.put(k, v.clone()) }
+            let sent = try peer.send(omp.core.Obj.encode(move o), until)
+            let got: Option<str> = if sent is .Ok(_) { peer.line(65_536, until) ?? .None } else { .None }
+            LocalPeer.close(move peer)
+            let v = std.json.Value.parse(got ?? "") ?? .Null
+            if omp.core.flag_at(v, "ok") == .Some(true) { .Good { value: v } } else { .Silent { error: omp.core.text_or(v, "error", "") } }
+        },
+    }
+}
+
+/// Removes the file of a dead host, and its socket when it is one of ours.
+priv fn prune(dir: str, file: str, card: Option<Card>) needs { std.sys.Fs } {
+    let path = std.path.join(dir, file)
+    let _ = try std.sys.Fs.remove(path)
+    let .Some(c) = card else { return }
+    if c.endpoint.starts_with("$dir/") || c.endpoint == endpoint(dir, file[0..file.len() - 5]) {
+        let _ = try std.sys.Fs.remove(c.endpoint)
+        let _ = try std.sys.Fs.remove("${c.endpoint}.bind.lock")
+    }
+}
+
+priv fn look(dir: str, file: str, wait_ms: u64) -> Option<(Card, Listing)> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, file)) ?? return .None
+    let .Some(card) = read_card(text) else {
+        prune(dir, file, .None)
+        return .None
+    }
+    if card.version != REGISTRY_VERSION {
+        // Another version of the program knows better, as long as the host lives.
+        if !(std.sys.Fs.exists("/proc/${card.pid}") ?? true) { prune(dir, file, .Some(card)) }
+        return .None
+    }
+    match ask_host(card, [("op", .Str("snapshot"))], wait_ms) {
+        .Good { value } => match Listing.from_json(omp.core.at(value, "snapshot") ?? .Null) { .Some(l) => .Some((card.clone(), l.clone())), .None => .None },
+        .Dead => {
+            prune(dir, file, .Some(card))
+            .None
+        },
+        .Silent { .. } => .None,
+    }
+}
+
+priv fn live_hosts(dir: str, wait_ms: u64) -> Vec<(Card, Listing)>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { std.sys.IoError }
+{
+    // Listing removes files, so it must not be led somewhere else by a link.
+    real_dir(dir) catch { e => {
+        if e.kind is .NotFound { return [] }
+        fail e
+    } }
+    let files: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { if e.name.ends_with(".json") { files.push(e.name.clone()) } }
+    let out: Vec<(Card, Listing)> = []
+    for f in files { if look(dir, f, wait_ms) is .Some(x) { out.push(x.clone()) } }
+    out.sort_by_key({ x => (x.1.started_ms, x.1.pid, x.1.instance.clone()) })
+    out
+}
+
+/// How long a host has to answer.
+pub const ANSWER_MS: u64 = 1_500
+
+/// The hosts that answer, oldest first.
+pub fn list_hosts(dir: str, wait_ms: u64) -> Vec<Listing>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { std.sys.IoError }
+{
+    live_hosts(dir, wait_ms)?.map({ x => x.1.clone() })
+}
+
+/// Why there is no link. `code` is `not_found`, `ambiguous`, `stale_generation`, `access_unavailable` or `unreachable`.
+@derive(Show)
+pub struct FindError { pub code: str, pub message: str }
+
+priv fn no_link(code: str, message: str) -> FindError { FindError { code: code.clone(), message: message.clone() } }
+
+/// The browser link of the host with this instance id, or else this process id, and the host as it was listed.
+pub fn find_link(dir: str, wanted: str, access: Access, wait_ms: u64) -> (Listing, str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { FindError }
+{
+    let who = wanted.trim()
+    let all = live_hosts(dir, wait_ms) catch { e => fail no_link("unreachable", "$e") }
+    let hits = all.filter({ x => x.1.instance == who })
+    if hits.is_empty() && !who.starts_with("0") { 
+        let pid = std.text.parse_u64(who) ?? 0
+        if pid > 0 { hits = all.filter({ x => x.1.pid == pid }) }
+    }
+    if hits.is_empty() { fail no_link("not_found", "no active Collab host matches $who") }
+    if hits.len() > 1 { fail no_link("ambiguous", "$who matches more than one Collab host; use an instance id: ${std.text.join(hits.map({ x => x.1.instance.clone() }), ", ")}") }
+    let (card, l) = hits[0].clone()
+    let stale = no_link("stale_generation", "host ${l.instance} started a new room since it was listed; list again and retry")
+    match ask_host(card, [("op", .Str("link")), ("access", .Str(access.name())), ("generation", std.json.Value.from_u64(l.generation))], wait_ms) {
+        .Good { value } => {
+            let url = omp.core.text_or(value, "url", "")
+            if url.is_empty() { fail no_link("unreachable", "host ${l.instance} returned an invalid link response") }
+            return (l, url)
+        },
+        .Silent { error } => {
+            if error == "stale_generation" { fail stale }
+            if error == "access_unavailable" { fail no_link("access_unavailable", "host ${l.instance} does not publish ${access.name()} access") }
+        },
+        // Every room has a socket of its own, so a host with a new room is gone from the old one.
+        .Dead => if (live_hosts(dir, wait_ms) ?? []).any({ x => x.1.instance == l.instance && x.1.generation > l.generation }) { fail stale },
+    }
+    fail no_link("unreachable", "host ${l.instance} did not answer the link request")
+}

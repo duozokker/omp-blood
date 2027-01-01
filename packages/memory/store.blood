@@ -1,0 +1,291 @@
+/// A Mnemopi bank: one SQLite file that upstream's program opens as well. Every function opens it, does one thing and closes it.
+namespace omp.memory
+
+/// Why a bank could not be read or written, for the model and the person.
+pub fn why(e: bsqlite.Error) -> str {
+    match e { .Busy => "another program has the memory database open", .Io => "the memory database could not be read or written", _ => "the memory database failed (${e})" }
+}
+
+/// A bank by name and the file that holds it. The name is also the session and the channel its rows carry.
+pub struct Bank { pub name: str, pub path: str }
+
+/// Something to keep. `embed` is the text search reads instead of `content`.
+pub struct Memory {
+    pub content: str
+    pub embed: Option<str> = .None
+    pub source: str = "conversation"
+    pub importance: f64 = 0.5
+    /// An object, or `null`.
+    pub metadata: std.json.Value = .Null
+    /// `session`, `bank` or `global`.
+    pub scope: str = "session"
+    /// `stated`, `inferred`, `tool`, `imported`, `true`, `false` or `unknown`.
+    pub veracity: str = "unknown"
+    pub kind: str = "unknown"
+}
+
+/// A stored row by id. `store` is `working`, `episodic` or `fact`; facts can only be read.
+pub struct Stored {
+    pub id: str
+    pub bank: str
+    pub store: str
+    pub content: str
+    pub source: str = ""
+    pub time: str = ""
+    pub created: str = ""
+    pub session: str = ""
+    pub importance: Option<f64> = .None
+    pub veracity: str = ""
+    /// JSON text, as stored.
+    pub metadata: Option<str> = .None
+    /// Replaced by another memory or past its end: recall skips it.
+    pub retired: bool = false
+}
+
+/// How many unconsolidated rows a bank keeps, and for how long.
+priv const WORKING_LIMIT: u64 = 1000
+priv const WORKING_MS: i64 = 86_400_000
+
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+/// `?,?,?`
+priv fn marks(n: u64) -> str { std.text.join(std.Vec.filled(n, "?"), ",") }
+
+/// Opens the bank, creating it or adding what an older version lacks.
+priv fn open_bank(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = match (try omp.session.open_db(path, "graph_meta", BANK_SCHEMA)) {
+        .Ok(d) => d,
+        .Err(e) => {
+            if !(e is .Unsupported) { fail e }
+            if (try std.sys.Fs.stat(own_copy(path))) is .Err(_) { convert_bank(path)? }
+            omp.session.open_db(own_copy(path), "graph_meta", BANK_SCHEMA)?
+        },
+    }
+    match (try add_columns(mut db)) {
+        .Ok(_) => db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+/// Columns that joined the two memory tables after their first version.
+priv const LATER_COLUMNS: [(str, str); 18] = [
+    ("veracity", "TEXT DEFAULT 'unknown'"), ("memory_type", "TEXT DEFAULT 'unknown'"), ("recall_count", "INTEGER DEFAULT 0")
+    ("last_recalled", "TIMESTAMP DEFAULT NULL"), ("valid_until", "TIMESTAMP DEFAULT NULL"), ("superseded_by", "TEXT DEFAULT NULL")
+    ("scope", "TEXT DEFAULT 'global'"), ("author_id", "TEXT DEFAULT NULL"), ("author_type", "TEXT DEFAULT NULL"), ("channel_id", "TEXT DEFAULT NULL")
+    ("trust_tier", "TEXT DEFAULT 'STATED'"), ("validator", "TEXT DEFAULT NULL"), ("validated_at", "TIMESTAMP DEFAULT NULL")
+    ("validation_count", "INTEGER DEFAULT 0"), ("event_date", "TEXT DEFAULT NULL"), ("event_date_precision", "TEXT DEFAULT 'unknown'")
+    ("temporal_tags", "TEXT DEFAULT '[]'"), ("corrected_by", "INTEGER DEFAULT NULL")
+]
+
+priv fn add_columns(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if omp.session.has_column(mut db, "working_memory", "corrected_by")? && omp.session.has_column(mut db, "working_memory", "embed_text")? { return }
+    for (name, kind) in LATER_COLUMNS {
+        for table in ["working_memory", "episodic_memory"] {
+            if !omp.session.has_column(mut db, table, name)? { let _ = db.exec("ALTER TABLE $table ADD COLUMN $name $kind")? }
+        }
+    }
+    if !omp.session.has_column(mut db, "working_memory", "embed_text")? { let _ = db.exec("ALTER TABLE working_memory ADD COLUMN embed_text TEXT DEFAULT NULL")? }
+    if !omp.session.has_column(mut db, "working_memory", "consolidated_at")? { let _ = db.exec("ALTER TABLE working_memory ADD COLUMN consolidated_at TEXT")? }
+}
+
+/// Runs `job` on the open bank and closes it whatever happens.
+priv fn with_bank<T>(bank: Bank, job: |mut bsqlite.Database| -> T from { job } fails E) -> T
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    let db = open_bank(bank.path)?
+    defer bsqlite.Database.close(move db)
+    job(mut db)?
+}
+
+priv fn rows(mut db: bsqlite.Database, sql: str, args: Vec<bsqlite.OwnedVal>) -> Vec<bsqlite.OutRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query_params(sql, args.view_of())?.rows
+}
+
+/// Whether a file is there at all; reading must not create an empty bank.
+priv fn exists(bank: Bank) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(bank.path)) is .Ok(_) }
+
+priv fn new_memory_id(content: str, time: str) -> str needs { std.sys.Random } {
+    let nonce = match (try std.Uuid.v4()) { .Ok(id) => id.text(), .Err(_) => "" }
+    let zero = std.text.from_scalar(0)
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$content$zero$time$zero$nonce")))[0..16].clone()
+}
+
+priv fn known_veracity(v: str) -> str {
+    let low = std.text.lower(v.trim())
+    if in_words(" true false stated inferred tool imported unknown ", low) { low } else { "unknown" }
+}
+
+priv fn trust_of(source: str) -> str {
+    match std.text.lower(source) { "tool" | "api" | "system" => "EXTERNAL_WRITE", "import" | "imported" | "backup" => "IMPORTED", _ => "STATED" }
+}
+
+/// Stores `m`, credentials taken out, and answers its id. The same text again refreshes the row it already has.
+pub fn remember(bank: Bank, m: Memory) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let now = omp.session.now_iso()
+    let id = new_memory_id(m.content, now)
+    with_bank(bank, { mut db => omp.session.in_write(mut db, { mut d => remember_in(mut d, bank.name, m, id, now)? })? })?
+}
+
+priv fn remember_in(mut db: bsqlite.Database, bank: str, m: Memory, new_id: str, now: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let content = redact(m.content)
+    let source = redact(m.source)
+    let embed: bsqlite.OwnedVal = match m.embed { .Some(e) => if redact(e) == content { .Null } else { text(redact(e)) }, .None => .Null }
+    let veracity = known_veracity(m.veracity)
+    let trust = trust_of(source)
+    let same = rows(mut db, "SELECT id FROM working_memory WHERE content = ? AND session_id = ? LIMIT 1", [text(content), text(bank)])?
+    if !same.is_empty() {
+        let id = omp.session.text_col(same[0], 0)
+        let args: Vec<bsqlite.OwnedVal> = [.Real(m.importance), text(now), text(source), text(m.scope), text(bank), text(m.kind), text(veracity), text(veracity), text(trust), embed, text(id), text(bank)]
+        let _ = db.exec_params("UPDATE working_memory SET importance = MAX(importance, ?), timestamp = ?, source = ?, scope = ?, author_id = 'coding-agent', author_type = 'agent', channel_id = ?, memory_type = ?, veracity = CASE WHEN ? != 'unknown' THEN ? ELSE veracity END, trust_tier = ?, embed_text = COALESCE(?, embed_text), consolidated_at = NULL WHERE id = ? AND session_id = ?", args.view_of())?
+        return id
+    }
+    let meta: bsqlite.OwnedVal = match m.metadata { .Null => .Null, _ => text(redact_json(m.metadata).encode()) }
+    let args: Vec<bsqlite.OwnedVal> = [text(new_id), text(content), embed, text(source), text(now), text(bank), .Real(m.importance), meta, text(m.scope), text(bank), text(veracity), text(m.kind), text(trust)]
+    let _ = db.exec_params("INSERT INTO working_memory (id, content, embed_text, source, timestamp, session_id, importance, metadata_json, scope, author_id, author_type, channel_id, veracity, memory_type, trust_tier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'coding-agent', 'agent', ?, ?, ?, ?)", args.view_of())?
+    annotate(mut db, new_id, "occurred_on", now[0..10])?
+    if !in_words(" conversation user assistant ", source) && !source.is_empty() { annotate(mut db, new_id, "has_source", source)? }
+    trim_working(mut db, bank, now)?
+    new_id.clone()
+}
+
+priv fn annotate(mut db: bsqlite.Database, id: str, kind: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [text(id), text(kind), text(value)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO annotations (memory_id, kind, value, source, confidence) VALUES (?, ?, ?, '', 1.0)", args.view_of())?
+}
+
+/// Drops unconsolidated rows that are a day old or beyond the newest thousand. Imported rows stay.
+priv fn trim_working(mut db: bsqlite.Database, bank: str, now: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cutoff = omp.session.iso(std.time.Timestamp { ns: (omp.session.millis_of(now) - WORKING_MS) * 1000000 })
+    // By rowid: a repaired file may hold rows without an id.
+    let gone = rows(mut db, "SELECT CAST(rowid AS TEXT), id, CASE WHEN id IS NULL THEN COALESCE(embed_text, content) END FROM working_memory WHERE session_id = ? AND consolidated_at IS NULL AND trust_tier IS NOT 'IMPORTED' AND (timestamp < ? OR rowid NOT IN (SELECT rowid FROM working_memory WHERE session_id = ? AND consolidated_at IS NULL AND trust_tier IS NOT 'IMPORTED' ORDER BY timestamp DESC LIMIT $WORKING_LIMIT))", [text(bank), text(cutoff), text(bank)])?
+    let ids: Vec<str> = []
+    for r in gone {
+        let args: Vec<bsqlite.OwnedVal> = [text(omp.session.text_col(r, 0))]
+        let _ = db.exec_params("DELETE FROM working_memory WHERE rowid = CAST(? AS INTEGER)", args.view_of())?
+        if omp.session.some_text(r, 1) is .Some(id) { ids.push(id) } else if omp.session.some_text(r, 2) is .Some(t) {
+            let args: Vec<bsqlite.OwnedVal> = [text(t)]
+            let _ = db.exec_params("DELETE FROM fts_working WHERE rowid = (SELECT rowid FROM fts_working WHERE id IS NULL AND content = ? LIMIT 1)", args.view_of())?
+        }
+    }
+    for id in ids { purge(mut db, id)? }
+}
+
+/// Removes everything derived from a memory: facts, notes, embeddings, gists and graph edges.
+priv fn purge(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let nodes: Vec<str> = [id.clone(), "gist_$id"]
+    for r in rows(mut db, "SELECT fact_id FROM facts WHERE source_msg_id = ?", [text(id)])? { nodes.push(omp.session.text_col(r, 0)) }
+    let args: Vec<bsqlite.OwnedVal> = [text(id)]
+    let _ = db.exec_params("DELETE FROM facts WHERE source_msg_id = ?", args.view_of())?
+    for table in ["annotations", "memory_embeddings", "gists"] { let _ = db.exec_params("DELETE FROM $table WHERE memory_id = ?", args.view_of())? }
+    for table in ["memoria_facts", "memoria_instructions", "memoria_kg", "memoria_preferences", "memoria_timelines"] {
+        let _ = db.exec_params("DELETE FROM $table WHERE source_memory_id = ?", args.view_of())?
+    }
+    for n in nodes {
+        let args: Vec<bsqlite.OwnedVal> = [text(n), text(n)]
+        let _ = db.exec_params("DELETE FROM graph_edges WHERE source = ? OR target = ?", args.view_of())?
+    }
+}
+
+/// The row with this id in this bank.
+pub fn stored(bank: Bank, id: str) -> Option<Stored> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !exists(bank) { return .None }
+    let now = omp.session.now_iso()
+    with_bank(bank, { mut db => stored_in(mut db, bank.name, id, now)? })?
+}
+
+priv const STORED_COLUMNS: str = "id, content, source, timestamp, session_id, importance, metadata_json, veracity, created_at, valid_until, superseded_by"
+
+priv fn stored_in(mut db: bsqlite.Database, bank: str, id: str, now: str) -> Option<Stored> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = rows(mut db, "SELECT $STORED_COLUMNS FROM working_memory WHERE id = ?", [text(id)])?
+    if !found.is_empty() { return .Some(stored_row(found[0], bank, "working", now)) }
+    found = rows(mut db, "SELECT $STORED_COLUMNS FROM episodic_memory WHERE id = ? AND (session_id = ? OR scope = 'global')", [text(id), text(bank)])?
+    if !found.is_empty() { return .Some(stored_row(found[0], bank, "episodic", now)) }
+    let shared = if omp.session.has_column(mut db, "facts", "scope")? { " OR scope = 'global'" } else { "" }
+    found = rows(mut db, "SELECT fact_id, subject, predicate, object, timestamp, session_id, confidence, source_msg_id, created_at FROM facts WHERE fact_id = ? AND (session_id = ?$shared)", [text(id), text(bank)])?
+    if found.is_empty() { return .None }
+    let r = found[0]
+    let (subject, predicate, object) = (omp.session.text_col(r, 1), omp.session.text_col(r, 2), omp.session.text_col(r, 3))
+    let meta = omp.core.Obj.new()
+    meta.text("subject", subject)
+    meta.text("predicate", predicate)
+    meta.text("object", object)
+    let origin = omp.session.some_text(r, 7)
+    match origin { .Some(o) => meta.text("source_msg_id", o), .None => meta.null("source_msg_id") }
+    let parts: Vec<str> = [subject, predicate, object]
+    let s = Stored {
+        id: id.clone(), bank: bank.clone(), store: "fact", content: std.text.join(parts.filter({ p => !p.is_empty() }), " "), source: "facts"
+        time: omp.session.text_col(r, 4), session: omp.session.text_col(r, 5), importance: .Some(omp.session.real_col(r, 6))
+        created: omp.session.text_col(r, 8), metadata: .Some(omp.core.Obj.encode(move meta))
+    }
+    // A fact goes with the memory it was taken from.
+    if origin is .Some(o) {
+        let from = rows(mut db, "SELECT $STORED_COLUMNS FROM working_memory WHERE id = ?", [text(o)])?
+        if !from.is_empty() { s.retired = stored_row(from[0], bank, "working", now).retired }
+    }
+    .Some(s)
+}
+
+priv fn stored_row(r: bsqlite.OutRow, bank: str, store: str, now: str) -> Stored {
+    let end = omp.session.text_col(r, 9)
+    let ended = match time_of(end) { .Some(t) => t <= omp.session.millis_of(now), .None => false }
+    Stored {
+        id: omp.session.text_col(r, 0), bank: bank.clone(), store: store.clone(), content: omp.session.text_col(r, 1), source: omp.session.text_col(r, 2)
+        time: omp.session.text_col(r, 3), session: omp.session.text_col(r, 4), importance: .Some(omp.session.real_col(r, 5))
+        metadata: omp.session.some_text(r, 6), veracity: omp.session.text_col(r, 7), created: omp.session.text_col(r, 8)
+        retired: ended || !omp.session.text_col(r, 10).is_empty()
+    }
+}
+
+/// Replaces the text, the importance or both of a working memory. Its embedding, which no longer fits, goes.
+pub fn update(bank: Bank, id: str, content: Option<str>, importance: Option<f64>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let sets: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    if content is .Some(c) {
+        sets.push("content = ?, embed_text = NULL")
+        args.push(text(redact(c)))
+    }
+    if importance is .Some(i) {
+        sets.push("importance = ?")
+        args.push(.Real(i))
+    }
+    if sets.is_empty() { return false }
+    args.push(text(id))
+    args.push(text(bank.name))
+    with_bank(bank, { mut db => omp.session.in_write(mut db, { mut d =>
+        let changed = d.exec_params("UPDATE working_memory SET ${std.text.join(sets, ", ")} WHERE id = ? AND session_id = ?", args.view_of())? > 0
+        if changed && content.is_some() {
+            let gone: Vec<bsqlite.OwnedVal> = [text(id)]
+            let _ = d.exec_params("DELETE FROM memory_embeddings WHERE memory_id = ?", gone.view_of())?
+        }
+        changed
+    })? })?
+}
+
+/// Deletes a working memory and everything derived from it.
+pub fn forget(bank: Bank, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    with_bank(bank, { mut db => omp.session.in_write(mut db, { mut d =>
+        let args: Vec<bsqlite.OwnedVal> = [text(id), text(bank.name)]
+        let gone = d.exec_params("DELETE FROM working_memory WHERE id = ? AND session_id = ?", args.view_of())? > 0
+        if gone { purge(mut d, id)? }
+        gone
+    })? })?
+}
+
+/// Retires a memory without deleting it, and the summaries that were made from it.
+pub fn invalidate(bank: Bank, id: str, replacement: Option<str>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = omp.session.now_iso()
+    let by: bsqlite.OwnedVal = match replacement { .Some(r) => text(r), .None => .Null }
+    with_bank(bank, { mut db => omp.session.in_write(mut db, { mut d =>
+        let args: Vec<bsqlite.OwnedVal> = [text(now), by.clone(), text(id), text(bank.name)]
+        let working = d.exec_params("UPDATE working_memory SET valid_until = ?, superseded_by = ? WHERE id = ? AND (session_id = ? OR scope = 'global')", args.view_of())? > 0
+        if working {
+            let args: Vec<bsqlite.OwnedVal> = [text(now), by.clone(), text(bank.name), text(id)]
+            let _ = d.exec_params("UPDATE episodic_memory SET valid_until = ?, superseded_by = ? WHERE (session_id = ? OR scope = 'global') AND instr(',' || summary_of || ',', ',' || ? || ',') > 0", args.view_of())?
+            true
+        } else {
+            d.exec_params("UPDATE episodic_memory SET valid_until = ?, superseded_by = ? WHERE id = ? AND (session_id = ? OR scope = 'global')", args.view_of())? > 0
+        }
+    })? })?
+}
