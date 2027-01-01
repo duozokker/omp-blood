@@ -1,0 +1,232 @@
+/// When a refresh of the prompt cache pays, when compacting the history is cheaper, and when the entry is left to expire.
+namespace omp.warm
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Off, Streaming, Idle }
+
+pub fn Mode.name(m: Mode) -> str { match m { .Off => "off", .Streaming => "streaming", .Idle => "idle" } }
+
+pub fn Mode.parse(name: str) -> Option<Mode> { match name { "off" => .Some(.Off), "streaming" => .Some(.Streaming), "idle" => .Some(.Idle), _ => .None } }
+
+priv fn Mode.rank(m: Mode) -> u64 { match m { .Off => 0, .Streaming => 1, .Idle => 2 } }
+
+/// The lower of the two: what a session allows never goes beyond what the person set.
+pub fn Mode.capped(m: Mode, cap: Mode) -> Mode { if m.rank() <= cap.rank() { m } else { cap } }
+
+@derive(Copy, Eq, Show)
+pub enum Strategy { Auto, Keepalive, Compact }
+
+pub fn Strategy.parse(name: str) -> Strategy { match name { "keepalive" => .Keepalive, "compact" => .Compact, _ => .Auto } }
+
+/// How long an entry lives: five minutes, or an hour.
+@derive(Copy, Eq, Show)
+pub enum Tier { Short, Long }
+
+pub fn Tier.name(t: Tier) -> str { match t { .Short => "short", .Long => "long" } }
+
+/// `Prewarm` sends the request with `max_tokens: 0`, `Replay` sends it again with the smallest limit the API takes.
+@derive(Copy, Eq, Show)
+pub enum Method { Prewarm, Replay }
+
+pub fn Method.name(m: Method) -> str { match m { .Prewarm => "prewarm", .Replay => "replay" } }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Streaming, Idle }
+
+pub fn Phase.name(p: Phase) -> str { match p { .Streaming => "streaming", .Idle => "idle" } }
+
+@derive(Copy, Eq, Show)
+pub enum Action { Warm, Compact, Stop }
+
+pub fn Action.name(a: Action) -> str { match a { .Warm => "warm", .Compact => "compact", .Stop => "stop" } }
+
+pub fn Action.parse(name: str) -> Option<Action> { match name { "warm" => .Some(.Warm), "compact" => .Some(.Compact), "stop" => .Some(.Stop), _ => .None } }
+
+/// An idle session is not kept warm longer than this.
+pub const MAX_IDLE_MS: i64 = 1_800_000
+/// Dollars a refresh has to be expected to save.
+pub const LEAST_SAVINGS: f64 = 0.05
+/// How likely a person goes on before an entry of five minutes expires, as upstream measured it.
+pub const IDLE_CHANCE: f64 = 0.15
+/// What a replay is taken to cost in output before one was billed. High on purpose.
+priv const REPLAY_OUTPUT: f64 = 512.0
+priv const ASSUMED_TTL_S: f64 = 300.0
+/// A request that leaves later than this before the end may find nothing.
+pub const MARGIN_MS: i64 = 10_000
+/// A compaction begins this long before the end, so that it still reads the entry.
+pub const COMPACT_LEAD_MS: i64 = 60_000
+/// While somebody else renews the entry, the next look is this long before that would end.
+pub const HELD_LEAD_MS: i64 = 60_000
+
+/// From how many tokens a wait may be bridged with a compaction.
+pub fn compact_from(window: u64, percent: f64, tokens: f64) -> f64 {
+    if window == 0 { return tokens }
+    let share = (window.to_f64() * percent / 100.0).to_i64().to_f64()
+    if share < tokens { share } else { tokens }
+}
+
+/// How long after the entry was touched it is refreshed: at nine tenths of its life, with the margin left. `.None`: it lives too short.
+pub fn delay_of(ttl_ms: i64) -> Option<i64> {
+    if ttl_ms <= MARGIN_MS { return .None }
+    let most = ttl_ms - MARGIN_MS
+    let early = ttl_ms * 9 / 10
+    let at = if early < most { early } else { most }
+    .Some(if at < 1 { 1 } else { at })
+}
+
+/// Whether the provider really keeps an entry for an hour. Where it does not, a wish for long is written as five minutes.
+priv fn keeps_long(m: omp.core.Model) -> bool {
+    let flag = match m.api { "anthropic-messages" => "supportsLongCacheRetention", "bedrock-converse-stream" => "supportsLongPromptCacheRetention", _ => return true }
+    omp.core.flag_at(omp.core.at(m.raw, "compat") ?? .Null, flag) == .Some(true)
+}
+
+/// Under which tier a request with this wish (`none`, `short`, `long`) writes, or nothing when it caches nothing.
+pub fn tier_of(m: omp.core.Model, wish: str) -> Option<Tier> {
+    match wish { "none" => .None, "long" if keeps_long(m) => .Some(.Long), _ => .Some(.Short) }
+}
+
+pub fn ttl_of(m: omp.core.Model, t: Tier) -> i64 {
+    let seconds = match omp.core.at(omp.core.at(m.raw, "promptCache") ?? .Null, t.name()) { .Some(v) => v.as_f64() ?? ASSUMED_TTL_S, .None => ASSUMED_TTL_S }
+    (seconds * 1000.0).to_i64()
+}
+
+/// The tier an answer says it wrote.
+pub fn tier_written(m: omp.core.Message) -> Option<Tier> {
+    let t = omp.core.field(m.usage_carry, "cttl") ?? return .None
+    if (omp.core.uint_at(t, "ephemeral1h") ?? 0) > 0 { return .Some(.Long) }
+    if (omp.core.uint_at(t, "ephemeral5m") ?? 0) > 0 { return .Some(.Short) }
+    .None
+}
+
+pub fn prompt_of(u: omp.core.Usage) -> u64 { u.input + u.cache_read + u.cache_write }
+
+/// Whether the request can go out again with a smaller limit and still meet the same entry. A budget for thinking is made from the limit,
+/// so there it cannot.
+pub fn can_replay(req: omp.core.ModelRequest) -> bool {
+    let m = req.model
+    if m.api != "anthropic-messages" && m.api != "bedrock-converse-stream" { return true }
+    let t = omp.core.at(m.raw, "thinking") ?? .Null
+    let forced = omp.core.flag_at(t, "requiresEffort") == .Some(true) && omp.core.flag_at(t, "suppressWhenOff") != .Some(true)
+    if !m.reasoning || !(req.effort.is_some() && !req.no_reasoning || forced) { return true }
+    omp.core.text_or(t, "mode", "") == "anthropic-adaptive"
+}
+
+/// What the tier that served the answer costs, against the ordinary one.
+pub fn served_factor(m: omp.core.Model, served: str) -> f64 {
+    if !["flex", "priority", "ultrafast"].any({ t => t == served }) { return 1.0 }
+    if omp.core.at(omp.core.at(m.raw, "serviceTierCost") ?? .Null, served) is .Some(v) { if v.as_f64() is .Some(n) { return n } }
+    if m.provider != "openai" { return 1.0 }
+    match served { "flex" => 0.5, "priority" => 2.0, _ => 1.0 }
+}
+
+priv fn dollars(m: omp.core.Model, u: omp.core.Usage, at: i64) -> f64 { omp.catalog.cost(m, u, [], at).total }
+
+priv fn read_cost(m: omp.core.Model, tokens: u64, at: i64) -> f64 { dollars(m, omp.core.Usage { cache_read: tokens }, at) }
+
+/// Without a price for writing, the prompt is billed as input.
+priv fn write_cost(m: omp.core.Model, t: Tier, tokens: u64, at: i64) -> f64 {
+    if omp.catalog.price_at(m, at).cache_write <= 0.0 { return dollars(m, omp.core.Usage { input: tokens }, at) }
+    let life = omp.core.Obj.new()
+    life.uint(match t { .Long => "ephemeral1h", .Short => "ephemeral5m" }, tokens)
+    omp.catalog.cost(m, omp.core.Usage { cache_write: tokens }, [("cttl", life.done())], at).total
+}
+
+/// Output may be a mean, so it is not whole.
+priv fn output_cost(m: omp.core.Model, tokens: f64, at: i64) -> f64 { dollars(m, omp.core.Usage { output: 1_000_000 }, at) / 1000000.0 * tokens }
+
+/// What a compaction would leave behind, as the session estimates it.
+@derive(Copy, Eq, Show)
+pub struct Estimate { pub summary: u64, pub kept: u64 }
+
+/// What the session says about compacting now. `estimate` is missing when no fitting way can run.
+@derive(Copy, Eq, Show)
+pub struct Bridge { pub strategy: Strategy, pub from: f64, pub context: u64, pub estimate: Option<Estimate> = .None }
+
+/// What a decision is made from.
+pub struct Facts {
+    pub model: omp.core.Model
+    pub tier: Tier
+    pub phase: Phase
+    /// Tokens of the last prompt.
+    pub prompt: u64
+    pub method: Option<Method>
+    pub factor: f64 = 1.0
+    /// Dollars spent on refreshes since the last real request.
+    pub spent: f64 = 0.0
+    /// Mean output of the replays so far.
+    pub output: Option<f64> = .None
+    pub decisions: u64 = 0
+    /// `.None`: compacting is no way out.
+    pub bridge: Option<Bridge> = .None
+    /// The last moment at which a compaction still reads the entry.
+    pub compact_by: Option<i64> = .None
+    pub at: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Decision {
+    pub phase: Phase
+    pub method: Option<Method>
+    pub warm_cost: f64
+    pub miss_cost: f64
+    pub compact_cost: Option<f64>
+    pub spent: f64
+    pub chance: f64
+    pub savings: f64
+    /// The size of the prompt and the prices are known.
+    pub known: bool
+    pub action: Action
+    /// A compaction decided now still reads the entry.
+    pub can_compact: bool
+}
+
+priv fn compact_cost(f: Facts) -> Option<f64> {
+    let b = f.bridge?
+    if f.phase != .Streaming || f.prompt == 0 || b.strategy == .Keepalive || b.context.to_f64() < b.from || f.compact_by is .None { return .None }
+    let e = b.estimate?
+    let kept = if e.kept < f.prompt { e.kept } else { f.prompt }
+    let again = write_cost(f.model, f.tier, kept, f.at) - read_cost(f.model, kept, f.at)
+    .Some(f.factor * (read_cost(f.model, f.prompt, f.at) + output_cost(f.model, e.summary.to_f64(), f.at) + if again > 0.0 { again } else { 0.0 }))
+}
+
+/// `on`: the moment the decision is for. Refreshing goes on as long as all refreshes together stay below the cheapest way out of it.
+pub fn decide(f: Facts, on: i64) -> Decision {
+    let hit = f.factor * read_cost(f.model, f.prompt, f.at)
+    let miss = f.factor * write_cost(f.model, f.tier, f.prompt, f.at)
+    let warm = match f.method {
+        .None => 0.0,
+        .Some(.Prewarm) => hit,
+        .Some(.Replay) => hit + f.factor * output_cost(f.model, f.output ?? REPLAY_OUTPUT, f.at),
+    }
+    let lost = if miss > hit { miss - hit } else { 0.0 }
+    let chance = if f.phase == .Idle { IDLE_CHANCE } else { 1.0 }
+    let compact = compact_cost(f)
+    let in_time = match f.compact_by { .Some(by) => on <= by, .None => false }
+    let d = Decision {
+        phase: f.phase, method: f.method, warm_cost: warm, miss_cost: lost, compact_cost: compact, spent: f.spent, chance, savings: chance * lost - warm
+        known: f.prompt > 0 && (hit > 0.0 || miss > 0.0), action: .Stop, can_compact: compact.is_some() && in_time
+    }
+    d.action = act(d, f.decisions == 0 && (match f.bridge { .Some(b) => b.strategy == .Compact, .None => false }))
+    d
+}
+
+/// `at_once`: the person wants the first decision to be a compaction.
+priv fn act(d: Decision, at_once: bool) -> Action {
+    if !d.known { return .Stop }
+    let pays = d.method.is_some() && d.savings >= LEAST_SAVINGS
+    if d.phase == .Idle { return if pays { .Warm } else { .Stop } }
+    if d.can_compact && at_once { return .Compact }
+    let out = match d.compact_cost { .Some(c) => if c < d.miss_cost { c } else { d.miss_cost }, .None => d.miss_cost }
+    if pays && d.spent + d.warm_cost <= out { return .Warm }
+    if d.compact_cost is .Some(c) { if d.miss_cost - c >= LEAST_SAVINGS {
+        if d.can_compact { return .Compact }
+        if pays { return .Warm }
+    } }
+    .Stop
+}
+
+/// Why a decision to stop was made.
+pub fn Decision.why(d: Decision) -> str {
+    if !d.known { "cache economics unavailable" } else if d.method is .None { "request cannot be refreshed" }
+    else if d.savings < LEAST_SAVINGS { "expected savings below threshold" } else { "refresh spend reached the cost of losing the cache" }
+}
