@@ -929,7 +929,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-603 (P2) `calls`, `grep` and `stats` filter tool calls and texts by tool, regex, error, time and project; `subagents: true` adds subagent transcripts; flags other than i, m, s: 'archive flags may hold only i, m, and s; got "X"'. packages/coding-agent/src/archive/prelude-definition.ts:147, packages/coding-agent/src/archive/activity.ts:123
 - [x] FILE-604 (P2) `calls` shortens a result over 1,000 characters to its first and last 500 and an argument over 4,000 to its first and last 2,000; filters see the whole text. packages/coding-agent/src/prompts/tools/archive.md:30
 - [x] FILE-605 (P2) `transcript` renders one session within a budget of 500 to 1,000,000 characters (default 4,000), by detail level and turns. packages/coding-agent/src/archive/transcript.ts:16, packages/coding-agent/src/archive/prelude-definition.ts:86
-- [ ] FILE-606 (P2) A model that may not see archived reasoning gets no thinking records, and `reasoning` is null. packages/coding-agent/src/prompts/tools/archive.md:21
+- [x] FILE-606 (P2) A model that may not see archived reasoning gets no thinking records, and `reasoning` is null. packages/coding-agent/src/prompts/tools/archive.md:21
 
 ### Images as addresses instead of inline data
 
