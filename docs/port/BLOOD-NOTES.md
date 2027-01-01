@@ -73,3 +73,4 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   three ways to be in front times two extension desks had the whole session in the program nine times (505 MB, builds over 20 GB; afterwards 191 MB and five minutes).
   Write one layer that takes the choice as a parameter and looks it up in each function; see `app/ways.blood`. The same holds for a layer that can be off: pass an `Option`.
 - A layer cannot be provided inside a closure, and a failure cannot leave a `Shared.with` callback with `?`: call a function that provides, take the result out with `try`, and match outside.
+- A value filled inside the closure of a service call (`Servers.with { … }`) and then moved out, in a function that also passes a closure on, can stop the program build although the type check passes. Fetch the value in a function of its own.

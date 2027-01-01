@@ -88,14 +88,14 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-028 (P1) Before anything replay-unsafe was emitted (only `start` buffered), a 401, a 403 (not a concurrency cap), a usage limit or a model-entitlement denial asks the key resolver for another credential and re-sends; after the first content event the error is surfaced. packages/ai/src/stream.ts:970
 - [x] WIRE-029 (P1) Signed-content rejections, "client access disabled" messages and the OpenCode free-tier gate never rotate credentials. packages/ai/src/stream.ts:784
 - [ ] WIRE-030 (P1) A resolver that throws fails with `Failed to resolve API key for provider <p>: <cause>`; a sealed-credential error passes through unchanged. packages/ai/src/stream.ts:1078
-- [ ] WIRE-031 (P1) When every credential fails, the most informative of the failures is reported and its buffered events are flushed first. packages/ai/src/stream.ts:1115
+- [x] WIRE-031 (P1) When every credential fails, the most informative of the failures is reported and its buffered events are flushed first. packages/ai/src/stream.ts:1115
 - [ ] WIRE-032 (P2) Each attempt's `credentialId` is stamped on the partial and final message; a credential known not to offer the requested service tier has the tier withheld and `disabledFeatures` records it. packages/ai/src/stream.ts:981
 - [ ] WIRE-033 (P2) An aborted signal stops rotation and emits the captured failure. packages/ai/src/stream.ts:1098
 
 ### Event stream, timeouts and aborts
 
 - [ ] WIRE-034 (P1) Events are delivered in push order; `done`/`error` resolves `result()`; pushes after the terminal event are dropped; ending without a result fails with `Stream ended without a final result`. packages/ai/src/utils/event-stream.ts:19
-- [ ] WIRE-035 (P1) Each thinking block gets `duration` (ms from `thinking_start` to `thinking_end`) on the partial and final message. packages/ai/src/utils/event-stream.ts:240
+- [x] WIRE-035 (P1) Each thinking block gets `duration` (ms from `thinking_start` to `thinking_end`) on the partial and final message. packages/ai/src/utils/event-stream.ts:240
 - [x] WIRE-036 (P1) Every error message is classified (`errorId`) as it enters the stream. packages/ai/src/utils/event-stream.ts:243
 - [x] WIRE-037 (P1) First-event timeout default 900000 ms: `streamFirstEventTimeoutMs`, else `PI_STREAM_FIRST_EVENT_TIMEOUT_MS`; 0 disables; error `Provider stream timed out while waiting for the first event`. packages/ai/src/providers/register-builtins.ts:44
 - [x] WIRE-038 (P1) Idle timeout default 900000 ms: `streamIdleTimeoutMs`, else `compat.streamIdleTimeoutMs`, else `PI_STREAM_IDLE_TIMEOUT_MS`/`PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`; 0 disables; error `Provider stream stalled while waiting for the next event`; `start` events do not count as progress. packages/ai/src/providers/register-builtins.ts:43
