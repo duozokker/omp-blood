@@ -154,7 +154,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [x] TASK-095 (P2) Killing an agent (operator or `proc://id/kill`) releases it and leaves a tombstone; a later message can reopen it when its transcript can be resumed, else says why and points at history. packages/coding-agent/src/registry/agent-lifecycle.ts:1052
 - [x] TASK-096 (P2) Resuming a session scans its artifacts for persisted subagent transcripts and re-registers them as parked (roster lists them; ids not reused). packages/coding-agent/src/registry/persisted-scan.ts:385
 - [ ] TASK-097 (P2) A per-call-model worker revives only on its exact saved model, else "Cannot revive subagent … The agent was not revived." packages/coding-agent/src/task/persisted-revive.ts:340
-- [ ] TASK-098 (P2) Restored subagents are announced to the model after resume with `restored-subagents.md`. packages/coding-agent/src/task/restore.ts:18
+- [x] TASK-098 (P2) Restored subagents are announced to the model after resume with `restored-subagents.md`. packages/coding-agent/src/task/restore.ts:18
 - [ ] TASK-099 (P2) Ending the parent releases all its agents within a grace period. packages/coding-agent/src/registry/agent-lifecycle.ts:798
 
 ### Background jobs
@@ -219,11 +219,11 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [x] TASK-150 (P1) Tool `ask` takes `{html}`: one `<form>` of plain HTML (radio, checkbox, select, text/number/date/email/url, textarea, img/svg/mermaid); only offered when the user can be prompted; `ask.enabled` true; approval read, discoverable. packages/coding-agent/src/tools/ask.ts:490
 - [x] TASK-151 (P1) The answer is "User answers:" + JSON `{name: value}` (radio/select value, checkbox or multi-select array, unchecked omitted, numbers as numbers), plus "Option notes:" lines. packages/coding-agent/src/prompts/tools/ask-result.md:4
 - [x] TASK-152 (P1) Radio and checkbox groups always offer "Other" free text; preselected values are the defaults. packages/coding-agent/src/tools/ask.ts:267
-- [ ] TASK-153 (P1) Cancel aborts the turn with "Ask tool was cancelled by the user"; a user message while open gives "Ask interrupted by message" including answers already given. packages/coding-agent/src/tools/ask.ts:625
+- [x] TASK-153 (P1) Cancel aborts the turn with "Ask tool was cancelled by the user"; a user message while open gives "Ask interrupted by message" including answers already given. packages/coding-agent/src/tools/ask.ts:625 Proof from round 56 — p1a-scr-ask-cancel and the ask tests “leaving, nobody there, and a deadline” and “a message instead of an answer interrupts the ask and brings along what was answered”.
 - [ ] TASK-154 (P1) Without a UI: abort "Ask tool requires interactive mode" (background-session hosts get the headless text telling the model to decide itself). packages/coding-agent/src/tools/ask.ts:591
 - [x] TASK-155 (P1) Form errors: "Error: ask takes one `html` string holding a <form>.", "Error: the form has no named controls. …", a fieldset of differently named radios is refused with the shared-name example. packages/coding-agent/src/tools/ask.ts:74
 - [x] TASK-156 (P2) `ask.timeout` seconds (0 = off, never in plan mode) submits current values as "No answer before the timeout; submitted the form's current values:"; unmet required fields give "The ask timed out before the user answered its required fields; no answer was given." packages/coding-agent/src/tools/ask.ts:73
-- [ ] TASK-157 (P2) `ask.notify` (on) sends a terminal notification "Waiting for input". packages/coding-agent/src/tools/ask.ts:519
+- [x] TASK-157 (P2) `ask.notify` (on) sends a terminal notification "Waiting for input". packages/coding-agent/src/tools/ask.ts:519
 - [x] TASK-158 (P2) `<booldeck yes no>` of `<card name>` swipes yes/no/skip with notes; mixing with other controls, unnamed or duplicate card names is refused. packages/coding-agent/src/tools/ask.ts:150
 - [x] TASK-159 (P2) Old `questions[{id,question,options,multi,recommended}]` arguments are converted to the form. packages/coding-agent/src/tools/ask.ts:89
 - [x] TASK-160 (P2) Hosts without the rich form UI ask field by field (select with "Other (type your own)", "Done selecting" for multi, input/editor with validation, Skip on cards). packages/coding-agent/src/tools/ask.ts:324
@@ -258,14 +258,14 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-181 (P1) The `plan-mode-active.md` system prompt is injected (parallel or iterative workflow, re-entry variant), `write` is added to the tools, and the previous non-MCP tool set is restored on leaving. packages/coding-agent/src/plan-mode/plan-tools.ts:44
 - [x] TASK-182 (P1) `propose <slug>` (tool or bash command) submits the plan: looks for `local://<slug>-plan.md`, then the state path, then other `*plan.md` by mtime; missing: "Plan file not found at X. Write the finalized plan to X before requesting approval." packages/coding-agent/src/plan-mode/approved-plan.ts:188
 - [x] TASK-183 (P1) Title rules: non-empty, no `/`, `\` or `..` ("Plan title must not contain path separators or '..'."), spaces to `-`, others stripped; fallback from the H1, filename, then "plan". packages/coding-agent/src/plan-mode/approved-plan.ts:28
-- [ ] TASK-184 (P1) The review screen offers Approve and execute (fresh context), Approve and compact context, Approve and keep context, Save (copy to a path, review stays open) and refine; approval injects `plan-mode-approved.md` with the plan inline. packages/coding-agent/src/prompts/system/plan-mode-approved.md:1
+- [x] TASK-184 (P1) The review screen offers Approve and execute (fresh context), Approve and compact context, Approve and keep context, Save (copy to a path, review stays open) and refine; approval injects `plan-mode-approved.md` with the plan inline. packages/coding-agent/src/prompts/system/plan-mode-approved.md:1 Proof from round 56 — screen-plan-keep, screen-plan-compact, screen-plan-execute, screen-plan-edited and the plan board test “/plan and /plan-review: notes kept, edits written, saved beside the project, refined, approved”.
 - [x] TASK-185 (P2) A plan-mode turn ending without `ask` or `propose` gets the tool-decision reminder. packages/coding-agent/src/prompts/system/plan-mode-tool-decision-reminder.md:6
 - [ ] TASK-186 (P2) `modelRoles.plan` switches model/thinking on entering (deferred while streaming) and the previous selection is journaled and restored on exit. packages/coding-agent/src/plan-mode/model-transition.ts:4
 - [ ] TASK-187 (P2) The approved plan stays referenced: subagents get it in their prompt and reads of it survive pruning. packages/coding-agent/src/plan-mode/plan-protection.ts:21
 - [x] TASK-188 (P2) `/plan-review` reopens the review of the latest plan. packages/coding-agent/src/slash-commands/builtin-modes.ts:413
 - [x] TASK-189 (P2) `plan.autosave` (false) writes the approved plan to `plan.autosaveDir` (default `<project>/.omp/plans/`) as `UPPER_SNAKE_PLAN.md` (stem ≤32 cut at `_`), never overwriting (`-1`, `-2`…). packages/coding-agent/src/plan-mode/plan-autosave.ts:35
 - [ ] TASK-190 (P2) RPC and ACP hosts have their own not-approved notices; `--plan-yolo` auto-approves and refuses `/plan off`. packages/coding-agent/src/prompts/system/rpc-plan-not-approved.md:1
-- [ ] TASK-191 (P2) Plan state is persisted and restored on resume; a table of contents of the plan is shown in review. packages/coding-agent/src/plan-mode/journal.ts:1
+- [x] TASK-191 (P2) Plan state is persisted and restored on resume; a table of contents of the plan is shown in review. packages/coding-agent/src/plan-mode/journal.ts:1
 
 ### Vibe mode
 - [x] TASK-192 (P2) `/vibe [prompt]` makes the session a director with only `read`, `todo`, `vibe_spawn`, `vibe_send`, `vibe_wait`, `vibe_kill`, `vibe_list` and the `vibe-mode-active.md` prompt; blocked by plan, precise, goal modes. packages/coding-agent/src/slash-commands/builtin-modes.ts:419

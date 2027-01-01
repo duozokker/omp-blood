@@ -982,7 +982,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-797 (P2) Streaming output withholds a trailing run that could start a placeholder, so partial placeholders are never shown. packages/coding-agent/src/secrets/placeholder.ts:347
 - [x] EXT-798 (P2) Native Responses replay plaintext fields are walked (message text, tool args/results, dynamic tool descriptions); encrypted reasoning, ids, tool names and images are not. packages/coding-agent/src/secrets/message-transform.ts:181
 - [x] EXT-799 (P2) Keyed placeholders are sent to the model as short `SEC<n>` references valid for one request only, numbers not colliding with ones already in the text. packages/coding-agent/src/secrets/wire-aliases.ts:40
-- [ ] EXT-800 (P3) Raw SSE frames shown in diagnostics are masked line by line. packages/coding-agent/src/secrets/provider-stream.ts:68
+- [x] EXT-800 (P3) Raw SSE frames shown in diagnostics are masked line by line. packages/coding-agent/src/secrets/provider-stream.ts:68
 
 ### Secrets: paste detection, named secrets, CLI
 

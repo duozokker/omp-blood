@@ -186,21 +186,39 @@ priv fn send_signed(req: omp.core.ModelRequest, rules: omp.catalog.Rules, over_r
     }
 }
 
+/// The limit of the answer, lowered where prompt and answer would not fit the window together. Some hosts end the answer there
+/// themselves, and OpenRouter's choose their own limit.
+priv fn output_limit(req: omp.core.ModelRequest, rules: omp.catalog.Rules) -> Option<u64> needs { omp.util.tokens.TokenCount } {
+    if req.max_tokens is .None && omp.llm.quirk(req.model, "isOpenRouterHost") && !omp.llm.quirk(req.model, "alwaysSendMaxTokens") { return .None }
+    // The rules are asked only when it is tight; no host wants more than 4,096 tokens kept free.
+    let near = omp.agent.fitted_output(req, HEADWAY_ANYWHERE)
+    if near == req.max_tokens || rules.axis(req.model.raw, "stopsOutputAtContextWindow") == .Some(.Bool(true)) { return req.max_tokens }
+    let asked = match rules.axis(req.model.raw, "outputFitHeadway") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+    omp.agent.fitted_output(req, if asked > 0 { asked } else { omp.agent.OUTPUT_HEADWAY })
+}
+
+priv const HEADWAY_ANYWHERE: u64 = 4_096
+
 /// `own` is omp's environment.
 /// `rules` and `over_responses` are for models whose way of thinking is asked first.
 /// `whole_budgets`: thinking budgets that nobody set go out, too, as in a conversation; an advisor leaves them to the model.
 pub layer Signed(own: Vec<str>, zone: time.TimeZone, cwd: str, rules: omp.catalog.Rules, over_responses: bool, whole_budgets: bool): omp.core.Llm needs {
-    omp.core.Llm, omp.llm.probe.Book, omp.llm.Learned, omp.core.Front, omp.core.Settings, omp.core.Session, omp.auth.Book, omp.catalog.Models, omp.catalog.Keys, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    omp.util.tokens.TokenCount, omp.core.Llm, omp.llm.probe.Book, omp.llm.Learned, omp.core.Front, omp.core.Settings, omp.core.Session, omp.auth.Book, omp.catalog.Models, omp.catalog.Keys, http.Client, std.Log, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
 } {
+    let shelf: std.sync.Mutex<omp.media.Shelf> = std.sync.Mutex.new(omp.media.Shelf.empty())
+
+    fn prepare(messages: Vec<omp.core.Message>) -> Vec<omp.core.Message> { omp.core.Llm.prepare(messages) }
     fn stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply {
         let ready = req.clone()
         let stands_alone = omp.llm.option_on(req, "outsideConversation")
-        if !stands_alone && !req.system.is_empty() && !req.messages.is_empty() && !req.session_id.is_empty() {
+        if !stands_alone && !omp.llm.option_on(req, "undated") && !req.system.is_empty() && !req.messages.is_empty() && !req.session_id.is_empty() {
             // The session may have moved since the start.
             let here = omp.core.Session.cwd()
             let text = reminder_text(zone, if here.is_empty() { cwd } else { here })
             if !text.is_empty() { ready.messages = with_reminder(req.messages, text) }
         }
+        let media = provide { std.sys.Env.Fixed(env_of(own)) } { omp.media.with_media(ready.messages, req.model, omp.session.artifacts_dir(omp.core.Session.file()), omp.core.setting_uint("images.evictionStep", 25)) }
+        if media is .Some(list) { ready.messages = list }
         if req.cache.is_empty() { ready.cache = omp.core.setting_text("providers.cacheRetention", "auto") }
         if !stands_alone && !req.session_id.is_empty() {
             for (name, value) in setting_wishes(req.model, whole_budgets) { if omp.llm.option(req, name) is .None { ready.options.push((name.clone(), value.clone())) } }
@@ -214,8 +232,22 @@ pub layer Signed(own: Vec<str>, zone: time.TimeZone, cwd: str, rules: omp.catalo
         if req.model.api == "anthropic-messages" && omp.llm.option(req, "anthropicCacheKeepalive") is .None {
             ready.options.push(("anthropicCacheKeepalive", .Bool(omp.core.setting_flag("providers.anthropic.cacheKeepalive", true))))
         }
+        ready.max_tokens = output_limit(ready, rules)
         provide { std.sys.Env.Fixed(env_of(own)) } {
-            send_signed(ready, rules, over_responses, needs_no_key(req.model.provider), on)
+            let keyless = needs_no_key(req.model.provider)
+            let linked: Option<Vec<omp.core.Message>> = if rules.axis(req.model.raw, "remoteImageUrls") == .Some(.Bool(false)) { .None } else { omp.media.with_addresses(shelf, ready.messages, req.model) }
+            let .Some(list) = linked else { return send_signed(ready, rules, over_responses, keyless, on) }
+            let said = false
+            let reply = send_signed(omp.core.ModelRequest { messages: list, ..ready.clone() }, rules, over_responses, keyless, { e =>
+                if !(e is .Start) && !(e is .Retry { .. }) { said = true }
+                on(e)
+            })
+            // A request that is too long fails whatever carries its pictures.
+            let refused = match reply.failure { .Some(f) => !said && reply.message.stop is .Error && f.kind != .ContextOverflow, .None => false }
+            if !refused { return reply }
+            let again = send_signed(ready, rules, over_responses, keyless, on)
+            if again.failure is .None { omp.media.refuse_addresses(shelf, req.model.provider) }
+            again
         }
     }
 }

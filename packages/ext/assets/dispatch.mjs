@@ -98,6 +98,7 @@ async function toolCall(event, scope) {
 	let result;
 	let input;
 	let blocked;
+	const shown = JSON.stringify(event.input);
 	await everyHandler("tool_call", async (extension, handler) => {
 		const answer = await runHandler(extension, handler, event, { ...scope, limit: limits.toolCall, failed: reason => ({ block: true, reason }) });
 		if (!answer) return false;
@@ -114,8 +115,9 @@ async function toolCall(event, scope) {
 	if (blocked) return blocked;
 	if (scope.signal?.aborted) return { block: true, reason: "Tool execution was cancelled while an extension handler was pending" };
 	const additionalContext = joined(contexts);
-	if (input === undefined && additionalContext === undefined) return result;
-	return { ...result, ...(input !== undefined && { input }), ...(additionalContext !== undefined && { additionalContext }) };
+	const edited = JSON.stringify(event.input) === shown ? undefined : event.input;
+	if (input === undefined && edited === undefined && additionalContext === undefined) return result;
+	return { ...result, ...(input !== undefined && { input }), ...(edited !== undefined && { edited }), ...(additionalContext !== undefined && { additionalContext }) };
 }
 
 async function finalToolCall(event, scope) {
