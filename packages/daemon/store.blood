@@ -1,0 +1,138 @@
+/// `daemon.db`: the units, so that the next daemon finds the ones that outlived this one, and `omp ps` shows them while
+/// none runs. Every function opens the file for one statement or one transaction; rows change with states, not with output.
+namespace omp.daemon
+
+const SCHEMA: u64 = 1
+
+/// A unit as it is stored.
+pub struct Kept {
+    pub card: Card
+    pub program: Option<Program> = .None
+    /// When its first process began, so that a stranger with its number is not taken for it.
+    pub began: Option<u64> = .None
+    /// How much of a detached unit's log was read.
+    pub offset: u64 = 0
+    /// Whether its owner wants to hear how it ends, and through which subscription.
+    pub capable: bool = false
+    pub subscription: str = ""
+    /// Ends that nobody has acknowledged.
+    pub pending: Vec<std.json.Value> = []
+}
+
+priv const TABLES: str = "CREATE TABLE IF NOT EXISTS envs (hash TEXT PRIMARY KEY, env TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS units (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, scope_key TEXT NOT NULL, key TEXT NOT NULL, label TEXT NOT NULL,
+    policy TEXT NOT NULL, proc TEXT, env_hash TEXT REFERENCES envs(hash), snapshot TEXT NOT NULL, pid INTEGER, pid_started_at INTEGER,
+    child_fds TEXT, module_state TEXT, output_offset INTEGER NOT NULL DEFAULT 0, owner TEXT,
+    completion TEXT NOT NULL DEFAULT '{\"capable\":false}', pending_completions TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS units_identity ON units(kind, scope_key, key);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+PRAGMA user_version = 1;"
+
+priv const UNUSED_ENVS: str = "DELETE FROM envs WHERE hash NOT IN (SELECT env_hash FROM units WHERE env_hash IS NOT NULL)"
+
+priv fn t(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn n(i: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(i.to_i64()) }
+priv fn n_opt(i: Option<u64>) -> bsqlite.OwnedVal { match i { .Some(x) => n(x), .None => .Null } }
+priv fn t_opt(s: str) -> bsqlite.OwnedVal { if s.is_empty() { .Null } else { t(s) } }
+
+priv fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(2))
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    move db
+}
+
+/// Makes the file and its tables. It is for its owner only: environments hold secrets.
+pub fn prepare_store(path: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    touch(path) catch { _ => fail bsqlite.Error.Io }
+    let db = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let rows = db.query("PRAGMA user_version")?
+    let version = if rows.is_empty() { 0 } else { rows.rows[0].vals[0].as_i64() ?? 0 }
+    if version < SCHEMA.to_i64() { let _ = db.exec(TABLES)? }
+}
+
+/// Environments are often the same for many units, so each is stored once under its hash.
+priv fn env_text(env: Vec<(str, str)>) -> str {
+    let names: Vec<str> = env.map({ e => e.0.clone() })
+    names.sort()
+    let o = omp.core.Obj.new()
+    for name in names { for (k, v) in env { if k == name { o.text(k, v) } } }
+    omp.core.Obj.encode(move o)
+}
+
+pub fn save_unit(path: str, k: Kept) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let c = k.card
+    let (hash, env, program) = match k.program {
+        .Some(p) => {
+            let text = env_text(p.env)
+            let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+            (std.enc.hex_str(digest), text, Program { env: [], ..p.clone() }.to_json().encode())
+        },
+        .None => ("", "", ""),
+    }
+    let card = Card { leases: 0, idle_ms: .None, ..c.clone() }
+    let completion = omp.core.Obj.new()
+    completion.flag("capable", k.capable)
+    if !k.subscription.is_empty() { completion.text("subscriptionId", k.subscription) }
+    let values: Vec<bsqlite.OwnedVal> = [
+        t(c.id), t(c.kind), t(c.scope.to_json().encode()), t(c.scope.key()), t(c.key), t(c.label), t(c.policy.to_json().encode()), t_opt(program), t_opt(hash)
+        t(card.to_json().encode()), if c.pids.is_empty() { .Null } else { n(c.pids[0]) }, n_opt(k.began), n(k.offset), t_opt(c.owner), t(omp.core.Obj.encode(move completion))
+        t(omp.core.list(k.pending.clone()).encode()), n(unix_ms())
+    ]
+    let db = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        if !hash.is_empty() { let _ = tx.exec_params("INSERT OR IGNORE INTO envs (hash, env) VALUES (?, ?)", [t(hash), t(env)])? }
+        let _ = tx.exec_params("INSERT OR REPLACE INTO units (id, kind, scope, scope_key, key, label, policy, proc, env_hash, snapshot, pid, pid_started_at, output_offset, owner, completion, pending_completions, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values.view_of())?
+        let _ = tx.exec(UNUSED_ENVS)?
+    })?
+}
+
+pub fn forget_unit(path: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let _ = tx.exec_params("DELETE FROM units WHERE id = ?", [t(id)])?
+        let _ = tx.exec(UNUSED_ENVS)?
+    })?
+}
+
+/// All units in the file, without the rows that cannot be read. Nothing when there is no file.
+pub fn stored_units(path: str) -> Vec<Kept> needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    read_units(path) ?? []
+}
+
+priv fn read_units(path: str) -> Vec<Kept> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    let envs: Map<str, str> = Map.new()
+    for row in db.query("SELECT hash, env FROM envs")?.rows { envs.insert(row.vals[0].as_str() ?? "", row.vals[1].as_str() ?? "") }
+    let out: Vec<Kept> = []
+    for row in db.query("SELECT snapshot, policy, proc, env_hash, pid_started_at, output_offset, completion, pending_completions FROM units")?.rows {
+        let v = row.vals
+        let .Some(card) = Card.from_json(json_of(v[0])) else { continue }
+        card.policy = Policy {}.with(json_of(v[1]))
+        let k = Kept { card, offset: (v[5].as_i64() ?? 0).to_u64() }
+        if v[4].as_i64() is .Some(at) { k.began = .Some(at.to_u64()) }
+        if Program.from_json(json_of(v[2])) is .Some(p) {
+            p.env = []
+            let env = std.json.Value.parse(envs.lookup(v[3].as_str() ?? "") ?? "{}") ?? .Null
+            omp.core.each_field(env, { name, text => p.env.push((name.clone(), text.as_str() ?? "")) })
+            k.program = .Some(p)
+        }
+        let completion = json_of(v[6])
+        k.capable = omp.core.flag_at(completion, "capable") ?? false
+        k.subscription = omp.core.text_or(completion, "subscriptionId", "")
+        if json_of(v[7]) is .List(items) { for n in 0..items.len() { k.pending.push(items[n].clone()) } }
+        out.push(k)
+    }
+    out
+}
+
+priv fn json_of(v: bsqlite.OwnedVal) -> std.json.Value { std.json.Value.parse(v.as_str() ?? "null") ?? .Null }

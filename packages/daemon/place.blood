@@ -1,0 +1,251 @@
+/// Where the daemon keeps its things, and the small files that keep two of it from starting.
+namespace omp.daemon
+
+/// Runs the daemon: `omp __omp_worker_daemon`.
+pub const DAEMON_ARG: str = "__omp_worker_daemon"
+/// Higher only when older programs could not follow.
+pub const PROTOCOL: u64 = 1
+
+/// The first wait after a failed start; it doubles with every repeat.
+priv const RETRY_MS: u64 = 5_000
+priv const MOST_RETRY_MS: u64 = 600_000
+/// An older note of a daemon that replaces itself means nothing.
+priv const HANDOVER_MS: u64 = 60_000
+
+/// `OMP_DAEMON_DIR`, else a folder that all profiles share.
+pub fn daemon_dir() -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var("OMP_DAEMON_DIR") ?? ""
+    if given.is_empty() { std.path.join(omp.core.base_root(), "run/daemon") } else { given }
+}
+
+/// The files in the daemon's folder.
+pub struct Place { pub dir: str }
+
+pub fn Place.here() -> Place needs { std.sys.Env } { Place { dir: daemon_dir() } }
+pub fn Place.socket(p: Place) -> str { omp.collab.endpoint(p.dir, "daemon") }
+pub fn Place.database(p: Place) -> str { std.path.join(p.dir, "daemon.db") }
+pub fn Place.token(p: Place) -> str { std.path.join(p.dir, "token") }
+pub fn Place.lock(p: Place) -> str { std.path.join(p.dir, "daemon.lock") }
+pub fn Place.handover(p: Place) -> str { std.path.join(p.dir, "handover.json") }
+pub fn Place.claim(p: Place) -> str { std.path.join(p.dir, "launch.claim") }
+pub fn Place.failure(p: Place) -> str { std.path.join(p.dir, "start-failure.json") }
+pub fn Place.logs(p: Place, unit: str) -> str { std.path.join(p.dir, "units/$unit") }
+
+pub struct DaemonError { pub message: str }
+
+/// The address of `OMP_DAEMON_TCP`; nothing when the daemon listens on its socket.
+pub fn tcp_address() -> Option<(str, u16)> needs { std.sys.Env } fails { DaemonError } {
+    let raw = (std.sys.Env.var("OMP_DAEMON_TCP") ?? "").trim().clone()
+    if raw.is_empty() { return .None }
+    let colon = (try raw.rfind(":")).ok() ?? 0
+    if colon == 0 { fail DaemonError { message: "OMP_DAEMON_TCP must be host:port, got $raw" } }
+    let host = raw[0..colon].clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    let digits = ""
+    for c in raw[colon + 1..].chars() { if c >= 0x30 && c <= 0x39 { digits.push_char(c) } else { break } }
+    let port = std.text.parse_u64(digits) ?? 65_536
+    if port > 65_535 { fail DaemonError { message: "OMP_DAEMON_TCP has an invalid port: $raw" } }
+    .Some((host, port.to_u16()))
+}
+
+/// Milliseconds from a variable, written as JavaScript writes numbers. Nothing for `-1` where `endless` allows it.
+pub fn grace_ms(name: str, fallback: u64, endless: bool) -> Option<u64> needs { std.sys.Env } {
+    let raw = (std.sys.Env.var(name) ?? "").trim().clone()
+    let .Ok(n) = (try std.num.parse_f64(raw)) else { return .Some(fallback) }
+    if endless && n == -1.0 { return .None }
+    if n > 0.0 && n < 9.0e15 { .Some(std.num.max(n.to_u64(), 1)) } else { .Some(fallback) }
+}
+
+/// The folder of a project as all clients write it, so that they mean the same one.
+pub fn project_dir(dir: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(dir) ?? dir.clone() }
+
+// Which process is which.
+
+/// When `pid` began, in unix milliseconds; nothing when it is gone.
+pub fn began_ms(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    if pid == 0 { return .None }
+    let text = std.text.from_utf8_lossy((std.sys.Fs.read("/proc/$pid/stat") ?? []).view_of())
+    let .Ok(close) = (try text.rfind(")")) else { return .None }
+    let fields: Vec<str> = text[close + 1..].trim().split(" ")
+    // A zombie has ended.
+    if fields.len() < 20 || fields[0] == "Z" || fields[0] == "X" { return .None }
+    let ticks = std.text.parse_u64(fields[19]) ?? return .None
+    for line in std.text.from_utf8_lossy((std.sys.Fs.read("/proc/stat") ?? []).view_of()).split("\n") {
+        if line.starts_with("btime ") { return .Some((std.text.parse_u64(line[6..].trim()) ?? 0) * 1000 + ticks * 10) }
+    }
+    .None
+}
+
+/// Whether `pid` still is the process that began at `began`; without that time, whether it runs at all.
+pub fn is_same(pid: u64, began: Option<u64>) -> bool needs { std.sys.Fs } {
+    let .Some(now) = began_ms(pid) else { return false }
+    match began { .Some(then) => std.num.max(now, then) - std.num.min(now, then) <= 1000, .None => true }
+}
+
+// Notes between programs that start one.
+
+priv fn read_note(path: str) -> std.json.Value needs { std.sys.Fs } { std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null }
+
+priv fn write_note(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    f.write_all(std.bytes.of_str(text).view_of()) catch { e => {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    } }
+    std.sys.AtomicFile.commit(move f)?
+}
+
+/// The daemon that replaces itself right now.
+pub fn Place.replacing(p: Place) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    let v = read_note(p.handover())
+    let pid = omp.core.uint_at(v, "pid") ?? return .None
+    let at = omp.core.uint_at(v, "at") ?? return .None
+    if unix_ms().saturating_sub(at) >= HANDOVER_MS || !is_same(pid, omp.core.uint_at(v, "startedAt")) { return .None }
+    .Some(pid)
+}
+
+/// The daemon that was launched and has not begun to serve.
+pub fn Place.starting(p: Place) -> Option<u64> needs { std.sys.Fs } {
+    let v = read_note(p.claim())
+    let pid = omp.core.uint_at(v, "pid") ?? return .None
+    let began = omp.core.uint_at(v, "startedAt") ?? return .None
+    if is_same(pid, .Some(began)) { .Some(pid) } else { .None }
+}
+
+/// Asks for the right to launch the daemon. Of all who ask within `hold_ms` one gets it, so a start makes one process and
+/// not one for every session. When nothing can be written the answer is yes: a daemon too many ends by itself.
+pub fn Place.claim_launch(p: Place, hold_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let file = p.claim()
+    let lock = match move (try std.sys.Fs.lock_path_within(file, std.time.millis(500))) {
+        .Ok(l) => move l,
+        .Err(e) => return !(e.kind is .TimedOut),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if (try std.sys.Fs.stat(file)) is .Ok(st) {
+        let (now, then) = (std.sys.Clock.wall().ns / 1_000_000, st.modified.ns / 1_000_000)
+        if (now - then).unsigned_abs() < hold_ms || p.starting() is .Some(_) { return false }
+    }
+    let _ = try write_note(file, "{}")
+    true
+}
+
+/// Names the process that was launched; the claim holds until it serves or ends.
+pub fn Place.note_launched(p: Place, pid: u64) needs { std.sys.Fs } {
+    let .Some(began) = began_ms(pid) else { return }
+    let _ = try write_note(p.claim(), "{\"pid\":$pid,\"startedAt\":$began}")
+}
+
+priv fn create_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o600)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+/// The secret that every client has to know. Whoever needs it first makes it.
+pub fn Place.secret(p: Place) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    omp.collab.private_dir(p.dir)?
+    for _ in 0..100u64 {
+        let known = std.sys.Fs.read_text(p.token()) ?? ""
+        if !known.trim().is_empty() { return known.trim().clone() }
+        // Only one of all who try makes the file; the others wait until it says something.
+        let made = "${new_id()}${new_id()}".replace("-", "")
+        if (try create_new(p.token(), made)) is .Ok(_) { return made }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, p.token())
+}
+
+// Failed starts.
+
+/// A daemon that could not start. While it stays so, nobody starts another one at once.
+pub struct StartFailure {
+    pub address: str
+    pub message: str
+    pub code: str = ""
+    pub first_ms: u64
+    pub last_ms: u64
+    /// How often the same thing happened in a row.
+    pub attempts: u64
+}
+
+pub fn Place.start_failure(p: Place) -> Option<StartFailure> needs { std.sys.Fs } {
+    let v = read_note(p.failure())
+    .Some(StartFailure {
+        address: omp.core.text_at(v, "address")?, message: omp.core.text_at(v, "message")?, code: omp.core.text_or(v, "code", "")
+        first_ms: omp.core.uint_at(v, "firstAt")?, last_ms: omp.core.uint_at(v, "lastAt")?, attempts: omp.core.uint_at(v, "attempts")?
+    })
+}
+
+pub fn Place.record_failure(p: Place, address: str, message: str, code: str) -> StartFailure needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_ms()
+    let f = StartFailure { address: address.clone(), message: message.clone(), code: code.clone(), first_ms: now, last_ms: now, attempts: 1 }
+    if p.start_failure() is .Some(old) {
+        if old.address == address && old.message == message && old.code == code {
+            f.first_ms = old.first_ms
+            f.attempts = old.attempts + 1
+        }
+    }
+    let o = omp.core.Obj.new()
+    o.text("address", f.address)
+    o.text("message", f.message)
+    if !code.is_empty() { o.text("code", code) }
+    o.uint("firstAt", f.first_ms)
+    o.uint("lastAt", f.last_ms)
+    o.uint("attempts", f.attempts)
+    let _ = try write_note(p.failure(), omp.core.Obj.encode(move o))
+    f
+}
+
+/// Before this moment nobody should start another one.
+pub fn StartFailure.retry_ms(f: StartFailure) -> u64 { f.last_ms + std.num.min(MOST_RETRY_MS, RETRY_MS << std.num.min(f.attempts.saturating_sub(1), 10)) }
+
+priv fn iso_ms(ms: u64) -> str {
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: (ms / 1000 * 1_000_000_000).to_i64() })
+    let part = "${ms % 1000 + 1000}"
+    "${whole.replace("Z", "")}.${part[1..4]}Z"
+}
+
+pub fn StartFailure.describe(f: StartFailure, p: Place) -> str needs { std.sys.Env } {
+    let code = if f.code.is_empty() { "" } else { " (${f.code})" }
+    let times = if f.attempts > 1 { " ${f.attempts} times since ${iso_ms(f.first_ms)}" } else { "" }
+    let hint = if f.code.is_empty() { "" } else if f.address.starts_with("OMP_DAEMON_TCP=") { " Check that OMP_DAEMON_TCP names a free local address." } else { " The runtime dir must be on a local filesystem that supports Unix sockets; set OMP_DAEMON_DIR to move it." }
+    "The omp daemon failed to start$times at ${f.address}: ${f.message}$code. Runtime dir: ${p.dir}.$hint"
+}
+
+/// What a client says while it waits for the next try.
+pub fn StartFailure.held_back(f: StartFailure, p: Place) -> str needs { std.sys.Env } {
+    "${f.describe(p)} Next start attempt after ${iso_ms(f.retry_ms())}; remove ${p.failure()} to retry now."
+}
+
+/// Where the daemon is to be found, for messages.
+pub fn Place.address(p: Place) -> str needs { std.sys.Env } {
+    let tcp = (std.sys.Env.var("OMP_DAEMON_TCP") ?? "").clone()
+    if tcp.trim().is_empty() { p.socket() } else { "OMP_DAEMON_TCP=$tcp" }
+}
+
+// Builds.
+
+/// Which program this is: its version and a stamp from its file, so that of two builds the newer one wins.
+pub fn build_id(program: str) -> str needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.stat(program)) else { return "${omp.core.VERSION}+0" }
+    "${omp.core.VERSION}+${(st.modified.ns / 1_000_000).to_u64() * 1000 + st.len % 1000}"
+}
+
+priv fn build_parts(build: str) -> (Vec<u64>, u64) {
+    let .Ok(plus) = (try build.find("+")) else { return (version_numbers(build), 0) }
+    (version_numbers(build[0..plus]), std.text.parse_u64(build[plus + 1..]) ?? 0)
+}
+
+priv fn version_numbers(version: str) -> Vec<u64> {
+    let out: Vec<u64> = [std.text.parse_u64(n) ?? 0 for n in version.split("-")[0].split(".")]
+    while out.len() < 3 { out.push(0) }
+    out
+}
+
+/// Whether build `a` is newer than `b`: the version first, then the stamp.
+pub fn is_newer(a: str, b: str) -> bool {
+    let ((va, sa), (vb, sb)) = (build_parts(a), build_parts(b))
+    for i in 0..3u64 { if va[i] != vb[i] { return va[i] > vb[i] } }
+    sa > sb
+}
