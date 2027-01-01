@@ -426,7 +426,7 @@ Copy verbatim; sizes in bytes; paths below `packages/coding-agent/src`.
 - [ ] TASK-323 (P2) Answers are cached in SQLite `~/.omp/cache/judgment-cache.db` (env `OMP_JUDGMENT_CACHE_DB`) keyed by sha256 of the canonical state (stored zstd), model and question; busy database never blocks. packages/coding-agent/src/judgment/cache.ts:58
 - [x] TASK-324 (P2) Judge usage and compact answers are journaled into the session's model-usage ledger with the leaf id. packages/coding-agent/src/judgment/index.ts:149
 - [ ] TASK-325 (P3) Cache pruning keeps at most 10,000 samples per question in batches of 512 and drops states whose answers aged out. packages/coding-agent/src/judgment/cache-prune.ts:8
-- [ ] TASK-326 (P3) `--no-judge` restricts judge calls to the active session model's provider. packages/coding-agent/src/commands/launch-help.ts:103
+- [x] TASK-326 (P3) `--no-judge` restricts judge calls to the active session model's provider. packages/coding-agent/src/commands/launch-help.ts:103
 
 ### Skill registry (`omp skill`)
 - [x] TASK-327 (P2) `omp skill` (alias `skills`) actions install, update, uninstall, search, info, list, publish, version, tag, tag rm, yank, deprecate, owner, token; no action prints usage; flags `-g -y --json --sort --scope --tag --dry-run --allow-secrets --registry --undo --package --expires`. packages/coding-agent/src/commands/skill.ts:24
