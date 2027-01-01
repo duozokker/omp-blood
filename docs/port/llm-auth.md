@@ -390,7 +390,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Auth gateway: routes
 
-- [ ] AUTH-280 (P3) POST /v1/chat/completions, /v1/messages and /v1/responses accept OpenAI Chat, Anthropic Messages and OpenAI Responses bodies and reply in the same wire format including errors, streaming included packages/ai/src/auth-gateway/server.ts:107
+- [x] AUTH-280 (P3) POST /v1/chat/completions, /v1/messages and /v1/responses accept OpenAI Chat, Anthropic Messages and OpenAI Responses bodies and reply in the same wire format including errors, streaming included packages/ai/src/auth-gateway/server.ts:107
 - [x] AUTH-281 (P3) A missing model is 400 `Missing top-level \`model\` field`, unknown 404 `Unknown model: <id>`, non-chat model on a chat route 400; unsupported response format 400 packages/ai/src/auth-gateway/server.ts:516
 - [x] AUTH-282 (P3) No credential for a provider is 401 `No credential available for provider <p>` unless the provider allows a missing key packages/ai/src/auth-gateway/dispatch.ts:160
 - [x] AUTH-283 (P3) Upstream auth and usage-limit failures before the first byte rotate credentials by the local retry policy and retry on the same sticky session packages/ai/src/auth-gateway/dispatch.ts:185
