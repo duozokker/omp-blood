@@ -286,7 +286,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 ### ACP: connection and sessions
 
-- [ ] CLI-199 (P1) `omp acp` (or `--mode acp`) speaks ACP JSON-RPC (ndjson) on stdio; every other stdout writer (console.log, extensions) is redirected to stderr. packages/coding-agent/src/modes/acp/acp-mode.ts:41
+- [x] CLI-199 (P1) `omp acp` (or `--mode acp`) speaks ACP JSON-RPC (ndjson) on stdio; every other stdout writer (console.log, extensions) is redirected to stderr. packages/coding-agent/src/modes/acp/acp-mode.ts:41
 - [x] CLI-200 (P1) Run from a TTY it first prints to stderr `omp acp: ACP server speaking JSON-RPC over stdio.`, that it is meant to be spawned by a client (Zed `agent_servers`), and `Waiting for protocol frames on stdin; logs: <dir>`. packages/coding-agent/src/modes/acp/acp-mode.ts:76
 - [x] CLI-201 (P1) `initialize` returns protocolVersion, agentInfo `omp`, loadSession, mcp http+sse, embeddedContext+image prompts, sessionCapabilities list/fork/resume/close/title, `_meta.steering.supported`. packages/coding-agent/src/modes/acp/acp-agent.ts:1104
 - [x] CLI-202 (P1) Auth methods: `agent` ("Use existing local credentials") always, `terminal` (args `--acp-terminal-auth`) when the client has terminal auth; other ids fail `Unknown ACP auth method: <id>`. packages/coding-agent/src/modes/acp/acp-agent.ts:1108
@@ -296,7 +296,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 - [x] CLI-206 (P1) `session/cancel` stops the running turn, queued and not-yet-started prompts, marks open tool calls `failed`; a cleanup exceeding the timeout closes the session. packages/coding-agent/src/modes/acp/acp-agent.ts:1683
 - [x] CLI-207 (P2) A new prompt while one streams cancels the old turn and queues behind the cleanup. packages/coding-agent/src/modes/acp/acp-agent.ts:1366
 - [x] CLI-208 (P2) Prompt blocks: text joined with blank lines; image and image-blob resources attached; text resources inlined; other resources `[embedded resource: <uri>]`; links become title/name/uri; audio `[audio omitted]`. packages/coding-agent/src/modes/acp/acp-agent.ts:2752
-- [ ] CLI-209 (P2) `session/list` pages 50 sessions newest first (cursor = offset, `Invalid ACP session cursor: x`), one per thread, never-prompted stubs hidden, `_meta.messageCount/size`. packages/coding-agent/src/modes/acp/acp-agent.ts:1196
+- [x] CLI-209 (P2) `session/list` pages 50 sessions newest first (cursor = offset, `Invalid ACP session cursor: x`), one per thread, never-prompted stubs hidden, `_meta.messageCount/size`. packages/coding-agent/src/modes/acp/acp-agent.ts:1196
 - [ ] CLI-210 (P2) `session/load` replays history as session updates (user/agent chunks, tool calls); `session/resume` does not replay; unknown id is session-not-found, searched in the cwd then globally. packages/coding-agent/src/modes/acp/acp-agent.ts:1183
 - [ ] CLI-211 (P2) `session/fork` copies a session into a new one; `session/close` disposes it and drops a never-prompted stub. packages/coding-agent/src/modes/acp/acp-agent.ts:1231
 - [ ] CLI-212 (P2) A client session id stays stable across `/new`/branch (thread id; `acp-session-handles.json`), opening the thread's newest session. packages/coding-agent/src/modes/acp/acp-agent.ts:2085

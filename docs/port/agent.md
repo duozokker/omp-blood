@@ -266,7 +266,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-193 (P1) If the previous assistant turn ended `error` or `length`, compaction is checked before the new prompt is sent; every prompt also runs pre-prompt threshold compaction on the pending size. packages/coding-agent/src/session/agent-session.ts:12792
 - [ ] AGENT-194 (P1) Resume (`.`/`c`): a running turn is interrupted first (queued input takes over); an unanswered prompt is re-run as is; otherwise a hidden manual-continue directive; empty conversation errors `Nothing to resume`. packages/coding-agent/src/session/agent-session.ts:11644
 - [ ] AGENT-195 (P2) Synthetic prompts become hidden `developer` messages (auto-continue, plan, reminders); they do not trigger keywords, budgets or todo preludes. packages/coding-agent/src/session/agent-session.ts:12146
-- [ ] AGENT-196 (P2) Todo and task "eager" preludes (`todo.eager`, `task.eager`) add a hidden reminder (todo may force the todo tool once) on a fresh user prompt. packages/coding-agent/src/session/agent-session.ts:12068
+- [x] AGENT-196 (P2) Todo and task "eager" preludes (`todo.eager`, `task.eager`) add a hidden reminder (todo may force the todo tool once) on a fresh user prompt. packages/coding-agent/src/session/agent-session.ts:12068
 - [ ] AGENT-197 (P2) `external thinking` setting forces the `think` tool once at turn start on supporting models. packages/coding-agent/src/session/agent-session.ts:12060
 - [ ] AGENT-198 (P2) Subagent sessions execute user-typed built-in slash commands locally and write the output to their transcript. packages/coding-agent/src/session/agent-session.ts:13078
 - [ ] AGENT-199 (P2) A turn budget written in the prompt is parsed into a per-turn (soft/hard) budget. packages/coding-agent/src/session/agent-session.ts:11557
@@ -281,7 +281,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-205 (P2) Extension commands cannot be queued with steer/follow-up (error). packages/coding-agent/src/session/agent-session.ts:14099
 - [ ] AGENT-206 (P2) Messages queued while idle are drained automatically into a new turn. packages/coding-agent/src/session/agent-session.ts:13900
 - [ ] AGENT-207 (P2) Aside-mode messages (`steeringTarget: aside`) fold in non-interrupting and do not re-enable advisor auto-resume. packages/coding-agent/src/session/agent-session.ts:13660
-- [ ] AGENT-208 (P2) ACP `_session/steering` admits a message only into a live client-owned run and otherwise returns it to the caller. packages/coding-agent/src/session/agent-session.ts:13437
+- [x] AGENT-208 (P2) ACP `_session/steering` admits a message only into a live client-owned run and otherwise returns it to the caller. packages/coding-agent/src/session/agent-session.ts:13437
 - [ ] AGENT-209 (P2) Prompts may carry follow-ups that queue right behind them once the run is live. packages/coding-agent/src/session/prompt-follow-ups.ts:23
 
 ### Abort and session transitions
@@ -412,7 +412,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 ### Session tools
 
 - [ ] AGENT-302 (P1) The active tool set can change mid-session (settings, mode, MCP, extensions): the model is told via roster/mount notices with the next user prompt and the system prompt/tool schemas are rebuilt (`context.applyToolChangesImmediately` false defers head changes to protect the cache). packages/coding-agent/src/session/session-tools.ts:2540
-- [x] AGENT-303 (P1) Tool calls are gated by approval mode/per-tool policy: ACP asks permission (`Tool call rejected by user (preference)`, `Permission request cancelled`), otherwise `Tool "X" requires approval, but <reason>.` packages/coding-agent/src/session/session-tools.ts:1649
+- [ ] AGENT-303 (P1) Tool calls are gated by approval mode/per-tool policy: ACP asks permission (`Tool call rejected by user (preference)`, `Permission request cancelled`), otherwise `Tool "X" requires approval, but <reason>.` packages/coding-agent/src/session/session-tools.ts:1649
 - [ ] AGENT-304 (P1) A forced tool choice (plan decision, todo, external thinking, user force) is queued and served once; an aborted turn requeues or rejects it. packages/coding-agent/src/session/tool-choice-queue.ts:87
 - [ ] AGENT-305 (P2) MCP tools and server instructions refresh live; changed instructions are announced by a notice. packages/coding-agent/src/session/session-tools.ts:2663
 - [ ] AGENT-306 (P2) New skills found on an unknown-name lookup or `/reload` are adopted and announced; skills can be hidden per session. packages/coding-agent/src/session/session-tools.ts:2843
