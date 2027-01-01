@@ -404,7 +404,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-291 (P3) GET /v1/tunnel upgrades to a WebSocket delta tunnel (426 without the subprotocol) that routes each REQ like a POST, re-checking client admission per turn packages/ai/src/auth-gateway/server.ts:1146
 - [ ] AUTH-292 (P3) Provider session state is kept server-side per conversation in an LRU with a 1024 MB budget (--session-memory), never shared across scoped clients, closing providers on eviction packages/ai/src/auth-gateway/session-state.ts:36
 - [x] AUTH-293 (P3) `omp auth-gateway stdio` takes one JSON {id,path,body} per line and replies by id; payloads over 32 MiB get 413 `Request payload exceeds the 32 MiB limit` packages/ai/src/auth-gateway/stdio.ts:1
-- [ ] AUTH-294 (P3) Unknown routes 404 `No route: M /path`, handler crashes 500 `internal error` packages/ai/src/auth-gateway/server.ts:1083
+- [ ] AUTH-294 (P3) Unknown routes 404 `No route: M /path`, handler crashes 500 `internal error` packages/ai/src/auth-gateway/server.ts:1083 (open: the 404 is done and tested; a crash of a handler cannot become a 500, as Blood cannot catch a crash)
 - [x] AUTH-295 (P3) `auth-gateway status` prints token and broker readiness and hints `Run \`omp auth-gateway token\` or \`omp auth-gateway serve\` to create a bearer token.`; `check [--strict]` probes every broker credential (strict also calls chat) and prints per-provider rows and a summary packages/coding-agent/src/cli/auth-gateway-cli.ts:623
 
 ### CLI: login and auth
