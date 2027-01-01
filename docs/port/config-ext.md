@@ -64,8 +64,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-020 (P2) `--config <file>` (repeatable) and `PI_CONFIG_FILES` (path-delimiter list, applied first) add YAML overlays, relative to cwd with `~` expanded; errors `Config overlay not found: …`, `Failed to read config overlay …`, `Failed to parse config overlay …`, `Config overlay must be a YAML mapping: …`; an overlay never silently falls back. packages/coding-agent/src/config/config-overlays.ts:15
 - [x] EXT-021 (P2) An overlay that is the global config file itself stays writable: saves refresh the overlay layer too. packages/coding-agent/src/config/settings.ts:3310
 - [x] EXT-022 (P2) `PI_CONFIG_DIR` renames the config root (default `.omp` under home); `PI_CODING_AGENT_DIR` relocates the agent dir. packages/utils/src/dirs.ts:131
-- [ ] EXT-023 (P2) `OMP_PROFILE`/`PI_PROFILE` select `~/.omp/profiles/<name>/agent`; an empty `OMP_PROFILE` selects the default; invalid name: `Invalid OMP profile "<x>". Profile names must match …`. packages/utils/src/dirs.ts:73
-- [ ] EXT-024 (P2) Untrusted project (`OMP_UNTRUSTED_PROJECT=1`, inherited by children): no project settings, prompts, extensions, tools or servers are read, and relative user-config paths resolve against the agent dir. packages/utils/src/project-trust.ts:1
+- [x] EXT-023 (P2) `OMP_PROFILE`/`PI_PROFILE` select `~/.omp/profiles/<name>/agent`; an empty `OMP_PROFILE` selects the default; invalid name: `Invalid OMP profile "<x>". Profile names must match …`. packages/utils/src/dirs.ts:73
+- [x] EXT-024 (P2) Untrusted project (`OMP_UNTRUSTED_PROJECT=1`, inherited by children): no project settings, prompts, extensions, tools or servers are read, and relative user-config paths resolve against the agent dir. packages/utils/src/project-trust.ts:1
 - [x] EXT-025 (P2) A project settings entry that is a scalar where a whole group exists (e.g. `tui: "x"`) is dropped with `Settings: ignoring project setting that would shadow a settings group`. packages/coding-agent/src/config/settings.ts:447
 - [x] EXT-026 (P2) `enabledModels`, `disabledProviders` and object rule lists accept `{path|paths|pathPrefix|pathPrefixes, values|items|<key>}` entries applying only when cwd is under a prefix (`~` expanded); object lists holding only scoped entries add to the built-in default, any unscoped entry replaces it. packages/coding-agent/src/config/settings.ts:667
 - [x] EXT-027 (P2) Project `modelRoles` with a cleared (`null`) role fall back to the global role. packages/coding-agent/src/config/settings.ts:331
@@ -261,7 +261,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-205 (P2) `prewalk.autoTarget` (string; default "@smol"): Model or role (default '@smol') auto-prewalk hands off to at the first edit/write. '@initial' (Escalate only) hands back to the model and thinking level the task started on. packages/coding-agent/src/session/settings.ts:177
 - [x] EXT-206 (P2) `prewalk.escalateTimeoutMs` (number; default 1_000): Milliseconds (default 1000) Auto Prewalk's Escalate mode waits for the judge before setup; a slower answer leaves the task on the active model. Raise it for a judge that routinely answers in more than a second. packages/coding-agent/src/session/settings.ts:191
 - [x] EXT-207 (P2) `providers.maxInFlightRequests` (record; default {}): per-provider cap of concurrent LLM requests shared by all omp processes of the config root; may lower an auth-rule cap, never raise it. packages/coding-agent/src/session/settings.ts:244
-- [x] EXT-208 (P2) `images.describeForTextModels` (boolean; default true): When an image is attached to a model without vision support, save it under local:// and inject a description from a vision-capable model instead of dropping it. packages/coding-agent/src/session/settings.ts:266
+- [ ] EXT-208 (P2) `images.describeForTextModels` (boolean; default true): When an image is attached to a model without vision support, save it under local:// and inject a description from a vision-capable model instead of dropping it. packages/coding-agent/src/session/settings.ts:266 (A description that takes longer than 21 s is given up and asked for again with the next request; upstream lets it finish beside the turn.)
 - [ ] EXT-209 (P2) `expandThinkingBlocks` (boolean; default false): Keep finished thinking blocks expanded instead of collapsing them when the turn ends. packages/coding-agent/src/session/settings.ts:310
 - [ ] EXT-210 (P2) `proseOnlyThinking` (boolean; default true): Omit code blocks from thinking summaries and replace them with an ellipsis. packages/coding-agent/src/session/settings.ts:323
 - [x] EXT-211 (P2) `omitThinking` (boolean; default false): Instruct upstream providers to completely omit thinking summaries from responses (where supported). packages/coding-agent/src/session/settings.ts:335
@@ -443,8 +443,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 - [x] EXT-367 (P2) `autolearn.enabled` (boolean; default false): After the agent stops, nudge it to capture lessons to memory and create/enhance isolated managed skills. packages/coding-agent/src/autolearn/settings.ts:10
 - [ ] EXT-368 (P2) `autolearn.autoContinue` (boolean; default false): When on, auto-run one private capture turn at stop (uses extra tokens). When off, only standing auto-learn guidance remains. packages/coding-agent/src/autolearn/settings.ts:23
-- [ ] EXT-369 (P2) `autolearn.minToolCalls` (number; default 5): fewest tool calls in a run before the capture nudge fires. packages/coding-agent/src/autolearn/settings.ts:38
-- [ ] EXT-370 (P2) `autolearn.maxTurns` (number; default 10): model requests allowed to one detached capture run. packages/coding-agent/src/autolearn/settings.ts:40
+- [x] EXT-369 (P2) `autolearn.minToolCalls` (number; default 5): fewest tool calls in a run before the capture nudge fires. packages/coding-agent/src/autolearn/settings.ts:38
+- [x] EXT-370 (P2) `autolearn.maxTurns` (number; default 10): model requests allowed to one detached capture run. packages/coding-agent/src/autolearn/settings.ts:40
 
 ### Settings keys: mnemopi
 
@@ -455,8 +455,8 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-375 (P3) `mnemopi.autoRecall` (boolean; default true): Recall local memories into the first turn of each session. packages/coding-agent/src/mnemopi/settings.ts:94
 - [ ] EXT-376 (P3) `mnemopi.recallRelevance` (enum {"auto", "on", "off"}; default "off"): Ask the judge model role whether each automatically recalled memory is relevant to the task before injecting it. packages/coding-agent/src/mnemopi/settings.ts:107
 - [x] EXT-377 (P3) `mnemopi.autoRetain` (boolean; default true): Retain completed conversation turns into local Mnemopi memory. packages/coding-agent/src/mnemopi/settings.ts:136
-- [ ] EXT-378 (P3) `mnemopi.polyphonicRecall` (boolean; default false): Fuse recall with graph, fact, vector and temporal voices so linked memories surface without a keyword match. packages/coding-agent/src/mnemopi/settings.ts:149
-- [ ] EXT-379 (P3) `mnemopi.enhancedRecall` (boolean; default false): Cache recall results for repeated and similar queries with identical options; any memory write clears it. packages/coding-agent/src/mnemopi/settings.ts:163
+- [x] EXT-378 (P3) `mnemopi.polyphonicRecall` (boolean; default false): Fuse recall with graph, fact, vector and temporal voices so linked memories surface without a keyword match. packages/coding-agent/src/mnemopi/settings.ts:149
+- [x] EXT-379 (P3) `mnemopi.enhancedRecall` (boolean; default false): Cache recall results for repeated and similar queries with identical options; any memory write clears it. packages/coding-agent/src/mnemopi/settings.ts:163
 - [ ] EXT-380 (P3) `mnemopi.proactiveLinking` (boolean; default false): Ingest new memories into the episodic graph as they are stored, linking them to related entities and memories. packages/coding-agent/src/mnemopi/settings.ts:177
 - [x] EXT-381 (P3) `mnemopi.noEmbeddings` (boolean; default false): Force deterministic FTS-only recall instead of vector embeddings. packages/coding-agent/src/mnemopi/settings.ts:191
 - [x] EXT-382 (P3) `mnemopi.embeddingModel` (string; default unset; env MNEMOPI_EMBEDDING_MODEL (fallback only)): Advanced: explicit embedding model id that overrides the variant. Leave empty to use mnemopi.embeddingVariant. packages/coding-agent/src/mnemopi/settings.ts:204
@@ -466,9 +466,9 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-386 (P3) `mnemopi.embeddingInputType` (boolean; default false; env MNEMOPI_EMBEDDING_INPUT_TYPE (fallback only)): Send input_type (query for recall, passage for stored memories) with embedding API requests; NVIDIA NIM asymmetric embedders require it. packages/coding-agent/src/mnemopi/settings.ts:261
 - [x] EXT-387 (P3) `mnemopi.denseMinCosine` (number; default unset; env MNEMOPI_DENSE_MIN_COSINE (fallback only)): floor for dense-vector similarity; unset uses the embedding family default. packages/coding-agent/src/mnemopi/settings.ts:277
 - [x] EXT-388 (P3) `mnemopi.llmMode` (enum {"none", "smol", "remote"}; default "smol"): Use no LLM, an online model (the MEMORY role from /models, else TINY, else @smol), or a remote OpenAI-compatible endpoint. packages/coding-agent/src/mnemopi/settings.ts:285
-- [ ] EXT-389 (P3) `mnemopi.llmBaseUrl` (string; default unset): Optional OpenAI-compatible LLM endpoint for Mnemopi remote mode. packages/coding-agent/src/mnemopi/settings.ts:309
-- [ ] EXT-390 (P3) `mnemopi.llmApiKey` (string; default unset; credential, redacted): Optional LLM API key for Mnemopi remote mode. packages/coding-agent/src/mnemopi/settings.ts:322
-- [ ] EXT-391 (P3) `mnemopi.llmModel` (string; default unset): Optional LLM model name for Mnemopi remote mode. packages/coding-agent/src/mnemopi/settings.ts:336
+- [x] EXT-389 (P3) `mnemopi.llmBaseUrl` (string; default unset): Optional OpenAI-compatible LLM endpoint for Mnemopi remote mode. packages/coding-agent/src/mnemopi/settings.ts:309
+- [x] EXT-390 (P3) `mnemopi.llmApiKey` (string; default unset; credential, redacted): Optional LLM API key for Mnemopi remote mode. packages/coding-agent/src/mnemopi/settings.ts:322
+- [x] EXT-391 (P3) `mnemopi.llmModel` (string; default unset): Optional LLM model name for Mnemopi remote mode. packages/coding-agent/src/mnemopi/settings.ts:336
 - [x] EXT-392 (P3) `mnemopi.retainEveryNTurns` (number; default 4): retain the transcript every N turns. packages/coding-agent/src/mnemopi/settings.ts:349
 - [x] EXT-393 (P3) `mnemopi.recallLimit` (number; default 8): most memories recalled per query. packages/coding-agent/src/mnemopi/settings.ts:351
 - [x] EXT-394 (P3) `mnemopi.recallContextTurns` (number; default 3): recent turns used to build the recall query. packages/coding-agent/src/mnemopi/settings.ts:353
@@ -635,7 +635,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 ### Settings keys: ssh
 
-- [ ] EXT-543 (P2) `ssh.multiplexing` (boolean; default true; env PI_SSH_MULTIPLEXING (overrides all layers)): Share one OpenSSH ControlMaster connection per host for ssh:// reads, writes and probes. Disable to pass no ControlMaster/ControlPath/ControlPersist options, so ssh_config (or an ssh wrapper) applies unmodified and every call opens its own connection. packages/coding-agent/src/ssh/settings.ts:7
+- [x] EXT-543 (P2) `ssh.multiplexing` (boolean; default true; env PI_SSH_MULTIPLEXING (overrides all layers)): Share one OpenSSH ControlMaster connection per host for ssh:// reads, writes and probes. Disable to pass no ControlMaster/ControlPath/ControlPersist options, so ssh_config (or an ssh wrapper) applies unmodified and every call opens its own connection. packages/coding-agent/src/ssh/settings.ts:7
 
 ### Settings keys: lsp
 
@@ -837,7 +837,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 - [ ] EXT-698 (P3) `images.urls.enabled` (boolean; default false): Publish outgoing images through the configured backend chain and send URL-fetching providers short URLs instead of inline base64. Falls back to inline automatically when every backend or a provider fetch fails. packages/coding-agent/src/blob-broker/settings.ts:25
 - [ ] EXT-699 (P3) `images.urls.backends` (array; default ["provider-files", "tailscale", "cloudflared", "litterbox"]): Ordered destinations tried when publishing images for provider access. packages/coding-agent/src/blob-broker/settings.ts:38
-- [ ] EXT-700 (P3) `images.urls.options` (record; default {}): per-backend options of the image URL broker. packages/coding-agent/src/blob-broker/settings.ts:52
+- [x] EXT-700 (P3) `images.urls.options` (record; default {}): per-backend options of the image URL broker. packages/coding-agent/src/blob-broker/settings.ts:52
 - [ ] EXT-701 (P3) `images.urls.credentials` (record; default {}; credential, redacted): per-backend credentials of the image URL broker. packages/coding-agent/src/blob-broker/settings.ts:58
 - [ ] EXT-702 (P3) `images.urls.command` (string; default unset): Argv template for the command backend; {file} is the image path, {mime}/{ext} optional. The last URL printed on stdout is used (e.g. pasta -b -f {file}). packages/coding-agent/src/blob-broker/settings.ts:65
 - [ ] EXT-703 (P3) `images.urls.publicBaseUrl` (string; default unset): Externally reachable base URL fronting the blob server (required for ssh, optional for direct). packages/coding-agent/src/blob-broker/settings.ts:78
@@ -907,10 +907,10 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-743 (P3) `spotlight.experiment.holdout` (number; default 0.05; env PI_SPOTLIGHT_HOLDOUT (overrides all layers)): Share of would-be cuts held out at random: the model gets the unshaped (plain) result instead, and the trace records the cut it would have made, as the counterfactual for the cuts applied. packages/coding-agent/src/spotlight/settings.ts:39
 - [x] EXT-744 (P3) `spotlight.experiment.scoreFree` (number; default 0.15; env PI_SPOTLIGHT_SCORE_FREE (overrides all layers)): Share of the results not held out that are shaped without Spotlight: the no-score fallback rules decide the cut, so score-free cuts against scored ones measure what Spotlight's ranking adds. packages/coding-agent/src/spotlight/settings.ts:51
 - [x] EXT-745 (P3) `spotlight.experiment.tools` (array; default [ALL_TOOLS] as readonly string[]; env PI_SPOTLIGHT_TOOLS (overrides all layers)): The tools whose results the experiment shapes and journals, by name (`*`: every tool). A tool left out returns its plain result and is not journaled. packages/coding-agent/src/spotlight/settings.ts:63
-- [ ] EXT-746 (P3) `spotlight.url` (string; default Stencil cloud URL + /v1/spotlight; env STENCIL_SPOTLIGHT_URL_ENV (overrides all layers)): Spotlight service endpoint. packages/coding-agent/src/spotlight/settings.ts:92
-- [ ] EXT-747 (P3) `spotlight.model` (string; default "whiskers-latest"): Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model. packages/coding-agent/src/spotlight/settings.ts:100
-- [ ] EXT-748 (P3) `spotlight.thinking` (enum {"low", "med", "high", "max"}; default "med"): thinking option of Spotlight requests. packages/coding-agent/src/spotlight/settings.ts:114
-- [ ] EXT-749 (P3) `spotlight.timeoutMs` (number; default 5000): Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. packages/coding-agent/src/spotlight/settings.ts:122
+- [x] EXT-746 (P3) `spotlight.url` (string; default Stencil cloud URL + /v1/spotlight; env STENCIL_SPOTLIGHT_URL_ENV (overrides all layers)): Spotlight service endpoint. packages/coding-agent/src/spotlight/settings.ts:92
+- [x] EXT-747 (P3) `spotlight.model` (string; default "whiskers-latest"): Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model. packages/coding-agent/src/spotlight/settings.ts:100
+- [x] EXT-748 (P3) `spotlight.thinking` (enum {"low", "med", "high", "max"}; default "med"): thinking option of Spotlight requests. packages/coding-agent/src/spotlight/settings.ts:114
+- [x] EXT-749 (P3) `spotlight.timeoutMs` (number; default 5000): Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. packages/coding-agent/src/spotlight/settings.ts:122
 
 ### Settings keys: perf
 
@@ -921,7 +921,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 ### Settings keys: auxiliary models
 
 - [x] EXT-753 (P2) `models.noJudge` (boolean; default false): Restrict judge calls to the active session's provider. packages/coding-agent/src/config/auxiliary-model-policy.ts:4
-- [ ] EXT-754 (P2) `models.noSpotlight` (boolean; default false): Restrict Spotlight calls to the active session's provider. packages/coding-agent/src/config/auxiliary-model-policy.ts:7
+- [x] EXT-754 (P2) `models.noSpotlight` (boolean; default false): Restrict Spotlight calls to the active session's provider. packages/coding-agent/src/config/auxiliary-model-policy.ts:7
 - [x] EXT-755 (P2) `models.offline` (boolean; default false): Apply both auxiliary-model provider restrictions. packages/coding-agent/src/config/auxiliary-model-policy.ts:10
 
 ### Settings keys: live
@@ -1034,7 +1034,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-837 (P2) OpenCode mapping: `local`→stdio, `remote`→http, command arrays split into command+args, `environment` or `env`, oauth fields copied. packages/coding-agent/src/discovery/opencode.ts:200
 - [x] EXT-838 (P2) OpenCode `.opencode/skills/` and `.opencode/commands/*.md` (frontmatter name/description/`side`), gated by `commands.enableOpencodeProject`. packages/coding-agent/src/discovery/opencode.ts:240
 - [x] EXT-839 (P2) Standalone project `mcp.json` / `.mcp.json` at cwd (priority 5) with `${VAR}` expansion; parse failure warns `Failed to parse JSON in <path>`. packages/coding-agent/src/discovery/mcp-json.ts:160
-- [ ] EXT-840 (P2) `${VAR}` and `${VAR:-default}` expand in server configs; unknown variables stay literal; default also applies to empty values. packages/coding-agent/src/discovery/helpers.ts:430
+- [x] EXT-840 (P2) `${VAR}` and `${VAR:-default}` expand in server configs; unknown variables stay literal; default also applies to empty values. packages/coding-agent/src/discovery/helpers.ts:430
 - [ ] EXT-841 (P2) `.agent(s)/{skills,rules,prompts,commands}` load from project ancestors and home. packages/coding-agent/src/discovery/agents.ts:110
 - [x] EXT-842 (P3) SSH hosts come from managed omp `ssh.json` paths, cwd `ssh.json`/`.ssh.json` (`hosts` map with `host,username,port,compat,key|keyPath,description`; `Missing host for SSH entry: <n>`). packages/coding-agent/src/discovery/ssh.ts:25
 - [x] EXT-843 (P3) SSH aliases also come from `~/.ssh/config` and `/etc/ssh/ssh_config` (Include up to 16 deep, wildcard and negated hosts skipped). packages/coding-agent/src/discovery/ssh-config.ts:12
@@ -1082,17 +1082,17 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-876 (P2) Buffers are per stream (text, thinking, each tool call id) and reset at turn start, message start and provider restart; each block gets a final whole-buffer check at its end. packages/coding-agent/src/export/ttsr.ts:1162
 - [ ] EXT-877 (P2) `ttsr.interruptMode` (rule `interruptMode` wins): `always` (default) interrupts any match, `prose-only` text/thinking, `tool-only` tools, `never` none; bundled rules use `never`. docs/ttsr-injection-lifecycle.md:109
 - [ ] EXT-878 (P2) An interrupting match aborts the stream at once (other calls of the batch get `TTSR interrupt on another tool call`), waits 50ms, and retries with a hidden `ttsr-injection` message built from `prompts/system/ttsr-interrupt.md` (`<system-interrupt reason="rule_violation" rule="…" path="…">`). packages/coding-agent/src/session/ttsr-coordinator.ts:818
-- [ ] EXT-879 (P2) `ttsr.contextMode=discard` (default) removes the partial assistant output before the retry; `keep` leaves it. packages/coding-agent/src/session/ttsr-coordinator.ts:826
+- [x] EXT-879 (P2) `ttsr.contextMode=discard` (default) removes the partial assistant output before the retry; `keep` leaves it. packages/coding-agent/src/session/ttsr-coordinator.ts:826
 - [ ] EXT-880 (P2) A non-interrupting tool match delivers `ttsr-tool-reminder.md` as a developer message after the call's result (tool output unchanged); bundled rules say the model should check, user rules say it must comply. packages/coding-agent/src/session/ttsr-coordinator.ts:66
 - [ ] EXT-881 (P2) A non-interrupting text/thinking match queues a `ttsr-prose-notice.md` follow-up after a successful message and continues after 1ms. packages/coding-agent/src/session/ttsr-coordinator.ts:202
 - [ ] EXT-882 (P2) `ttsr.repeatMode=once` (default) fires a rule once per session, surviving `/clear` and compaction; `/new` resets. packages/coding-agent/src/export/ttsr.ts:1204
-- [ ] EXT-883 (P2) `after-gap` re-arms after `ttsr.repeatGap` (10) completed turns; rule frontmatter `repeatMode: always` means once per turn. packages/coding-agent/src/export/ttsr.ts:611
-- [ ] EXT-884 (P2) Fired rule names persist as `ttsr_injection` session entries and are restored on resume at turn age 0. packages/coding-agent/src/session/session-manager.ts:5170
+- [x] EXT-883 (P2) `after-gap` re-arms after `ttsr.repeatGap` (10) completed turns; rule frontmatter `repeatMode: always` means once per turn. packages/coding-agent/src/export/ttsr.ts:611
+- [x] EXT-884 (P2) Fired rule names persist as `ttsr_injection` session entries and are restored on resume at turn age 0. packages/coding-agent/src/session/session-manager.ts:5170
 - [ ] EXT-885 (P2) `question` rules are judged by model role `judge` after each output (text, thinking, each tool call), one request per output, content cut to 32000 Jev tokens, fire at probability ≥0.7. packages/coding-agent/src/export/ttsr.ts:104
 - [ ] EXT-886 (P2) A judged hit sends `ttsr-warning.md` as an aside (joins the run without interrupting, starts a turn when idle). docs/ttsr-injection-lifecycle.md:324
 - [ ] EXT-887 (P2) The TUI hides the aborted stop as a failure and shows a rule notification; `ttsr_triggered` reaches extensions, hooks and custom-tool `onSession`. docs/ttsr-injection-lifecycle.md:251
 - [ ] EXT-888 (P3) `ttsr.judge=auto` judges only with a native judge model, `on` with any model, `off` never; the run waits up to 5s for pending verdicts before yielding; failures deliver nothing. packages/coding-agent/src/session/ttsr-coordinator.ts:90
-- [ ] EXT-889 (P3) `omp ttsr list|test|scan` inspect rules; `test` and `scan` never call the judge. packages/coding-agent/src/cli/ttsr-cli.ts:46
+- [x] EXT-889 (P3) `omp ttsr list|test|scan` inspect rules; `test` and `scan` never call the judge. packages/coding-agent/src/cli/ttsr-cli.ts:46
 - [ ] EXT-890 (P3) `/omfg` drafts a rule from a complaint, validates it against conversation history and offers to save it. docs/ttsr-injection-lifecycle.md:330
 
 ### Hooks
@@ -1245,12 +1245,12 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-1009 (P2) `${VAR}` and `${VAR:-default}` expand in OMP-native and root files; unresolved stay literal. docs/mcp-config.md:412
 - [ ] EXT-1010 (P2) At connect, `env` and `headers` values starting `!` run as a shell command (10s, stdout trimmed, cached; rerun on reconnect or 401/403; failure omits the key, retried after 30s); else a value naming a set env var is replaced, else literal. docs/mcp-config.md:436
 - [ ] EXT-1011 (P2) Portable Agent Plugin servers expand only `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`, keep other values literal and lock headers to the origin. docs/mcp-config.md:432
-- [ ] EXT-1012 (P2) Claude marketplace plugin timeouts under 1000 are ignored with a warning. docs/mcp-config.md:113
+- [x] EXT-1012 (P2) Claude marketplace plugin timeouts under 1000 are ignored with a warning. docs/mcp-config.md:113
 - [ ] EXT-1013 (P2) Built-in drops: browser MCP servers while the browser prelude is callable; Codex `node_repl` while eval JS is on (`mcp.builtinTransforms`); Exa servers when native Exa search covers them. docs/mcp-config.md:611
-- [ ] EXT-1014 (P2) `mcp.allowedServers` / `--only-mcp a,b` load only the named servers. docs/mcp-config.md:513
+- [x] EXT-1014 (P2) `mcp.allowedServers` / `--only-mcp a,b` load only the named servers. docs/mcp-config.md:513
 - [x] EXT-1015 (P2) ACP sessions load only host-passed servers plus `mcp.acpServers` names; a host server wins a name clash. docs/mcp-config.md:523
 - [x] EXT-1016 (P2) Writers add `$schema`, reject `Server "n" already exists in <path>` and `Server "n" not found in <path>`; disable/enable of foreign-sourced servers uses the user lists, not the foreign file. packages/coding-agent/src/mcp/config-writer.ts:169
-- [ ] EXT-1017 (P2) Named profiles use their own user `mcp.json`. docs/mcp-config.md:20
+- [x] EXT-1017 (P2) Named profiles use their own user `mcp.json`. docs/mcp-config.md:20
 
 ### MCP startup and tools
 
@@ -1265,7 +1265,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [ ] EXT-1026 (P2) Tool approval policies are written against the `mcp__` registry names, also for namespaced members. packages/coding-agent/src/mcp/tool-bridge.ts:879
 - [x] EXT-1027 (P2) A call to a server still connecting answers `MCP server "s" is still connecting; tool "t" is not yet available. Retry after the MCP connection completes.`. packages/coding-agent/src/sdk.ts:680
 - [ ] EXT-1028 (P2) Print/json mode waits for every server to list tools up to `OMP_MCP_TIMEOUT_MS` (30s); stragglers are named on stderr, `OMP_MCP_REQUIRE_READY=1` exits 1. docs/mcp-config.md:117
-- [ ] EXT-1029 (P2) Timeouts: `OMP_MCP_TIMEOUT_MS` over server `timeout`, default 10 min for tool calls (at least the tool's own timeout arg + 30s), 30s otherwise; progress restarts the deadline up to 1h. docs/mcp-protocol-transports.md:48
+- [x] EXT-1029 (P2) Timeouts: `OMP_MCP_TIMEOUT_MS` over server `timeout`, default 10 min for tool calls (at least the tool's own timeout arg + 30s), 30s otherwise; progress restarts the deadline up to 1h. docs/mcp-protocol-transports.md:48
 - [x] EXT-1030 (P2) Cancel or deadline sends `notifications/cancelled` and fails the call at once. docs/mcp-protocol-transports.md:48
 - [x] EXT-1031 (P2) A retryable failure (connect, reset, closed, HTTP 404/502/503, expired session) reconnects and retries once; a request that may have reached the server is never replayed. packages/coding-agent/src/mcp/tool-bridge.ts:88
 - [x] EXT-1032 (P2) List-changed notifications refresh tools, resources and prompts live. packages/coding-agent/src/mcp/manager.ts:704
@@ -1278,7 +1278,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 
 - [ ] EXT-1037 (P2) Resources and templates are read with `read mcp://<uri>`; the prompt lists them. packages/coding-agent/src/sdk.ts:665
 - [ ] EXT-1038 (P2) With `mcp.notifications` on, resource subscriptions are opened and updates are injected into the session (`server="…" uri=…`, hint to read). packages/coding-agent/src/sdk.ts:7547
-- [ ] EXT-1039 (P2) Each server prompt becomes the slash command `/<server>:<prompt>`; arguments positional or `name=value`, missing required ones throw `Missing required argument(s) for /s:p: … — usage: …`. packages/coding-agent/src/sdk.ts:1813
+- [x] EXT-1039 (P2) Each server prompt becomes the slash command `/<server>:<prompt>`; arguments positional or `name=value`, missing required ones throw `Missing required argument(s) for /s:p: … — usage: …`. packages/coding-agent/src/sdk.ts:1813
 
 ### MCP transports and protocol
 
