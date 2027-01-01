@@ -361,19 +361,32 @@ async function plain(event, scope) {
 }
 
 /** Shutdown handlers run side by side, each with a short limit. */
-async function shutdown(event) {
+async function shutdown(event, list = extensions) {
 	const runs = [];
-	for (const extension of extensions) {
+	for (const extension of list) {
 		for (const handler of extension.handlers.get(event.type) ?? []) runs.push(runHandler(extension, handler, event, { limit: limits.shutdown }));
 	}
 	await Promise.all(runs);
 }
 
+/** How the session started, once it has; extensions that come later are told. */
+let start;
+
+/** Tells extensions that joined a running session about its start. */
+export async function startThem(list) {
+	if (!start) return;
+	for (const extension of list) for (const handler of extension.handlers.get(start.type) ?? []) await runHandler(extension, handler, start);
+}
+
+/** Lets extensions end, active or not. */
+export const endThem = (list, reason) => shutdown({ type: "session_shutdown", reason }, list);
+
 /** Delivers one event; the answer is what its handlers decided together. */
 export async function emit(event, scope = {}) {
 	// An abort signal cannot travel, so events that have one get it here.
 	if (scope.signal && (event.type === "session_stop" || event.type.startsWith("session_before_"))) event.signal = scope.signal;
-	const rule = event.type === "session_shutdown" ? shutdown : (RULES[event.type] ?? plain);
+	if (event.type === "session_start") start = event;
+	const rule = event.type === "session_shutdown" ? ended => shutdown(ended) : (RULES[event.type] ?? plain);
 	const result = await rule(event, scope);
 	flushRegistry();
 	return result;
