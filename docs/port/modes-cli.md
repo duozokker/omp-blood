@@ -239,15 +239,15 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 
 ### RPC: sessions, history, bash
 
-- [ ] CLI-164 (P1) `new_session {parentSession?,sessionId?}` returns `{cancelled}`; a taken or malformed id fails and keeps the current session. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2678
+- [x] CLI-164 (P1) `new_session {parentSession?,sessionId?}` returns `{cancelled}`; a taken or malformed id fails and keeps the current session. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2678
 - [x] CLI-165 (P1) `get_messages` returns all messages; `get_messages_page {cursor?,limit? (default 100, 1–256)}` returns `{messages,totalMessages,nextCursor?}` with codes `session_busy`, `stale_cursor`, about 768 KiB of content per page. packages/coding-agent/src/modes/rpc/rpc-messages.ts:1
 - [ ] CLI-166 (P1) `bash {command,excludeFromContext?}` runs concurrently and answers when done (recorded in the transcript; excluded from context like `!!` when true, non-boolean rejected); `abort_bash` cancels. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3248
-- [ ] CLI-167 (P2) `switch_session {sessionPath|sessionId, provider?,modelId?}`: `Give sessionPath or sessionId, not both`, `sessionPath or sessionId is required`, `Session "<id>" not found`, `provider and modelId must be given together`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:1150
-- [ ] CLI-168 (P2) `open_session {sessionDir?,sessionId?,provider?,modelId?}` → `{cancelled,resumed,sessionId,sessionFile}`: newest session of the dir, else new; needs persistence (`open_session requires session persistence (omit --no-session)`). packages/coding-agent/src/modes/rpc/rpc-mode.ts:1065
-- [ ] CLI-169 (P2) `clear_context` clears in place returning `{droppedCount}`; busy fails with code `session_busy`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2655
-- [ ] CLI-170 (P2) `branch {entryId}`, `fork {entryId?}` (copy path to entry plus artifacts into a new file), busy → `session_busy`; `get_branch_messages` lists branch points. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2680
+- [x] CLI-167 (P2) `switch_session {sessionPath|sessionId, provider?,modelId?}`: `Give sessionPath or sessionId, not both`, `sessionPath or sessionId is required`, `Session "<id>" not found`, `provider and modelId must be given together`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:1150
+- [x] CLI-168 (P2) `open_session {sessionDir?,sessionId?,provider?,modelId?}` → `{cancelled,resumed,sessionId,sessionFile}`: newest session of the dir, else new; needs persistence (`open_session requires session persistence (omit --no-session)`). packages/coding-agent/src/modes/rpc/rpc-mode.ts:1065
+- [x] CLI-169 (P2) `clear_context` clears in place returning `{droppedCount}`; busy fails with code `session_busy`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2655
+- [x] CLI-170 (P2) `branch {entryId}`, `fork {entryId?}` (copy path to entry plus artifacts into a new file), busy → `session_busy`; `get_branch_messages` lists branch points. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2680
 - [ ] CLI-171 (P2) `navigate_tree {entryId,summarize?,customInstructions?}` → `{cancelled,aborted?,editorText?}`; codes `entry_not_found`, `session_busy`, `ask_reanswer_unsupported`; `abort_branch_summary` stops the summary. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2732
-- [ ] CLI-172 (P2) `get_entries {since?}` → `{entries,leafId}` in append order (code `unknown_since`); `get_tree` → `{tree,leafId}`; `set_label {entryId,label?}`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2941
+- [x] CLI-172 (P2) `get_entries {since?}` → `{entries,leafId}` in append order (code `unknown_since`); `get_tree` → `{tree,leafId}`; `set_label {entryId,label?}`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:2941
 - [ ] CLI-173 (P2) `get_session_stats`, `get_context_breakdown` (`{contextWindow,usedTokens,autoCompactBufferTokens,freeTokens,thresholdTokens?,categories}`), `get_session_lease {sessionIds}` → `{held,unknown}`, `export_html {outputPath?}`, `get_last_assistant_text`. packages/coding-agent/src/modes/rpc/rpc-mode.ts:3268
 - [ ] CLI-174 (P2) `set_session_name` (`Session name cannot be empty`), `handoff {customInstructions?,local?}` → `{savedPath?}|null` (`Local handoff does not take custom instructions`). packages/coding-agent/src/modes/rpc/rpc-mode.ts:3310
 
