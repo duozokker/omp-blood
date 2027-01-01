@@ -1,0 +1,426 @@
+/// The conversation as chat completions messages. Hosts agree on the frame and on little else; the catalogue's switches say what
+/// each one wants back.
+namespace omp.llm.wire
+
+priv const BRIDGE: str = "I have processed the tool results."
+
+/// The wire's form of a call id. A pipe is part of the id only in turns this very model wrote.
+pub fn chat_call_id(m: omp.core.Model, id: str, is_own: bool) -> str {
+    if omp.llm.quirk(m, "requiresMistralToolIds") {
+        let out = ""
+        for i in 0..id.len() { if out.len() < 9 && std.text.is_ascii_alnum(id.byte(i)) { out.push_byte(id.byte(i)) } }
+        let filler = "ABCDEFGHI"
+        out.push(filler[0..9 - out.len()])
+        return out
+    }
+    if !is_own && (try id.find("|")) is .Ok(at) { return omp.core.clip(omp.llm.plain_call_id(id[0..at].clone()), 40) }
+    if omp.llm.quirk(m, "usesOpenAIToolCallIdLimit") { omp.core.clip(id, 40) } else { id.clone() }
+}
+
+priv fn takes(m: omp.core.Model, kind: str) -> bool { omp.core.items_at(m.raw, "input").contains(.Str(kind.clone())) }
+priv fn takes_images(m: omp.core.Model) -> bool { m.images && !omp.llm.quirk(m, "stripImageInput") }
+
+priv fn message(role: str, move content: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("role", role)
+    o.put("content", move content)
+    omp.core.Obj.done(move o)
+}
+
+priv fn wrapped(kind: str, move inner: omp.core.Obj) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", kind)
+    o.put(kind, omp.core.Obj.done(move inner))
+    omp.core.Obj.done(move o)
+}
+
+/// User and tool content in the parts the model takes.
+priv struct ChatMedia {
+    texts: Vec<str> = []
+    parts: Vec<std.json.Value> = []
+    /// Pictures and clips only: a tool message carries text alone, the rest follows behind it.
+    media: Vec<std.json.Value> = []
+    has_images: bool = false
+    has_clips: bool = false
+}
+
+priv fn ChatMedia.say(mut c: ChatMedia, text: str) {
+    c.texts.push(text.clone())
+    if !text.trim().is_empty() { c.parts.push(text_block(text)) }
+}
+
+priv fn ChatMedia.attach(mut c: ChatMedia, part: std.json.Value) {
+    c.parts.push(part.clone())
+    c.media.push(part.clone())
+}
+
+priv fn ChatMedia.image(mut c: ChatMedia, m: omp.core.Model, data: str, mime: str, carry: Vec<(str, std.json.Value)>, is_user: bool) {
+    c.has_images = true
+    if !takes_images(m) { return }
+    let url = match omp.core.field(carry, "url") { .Some(.Str(u)) => u.clone(), _ => "" }
+    if url.is_empty() && omp.llm.is_lost_blob(data) {
+        c.attach(text_block(omp.llm.LOST_BLOB))
+        return
+    }
+    let o = omp.core.Obj.new()
+    o.text("url", if url.is_empty() { "data:$mime;base64,$data" } else { url })
+    if is_user { if omp.core.field(carry, "detail") is .Some(.Str(d)) { if d != "original" && !d.is_empty() { o.text("detail", d) } } }
+    c.attach(wrapped("image_url", move o))
+}
+
+priv fn ChatMedia.clip(mut c: ChatMedia, m: omp.core.Model, v: std.json.Value, kind: str) {
+    let data = omp.core.text_or(v, "data", "")
+    let mime = std.text.ascii_lower_str(omp.core.text_or(v, "mimeType", ""))
+    if kind == "video" {
+        if data.is_empty() || !takes(m, "video") {
+            match omp.core.at(v, "preview") {
+                .Some(p) => if omp.core.Block.from_json(p) is .Image { data: still, mime: still_mime, carry } { c.image(m, still, still_mime, carry, true) },
+                .None => c.say(omp.llm.NO_VIDEO),
+            }
+            return
+        }
+        let o = omp.core.Obj.new()
+        o.text("url", "data:${omp.core.text_or(v, "mimeType", "")};base64,$data")
+        c.has_clips = true
+        c.texts.push("(video attached in following user message)")
+        c.attach(wrapped("video_url", move o))
+        return
+    }
+    let format = match mime { "audio/wav" | "audio/x-wav" | "audio/wave" => "wav", "audio/mpeg" | "audio/mp3" => "mp3", _ => "" }
+    if omp.llm.is_lost_blob(data) || !takes(m, "audio") {
+        c.say(omp.llm.NO_AUDIO)
+        return
+    }
+    if format.is_empty() {
+        c.say("[audio omitted: Chat Completions requires WAV or MP3]")
+        return
+    }
+    let o = omp.core.Obj.new()
+    o.text("data", data)
+    o.text("format", format)
+    c.has_clips = true
+    c.texts.push("(audio attached in following user message)")
+    c.attach(wrapped("input_audio", move o))
+}
+
+priv fn chat_media(m: omp.core.Model, content: Vec<omp.core.Block>, is_user: bool) -> ChatMedia {
+    let c = ChatMedia {}
+    for b in content {
+        match b {
+            .Text { text, .. } => c.say(text),
+            .Image { data, mime, carry } => c.image(m, data, mime, carry, is_user),
+            .Other(v) => if omp.llm.is_one(kind_of(v), ["audio", "video"]) { c.clip(m, v, kind_of(v)) },
+            _ => {},
+        }
+    }
+    c
+}
+
+/// What one user or developer message becomes, or nothing when it says nothing.
+priv fn chat_user(m: omp.core.Model, msg: omp.core.Message) -> Option<std.json.Value> {
+    if msg.plain {
+        let role = if msg.role == .Developer && omp.llm.quirk(m, "supportsDeveloperRole") { "developer" } else { "user" }
+        return if msg.text().trim().is_empty() { .None } else { .Some(message(role, .Str(msg.text()))) }
+    }
+    let c = chat_media(m, msg.content, true)
+    if c.has_images && !takes_images(m) { c.parts.push(text_block(omp.llm.NO_VISION)) }
+    if c.parts.is_empty() { .None } else { .Some(message("user", omp.core.list(c.parts))) }
+}
+
+/// The filler some hosts accept where a turn with calls has no reasoning.
+priv fn has_filler(m: omp.core.Model) -> bool {
+    omp.llm.quirk(m, "requiresReasoningContentForToolCalls") && omp.llm.quirk(m, "allowsSyntheticReasoningContentForToolCalls") && omp.llm.is_one(omp.llm.quirk_text(m, "thinkingFormat"), ["openai", "openrouter", "zai"])
+}
+
+/// Whether the host gets the model's own earlier thinking back as text.
+pub fn returns_thinking(m: omp.core.Model) -> bool {
+    omp.llm.quirk(m, "mistralReasoningContentParts") || omp.llm.quirk(m, "requiresThinkingAsText") || omp.llm.quirk(m, "requiresReasoningContentForToolCalls")
+        || omp.llm.quirk_text(m, "thinkingFormat") == "zai" && m.reasoning || omp.llm.quirk(m, "replayReasoningContent")
+}
+
+priv fn own_field(m: omp.core.Model) -> str {
+    let named = omp.llm.quirk_text(m, "reasoningContentField")
+    if named.is_empty() { "reasoning_content" } else { named }
+}
+
+priv struct Thought { text: str, signature: str }
+
+priv fn thoughts_of(msg: omp.core.Message) -> Vec<Thought> {
+    let out: Vec<Thought> = []
+    for b in msg.content { if b is .Thinking { text, signature, .. } {
+        let from = signature ?? ""
+        out.push(Thought { text: text.clone(), signature: from.clone() })
+    } }
+    out
+}
+
+priv fn joined(thoughts: Vec<Thought>, by: str) -> str { std.text.join(thoughts.map({ t => t.text.clone() }), by) }
+
+/// One string: some hosts show the model a list of parts literally. Another model's thinking gets a paragraph of its own.
+priv fn answer_text(msg: omp.core.Message) -> str {
+    let kept: Vec<(str, bool)> = []
+    for b in msg.content { if b is .Text { text, carry } { if !text.trim().is_empty() { kept.push((text.clone(), omp.llm.has_mark(carry, omp.llm.DEMOTED))) } } }
+    let out = ""
+    for i in 0..kept.len() {
+        out.push(kept[i].0)
+        if kept[i].1 && i + 1 < kept.len() { out.push("\n") }
+    }
+    out
+}
+
+/// Puts the thinking where this host reads it: a field, the text, or typed parts.
+priv fn put_thoughts(m: omp.core.Model, msg: omp.core.Message, mut a: omp.llm.Node) {
+    let said = thoughts_of(msg).filter({ t => !t.text.trim().is_empty() })
+    if said.is_empty() { return }
+    let told = reasoning_field(said[0].signature)
+    if omp.llm.quirk(m, "mistralReasoningContentParts") {
+        let first = omp.core.Obj.new()
+        first.text("type", "thinking")
+        first.list("thinking", said.map({ t => text_block(t.text) }))
+        let parts: Vec<std.json.Value> = [omp.core.Obj.done(move first)]
+        for b in msg.content { if b is .Text { text, .. } { if !text.trim().is_empty() { parts.push(text_block(text)) } } }
+        a.set("content", omp.core.list(move parts))
+    } else if omp.llm.quirk(m, "requiresThinkingAsText") {
+        let thinking = std.text.join(said.map({ t => omp.llm.thinking_as_text(m, t.text) }), " ")
+        let answer = a.text("content") ?? ""
+        a.set("content", .Str(if answer.is_empty() { thinking } else { "$thinking $answer" }))
+    } else if omp.llm.quirk(m, "requiresReasoningContentForToolCalls") {
+        let field = if omp.llm.quirk(m, "allowsSyntheticReasoningContentForToolCalls") && !told.is_empty() { told } else { own_field(m) }
+        a.set(field, .Str(joined(said, "\n")))
+    } else if omp.llm.quirk_text(m, "thinkingFormat") == "zai" && m.reasoning {
+        a.set(own_field(m), .Str(joined(said, "\n")))
+    } else if omp.llm.quirk(m, "replayReasoningContent") {
+        a.set(if told.is_empty() { own_field(m) } else { told }, .Str(joined(said, "\n")))
+    }
+}
+
+priv fn has_reasoning(a: omp.llm.Node) -> bool { REASONING_FIELDS.any({ f => a.has(f) }) }
+
+/// Hosts that check for reasoning on such a turn get something, if only an empty text.
+priv fn put_missing_reasoning(m: omp.core.Model, msg: omp.core.Message, mut a: omp.llm.Node) {
+    let has_calls = msg.content.any({ b => b is .Call(_) })
+    if has_reasoning(a) || !(has_calls || omp.llm.quirk(m, "requiresReasoningContentForAllAssistantTurns")) { return }
+    if omp.llm.quirk(m, "requiresReasoningContentForToolCalls") && !omp.llm.quirk(m, "allowsSyntheticReasoningContentForToolCalls") {
+        let all = thoughts_of(msg)
+        let is_known = !all.is_empty() && !reasoning_field(all[0].signature).is_empty()
+        a.set(own_field(m), .Str(if is_known { joined(all, "\n") } else { omp.llm.quirk_text(m, "syntheticReasoningContentFallback") }))
+    } else if has_calls && has_filler(m) { a.set(own_field(m), .Str(".")) }
+}
+
+/// Anthropic's signed thinking as a LiteLLM proxy passes it through.
+priv fn proxy_thinking(m: omp.core.Model, msg: omp.core.Message) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in msg.content {
+        let o = omp.core.Obj.new()
+        match b {
+            .Thinking { text, signature: .Some(s), .. } => {
+                if !is_proxy_signature(s) { continue }
+                o.text("type", "thinking")
+                o.text("thinking", text)
+                o.text("signature", s)
+            },
+            .Other(v) => {
+                let data = omp.core.text_or(v, "data", "")
+                if kind_of(v) != "redactedThinking" || omp.llm.quirk(m, "encryptedReasoningTrace") && is_encrypted_trace(data) { continue }
+                o.text("type", "redacted_thinking")
+                o.text("data", data)
+            },
+            _ => continue,
+        }
+        out.push(omp.core.Obj.done(move o))
+    }
+    out
+}
+
+priv fn call_item(m: omp.core.Model, call: omp.core.ToolCall, id: str) -> std.json.Value {
+    let signed = call_signatures(call)
+    let f = omp.core.Obj.new()
+    f.text("name", call.name)
+    f.text("arguments", if call.arguments is .Object { .. } { call.arguments.encode() } else { "{}" })
+    if signed.text("function") is .Some(s) { f.text("thought_signature", s) }
+    let o = omp.core.Obj.new()
+    o.text("id", id)
+    o.text("type", "function")
+    o.put("function", omp.core.Obj.done(move f))
+    if gemini_extra(signed.get("perCall") ?? .Null) is .Some(x) { o.put("extra_content", x) }
+    omp.core.Obj.done(move o)
+}
+
+/// Ids as this request spells them, for the results that follow.
+priv struct ChatIds { rows: Vec<(str, str)> = [] }
+
+priv fn ChatIds.of(ids: ChatIds, m: omp.core.Model, id: str) -> str {
+    for r in ids.rows { if r.0 == id { return r.1.clone() } }
+    chat_call_id(m, id, false)
+}
+
+priv fn chat_assistant(m: omp.core.Model, msg: omp.core.Message, mut ids: ChatIds) -> Option<std.json.Value> {
+    let is_own = msg.provider == m.provider && msg.api == m.api && msg.model == m.id
+    let a = omp.llm.Node {}
+    a.set("role", .Str("assistant"))
+    let answer = answer_text(msg)
+    a.set("content", if answer.is_empty() { .Null } else { .Str(answer) })
+    put_thoughts(m, msg, mut a)
+    let blocks = proxy_thinking(m, msg)
+    if !blocks.is_empty() { a.set("thinking_blocks", omp.core.list(move blocks)) }
+    if omp.llm.quirk(m, "encryptedReasoningTrace") {
+        for b in msg.content {
+            // The endpoint decrypts one trace and ignores the field when it holds two.
+            if b is .Other(v) { if kind_of(v) == "redactedThinking" && is_encrypted_trace(omp.core.text_or(v, "data", "")) {
+                for f in REASONING_FIELDS { if f != own_field(m) { a.drop(f) } }
+                a.set(own_field(m), .Str(omp.core.text_or(v, "data", "")))
+                break
+            } }
+        }
+    }
+    put_missing_reasoning(m, msg, mut a)
+    let has_field = has_reasoning(a)
+    let calls: Vec<std.json.Value> = []
+    let is_renamed = false
+    ids.rows = []
+    for call in msg.calls() {
+        let id = chat_call_id(m, call.id, is_own)
+        if id != call.id { is_renamed = true }
+        calls.push(call_item(m, call, id))
+        ids.rows.push((call.id.clone(), id))
+    }
+    let has_calls = !calls.is_empty()
+    if has_calls { a.set("tool_calls", omp.core.list(move calls)) }
+    for call in msg.calls() {
+        if call_signatures(call).get("message") is .Some(signature) {
+            omp.core.each_field(signature) { k, v => a.set(k, v.clone()) }
+            break
+        }
+    }
+    if omp.llm.quirk(m, "reasoningOpaqueReplay") && is_own && !is_renamed && msg.stop != .Error && msg.stop != .Aborted {
+        if opaque_state(msg) is .Some((opaque, text)) {
+            a.set("reasoning_opaque", .Str(opaque.clone()))
+            if !text.is_empty() { a.set("reasoning_text", .Str(text.clone())) }
+            has_field = true
+        }
+    }
+    let details = reasoning_details(m, msg)
+    if !details.is_empty() { a.set("reasoning_details", omp.core.list(move details)) }
+    let is_silent = a.get("content") is .Some(.Null)
+    if is_silent {
+        if !has_calls && !has_field { return .None }
+        a.set("content", .Str(if has_calls && omp.llm.quirk(m, "requiresAssistantContentForToolCalls") { "." } else { "" }))
+    }
+    .Some(a.done())
+}
+
+/// The latest state a provider wants back unread, with the text it belongs to.
+priv fn opaque_state(msg: omp.core.Message) -> Option<(str, str)> {
+    let opaque = ""
+    let text = ""
+    for t in thoughts_of(msg) {
+        let e = reasoning_envelope(t.signature) ?? ReasoningEnvelope {}
+        if !e.opaque.is_empty() { opaque = e.opaque.clone() }
+        if t.signature == "reasoning_text" || e.field == "reasoning_text" { text.push(t.text) }
+    }
+    if opaque.is_empty() { .None } else { .Some((opaque, text)) }
+}
+
+/// `reasoning_details` as received; when a rewrite of the turn lost them, the sealed ones its calls still carry.
+priv fn reasoning_details(m: omp.core.Model, msg: omp.core.Message) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for t in thoughts_of(msg) { if reasoning_envelope(t.signature) is .Some(e) { for d in (e.details ?? []) { out.push(d.clone()) } } }
+    if out.is_empty() {
+        for call in msg.calls() { if call_signatures(call).get("perCall") is .Some(v) { if gemini_extra(v) is .None { out.push(v.clone()) } } }
+    }
+    if returns_thinking(m) { return out }
+    out.filter({ d =>
+        let is_signed = match (omp.core.at(d, "signature"), omp.core.at(d, "data")) { (.None | .Some(.Null), .None | .Some(.Null)) => false, _ => true }
+        is_signed || !omp.llm.is_one(kind_of(d), ["reasoning.text", "reasoning.summary"])
+    })
+}
+
+priv fn chat_result(m: omp.core.Model, msg: omp.core.Message, c: ChatMedia, id: str) -> std.json.Value {
+    let text = std.text.join(c.texts, "\n")
+    let shown = if c.has_images && !takes_images(m) { omp.llm.with_image_note(text, true) } else if text.is_empty() && c.has_images { "(see attached image)" } else { text }
+    if omp.llm.quirk(m, "wrapToolResultJson") {
+        let o = omp.core.Obj.new()
+        o.text(if msg.is_error { "error" } else { "output" }, shown)
+        shown = omp.core.Obj.encode(move o)
+    }
+    let o = omp.core.Obj.new()
+    o.text("role", "tool")
+    o.text("content", shown)
+    o.text("tool_call_id", id)
+    if omp.llm.quirk(m, "requiresToolResultName") && !msg.tool.is_empty() { o.text("name", msg.tool) }
+    omp.core.Obj.done(move o)
+}
+
+/// The system prompt and the messages. `history` is what `replayable` answered.
+pub fn chat_messages(m: omp.core.Model, system: Vec<str>, history: Vec<omp.core.Message>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let prompts = system.filter({ s => !s.trim().is_empty() })
+    let role = if m.reasoning && omp.llm.quirk(m, "supportsDeveloperRole") { "developer" } else { "system" }
+    // One message per prompt keeps the leading ones cached when a later one changes.
+    if omp.llm.quirk_unless_off(m, "supportsMultipleSystemMessages") { for p in prompts { out.push(message(role, .Str(p.clone()))) } } else if !prompts.is_empty() { out.push(message(role, .Str(std.text.join(prompts, "\n\n")))) }
+    let needs_bridge = omp.llm.quirk(m, "requiresAssistantAfterToolResult")
+    let after_result = false
+    let ids = ChatIds {}
+    let media: Vec<std.json.Value> = []
+    let has_clips = false
+    for i in 0..history.len() {
+        let msg = history[i]
+        match msg.role {
+            .User | .Developer => {
+                if chat_user(m, msg) is .Some(v) {
+                    if needs_bridge && after_result { out.push(message("assistant", .Str(BRIDGE.clone()))) }
+                    out.push(v.clone())
+                    after_result = false
+                }
+            },
+            .Assistant => {
+                if chat_assistant(m, msg, mut ids) is .Some(v) {
+                    out.push(v.clone())
+                    after_result = false
+                }
+            },
+            .ToolResult => {
+                let c = chat_media(m, msg.content, false)
+                out.push(chat_result(m, msg, c, ids.of(m, msg.call_id)))
+                for part in c.media { media.push(part.clone()) }
+                has_clips = has_clips || c.has_clips
+                after_result = true
+                if i + 1 < history.len() && history[i + 1].role == .ToolResult || media.is_empty() { continue }
+                if needs_bridge { out.push(message("assistant", .Str(BRIDGE.clone()))) }
+                let parts: Vec<std.json.Value> = [text_block(if has_clips { "Attached media from tool result:" } else { "Attached image(s) from tool result:" })]
+                for part in media { parts.push(part.clone()) }
+                out.push(message("user", omp.core.list(move parts)))
+                media = []
+                has_clips = false
+                after_result = false
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Anthropic behind such an API caches up to a mark; it goes to the last text of the newest message that has one.
+pub fn mark_chat_cache(mut messages: Vec<std.json.Value>) {
+    let mark = std.json.Value.parse(r#"{"type":"ephemeral"}"#) ?? .Null
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let n = omp.llm.Node.of(messages[i]) ?? omp.llm.Node {}
+        if !omp.llm.is_one(n.text("role") ?? "", ["user", "assistant", "developer", "tool"]) { continue }
+        let parts: Vec<std.json.Value> = []
+        let content = n.get("content") ?? .Null
+        if content is .Str(s) { parts.push(text_block(s)) } else { parts = omp.llm.list_of(content) ?? [] }
+        let j = parts.len()
+        while j > 0 {
+            j -= 1
+            if kind_of(parts[j]) != "text" || omp.core.text_or(parts[j], "text", "").trim().is_empty() { continue }
+            let p = omp.llm.Node.of(parts[j]) ?? omp.llm.Node {}
+            p.set("cache_control", mark)
+            parts[j] = p.done()
+            n.set("content", omp.core.list(move parts))
+            messages[i] = n.done()
+            return
+        }
+    }
+}

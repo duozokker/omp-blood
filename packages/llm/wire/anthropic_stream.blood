@@ -1,0 +1,142 @@
+/// `anthropic-messages`: Anthropic's Messages API and the many hosts that copy it.
+///
+/// The parts: `anthropic_history` encodes the conversation, `anthropic_cache` places the cache marks, `anthropic_schema` the tools,
+/// `anthropic_request` puts the body together, `anthropic_headers` signs in, `anthropic_read` reads the answer. This file sends,
+/// and sends again: without what the endpoint refused (`anthropic_refused`), or after a pause when trouble passes.
+namespace omp.llm.wire
+
+priv const ATTEMPTS: u64 = 11
+priv const EMPTY_ATTEMPTS: u64 = 2
+
+priv fn known_cuts(req: omp.core.ModelRequest) -> AnthropicCuts needs { omp.llm.Learned } {
+    let notes = omp.llm.Learned.notes(omp.llm.learning_place(req))
+    let betas: Vec<str> = []
+    for n in notes { if n.starts_with("beta:") { betas.push(n[5..].clone()) } }
+    AnthropicCuts {
+        strict: notes.contains("strict"), thinking_history: notes.contains("thinking"), unsigned_thinking: notes.contains("unsigned")
+        fast: notes.contains("fast"), cache: notes.contains("cache"), cache_ttl: notes.contains("cache-ttl"), betas
+    }
+}
+
+/// Keeps for the session what an endpoint refused, once the answer proved that leaving it out helps.
+priv fn remember(req: omp.core.ModelRequest, cuts: AnthropicCuts) needs { omp.llm.Learned } {
+    let place = omp.llm.learning_place(req)
+    let rows: Vec<(str, bool)> = [("strict", cuts.strict), ("fast", cuts.fast), ("unsigned", cuts.unsigned_thinking), ("thinking", cuts.unsigned_thinking && cuts.thinking_history), ("cache", cuts.cache), ("cache-ttl", cuts.cache_ttl)]
+    for (note, is_on) in rows { if is_on { omp.llm.Learned.note(place, note) } }
+    for b in cuts.betas { omp.llm.Learned.note(place, "beta:$b") }
+}
+
+pub fn anthropic_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random, omp.llm.Learned }
+{
+    let messages = omp.llm.replayable(req) { id => omp.llm.plain_call_id(id) }
+    let cuts = known_cuts(req)
+    let attempt: u64 = 1
+    let empty: u64 = 0
+    let limit = match omp.llm.option(req, "maxHttpAttempts") { .Some(v) => v.as_u64() ?? ATTEMPTS, .None => ATTEMPTS }
+    if !on(.Start) { return omp.llm.aborted().reply(req.model, omp.llm.now_ms()) }
+    loop {
+        let body = match checked_body(config, req, messages, cuts) { .Ok(b) => b, .Err(why) => return refused_here(req, why) }
+        let r = AnthropicReading.new(req, body)
+        let failed = (try exchange(config, req, body, cuts, mut r, on)).err()
+        if failed is .None {
+            let is_paused = r.draft.message.extra("stopDetails") is .Some(_)
+            if r.draft.is_empty() && r.draft.message.stop == .Stop && !is_paused && empty < EMPTY_ATTEMPTS && !omp.llm.option_on(req, "acceptEmptyResponse") {
+                empty += 1
+                if omp.llm.pause(omp.llm.cut_off("empty completion"), empty, 500 << (empty - 1), on) { continue }
+            }
+            r.draft.release(on)
+            remember(req, cuts)
+            return settled(req, move r, cuts)
+        }
+        let t = named(failed ?? omp.llm.aborted())
+        if r.draft.is_stopped { return r.draft.fail(omp.llm.aborted(), req.model.price) }
+        if !r.has_block && cut_refused(t, req, body, mut cuts) { continue }
+        let may = if t.failure.kind == .Malformed { !r.has_content } else { !r.has_block }
+        if may && attempt < limit {
+            if omp.llm.retry_delay(config, t, attempt) is .Some(ms) {
+                if !omp.llm.pause(t, attempt, ms, on) { return r.draft.fail(omp.llm.aborted(), req.model.price) }
+                attempt += 1
+                continue
+            }
+        }
+        r.draft.release(on)
+        return r.draft.fail(with_hint(req.model, t), req.model.price)
+    }
+}
+
+/// The body, or why this conversation cannot be sent.
+pub fn checked_body(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, messages: Vec<omp.core.Message>, cuts: AnthropicCuts) -> Result<std.json.Value, str> {
+    let body = match anthropic_body(config, req, messages, cuts) { .Ok(b) => b, .Err(why) => return .Err(why) }
+    if omp.core.items_at(body, "messages").is_empty() {
+        return .Err("anthropic: refusing to send a request with no messages for model ${req.model.id} (provider ${req.model.provider}). Context had ${req.messages.len()} input messages; none survived encoding.")
+    }
+    .Ok(body)
+}
+
+priv fn refused_here(req: omp.core.ModelRequest, why: str) -> omp.core.Reply needs { std.sys.Clock } {
+    let t = omp.llm.Trouble.of(.BadRequest, why)
+    t.failure.final = true
+    t.reply(req.model, omp.llm.now_ms())
+}
+
+priv fn named(t: omp.llm.Trouble) -> omp.llm.Trouble {
+    let out = t.clone()
+    if t.message.starts_with("Provider stream ") { out.message = "Anthropic stream ${t.message[16..]}" }
+    out
+}
+
+/// A proxy that checks signatures but does not say so in the catalogue needs a setting.
+priv fn with_hint(m: omp.core.Model, t: omp.llm.Trouble) -> omp.llm.Trouble {
+    if !refuses_signature(t.message) || refuses_prefix(t.message) || omp.llm.quirk(m, "officialEndpoint") { return t.clone() }
+    let out = t.clone()
+    out.message = "Provider \"${m.provider}\" looks like an Anthropic-compatible signing proxy: it rejected a replayed unsigned thinking block. Set `compat.replayUnsignedThinking: false` under `providers.${m.provider}` in your models.yml and retry. See https://github.com/can1357/oh-my-pi/issues/4297.\n\n${t.message}"
+    out
+}
+
+priv fn settled(req: omp.core.ModelRequest, move r: AnthropicReading, cuts: AnthropicCuts) -> omp.core.Reply needs { std.sys.Clock } {
+    let names = cut_names(req, cuts)
+    if !names.is_empty() { r.draft.message.put_extra("disabledFeatures", omp.core.list(names.map({ n => std.json.Value.Str(n.clone()) }))) }
+    r.draft.settle(req.model.price)
+    omp.core.Reply { message: r.draft.message.clone() }
+}
+
+/// One request and its answer.
+priv fn exchange(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, body: std.json.Value, cuts: AnthropicCuts, mut r: AnthropicReading, on: omp.core.StreamEvent -> bool)
+    needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble }
+{
+    let headers = anthropic_headers(req, anthropic_betas(config, req, body, cuts))
+    let path = if is_subscription(req) { "/v1/messages?beta=true" } else { "/v1/messages" }
+    let request = omp.llm.json_post("${anthropic_url(req.model)}$path", headers, body.encode())?
+    let stream = omp.llm.EventStream.open(request, omp.llm.Patience { first_ms: config.first_event_ms, idle_ms: config.idle_ms })?
+    let end = try read_answer(mut stream, mut r, on, omp.llm.quirk(req.model, "sendsThinkingHeartbeat"), config.idle_ms)
+    stream.close()
+    end?
+    if r.draft.is_stopped { fail omp.llm.aborted() }
+    if !r.has_begun { fail broken("stream ended before message_start") }
+    if !r.has_ended { fail broken("stream ended before message_stop") }
+    r.finish(on)
+    if r.refusal is .Some(t) { fail t.clone() }
+}
+
+/// The server may ping for three idle periods after the last real event.
+priv const PING_PATIENCE: u64 = 3
+priv const HEARTBEAT_MS: u64 = 3_600_000
+
+priv fn read_answer(mut stream: omp.llm.EventStream, mut r: AnthropicReading, on: omp.core.StreamEvent -> bool, beats: bool, idle_ms: u64)
+    needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble }
+{
+    let real = std.time.Timer.start()
+    loop {
+        let event = stream.next()? ?? break ()
+        let v = std.json.Value.parse(event.data) ?? .Null
+        let is_ping = kind_of(v) == "ping"
+        if is_anthropic_progress(v) {
+            real = std.time.Timer.start()
+            stream.progress()
+        } else if is_ping && r.has_begun && (idle_ms == 0 || real.elapsed_ms() < idle_ms * PING_PATIENCE) { stream.progress() }
+        else if beats && !is_ping && real.elapsed_ms() < HEARTBEAT_MS { stream.progress() }
+        r.take(event.data, on)?
+        if r.is_stopped || r.draft.is_stopped { break () }
+    }
+}

@@ -1,0 +1,228 @@
+namespace omp.llm.wire
+
+priv fn kiro_model(window: u64) -> omp.core.Model {
+    omp.core.Model { id: "m", name: "m", api: "kiro-api", provider: "kiro", base_url: "https://runtime.us-east-1.kiro.dev/", images: true, context_window: window, max_tokens: 2_048 }
+}
+
+priv fn kiro_answer(id: str, move content: Vec<omp.core.Block>) -> omp.core.Message {
+    omp.core.Message { role: .Assistant, api: "kiro-api", provider: "kiro", model: "m", stop: .ToolUse, timestamp: 1, content }
+}
+
+priv fn kiro_lookup(id: str) -> omp.core.ToolCall { omp.core.ToolCall { id: id.clone(), name: "lookup", arguments: only("path", .Str(id.clone())) } }
+
+/// A question, a call and its result of `size` bytes.
+priv fn kiro_round(id: str, size: u64) -> Vec<omp.core.Message> {
+    let call = kiro_lookup(id)
+    [omp.core.Message.user("Turn $id", 1), kiro_answer(id, [.Call { call: call.clone() }]), omp.core.Message.tool_result(call, "$id:${std.text.repeat("x", size)}", false, 2)]
+}
+
+priv fn kiro_state(window: u64, messages: Vec<omp.core.Message>) -> std.json.Value needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    let req = ask(kiro_model(window))
+    req.messages = messages.clone()
+    omp.core.at(omp.core.Obj.done(kiro_body(req, omp.llm.replayable(req, { id => omp.llm.plain_call_id(id) }), [], "c")?), "conversationState") ?? .Null
+}
+
+/// The texts of all tool results, history first.
+priv fn kiro_result_texts(state: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let turns = omp.core.items_at(state, "history")
+    turns.push(omp.core.at(state, "currentMessage") ?? .Null)
+    for t in turns {
+        let context = omp.core.at(omp.core.at(t, "userInputMessage") ?? .Null, "userInputMessageContext") ?? .Null
+        for r in omp.core.items_at(context, "toolResults") { for c in omp.core.items_at(r, "content") { out.push(omp.core.text_or(c, "text", "")) } }
+    }
+    out
+}
+
+priv fn kiro_overflows(window: u64, messages: Vec<omp.core.Message>) -> bool needs { std.sys.Clock } {
+    match (try kiro_state(window, messages)) { .Ok(_) => false, .Err(t) => t.failure.kind == .ContextOverflow && t.message.starts_with("Kiro request exceeds local limit of 85000 UTF-8 bytes") }
+}
+
+test "kiro: long tool results are cut, the oldest first" {
+    provide { std.sys.Clock.Fixed } {
+        let call = kiro_lookup("big")
+        let text = std.text.repeat("é", 450_000)
+        let big: Vec<omp.core.Message> = [omp.core.Message.user("Start", 1), kiro_answer("big", [.Call { call: call.clone() }]), omp.core.Message.tool_result(call, text, false, 2)]
+        let cut = kiro_result_texts(kiro_state(1_000_000, big)?)[0]
+        let kept = cut.split("\n\n[")[0].len()
+        assert cut.len() <= 800_000 && kept > 799_000 && cut.ends_with("[Tool result truncated: only the first $kept of 900000 UTF-8 bytes were sent. Re-run the tool with a narrower scope if the omitted part is needed.]")
+
+        let all: Vec<omp.core.Message> = []
+        for id in ["h1", "h2", "h3", "now"] { for m in kiro_round(id, 300_000) { all.push(m.clone()) } }
+        let texts = kiro_result_texts(kiro_state(200_000, all)?)
+        assert texts.map({ t => t.len() < 25_001 }) == [true, true, false, false] && texts[0].starts_with("h1:xxx")
+        assert texts[2].len() == 300_003 && texts[3].len() == 300_004
+
+        let four: Vec<omp.core.Message> = []
+        for id in ["r1", "r2", "r3", "r4"] { for m in kiro_round(id, 100_000) { four.push(m.clone()) } }
+        assert kiro_overflows(20_000, four)
+        assert kiro_overflows(20_000, [omp.core.Message.user(std.text.repeat("x", 100_000), 1)])
+        let shot = omp.core.Message.user("Describe.", 1)
+        shot.content.push(.Image { data: std.text.repeat("A", 100_000), mime: "image/png", carry: [] })
+        assert kiro_overflows(20_000, [shot])
+    }
+}
+
+test "kiro: a user speaks first and last" {
+    provide { std.sys.Clock.Fixed } {
+        let turns: Vec<omp.core.Message> = []
+        for id in ["t1", "t2"] {
+            for m in kiro_round(id, 1) { turns.push(m.clone()) }
+            turns.push(kiro_answer(id, [omp.core.Block.text("$id done")]))
+        }
+        let state = kiro_state(32_000, turns)?
+        let order = omp.core.items_at(state, "history").map({ t => if omp.core.at(t, "userInputMessage") is .Some(_) { "u" } else { "a" } })
+        assert std.text.join(order, "") == "uauauaua"
+        let now = omp.core.at(omp.core.at(state, "currentMessage") ?? .Null, "userInputMessage") ?? .Null
+        assert omp.core.text_at(now, "content") == .Some("Please proceed with the task.")
+        // The tool is not offered any more, so it is declared for the sake of the history.
+        assert now.encode().contains(r#"{"toolSpecification":{"name":"lookup","description":"Tool used in conversation history.","inputSchema":{"json":{"type":"object","properties":{}}}}}"#)
+        let picture = omp.core.Message.user("", 1)
+        picture.content = [.Image { data: "Qk0=", mime: "image/bmp", carry: [] }]
+        assert (try kiro_state(32_000, [picture])) is .Err(t) && t.message == "Kiro does not support image type: image/bmp"
+    }
+}
+
+test "kiro: credentials" {
+    let arn = "arn:aws:codewhisperer:eu-central-1:123456789012:profile/p"
+    let login = KiroCredential.parse("{\"kind\":\"oauth\",\"token\":\"t\",\"region\":\"eu-central-1\",\"loginId\":\"l\",\"profileArn\":\"$arn\"}", "us-east-1")?
+    assert login.token == "t" && login.zone == "eu-central-1" && login.profile == arn
+    assert KiroCredential.parse(" ksk_a ", "us-gov-west-1")?.zone == "us-gov-west-1"
+    let refused: Vec<(str, str, str)> = [
+        (" ", "", "Kiro credential is missing"), ("sk-a", "", "Kiro API keys must use the ksk_… format"), ("ksk_a", "evil.example/", "KIRO_API_REGION is not a valid AWS region"),
+        ("{", "", "Kiro credential is not valid JSON"), (r#"{"kind":"oauth"}"#, "", "Kiro credential has no token"),
+        (r#"{"kind":"oauth","token":"t","region":"a.b/"}"#, "", "Kiro credential has an invalid region"), (r#"{"kind":"x","token":"t"}"#, "", "Kiro credential has an unknown kind"),
+        (r#"{"kind":"oauth","token":"t","region":"us-east-1"}"#, "", "Kiro login is incomplete; run /login kiro again"),
+        (r#"{"kind":"oauth","token":"t","region":"us-east-1","loginId":"l","profileArn":"x"}"#, "", "Kiro credential has an invalid profile ARN"),
+    ]
+    for (text, zone, why) in refused { assert (try KiroCredential.parse(text, zone)) is .Err(t) && t.message == why && t.failure.kind == .Auth }
+}
+
+priv fn ask_kiro(replies: Vec<(u16, Vec<u8>)>) -> Asked needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random } {
+    let script = script_of_bytes(replies.clone())
+    defer script.release_mutex()
+    http.ClientStubCtrl.clear_requests()
+    let req = as_kiro(ask(kiro_model(32_000)))
+    provide { InTurn(script) } {
+        let seen: Vec<str> = []
+        let reply = kiro_stream(omp.llm.LlmConfig {}, "", req, { e =>
+            seen.push(event_word(e))
+            true
+        })
+        asked(reply, seen)
+    }
+}
+
+test "kiro: thinking, text and calls in order, tokens from the metadata" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let a = ask_kiro([(200, events_of(r#"
+            reasoningContentEvent {"text":"thinking","signature":"sig-1"}
+            assistantResponseEvent {"content":"before tool"}
+            toolUseEvent {"toolUseId":"a","name":"first","input":"{\"x\":"}
+            toolUseEvent {"toolUseId":"b","name":"second","input":{"value":1}}
+            toolUseEvent {"toolUseId":"a","input":"1}","stop":true}
+            toolUseEvent {"toolUseId":"b","input":{"value":2},"stop":true}
+            contextUsageEvent {"contextUsagePercentage":37.5}
+            metadataEvent {"requestId":"r-1","stopReason":"TOOL_USE","tokenUsage":{"uncachedInputTokens":11,"outputTokens":7,"cacheReadInputTokens":13}}
+        "#))])
+        assert a.seen == r#"start|think0|thinking|end|text1|before tool|end|call first|{"x":|call second|1}|={"x":1}|={"value":2}"#
+        assert a.reply.failure is .None && a.reply.message.stop == .ToolUse
+        assert blocks_of(a.reply.message) == r#"think:thinking/sig-1|text:before tool|call:first{"x":1}|call:second{"value":2}"#
+        let u = a.reply.message.usage
+        assert u.input == 11 && u.output == 7 && u.cache_read == 13 && u.total == 31
+        assert a.reply.message.to_json().encode().contains(r#""contextTokens":12000"#)
+        assert a.reply.message.extra("responseId") == .Some(.Str("r-1"))
+        assert a.urls == ["https://runtime.us-east-1.kiro.dev/"] && header_of(0, "authorization") == "Bearer ksk_k" && header_of(0, "tokentype") == "API_KEY"
+        assert header_of(0, "x-amz-target") == "AmazonCodeWhispererStreamingService.GenerateAssistantResponse" && header_of(0, "content-type") == "application/x-amz-json-1.0"
+    }
+}
+
+test "kiro: credits, and tokens that nobody told" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let a = ask_kiro([(200, events_of(r#"
+            assistantResponseEvent {"content":"ok"}
+            metadataEvent {"stopReason":"END_TURN"}
+            contextUsageEvent {"contextUsagePercentage":25}
+            meteringEvent {"unit":"credit","unitPlural":"credits","usage":0.065}
+        "#))])
+        let line = a.reply.message.to_json().encode()
+        assert a.reply.message.stop == .Stop && line.contains(r#""contextTokens":8000"#) && line.contains(r#""credits":{"cost":0.065}"#) && line.contains(r#""tokensMissing":true"#)
+        let refused = ask_kiro([(403, std.bytes.of_str(r#"{"__type":"x#AccessDeniedException","message":"no"}"#))])
+        assert refused.reply.message.error == .Some("Kiro HTTP 403 AccessDeniedException: no") && !refused.reply.message.to_json().encode().contains("tokensMissing")
+    }
+}
+
+priv const KIRO_BUSY: str = r#"ThrottlingException {"message":"busy","reason":"INSUFFICIENT_MODEL_CAPACITY"}"#
+priv const KIRO_PART: str = r#"assistantResponseEvent {"content":"partial answer"}"#
+
+test "kiro: what is sent once more" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let first = events_of(r#"initial-response {"requestId":"x"}"#)
+        let part = events_of(KIRO_PART)
+        let cut_late = part.clone()
+        cut_late.push_bytes(part.view_of()[0..20])
+        let broken = events_of(KIRO_BUSY)
+        broken[8] = if broken[8] == 1u8 { 2u8 } else { 1u8 }
+        let cases: Vec<(str, u16, Vec<u8>, u64)> = [
+            ("capacity only in the text", 429, std.bytes.of_str(r#"{"__type":"ThrottlingError","message":"INSUFFICIENT_MODEL_CAPACITY"}"#), 1),
+            ("capacity", 429, std.bytes.of_str(r#"{"__type":"ThrottlingError","message":"busy","reason":"INSUFFICIENT_MODEL_CAPACITY"}"#), 2),
+            ("capacity in the stream", 200, events_of(KIRO_BUSY), 2),
+            ("capacity after billing", 200, events_of("meteringEvent {\"unit\":\"credit\",\"usage\":0.02}\n$KIRO_BUSY"), 1),
+            ("capacity after output", 200, events_of("$KIRO_PART\n$KIRO_BUSY"), 1),
+            ("tool format", 400, std.bytes.of_str(r#"{"__type":"ValidationException","message":"Invalid tool use format."}"#), 2),
+            ("other validation", 400, std.bytes.of_str(r#"{"__type":"ValidationException","message":"Missing required field."}"#), 1),
+            ("no output", 200, first.clone(), 1),
+            ("cut before output", 200, first.view_of()[0..20].to_vec(), 2),
+            ("cut after output", 200, cut_late, 1),
+            ("corrupt", 200, broken, 1),
+        ]
+        for (name, status, body, attempts) in cases {
+            let a = ask_kiro([(status, body.clone()), (200, events_of(r#"assistantResponseEvent {"content":"recovered"}"#))])
+            assert "$name: ${a.urls.len()}" == "$name: $attempts"
+            if attempts == 1 {
+                assert a.reply.message.stop == .Error
+                continue
+            }
+            assert a.seen == "wait 500|start|text0|recovered|end" && a.bodies[0] == a.bodies[1]
+            assert header_of(0, "amz-sdk-request") == "attempt=1; max=2" && header_of(1, "x-amzn-kiro-attempt") == "2;max=2"
+        }
+    }
+}
+
+test "kiro: refusals and answers that were cut" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let begun = "assistantResponseEvent {\"content\":\"Let me\"}\ntoolUseEvent {\"toolUseId\":\"t\",\"name\":\"write\",\"input\":\"{\\\"path\\\":\\\"a\"}\n"
+        let filtered = r#"metadataEvent {"stopReason":"CONTENT_FILTERED","stopDetails":{"refusal":{"category":"CYBER","explanation":"Cannot continue."}}}"#
+        let stopped = r#"metadataEvent {"stopReason":"MAX_TOKENS"}"#
+        let no = ask_kiro([(200, events_of("$begun$filtered"))])
+        assert no.urls.len() == 1 && no.reply.message.error == .Some("Refusal (CYBER): Cannot continue.") && blocks_of(no.reply.message) == "text:Let me"
+        assert no.reply.failure is .Some(f) && f.kind == .Refused
+        assert (no.reply.message.extra("stopDetails") ?? .Null).encode() == r#"{"type":"refusal","category":"CYBER","explanation":"Cannot continue."}"#
+        let cut = ask_kiro([(200, events_of("$begun$stopped"))])
+        assert cut.reply.message.stop == .Length && blocks_of(cut.reply.message) == "text:Let me"
+        let wrong: Vec<(str, str)> = [
+            (r#"toolUseEvent {"name":"x"}"#, "Kiro tool event has no toolUseId"), (r#"toolUseEvent {"toolUseId":"a"}"#, "Kiro tool a started without a name"),
+            (r#"toolUseEvent {"toolUseId":"a","name":"x","input":"[1]","stop":true}"#, "Kiro tool a completed with malformed JSON input"),
+            ("toolUseEvent {\"toolUseId\":\"a\",\"name\":\"x\",\"stop\":true}\ntoolUseEvent {\"toolUseId\":\"a\"}", "Kiro tool a received data after completion"),
+            ("toolUseEvent [1]", "Kiro sent a malformed toolUseEvent payload"), ("assistantResponseEvent {}", "Kiro assistant event has no content"),
+            (r#"reasoningContentEvent {"text":"hm"}"#, "Kiro stream ended with reasoning but without final output"), ("meteringEvent {}", "Kiro stream ended without visible output"),
+        ]
+        for (events, why) in wrong { assert ask_kiro([(200, events_of(events))]).reply.message.error == .Some(why.clone()) }
+    }
+}
+
+test "kiro: too much input is an overflow whatever the status" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let bodies: Vec<(u16, str)> = [
+            (400, r#"{"__type":"ValidationException","message":"input exceeds the context window"}"#), (413, ""), (400, r#"{"message":"Input is too long."}"#), (429, r#"{"message":"Input is too long."}"#),
+            (400, r#"{"__type":"com.amazon.kiro.runtimeservice#ValidationException","message":"Input content length exceeds threshold.","reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD"}"#),
+        ]
+        for (status, body) in bodies { assert ask_kiro([(status, std.bytes.of_str(body))]).reply.failure is .Some(f) && f.kind == .ContextOverflow }
+    }
+}
+
+test "kiro: silence" {
+    let t = omp.llm.Trouble.of(.Timeout, "x")
+    assert kiro_silence(t, false).message == "Kiro stream timed out while waiting for the first visible output"
+    assert kiro_silence(t, true).message == "Kiro stream timed out while waiting for the next event"
+}

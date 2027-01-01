@@ -1,0 +1,235 @@
+/// Calls and results: ids that occur once, and one result right behind every call.
+namespace omp.llm
+
+/// Where call ids with a `|` come from. Responses ids pair by their first half; other APIs' ids are opaque and pair whole.
+pub struct Origins {
+    priv halves: Map<str, bool> = Map.new()
+    priv opaque: Map<str, bool> = Map.new()
+}
+
+pub fn Origins.record(mut o: Origins, m: omp.core.Message) {
+    for b in m.content {
+        if b is .Call(call) {
+            if is_responses(m.api) { let _ = o.halves.put(call_half(call.id), true) }
+            if !is_responses(m.api) && call.id.contains("|") { let _ = o.opaque.put(call.id.clone(), true) }
+        }
+    }
+}
+
+priv fn Origins.key(o: Origins, id: str) -> str {
+    let half = call_half(id)
+    if half == id || o.opaque.contains(id) || !o.halves.contains(half) { id.clone() } else { half }
+}
+
+/// `id` with a suffix on every half, each within the model's limit.
+priv fn with_suffix(m: omp.core.Model, id: str, n: u64) -> str {
+    let suffix = if quirk(m, "requiresMistralToolIds") { "dup$n" } else { "_dup$n" }
+    let limit = max_call_id(m)
+    let parts: Vec<str> = []
+    for part in id.split("|") { parts.push("${omp.core.clip(part, limit - std.num.min(limit, suffix.len()))}$suffix") }
+    std.text.join(parts, "|")
+}
+
+/// Results that wait for a renamed call, oldest first.
+priv struct Waiting { priv ids: Vec<Option<str>> = [], priv next: u64 = 0 }
+
+/// Renames the second and later calls with the same id to `<id>_dup1`, … and their results with them.
+priv fn unique_calls(m: omp.core.Model, move messages: Vec<omp.core.Message>, seen: Origins) -> Vec<omp.core.Message> {
+    let count: Map<str, u64> = Map.new()
+    let waiting: Map<str, Waiting> = Map.new()
+    let out = move messages
+    for i in 0..out.len() {
+        if out[i].role == .ToolResult {
+            let key = seen.key(out[i].call_id)
+            let id: Option<str> = .None
+            if waiting.index_of_opt(key) is .Some(at) {
+                waiting.with_value_mut(at) { mut w =>
+                    if w.next < w.ids.len() {
+                        id = w.ids[w.next].clone()
+                        w.next += 1
+                    }
+                }
+            }
+            if id is .Some(x) { out[i].call_id = x.clone() }
+            continue
+        }
+        if out[i].role != .Assistant { continue }
+        let touched: Vec<str> = []
+        let changed = false
+        for n in 0..out[i].content.len() {
+            let id = match out[i].content[n] { .Call(call) => call.id.clone(), _ => continue }
+            let key = seen.key(id)
+            // A later turn that uses the id again gets the next result; the older call never had one.
+            if !touched.contains(key) {
+                touched.push(key.clone())
+                let _ = waiting.put(key.clone(), Waiting {})
+            }
+            let before = count.lookup(key) ?? 0
+            let fresh: Option<str> = .None
+            if before == 0 { let _ = count.put(key.clone(), 1) } else {
+                let k = before
+                let name = with_suffix(m, id, k)
+                while count.contains(seen.key(name)) {
+                    k += 1
+                    name = with_suffix(m, id, k)
+                }
+                let _ = count.put(key.clone(), k + 1)
+                let _ = count.put(seen.key(name), 1)
+                let renamed: Option<omp.core.ToolCall> = match out[i].content[n] { .Call(call) => .Some(call.clone()), _ => .None }
+                if move renamed is .Some(call) {
+                    call.id = name.clone()
+                    out[i].content[n] = .Call { call }
+                }
+                fresh = .Some(name)
+                changed = true
+            }
+            if waiting.index_of_opt(key) is .Some(at) { waiting.with_value_mut(at) { mut w => w.ids.push(fresh.clone()) } }
+        }
+        if changed { drop_envelopes(mut out[i].content) }
+    }
+    out
+}
+
+/// Real results by call, in order, each used once.
+priv struct Results {
+    priv at: Map<str, Vec<u64>> = Map.new()
+    priv used: Vec<bool> = []
+}
+
+priv fn Results.take(mut r: Results, key: str, after: u64) -> Option<u64> {
+    for i in (r.at.lookup(key) ?? []) {
+        if i <= after || r.used[i] { continue }
+        r.used[i] = true
+        return .Some(i)
+    }
+    .None
+}
+
+/// Calls whose results have not come yet.
+priv struct Window { priv calls: Vec<(str, str)> = [], priv from: u64 = 0, priv is_aborted: bool = false, priv timestamp: i64 = 0 }
+
+priv fn missing(call: (str, str), text: str, timestamp: i64) -> omp.core.Message {
+    omp.core.Message { role: .ToolResult, content: [omp.core.Block.text(text)], call_id: call.0.clone(), tool: call.1.clone(), is_error: true, timestamp }
+}
+
+priv fn close_window(mut w: Window, mut done: Map<str, bool>, mut results: Results, messages: Vec<omp.core.Message>, seen: Origins, now: i64, mut out: Vec<omp.core.Message>) {
+    for call in w.calls {
+        let key = seen.key(call.0)
+        if done.contains(key) { continue }
+        match results.take(key, w.from) {
+            .Some(i) => out.push(messages[i].clone()),
+            .None => out.push(if w.is_aborted { missing(call, "aborted", w.timestamp) } else { missing(call, "No result provided", now) }),
+        }
+        let _ = done.put(key, true)
+    }
+    w = Window {}
+}
+
+/// Puts one result behind every call, drops repeats, and turns results without a call into a note for the model.
+priv fn pair_results(to: omp.core.Model, messages: Vec<omp.core.Message>, gone: Vec<bool>, seen: Origins) -> Vec<omp.core.Message> needs { std.sys.Clock } {
+    let results = Results {}
+    let valid: Map<str, bool> = Map.new()
+    for i in 0..messages.len() {
+        results.used.push(false)
+        if messages[i].role == .ToolResult { results.at.push_entry(seen.key(messages[i].call_id), i) }
+        for call in messages[i].calls() { let _ = valid.put(seen.key(call.id), true) }
+    }
+    let out: Vec<omp.core.Message> = []
+    let done: Map<str, bool> = Map.new()
+    let window = Window {}
+    let strips = lineage(to) == "anthropic"
+    for i in 0..messages.len() {
+        let m = messages[i]
+        if m.role == .ToolResult {
+            let key = seen.key(m.call_id)
+            if done.contains(key) { continue }
+            if window.calls.any({ c => seen.key(c.0) == key }) {
+                let _ = done.put(key, true)
+                out.push(m.clone())
+                continue
+            }
+            // Its call is further on or was summarized away. Nothing may stand between open calls and their results.
+            if valid.contains(key) || window.calls.any({ c => !done.contains(seen.key(c.0)) }) { continue }
+            if stale_note(m) is .Some(note) { out.push(note.clone()) }
+            continue
+        }
+        close_window(mut window, mut done, mut results, messages, seen, m.timestamp, mut out)
+        if m.role != .Assistant {
+            out.push(m.clone())
+            continue
+        }
+        let turn = m.clone()
+        if strips {
+            turn.content = turn.content.filter({ b => match b { .Text { carry, .. } => !has_mark(carry, DEMOTED), _ => true } })
+            if turn.content.is_empty() && !m.content.is_empty() { continue }
+        }
+        if gone[i] { continue }
+        let calls: Vec<(str, str)> = []
+        for c in turn.calls() { calls.push((c.id.clone(), c.name.clone())) }
+        window = Window { calls: move calls, from: i, is_aborted: m.stop == .Error || m.stop == .Aborted, timestamp: m.timestamp }
+        out.push(move turn)
+    }
+    close_window(mut window, mut done, mut results, messages, seen, now_ms(), mut out)
+    out
+}
+
+/// Old tool output must not read as an instruction, so it goes to the model as the user's text.
+priv fn stale_note(m: omp.core.Message) -> Option<omp.core.Message> {
+    let texts: Vec<str> = []
+    for b in m.content { if b is .Text { text, .. } { if !text.trim().is_empty() { texts.push(text.clone()) } } }
+    if texts.is_empty() { return .None }
+    let error = if m.is_error { " is-error=\"true\"" } else { "" }
+    let note = omp.core.Message.user("<stale-tool-result tool=\"${m.tool}\" id=\"${m.call_id}\"$error>\n${std.text.join(texts, "\n")}\n</stale-tool-result>", m.timestamp)
+    note.put_extra(SYNTHETIC, .Bool(true))
+    .Some(note)
+}
+
+/// One assistant message per call, each followed by its result: some chat templates refuse more than one.
+priv fn split_calls(move messages: Vec<omp.core.Message>) -> Vec<omp.core.Message> {
+    let out: Vec<omp.core.Message> = []
+    let i: u64 = 0
+    while i < messages.len() {
+        let m = messages[i].clone()
+        i += 1
+        let calls = m.calls()
+        if m.role != .Assistant || calls.len() < 2 {
+            out.push(move m)
+            continue
+        }
+        let results: Vec<omp.core.Message> = []
+        while i < messages.len() && messages[i].role == .ToolResult {
+            results.push(messages[i].clone())
+            i += 1
+        }
+        m.carry = m.carry.filter({ f => f.0 != "providerPayload" })
+        let rest = m.content.filter({ b => !(b is .Call(_)) })
+        for n in 0..calls.len() {
+            let turn = m.clone()
+            turn.content = if n == 0 { rest.clone() } else { [] }
+            turn.content.push(.Call { call: calls[n].clone() })
+            out.push(move turn)
+            if index_where(results, { r => r.call_id == calls[n].id }) is .Some(at) { if (try results.remove(at)) is .Ok(r) { out.push(r) } }
+        }
+        for r in move results { out.push(move r) }
+    }
+    out
+}
+
+/// Text behind a tool result becomes part of it: some hosts refuse a user turn there.
+priv fn fold_user_text(move messages: Vec<omp.core.Message>) -> Vec<omp.core.Message> {
+    let out: Vec<omp.core.Message> = []
+    for m in move messages {
+        let folds = (m.role == .User || m.role == .Developer) && out.len() > 0 && out[out.len() - 1].role == .ToolResult
+            && m.extra("providerPayload") is .None && m.extra("additionalTools") is .None
+        if !folds {
+            out.push(move m)
+            continue
+        }
+        let last = out.len() - 1
+        for b in m.content {
+            if m.plain { if b is .Text { text, .. } { if text.trim().is_empty() { continue } } }
+            out[last].content.push(b.clone())
+        }
+    }
+    out
+}
