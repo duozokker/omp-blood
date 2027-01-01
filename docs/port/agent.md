@@ -281,7 +281,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-205 (P2) Extension commands cannot be queued with steer/follow-up (error). packages/coding-agent/src/session/agent-session.ts:14099
 - [ ] AGENT-206 (P2) Messages queued while idle are drained automatically into a new turn. packages/coding-agent/src/session/agent-session.ts:13900
 - [ ] AGENT-207 (P2) Aside-mode messages (`steeringTarget: aside`) fold in non-interrupting and do not re-enable advisor auto-resume. packages/coding-agent/src/session/agent-session.ts:13660
-- [ ] AGENT-208 (P2) ACP `_session/steering` admits a message only into a live client-owned run and otherwise returns it to the caller. packages/coding-agent/src/session/agent-session.ts:13437
+- [x] AGENT-208 (P2) ACP `_session/steering` admits a message only into a live client-owned run and otherwise returns it to the caller. packages/coding-agent/src/session/agent-session.ts:13437
 - [ ] AGENT-209 (P2) Prompts may carry follow-ups that queue right behind them once the run is live. packages/coding-agent/src/session/prompt-follow-ups.ts:23
 
 ### Abort and session transitions
