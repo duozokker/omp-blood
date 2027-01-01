@@ -1,0 +1,172 @@
+namespace omp
+
+/// A clock that stands still until the test moves it.
+priv layer std.sys.Clock.Standing(ms: std.sync.Shared<std.sync.Mutex<i64>>): std.sys.Clock {
+    fn now() -> u64 { (std.sync.Shared.with_mutex(ms) { mut t => t } * 1_000_000).to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sync.Shared.with_mutex(ms) { mut t => t } * 1_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// What the provider was asked, in short, and what it says to a refresh.
+priv struct Desk { asked: Vec<str> = [], read: u64 = 100_000, wrote: u64 = 0, status: u64 = 0 }
+
+priv layer omp.core.Llm.Caching(desk: std.sync.Shared<std.sync.Mutex<Desk>>): omp.core.Llm {
+    fn stream(req: omp.core.ModelRequest, _on: omp.core.StreamEvent -> bool) -> omp.core.Reply {
+        let refreshes = omp.llm.option_on(req, "prewarm")
+        let d = std.sync.Shared.with_mutex(desk) { mut d =>
+            d.asked.push("${if refreshes { "refresh" } else { "turn" }} ${req.messages.len()}")
+            d.clone()
+        }
+        if refreshes && d.status != 0 { return omp.core.Reply { message: omp.core.failed(req.model, "no"), failure: .Some(omp.core.Failure { kind: .BadRequest, status: d.status }) } }
+        let (read, wrote) = if refreshes { (d.read, d.wrote) } else { (0u64, 100_000u64) }
+        let usage = omp.core.Usage { input: 1, cache_read: read, cache_write: wrote, total: 1 + read + wrote, cost: omp.core.Cost { total: 0.05 } }
+        omp.core.Reply { message: omp.core.Message { role: .Assistant, api: req.model.api.clone(), provider: req.model.provider.clone(), model: req.model.id.clone(), usage } }
+    }
+}
+
+priv fn claude_row() -> omp.core.Model { omp.catalog.to_model(omp.catalog.Bundle.open().model("anthropic", "claude-opus-5-6") ?? .Null) }
+
+/// One turn, and then whatever `go` does with the clock, the end of the run and the session. Hands back what was asked, the events and
+/// the rows about cost.
+priv fn kept_warm(answers: Desk, settings: Vec<(str, std.json.Value)>, cap: omp.warm.Mode, go: (Times) -> ()) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client } fails { std.sys.IoError, omp.auth.AuthError } {
+    let dir = std.r#test.TempDir.with_prefix("omp-warmth")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let desk = std.sync.Shared.new_mutex<Desk>(answers.clone())
+    defer std.sync.Shared.release_mutex(move desk)
+    let log = std.sync.Shared.new_mutex<Vec<omp.core.Entry>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let seen = std.sync.Shared.new_mutex<omp.core.Seen>(omp.core.Seen {})
+    defer std.sync.Shared.release_mutex(move seen)
+    let ms = std.sync.Shared.new_mutex<i64>(1_000_000)
+    defer std.sync.Shared.release_mutex(move ms)
+    let running = std.sync.Shared.new_mutex<bool>(true)
+    defer std.sync.Shared.release_mutex(move running)
+    let warmth = std.sync.Shared.new_mutex<Warmth>(Warmth {})
+    defer std.sync.Shared.release_mutex(move warmth)
+    let h = Hearth { desk: std.sync.Shared.share(warmth), cap, ctx: .None }
+    provide { std.sys.Clock.Standing(ms), omp.core.Settings.Of(settings), omp.core.Session.Memory(log), omp.core.Front.Recorded(seen), omp.core.Tools.None, omp.agent.Purse.Uncounted, omp.ext.Host.None, omp.ext.App.None, omp.core.Llm.Caching(desk), std.sys.Env.Fixed(env_of([])) } {
+        provide { omp.auth.Book.File(std.path.join(dir.path(), "agent.db"), .None, false) } {
+            scope {
+                let keeper = fork { tend_warmth(h, [], { => std.sync.Shared.with_mutex(running) { mut r => r } }) }
+                provide { Warming(h, omp.catalog.Rules.open()) } {
+                    let req = omp.core.ModelRequest { model: claude_row(), messages: [said(.User, "hi", 1)], session_id: "memory", options: [("mainLoop", .Bool(true))] }
+                    let _ = omp.core.Llm.stream(req) { _ => true }
+                    // A question beside the conversation has no cache worth keeping.
+                    let aside = omp.core.ModelRequest { options: [], messages: [], ..req }
+                    let _ = omp.core.Llm.stream(aside) { _ => true }
+                }
+                go(Times { h: h.clone(), ms: std.sync.Shared.share(ms), running: std.sync.Shared.share(running), desk: std.sync.Shared.share(desk), log: std.sync.Shared.share(log) })
+                keeper.cancel()
+            }
+        }
+    }
+    let told: Vec<str> = []
+    for e in std.sync.Shared.with_mutex(seen, { mut s => s.events.clone() }) { if e is .Other { kind, data } {
+        told.push("${kind.replace("cache_warming_", "")} ${omp.core.text_or(data, "phase", "")} ${omp.core.text_or(data, "method", "")} ${omp.core.text_or(data, "outcome", "-")} ${omp.core.text_or(data, "warmingStopReason", "-")}")
+    } }
+    let rows: Vec<str> = []
+    for e in std.sync.Shared.with_mutex(log, { mut l => l.clone() }) { if e.kind == "model_usage" {
+        rows.push("${omp.core.text_or(e.body, "purpose", "")} ${(omp.core.at(e.body, "cacheRefresh") ?? .Null).encode()}")
+    } }
+    "${std.text.join(std.sync.Shared.with_mutex(desk) { mut d => d.asked.clone() }, ", ")} | ${std.text.join(told, ", ")} | ${std.text.join(rows, ", ")}"
+}
+
+priv struct Times {
+    h: Hearth
+    ms: std.sync.Shared<std.sync.Mutex<i64>>
+    running: std.sync.Shared<std.sync.Mutex<bool>>
+    desk: std.sync.Shared<std.sync.Mutex<Desk>>
+    log: std.sync.Shared<std.sync.Mutex<Vec<omp.core.Entry>>>
+}
+
+priv fn Times.pass(t: Times, ms: i64) { std.sync.Shared.with_mutex(t.ms) { mut x => x += ms } }
+
+/// Waits until the keeper has seen to what is due: nothing is under way, and the next look lies ahead.
+priv fn Times.rest(t: Times) needs { std.tasks.Tasks } {
+    for _ in 0..2_000u64 {
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+        let now = std.sync.Shared.with_mutex(t.ms) { mut x => x }
+        let busy = std.sync.Shared.with_mutex(t.h.desk) { mut w => match w.warmer.run { .Some(r) => r.stage != .Armed || r.next <= now, .None => false } }
+        if !busy { break }
+    }
+    // The event and the row come right behind.
+    std.tasks.sleep(std.time.millis(150)) ?? ()
+}
+
+test "a long tool call keeps the entry, and the end of the run lets it go when a refresh no longer pays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let got = kept_warm(Desk {}, [], .Idle) { t =>
+            t.pass(200_000)
+            t.rest()
+            t.pass(71_000)
+            t.rest()
+            t.pass(271_000)
+            t.rest()
+        }?
+        let hit = "end streaming prewarm hit -"
+        assert got == "turn 1, turn 0, refresh 1, refresh 1 | start streaming prewarm - -, $hit, start streaming prewarm - -, $hit | cache-warm {\"sentAt\":1271000,\"hit\":true}, cache-warm {\"sentAt\":1542000,\"hit\":true}"
+    }
+}
+
+test "a refresh that found nothing, or was refused, is the last one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let lost = kept_warm(Desk { read: 0, wrote: 100_000 }, [], .Idle) { t => for _ in 0..2u64 { t.pass(271_000); t.rest() } }?
+        assert lost == "turn 1, turn 0, refresh 1 | start streaming prewarm - -, end streaming prewarm miss refresh missed the cache | cache-warm {\"sentAt\":1271000,\"hit\":false}"
+        let refused = kept_warm(Desk { status: 400 }, [], .Idle) { t => for _ in 0..2u64 { t.pass(271_000); t.rest() } }?
+        assert refused == "turn 1, turn 0, refresh 1 | start streaming prewarm - -, end streaming prewarm error endpoint refused the pre-warm | "
+    }
+}
+
+test "nothing is sent when it is switched off, when the run is over, or when the next request would be another one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let quiet = "turn 1, turn 0 |  | "
+        assert kept_warm(Desk {}, [("providers.cacheWarming", .Str("off"))], .Idle) { t => t.pass(271_000); t.rest() }? == quiet
+        // Kept only while it works, and the run is over.
+        for (mode, cap) in [("streaming", omp.warm.Mode.Idle), ("idle", omp.warm.Mode.Streaming)] {
+            let got = kept_warm(Desk {}, [("providers.cacheWarming", .Str(mode.clone()))], cap) { t =>
+                std.tasks.sleep(std.time.millis(250)) ?? ()
+                std.sync.Shared.with_mutex(t.running) { mut r => r = false }
+                std.tasks.sleep(std.time.millis(250)) ?? ()
+                t.pass(271_000)
+                t.rest()
+            }?
+            assert got == quiet
+        }
+        for kind in ["model_change", "compaction"] {
+            let got = kept_warm(Desk {}, [], .Idle) { t =>
+                let body = omp.core.Obj.new()
+                body.text("model", "openai/other")
+                std.sync.Shared.with_mutex(t.log) { mut l => l.push(omp.core.Entry { kind: kind.clone(), id: "x", parent: .None, time: "", body: omp.core.Obj.done(move body) }) }
+                t.pass(271_000)
+                t.rest()
+            }?
+            assert got == quiet
+        }
+    }
+}
+
+priv fn row(kind: str, id: str, field: str, value: str) -> omp.core.Entry {
+    let o = omp.core.Obj.new()
+    o.text(field, value)
+    omp.core.Entry { kind: kind.clone(), id: id.clone(), parent: .None, time: "", body: omp.core.Obj.done(move o) }
+}
+
+test "what the next request would send differently" {
+    let rows: Vec<omp.core.Entry> = [row("model_change", "a", "model", "p/one"), row("thinking_level_change", "b", "thinkingLevel", "low"), row("message", "c", "x", "y")]
+    let armed = Armed { session: "s", leaf: "c", tools: "t", retention: "auto" }
+    assert change_since(armed, armed, rows) is .None
+    rows.push(row("thinking_level_change", "d", "thinkingLevel", "high"))
+    assert change_since(armed, armed, rows) == .Some(.Thinking { from: "low", to: "high" })
+    // Changed and changed back.
+    rows.push(row("thinking_level_change", "e", "thinkingLevel", "low"))
+    assert change_since(armed, armed, rows) is .None
+    rows.push(row("model_change", "f", "model", "p/two"))
+    assert change_since(armed, armed, rows) == .Some(.Model { from: "p/one", to: "p/two" })
+    let _ = try rows.pop()
+    assert change_since(armed, Armed { tools: "u", ..armed.clone() }, rows) == .Some(.Tools)
+    assert change_since(armed, Armed { retention: "long", ..armed.clone() }, rows) == .Some(.Retention)
+    // A rewind before the armed request, and another conversation.
+    assert change_since(armed, armed, [rows[0].clone(), rows[1].clone()]) == .Some(.History)
+    assert change_since(armed, Armed { session: "other", ..armed.clone() }, rows) == .Some(.History)
+}
