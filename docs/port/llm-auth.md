@@ -273,7 +273,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [ ] AUTH-181 (P2) A retry-after block with window id `retry-after` and media-tier limits are displayed but do not feed chat routing reserve checks packages/ai/src/usage.ts:1
 - [x] AUTH-182 (P2) A fresh report showing quota restored lifts the matching usage block early (reconcile), except blocks the provider strategy cannot vouch for packages/ai/src/auth/usage.ts:622
 - [ ] AUTH-183 (P2) Extensions can register or replace a usage adapter at runtime; a replaced adapter invalidates cached reports, a first adapter keeps them, and a `supports` that throws is warned once and skipped packages/ai/src/auth/usage.ts:248
-- [ ] AUTH-184 (P2) When a broker-covered account is used, usage comes from the broker store rather than a local probe (except local-only and on-demand providers) packages/ai/src/auth/usage.ts:1104
+- [x] AUTH-184 (P2) When a broker-covered account is used, usage comes from the broker store rather than a local probe (except local-only and on-demand providers) packages/ai/src/auth/usage.ts:1104
 
 ### Usage limits: providers
 
@@ -364,17 +364,17 @@ Tables that live in code and must be carried over as data: usage provider list a
 ### Auth broker: client
 
 - [x] AUTH-259 (P2) Broker URL/token come from env, then config.yml, then the token file; a `!command` value in this startup path is not executed packages/ai/src/auth-broker/discover.ts:100
-- [ ] AUTH-260 (P2) Client requests time out after 10s with 1 retry; a truncated body errors `Auth broker response body was cut off`, schema mismatch `Auth broker response failed schema validation` packages/ai/src/auth-broker/client.ts:121
+- [x] AUTH-260 (P2) Client requests time out after 10s with 1 retry; a truncated body errors `Auth broker response body was cut off`, schema mismatch `Auth broker response failed schema validation` packages/ai/src/auth-broker/client.ts:121
 - [ ] AUTH-261 (P2) The stream client errors on non-2xx, missing body, non-SSE content, malformed JSON, schema failure or a first event that is not a snapshot packages/ai/src/auth-broker/client.ts:240
-- [ ] AUTH-262 (P2) Startup fetches a snapshot, retrying transient failures (no status, 5xx, 408, 429) with 500ms–8s backoff inside 30s when retry is enabled; a rejected token fails at once packages/ai/src/auth-broker/discover.ts:425
-- [ ] AUTH-263 (P2) The snapshot is cached in ~/.omp/cache/auth-broker-snapshot.enc, AES-256-GCM keyed from broker URL and token, magic `OMPS`, mode 0600, TTL 1h (OMP_AUTH_BROKER_SNAPSHOT_TTL_MS, 0 disables, invalid warns) packages/ai/src/auth-broker/snapshot-cache.ts:14
+- [x] AUTH-262 (P2) Startup fetches a snapshot, retrying transient failures (no status, 5xx, 408, 429) with 500ms–8s backoff inside 30s when retry is enabled; a rejected token fails at once packages/ai/src/auth-broker/discover.ts:425
+- [x] AUTH-263 (P2) The snapshot is cached in ~/.omp/cache/auth-broker-snapshot.enc, AES-256-GCM keyed from broker URL and token, magic `OMPS`, mode 0600, TTL 1h (OMP_AUTH_BROKER_SNAPSHOT_TTL_MS, 0 disables, invalid warns) packages/ai/src/auth-broker/snapshot-cache.ts:14
 - [ ] AUTH-264 (P2) A background long-poll (30s waits, 500ms–30s backoff, stopped after 20s idle) keeps the remote store current; a request whose token expires within 1s waits up to 5s for a fresh snapshot packages/ai/src/auth-broker/remote-store.ts:124
-- [ ] AUTH-265 (P2) Remote refresh goes to the broker; a removed row errors `Credential id=N was removed during refresh`; block and disable changes propagate to the broker, failures are warned packages/ai/src/auth-broker/remote-store.ts:1460
-- [ ] AUTH-266 (P2) Remote usage is cached 15s; observed usage is batched and flushed every 10s and within 2s at exit packages/ai/src/auth-broker/remote-store.ts:124
-- [ ] AUTH-267 (P2) Logins the broker accepts but never serves, and device-bound providers, are kept in the local agent.db and recorded in auth_broker_local_providers, with a warning `Auth broker does not serve this provider's logins; keeping them in the local agent.db` packages/ai/src/auth-broker/hybrid-store.ts:252
+- [x] AUTH-265 (P2) Remote refresh goes to the broker; a removed row errors `Credential id=N was removed during refresh`; block and disable changes propagate to the broker, failures are warned packages/ai/src/auth-broker/remote-store.ts:1460
+- [x] AUTH-266 (P2) Remote usage is cached 15s; observed usage is batched and flushed every 10s and within 2s at exit packages/ai/src/auth-broker/remote-store.ts:124
+- [x] AUTH-267 (P2) Logins the broker accepts but never serves, and device-bound providers, are kept in the local agent.db and recorded in auth_broker_local_providers, with a warning `Auth broker does not serve this provider's logins; keeping them in the local agent.db` packages/ai/src/auth-broker/hybrid-store.ts:252
 - [x] AUTH-268 (P2) auth.accountPolicies entries are strictly validated (unknown fields, provider/account strings, finite priority, reservePct 0–100, reclaimAbovePct) with errors naming the path packages/ai/src/auth-broker/discover.ts:160
 - [ ] AUTH-269 (P3) Cache writes are coalesced over 2s, unchanged ones rewritten at most every 60s, flushed on exit, and stale tmp files older than 1h removed packages/ai/src/auth-broker/snapshot-cache.ts:25
-- [ ] AUTH-270 (P3) OMP_AUTH_BROKER_ACCOUNT_POOL_FILE is a JSON object per provider: identity-key array, true, false, or {accounts, apiKeys}; malformed files fail startup with exact field errors packages/ai/src/auth-broker/discover.ts:320
+- [x] AUTH-270 (P3) OMP_AUTH_BROKER_ACCOUNT_POOL_FILE is a JSON object per provider: identity-key array, true, false, or {accounts, apiKeys}; malformed files fail startup with exact field errors packages/ai/src/auth-broker/discover.ts:320
 
 ### Auth gateway: access and lifecycle
 
@@ -450,15 +450,15 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-328 (P2) `auth-broker status` prints `OK <url> (version=…)` with skew note, `FAILED <url>: …`, or `No auth-broker configured (set OMP_AUTH_BROKER_URL to enable).` packages/coding-agent/src/cli/auth-broker-cli.ts:1105
 - [ ] AUTH-329 (P3) `login --via=user@host` runs ssh with `-L port:127.0.0.1:port`, ExitOnForwardFailure and OMP_AUTH_BROKER_CALLBACK_PORT; --dry-run prints the command; providers without a fixed callback port error `No known OAuth callback port for '<p>'. Use device-code flow on the broker host directly.` packages/coding-agent/src/cli/auth-broker-cli.ts:305
 - [x] AUTH-330 (P3) `auth-broker import <file\|dir>` reads CLIProxyAPI JSON files (claude→anthropic, codex→openai-codex, filename fallback, expiry parsing), skips disabled unless --include-disabled, with --provider and --dry-run packages/coding-agent/src/cli/auth-broker-cli.ts:398
-- [ ] AUTH-331 (P3) `auth-broker migrate --from-local` uploads local API keys (--include-env adds env keys, --include-oauth moves OAuth logins) without overwriting newer broker logins, retires the local copy only after the broker refreshed it, else keeps it with a stated reason packages/coding-agent/src/cli/auth-broker-cli.ts:895
+- [x] AUTH-331 (P3) `auth-broker migrate --from-local` uploads local API keys (--include-env adds env keys, --include-oauth moves OAuth logins) without overwriting newer broker logins, retires the local copy only after the broker refreshed it, else keeps it with a stated reason packages/coding-agent/src/cli/auth-broker-cli.ts:895
 
 ### Session wiring: broker configuration
 
-- [ ] AUTH-332 (P1) Credential storage shows as the agent.db path, or `auth broker <url>`; device-bound and broker-local providers report local packages/coding-agent/src/session/auth-broker-config.ts:175
+- [x] AUTH-332 (P1) Credential storage shows as the agent.db path, or `auth broker <url>`; device-bound and broker-local providers report local packages/coding-agent/src/session/auth-broker-config.ts:175
 - [ ] AUTH-333 (P1) Project-level config can never set the broker URL/token or unpause providers packages/coding-agent/src/config/model-settings.ts:122
 - [ ] AUTH-334 (P2) Changing broker settings swaps the credential store live (`Auth credential store switched after broker settings change`); failure keeps the current one with `Auth broker change not applied; keeping the current credential store` packages/coding-agent/src/session/auth-broker-config.ts:228
-- [ ] AUTH-335 (P2) Non-interactive startup retries an unreachable broker printing `Waiting for auth broker at <url> (<msg>); retrying for up to <n>s...` packages/coding-agent/src/session/auth-broker-config.ts:353
-- [ ] AUTH-336 (P2) An unreachable broker is a startup error that states it will not fall back to local credentials and names `omp auth-broker serve` and `omp config reset auth.broker.url`/`auth.broker.token` packages/coding-agent/src/session/auth-broker-config.ts:437
+- [x] AUTH-335 (P2) Non-interactive startup retries an unreachable broker printing `Waiting for auth broker at <url> (<msg>); retrying for up to <n>s...` packages/coding-agent/src/session/auth-broker-config.ts:353
+- [x] AUTH-336 (P2) An unreachable broker is a startup error that states it will not fall back to local credentials and names `omp auth-broker serve` and `omp config reset auth.broker.url`/`auth.broker.token` packages/coding-agent/src/session/auth-broker-config.ts:437
 
 ### CLI: token
 
