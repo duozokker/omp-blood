@@ -312,14 +312,14 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Composer: Vim mode
 
-- [ ] TUI-214 (P2) With Vim on, each prompt starts in Insert or Normal (`tui.vimStartMode`); Escape leaves Insert/Visual/pending and in idle Normal goes to the app (interrupt/clear); Escape with the completion list open in Insert closes the list. packages/coding-agent/src/ui/composer/composer.tsx:2680
-- [ ] TUI-215 (P2) Modes Normal, Insert, Visual, Visual-line, Replace; the half-typed command (`2d`, `"a`, `df`) and selected line count are shown with the mode. packages/coding-agent/src/ui/composer/vim.ts:734
-- [ ] TUI-216 (P2) Motions h l j k (sticky column, `$` stays at end) 0 ^ $ - + _ w W e E b B ge gE gg G % { } f F t T ; , gj gk, all with counts (max 99999). packages/coding-agent/src/ui/composer/vim.ts:1346
-- [ ] TUI-217 (P2) Operators d c y > < g~ gu gU with motions and doubled forms; x X D C S s Y ~ J gJ r R; text objects iw aw iW aW, quotes, brackets, `b` `B`, `<>`, ip ap. packages/coding-agent/src/ui/composer/vim.ts:1699
-- [ ] TUI-218 (P2) i a I A o O enter Insert, counts repeat the typed text (`3ifoo`); `.` repeats the last change; u / Ctrl-R undo/redo with counts. packages/coding-agent/src/ui/composer/vim.ts:975
-- [ ] TUI-219 (P2) v V gv, o swaps ends, visual operators and `p`/`P` replacing the selection (`p` keeps the replaced text in the register). packages/coding-agent/src/ui/composer/vim.ts:1875
-- [ ] TUI-220 (P2) Registers `"a-zA-Z0-9"-_` plus `"+`/`"*` reading and writing the system clipboard; `p` puts linewise text as lines, `gp` leaves the cursor after. packages/coding-agent/src/ui/composer/vim-editor.ts:1025
-- [ ] TUI-221 (P2) `j`/`k` past the first/last line step through history (keeping edits of recalled entries and the original draft); `/` `?` open history search; `:` on an empty prompt types `/`. packages/coding-agent/src/ui/composer/composer.tsx:1506
+- [x] TUI-214 (P2) With Vim on, each prompt starts in Insert or Normal (`tui.vimStartMode`); Escape leaves Insert/Visual/pending and in idle Normal goes to the app (interrupt/clear); Escape with the completion list open in Insert closes the list. packages/coding-agent/src/ui/composer/composer.tsx:2680
+- [x] TUI-215 (P2) Modes Normal, Insert, Visual, Visual-line, Replace; the half-typed command (`2d`, `"a`, `df`) and selected line count are shown with the mode. packages/coding-agent/src/ui/composer/vim.ts:734
+- [x] TUI-216 (P2) Motions h l j k (sticky column, `$` stays at end) 0 ^ $ - + _ w W e E b B ge gE gg G % { } f F t T ; , gj gk, all with counts (max 99999). packages/coding-agent/src/ui/composer/vim.ts:1346
+- [x] TUI-217 (P2) Operators d c y > < g~ gu gU with motions and doubled forms; x X D C S s Y ~ J gJ r R; text objects iw aw iW aW, quotes, brackets, `b` `B`, `<>`, ip ap. packages/coding-agent/src/ui/composer/vim.ts:1699
+- [x] TUI-218 (P2) i a I A o O enter Insert, counts repeat the typed text (`3ifoo`); `.` repeats the last change; u / Ctrl-R undo/redo with counts. packages/coding-agent/src/ui/composer/vim.ts:975
+- [x] TUI-219 (P2) v V gv, o swaps ends, visual operators and `p`/`P` replacing the selection (`p` keeps the replaced text in the register). packages/coding-agent/src/ui/composer/vim.ts:1875
+- [x] TUI-220 (P2) Registers `"a-zA-Z0-9"-_` plus `"+`/`"*` reading and writing the system clipboard; `p` puts linewise text as lines, `gp` leaves the cursor after. packages/coding-agent/src/ui/composer/vim-editor.ts:1025
+- [x] TUI-221 (P2) `j`/`k` past the first/last line step through history (keeping edits of recalled entries and the original draft); `/` `?` open history search; `:` on an empty prompt types `/`. packages/coding-agent/src/ui/composer/composer.tsx:1506
 
 ### Theme files and loading
 
