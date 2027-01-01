@@ -34,6 +34,7 @@ real terminal (type, keys, paste, resize, wait for text) and compares the pictur
 `IoChild.pid()` is 0 once a child is reaped, and 0 is the parent of process 1. Signal only a process this code started and has not
 reaped; refuse 0, 1, the own process and its ancestors; never `kill -1`, never a negative or zero id from an unchecked value, never by
 name. Every function that signals has a test for id 0 that sends nothing.
+The two exceptions, for `omp ps` and Ctrl+Z, are in `docs/port/DECISIONS.md`.
 
 ## Ground rules
 
