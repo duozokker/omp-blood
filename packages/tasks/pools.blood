@@ -1,0 +1,470 @@
+/// `workpool()` of a cell: a named job that feeds what is pushed to a bounded set of lasting agents, batch by batch.
+///
+/// An agent that rests gets the next item at once. While all of them work, items queue behind them, and each agent gets what has
+/// gathered as its next batch. A batch is a run of its agent, which hands in every item with `yield`. The owner gets one report, once
+/// nothing is left to do.
+namespace omp.tasks
+
+pub struct PoolItem {
+    pub text: str
+    /// `queued`, `running`, `completed`, `failed` or `cancelled`.
+    pub state: str = "queued"
+}
+
+pub struct PoolWorker {
+    /// Empty until it has its name.
+    pub id: str = ""
+    pub number: u64
+    pub busy: bool = true
+    /// Items for its next batch, as places in the list of the pool.
+    pub queue: Vec<u64> = []
+    pub turns: u64 = 0
+    /// The batch it works on.
+    pub job: str = ""
+}
+
+pub struct PoolBatch {
+    pub id: str
+    pub agent: str
+    pub items: Vec<u64>
+    pub state: str = "running"
+    pub output: str = ""
+}
+
+pub struct WorkPool {
+    pub name: str
+    /// As [[omp.shell.owner_of]] writes it.
+    pub owner: str
+    pub ctx: omp.core.ToolContext
+    /// What its agents are made from.
+    pub ready: Ready
+    pub dir: str = ""
+    pub plan: (str, str)
+    pub tagged: Vec<TaggedAgent> = []
+    /// A new agent for every item.
+    pub fresh: bool = false
+    pub closed: bool = false
+    pub items: Vec<PoolItem> = []
+    pub workers: Vec<PoolWorker> = []
+    pub batches: Vec<PoolBatch> = []
+    /// Items that wait for a place, when every item gets a new agent.
+    pub later: Vec<u64> = []
+    /// Where the search for a busy agent to queue behind goes on.
+    pub cursor: u64 = 0
+    pub made: u64 = 0
+}
+
+/// More of what a batch handed in is not shown in its report.
+priv const BATCH_CHARS: u64 = 6000
+
+priv fn WorkPool.item_id(p: WorkPool, item: u64) -> str { "${p.name}#${item + 1}" }
+
+priv fn WorkPool.pending(p: WorkPool) -> u64 { p.items.filter({ i => i.state == "queued" || i.state == "running" }).len() }
+
+/// Answers `__workpool__`.
+pub fn workpool(args: std.json.Value, ctx: omp.core.ToolContext) -> Result<std.json.Value, str>
+    needs { omp.catalog.Catalog, Crew, omp.core.Session, omp.core.Settings, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    match (try pool_call(args, ctx)) { .Ok(v) => .Ok(v), .Err(e) => .Err(e.message.clone()) }
+}
+
+priv fn pool_call(args: std.json.Value, ctx: omp.core.ToolContext) -> std.json.Value
+    needs { omp.catalog.Catalog, Crew, omp.core.Session, omp.core.Settings, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    if !args.is_object() { fail Refusal { message: "workpool() arguments must be an object" } }
+    let op = omp.core.text_at(args, "op") ?? fail Refusal { message: "workpool() requires an op" }
+    let limit = omp.core.setting_uint("task.maxConcurrency", 32)
+    if op == "create" { return create_pool(args, limit, ctx)? }
+    let name = omp.core.text_or(args, "name", "").trim().clone()
+    if name.is_empty() { fail Refusal { message: "workpool operation requires a non-empty name" } }
+    let owner = omp.shell.owner_of(ctx)
+    let p = at_table({ mut t => t.pools.find({ p => p.owner == owner && p.name == name }) }) ?? fail Refusal { message: "unknown workpool \"$name\"" }
+    match op {
+        "push" => push_items(p, args)?,
+        "status" => at_table({ mut t => pool_status(p, t, limit) }),
+        "peek" => peek_of(p),
+        "close" => close_pool(p),
+        _ => fail Refusal { message: "unknown workpool operation \"$op\"" },
+    }
+}
+
+/// An argument that is a text when it is there.
+priv fn pool_text(args: std.json.Value, key: str) -> str fails { Refusal } {
+    match omp.core.at(args, key) {
+        .None => "",
+        .Some(.Str(s)) if !s.trim().is_empty() => s.trim().clone(),
+        .Some(_) => fail Refusal { message: "workpool $key must be a non-empty string" },
+    }
+}
+
+priv fn create_pool(args: std.json.Value, limit: u64, ctx: omp.core.ToolContext) -> std.json.Value
+    needs { omp.catalog.Catalog, std.sys.Clock, Crew, omp.core.Session, omp.core.Settings, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Refusal }
+{
+    let agent = pool_text(args, "agent")?
+    let wanted = pool_text(args, "name")?
+    let context = pool_text(args, "context")?
+    if omp.core.at(args, "tools") is .Some(v) {
+        if !v.is_array() || omp.core.items_at(args, "tools").any({ x => (x.as_str() ?? "").is_empty() }) { fail Refusal { message: "workpool tools must be an array of non-empty strings" } }
+        if v.len() > 0 { fail Refusal { message: "not ported yet: workpool(tools)" } }
+    }
+    let fresh = match omp.core.at(args, "freshAgents") {
+        .None => omp.core.setting_flag("eval.workpool.freshAgents", false),
+        .Some(.Bool(b)) => b,
+        .Some(_) => fail Refusal { message: "workpool freshAgents must be a boolean" },
+    }
+    if selector_problem(omp.core.at(args, "model"), "workpool()", per_call_model(), true) is .Some(why) { fail Refusal { message: why } }
+    let wish = Wish { agent, context, model: omp.core.text_or(args, "model", "").trim().clone(), eval: true, task: "Create workpool $wanted" }
+    let ready = prepare(wish, policy_of(ctx), agents_at(ctx.cwd), .None, ctx)?
+    if planning() is .Some(_) { ready.agent = planning_agent(ready.agent) }
+    let owner = omp.shell.owner_of(ctx)
+    let pool = WorkPool { name: wanted.clone(), owner, ctx: ctx.clone(), dir: agents_dir(ctx), plan: plan_for_agents(ctx), tagged: tagged_agents(ctx), fresh, ready }
+    let _ = open_wave()
+    let name = add_pool(pool)?
+    let o = omp.core.Obj.new()
+    o.text("name", name)
+    o.text("agent", pool.ready.agent.name)
+    put_limit(mut o, limit)
+    omp.core.Obj.done(move o)
+}
+
+priv fn put_limit(mut o: omp.core.Obj, limit: u64) { if limit == 0 { o.null("limit") } else { o.uint("limit", limit) } }
+
+/// Puts a pool on the list, under a name of its own when it has none yet. Answers the name.
+priv fn add_pool(pool: WorkPool) -> str needs { Crew } fails { Refusal } {
+    let done: Result<str, str> = at_table { mut t =>
+        let name = pool.name.clone()
+        if name.is_empty() {
+            let base = "${pool.ready.agent.name}-pool"
+            name = base.clone()
+            let n: u64 = 2
+            while pool_at(t, pool.owner, name) is .Some(_) || has_job(t, name) {
+                name = "$base-$n"
+                n += 1
+            }
+        }
+        if pool_at(t, pool.owner, name) is .Some(_) { return .Err("workpool \"$name\" already exists") }
+        if has_job(t, name) { return .Err("workpool job id \"$name\" already exists") }
+        t.pools.push(WorkPool { name: name.clone(), ..pool.clone() })
+        .Ok(name)
+    }
+    match done { .Ok(name) => name, .Err(why) => fail Refusal { message: why } }
+}
+
+priv fn push_items(p: WorkPool, args: std.json.Value) -> std.json.Value needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    let given = omp.core.items_at(args, "items")
+    if !(omp.core.at(args, "items") is .Some(.List { .. })) || given.any({ v => !v.is_str() }) { fail Refusal { message: "workpool push requires an items string array" } }
+    let now = wall()
+    let done: Result<Vec<u64>, str> = at_table { mut t =>
+        let at = pool_at(t, p.owner, p.name) ?? return .Err("unknown workpool \"${p.name}\"")
+        if t.pools[at].closed { return .Err("workpool ${p.name} is closed") }
+        if given.is_empty() { return .Ok([]) }
+        // The first items start the job that the owner sees.
+        if t.pools[at].items.is_empty() {
+            if has_job(t, p.name) { return .Err("workpool job id \"${p.name}\" already exists") }
+            t.jobs.push(AgentJob { id: p.name.clone(), agent: "", owner: p.owner.clone(), label: p.name.clone(), queued: false, made_ms: now })
+        }
+        let places: Vec<u64> = []
+        for v in given {
+            places.push(t.pools[at].items.len())
+            t.pools[at].items.push(PoolItem { text: v.as_str() ?? "" })
+        }
+        .Ok(places)
+    }
+    let places = match done { .Ok(list) => list, .Err(why) => fail Refusal { message: why } }
+    send_out(p.owner, p.name, places)
+    json_of([("ids", omp.core.list(omp.core.texts([p.item_id(i) for i in places])))])
+}
+
+priv fn has_job(t: Table, id: str) -> bool { t.jobs.any({ j => j.id == id }) }
+
+priv fn pool_at(t: Table, owner: str, name: str) -> Option<u64> {
+    for i in 0..t.pools.len() { if t.pools[i].owner == owner && t.pools[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Brings items to agents, in order.
+priv fn send_out(owner: str, name: str, items: Vec<u64>) needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let limit = omp.core.setting_uint("task.maxConcurrency", 32)
+    for item in items {
+        let now = wall()
+        let more: Option<(u64, omp.core.ToolContext, str)> = at_table { mut t =>
+            let at = pool_at(t, owner, name) ?? return .None
+            let number = place_item(mut t, at, item, limit, now) ?? return .None
+            .Some((number, t.pools[at].ctx.clone(), t.pools[at].dir.clone()))
+        }
+        // A name is looked for among the files, which takes longer than the table may be held.
+        let (number, ctx, dir) = more ?? continue
+        let id = claim_name("$name-$number", ctx, dir)
+        at_table { mut t => if pool_at(t, owner, name) is .Some(at) { seat_worker(mut t, at, number, id, now) } }
+    }
+    Crew.ring()
+}
+
+/// Gives an item to an agent that rests, or queues it behind one that works. The number of a new agent when it needs one.
+priv fn place_item(mut t: Table, at: u64, item: u64, limit: u64, now: u64) -> Option<u64> {
+    let p = t.pools[at].clone()
+    if p.closed || p.items[item].state != "queued" { return .None }
+    let has_room = limit == 0 || p.workers.len() < limit
+    if p.fresh && !has_room {
+        t.pools[at].later.push(item)
+        return .None
+    }
+    if !p.fresh {
+        if least_loaded(t, p) is .Some(i) {
+            t.pools[at].workers[i].queue.push(item)
+            start_batch(mut t, at, i, now)
+            return .None
+        }
+        if !has_room { for k in 0..p.workers.len() {
+            let i = (p.cursor + k) % p.workers.len()
+            if !p.workers[i].busy { continue }
+            t.pools[at].cursor = (i + 1) % p.workers.len()
+            t.pools[at].workers[i].queue.push(item)
+            return .None
+        } }
+    }
+    t.pools[at].made = p.made + 1
+    t.pools[at].workers.push(PoolWorker { number: p.made + 1, queue: [item] })
+    .Some(p.made + 1)
+}
+
+/// The agent that rests and whose conversation takes up least of what its model holds.
+priv fn least_loaded(t: Table, p: WorkPool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: f64 = 0.0
+    for i in 0..p.workers.len() {
+        if p.workers[i].busy { continue }
+        let m = t.members.find({ m => m.id == p.workers[i].id }) ?? continue
+        if m.standing == .Aborted { continue }
+        let load = m.progress.context.to_f64()
+        if m.progress.window > 0 { load = load / m.progress.window.to_f64() }
+        if best is .None || load < least {
+            best = .Some(i)
+            least = load
+        }
+    }
+    best
+}
+
+/// A new agent takes its place and begins.
+priv fn seat_worker(mut t: Table, at: u64, number: u64, id: str, now: u64) {
+    let p = t.pools[at].clone()
+    for i in 0..p.workers.len() { if p.workers[i].number == number {
+        // The pool was closed meanwhile.
+        if p.workers[i].queue.is_empty() {
+            let _ = (try t.pools[at].workers.remove(i)).ok()
+            return
+        }
+        t.pools[at].workers[i].id = id.clone()
+        t.members.push(Member { pooled: true, ..member_of(p.ready, id, p.dir, p.plan, p.tagged, p.ctx, now) })
+        start_batch(mut t, at, i, now)
+        return
+    } }
+}
+
+/// Sends an agent everything that has gathered for it.
+priv fn start_batch(mut t: Table, at: u64, worker: u64, now: u64) {
+    let p = t.pools[at].clone()
+    let w = p.workers[worker].clone()
+    let id = "${w.id}-b${w.turns + 1}"
+    let ids: Vec<str> = []
+    let rows: Vec<std.json.Value> = []
+    for i in w.queue {
+        ids.push(p.item_id(i))
+        rows.push(json_of([("id", .Str(p.item_id(i))), ("index", std.json.Value.from_u64(ids.len())), ("text", .Str(p.items[i].text.clone()))]))
+        t.pools[at].items[i].state = "running"
+    }
+    let message = told("workpool-batch", [("pool", .Str(p.name.clone())), ("batch", .Str(id.clone())), ("items", omp.core.list(move rows))])
+    t.pools[at].workers[worker] = PoolWorker { busy: true, queue: [], job: id.clone(), ..w.clone() }
+    t.pools[at].batches.push(PoolBatch { id: id.clone(), agent: w.id.clone(), items: w.queue.clone() })
+    let prompt = message.clone()
+    for i in 0..t.members.len() { if t.members[i].id == w.id {
+        let m = t.members[i].clone()
+        m.wish.task = message.clone()
+        if !is_ending(t, m) {
+            m.standing = .Running
+            m.stop = ""
+        }
+        if w.turns == 0 { prompt = first_prompt(m) }
+        t.members[i] = m
+    } }
+    // The report of the pool carries what it brings.
+    t.jobs.push(AgentJob { id: id.clone(), agent: w.id.clone(), owner: p.owner.clone(), label: id.clone(), made_ms: now, told: true })
+    t.queue.push(Assignment { agent: w.id.clone(), job: id, prompt: words(prompt, now.to_i64()), first: w.turns == 0, batch: ids })
+}
+
+/// The shape of what a batch hands in: each item under its id.
+priv fn batch_contract(ids: Vec<str>) -> Contract {
+    let fields = omp.core.Obj.new()
+    for id in ids { fields.put(id, json_of([])) }
+    Contract.of(json_of([
+        ("type", .Str("object")), ("properties", omp.core.Obj.done(move fields)), ("required", omp.core.list(omp.core.texts(ids))), ("additionalProperties", .Bool(false))
+    ]), "caller", true)
+}
+
+/// Notes how a batch ended and what became of its items. Answers the report on it.
+priv fn close_batch(mut t: Table, m: Member, job: str, r: RunResult) -> str {
+    for at in 0..t.pools.len() { for b in 0..t.pools[at].batches.len() {
+        if t.pools[at].batches[b].id != job || t.pools[at].batches[b].agent != m.id { continue }
+        let state = if r.aborted { "cancelled" } else if r.exit != 0 || r.error is .Some(_) { "failed" } else { "completed" }
+        t.pools[at].batches[b].state = state.clone()
+        t.pools[at].batches[b].output = r.output.clone()
+        let p = t.pools[at].clone()
+        for i in p.batches[b].items {
+            let lost = m.submission.items.any({ h => !h.error.is_empty() && h.labels.contains(p.item_id(i)) })
+            t.pools[at].items[i].state = if state == "completed" && lost { "failed" } else { state.clone() }
+        }
+        for w in 0..p.workers.len() { if p.workers[w].id == m.id {
+            t.pools[at].workers[w].turns = p.workers[w].turns + 1
+            t.pools[at].workers[w].job = ""
+        } }
+        return batch_report(t.pools[at], t.pools[at].batches[b], r)
+    } }
+    ""
+}
+
+priv fn batch_report(p: WorkPool, b: PoolBatch, r: RunResult) -> str {
+    let text = r.output.trim().clone()
+    for other in [r.error.clone() ?? "", r.abort_reason.clone(), "(no output)"] { if text.is_empty() { text = other.clone() } }
+    if omp.util.utf16_len(text) > BATCH_CHARS { text = "${omp.util.utf16_prefix(text, BATCH_CHARS)}\n[output truncated to $BATCH_CHARS characters]" }
+    let rows: Vec<std.json.Value> = []
+    for i in b.items { rows.push(json_of([("id", .Str(p.item_id(i))), ("status", .Str(p.items[i].state.clone())), ("text", .Str(gist(p.items[i].text, 80)))])) }
+    told("workpool-turn-result", [
+        ("pool", .Str(p.name.clone())), ("agent", .Str(b.agent.clone())), ("batch", .Str(b.id.clone())), ("status", .Str(b.state.clone()))
+        ("count", std.json.Value.from_u64(b.items.len())), ("multiple", .Bool(b.items.len() != 1)), ("items", omp.core.list(move rows)), ("output", .Str(text))
+        ("remaining", std.json.Value.from_u64(p.pending()))
+    ])
+}
+
+/// The run of an agent of a pool is over: it gets its next batch, or another agent gets what waited for it.
+priv fn after_batch(agent: str) needs { Crew, omp.core.Settings, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = wall()
+    let rest: Option<(str, str, Vec<u64>)> = at_table { mut t =>
+        for at in 0..t.pools.len() { for i in 0..t.pools[at].workers.len() {
+            let w = t.pools[at].workers[i].clone()
+            if w.id != agent { continue }
+            let lives = t.members.any({ m => m.id == agent && m.standing != .Aborted })
+            let stranded = w.queue.clone()
+            if !t.pools[at].fresh && lives {
+                if w.queue.is_empty() { t.pools[at].workers[i].busy = false } else { start_batch(mut t, at, i, now) }
+                stranded = []
+            } else {
+                let _ = (try t.pools[at].workers.remove(i)).ok()
+                if t.pools[at].fresh && !t.pools[at].later.is_empty() { if (try t.pools[at].later.remove(0)).ok() is .Some(item) { stranded.push(item) } }
+            }
+            return .Some((t.pools[at].owner.clone(), t.pools[at].name.clone(), stranded))
+        } }
+        .None
+    }
+    let (owner, name, stranded) = rest ?? return
+    send_out(owner, name, stranded)
+    at_table { mut t => finish_pool(mut t, owner, name, now) }
+}
+
+/// Closes a pool that has nothing left to do and hands its report over.
+priv fn finish_pool(mut t: Table, owner: str, name: str, now: u64) {
+    let at = pool_at(t, owner, name) ?? return
+    let p = t.pools[at].clone()
+    if p.items.is_empty() || p.pending() > 0 { return }
+    t.pools[at].closed = true
+    for i in 0..t.jobs.len() { if t.jobs[i].id == name && t.jobs[i].owner == owner && t.jobs[i].state == .Running {
+        t.jobs[i].state = .Completed
+        t.jobs[i].ended_ms = now
+        t.jobs[i].text = pool_report(p)
+    } }
+}
+
+priv fn pool_report(p: WorkPool) -> str {
+    let lines = ["Pool `${p.name}` completed (${p.items.len()} item(s), ${p.batches.len()} batch(es))."].to_vec()
+    for b in p.batches {
+        lines.append_cloned(["", "## ${b.id} · agent `${b.agent}` · ${b.state}"])
+        for i in b.items { lines.push("- [${p.item_id(i)}] ${p.items[i].state} — ${gist(p.items[i].text, 80)}") }
+        if !b.output.trim().is_empty() { lines.append_cloned(["", b.output.trim().clone()]) }
+        lines.push("Transcript: history://${b.agent} · full output: agent://${b.agent}")
+    }
+    lines.append_cloned(["", "Pool queue drained."])
+    std.text.join(lines, "\n")
+}
+
+/// Takes no more items and drops those nobody has begun with.
+priv fn close_pool(p: WorkPool) -> std.json.Value needs { Crew, std.sys.Clock } {
+    let now = wall()
+    let dropped = at_table { mut t =>
+        let out: Vec<str> = []
+        let at = pool_at(t, p.owner, p.name) ?? return out
+        t.pools[at].closed = true
+        for i in 0..t.pools[at].items.len() { if t.pools[at].items[i].state == "queued" {
+            t.pools[at].items[i].state = "cancelled"
+            out.push(p.item_id(i))
+        } }
+        for i in 0..t.pools[at].workers.len() { t.pools[at].workers[i].queue = [] }
+        t.pools[at].later = []
+        finish_pool(mut t, p.owner, p.name, now)
+        out
+    }
+    json_of([("dropped", omp.core.list(omp.core.texts(dropped)))])
+}
+
+/// Ends the job of a pool and with it every agent that works for it. False when no such pool runs.
+priv fn kill_pool(owner: str, name: str) -> bool needs { Crew, std.sys.Clock } {
+    let now = wall()
+    let working: Vec<str> = at_table { mut t =>
+        let out: Vec<str> = []
+        let at = pool_at(t, owner, name) ?? return out
+        if !t.jobs.any({ j => j.id == name && j.owner == owner && j.state == .Running }) { return out }
+        for b in t.pools[at].batches { if b.state == "running" { out.push(b.agent.clone()) } }
+        for i in 0..t.jobs.len() { if t.jobs[i].id == name && t.jobs[i].owner == owner {
+            t.jobs[i].state = .Cancelled
+            t.jobs[i].ended_ms = now
+        } }
+        out
+    }
+    if working.is_empty() { return false }
+    let _ = close_pool(at_table({ mut t => t.pools.find({ p => p.owner == owner && p.name == name }) }) ?? return false)
+    for id in working { stop_agent(id, KILLED) }
+    true
+}
+
+priv fn pool_status(p: WorkPool, t: Table, limit: u64) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("name", p.name)
+    o.text("agent", p.ready.agent.name)
+    put_limit(mut o, limit)
+    o.flag("closed", p.closed)
+    o.flag("freshAgents", p.fresh)
+    let rows: Vec<std.json.Value> = []
+    for w in p.workers {
+        if w.id.is_empty() { continue }
+        let row = omp.core.Obj.new()
+        row.text("id", w.id)
+        row.text("state", if w.busy { "running" } else { "idle" })
+        row.uint("queued", w.queue.len())
+        row.uint("turns", w.turns)
+        if t.members.find({ m => m.id == w.id }) is .Some(m) {
+            if m.progress.context > 0 { row.uint("contextTokens", m.progress.context) }
+            if m.progress.window > 0 { row.uint("contextWindow", m.progress.window) }
+        }
+        if !w.job.is_empty() { row.text("current", w.job) }
+        rows.push(omp.core.Obj.done(move row))
+    }
+    o.list("agents", move rows)
+    let counts = omp.core.Obj.new()
+    for state in ["queued", "running", "completed", "failed", "cancelled"] { counts.uint(state, p.items.filter({ i => i.state == state }).len()) }
+    o.put("items", omp.core.Obj.done(move counts))
+    o.uint("batches", p.batches.len())
+    omp.core.Obj.done(move o)
+}
+
+priv fn peek_of(p: WorkPool) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for b in p.batches {
+        let row = omp.core.Obj.new()
+        row.text("id", b.id)
+        row.text("agent", b.agent)
+        row.list("items", omp.core.texts([p.item_id(i) for i in b.items]))
+        row.text("status", b.state)
+        if b.state != "running" { row.text("output", b.output) }
+        rows.push(omp.core.Obj.done(move row))
+    }
+    json_of([("batches", omp.core.list(move rows)), ("pending", std.json.Value.from_u64(p.pending()))])
+}

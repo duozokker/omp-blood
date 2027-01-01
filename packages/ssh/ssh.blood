@@ -1,0 +1,110 @@
+/// Files and folders behind `ssh://`, byte for byte.
+namespace omp.ssh
+
+/// The largest text that is read from another machine.
+priv const MOST_BYTES: u64 = 1_048_576
+/// Said by the reading command when nothing is at the path.
+priv const MISSING: u64 = 66
+
+priv fn fresh_id() -> str needs { std.sys.Random } { match (try std.Uuid.v4()) { .Ok(u) => u.text(), .Err(_) => std.Uuid.nil().text() } }
+
+priv fn quote(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// The shell there that runs our commands. The login shell may be one that reads them differently.
+priv fn posix_shell(t: Target) -> str needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let info = connect(t)?
+    if info.os == "windows" { fail fault("ssh://: ${t.name} is a Windows host; ssh:// supports POSIX remotes only (head/cat/mv) — use `bash` with a remote SSH command for Windows hosts") }
+    if info.transfer.is_empty() { fail fault("ssh://: ${t.name} has no verified POSIX shell for ssh:// read/write — none of sh/bash/zsh round-tripped a capability probe (use `bash` with a remote SSH command for this host)") }
+    info.transfer
+}
+
+priv fn remote(t: Target, script: str, input: Option<Vec<u8>> = .None, limit: u64 = MOST_BYTES) -> Vec<u8> needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let shell = posix_shell(t)?
+    run_ssh_ok(remote_words(t, "$shell -c ${quote(script)}", input is .Some(_))?, input, limit)?.out.clone()
+}
+
+/// The home folder of the account.
+priv fn home_there(t: Target) -> str needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let key = "${t.host.lower()}\0${t.username}\0${std.text.show(t.port)}\0${t.key_path}"
+    if Links.home_of(key) is .Some(h) { return h }
+    let home = std.text.from_utf8_lossy(remote(t, "printf '%s' \"$$HOME\"")?)
+    if !home.starts_with("/") || home.contains("\0") { fail fault("ssh://: ${t.name} did not return an absolute remote HOME") }
+    Links.learn_home(key, home)
+    home
+}
+
+/// `directory`, `file`, `other` or `missing`.
+priv fn kind_there(t: Target, path: str) -> str needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let p = quote(path)
+    let out = std.text.from_utf8_lossy(remote(t, "if [ -d $p ]; then echo directory; elif [ -f $p ]; then echo file; elif [ -e $p ]; then echo other; else echo missing; fi")?)
+    out.trim().clone()
+}
+
+/// What a folder holds, each name with whether it is a folder. Names arrive between zero bytes, so that any name is fine.
+priv fn list_there(t: Target, path: str) -> Vec<(str, bool)> needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let shell = posix_shell(t)?
+    let classify = "for p do if [ -L \"$$p\" ]; then t=symlink; elif [ -d \"$$p\" ]; then t=dir; elif [ -f \"$$p\" ]; then t=file; elif [ -p \"$$p\" ]; then t=fifo; elif [ -S \"$$p\" ]; then t=socket; elif [ -c \"$$p\" ]; then t=char; elif [ -b \"$$p\" ]; then t=block; else continue; fi; printf '%s\\000%s\\000' \"$$t\" \"$${p#./}\"; done"
+    let script = "cd ${quote(path)} && LC_ALL=C find . ! -name . -prune -exec $shell -c ${quote(classify)} $shell {} +\n"
+    // The script goes in as input: a login shell like fish would read its nested quotes differently.
+    let r = run_ssh_ok(remote_words(t, "$shell -s", true)?, .Some(std.bytes.of_str(script).view_of().to_vec()), MOST_BYTES)?
+    if r.full { fail fault("ssh://: directory listing exceeds the 1 MiB limit; use a narrower directory scope") }
+    let text = match (try std.text.from_utf8_slice(r.out)) { .Ok(t) => t, .Err(_) => return fail fault("The encoded data was not valid for encoding utf-8") }
+    let fields = text.split("\0")
+    if fields.len() % 2 != 1 || !fields[fields.len() - 1].is_empty() { fail fault("ssh://: malformed directory listing (expected NUL-delimited type/name pairs)") }
+    let out: Vec<(str, bool)> = []
+    for i in 0..(fields.len() - 1) / 2 {
+        let name = fields[2 * i + 1].clone()
+        if name.is_empty() || name.contains("/") || name == "." || name == ".." { fail fault("ssh://: invalid directory entry") }
+        out.push((name, fields[2 * i] == "dir"))
+    }
+    out
+}
+
+/// A file of at most 1 MiB; `.None` for a larger one.
+priv fn bytes_there(t: Target, path: str) -> Option<Vec<u8>> needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let p = quote(path)
+    let out = remote(t, "head -c ${MOST_BYTES + 1} $p || { s=$$?; if [ ! -e $p ] && [ ! -L $p ]; then exit $MISSING; fi; exit $$s; }", .None, 2 * MOST_BYTES)?
+    if out.len() > MOST_BYTES { .None } else { .Some(out) }
+}
+
+/// Where an address leads: the host as configured for `cwd`, and the path there.
+priv fn place_of(url: str, cwd: str) -> (Target, str) needs { Links, omp.core.Settings, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let t = target_of(url, hosts_of(cwd))?
+    let wish = match std.sys.Env.var("PI_SSH_MULTIPLEXING") { .Some(v) => v.trim().lower(), .None => "" }
+    t.shared = if wish.is_empty() { omp.core.setting_flag("ssh.multiplexing", true) } else { !["0", "false", "no", "off"].any({ w => w == wish }) }
+    let (path, is_home) = remote_path(url)?
+    if is_home { path = below_home(home_there(t)?, path) }
+    (t, path)
+}
+
+priv fn hosts_of(cwd: str) -> Vec<omp.prompt.SshHost> needs { omp.core.Settings, std.sys.Env, std.sys.Fs } { omp.prompt.find_ssh_hosts(omp.prompt.Place.of(cwd)).items.filter({ f => !f.shadowed }).map({ f => f.item.clone() }) }
+
+/// What `ssh://…` names: a text, a folder, or without a host the configured ones.
+pub fn read_address(url: str, cwd: str) -> omp.files.Resource needs { Links, omp.core.Settings, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let u = omp.files.url_parts(url)
+    if u.authority.is_empty() {
+        if !u.path.is_empty() && u.path != "/" { fail fault("ssh:// requires a host before the path: ssh://<host>${u.path} (host-less ssh://${u.path} is not valid)") }
+        return omp.files.Resource { text: host_index(hosts_of(cwd)), kind: "text/markdown" }
+    }
+    let (t, path) = place_of(url, cwd)?
+    let _ = posix_shell(t)?
+    // A pipe nobody writes to would hold up the reading, so the kind is asked first. When that fails, the reading says why.
+    let kind = match (try kind_there(t, path)) { .Ok(k) => k, .Err(_) => "" }
+    if kind == "directory" { return omp.files.Resource { text: omp.files.folder_list(list_there(t, path)?), folder: true } }
+    if kind == "other" { fail fault("ssh://: $path is not a regular file (FIFO, socket, or device); ssh:// reads UTF-8 text files only — use `bash` with a remote SSH command for special files") }
+    let data = bytes_there(t, path)? ?? return fail fault("ssh://: $path exceeds the 1 MiB limit; ssh:// supports text files up to 1 MiB — use an sshfs mount for larger files")
+    let text = (try std.text.from_utf8_slice(data)).ok()
+    if text is .Some(s) && !s.contains("\0") { return omp.files.Resource { text: if s.starts_with("\u{feff}") { s[3..s.len()].clone() } else { s }, kind: omp.files.kind_by_name(path) } }
+    fail fault("ssh://: $path is a binary or non-UTF-8 file; ssh:// supports UTF-8 text only — use `bash` with a remote SSH command or an `sshfs` mount")
+}
+
+/// Replaces a file there, or makes it with its folders. The text is brought over beside the file first. A file keeps its owner and
+/// mode; a link is replaced by a file.
+pub fn write_address(url: str, content: str, cwd: str) needs { Links, omp.core.Settings, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { omp.files.ToolFault } {
+    let (t, path) = place_of(url, cwd)?
+    let _ = posix_shell(t)?
+    if path.ends_with("/") { fail fault("ssh://: destination is a directory path (trailing '/'); ssh:// write requires a file path") }
+    let to = quote(path)
+    let script = "t=${quote("$path.omp-tmp.${fresh_id()}")}; trap 'rm -f -- \"$$t\"' 0; mkdir -p -- \"$$(dirname \"$$t\")\" && cat > \"$$t\" && { if [ -d $to ]; then echo 'ssh://: destination is a directory' >&2; exit 1; elif [ -f $to ] && [ ! -L $to ]; then cat \"$$t\" > $to || exit 1; elif [ -e $to ] && [ ! -L $to ]; then echo 'ssh://: destination is a special file (not a regular file)' >&2; exit 1; else mv \"$$t\" $to; fi; }"
+    let _ = remote(t, script, .Some(std.bytes.of_str(content).view_of().to_vec()))?
+}

@@ -1,4 +1,5 @@
 def _make_browser():
+    import json
     import re
 
     def _require_name(name, label):
@@ -46,19 +47,44 @@ def _make_browser():
             values.append(options)
         return values
 
+    _calls_on_tabs = {}
+
+    def _busy_text(name, running):
+        if running == "waitForDownload":
+            reason = (
+                "tab.waitForDownload() holds the tab until a download finishes, so the step that starts the download cannot run beside it. "
+                "Start the wait and that step in one run: await tab.run(\"const download = tab.waitForDownload(); await tab.click('#export'); return await download;\")"
+            )
+        else:
+            reason = (
+                "another call on this tab is still running. Await each call before starting the next instead of running them together "
+                "(Promise.all, asyncio.gather), or group the steps in one tab.run(...)"
+            )
+        return f"Tab {json.dumps(name, ensure_ascii=False)} is busy: {reason}"
+
     # `quiet`: the caller returns the structured value, so its listing (page URLs with tokens) is not printed.
     async def _invoke(action, options, quiet=False):
-        response = await _omp_prelude(
-            "browser",
-            {
-                **{
-                    key: value
-                    for key, value in options.items()
-                    if value is not None
-                },
-                "action": action,
+        request = {
+            **{
+                key: value
+                for key, value in options.items()
+                if value is not None
             },
-        )
+            "action": action,
+        }
+        if action in ("call", "run"):
+            # The host serves a cell's calls one after another, so a second call on a tab is refused here, where both are known.
+            name = request.get("name")
+            running = _calls_on_tabs.get(name)
+            if running is not None:
+                raise RuntimeError(_busy_text(name, running))
+            _calls_on_tabs[name] = request["chain"][0]["method"] if request.get("chain") else action
+            try:
+                response = await _omp_prelude("browser", request)
+            finally:
+                _calls_on_tabs.pop(name, None)
+        else:
+            response = await _omp_prelude("browser", request)
         if not isinstance(response, dict):
             raise RuntimeError("browser returned an invalid response")
         text = response.get("text")
