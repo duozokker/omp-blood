@@ -82,3 +82,9 @@ Where the two differ, the pinned source is the spec, and the recording's differe
 
 Upstream draws a remembered composer (`cache/composer.db`) to bridge the 3.3 to 3.5 s until it has loaded. The port's real composer stands after 0.13 s
 (both measured in a pty inside `box`), so that cache is not built, and APP-556 and APP-557 stay open.
+
+## A trusted extension that does not load
+
+When a module given with `--trusted-extension` is missing or fails to load, upstream ends with exit code 1 and the runtime's own dump of the error:
+source lines, a stack and the version of the runtime. omp-blood ends with the same exit code and says the same reason in one line. The dump describes
+upstream's own bundle and helps nobody who wrote the extension.
