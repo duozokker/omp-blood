@@ -1,0 +1,142 @@
+/// The programs behind recordings: finding them, running them, and a folder for what they write.
+namespace omp.media
+
+fn fault(message: str) -> omp.files.ToolFault { omp.files.ToolFault { message: message.clone() } }
+
+/// Where package managers put programs that a service does not find on its PATH.
+priv const MORE_PLACES: [str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"]
+
+/// The path of `ffmpeg` or `ffprobe`.
+pub fn program_at(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which(name, .BinaryOnly) is .Some(p) { return .Some(p) }
+    for dir in MORE_PLACES {
+        let p = std.path.join(dir, name)
+        if (try std.sys.Fs.stat(p)) is .Ok(s) { if s.kind != .Dir && (s.mode & 73) != 0 { return .Some(p) } }
+    }
+    .None
+}
+
+pub fn needed_program(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { omp.files.ToolFault } {
+    if program_at(name) is .Some(p) { return p }
+    let install = if std.os.target() is .Macos { "Run `brew install ffmpeg`" } else { "Install `ffmpeg` with your package manager" }
+    fail fault("Audio and video need $name, which is not installed. $install (it includes ffmpeg and ffprobe) and try again.")
+}
+
+/// How a program ended.
+pub struct Ended { pub code: i64, pub out: str, pub err: str, pub late: bool = false }
+
+/// The output of ffmpeg is small; what goes beyond this is thrown away.
+priv const MOST_SAID: u64 = 4_194_304
+
+/// Runs a program until it ends, the person stops the turn or `seconds` are over (0: no limit). A program that is given up is ended.
+pub fn run_program(program: str, words: Vec<str>, seconds: u64 = 0) -> Ended needs { std.sys.Process, std.sys.Clock, omp.core.Front } fails { omp.files.ToolFault } {
+    let cmd = std.sys.command(program)
+    cmd.args = words.clone()
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let io = match move (try std.sys.spawn_io(cmd, how)) { .Ok(x) => move x, .Err(e) => return fail fault("$program: ${e.kind.message()}") }
+    let until = if seconds == 0 { std.u64.MAX } else { std.sys.Clock.now() + seconds * 1_000_000_000 }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let result = Ended { code: -1, out: "", err: "" }
+    let stopped = false
+    loop {
+        let has_ended = match (try io.try_wait()) { .Ok(.None) => false, _ => true }
+        let is_open = match (try io.read_stdout_within(mut out, if has_ended { 0 } else { 20_000_000 })) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut && !has_ended }
+        let more = ((try io.read_stderr_within(mut err, 0)).ok() ?? 0) > 0
+        if out.len() > MOST_SAID { out = std.bytes.Bytes.new() }
+        if err.len() > MOST_SAID { err = std.bytes.Bytes.new() }
+        if has_ended && !is_open && !more { break }
+        if omp.core.Front.stopped() || std.tasks.scope_cancelled() { stopped = true; break }
+        if std.sys.Clock.now() >= until { result.late = true; break }
+        if !is_open && !more { let _ = try io.wait_within(20_000_000) }
+    }
+    if !stopped && !result.late { if (try io.wait_within(1_000_000_000)) is .Ok(.Some(.Code(n))) { result.code = n.to_i64() } }
+    std.sys.IoChild.abort(move io)
+    if stopped { fail fault("Video operation aborted.") }
+    result.out = out.into_str_lossy()
+    result.err = err.into_str_lossy()
+    result
+}
+
+/// The end of what a program complained about.
+fn last_words(text: str) -> str {
+    let t = text.trim().clone()
+    let n = omp.util.utf16_len(t)
+    if n <= 300 { return t }
+    let skip = omp.util.utf16_prefix(t, n - 300)
+    t[skip.len()..t.len()].clone()
+}
+
+pub fn run_ffmpeg(words: Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, omp.core.Front } fails { omp.files.ToolFault } {
+    let program = needed_program("ffmpeg")?
+    let all: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y"]
+    all.append_cloned(words)
+    let r = run_program(program, all)?
+    if r.code != 0 { fail fault("ffmpeg failed (exit ${r.code}): ${last_words(r.err)}") }
+}
+
+/// Runs `job` with a new folder that is gone afterwards.
+pub fn with_folder<T>(prefix: str, job: str -> T fails { omp.files.ToolFault }) -> T needs { std.sys.Fs, std.sys.Random } fails { omp.files.ToolFault } {
+    let dir = std.path.join(std.sys.temp_dir(), "$prefix${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}")
+    if (try std.sys.Fs.make_dir(dir)) is .Err(e) { fail fault(omp.files.os_words(e.kind, "mkdir", dir)) }
+    let done = try job(dir)
+    let _ = try std.sys.Fs.remove_tree(dir)
+    match move done { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// `.None` when it is not there or empty.
+fn written_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let b = (try std.sys.Fs.read(path)).ok() ?? return .None
+    if b.is_empty() { .None } else { .Some(b) }
+}
+
+/// ffmpeg's words for the part `clip`, in front of `-i`.
+fn clip_words(clip: Option<omp.files.Clip>) -> Vec<str> {
+    match clip { .Some(c) => ["-ss", omp.util.js_number(c.start), "-t", omp.util.js_number(c.end - c.start)], .None => [] }
+}
+
+/// `1h 5m 42s`.
+pub fn long_duration(seconds: f64) -> str {
+    let all = if seconds > 0.0 { seconds.to_u64() } else { 0 }
+    let (h, m, s) = (all / 3600, all % 3600 / 60, all % 60)
+    if h > 0 { "${h}h ${m}m ${s}s" } else if m > 0 { "${m}m ${s}s" } else { "${s}s" }
+}
+
+/// `01:02.5`, or `1:01:02.5` from an hour on: what places in a recording are written as.
+pub fn media_time(seconds: f64) -> str {
+    let tenths = if seconds > 0.0 { (seconds * 10.0 + 0.5).to_u64() } else { 0 }
+    let two = { n: u64 => if n < 10 { "0$n" } else { "$n" } }
+    let h = tenths / 36_000
+    let text = "${two(tenths % 36_000 / 600)}:${two(tenths % 600 / 10)}.${tenths % 10}"
+    if h > 0 { "$h:$text" } else { text }
+}
+
+/// `3.2 MiB`.
+pub fn media_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let n = bytes.to_f64() / 1024.0
+    for unit in ["KiB", "MiB"] {
+        if n < 1024.0 { return "${std.text.fmt_f64_fixed(n, 1)} $unit" }
+        n = n / 1024.0
+    }
+    "${std.text.fmt_f64_fixed(n, 1)} GiB"
+}
+
+priv fn number_in(v: std.json.Value, key: str) -> Option<f64> {
+    let n = match omp.core.at(v, key) ?? return .None { .Str(s) => (try std.num.parse_f64(s.trim())).ok(), x => x.as_f64() } ?? return .None
+    if n > 0.0 && n < 1.0e15 { .Some(n) } else { .None }
+}
+
+/// What ffprobe says: the first stream of every kind, and the whole.
+priv struct Probed { film: Option<std.json.Value>, sound: Option<std.json.Value>, whole: std.json.Value }
+
+priv fn parse_probe(text: str) -> Option<Probed> {
+    let v = (try std.json.Value.parse(text)).ok() ?? return .None
+    let out = Probed { film: .None, sound: .None, whole: omp.core.at(v, "format") ?? .Null }
+    for s in omp.core.items_at(v, "streams") {
+        let kind = omp.core.text_or(s, "codec_type", "")
+        if kind == "video" && out.film is .None { out.film = .Some(s.clone()) }
+        if kind == "audio" && out.sound is .None { out.sound = .Some(s.clone()) }
+    }
+    .Some(out)
+}
