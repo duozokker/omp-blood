@@ -1,0 +1,223 @@
+/// Search by Gemini: Google Search as a tool of the model, with an API key or with a Google AI plan.
+namespace omp.web
+
+priv fn gemini_text(text: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("text", text)
+    omp.core.Obj.done(move o)
+}
+
+priv fn gemini_body(a: Ask) -> str {
+    let turn = omp.core.Obj.new()
+    turn.text("role", "user")
+    turn.list("parts", [gemini_text(a.words(GOOGLE))])
+    let tool = omp.core.Obj.new()
+    tool.put("googleSearch", omp.core.Obj.done(omp.core.Obj.new()))
+    let system = omp.core.Obj.new()
+    system.list("parts", [gemini_text(SEARCH_SYSTEM)])
+    let o = omp.core.Obj.new()
+    o.list("contents", [omp.core.Obj.done(move turn)])
+    o.list("tools", [omp.core.Obj.done(move tool)])
+    o.put("systemInstruction", omp.core.Obj.done(move system))
+    if a.max_tokens is .Some(_) || a.temperature is .Some(_) {
+        let config = omp.core.Obj.new()
+        if a.max_tokens is .Some(n) { config.uint("maxOutputTokens", n) }
+        if a.temperature is .Some(t) { config.float("temperature", t) }
+        o.put("generationConfig", omp.core.Obj.done(move config))
+    }
+    omp.core.Obj.encode(move o)
+}
+
+/// The body for a plan. It has no place for a temperature.
+priv fn gemini_plan_body(a: Ask, model: str) -> str {
+    let tool = omp.core.Obj.new()
+    tool.text("type", "google_search")
+    let config = omp.core.Obj.new()
+    let effort = a.clamped()
+    if effort is .Some(e) { config.text("thinking_level", e.name()) }
+    if a.max_tokens is .Some(n) { config.uint("max_output_tokens", n) }
+    let words = omp.core.Obj.new()
+    words.text("type", "text")
+    words.text("text", a.words(GOOGLE))
+    let input = omp.core.Obj.new()
+    input.text("type", "user_input")
+    input.list("content", [omp.core.Obj.done(move words)])
+    let o = omp.core.Obj.new()
+    o.text("model", model)
+    o.flag("store", false)
+    o.flag("stream", true)
+    o.text("system_instruction", SEARCH_SYSTEM)
+    o.list("tools", [omp.core.Obj.done(move tool)])
+    o.put("generation_config", omp.core.Obj.done(move config))
+    o.list("input", [omp.core.Obj.done(move input)])
+    omp.core.Obj.encode(move o)
+}
+
+priv fn search_gemini(a: Ask) -> SearchAnswer needs { http.Client, Access, std.sys.Clock } fails { SearchError } {
+    let p = a.model.provider
+    let model = omp.llm.wire_model(a.model, a.clamped())
+    let base = a.base()
+    let missing = "No Gemini credentials found for selected provider \"$p\"."
+    if a.model.api == "google-interactions" {
+        let url = "${if base.is_empty() { "https://generativelanguage.googleapis.com/v1beta" } else { base }}/interactions:createPerUserQuota"
+        let body = gemini_plan_body(a, model)
+        let extra: Vec<(str, str)> = [("User-Agent", "omp/${omp.core.VERSION}"), ("Accept", "text/event-stream")]
+        let g = a.send_patiently(p, missing, { c => a.signed_request(url, c, extra, bearer(secret_of(c)), body) })?
+        if !g.is_good() { fail a.failure(plan_refusal(g, model), g.status) }
+        return resolved(a, plan_answer(a, model, event_messages(g.text))?)?
+    }
+    if a.model.api != "google-generative-ai" { fail a.failure("Selected model ${a.model.key()} does not use a Gemini grounding transport", 400) }
+    let u = std.url.parse(base) ?? fail a.failure("Gemini model base URL must be a valid absolute URL: ${a.model.base_url}", 400)
+    if u.scheme != "http" && u.scheme != "https" { fail a.failure("Gemini model base URL must use HTTP or HTTPS", 400) }
+    let is_gateway = u.host == "gateway.ai.cloudflare.com"
+    let body = gemini_body(a)
+    let g = a.send_patiently(p, missing, { c =>
+        let key = secret_of(c)
+        let auth = if is_gateway { ("cf-aig-authorization", "Bearer ${gateway_token(key)}") } else { ("x-goog-api-key", key) }
+        a.signed_request("$base/models/$model:streamGenerateContent?alt=sse", c, [("Accept", "text/event-stream")], auth, body)
+    })?
+    if !g.is_good() { fail a.refusal(g, "Gemini Developer API error") }
+    resolved(a, gemini_answer(a, model, event_messages(g.text)))?
+}
+
+/// The token of a Cloudflare login, which may be kept with the ids of the gateway.
+priv fn gateway_token(key: str) -> str { if key.trim().starts_with("{") { trimmed_at(std.json.Value.parse(key) ?? .Null, "token") } else { key.trim().clone() } }
+
+priv fn plan_refusal(g: Got, model: str) -> str {
+    let told = omp.llm.http_trouble(g.status, g.text, .None, .None)
+    omp.llm.wire.interactions_refusal(omp.llm.wire.Refusal { trouble: told, body: g.text.clone() }, model).message
+}
+
+/// Up to three more tries, after one, two and four seconds or as long as the server asks. An allowance that is used up gets none.
+priv fn Ask.send_patiently(a: Ask, provider: str, missing: str, build: (omp.core.Credential) -> Req) -> Got needs { http.Client, Access, std.sys.Clock } fails { SearchError } {
+    let attempt: u64 = 0
+    loop {
+        let g = a.send_keyed(provider, missing, build)?
+        let asked = asked_wait_ms(g.header("retry-after"))
+        let may_pass = g.status == 408 || g.status == 429 || g.status >= 500
+        if g.status == 429 && a.model.api == "google-interactions" {
+            may_pass = omp.llm.wire.interactions_refusal(omp.llm.wire.Refusal { trouble: omp.llm.http_trouble(g.status, g.text, .None, .None), body: g.text.clone() }, a.model.id).is_transient
+        }
+        let pause = asked ?? (1_000i64 << attempt.to_i64())
+        if !may_pass || attempt >= 3 || pause > 300_000 { return g }
+        std.sys.Clock.sleep(std.time.millis(pause))
+        attempt += 1
+    }
+}
+
+priv fn gemini_answer(a: Ask, model: str, events: Vec<std.json.Value>) -> SearchAnswer {
+    let out = a.answer([])
+    let text = ""
+    let cited: Vec<Citation> = []
+    out.model = .Some(model.clone())
+    for e in events {
+        let list = omp.core.items_at(e, "candidates")
+        let first = if list.is_empty() { std.json.Value.Null } else { list[0].clone() }
+        for part in omp.core.items_at(deep(first, "content"), "parts") { text.push(omp.core.text_or(part, "text", "")) }
+        let ground = deep(first, "groundingMetadata")
+        let chunks = omp.core.items_at(ground, "groundingChunks").map({ c => deep(c, "web") })
+        for c in chunks {
+            let url = omp.core.text_or(c, "uri", "")
+            if !url.is_empty() && !out.sources.any({ s => s.url == url }) { out.sources.push(Source { title: omp.core.text_or(c, "title", url), url }) }
+        }
+        for s in omp.core.items_at(ground, "groundingSupports") {
+            for i in omp.core.items_at(s, "groundingChunkIndices") {
+                let n = i.as_u64() ?? continue
+                if n >= chunks.len() { continue }
+                let url = omp.core.text_or(chunks[n], "uri", "")
+                if !url.is_empty() { cited.push(Citation { url, title: omp.core.text_or(chunks[n], "title", url), text: omp.core.text_at(deep(s, "segment"), "text") }) }
+            }
+        }
+        for q in omp.core.items_at(ground, "webSearchQueries") { if q is .Str(s) { if !out.queries.contains(s) { out.queries.push(s.clone()) } } }
+        let u = deep(e, "usageMetadata")
+        if is_object(u) { out.usage = .Some(SearchUsage { input: .Some(omp.core.uint_at(u, "promptTokenCount") ?? 0), output: .Some(omp.core.uint_at(u, "candidatesTokenCount") ?? 0), total: .Some(omp.core.uint_at(u, "totalTokenCount") ?? 0) }) }
+        if omp.core.text_at(e, "modelVersion") is .Some(m) { if !m.is_empty() { out.model = .Some(m.clone()) } }
+    }
+    out.text = some_text(text)
+    out.citations = if cited.is_empty() { .None } else { .Some(cited) }
+    out
+}
+
+/// The answer to a request on a plan. Its citations are places in the bytes of a step's text.
+priv fn plan_answer(a: Ask, model: str, events: Vec<std.json.Value>) -> SearchAnswer fails { SearchError } {
+    let out = a.answer([])
+    let steps: Vec<(u64, str)> = []
+    let marks: Vec<(u64, std.json.Value)> = []
+    let is_done = false
+    out.model = .Some(model.clone())
+    for e in events {
+        let kind = omp.core.text_or(e, "event_type", "")
+        if kind == "error" {
+            let error = deep(e, "error")
+            let code = match omp.core.at(error, "code") { .Some(.Str(s)) => s.clone(), .Some(.Number(n)) => n.text.clone(), _ => "" }
+            fail a.failure("Gemini stream error${if code.is_empty() { "" } else { " ($code)" }}: ${omp.core.text_or(error, "message", "unknown error")}", omp.core.uint_at(error, "code") ?? 502)
+        }
+        if kind == "interaction.completed" {
+            is_done = true
+            let it = deep(e, "interaction")
+            out.model = .Some(or_else(omp.core.text_or(it, "model", ""), model))
+            let u = deep(it, "usage")
+            let searches: Option<u64> = .None
+            for t in omp.core.items_at(u, "grounding_tool_count") { if searches is .None && omp.core.text_or(t, "type", "") == "google_search" { searches = omp.core.uint_at(t, "count") } }
+            if is_object(u) { out.usage = .Some(SearchUsage { input: .Some(omp.core.uint_at(u, "total_input_tokens") ?? 0), output: .Some(omp.core.uint_at(u, "total_output_tokens") ?? 0), total: .Some(omp.core.uint_at(u, "total_tokens") ?? 0), requests: searches }) }
+            continue
+        }
+        if kind != "step.delta" { continue }
+        let step = omp.core.uint_at(e, "index") ?? 0
+        let d = deep(e, "delta")
+        match omp.core.text_or(d, "type", "") {
+            "text" => {
+                let text = omp.core.text_or(d, "text", "")
+                let known = false
+                for i in 0..steps.len() { if steps[i].0 == step { steps[i].1.push(text); known = true } }
+                if !known { steps.push((step, text)) }
+            },
+            "google_search_call" => for q in omp.core.items_at(deep(d, "arguments"), "queries") { if q is .Str(s) { if !out.queries.contains(s) { out.queries.push(s.clone()) } } },
+            "text_annotation_delta" => for x in omp.core.items_at(d, "annotations") { marks.push((step, x.clone())) },
+            _ => {},
+        }
+    }
+    if !is_done { fail a.failure("Gemini stream ended before the interaction completed", 502) }
+    let cited: Vec<Citation> = []
+    for (step, x) in marks {
+        let url = omp.core.text_or(x, "url", "")
+        if omp.core.text_or(x, "type", "") != "url_citation" || url.is_empty() { continue }
+        let title = or_else(omp.core.text_or(x, "title", ""), url)
+        if !out.sources.any({ s => s.url == url }) { out.sources.push(Source { title: title.clone(), url: url.clone() }) }
+        let text = ""
+        for s in steps { if s.0 == step { text = s.1.clone() } }
+        cited.push(Citation { url, title, text: some_text(bytes_part(text, omp.core.uint_at(x, "start_index"), omp.core.uint_at(x, "end_index"))) })
+    }
+    out.text = some_text(std.text.join(steps.map({ s => s.1.clone() }), ""))
+    out.citations = if cited.is_empty() { .None } else { .Some(cited) }
+    out
+}
+
+priv fn bytes_part(text: str, start: Option<u64>, end: Option<u64>) -> str {
+    let to = std.num.min(end ?? 0, text.len())
+    let from = start ?? return ""
+    if from >= to { "" } else { std.text.from_utf8_lossy(std.bytes.of_str(text).view_of()[from..to]) }
+}
+
+/// Google names its sources by addresses of its own, which forward to the real ones.
+priv fn resolved(a: Ask, answer: SearchAnswer) -> SearchAnswer needs { http.Client } fails { SearchError } {
+    if answer.text is .None && answer.sources.is_empty() { fail a.failure("Gemini API returned an empty grounded response", 502) }
+    let out = answer.clone()
+    let known: Map<str, str> = Map.new()
+    let all = out.sources.map({ s => s.url.clone() })
+    for c in out.cited() { all.push(c.url.clone()) }
+    for url in all {
+        if url.starts_with("https://vertexaisearch.cloud.google.com/") && url.contains("/grounding-api-redirect") && !known.contains(url) { known.insert(url.clone(), forwarded(url)) }
+    }
+    out.sources = []
+    for s in answer.sources { let url = known.get_cloned(s.url) ?? s.url.clone(); if !out.sources.any({ x => x.url == url }) { out.sources.push(Source { url, ..s.clone() }) } }
+    if answer.citations is .Some(list) { out.citations = .Some(list.map({ c => Citation { url: known.get_cloned(c.url) ?? c.url.clone(), ..c.clone() } })) }
+    if a.limit is .Some(n) && n > 0 { out.sources = first_of(out.sources, n) }
+    out
+}
+
+priv fn forwarded(url: str) -> str needs { http.Client } {
+    let c = client_request(Req { method: .Head, url: url.clone() }, 5_000) ?? return url.clone()
+    let x = http.Client.execute(c) ?? return url.clone()
+    web_url(x.headers.get("location") ?? "") ?? url.clone()
+}
