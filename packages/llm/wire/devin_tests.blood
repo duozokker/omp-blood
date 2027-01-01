@@ -1,0 +1,148 @@
+/// Plays upstream's recorded conversations with Devin. A script outside this repo wrote `testdata/devin.json`.
+namespace omp.llm.wire
+
+priv fn devin_bytes(text: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }
+
+/// Plays one conversation; answers what went out as `url flag base64` and the reply.
+priv fn devin_play(req: omp.core.ModelRequest, answers: Vec<WireSaid>) -> (Vec<(str, Vec<u8>)>, omp.core.Reply)
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random }
+{
+    http.ClientStubCtrl.clear_requests()
+    let reply = provide { WireServer(answers.clone()) } { devin_stream(omp.llm.LlmConfig {}, req, { _ => true }) }
+    let out: Vec<(str, Vec<u8>)> = []
+    for r in http.ClientStubCtrl.requests() {
+        let body: Vec<u8> = match r.body { .Bytes { data } => data.clone(), _ => [] }
+        if !r.url.ends_with("GetChatMessage") {
+            out.push((r.url.clone(), body))
+            continue
+        }
+        let frames = ConnectFrames {}
+        frames.push(body)
+        if (try frames.next()) is .Ok(.Some(f)) { out.push(("${r.url} ${body[0].to_u64()}", f.payload.clone())) }
+    }
+    (out, reply)
+}
+
+/// The fields of a message with their numbers; the random id of the request is left out.
+priv fn devin_fields(data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let r = connect_reader(data) ?? return out
+    while (try r.next(data)) is .Ok(.Some(f)) {
+        if f.number() == 22 && f.payload(data).len() == 36 { continue }
+        let raw = f.raw(data)
+        out.push("${f.number()} ${std.bytes.to_str(raw) ?? std.enc.hex_str(raw)}")
+    }
+    out
+}
+
+priv fn devin_content(content: Vec<std.json.Value>) -> str {
+    let out: Vec<str> = []
+    for b in content {
+        out.push(match omp.core.text_or(b, "type", "") {
+            "text" => "text ${omp.core.text_or(b, "text", "")}",
+            "thinking" => "thinking ${omp.core.text_or(b, "thinking", "")} ${omp.core.text_or(b, "thinkingSignature", "")}",
+            _ => {
+                let arguments = omp.core.at(b, "arguments") ?? .Null
+                "call ${omp.core.text_or(b, "id", "")} ${omp.core.text_or(b, "name", "")} ${omp.core.text_at(arguments, "__rawJson") ?? arguments.encode()}"
+            },
+        })
+    }
+    std.text.join(out, "|")
+}
+
+priv fn devin_line(m: std.json.Value) -> str {
+    let u = omp.core.at(m, "usage") ?? .Null
+    let of = ["input", "output", "cacheRead", "cacheWrite", "totalTokens"].to_vec().map({ k => "${omp.core.uint_at(u, k) ?? 0}" })
+    let cost = match omp.core.at(omp.core.at(u, "cost") ?? .Null, "input") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    let more = ["responseId", "upstreamModel", "serviceTier", "errorMessage"].to_vec().map({ k => omp.core.text_or(m, k, "-") })
+    "${omp.core.text_or(m, "stopReason", "")} ${devin_content(omp.core.items_at(m, "content"))} [${std.text.join(of, " ")} $cost ${(omp.core.at(u, "credits") ?? .Null).encode()}] ${std.text.join(more, " ")}"
+}
+
+test "devin: requests and answers equal to upstream's" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+            let data = std.json.Value.parse(std.sys.Fs.read_text("packages/llm/wire/testdata/devin.json")?)?
+            let models = omp.core.at(data, "models") ?? .Null
+            let wrong: u64 = 0
+            let cases = omp.core.items_at(data, "cases")
+            for c in cases {
+                let req = caught_request(models, c)
+                let name = omp.core.text_or(c, "name", "")
+                let options = omp.core.at(c, "options") ?? .Null
+                req.model.price = omp.core.Price { input: 3.0, output: 15.0, cache_read: 1.0, cache_write: 2.0 }
+                req.session_id = omp.core.text_or(options, "sessionId", "")
+                req.service_tier = omp.core.text_at(options, "serviceTier")
+                req.credential = .Some(omp.core.Credential { token: std.Redacted.new(omp.core.text_or(options, "apiKey", "tok")) })
+                for s in omp.core.items_at(options, "stopSequences") { if s is .Str(t) { req.stop.push(t.clone()) } }
+                for i in 0..req.tools.len() { req.tools[i].strict = omp.core.flag_at(omp.core.items_at(c, "tools")[i], "strict") ?? false }
+                let answers = omp.core.items_at(c, "answers").map({ a => WireSaid { status: (omp.core.uint_at(a, "status") ?? 0).to_u16(), headers: if omp.core.text_at(a, "type") is .Some(mime) { [("Content-Type", mime)] } else { [] }, body: devin_bytes(omp.core.text_or(a, "body", "")) } })
+                let (sent, reply) = devin_play(req, answers)
+                let want_sent = omp.core.items_at(c, "sent")
+                let ok = sent.len() == want_sent.len()
+                for i in 0..std.num.min(sent.len(), want_sent.len()) {
+                    let w = want_sent[i]
+                    let url = "${omp.core.text_or(w, "url", "")}${match omp.core.uint_at(w, "flag") { .Some(n) => " $n", .None => "" }}"
+                    let want = devin_bytes(omp.core.text_or(w, "body", ""))
+                    // A conversation without a name gets a random one, which also goes into the ids.
+                    if req.session_id.is_empty() && i > 0 { continue }
+                    let (got_fields, want_fields) = (devin_fields(sent[i].1.view_of()), devin_fields(want.view_of()))
+                    if sent[i].0 == url && got_fields == want_fields { continue }
+                    ok = false
+                    std.sys.Stdio.eprintln("$name: ${sent[i].0} / $url")
+                    for n in 0..std.num.max(got_fields.len(), want_fields.len()) {
+                        let got = if n < got_fields.len() { got_fields[n].clone() } else { "nothing" }
+                        let wanted = if n < want_fields.len() { want_fields[n].clone() } else { "nothing" }
+                        if got != wanted { std.sys.Stdio.eprintln("   got  $got\n   want $wanted") }
+                    }
+                }
+                let got = devin_line(reply.message.to_json())
+                let want = devin_line(omp.core.at(c, "result") ?? .Null)
+                if got != want {
+                    ok = false
+                    std.sys.Stdio.eprintln("$name\n  got  $got\n  want $want")
+                }
+                if !ok { wrong += 1 }
+                if wrong > 4 { break }
+            }
+            assert cases.len() > 90 && wrong == 0
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+priv fn devin_ending_with(messages: Vec<omp.core.Message>, system: str, message: str, before: str) -> omp.core.FailureKind
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random }
+{
+    let req = ask(omp.core.Model { id: "d", name: "d", api: "devin-agent", provider: "devin" })
+    req.messages = messages.clone()
+    req.system = [system.clone()]
+    let sign_in = proto.Writer.new()
+    sign_in.string(1, "jwt")
+    let body: Vec<u8> = []
+    if !before.is_empty() {
+        let w = proto.Writer.new()
+        w.string(3, before)
+        body = connect_frame(w.finish().view_of(), 0u8)
+    }
+    body.push_bytes(connect_frame(std.bytes.of_str("{\"error\":{\"code\":\"invalid_argument\",\"message\":\"$message\"}}"), 2u8).view_of())
+    let (_, reply) = devin_play(req, [WireSaid { status: 200, body: sign_in.finish() }, WireSaid { status: 200, body }])
+    (reply.failure ?? omp.core.Failure { kind: .Aborted }).kind
+}
+
+test "devin: a refusal without a reason means a full context only when the history is long" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        let opaque = "an internal error occurred (trace ID: x)"
+        let long = std.text.repeat("x", 532_480)
+        let big = omp.core.Message.user(long, 1)
+        let small = omp.core.Message.user("small", 2)
+        let notice = small.clone()
+        notice.role = .Developer
+        assert devin_ending_with([big.clone(), small.clone()], "", opaque, "") == .ContextOverflow
+        assert devin_ending_with([small.clone()], "", opaque, "") != .ContextOverflow
+        assert devin_ending_with([small.clone()], long, opaque, "") != .ContextOverflow
+        assert devin_ending_with([big.clone()], "", opaque, "") != .ContextOverflow
+        assert devin_ending_with([big.clone(), notice], "", opaque, "") != .ContextOverflow
+        assert devin_ending_with([big.clone(), small.clone()], "", opaque, "partial") != .ContextOverflow
+        assert devin_ending_with([big.clone(), small.clone()], "", "unknown chat model uid", "") != .ContextOverflow
+    } }
+}

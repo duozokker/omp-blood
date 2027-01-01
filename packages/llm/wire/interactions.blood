@@ -1,0 +1,382 @@
+/// Gemini's Interactions API (`google-interactions`) for people signed in with a Google AI plan.
+///
+/// The server keeps nothing: every request has all steps so far. Gemini signs its thoughts, and they go back in the place where they came,
+/// before the call or the answer they belong to.
+namespace omp.llm.wire
+
+priv const INTERACTIONS_TIMEOUT_MS: u64 = 300_000
+priv const INTERACTIONS_SETUP_PAUSES: [u64; 5] = [2_000, 4_000, 8_000, 15_000, 30_000]
+/// Every attempt is charged to the plan, so there are few.
+priv const INTERACTIONS_PAUSES: [u64; 2] = [2_000, 4_000]
+
+/// Text or a piece of media; `google_media` has sorted out already what the model cannot take.
+priv fn interactions_part(part: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    match omp.core.at(part, "inlineData") {
+        .Some(media) => {
+            let mime = omp.core.text_or(media, "mimeType", "")
+            o.text("type", if mime.starts_with("audio/") { "audio" } else if mime.starts_with("video/") { "video" } else { "image" })
+            o.text("mime_type", mime)
+            o.text("data", omp.core.text_or(media, "data", ""))
+        },
+        .None => {
+            o.text("type", "text")
+            o.text("text", omp.core.text_or(part, "text", ""))
+        },
+    }
+    omp.core.Obj.done(move o)
+}
+
+/// This API takes pictures only as data, never by address.
+priv fn interactions_media(model: omp.core.Model, content: Vec<omp.core.Block>) -> GoogleMedia {
+    google_media(model, content.map({ b => match b { .Image { data, mime, .. } => omp.core.Block.Image { data: data.clone(), mime: mime.clone(), carry: [] }, _ => b.clone() } }))
+}
+
+priv fn interactions_step(kind: str) -> omp.core.Obj {
+    let o = omp.core.Obj.new()
+    o.text("type", kind)
+    o
+}
+
+priv fn interactions_said(kind: str, parts: Vec<std.json.Value>) -> std.json.Value {
+    let o = interactions_step(kind)
+    o.list("content", parts.map({ p => interactions_part(p) }))
+    omp.core.Obj.done(move o)
+}
+
+priv fn interactions_result(model: omp.core.Model, m: omp.core.Message, media: GoogleMedia) -> std.json.Value {
+    let text = omp.llm.with_image_note(std.text.join(media.texts, "\n"), media.has_omitted_images)
+    let o = interactions_step("function_result")
+    o.text("call_id", m.call_id)
+    o.text("name", m.tool)
+    if media.images.is_empty() { o.text("result", if text.is_empty() && !media.clips.is_empty() { "(see attached media)" } else { text }) } else {
+        let parts: Vec<std.json.Value> = if text.is_empty() { [] } else { [google_text(text)] }
+        for image in media.images { parts.push(image.clone()) }
+        o.list("result", parts.map({ p => interactions_part(p) }))
+    }
+    o.flag("is_error", m.is_error)
+    omp.core.Obj.done(move o)
+}
+
+/// A call without a signed thought before it, such as one of another model, needs a mark or Gemini refuses it.
+priv fn interactions_answer(m: omp.core.Message, mut steps: Vec<std.json.Value>) {
+    let is_signed = false
+    for b in m.content {
+        match b {
+            .Thinking { text, signature, .. } => {
+                let .Some(s) = google_signature(signature) else { continue }
+                is_signed = true
+                let o = interactions_step("thought")
+                o.text("signature", s)
+                if !text.trim().is_empty() { o.list("summary", [interactions_part(google_text(text))]) }
+                steps.push(omp.core.Obj.done(move o))
+            },
+            .Text { text, .. } => if !text.trim().is_empty() { steps.push(interactions_said("model_output", [google_text(text)])) },
+            .Call(call) => {
+                let o = interactions_step("function_call")
+                o.text("id", call.id)
+                o.text("name", call.name)
+                o.put("arguments", call.arguments.clone())
+                match google_signature(carried_text(call.carry, "thoughtSignature")) {
+                    .Some(own) => o.text("signature", own),
+                    .None => if !is_signed { o.text("signature", GOOGLE_SKIP_SIGNATURE) },
+                }
+                steps.push(omp.core.Obj.done(move o))
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The conversation as steps. Sound and film from tools follow the results in a step of the user.
+pub fn interactions_steps(model: omp.core.Model, messages: Vec<omp.core.Message>) -> Vec<std.json.Value> {
+    let steps: Vec<std.json.Value> = []
+    let clips: Vec<std.json.Value> = []
+    for i in 0..messages.len() {
+        let m = messages[i]
+        match m.role {
+            .Assistant => interactions_answer(m, mut steps),
+            .ToolResult => {
+                let media = interactions_media(model, m.content)
+                for c in media.clips { clips.push(c.clone()) }
+                steps.push(interactions_result(model, m, media))
+            },
+            _ => {
+                let media = interactions_media(model, m.content)
+                if media.has_omitted_images { media.parts.push(google_text(omp.llm.NO_VISION)) }
+                if !media.parts.is_empty() { steps.push(interactions_said("user_input", media.parts)) }
+            },
+        }
+        let is_last_result = i + 1 == messages.len() || messages[i + 1].role != .ToolResult
+        if is_last_result && !clips.is_empty() {
+            let parts: Vec<std.json.Value> = [google_text("Tool result media:")]
+            for c in clips { parts.push(c.clone()) }
+            steps.push(interactions_said("user_input", parts))
+            clips = []
+        }
+    }
+    steps
+}
+
+/// Gemini always thinks; "off" becomes the least it can do.
+priv fn interactions_level(req: omp.core.ModelRequest) -> Result<str, str> {
+    if !req.model.reasoning { return .Ok("") }
+    let served = omp.llm.efforts_of(req.model)
+    if req.effort is .Some(e) && !req.no_reasoning {
+        return if served.contains(e.name()) { .Ok(e.name()) } else { .Err(omp.llm.unsupported_effort(req.model, e.name())) }
+    }
+    for name in ["minimal", "low", "medium", "high", "xhigh", "max"] { if served.contains(name) { return .Ok(name.clone()) } }
+    .Ok("")
+}
+
+/// The body, or why the request cannot be sent.
+pub fn interactions_body(req: omp.core.ModelRequest, messages: Vec<omp.core.Message>) -> Result<std.json.Value, str> {
+    let level = match interactions_level(req) { .Ok(l) => l, .Err(why) => return .Err(why) }
+    let o = omp.core.Obj.new()
+    o.text("model", req.model.id)
+    o.flag("store", false)
+    o.flag("stream", true)
+    if !req.system.is_empty() { o.text("system_instruction", std.text.join(req.system, "\n\n")) }
+    let schemas = google_schemas(req)
+    let tools: Vec<std.json.Value> = []
+    for i in 0..req.tools.len() {
+        let t = interactions_step("function")
+        t.text("name", req.tools[i].name)
+        t.text("description", req.tools[i].description)
+        t.put("parameters", schemas[i].clone())
+        tools.push(omp.core.Obj.done(move t))
+    }
+    let g = omp.core.Obj.new()
+    if !level.is_empty() {
+        g.text("thinking_level", level)
+        if !omp.llm.option_on(req, "hideThinkingSummary") { g.text("thinking_summaries", "auto") }
+    }
+    if req.max_tokens is .Some(n) { g.put("max_output_tokens", std.json.Value.from_u64(n)) }
+    if !req.stop.is_empty() { g.list("stop_sequences", req.stop.map({ s => std.json.Value.Str(s.clone()) })) }
+    if !tools.is_empty() {
+        match req.force_tool {
+            .Some(name) => {
+                let only_this = omp.core.Obj.new()
+                only_this.text("mode", "any")
+                only_this.list("tools", [.Str(name.clone())])
+                g.put("tool_choice", only("allowed_tools", omp.core.Obj.done(move only_this)))
+            },
+            .None => match req.tool_choice { .Auto => {}, .None => g.text("tool_choice", "none"), .Required => g.text("tool_choice", "any") },
+        }
+        let calls_nothing = req.force_tool is .None && req.tool_choice == .None
+        if !calls_nothing && omp.llm.option_on(req, "streamFunctionCallArguments") && omp.llm.quirk(req.model, "streamFunctionCallArguments") { g.flag("stream_function_call_arguments", true) }
+        o.list("tools", tools)
+    }
+    o.put("generation_config", omp.core.Obj.done(move g))
+    o.list("input", interactions_steps(req.model, messages))
+    .Ok(omp.core.Obj.done(move o))
+}
+
+pub struct InteractionsAnswer {
+    pub draft: omp.llm.Draft
+    /// Google's number of every open step and its block.
+    priv open: Vec<(u64, u64)> = []
+    /// How it ended, once Google has said so.
+    priv status: str = ""
+    priv errors: Vec<std.json.Value> = []
+}
+
+pub fn InteractionsAnswer.new(model: omp.core.Model) -> InteractionsAnswer needs { std.sys.Clock } { InteractionsAnswer { draft: omp.llm.Draft.new(model) } }
+
+pub fn InteractionsAnswer.push(mut a: InteractionsAnswer, v: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    let index = omp.core.uint_at(v, "index")
+    match omp.core.text_or(v, "event_type", "") {
+        "step.start" => if index is .Some(i) && omp.core.at(v, "step") is .Some(step) { a.start(i, step, on) },
+        "step.delta" => if index is .Some(i) && omp.core.at(v, "delta") is .Some(delta) { a.add(i, delta, on) },
+        "step.stop" => if index is .Some(i) { a.stop(i, on) },
+        "interaction.completed" => {
+            a.close_all(on)
+            let whole = omp.core.at(v, "interaction") ?? .Null
+            a.status = omp.core.text_or(whole, "status", "unknown")
+            a.errors = omp.core.items_at(whole, "errors")
+            if omp.core.at(whole, "usage") is .Some(u) { a.draft.message.usage = interactions_usage(u) }
+        },
+        "error" => fail interactions_stream_error(omp.core.at(v, "error") ?? .Null),
+        _ => {},
+    }
+}
+
+priv fn interactions_usage(u: std.json.Value) -> omp.core.Usage {
+    let counts = GoogleCounts {
+        prompt: omp.core.uint_at(u, "total_input_tokens") ?? 0, answer: omp.core.uint_at(u, "total_output_tokens") ?? 0, thoughts: omp.core.uint_at(u, "total_thought_tokens") ?? 0
+        total: omp.core.uint_at(u, "total_tokens") ?? 0, cached: omp.core.uint_at(u, "total_cached_tokens") ?? 0
+    }
+    counts.usage()
+}
+
+priv fn InteractionsAnswer.place(a: InteractionsAnswer, index: u64) -> Option<u64> {
+    for (i, at) in a.open { if i == index { return .Some(at) } }
+    .None
+}
+
+/// Opens the block of a step. Steps of tools that run at Google's are never asked for and have none.
+priv fn InteractionsAnswer.open_step(mut a: InteractionsAnswer, index: u64, kind: str, step: std.json.Value, on: omp.core.StreamEvent -> bool) -> Option<u64> needs { std.sys.Clock } {
+    let at = match kind {
+        "thought" => {
+            let at = a.draft.open_thinking(on)
+            a.draft.note(at, "summary", .Bool(true))
+            at
+        },
+        "model_output" => a.draft.open_text(on),
+        "function_call" => {
+            let name = omp.core.text_or(step, "name", "")
+            let id = omp.core.text_or(step, "id", "")
+            let calls = a.draft.message.calls()
+            if id.is_empty() || calls.any({ c => c.id == id }) { id = google_call_id(name, calls.len()) }
+            let at = a.draft.open_call(on, id, name)
+            let given = omp.core.at(step, "arguments") ?? .Null
+            if given.is_object() && given.encode() != "{}" { a.draft.add(on, at, given.encode()) }
+            at
+        },
+        _ => return .None,
+    }
+    a.open.push((index, at))
+    .Some(at)
+}
+
+priv fn InteractionsAnswer.start(mut a: InteractionsAnswer, index: u64, step: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if a.place(index) is .Some(_) { return }
+    let kind = omp.core.text_or(step, "type", "")
+    let .Some(at) = a.open_step(index, kind, step, on) else { return }
+    a.sign(at, omp.core.text_or(step, "signature", ""))
+    for part in omp.core.items_at(step, if kind == "thought" { "summary" } else { "content" }) { if kind != "function_call" { a.draft.add(on, at, omp.core.text_or(part, "text", "")) } }
+}
+
+priv fn InteractionsAnswer.sign(mut a: InteractionsAnswer, at: u64, signature: str) {
+    if signature.is_empty() { return }
+    match a.draft.message.content[at] {
+        .Thinking { .. } => a.draft.sign(at, signature),
+        .Call(_) => a.draft.note(at, "thoughtSignature", .Str(signature.clone())),
+        _ => {},
+    }
+}
+
+/// A piece of a step. When the step was never announced, the piece tells its kind.
+priv fn InteractionsAnswer.add(mut a: InteractionsAnswer, index: u64, delta: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let kind = omp.core.text_or(delta, "type", "")
+    let step = match kind { "text" => "model_output", "arguments_delta" => "function_call", "thought_summary" | "thought_signature" => "thought", _ => "" }
+    let place = a.place(index)
+    if place is .None { place = a.open_step(index, step, .Null, on) }
+    let .Some(at) = place else { return }
+    if kind == "thought_signature" {
+        a.sign(at, omp.core.text_or(delta, "signature", ""))
+        return
+    }
+    let fits = match a.draft.message.content[at] { .Thinking { .. } => step == "thought", .Text { .. } => step == "model_output", .Call(_) => step == "function_call", _ => false }
+    if !fits { return }
+    a.draft.add(on, at, match kind { "text" => omp.core.text_or(delta, "text", ""), "arguments_delta" => omp.core.text_or(delta, "arguments", ""), _ => omp.core.text_or(omp.core.at(delta, "content") ?? .Null, "text", "") })
+}
+
+priv fn InteractionsAnswer.stop(mut a: InteractionsAnswer, index: u64, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if a.place(index) is .Some(at) { a.draft.close(on, at) }
+    a.open = a.open.filter({ o => o.0 != index })
+}
+
+priv fn InteractionsAnswer.close_all(mut a: InteractionsAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    a.draft.close_all(on)
+    a.open = []
+}
+
+/// Call when the connection has ended.
+pub fn InteractionsAnswer.finish(mut a: InteractionsAnswer, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } fails { omp.llm.Trouble } {
+    a.close_all(on)
+    a.draft.message.stop = match a.status {
+        "" => fail omp.llm.cut_off("Gemini stream ended before terminal completion event (interaction.completed)"),
+        "requires_action" => .ToolUse,
+        "incomplete" => .Length,
+        "completed" => if a.draft.message.calls().is_empty() { .Stop } else { .ToolUse },
+        status => fail interactions_ended(status, a.errors),
+    }
+}
+
+pub fn interactions_stream(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock }
+{
+    let key = secret_of(req)
+    if key.is_empty() { return refuse(req.model, .Auth, "No API key for provider: ${req.model.provider}") }
+    let body = match interactions_body(req, omp.llm.replayable(req, { id => omp.llm.plain_call_id(id) })) { .Ok(b) => b.encode(), .Err(why) => return refuse(req.model, .BadRequest, why) }
+    let headers = own_headers(req)
+    // Google counts what comes from omp by this name, so nobody may change it.
+    headers.push(("User-Agent", "omp/${omp.core.VERSION}"))
+    headers.push(("Authorization", "Bearer $key"))
+    headers.push(("Accept", "text/event-stream"))
+    let accepts_empty = omp.llm.option_on(req, "acceptEmptyResponse")
+    let empties: u64 = 0
+    let has_failed = false
+    let has_started = false
+    loop {
+        let a = InteractionsAnswer.new(req.model)
+        let end = try a.read(config, req.model, headers, body, on, mut has_started)
+        if end is .Ok(_) {
+            if a.draft.message.stop != .Stop || accepts_empty || empties == GOOGLE_EMPTY_RETRIES || says_something(a.draft.message) { return whole_reply(a.draft.clone(), req.model, on) }
+            empties += 1
+            if omp.llm.pause(omp.llm.Trouble.of(.EmptyAnswer, "empty completion"), empties, 500 << (empties - 1), on) { continue }
+            return broken_reply(a.draft.clone(), omp.llm.aborted(), req.model, on)
+        }
+        let t = end.err() ?? omp.llm.aborted()
+        // What was refused with a status has been tried often enough already.
+        if has_failed || a.draft.is_shown || t.failure.status > 0 || !t.is_transient { return broken_reply(a.draft.clone(), t, req.model, on) }
+        has_failed = true
+        if !omp.llm.pause(t, 1, 500, on) { return broken_reply(a.draft.clone(), omp.llm.aborted(), req.model, on) }
+    }
+}
+
+priv fn InteractionsAnswer.read(mut a: InteractionsAnswer, config: omp.llm.LlmConfig, model: omp.core.Model, headers: Vec<(str, str)>, body: str, on: omp.core.StreamEvent -> bool, mut has_started: bool)
+    needs { http.Client, std.sys.Clock }
+    fails { omp.llm.Trouble }
+{
+    let s = interactions_open(config, model, headers, body, on)?
+    if !has_started { begin(mut a.draft, on) }
+    has_started = true
+    let done = try a.read_events(mut s, on)
+    s.close()
+    done?
+    a.finish(on)?
+}
+
+priv fn InteractionsAnswer.read_events(mut a: InteractionsAnswer, mut s: ByteEvents, on: omp.core.StreamEvent -> bool) needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble } {
+    while s.next()? is .Some(event) {
+        if event.data.trim().is_empty() || event.data == "[DONE]" { continue }
+        let v = std.json.Value.parse(event.data) ?? fail omp.llm.cut_off("Gemini sent an event that is not JSON")
+        s.progress()
+        a.push(v, on)?
+        if a.draft.is_stopped { fail omp.llm.aborted() }
+    }
+}
+
+priv fn interactions_open(config: omp.llm.LlmConfig, model: omp.core.Model, headers: Vec<(str, str)>, body: str, on: omp.core.StreamEvent -> bool) -> ByteEvents
+    needs { http.Client, std.sys.Clock }
+    fails { omp.llm.Trouble }
+{
+    let base = first_of(model.base_url.trim(), GOOGLE_GEMINI_BASE)
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let patience = omp.llm.Patience { first_ms: interactions_limit(config.first_event_ms), idle_ms: interactions_limit(config.idle_ms) }
+    let setups: u64 = 0
+    let tries: u64 = 0
+    loop {
+        let t = match (try ByteEvents.ask(omp.llm.json_post("$base/interactions:createPerUserQuota", headers, body)?, patience)) {
+            .Ok(s) => return s,
+            .Err(r) => interactions_refusal(r, model.id),
+        }
+        let is_setup = t.failure.status == 403 && t.is_transient
+        let asked = t.failure.retry_after_ms ?? 0
+        let too_long = config.max_retry_delay_ms > 0 && asked > config.max_retry_delay_ms
+        let may = if is_setup { setups < INTERACTIONS_SETUP_PAUSES.len() } else { t.is_transient && !too_long && tries < INTERACTIONS_PAUSES.len() }
+        if !may {
+            // Three charged attempts are enough for the whole turn.
+            if t.failure.status == 503 || t.failure.status == 504 { t.failure.final = true }
+            fail t
+        }
+        let wait = if is_setup { INTERACTIONS_SETUP_PAUSES[setups] } else if asked > 0 { asked } else { INTERACTIONS_PAUSES[tries] }
+        if is_setup { setups += 1 } else { tries += 1 }
+        if !omp.llm.pause(t, setups + tries, wait, on) { fail omp.llm.aborted() }
+    }
+}
+
+/// A stream that is silent for five minutes is dead, though Google holds it open for an hour. A limit somebody chose stays.
+priv fn interactions_limit(ms: u64) -> u64 { if ms == (omp.llm.LlmConfig {}).first_event_ms { INTERACTIONS_TIMEOUT_MS } else { ms } }

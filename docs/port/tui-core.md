@@ -65,13 +65,13 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Input tokenizer: sequences, timeouts, paste
 
-- [ ] TUI-024 (P1) Input bytes are decoded as a UTF-8 stream (a character split across reads stays whole) and split into one token per key or sequence: CSI, SS3 (`ESC O x`), ESC+char (Alt), double-ESC meta CSI/SS3, strings (OSC/DCS/APC/PM/SOS ended by BEL or ST), and single characters including surrogate pairs. packages/tui/src/driver/input/tokenizer.ts:355
-- [ ] TUI-025 (P1) A lone ESC is delivered as Escape after 20 ms without further bytes; with the kitty protocol active a lone ESC waits 1000 ms (it is then a split sequence, not a key). packages/tui/src/driver/input/tokenizer.ts:579
+- [x] TUI-024 (P1) Input bytes are decoded as a UTF-8 stream (a character split across reads stays whole) and split into one token per key or sequence: CSI, SS3 (`ESC O x`), ESC+char (Alt), double-ESC meta CSI/SS3, strings (OSC/DCS/APC/PM/SOS ended by BEL or ST), and single characters including surrogate pairs. packages/tui/src/driver/input/tokenizer.ts:355
+- [x] TUI-025 (P1) A lone ESC is delivered as Escape after 20 ms without further bytes; with the kitty protocol active a lone ESC waits 1000 ms (it is then a split sequence, not a key). packages/tui/src/driver/input/tokenizer.ts:579
 - [ ] TUI-026 (P1) Incomplete sequences are flushed after: 100 ms for an ordinary CSI or double-ESC, 1000 ms for reply-shaped CSI (`ESC[?`,`<`,`>`,`=`, in-band size `ESC[48;h;w;`), 20 ms for a bare introducer (`ESC [`, `ESC ]`). packages/tui/src/driver/input/tokenizer.ts:579
-- [ ] TUI-027 (P1) `ESC ESC` followed by `[`/`O` sequence is one token (Alt+arrow); `ESC ESC [<…` (mouse/report) delivers Escape and then the report. packages/tui/src/driver/input/tokenizer.ts:370
-- [ ] TUI-028 (P1) With bracketed paste, everything between `ESC[200~` and `ESC[201~` is one paste event, also split across reads; escape bytes inside stay in the text and a nested `ESC[200~` is removed. packages/tui/src/driver/input/tokenizer.ts:843
-- [ ] TUI-029 (P1) A paste with no terminator ends 500 ms after its last chunk and is delivered with what arrived. packages/tui/src/driver/input/tokenizer.ts:766
-- [ ] TUI-030 (P1) Without bracketed paste, reads that contain newlines are held 10 ms; a burst with ≥2 line breaks followed by more text is one paste (CRLF counts once); if it ends in a single typed Enter and has no other lone CR ending, the Enter is delivered separately after the paste. A stalled event loop releases the burst as keys. packages/tui/src/driver/input/tokenizer.ts:713
+- [x] TUI-027 (P1) `ESC ESC` followed by `[`/`O` sequence is one token (Alt+arrow); `ESC ESC [<…` (mouse/report) delivers Escape and then the report. packages/tui/src/driver/input/tokenizer.ts:370
+- [x] TUI-028 (P1) With bracketed paste, everything between `ESC[200~` and `ESC[201~` is one paste event, also split across reads; escape bytes inside stay in the text and a nested `ESC[200~` is removed. packages/tui/src/driver/input/tokenizer.ts:843
+- [x] TUI-029 (P1) A paste with no terminator ends 500 ms after its last chunk and is delivered with what arrived. packages/tui/src/driver/input/tokenizer.ts:766
+- [x] TUI-030 (P1) Without bracketed paste, reads that contain newlines are held 10 ms; a burst with ≥2 line breaks followed by more text is one paste (CRLF counts once); if it ends in a single typed Enter and has no other lone CR ending, the Enter is delivered separately after the paste. A stalled event loop releases the burst as keys. packages/tui/src/driver/input/tokenizer.ts:713
 - [ ] TUI-031 (P2) X10 mouse (`ESC[M` + 3 bytes), Linux console `ESC[[A`–`ESC[[E`, rxvt `ESC[…$`, and DECRPM `ESC[?1;2$y` each end where their form ends; a control byte inside a CSI ends it there; a CSI longer than 4096 bytes is cut. packages/tui/src/driver/input/tokenizer.ts:388
 - [ ] TUI-032 (P2) A paste over 64 MiB is delivered up to what was collected and the remaining bytes up to `ESC[201~` are discarded. packages/tui/src/driver/input/tokenizer.ts:909
 - [ ] TUI-033 (P2) After a typed CR/LF (or kitty Enter) in one read, the rest of the read is processed on the next tick, so the submit handler runs before later typed text. packages/tui/src/driver/input/tokenizer.ts:451
@@ -84,13 +84,13 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 ### Key decoding
 
 - [x] TUI-039 (P1) Key ids are `ctrl+alt+shift+super+<key>` with names escape, enter, tab, backspace, delete, insert, clear, home, end, pageUp, pageDown, up, down, left, right, space, f1–f34; an uppercase letter is `shift+<lower>` with the typed text kept. packages/tui/src/driver/input/keys.ts:35
-- [ ] TUI-040 (P1) Control bytes: 0x0D and 0x0A = enter, 0x09 tab, 0x7F backspace, 0x00 ctrl+space, 1–26 ctrl+letter, 28–31 ctrl+\ ctrl+] ctrl+^ ctrl+_; C1 characters are dropped. packages/tui/src/driver/input/keys.ts:58
+- [x] TUI-040 (P1) Control bytes: 0x0D and 0x0A = enter, 0x09 tab, 0x7F backspace, 0x00 ctrl+space, 1–26 ctrl+letter, 28–31 ctrl+\ ctrl+] ctrl+^ ctrl+_; C1 characters are dropped. packages/tui/src/driver/input/keys.ts:58
 - [x] TUI-041 (P1) ESC+key is Alt: alt+backspace, alt+enter, alt+tab, alt+space, ctrl+alt+letter; without kitty `ESC B`/`ESC F` are alt+left/alt+right. packages/tui/src/driver/input/keys.ts:96
 - [x] TUI-042 (P1) Legacy CSI/SS3 decode arrows, home/end, F1–F12 (`~` numbers 1–34), `CSI Z` = shift+tab, xterm modifier parameter (mask = n−1), lock bits ignored, hyper/meta rejected. packages/tui/src/driver/input/keys.ts:337
-- [ ] TUI-043 (P1) Kitty `CSI code[:shifted[:base]];mods[:event];text u`: event 1 press, 2 repeat, 3 release; associated text wins; Caps Lock uppercases a letter's text; non-ASCII keys with modifiers take the base-layout key; keypad codes type their digit unmodified and navigate when modified; other private-use codes are ignored. packages/tui/src/driver/input/keys.ts:277
+- [x] TUI-043 (P1) Kitty `CSI code[:shifted[:base]];mods[:event];text u`: event 1 press, 2 repeat, 3 release; associated text wins; Caps Lock uppercases a letter's text; non-ASCII keys with modifiers take the base-layout key; keypad codes type their digit unmodified and navigate when modified; other private-use codes are ignored. packages/tui/src/driver/input/keys.ts:277
 - [x] TUI-044 (P1) xterm modifyOtherKeys `CSI 27;mods;code~` decodes like CSI-u. packages/tui/src/driver/input/keys.ts:354
 - [ ] TUI-045 (P1) Terminal replies never reach the editor: DA1, DA2, kitty flags, DECRPM, color scheme 997, DSR, CPR (only while one is pending), XTWINOPS 4/6/8/48, OSC 4/10/11/12 colors, OSC 99, iTerm cell size, XTVERSION, kitty graphics replies; unrecognized sequences are dropped with a debug log. packages/tui/src/driver/input/replies.ts:166
-- [ ] TUI-046 (P1) Mouse: SGR `CSI <b;x;y M/m` (and legacy X10) gives 0-based row/col, left/middle/right/none, press/release/drag/move, wheel up/down/left/right, shift/alt/ctrl. packages/tui/src/driver/input/mouse.ts:23
+- [x] TUI-046 (P1) Mouse: SGR `CSI <b;x;y M/m` (and legacy X10) gives 0-based row/col, left/middle/right/none, press/release/drag/move, wheel up/down/left/right, shift/alt/ctrl. packages/tui/src/driver/input/mouse.ts:23
 - [ ] TUI-047 (P2) Byte 0x08 is `backspace`, or `ctrl+backspace` where the terminal sends it for that chord (Windows Terminal family). packages/tui/src/driver/input/keys.ts:72
 - [ ] TUI-048 (P2) rxvt forms: `CSI a-e` = shift+arrows, `SS3 a-e` = ctrl+arrows, `CSI n$` shift and `CSI n^` ctrl variants; Linux console `ESC[[A-E` = F1–F5; application keypad `SS3 j-y`, `X`, `M` type digits, operators and Enter. packages/tui/src/driver/input/keys.ts:371
 - [ ] TUI-049 (P2) The first key delivered after a paste in the same read is flagged `afterPaste`. packages/tui/src/driver/input/decoder.ts:166
@@ -106,11 +106,11 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [ ] TUI-056 (P1) Keyboard: `CSI ?u` is asked first; a reply enables kitty with `CSI >5u` (disambiguate + alternate keys; 1 on ConPTY) keeping the event-type bit 2 if already set; without reply modifyOtherKeys `CSI >4;2m` is enabled (not on the native Windows console or unknown SSH terminals). packages/tui/src/driver/process/terminal-input.ts:1285
 - [ ] TUI-057 (P1) Modes are queried with DECRQM 2026, 2048, 2031, 2004, 1010, 1011, 1007 and 2027 (not inside a multiplexer), plus XTVERSION and `CSI 16t`; iTerm2 cell size, Sixel geometry, OSC 99 support and the Glyph Protocol are asked where relevant. packages/tui/src/driver/process/terminal-input.ts:1032
 - [ ] TUI-058 (P1) DECRPM answers switch features: 2026 synchronized output (env override wins), 2048 in-band resize, 2031 color-scheme reports, 2004 paste re-arm, 2027 grapheme clusters; 1010/1011 scroll-on-output are turned off and restored on exit; 1007 alternate scroll on the alternate screen. packages/tui/src/driver/process/terminal-input.ts:1453
-- [ ] TUI-059 (P1) Terminal size comes from the OS (fallback 80×24) and follows resize events, SIGWINCH and in-band `CSI 48` reports, which also set the cell pixel size. packages/tui/src/driver/process/terminal-input.ts:887
+- [x] TUI-059 (P1) Terminal size comes from the OS (fallback 80×24) and follows resize events, SIGWINCH and in-band `CSI 48` reports, which also set the cell pixel size. packages/tui/src/driver/process/terminal-input.ts:887
 - [ ] TUI-060 (P1) Stop restores, in order: progress, focus and mouse reporting, modifyOtherKeys, win32 mode, in-band resize, color reports, restored modes, paste 2004/5522 off, cursor shape, normal keys, grapheme mode, then kitty pop `CSI <u`, title pop, WezTerm unicode pop; the previous raw state returns. packages/tui/src/driver/process/terminal-input.ts:836
-- [ ] TUI-061 (P1) Restore also runs on process exit; a revoked tty (EIO, EBADF, ENXIO, ENOTTY) on leaving raw mode is ignored. packages/tui/src/driver/process/terminal-input.ts:864
-- [ ] TUI-062 (P1) Before handing the terminal back, pending input is drained: writes flushed, then 50 ms idle (at most 1 s), so late replies do not land in the shell. packages/tui/src/driver/process/terminal-input.ts:547
-- [ ] TUI-063 (P1) stdin end, close or error is reported once as a disconnect (`stdin ended`, `stdin closed`, `stdin failed`). packages/tui/src/driver/process/terminal-input.ts:872
+- [x] TUI-061 (P1) Restore also runs on process exit; a revoked tty (EIO, EBADF, ENXIO, ENOTTY) on leaving raw mode is ignored. packages/tui/src/driver/process/terminal-input.ts:864
+- [x] TUI-062 (P1) Before handing the terminal back, pending input is drained: writes flushed, then 50 ms idle (at most 1 s), so late replies do not land in the shell. packages/tui/src/driver/process/terminal-input.ts:547
+- [x] TUI-063 (P1) stdin end, close or error is reported once as a disconnect (`stdin ended`, `stdin closed`, `stdin failed`). packages/tui/src/driver/process/terminal-input.ts:872
 - [ ] TUI-064 (P2) Inside tmux bracketed paste is re-enabled (`CSI ?2004h`) on the next key, mouse or focus-in after input, never during a paste. packages/tui/src/driver/process/terminal-input.ts:990
 - [ ] TUI-065 (P2) On a Herdr desktop pane an in-band size differing from the pty is replaced by the pty size after 500 ms. packages/tui/src/driver/process/terminal-input.ts:919
 - [ ] TUI-066 (P2) The window title is set with OSC 0 with control characters removed; the previous title is saved (`CSI 22;0t`) on first set and restored on stop. packages/tui/src/driver/process/terminal-input.ts:694
@@ -325,7 +325,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-222 (P1) Built-in themes are `dark`, `light` and the 100 palettes of defaults.json (default slots `theme.dark`=`titanium`, `theme.light`=`light`); they are embedded and not validated at runtime. packages/tui/src/theme/loader.ts:1
 - [x] TUI-223 (P1) Color depth is truecolor, 256 or 16 from terminal capabilities (`COLORTERM`, `WT_SESSION`, `TERM`, probe replies); hex quantizes to 256, and at 16 to the nearest hue by OKLCH (chroma<0.04 = gray by lightness, L>=0.6 = bright). packages/tui/src/theme/color.ts:17
-- [ ] TUI-224 (P1) The slot followed is dark or light by terminal appearance (OSC 11 / mode 2031 / `COLORFGBG`), switching live; choosing a theme sets the slot for the current appearance, preview is temporary and restored on cancel. packages/tui/src/theme/runtime.ts:1
+- [x] TUI-224 (P1) The slot followed is dark or light by terminal appearance (OSC 11 / mode 2031 / `COLORFGBG`), switching live; choosing a theme sets the slot for the current appearance, preview is temporary and restored on cancel. packages/tui/src/theme/runtime.ts:1
 - [ ] TUI-225 (P1) Changing theme, symbol preset or appearance repaints everything on screen, including already rendered transcript blocks that are redrawn. packages/tui/src/theme/runtime.ts:1
 - [ ] TUI-226 (P2) Custom themes are `<agentDir>/themes/<name>.json` (`~/.omp/agent/themes`, `PI_CODING_AGENT_DIR`, profile dirs); built-ins win name collisions; the list is the sorted union; names with `/` or `\` give `Theme not found: <name>`. packages/tui/src/theme/loader.ts:1
 - [ ] TUI-227 (P2) Theme errors: `Theme not found: <name>`, `Failed to parse theme <name>: <error>`, schema errors with all missing color tokens grouped; a configured theme that fails to load falls back to `dark` with a UI warning naming it. packages/tui/src/theme/schema.ts:1
@@ -348,9 +348,9 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Key hints and /hotkeys
 
-- [ ] TUI-241 (P1) `/hotkeys` prints three markdown tables (Navigation, Editing, Other) built from the live bindings; unbound actions read `Disabled`, and exit rows split delete-forward-or-exit from plain exit when keys differ. packages/coding-agent/src/ui/keys/hotkeys.ts:42
-- [ ] TUI-242 (P1) The table ends with the prefix tokens `#<number>`, `#`, `/`, `!`, `!!`, `$`, `$$` and lists push-to-talk as `Hold <key>` or `(disabled)`. packages/coding-agent/src/ui/keys/hotkeys.ts:123
-- [ ] TUI-243 (P1) On-screen hints use the first bound key (fallbacks enter, escape, ctrl+o), alternatives slash-joined (`F5/⌥R`), and `esc` in tooltips; they follow rebinding at once. packages/coding-agent/src/ui/keys/hints.ts:44
+- [x] TUI-241 (P1) `/hotkeys` prints three markdown tables (Navigation, Editing, Other) built from the live bindings; unbound actions read `Disabled`, and exit rows split delete-forward-or-exit from plain exit when keys differ. packages/coding-agent/src/ui/keys/hotkeys.ts:42
+- [x] TUI-242 (P1) The table ends with the prefix tokens `#<number>`, `#`, `/`, `!`, `!!`, `$`, `$$` and lists push-to-talk as `Hold <key>` or `(disabled)`. packages/coding-agent/src/ui/keys/hotkeys.ts:123
+- [x] TUI-243 (P1) On-screen hints use the first bound key (fallbacks enter, escape, ctrl+o), alternatives slash-joined (`F5/⌥R`), and `esc` in tooltips; they follow rebinding at once. packages/coding-agent/src/ui/keys/hints.ts:44
 
 ### Welcome banner
 
@@ -437,18 +437,18 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-303 (P1) Picker: rounded sheet with title, `> query` search row, `❯` pointer, label column 32 wide with muted detail, max 10 rows with scrollbar, preview, notes and key-hint row; up/down wrap, page by rows, home/end, Enter activates, action keys run; empty `No items` (`Loading…` while loading). packages/tui/src/term/painters/picker.ts:1
 - [ ] TUI-304 (P1) Settings window: fullscreen frame with page tabs (shrink to icons), sections, sidebar when wide, value column, hint block, footer; ↑/↓ rows, PgUp/PgDn sections, Enter/Space toggle/cycle/open, ←/→ pages, Esc closes editor then window; `No settings available`/`No matching settings`. packages/tui/src/term/painters/prefs.ts:1
 - [x] TUI-305 (P2) Picker mouse: press selects (again activates), wheel moves selection, motion hovers. packages/tui/src/term/widgets/picker.ts:1
-- [ ] TUI-306 (P2) Menu: Enter/Space/↓ open, ↑/↓ move over choosable rows, Enter/Space choose (toggling check/radio), Esc closes; rows with headers, separators, shortcuts, muted detail, disabled dim. packages/tui/src/term/widgets/menu.ts:1
+- [x] TUI-306 (P2) Menu: Enter/Space/↓ open, ↑/↓ move over choosable rows, Enter/Space choose (toggling check/radio), Esc closes; rows with headers, separators, shortcuts, muted detail, disabled dim. packages/tui/src/term/widgets/menu.ts:1
 - [ ] TUI-307 (P2) Settings option menus show 10 rows (multi-select 12; Space/Enter toggle, ←/→ and 1–9 reorder ordered lists), `No matches` while filtering. packages/tui/src/term/widgets/prefs.ts:1
 - [x] TUI-308 (P2) Tabs step with ←/→/Tab/Shift+Tab (wrap, skip muted); button groups move focus likewise and run with Enter/Space. packages/tui/src/term/widgets/tabs.ts:1
 - [x] TUI-309 (P2) Lists mark the selected item with a pointer, show `… N more` past `max`; single-line inputs scroll horizontally around the caret and turn pasted newlines into spaces. packages/tui/src/term/painters/list.ts:1
-- [ ] TUI-310 (P2) Toasts are one-row notices with `[ Undo ]`-style action; their lifetime belongs to the program. packages/tui/src/term/painters/toast.ts:1
+- [x] TUI-310 (P2) Toasts are one-row notices with `[ Undo ]`-style action; their lifetime belongs to the program. packages/tui/src/term/painters/toast.ts:1
 - [x] TUI-311 (P2) Durations read `850ms`, `4.2s`, `1m 5s`, `2h 3m` or clock `0:04`, `2:03:00`; rates one decimal (none from 100). packages/tui/src/term/painters/elapsed.ts:1
 - [ ] TUI-312 (P3) Native Tern surfaces (TSP protocol): a terminal answering `hello` renders the same node tree natively; others use this renderer; an optimistic start that is not confirmed falls back. packages/tui/src/host.ts:1
 - [ ] TUI-313 (P3) A loop watchdog logs `ui.loop-blocked` on event-loop stalls so typed bursts are not mistaken for pastes. packages/tui/src/host.ts:1
 
 ### Data painters used by tool cards
 
-- [ ] TUI-314 (P1) `card` is a rounded box with head in the top edge and border in the status colour; collapsed with a preview keeps N rows then `… N more lines`; the generic `tool` has a head line (status, title, target, meta, badges, exit code) over its body. packages/tui/src/term/painters/card.ts:22
+- [x] TUI-314 (P1) `card` is a rounded box with head in the top edge and border in the status colour; collapsed with a preview keeps N rows then `… N more lines`; the generic `tool` has a head line (status, title, target, meta, badges, exit code) over its body. packages/tui/src/term/painters/card.ts:22
 - [x] TUI-315 (P1) `section`s show `▸`/`▾` and run time, children indented two cells; a collapsed one shows its head only. packages/tui/src/term/painters/section.ts:1
 - [x] TUI-316 (P1) `code`: highlighted source with optional line numbers (dim `…` where numbers jump, marked lines `*`), wrap under the gutter or cut. packages/tui/src/term/painters/code.ts:1
 - [x] TUI-317 (P1) `diff`: gutter rows `-12│old` `+13│new`, context muted and highlighted, `…` between hunks, wrapping under the gutter; accepts unified or compact text. packages/tui/src/term/painters/diff.ts:1
@@ -456,18 +456,18 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-319 (P1) `image` draws through kitty/iTerm2/SIXEL at natural size, only shrinking; otherwise the muted `alt` text in the same rows. packages/tui/src/term/painters/image.ts:1
 - [x] TUI-320 (P2) `table`: header, rule, rows; lowest-priority columns hide first, then widest shrink (gap 2, min 3). packages/tui/src/term/painters/table.ts:13
 - [x] TUI-321 (P2) `tree` uses `├─ └─ │` with `▾`/`▸` fold marks; `checklist` draws phased todos (`I. Name 1/3`, `☑` struck done, `☐` accent/error/warning/dim) in full, hud (`☑ 4/13`) and reminder forms. packages/tui/src/term/painters/checklist.ts:1
-- [ ] TUI-322 (P2) `kv` grid (key column at most 40%) or inline ` · `; `json` tree with inline containers up to 60 chars, previews to 100, `{…}` nesting, coloured by type, 10-item list windows. packages/tui/src/term/painters/json.ts:31
+- [x] TUI-322 (P2) `kv` grid (key column at most 40%) or inline ` · `; `json` tree with inline containers up to 60 chars, previews to 100, `{…}` nesting, coloured by type, 10-item list windows. packages/tui/src/term/painters/json.ts:31
 - [x] TUI-323 (P2) `progress` bar `████░░░░ 42% label` (track ≤24, indeterminate slider), `meter` bar/ring `○◔◑◕●`/`▰▱` with threshold colours. packages/tui/src/term/painters/progress.ts:12
 - [x] TUI-324 (P2) `chart`: sparklines `▁…█` (bucket means), bar charts 3/5/8 rows with mark lines, heatmaps `░▒▓█`, scatter shows only summary. packages/tui/src/term/painters/chart.ts:1
-- [ ] TUI-325 (P2) `agent` rows: status spinner, name, `⟦type⟧`, badges, task, current tool or `3 req · 9.0s`, retry warning, indented children. packages/tui/src/term/painters/agent.ts:1
+- [x] TUI-325 (P2) `agent` rows: status spinner, name, `⟦type⟧`, badges, task, current tool or `3 req · 9.0s`, retry warning, indented children. packages/tui/src/term/painters/agent.ts:1
 - [ ] TUI-326 (P2) `button` draws `[label]` by variant (primary, danger, quiet, pressed, disabled); `badge`, `icon`, `kbd`, `web` (`▣ title`) and `doc` (Markdown with listed comments) are single-purpose. packages/tui/src/term/painters/button.ts:1
 
 ### Forms and dialogs
 
-- [ ] TUI-327 (P2) Form field frame: bold label, muted description, details, preview, control, error, summary, hint, footer with gap rows. packages/coding-agent/src/ui/forms/field.tsx:30
-- [ ] TUI-328 (P2) Text field: secrets show bullets, `A value is required.` on empty submit when rejected, errors cut to 100 cells on one line. packages/coding-agent/src/ui/forms/models.ts:14
-- [ ] TUI-329 (P2) Select field: `Search: q` or `Type to search` line, fuzzy filter over label and description, `No matching items`/`No items`, confirm hint `Select`; with only a label it is a plain picker. packages/coding-agent/src/ui/forms/field.tsx:150
-- [ ] TUI-330 (P2) A form walks focus across several fields and submits them together. packages/coding-agent/src/ui/forms/models.ts:180
+- [x] TUI-327 (P2) Form field frame: bold label, muted description, details, preview, control, error, summary, hint, footer with gap rows. packages/coding-agent/src/ui/forms/field.tsx:30
+- [x] TUI-328 (P2) Text field: secrets show bullets, `A value is required.` on empty submit when rejected, errors cut to 100 cells on one line. packages/coding-agent/src/ui/forms/models.ts:14
+- [x] TUI-329 (P2) Select field: `Search: q` or `Type to search` line, fuzzy filter over label and description, `No matching items`/`No items`, confirm hint `Select`; with only a label it is a plain picker. packages/coding-agent/src/ui/forms/field.tsx:150
+- [x] TUI-330 (P2) A form walks focus across several fields and submits them together. packages/coding-agent/src/ui/forms/models.ts:180
 - [ ] TUI-331 (P2) HTML ask form (`ask` with a form): one question at a time inside its fieldset group, others folded to answers, title `Ask · N of M answered`, `Other: ` free text, notes, `Submit` always sends what was entered (rule breaks are warnings), `Cancel`; wheel moves 3 rows. packages/coding-agent/src/ui/forms/html-form/model.ts:1
 - [ ] TUI-332 (P2) Ask forms have an idle countdown (when a timeout is set) reset by any key or click; expiry sends what is filled. packages/coding-agent/src/ui/forms/html-form/countdown.ts:19
 - [ ] TUI-333 (P2) Form pictures: inline SVG and `<img>` (http, data:, file:, relative path) drawn as terminal images, cards as character art. packages/coding-agent/src/ui/forms/html-form/media.ts:1
