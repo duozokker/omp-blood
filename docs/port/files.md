@@ -988,7 +988,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-647 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
 - [x] FILE-648 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
 - [x] FILE-649 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
-- [ ] FILE-650 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
+- [x] FILE-650 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
 
 ### approval: restricted folders
 
