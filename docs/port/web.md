@@ -152,7 +152,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [ ] WEB-093 (P2) Audio and video responses are only downloaded when the model takes that media kind; otherwise the body is skipped and a binary notice returned. packages/coding-agent/src/tools/fetch.ts:250
 - [x] WEB-094 (P2) Content with a NUL or >1% replacement chars (3+) in the first 4096 is treated as binary. packages/coding-agent/src/tools/fetch.ts:270
 - [x] WEB-095 (P2) Searching (`grep`) a URL fetches it into `<artifacts>/url-search` (or temp) and searches that; failures say "Cannot search <redacted url>: <notes>". packages/coding-agent/src/tools/fetch.ts:716
-- [ ] WEB-096 (P2) `omp read <url>` prints the same result from the CLI. packages/coding-agent/src/commands/read.ts:1
+- [x] WEB-096 (P2) `omp read <url>` prints the same result from the CLI. packages/coding-agent/src/commands/read.ts:1
 
 ### Reader ladder
 
