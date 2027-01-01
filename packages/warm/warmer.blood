@@ -1,0 +1,480 @@
+/// One conversation's prompt cache: what was sent, what the provider confirmed, and when to look again.
+///
+/// The program tells it of each request (`start`, `sent`, `heard`), of the end of a run (`settled`) and of changed settings, asks `due` at
+/// `next_at`, and answers what that orders with `choose`, `refreshed` or `bridged`.
+namespace omp.warm
+
+/// What the next request would send differently, so that it cannot read the entry.
+@derive(Eq, Show)
+pub enum Change { Model { from: str, to: str }, Thinking { from: str, to: str }, Tools, System, Retention, History }
+
+/// What the program knows at the moment it asks.
+pub struct World {
+    pub now: i64
+    pub mode: Mode
+    /// Tokens of the last prompt.
+    pub prompt: u64
+    pub change: Option<Change> = .None
+    pub bridge: Option<Bridge> = .None
+    /// Until when a keepalive of the provider holds the entry by itself.
+    pub held: Option<i64> = .None
+}
+
+/// An entry the provider confirmed.
+pub struct Entry {
+    pub model: omp.core.Model
+    pub tier: Tier
+    pub touched: i64
+    pub prompt: u64 = 0
+    pub missed: bool = false
+    pub session: str = ""
+    /// The provider's id of the answer that confirmed it, by which a keepalive knows it.
+    pub request_id: str = ""
+}
+
+pub fn Entry.ttl(e: Entry) -> i64 { ttl_of(e.model, e.tier) }
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// Waits for `next`.
+    Armed,
+    /// An extension is asked.
+    Asking,
+    /// A refresh is on its way; `sent` once the provider has it.
+    Refreshing,
+    Bridging,
+}
+
+pub struct Run {
+    pub id: u64
+    pub req: omp.core.ModelRequest
+    pub tier: Tier
+    pub method: Method
+    pub can_replay: bool
+    pub delay: i64
+    pub started: i64
+    pub phase: Phase = .Streaming
+    pub stage: Stage = .Armed
+    pub next: i64 = 0
+    pub sent: Option<i64> = .None
+    pub factor: f64 = 1.0
+    pub spent: f64 = 0.0
+    pub decisions: u64 = 0
+    pub bridge_failed: bool = false
+    /// An extension wanted what is under way.
+    pub forced: bool = false
+    pub touched: i64
+    pub decision: Option<Decision> = .None
+}
+
+/// Why nothing is kept warm.
+pub struct Rest { pub why: str, pub decision: Option<Decision> = .None, pub forced: bool = false }
+
+pub struct Warmer {
+    pub run: Option<Run> = .None
+    pub rest: Rest = Rest { why: "waiting for first request" }
+    /// The newest entry an answer confirmed.
+    pub entry: Option<Entry> = .None
+    /// The newest one of every model of this conversation.
+    pub entries: Vec<Entry> = []
+    pending: Option<Entry> = .None
+    /// Models whose endpoint refused to warm up.
+    refused: Vec<str> = []
+    /// Model, replays and their output tokens.
+    replays: Vec<(str, u64, u64)> = []
+    runs: u64 = 0
+}
+
+/// What the program has to do now.
+pub enum Order {
+    Nothing,
+    /// Ask the extensions, then call `choose` with their answer or the decision's own action.
+    Ask { decision: Decision },
+    /// Send this request and tell `refreshed`.
+    Refresh { run: u64, method: Method, req: omp.core.ModelRequest, phase: Phase, forced: bool },
+    /// Compact the history behind the running tool and tell `bridged`.
+    Compact { run: u64 },
+}
+
+/// What became of a refresh, for the events and the row in the session file.
+pub struct Settled {
+    /// `hit`, `miss`, `error` or `aborted`.
+    pub outcome: str
+    /// Why nothing more is refreshed, or empty.
+    pub stopped: str = ""
+    /// It answered for the conversation as it stands: when it was sent and whether it read the entry.
+    pub refresh: Option<(i64, bool)> = .None
+}
+
+priv const CHANGED: str = "conversation context changed"
+priv const OFF: str = "cache warming disabled"
+priv const TOO_SHORT: str = "cache lifetime too short to refresh"
+priv const TOO_OLD: str = "30-minute idle safety limit reached"
+priv const NO_REFRESH: str = "request cannot be refreshed"
+
+/// The model an answer was asked of. One that another model took over carries the name of that one.
+pub fn asked_model(m: omp.core.Message) -> str {
+    for b in m.content { if b is .Other { value } { if omp.core.text_or(value, "type", "") == "fallback" {
+        if omp.core.at(value, "from") is .Some(from) { return omp.core.text_or(from, "model", m.model) }
+    } } }
+    m.model.clone()
+}
+
+priv fn answers(m: omp.core.Message, model: omp.core.Model) -> bool { m.provider == model.provider && (m.model == model.id || asked_model(m) == model.id) }
+
+priv fn factor_of(r: Run, m: omp.core.Message) -> f64 {
+    if m.model != r.req.model.id { return r.factor }
+    served_factor(r.req.model, match m.extra("serviceTier") { .Some(.Str(s)) => s.clone(), _ => "" })
+}
+
+fn Warmer.stop(mut w: Warmer, why: str, decision: Option<Decision> = .None, forced: bool = false) {
+    w.run = .None
+    w.rest = Rest { why: why.clone(), decision, forced }
+}
+
+/// Another conversation, or the end of this one.
+pub fn Warmer.cancel(mut w: Warmer) {
+    w.entry = .None
+    w.entries = []
+    w.pending = .None
+    w.stop("inactive")
+}
+
+/// How the refresh of a model is declared and what caches it, for `start`.
+pub struct Terms { pub method: Option<Method>, pub wish: str = "short" }
+
+/// A real request goes out. Answers the number of its run.
+pub fn Warmer.start(mut w: Warmer, req: omp.core.ModelRequest, terms: Terms, in_world: World) -> u64 {
+    w.runs += 1
+    w.run = .None
+    let now = in_world.now
+    let tier = tier_of(req.model, terms.wish)
+    w.pending = match tier { .Some(t) => .Some(Entry { model: req.model.clone(), tier: t, touched: now, session: req.session_id.clone() }), .None => .None }
+    let id = w.runs
+    if in_world.mode == .Off {
+        w.stop(OFF)
+        return id
+    }
+    let .Some(t) = tier else {
+        w.stop("request disabled prompt caching")
+        return id
+    }
+    let .Some(method) = terms.method else {
+        w.stop("provider has no prompt-cache refresh")
+        return id
+    }
+    let .Some(delay) = delay_of(ttl_of(req.model, t)) else {
+        w.stop(TOO_SHORT)
+        return id
+    }
+    w.run = .Some(Run { id, req: req.clone(), tier: t, method, can_replay: can_replay(req), delay, started: now, touched: now })
+    w.schedule(in_world)
+    id
+}
+
+/// The provider has the request now, after any wait for its turn: the entry lives from here.
+pub fn Warmer.sent(mut w: Warmer, id: u64, in_world: World) {
+    if id != w.runs { return }
+    if w.pending is .Some(p) { w.pending = .Some(Entry { touched: in_world.now, ..p.clone() }) }
+    let .Some(r) = w.run.clone() else { return }
+    if r.id != id || r.stage != .Armed { return }
+    w.run = .Some(Run { touched: in_world.now, ..r })
+    w.schedule(in_world)
+}
+
+fn Warmer.publish(mut w: Warmer, e: Entry) {
+    w.entries = w.entries.filter({ x => x.model.key() != e.model.key() })
+    w.entries.push(e.clone())
+    w.entry = .Some(e.clone())
+}
+
+/// The answer to a real request.
+pub fn Warmer.heard(mut w: Warmer, m: omp.core.Message, in_world: World) {
+    let told = tier_written(m)
+    if w.pending.clone() is .Some(p) { if answers(m, p.model) {
+        w.pending = .None
+        if m.stop != .Error && (m.usage.cache_read > 0 || m.usage.cache_write > 0) {
+            let id = match m.extra("requestId") { .Some(.Str(s)) => s.clone(), _ => "" }
+            w.publish(Entry { tier: told ?? p.tier, prompt: prompt_of(m.usage), request_id: id, ..p.clone() })
+        } else if m.stop != .Error && m.stop != .Aborted && w.run is .Some(_) {
+            w.stop("response used no prompt cache")
+            return
+        }
+    } }
+    let .Some(r) = w.run.clone() else { return }
+    if r.stage != .Armed || !answers(m, r.req.model) { return }
+    let tier = told ?? r.tier
+    let factor = factor_of(r, m)
+    if tier == r.tier && factor == r.factor { return }
+    let .Some(delay) = delay_of(ttl_of(r.req.model, tier)) else {
+        w.stop(TOO_SHORT)
+        return
+    }
+    w.run = .Some(Run { tier, factor, delay, ..r })
+    w.schedule(in_world)
+}
+
+/// The run that sent the request is over.
+pub fn Warmer.settled(mut w: Warmer, in_world: World) {
+    let .Some(r) = w.run.clone() else { return }
+    if in_world.mode == .Streaming {
+        w.stop("agent run settled")
+        return
+    }
+    let idle = Run { phase: .Idle, ..r }
+    if idle.too_old(in_world.now) is .Some(why) { w.stop(why) } else { w.run = .Some(idle) }
+}
+
+/// The person changed the mode.
+pub fn Warmer.mode_changed(mut w: Warmer, in_world: World) {
+    let .Some(r) = w.run.clone() else { return }
+    if r.against(in_world.mode) is .Some(why) { w.stop(why) }
+}
+
+priv fn Run.against(r: Run, mode: Mode) -> Option<str> {
+    if mode == .Off { return .Some(OFF.clone()) }
+    if mode == .Streaming && r.phase == .Idle { .Some("agent run settled") } else { .None }
+}
+
+priv fn Run.too_old(r: Run, now: i64) -> Option<str> {
+    let end = r.started + MAX_IDLE_MS
+    if now >= end { return .Some(TOO_OLD.clone()) }
+    if r.next <= end { return .None }
+    .Some(if r.delay >= MAX_IDLE_MS { "cache entry outlives the 30-minute idle window" } else { TOO_OLD.clone() })
+}
+
+/// When the entry is gone: its life from the last touch, or later while a keepalive holds it.
+priv fn Run.ends(r: Run, in_world: World) -> i64 {
+    let own = r.touched + ttl_of(r.req.model, r.tier)
+    match in_world.held { .Some(h) if h > own => h, _ => own }
+}
+
+priv fn Run.compact_by(r: Run, in_world: World) -> Option<i64> {
+    let by = r.ends(in_world) - COMPACT_LEAD_MS
+    if by > r.touched { .Some(by) } else { .None }
+}
+
+/// How this very request can be refreshed, if it can.
+fn Warmer.method_for(w: Warmer, r: Run) -> Option<Method> {
+    if !r.can_replay { return .None }
+    if r.method == .Replay { return .Some(.Replay) }
+    if r.req.tool_choice == .Required || r.req.force_tool.is_some() || w.refused.contains(r.req.model.key()) { .None } else { .Some(.Prewarm) }
+}
+
+fn Warmer.decision_at(w: Warmer, r: Run, on: i64, in_world: World) -> Decision {
+    let output: Option<f64> = .None
+    for (model, times, tokens) in w.replays { if model == r.req.model.key() { output = .Some(tokens.to_f64() / times.to_f64()) } }
+    decide(Facts {
+        model: r.req.model.clone(), tier: r.tier, phase: r.phase, prompt: in_world.prompt, method: w.method_for(r), factor: r.factor, spent: r.spent
+        output, decisions: r.decisions, bridge: if r.bridge_failed { .None } else { in_world.bridge }, compact_by: r.compact_by(in_world), at: in_world.now
+    }, on)
+}
+
+/// Sets the next look: when a refresh is due, or a minute before the end if what is decided then is to compact.
+fn Warmer.schedule(mut w: Warmer, in_world: World) {
+    let .Some(old) = w.run.clone() else { return }
+    let r = Run { stage: .Armed, forced: false, sent: .None, next: old.touched + old.delay, ..old }
+    if r.phase == .Idle {
+        if r.too_old(in_world.now) is .Some(why) {
+            w.stop(why)
+            return
+        }
+    } else {
+        let compacts: Option<i64> = .None
+        if r.compact_by(in_world) is .Some(by) { if w.decision_at(r, by, in_world).action == .Compact { compacts = .Some(by) } }
+        if compacts is .Some(by) { r.next = if by > in_world.now { by } else { in_world.now } } else if w.method_for(r) is .None {
+            w.stop(NO_REFRESH)
+            return
+        }
+    }
+    w.run = .Some(r)
+}
+
+/// When to ask `due`.
+pub fn Warmer.next_at(w: Warmer) -> Option<i64> { match w.run { .Some(r) if r.stage == .Armed => .Some(r.next), _ => .None } }
+
+/// Whether run `id` still stands.
+fn Warmer.holds(mut w: Warmer, id: u64, in_world: World) -> bool {
+    let .Some(r) = w.run.clone() else { return false }
+    if r.id != id { return false }
+    let why = r.against(in_world.mode)
+    if why is .None && in_world.change is .Some(_) { why = .Some(CHANGED.clone()) }
+    if why is .None && in_world.now > r.ends(in_world) - MARGIN_MS { why = .Some("cache expiry safety margin reached") }
+    if why is .Some(s) {
+        w.stop(s)
+        return false
+    }
+    true
+}
+
+/// The hour has come.
+pub fn Warmer.due(mut w: Warmer, in_world: World) -> Order {
+    let .Some(r) = w.run.clone() else { return .Nothing }
+    if r.stage != .Armed || in_world.now < r.next || !w.holds(r.id, in_world) { return .Nothing }
+    if in_world.held is .Some(h) { if h - HELD_LEAD_MS > in_world.now {
+        let later = Run { next: h - HELD_LEAD_MS, ..r }
+        let why: Option<str> = if later.phase == .Idle { later.too_old(in_world.now) } else { .None }
+        if why is .Some(s) { w.stop(s) } else { w.run = .Some(later) }
+        return .Nothing
+    } }
+    let d = w.decision_at(r, r.next, in_world)
+    w.run = .Some(Run { stage: .Asking, decisions: r.decisions + 1, decision: .Some(d), ..r })
+    .Ask { decision: d }
+}
+
+/// What was decided, by the numbers or by an extension. One that cannot be done leaves the numbers standing.
+pub fn Warmer.choose(mut w: Warmer, wanted: Option<Action>, in_world: World) -> Order {
+    let .Some(r) = w.run.clone() else { return .Nothing }
+    let .Some(d) = r.decision else { return .Nothing }
+    if r.stage != .Asking || !w.holds(r.id, in_world) { return .Nothing }
+    let action = wanted ?? d.action
+    if action == .Warm && d.method is .None || action == .Compact && !d.can_compact { action = d.action }
+    let forced = action != d.action
+    match action {
+        .Stop => {
+            w.stop(if forced { "stopped by extension" } else { d.why() }, .Some(d), forced)
+            .Nothing
+        },
+        .Compact => {
+            w.run = .Some(Run { stage: .Bridging, forced, ..r })
+            .Compact { run: r.id }
+        },
+        .Warm => match d.method { .Some(m) => w.send(m, forced), .None => .Nothing },
+    }
+}
+
+fn Warmer.send(mut w: Warmer, method: Method, forced: bool) -> Order {
+    let .Some(r) = w.run.clone() else { return .Nothing }
+    w.run = .Some(Run { stage: .Refreshing, forced, sent: .None, ..r.clone() })
+    .Refresh { run: r.id, method, req: refresh_of(r.req, method), phase: r.phase, forced }
+}
+
+/// The request as a refresh: everything that makes the entry stays, and it asks for nothing.
+pub fn refresh_of(req: omp.core.ModelRequest, method: Method) -> omp.core.ModelRequest {
+    let out = req.clone()
+    match method {
+        .Prewarm => out.options.push(("prewarm", .Bool(true))),
+        .Replay => {
+            out.max_tokens = .Some(1)
+            out.options.push(("cacheReplay", .Bool(true)))
+        },
+    }
+    out.options.push(("acceptEmptyResponse", .Bool(true)))
+    out
+}
+
+/// The provider has the refresh.
+pub fn Warmer.refresh_sent(mut w: Warmer, id: u64, now: i64) {
+    if w.run.clone() is .Some(r) { if r.id == id && r.stage == .Refreshing { w.run = .Some(Run { sent: .Some(now), ..r }) } }
+}
+
+fn Warmer.touch(mut w: Warmer, r: Run, at: i64, u: omp.core.Usage) {
+    let e = Entry { model: r.req.model.clone(), tier: r.tier, touched: at, prompt: prompt_of(u), session: r.req.session_id.clone() }
+    if w.entry is .Some(old) { if old.touched == r.touched { e.request_id = old.request_id.clone() } }
+    w.publish(e)
+    w.pending = .None
+}
+
+/// A refresh came to its end. `m`: what the provider answered, `.None` if it never did. `status`: its HTTP status after an error.
+pub fn Warmer.refreshed(mut w: Warmer, id: u64, method: Method, m: Option<omp.core.Message>, status: u64, sent: i64, in_world: World) -> Settled {
+    let cost = match m { .Some(x) => if x.usage.total > 0 { x.usage.cost.total } else { 0.0 }, .None => 0.0 }
+    if m is .Some(x) { if method == .Replay && x.usage.total > 0 { w.note_replay("${x.provider}/${asked_model(x)}", x.usage.output) } }
+    let .Some(r) = w.run.clone() else { return Settled { outcome: "aborted", stopped: w.rest.why.clone() } }
+    // A real request took its place.
+    if r.id != id { return Settled { outcome: "aborted" } }
+    let run = Run { spent: r.spent + cost, ..r }
+    w.run = .Some(run.clone())
+    let .Some(x) = m.clone() else {
+        w.stop("refresh failed")
+        return Settled { outcome: "error", stopped: "refresh failed" }
+    }
+    let hit = x.usage.cache_read > 0 && x.usage.cache_write == 0
+    let told: Option<(i64, bool)> = if x.stop != .Error && in_world.change is .None { .Some((sent, hit)) } else { .None }
+    if x.stop == .Error {
+        let why = "refresh failed"
+        // Anthropic answers so where it takes no request without output.
+        if method == .Prewarm && status == 400 {
+            w.refused.push(run.req.model.key())
+            why = "endpoint refused the pre-warm"
+        }
+        w.stop(why)
+        return Settled { outcome: "error", stopped: why }
+    }
+    if !hit {
+        // What it wrote the next request reads.
+        if x.usage.cache_write > 0 { w.touch(run, sent, x.usage) } else { w.note_miss(run) }
+        w.stop("refresh missed the cache")
+        return Settled { outcome: "miss", stopped: "refresh missed the cache", refresh: told }
+    }
+    w.touch(run, sent, x.usage)
+    w.run = .Some(Run { touched: sent, factor: factor_of(run, x), ..run })
+    if w.holds(id, in_world) { w.schedule(in_world) }
+    Settled { outcome: "hit", stopped: if w.run is .None { w.rest.why.clone() } else { "" }, refresh: told }
+}
+
+fn Warmer.note_miss(mut w: Warmer, r: Run) {
+    if w.entry.clone() is .Some(e) { if e.touched == r.touched { w.publish(Entry { missed: true, ..e }) } }
+}
+
+fn Warmer.note_replay(mut w: Warmer, model: str, output: u64) {
+    for i in 0..w.replays.len() { if w.replays[i].0 == model {
+        w.replays[i] = (model.clone(), w.replays[i].1 + 1, w.replays[i].2 + output)
+        return
+    } }
+    w.replays.push((model.clone(), 1, output))
+}
+
+@derive(Copy, Eq, Show)
+pub enum Bridged { Ready, FailedAfterReading, FailedUnread }
+
+/// The compaction came to its end. One that never reached the provider is replaced by one refresh.
+pub fn Warmer.bridged(mut w: Warmer, id: u64, end: Bridged, in_world: World) -> Order {
+    let .Some(r) = w.run.clone() else { return .Nothing }
+    if r.id != id || r.stage != .Bridging { return .Nothing }
+    if end == .Ready {
+        w.stop("bridged by compaction", r.decision, r.forced)
+        return .Nothing
+    }
+    let run = Run { bridge_failed: true, ..r }
+    w.run = .Some(run.clone())
+    if end == .FailedUnread { if !w.holds(id, in_world) { return .Nothing }
+        if w.method_for(run) is .Some(m) { return w.send(m, run.forced) }
+    }
+    w.stop("bridge compaction failed", run.decision, run.forced)
+    .Nothing
+}
+
+/// How things stand, for the status line and RPC.
+pub struct Status {
+    /// `inactive`, `scheduled` or `refreshing`.
+    pub state: str
+    pub reason: str = ""
+    pub next: Option<i64> = .None
+    pub sent: Option<i64> = .None
+    /// When it is given up.
+    pub until: Option<i64> = .None
+    pub decision: Option<Decision> = .None
+    pub forced: bool = false
+}
+
+pub fn Warmer.status(w: Warmer, in_world: World) -> Status {
+    if in_world.mode == .Off { return Status { state: "inactive", reason: OFF.clone() } }
+    let .Some(r) = w.run else { return Status { state: "inactive", reason: w.rest.why.clone(), decision: w.rest.decision, forced: w.rest.forced } }
+    if in_world.change is .Some(_) { return Status { state: "inactive", reason: CHANGED.clone() } }
+    if r.stage == .Bridging { return Status { state: "inactive", reason: "bridge compaction in progress", decision: r.decision, forced: r.forced } }
+    let d = w.decision_at(r, r.next, in_world)
+    if !d.known && r.stage == .Armed { return Status { state: "inactive", reason: "cache economics unavailable" } }
+    Status {
+        state: if r.sent is .Some(_) { "refreshing" } else { "scheduled" }, next: .Some(r.next), sent: r.sent, until: gives_up(r, d), decision: .Some(d), forced: r.forced
+    }
+}
+
+/// The end of the idle window, or the look at which refreshing stops paying. `.None` when it costs nothing.
+priv fn gives_up(r: Run, d: Decision) -> Option<i64> {
+    if r.phase == .Idle { return .Some(r.started + MAX_IDLE_MS) }
+    if d.action != .Warm { return .Some(r.next) }
+    if d.warm_cost <= 0.0 { return .None }
+    let out = match d.compact_cost { .Some(c) => if c < d.miss_cost { c } else { d.miss_cost }, .None => d.miss_cost }
+    let times = ((out - d.spent) / d.warm_cost).to_i64()
+    .Some(r.next + (if times < 1 { 1 } else { times }) * r.delay)
+}

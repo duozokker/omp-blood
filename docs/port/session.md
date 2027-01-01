@@ -259,7 +259,7 @@ Copy verbatim (sizes in bytes):
 
 ### HTML export, dump, share
 
-- [ ] SESS-159 (P1) `/dump` copies a plain-text transcript (system prompt, model, thinking level, tools, messages) and writes the next LLM request as JSON to a temp file whose path it reports with a secrets warning; empty: `No messages to dump yet.` packages/coding-agent/src/slash-commands/builtin-collaboration.ts:255, packages/coding-agent/src/session/session-dump-format.ts:320
+- [x] SESS-159 (P1) `/dump` copies a plain-text transcript (system prompt, model, thinking level, tools, messages) and writes the next LLM request as JSON to a temp file whose path it reports with a secrets warning; empty: `No messages to dump yet.` packages/coding-agent/src/slash-commands/builtin-collaboration.ts:255, packages/coding-agent/src/session/session-dump-format.ts:320
 - [x] SESS-160 (P2) `/export [--themes] [path]` and `omp --export <session> [out]` write one HTML file, default `omp-session-<basename>.html` in the cwd, and print `Session exported to: <path>` / `Exported to: <path>`; more than one path gives `Usage: /export [--themes] [path]`. packages/coding-agent/src/export/html/index.ts:280, packages/coding-agent/src/export/html/args.ts:16
 - [x] SESS-161 (P2) `/export copy|--copy|clipboard` answers `Use /dump to copy the session to clipboard.`; an in-memory session gives `Cannot export in-memory session to HTML`. packages/coding-agent/src/slash-commands/builtin-collaboration.ts:219, packages/coding-agent/src/export/html/index.ts:296
 - [x] SESS-162 (P2) The page embeds base64 JSON `{header,entries,leafId,systemPrompt?,tools?,subSessions?,trace?}`; header drops `previousSessionFiles` and prompt-cache keys, committed-head data is removed; subagent and advisor transcripts (also compressed) are included. packages/coding-agent/src/export/html/index.ts:175, packages/coding-agent/src/export/html/index.ts:185, packages/coding-agent/src/export/html/index.ts:222
@@ -277,9 +277,9 @@ Copy verbatim (sizes in bytes):
 ### Session slash commands
 
 - [ ] SESS-173 (P1) `/session` (or `/session info`) shows session id, title, cwd, mode rows and, in the TUI, usage stats. packages/coding-agent/src/slash-commands/builtin-session.ts:492
-- [ ] SESS-174 (P1) `/new` starts a new session; `/delete` and `/session delete` delete the current one and start fresh (`Session deleted: <file>. New session: <id> (<file>).`), refused while streaming. packages/coding-agent/src/slash-commands/builtin-session.ts:511, packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:628
+- [x] SESS-174 (P1) `/new` starts a new session; `/delete` and `/session delete` delete the current one and start fresh (`Session deleted: <file>. New session: <id> (<file>).`), refused while streaming. packages/coding-agent/src/slash-commands/builtin-session.ts:511, packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:628
 - [x] SESS-175 (P1) `/resume` opens the picker; `/resume <id prefix|path>` switches directly, else `Session "<arg>" not found`. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:706
-- [ ] SESS-176 (P1) `/branch` (alias `/rewind`) picks an earlier user message; `/tree` navigates the entry tree; `/fork [pane|window|tab]` forks, optionally into a new multiplexer pane or window. packages/coding-agent/src/slash-commands/builtin-session.ts:797
+- [x] SESS-176 (P1) `/branch` (alias `/rewind`) picks an earlier user message; `/tree` navigates the entry tree; `/fork [pane|window|tab]` forks, optionally into a new multiplexer pane or window. packages/coding-agent/src/slash-commands/builtin-session.ts:797
 - [x] SESS-177 (P2) `/move <path>` (alias `/cd`) aborts a running turn, relocates the session file and artifacts to the new directory, tells the model, prints `Moved to <cwd>.` packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:895
 - [x] SESS-178 (P2) `/pin [id]` and `/unpin [id]` keep sessions at the top of the resume list (`Session pinned to the top of the resume list.`, `Session unpinned.`, `Session is not pinned.`). packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:740
 
