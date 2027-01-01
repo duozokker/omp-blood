@@ -48,7 +48,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-004 (P1) Without `timeout` the call deadline is max(20 s, `lsp.requestTimeout`=10) and the diagnostics wait is `lsp.requestTimeout`; with `timeout` both equal it; both are clamped to 5–300 and `tools.maxTimeout`. packages/coding-agent/src/tools/tool-timeouts.ts:46
 - [ ] CODE-005 (P1) The call's own deadline fails with "LSP <action> timed out after <N>s on <server>. The server may still be indexing; try again or pass timeout=<larger>."; a user cancel stays an abort. packages/coding-agent/src/lsp/tool.ts:455
 - [x] CODE-006 (P1) Every action but `reload` without `file` (and without the workspace form) fails with "Error: file parameter required. Use `*` for workspace scope where supported.". packages/coding-agent/src/lsp/tool.ts:1352
-- [ ] CODE-007 (P1) `--no-lsp` removes the tool and all write/edit LSP work for the run; an untrusted project never enables LSP. packages/coding-agent/src/main.ts:1769, packages/coding-agent/src/sdk.ts:2937
+- [x] CODE-007 (P1) `--no-lsp` removes the tool and all write/edit LSP work for the run; an untrusted project never enables LSP. packages/coding-agent/src/main.ts:1769, packages/coding-agent/src/sdk.ts:2937
 - [x] CODE-008 (P2) A call waits for earlier calls of the same batch that change files, so it sees their results. packages/coding-agent/src/lsp/tool.ts:430
 - [x] CODE-009 (P2) In a read-only LSP session any write action fails with "LSP action <a> is disabled in this read-only session". packages/coding-agent/src/lsp/tool.ts:446
 - [x] CODE-010 (P2) A result with `details.success=false` is marked as a tool error. packages/coding-agent/src/lsp/tool.ts:435
