@@ -1,0 +1,337 @@
+/// What the `local` backend learns from past sessions: a model takes the memorable out of each finished session, and another call puts
+/// it together as `MEMORY.md`, `memory_summary.md` and `skills/` of the project.
+namespace omp.memory
+
+/// Runs beside the conversation once a session has started; slow, with up to nine model calls. `folder` is where the project's
+/// session files are. `true` when there is a new summary and nothing has been said yet: the app then builds the system prompt again.
+pub fn sum_up_past(folder: str, ctx: omp.core.ToolContext) -> bool
+    needs { omp.core.Settings, omp.core.Session, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+{
+    if backend() != "local" || ctx.depth > 0 || folder.is_empty() { return false }
+    let _ = (try extract_sessions(folder, ctx.session_id)).ok()
+    if !((try merge_project(ctx.cwd)).ok() ?? false) { return false }
+    if omp.core.Session.branch().any({ e => e.kind == "message" }) { return false }
+    adopt_summary(ctx.cwd)
+}
+
+/// The session starts with the new summary and keeps the lessons it read. Nothing to do when its prompt was not built yet.
+priv fn adopt_summary(cwd: str) -> bool needs { omp.core.Session, std.sys.Fs, std.sys.Env } {
+    let root = project_root(cwd)
+    let .Some(old) = recorded_snapshot(root) else { return true }
+    let now = read_snapshot(root)
+    if now.summary == old.summary { return false }
+    record_snapshot(root, Snapshot { summary: now.summary.clone(), learned: old.learned.clone() })
+    true
+}
+
+/// The sessions of a folder but the current one, each with the time its file changed.
+priv fn threads_in(folder: str, current: str) -> Vec<Thread> needs { std.sys.Fs } {
+    let out: Vec<Thread> = []
+    for path in omp.session.session_files(folder) {
+        let .Some(at) = changed_at(path) else { continue }
+        let head = omp.session.read_header(path)
+        let id = omp.core.text_or(head, "id", "")
+        if id.is_empty() || id == current { continue }
+        out.push(Thread { id, updated: at, path: path.clone(), cwd: omp.core.text_or(head, "cwd", "") })
+    }
+    out
+}
+
+priv fn changed_at(path: str) -> Option<i64> needs { std.sys.Fs } { match (try std.sys.Fs.stat(path)) { .Ok(s) => .Some(s.modified.ns / 1000000000), .Err(_) => .None } }
+
+priv fn extract_sessions(folder: str, current: str) needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let scan = limit_of("threadScanLimit", 300)
+    let here = threads_in(folder, current)
+    let now = seconds_now()
+    let known = in_jobs({ mut db => omp.session.in_write(mut db, { mut d =>
+        note_threads(mut d, here)?
+        newest_threads(mut d, scan)?
+    })? })?
+    // A session of another project may have gone on since its folder was last looked at.
+    let moved: Vec<Thread> = []
+    for t in known { if changed_at(t.path) is .Some(at) { if at != t.updated { moved.push(Thread { id: t.id.clone(), updated: at, path: t.path.clone(), cwd: t.cwd.clone() }) } } }
+    let (oldest, youngest) = (now - limit_of("maxRolloutAgeDays", 30) * 86400, now - limit_of("minRolloutIdleHours", 12) * 3600)
+    let (most, together, lease) = (limit_of("maxRolloutsPerStartup", 64), limit_of("stage1Concurrency", 8), limit_of("stage1LeaseSeconds", 120))
+    let claims = in_jobs({ mut file => omp.session.in_write(mut file, { mut db =>
+        note_threads(mut db, moved)?
+        let running = omp.session.int_col(rows(mut db, "SELECT COUNT(*) FROM jobs WHERE kind = ? AND status = 'running' AND lease_until > ?", [text(EXTRACT), int(now)])?[0], 0)
+        let out: Vec<Claim> = []
+        for t in newest_threads(mut db, scan)? {
+            if out.len().to_i64() >= most || running + out.len().to_i64() >= together { break }
+            if t.id == current || t.updated < oldest || t.updated > youngest { continue }
+            if !rows(mut db, "SELECT 1 FROM stage1_outputs WHERE thread_id = ? AND source_updated_at >= ?", [text(t.id), int(t.updated)])?.is_empty() { continue }
+            // They are worked off one after the other, so the last one needs the time of all.
+            if take_job(mut db, EXTRACT, t.id, t.updated, lease * (out.len().to_i64() + 1), now)? is .Some(token) { out.push(Claim { key: t.id.clone(), token: token.clone(), thread: t.clone() }) }
+        }
+        out
+    })? })?
+    for c in claims {
+        match (try extract(c.thread)) {
+            .Ok(found) => in_jobs({ mut db => omp.session.in_write(mut db, { mut d => keep_extract(mut d, c, found, seconds_now())? })? })?,
+            .Err(e) => in_jobs({ mut db => job_failed(mut db, EXTRACT, c.key, c.token, limit_of("stage1RetryDelaySeconds", 120), e.message, seconds_now())? })?,
+        }
+    }
+}
+
+/// Asks the `default` model what a session holds that is worth keeping. None: nothing.
+priv fn extract(t: Thread) -> Option<Extract> needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let items = session_items(t.path, omp.core.setting_uint("memories.phase1InputTokenLimit", 4000)) catch { e => fail trouble("$e") }
+    let v = ask_json("default", "stage_one_system.md", "stage_one_input.md", [("thread_id", t.id.clone()), ("response_items_json", items)], "stage1")?
+    let (.Some(raw), .Some(summary)) = (omp.core.text_at(v, "raw_memory"), omp.core.text_at(v, "rollout_summary")) else { fail trouble("stage1 JSON schema validation failure") }
+    let slug = match omp.core.at(v, "rollout_slug") { .Some(.Str(s)) => redact(s).trim().clone(), .Some(.Null) => "", _ => fail trouble("stage1 JSON schema validation failure") }
+    if !only_keys(v, ["rollout_summary", "rollout_slug", "raw_memory"]) { fail trouble("stage1 JSON schema validation failure") }
+    let (clean, short) = (redact(raw).trim().clone(), redact(summary).trim().clone())
+    if clean.is_empty() || short.is_empty() { .None } else { .Some(Extract { thread: t.id.clone(), updated: t.updated, raw: clean, summary: short, slug }) }
+}
+
+priv fn ask_json(role: str, system: str, input: str, values: Vec<(str, str)>, stage: str) -> std.json.Value needs { omp.core.Side, std.sys.Clock } fails { Trouble } {
+    let vars = omp.core.Obj.new()
+    for (k, v) in values { vars.text(k, v) }
+    ask_model(role, system, omp.core.Obj.new().done(), "", input, vars.done(), stage)?
+}
+
+/// One question from two prompt files, with a JSON object as its answer, which may stand in other text. `more` ends the instructions.
+priv fn ask_model(role: str, system: str, rules: std.json.Value, more: str, input: str, vars: std.json.Value, stage: str) -> std.json.Value needs { omp.core.Side, std.sys.Clock } fails { Trouble } {
+    let question = omp.prompt.asset_text("memories/$input", vars) ?? fail trouble("the prompt memories/$input is missing")
+    let orders = omp.prompt.asset_text("memories/$system", rules) ?? fail trouble("the prompt memories/$system is missing")
+    let reply = omp.core.Side.ask(role, if more.is_empty() { orders } else { "${orders.trim()}\n\n$more" }, [omp.core.Message.user(question, std.sys.Clock.wall().ns / 1000000)])
+    if reply.failure is .Some(_) { fail trouble(if reply.message.error is .Some(e) { e.clone() } else { "$stage model error" }) }
+    let said = reply.message.text().trim().clone()
+    if object_in(said) is .Some(v) { return v.clone() }
+    let from = said.find("{") ?? fail trouble("$stage JSON parse failure")
+    let to = said.rfind("}") ?? fail trouble("$stage JSON parse failure")
+    if to < from { fail trouble("$stage JSON parse failure") }
+    object_in(said[from..to + 1]) ?? fail trouble("$stage JSON parse failure")
+}
+
+priv fn object_in(text: str) -> Option<std.json.Value> {
+    let v = (try std.json.Value.parse(text)).ok()?
+    if v is .Object { .. } { .Some(v) } else { .None }
+}
+
+priv fn only_keys(v: std.json.Value, keys: [str], all: bool = true) -> bool {
+    let (good, count) = (true, 0u64)
+    omp.core.each_field(v) { k, _x =>
+        count += 1
+        if !keys.any({ x => x == k }) { good = false }
+    }
+    good && (!all || count == keys.len)
+}
+
+/// The messages of a session file as a JSON list, without thinking and long output: its head and tail when it is too long.
+priv fn session_items(path: str, tokens: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let most = tokens * 4
+    if most == 0 { return "" }
+    let head = most * 6 / 10
+    let size = std.sys.Fs.stat(path)?.len
+    let front = "["
+    let at: u64 = 0
+    let rest = ""
+    while at < size && omp.util.utf16_len(front) <= most {
+        let piece = "$rest${omp.session.read_part(path, at, WINDOW)?}"
+        at += WINDOW
+        let cut = if at >= size { piece.len() } else { (piece.rfind("\n") ?? 0) + 1 }
+        for m in kept_messages(piece[0..cut]) {
+            front.push(if front.len() == 1 { m.clone() } else { ",$m" })
+            if omp.util.utf16_len(front) > most { break }
+        }
+        rest = piece[cut..piece.len()].clone()
+    }
+    if omp.util.utf16_len(front) < most { return "$front]" }
+    "${omp.util.utf16_prefix(front, head)}\n\n...[truncated]...\n\n${last_items(path, size, most - head)?}"
+}
+
+priv const WINDOW: u64 = 1048576
+
+/// The end of the list, read from the back of the file.
+priv fn last_items(path: str, size: u64, chars: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = "]"
+    let end = size
+    let rest = ""
+    while end > 0 {
+        let from = if end > WINDOW { end - WINDOW } else { 0 }
+        let piece = "${omp.session.read_part(path, from, end - from)?}$rest"
+        end = from
+        let cut = if from == 0 { 0 } else { (piece.find("\n") ?? piece.len() - 1) + 1 }
+        rest = piece[0..cut].clone()
+        let found = kept_messages(piece[cut..piece.len()])
+        for i in 0..found.len() {
+            out = ",${found[found.len() - 1 - i]}$out"
+            let n = omp.util.utf16_len(out)
+            if n >= chars { return out[ahead(out, 0, n - chars)..out.len()].clone() }
+        }
+    }
+    "[${out[1..out.len()]}"
+}
+
+/// The messages among some lines of a session file that say something about the work, as JSON.
+priv fn kept_messages(lines: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines.split("\n") {
+        let v = std.json.Value.parse(line) ?? continue
+        if omp.core.text_at(v, "type") != .Some("message") { continue }
+        let m = omp.core.at(v, "message") ?? continue
+        match omp.core.text_or(m, "role", "") {
+            "system" | "developer" | "user" => out.push(m.encode()),
+            "assistant" => out.push(without_thinking(m).encode()),
+            "toolResult" => if " bash eval read grep ".contains(" ${omp.core.text_or(m, "toolName", "-")} ") {
+                let n = omp.util.utf16_len(std.text.join(omp.core.items_at(m, "content").map({ b => omp.core.text_or(b, "text", "") }), "\n"))
+                if n > 0 && n <= 32000 { out.push(m.encode()) }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn without_thinking(m: std.json.Value) -> std.json.Value {
+    let all = omp.core.items_at(m, "content")
+    let kept = all.filter({ b => let t = omp.core.text_or(b, "type", ""); t != "thinking" && t != "redactedThinking" })
+    if kept.len() == all.len() && omp.core.at(m, "providerPayload") is .None { return m.clone() }
+    let o = omp.core.Obj.new()
+    let content = omp.core.list(kept)
+    omp.core.each_field(m) { k, v => if k != "providerPayload" { o.put(k, if k == "content" { content.clone() } else { v.clone() }) } }
+    o.done()
+}
+
+/// Puts together what the sessions of a project gave, when that has changed. `true` when it was done.
+priv fn merge_project(cwd: str) -> bool needs { omp.core.Settings, omp.core.Side, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let key = "global:$cwd"
+    let now = seconds_now()
+    let lease = limit_of("phase2LeaseSeconds", 180)
+    let most = limit_of("maxRawMemoriesForGlobal", 200)
+    let claimed = in_jobs({ mut file => omp.session.in_write(mut file, { mut db =>
+        let j = job_row(mut db, MERGE, key)?
+        let mark = omp.session.int_col(j, 4)
+        match take_job(mut db, MERGE, key, mark, lease, now)? {
+            .Some(token) => Option<(str, i64, Vec<Extract>)>.Some((token.clone(), mark, extracts_of(mut db, cwd, most)?)),
+            .None => Option<(str, i64, Vec<Extract>)>.None,
+        }
+    })? })?
+    let .Some((token, mark, found)) = claimed else { return false }
+    let root = project_root(cwd)
+    let done = try write_project(root, found)
+    in_jobs({ mut file => omp.session.in_write(mut file, { mut db =>
+        match done {
+            .Err(e) => job_failed(mut db, MERGE, key, token, limit_of("phase2RetryDelaySeconds", 180), "Error: ${e.message}", seconds_now())?,
+            .Ok(_) => if still_holds(mut db, MERGE, key, token)? {
+                let reached = mark
+                for e in found { if e.updated > reached { reached = e.updated } }
+                job_done(mut db, MERGE, key, reached, seconds_now())?
+            },
+        }
+    })? })?
+    done is .Ok(_)
+}
+
+priv fn write_project(root: str, found: Vec<Extract>) needs { omp.core.Side, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    write_extracts(root, found) catch { e => fail trouble("$e") }
+    if found.is_empty() {
+        for name in ["MEMORY.md", "memory_summary.md", "skills"] { remove_any(std.path.join(root, name)) }
+        return
+    }
+    let v = ask_json("smol", "consolidation_system.md", "consolidation.md", [("raw_memories", raw_memories(found, 80000)), ("rollout_summaries", middle_cut(summaries_of(root), 12000))], "phase2")?
+    let skills = skills_in(v) ?? fail trouble("phase2 JSON schema validation failure")
+    let (.Some(memory), .Some(summary)) = (omp.core.text_at(v, "memory_md"), omp.core.text_at(v, "memory_summary")) else { fail trouble("phase2 JSON schema validation failure") }
+    let (long, short) = (redact(memory).trim().clone(), redact(summary).trim().clone())
+    if long.is_empty() || short.is_empty() { fail trouble("phase2 returned empty consolidated memory") }
+    write_merged(root, long, short, skills) catch { e => fail trouble("$e") }
+}
+
+priv fn remove_any(path: str) needs { std.sys.Fs } {
+    if is_folder(path) { let _ = try std.sys.Fs.remove_tree(path) } else { let _ = try std.sys.Fs.remove(path) }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { match (try std.sys.Fs.stat(path)) { .Ok(s) => s.kind is .Dir, .Err(_) => false } }
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder_of(path))?
+    omp.util.write_file_atomically(path, text)?
+}
+
+/// `rollout_summaries/` and `raw_memories.md`: what each session gave.
+priv fn write_extracts(root: str, found: Vec<Extract>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(root, "rollout_summaries")
+    std.sys.Fs.make_dir_all(folder)?
+    let names = found.map({ e => extract_file(e) })
+    for i in 0..found.len() { write_text(std.path.join(folder, names[i]), "${"thread_id: ${found[i].thread}\nupdated_at: ${found[i].updated}\n\n${found[i].summary}".trim()}\n")? }
+    for f in std.sys.Fs.list(folder)? { if f.name.ends_with(".md") && !names.contains(f.name) { std.sys.Fs.remove(std.path.join(folder, f.name))? } }
+    write_text(std.path.join(root, "raw_memories.md"), raw_memories(found, 0))?
+}
+
+priv fn extract_file(e: Extract) -> str {
+    let word = prefix(swap(swap(std.text.lower(e.slug), "[^a-z0-9]+", "_"), "_+$$", ""), 20)
+    if word.is_empty() { "${e.thread}.md" } else { "${e.thread}-$word.md" }
+}
+
+/// Whole entries, newest first, as many as fit into `most` characters; 0 is no limit.
+priv fn raw_memories(found: Vec<Extract>, most: u64) -> str {
+    if found.is_empty() { return "# Raw Memories\n\nNo raw memories yet.\n" }
+    let out = "# Raw Memories\n\n"
+    for i in 0..found.len() {
+        let block = "${if i > 0 { "\n" } else { "" }}## ${found[i].thread}\nupdated_at: ${found[i].updated}\n${found[i].raw.trim()}\n"
+        if most > 0 && omp.util.utf16_len(out) + omp.util.utf16_len(block) > most { return "$out\n...[${found.len() - i} older raw memories omitted]...\n" }
+        out.push(block)
+    }
+    out
+}
+
+priv fn summaries_of(root: str) -> str needs { std.sys.Fs } {
+    let folder = std.path.join(root, "rollout_summaries")
+    let names = (std.sys.Fs.list(folder) ?? []).map({ f => f.name.clone() }).filter({ n => n.ends_with(".md") })
+    names.sort_by { a, b => a.cmp(b) }
+    let parts: Vec<str> = []
+    for n in names {
+        let t = std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(folder, n)) ?? []).trim().clone()
+        if !t.is_empty() { parts.push("--- $n ---\n$t") }
+    }
+    if parts.is_empty() { "No rollout summaries yet." } else { std.text.join(parts, "\n\n") }
+}
+
+priv struct PastSkill { name: str, files: Vec<(str, str)> }
+
+/// The skills of an answer with every file below their folder. None when the answer has another form.
+priv fn skills_in(v: std.json.Value) -> Option<Vec<PastSkill>> {
+    if !only_keys(v, ["memory_md", "memory_summary", "skills"]) || !(omp.core.at(v, "skills") is .Some(.List { .. })) { return .None }
+    let out: Vec<PastSkill> = []
+    for s in omp.core.items_at(v, "skills") {
+        if !only_keys(s, ["name", "content", "scripts", "templates", "examples"], false) { return .None }
+        let raw = omp.core.text_at(s, "name")?
+        let content = match omp.core.at(s, "content") { .Some(.Str(c)) => c.clone(), .None => "", _ => return .None }
+        let files: Vec<(str, str)> = [("SKILL.md", redact(content).trim().clone())]
+        for bucket in ["scripts", "templates", "examples"] {
+            match omp.core.at(s, bucket) { .None => continue, .Some(.List { .. }) => (), _ => return .None }
+            for f in omp.core.items_at(s, bucket) {
+                if !only_keys(f, ["path", "content"]) { return .None }
+                let (path, body) = (omp.core.text_at(f, "path")?, redact(omp.core.text_at(f, "content")?).trim().clone())
+                if safe_path(path) is .Some(p) { if !body.is_empty() { files.push(("$bucket/$p", body)) } }
+            }
+        }
+        let name = prefix(swap(swap(std.text.lower(raw.trim()), "[^a-z0-9_-]+", "-"), r"\A-+|-+\z", ""), 64)
+        if !name.is_empty() && !files[0].1.is_empty() { out.push(PastSkill { name, files }) }
+    }
+    .Some(out)
+}
+
+/// A path below a folder, or none when it could lead out of it.
+priv fn safe_path(path: str) -> Option<str> {
+    let p = path.replace("\\", "/").trim().clone()
+    if p.starts_with("/") { return .None }
+    let parts = p.split("/").filter({ x => !x.is_empty() })
+    if parts.is_empty() || parts.any({ x => x == "." || x == ".." || !finds(r"\A[A-Za-z0-9._-]+\z", x) }) { return .None }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn write_merged(root: str, long: str, short: str, skills: Vec<PastSkill>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text(std.path.join(root, "MEMORY.md"), "$long\n")?
+    write_text(std.path.join(root, "memory_summary.md"), "$short\n")?
+    let folder = std.path.join(root, "skills")
+    std.sys.Fs.make_dir_all(folder)?
+    for s in skills {
+        // All of the skill is new, so nothing of an earlier one can stay behind.
+        let place = std.path.join(folder, s.name)
+        remove_any(place)
+        for (path, body) in s.files { write_text(std.path.join(place, path), "$body\n")? }
+    }
+    for f in std.sys.Fs.list(folder)? { if f.name != "." && f.name != ".." && !skills.any({ s => s.name == f.name }) && is_folder(std.path.join(folder, f.name)) { std.sys.Fs.remove_tree(std.path.join(folder, f.name))? } }
+}
