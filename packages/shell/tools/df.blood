@@ -1,0 +1,432 @@
+/// `df`: `crates/builtins/src/df.rs`, over `/proc/self/mountinfo` and `statvfs`.
+namespace omp.shell.tools
+
+/// glibc's and musl's `struct statvfs` on 64-bit machines, with room behind it.
+@derive(Copy)
+@repr(C)
+pub struct VfsBuf { pub size: u64, pub fragment: u64, pub blocks: u64, pub free: u64, pub available: u64, pub files: u64, pub files_free: u64, pub rest: [u64; 9] }
+
+/// What `std` has no call for.
+pub shareable extern service FileSystems {
+    fn statvfs(path: std.ffi.CStr, mut into: VfsBuf) -> i32 fails { std.os.Errno } = "statvfs";
+    fn sync() = "sync";
+}
+
+priv struct Mount { device: str, folder: str, root: str, kind: str, dummy: bool, remote: bool }
+
+@derive(Copy)
+priv struct Spot { device: u64, inode: u64, folder: bool, node: bool }
+
+/// How full a file system is; `std.u64.MAX` is unknown.
+@derive(Copy)
+priv struct Usage { unit: u64, blocks: u64, free: u64, available: u64, below_zero: bool = false, files: u64, files_free: u64 }
+
+/// One of the two things `df` counts, blocks or inodes.
+@derive(Copy)
+priv struct Count { unit: u64, total: u64, available: u64, short: bool, used: u64, negative: bool }
+
+priv struct Column { name: str, title: str, width: u64, right: bool }
+
+@derive(Copy, Eq)
+priv enum DfTitle { Usual, Inodes, Human, Posix, Chosen }
+
+priv struct Df {
+    all: bool, local: bool, listed: bool = false, with_total: bool, blocks: Blocks, title: DfTitle = .Usual, only: Vec<str> = [], without: Vec<str> = []
+    columns: Vec<Column> = [], rows: Vec<Vec<str>> = [], mounts: Vec<Mount> = []
+    /// Which mount stands for a device, with `-a`.
+    of_device: Map<u64, u64>
+    done: bool = false
+    sum: Usage
+}
+
+/// What is asked about one file system.
+priv struct Asked { device: str, folder: str, file: str = "-", at: str, shown: str, kind: str, dummy: bool = false, remote: bool = false }
+
+priv const DF_FIELDS: str = "source fstype itotal iused iavail ipcent size used avail pcent file target"
+priv const DUMMIES: str = " autofs proc subfs debugfs devpts fusectl fuse.portal mqueue rpc_pipefs sysfs devfs kernfs none "
+priv const REMOTES: str = " acfs afs autofs auristorfs cachefs ceph cifs coda fhgfs gfs gfs2 gpfs ibrix lustre ncpfs netfs nfs nfs3 nfs4 ocfs2 panfs smb smb2 smb3 smbfs snfs stnfs userlandfs vxfs websearchfs "
+priv const DF_OUTPUT: str = "--output[=<FIELD_LIST>...]"
+
+priv fn known(n: u64) -> bool { n < std.u64.MAX - 1 }
+
+priv fn df(mut h: Host, args: Vec<str>) needs { omp.shell.tools.FileSystems, Machine } fails { Quit } {
+    let o = h.options(args, Grammar {
+        short: "aB:hHiklmPt:F:Tx:v"
+        long: "all=a block-size:=B total=total human-readable=h si=H inodes=i local=l no-sync=no-sync output?=output portability=P sync=sync type:=t print-type=T exclude-type:=x help=help version=version"
+        shown: [("B", "--block-size <SIZE>"), ("t", "--type <TYPE>"), ("F", "-F <TYPE>"), ("x", "--exclude-type <TYPE>")].to_vec()
+    })?
+    if o.has("help") || o.has("version") { if h.io.defer { fail Quit.Defer }; fail h.fatal("not ported yet: --help and --version", 1) }
+    let d = Df { all: o.has("a"), local: o.has("l"), with_total: o.has("total"), blocks: plain_blocks(h.io), of_device: Map.new(), sum: Usage { unit: 1, blocks: 0, free: 0, available: 0, files: 0, files_free: 0 } }
+    let fields: Vec<str> = []
+    for x in o.list {
+        match x.key {
+            "t" | "F" => d.only.push(x.value.clone()),
+            "x" => d.without.push(x.value.clone()),
+            "output" => {
+                d.title = .Chosen
+                if x.has_value { for name in x.value.split(",") {
+                    if name.is_empty() { fail h.refused("a value is required for '$DF_OUTPUT' but none was supplied\n  [possible values: ${DF_FIELDS.replace(" ", ", ")}]", "", 1) }
+                    if !has_field(name) { fail h.refused("invalid value '$name' for '$DF_OUTPUT'\n  [possible values: ${DF_FIELDS.replace(" ", ", ")}]", "", 1) }
+                    fields.push(name.clone())
+                } }
+            },
+            _ => {},
+        }
+    }
+    if d.title is .Chosen {
+        // Of two options that shut each other out the first one given is named first.
+        let before = true
+        for x in o.list {
+            let name = match x.key { "i" => "--inodes", "P" => "--portability", "T" => "--print-type", "output" => { before = false; continue }, _ => continue }
+            fail h.refused(if before { "the argument '$name' cannot be used with '$DF_OUTPUT'" } else { "the argument '$DF_OUTPUT' cannot be used with '$name'" }, "df [OPTION]... [FILE]...", 1)
+        }
+    }
+    if o.has("i") { d.title = .Inodes }
+    for i in 0..fields.len() { for k in 0..i { if fields[k] == fields[i] { fail h.usage("option --output: field ${q(fields[i])} used more than once", 1) } } }
+    if !o.has("P") || o.last(["B", "h", "H", "k", "m"]) != "" { d.blocks = h.blocks(o, "DF_BLOCK_SIZE")? }
+    if d.title is .Usual { d.title = if d.blocks.human > 0 { .Human } else if o.has("P") { .Posix } else { .Usual } }
+    let both = false
+    for i in 0..d.only.len() {
+        let kind = d.only[d.only.len() - 1 - i].clone()
+        if has_word(d.without, kind) { h.error("file system type ${q(kind)} both selected and excluded"); both = true }
+    }
+    if both { fail Quit.Code { code: 1 } }
+    let asked: Vec<(str, Spot)> = []
+    for name in o.rest {
+        match (try df_spot(h, name)) { .Ok(s) => asked.push((name.clone(), s)), .Err(e) => h.error("${quote_as(name, .ShellEscape)}: ${errno_text(e)}") }
+    }
+    d.mounts = read_mounts()
+    if d.mounts.is_empty() {
+        let needed = o.rest.is_empty() || d.all || d.local || !d.only.is_empty() || !d.without.is_empty()
+        if needed { fail h.fatal("cannot read table of mounted file systems", 1) }
+        h.warn_raw("df: Warning: cannot read table of mounted file systems\n")
+    }
+    if o.last(["sync", "no-sync"]) == "sync" { FileSystems.sync() }
+    df_columns(mut d, fields, o.has("T"))
+    if o.rest.is_empty() { df_everything(mut h, mut d) } else {
+        d.listed = true
+        for (name, spot) in asked {
+            if h.tick() { return }
+            if !(spot.node && df_node(mut h, mut d, name)) { df_point(mut h, mut d, name, spot) }
+        }
+    }
+    if !d.done { if h.code == 0 { h.error("no file systems processed") }; return }
+    if d.with_total {
+        let sourced = false
+        for c in d.columns { if c.name == "source" { sourced = true } }
+        let sum = d.sum
+        df_row(mut d, Asked { device: "total", folder: if sourced { "-" } else { "total" }, at: "", shown: "", kind: "-" }, sum)
+    }
+    for row in d.rows {
+        let line = ""
+        for i in 0..row.len() {
+            let c = d.columns[i]
+            if i > 0 { line.push(" ") }
+            line.push(if c.right { pad_left(row[i], c.width) } else if i + 1 < row.len() { pad_right(row[i], c.width) } else { row[i].clone() })
+        }
+        h.line(line)
+    }
+}
+
+priv fn has_field(name: str) -> bool { !name.contains(" ") && " $DF_FIELDS ".contains(" $name ") }
+
+/// An internal address has no file system of its own.
+priv fn df_spot(h: Host, name: str) -> Spot needs { Machine } fails { std.os.Errno } {
+    let st = h.stat(name, true)?
+    let type = std.sys.stat_mode(st) & TYPE_MASK
+    Spot { device: std.sys.stat_dev(st), inode: std.sys.stat_ino(st), folder: is_dir(st), node: type == 24576 || type == 8192 }
+}
+
+priv fn read_mounts() -> Vec<Mount> needs { std.sys.Fs } {
+    let out: Vec<Mount> = []
+    for row in (std.sys.Fs.read_text("/proc/self/mountinfo") ?? "").lines() {
+        let (front, back) = cut_at(row, " - ")
+        let (p, s) = (front.split(" "), back.split(" "))
+        if p.len() < 5 || s.len() < 2 { continue }
+        let (device, kind) = (unescaped(s[1]), s[0].clone())
+        out.push(Mount { folder: unescaped(p[4]), root: unescaped(p[3]), dummy: DUMMIES.contains(" $kind "), remote: device.contains(":") || device == "-hosts" || REMOTES.contains(" $kind "), device, kind })
+    }
+    out
+}
+
+/// The kernel writes spaces, tabs, line ends and `\` of a name as `\040` and so on.
+priv fn unescaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\\' && i + 3 < text.len() {
+            let n: u32 = 0
+            let octal = true
+            for k in i + 1..i + 4 { let c = text.byte(k); if c >= '0' && c <= '7' { n = n * 8 + (c - '0').to_u32() } else { octal = false } }
+            if octal { out.push_byte((n & 255).to_u8()); i += 4; continue }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn df_columns(mut d: Df, fields: Vec<str>, kind: bool) {
+    let names: str = match d.title { .Inodes => "source fstype itotal iused iavail ipcent target", .Chosen => DF_FIELDS, _ => "source fstype size used avail pcent target" }
+    let wanted: Vec<str> = fields.clone()
+    if wanted.is_empty() { wanted = names.split(" ") }
+    let short = d.title is .Human | .Chosen
+    for name in wanted {
+        if name == "fstype" && !kind && !(d.title is .Chosen) { continue }
+        let (title, width, right): (str, u64, bool) = match name {
+            "source" => ("Filesystem", 14, false), "fstype" => ("Type", 4, false), "size" => (df_blocks_title(d), 5, true), "used" => ("Used", 5, true)
+            "avail" => (if short { "Avail" } else { "Available" }, 5, true), "pcent" => (if d.title is .Posix { "Capacity" } else { "Use%" }, 4, true)
+            "itotal" => ("Inodes", 5, true), "iused" => ("IUsed", 5, true), "iavail" => ("IFree", 5, true), "ipcent" => ("IUse%", 4, true)
+            "target" => ("Mounted on", 0, false), _ => ("File", 0, false)
+        }
+        d.columns.push(Column { name: name.clone(), width, right, title })
+    }
+    let row: Vec<str> = []
+    for c in d.columns { row.push(c.title.clone()) }
+    df_put(mut d, row)
+}
+
+priv fn df_blocks_title(d: Df) -> str {
+    if d.title is .Posix { return "${d.blocks.bytes}-blocks" }
+    if d.blocks.human > 0 { return "Size" }
+    let unit = d.blocks.show(d.blocks.bytes)
+    "${if unit == "1" { block_name(d.blocks.bytes) } else { unit }}-blocks"
+}
+
+/// `1K`, `512B`, `1.6kB`: in the powers that divide the number more evenly.
+priv fn block_name(bytes: u64) -> str {
+    let (a, b) = (bytes, bytes)
+    while a % 1000 == 0 && b % 1024 == 0 { a /= 1000; b /= 1024 }
+    let binary = b % 1024 == 0
+    let text = human_size(bytes, if binary { 1024 } else { 1000 }).replace(".0", "")
+    if binary { text } else { "${text}B" }
+}
+
+priv fn df_put(mut d: Df, row: Vec<str>) {
+    let cells: Vec<str> = []
+    for i in 0..row.len() {
+        let text = ""
+        for c in row[i].chars() { let u: u32 = c; if u < 32 || u == 127 { text.push("?") } else { text.push(std.text.from_scalar(u)) } }
+        d.columns[i].width = std.num.max(d.columns[i].width, text_width(text))
+        cells.push(text)
+    }
+    d.rows.push(cells)
+}
+
+priv fn df_wanted(d: Df, kind: str) -> bool { kind == "-" || ((d.only.is_empty() || has_word(d.only, kind)) && !has_word(d.without, kind)) }
+
+/// Every mount, or one per device: the one nearest to the root.
+priv fn df_everything(mut h: Host, mut d: Df) needs { Machine } {
+    // The mounts kept, each with the one kept before it for the same device.
+    let kept: Vec<(u64, Option<u64>)> = []
+    let last: Map<u64, u64> = Map.new()
+    for i in 0..d.mounts.len() {
+        let m = d.mounts[i].clone()
+        let skipped = (m.remote && d.local) || (m.dummy && !d.all) || !df_wanted(d, m.kind)
+        let spot: Option<Spot> = if skipped { .None } else { match (try df_spot(h, m.folder)) { .Ok(s) => .Some(s), .Err(_) => .None } }
+        let .Some(s) = spot else { kept.push((i, .None)); continue }
+        let before: Option<u64> = last.get_cloned(s.device)
+        let doubled = false
+        let next = before
+        while next is .Some(slot) && !doubled {
+            let old = d.mounts[kept[slot].0].clone()
+            next = kept[slot].1
+            // Shares of other machines stay apart when they come from different places.
+            if !d.with_total && m.remote && old.remote && m.device != old.device { continue }
+            let nearer = old.folder.len() > m.folder.len() && old.root.len() >= m.root.len()
+            if (m.device.contains("/") && !old.device.contains("/")) || nearer || (m.device != old.device && m.folder == old.folder) { kept[slot] = (i, kept[slot].1) }
+            doubled = true
+        }
+        if !doubled {
+            kept.push((i, before))
+            last.insert(s.device, kept.len() - 1)
+        }
+    }
+    if d.all { for (device, slot) in last.entries() { d.of_device.insert(device, kept[slot].0) } }
+    let order: Vec<u64> = []
+    if d.all { for i in 0..d.mounts.len() { order.push(i) } } else { for (i, _) in kept { order.push(i) } }
+    for i in order {
+        if h.tick() { return }
+        let a = df_mount(d, i)
+        df_show(mut h, mut d, a, true)
+    }
+}
+
+priv fn df_mount(d: Df, i: u64) -> Asked {
+    let m = d.mounts[i]
+    Asked { device: m.device.clone(), folder: m.folder.clone(), at: m.folder.clone(), shown: m.folder.clone(), kind: m.kind.clone(), dummy: m.dummy, remote: m.remote }
+}
+
+/// How full the file system at a path is.
+priv fn usage_of(h: Host, path: str) -> Usage needs { omp.shell.tools.FileSystems, Machine } fails { std.os.Errno } {
+    let b = VfsBuf { size: 0, fragment: 0, blocks: 0, free: 0, available: 0, files: 0, files_free: 0, rest: [0; 9] }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(h.path(path)) catch { _ => fail std.os.Errno { code: std.os.ENOENT } }
+        let _ = FileSystems.statvfs(name, mut b)?
+    }
+    Usage { unit: if b.fragment != 0 { b.fragment } else { b.size }, blocks: b.blocks, free: b.free, available: b.available, below_zero: b.available >> 63 != 0, files: b.files, files_free: b.files_free }
+}
+
+priv fn no_usage() -> Usage { let n = std.u64.MAX; Usage { unit: n, blocks: n, free: n, available: n, files: n, files_free: n } }
+
+/// One file system becomes a row, unless it is not wanted. `every` is on when nobody named it.
+priv fn df_show(mut h: Host, mut d: Df, a: Asked, every: bool) needs { Machine } {
+    if (a.remote && d.local) || (a.dummy && !d.all && !d.listed) || !df_wanted(d, a.kind) || !a.folder.starts_with("/") { return }
+    let row = a.clone()
+    let u = match (try usage_of(h, a.at)) {
+        .Ok(u) => u,
+        .Err(e) => {
+            if !every || !(e.code == std.os.EACCES || e.code == std.os.ENOENT) { h.error("${quote_as(a.shown, .ShellEscape)}: ${errno_text(e)}"); return }
+            if !d.all { return }
+            row.kind = "-"
+            no_usage()
+        },
+    }
+    if every && d.all {
+        // What lies under another mount shows the numbers of that one; they say nothing about it.
+        if (try df_spot(h, a.at)) is .Ok(s) && d.of_device.get_cloned(s.device) is .Some(i) {
+            let top = d.mounts[i]
+            if top.device != a.device && !(top.remote && a.remote) { row.kind = "-"; u = no_usage() }
+        }
+    }
+    if u.blocks == 0 && !d.all && !d.listed { return }
+    d.done = true
+    if every && has_uuid(row.device) { row.device = canonical(h, row.device, .All, true) ?? row.device }
+    if d.with_total {
+        if known(u.files) { d.sum.files += u.files }
+        if known(u.files_free) { d.sum.files_free += u.files_free }
+        if known(u.blocks) { d.sum.blocks += u.blocks * u.unit }
+        if known(u.free) { d.sum.free += u.free * u.unit }
+        if known(u.available) {
+            // Both may be below zero, in two's complement.
+            let sum = d.sum.available.wrapping_add(u.available.wrapping_mul(u.unit))
+            d.sum.below_zero = (d.sum.below_zero || u.below_zero) && sum >> 63 != 0
+            d.sum.available = sum
+        }
+    }
+    df_row(mut d, row, u)
+}
+
+priv fn has_uuid(name: str) -> bool {
+    if name.len() <= 36 { return false }
+    for i in name.len() - 36..name.len() { if name.byte(i) != '-' && !std.text.is_ascii_hexdigit(name.byte(i)) { return false } }
+    true
+}
+
+priv fn count_of(unit: u64, total: u64, free: u64, available: u64, short: bool) -> Count {
+    let sure = known(total) && known(free)
+    Count { unit, total, available, short: short && known(available), used: if sure { total.wrapping_sub(free) } else { std.u64.MAX }, negative: sure && total < free }
+}
+
+priv fn df_row(mut d: Df, a: Asked, u: Usage) {
+    let space = count_of(u.unit, u.blocks, u.free, u.available, u.below_zero)
+    let nodes = count_of(1, u.files, u.files_free, u.files_free, false)
+    let row: Vec<str> = []
+    for c in d.columns {
+        row.push(match c.name {
+            "source" => a.device.clone(), "fstype" => a.kind.clone(), "file" => a.file.clone(), "target" => a.folder.clone()
+            "size" => amount(d.blocks, space.unit, space.total, false), "used" => amount(d.blocks, space.unit, space.used, space.negative), "avail" => amount(d.blocks, space.unit, space.available, space.short), "pcent" => share(space)
+            // Inodes are scaled only for people.
+            "itotal" => amount(single(d.blocks), 1, nodes.total, false), "iused" => amount(single(d.blocks), 1, nodes.used, nodes.negative), "iavail" => amount(single(d.blocks), 1, nodes.available, false), _ => share(nodes)
+        })
+    }
+    df_put(mut d, row)
+}
+
+priv fn single(b: Blocks) -> Blocks { Blocks { bytes: 1, human: b.human, unit: b.unit.clone() } }
+
+priv fn amount(b: Blocks, unit: u64, n: u64, negative: bool) -> str {
+    if !known(n) && !negative { return "-" }
+    let size = (if negative { 0u64.wrapping_sub(n) } else { n }).saturating_mul(unit)
+    "${if negative { "-" } else { "" }}${b.show(size)}"
+}
+
+/// Used out of used and available, rounded up.
+priv fn share(c: Count) -> str {
+    if !known(c.used) || !known(c.available) { return "-" }
+    let sum = c.used.wrapping_add(c.available)
+    if !c.negative && !c.short && c.used <= std.u64.MAX / 100 && sum != 0 && sum >= c.used {
+        let hundred = c.used * 100
+        return "${hundred / sum + if hundred % sum == 0 { 0 } else { 1 }}%"
+    }
+    let used = if c.negative { -(0u64.wrapping_sub(c.used).to_f64()) } else { c.used.to_f64() }
+    let left = if c.short { -(0u64.wrapping_sub(c.available).to_f64()) } else { c.available.to_f64() }
+    if used + left == 0.0 { return "-" }
+    let part = std.f64.ceil(used * 100.0 / (used + left))
+    if part < 0.0 { "-" } else { "${part.to_i64()}%" }
+}
+
+/// A device that is mounted shows its file system instead of the one the node lies on.
+priv fn df_node(mut h: Host, mut d: Df, name: str) -> bool needs { Machine } {
+    let device = canonical(h, name, .All, true) ?? h.path(name)
+    let real: Vec<str> = []
+    for m in d.mounts { real.push(if m.device.starts_with("/") { canonical(h, m.device, .All, true) ?? m.device.clone() } else { m.device.clone() }) }
+    let best: Option<u64> = .None
+    let (reached, eclipsed) = (false, false)
+    let shortest = std.u64.MAX
+    for i in 0..real.len() {
+        if real[i] != device { continue }
+        let folder = d.mounts[i].folder.clone()
+        let top = i
+        for k in i..real.len() { if d.mounts[k].folder == folder { top = k } }
+        eclipsed = real[top] != real[i]
+        if eclipsed || (reached && folder.len() >= shortest) { continue }
+        let good = (try df_spot(h, folder)) is .Ok(_)
+        if good { reached = true }
+        if good || (!reached && folder.len() < shortest) { best = .Some(i); shortest = folder.len() }
+    }
+    let .Some(i) = best else {
+        if eclipsed { h.error("cannot access ${q(name)}: over-mounted by another device") }
+        return eclipsed
+    }
+    let a = df_mount(d, i)
+    a.file = name.clone()
+    df_show(mut h, mut d, a, false)
+    true
+}
+
+/// The mount a file lies on: the longest folder above it, else one with its device number.
+priv fn df_point(mut h: Host, mut d: Df, name: str, spot: Spot) needs { Machine } {
+    let best: Option<u64> = .None
+    if (try canonical(h, name, .All, true)) is .Ok(real) {
+        let longest: u64 = 0
+        for i in 0..d.mounts.len() {
+            let m = d.mounts[i]
+            if m.kind == "lofs" || (m.dummy && best is .Some(b) && !d.mounts[b].dummy) { continue }
+            if longest <= m.folder.len() && path_within(real, m.folder) { best = .Some(i); longest = m.folder.len() }
+        }
+    }
+    if best is .Some(i) { if !on_device(h, d.mounts[i].folder, spot.device) { best = .None } }
+    if best is .None {
+        for i in 0..d.mounts.len() {
+            let m = d.mounts[i]
+            if m.kind == "lofs" || (m.dummy && best is .Some(b) && !d.mounts[b].dummy) { continue }
+            if on_device(h, m.folder, spot.device) { best = .Some(i) }
+        }
+    }
+    let a = match best {
+        .Some(i) => { let a = df_mount(d, i); a.at = name.clone(); a.shown = name.clone(); a },
+        .None => { let top = df_top(h, name, spot); Asked { device: "-", folder: top.clone(), at: top.clone(), shown: top, kind: "-" } },
+    }
+    a.file = name.clone()
+    df_show(mut h, mut d, a, false)
+}
+
+priv fn on_device(h: Host, folder: str, device: u64) -> bool needs { Machine } { match (try df_spot(h, folder)) { .Ok(s) => s.device == device, .Err(_) => false } }
+
+/// The highest folder above a file that is still on its device.
+priv fn df_top(h: Host, name: str, spot: Spot) -> str needs { Machine } {
+    let at = canonical(h, name, .All, true) ?? h.path(name)
+    if !spot.folder { at = dir_name(at) }
+    while at != "/" && on_device(h, dir_name(at), spot.device) { at = dir_name(at) }
+    at
+}
+
+test "df names its blocks and shares as GNU's" {
+    let names: [(u64, str); 6] = [(1024, "1K"), (512, "512B"), (1000, "1kB"), (1600, "1.6kB"), (1_048_576, "1M"), (1, "1B")]
+    for (bytes, want) in names { assert block_name(bytes) == want }
+    assert share(count_of(1, 100, 50, 30, false)) == "63%" && share(count_of(1, 0, 0, 0, false)) == "-" && share(count_of(1, std.u64.MAX, 1, 1, false)) == "-"
+    // Less than nothing is left for people who are not root.
+    assert share(count_of(1, 100, 2, 0u64.wrapping_sub(8), true)) == "109%" && amount(Blocks { bytes: 1 }, 1, 0u64.wrapping_sub(8), true) == "-8"
+    assert unescaped("/a\\040b\\134c") == "/a b\\c" && has_uuid("/dev/disk/by-uuid/0123abcd-0123-0123-0123-0123456789ab") && !has_uuid("/dev/sda1")
+}
