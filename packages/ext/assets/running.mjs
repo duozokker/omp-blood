@@ -2,6 +2,16 @@
 import { ask, askNow, tell } from "./wire.mjs";
 
 const jobs = new Map();
+const approvals = new Map();
+
+export function approvalEvent(event, signal) {
+	if (event.type === "tool_approval_requested") {
+		event.signal = signal ?? new AbortController().signal;
+		approvals.set(event.approvalId, event.signal);
+	} else if (event.type === "tool_approval_resolved") {
+		approvals.delete(event.approvalId);
+	}
+}
 const LAST_BYTES = 50 * 1024;
 const LAST_LINES = 3000;
 
@@ -48,9 +58,15 @@ export function stopJob({ job, shutdown = false }) {
 /** `agent` is the one the context serves: modes belong to the main one. */
 export function createRunning(facts, agent) {
 	return {
-		getPendingToolApprovals: () => facts.pendingApprovals ?? [],
+		getPendingToolApprovals: () => facts.liveContext
+			? (askNow("pendingApprovals") ?? []).map(row => ({type: "tool_approval_requested", ...row, signal: approvals.get(row.approvalId)}))
+			: facts.pendingApprovals ?? [],
 		resolveToolApproval: (approvalId, answer, input) => askNow("resolveApproval", { approvalId, answer, ...input }) ?? false,
-		getPendingPlanReview: () => facts.pendingPlanReview,
+		getPendingPlanReview() {
+			if (!facts.liveContext) return facts.pendingPlanReview;
+			const pending = askNow("pendingPlanReview");
+			return pending ? { type: "plan_review_requested", ...pending } : undefined;
+		},
 		resolvePlanReview: (reviewId, choice, input) => askNow("resolvePlanReview", { reviewId, choice, ...input }) ?? false,
 		openPlanReview: async () => (await ask("openPlanReview")) === true,
 		get sessionModes() {
