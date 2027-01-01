@@ -1,0 +1,162 @@
+/// An interpreter that runs as a child of omp and speaks one JSON object per line.
+///
+/// Nothing here waits longer than it is told. `say` keeps what the process has not taken yet, so one that stops reading never
+/// holds its caller up.
+namespace omp.code.eval
+
+/// The end of the process's stderr that is kept.
+priv const STDERR_TAIL: u64 = 4096
+/// One `pump` reads at most this often, so that a flood cannot hold it.
+priv const READS_MAX: u64 = 64
+/// How long a process gets to end by itself, and again after it was told to.
+priv const GRACE_MS: u64 = 1000
+
+pub linear struct Runner {
+    priv io: std.sys.IoChild
+    /// Kept, because a child that is reaped answers 0.
+    priv pid: u64
+    priv unread: std.bytes.Bytes
+    /// No line end lies before this place.
+    priv searched: u64 = 0
+    priv unsent: std.bytes.Bytes
+    priv stderr: std.bytes.Bytes
+    priv exit: Option<std.sys.Exit> = .None
+    priv is_open: bool = true
+}
+
+/// Starts the process in a group of its own. `env` is its whole environment.
+pub fn Runner.start(program: str, args: Vec<str>, env: Vec<str>, cwd: str) -> Runner needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let pid = io.pid().to_u64()
+    Runner { io: move io, pid, unread: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+}
+
+pub fn Runner.say(mut r: Runner, line: str) { r.unsent.push_str("$line\n") }
+
+/// Writes and reads what the pipes allow, waiting up to `wait_ms` for something to read. `false` once the process is gone and
+/// everything it said has been read.
+pub fn Runner.pump(mut r: Runner, wait_ms: u64) -> bool {
+    r.push_out()
+    // Asked before reading, so that the last words of an ended process are read.
+    if r.exit is .None { if (try r.io.try_wait()) is .Ok(.Some(how)) { r.exit = .Some(how) } }
+    let wait = wait_ms * 1_000_000
+    for _ in 0..READS_MAX {
+        match (try r.io.read_stdout_within(mut r.unread, wait)) {
+            .Ok(n) => if n == 0 { r.is_open = false; break },
+            .Err(e) => {
+                if !(e.kind is .TimedOut) || r.exit is .Some(_) { r.is_open = false }
+                break
+            },
+        }
+        wait = 0
+    }
+    for _ in 0..8 { if ((try r.io.read_stderr_within(mut r.stderr, 0)).ok() ?? 0) == 0 { break } }
+    if r.stderr.len() > STDERR_TAIL { r.stderr = rest_of(r.stderr, r.stderr.len() - STDERR_TAIL) }
+    r.is_open
+}
+
+priv fn Runner.push_out(mut r: Runner) {
+    let sent: u64 = 0
+    while sent < r.unsent.len() {
+        // A process that no longer reads is about to end, and only reading tells.
+        let .Ok(n) = try r.io.write_some(r.unsent.view_of()[sent..r.unsent.len()]) else { break }
+        if n == 0 { break }
+        sent += n
+    }
+    if sent > 0 { r.unsent = rest_of(r.unsent, sent) }
+}
+
+priv fn rest_of(b: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(b.view_of()[from..b.len()])
+    rest
+}
+
+/// The whole lines that have arrived.
+pub fn Runner.lines(mut r: Runner) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for at in r.searched..r.unread.len() {
+        if r.unread.view_of()[at] != '\n' { continue }
+        out.push(std.text.from_utf8_lossy(r.unread.view_of()[from..at]))
+        from = at + 1
+    }
+    if from > 0 { r.unread = rest_of(r.unread, from) }
+    r.searched = r.unread.len()
+    out
+}
+
+/// `exited with code 1`, and the end of what it wrote to stderr.
+pub fn Runner.last_words(mut r: Runner) -> str {
+    if r.exit is .None { if (try r.io.wait_within(250_000_000)) is .Ok(.Some(how)) { r.exit = .Some(how) } }
+    let said = match r.exit {
+        .Some(.Code(n)) => "exited with code $n",
+        .Some(.Signal(n)) => "exited with code ${128 + n.to_i64()}",
+        _ => "stopped responding",
+    }
+    let tail = r.stderr.clone().into_str_lossy().trim().clone()
+    if tail.is_empty() { said } else { "$said; its last stderr output: $tail" }
+}
+
+/// The exit code of a process that is gone, and the end of what it wrote to stderr.
+pub fn Runner.outcome(mut r: Runner) -> (Option<i64>, str) {
+    if r.exit is .None { if (try r.io.wait_within(1_000_000_000)) is .Ok(.Some(how)) { r.exit = .Some(how) } }
+    let code: Option<i64> = match r.exit { .Some(.Code(n)) => .Some(n.to_i64()), _ => .None }
+    (code, r.stderr.clone().into_str_lossy().trim().clone())
+}
+
+priv const INTERRUPT: i32 = 2
+
+/// Signals a child of this process, and nothing else.
+priv fn interrupt_child(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if pid <= 1 || pid == std.sys.Process.pid().to_u64() { return false }
+    for p in omp.shell.family(omp.shell.all_processes(), std.sys.Process.pid().to_u64(), pid) {
+        if p.pid == pid && !p.ended { return (try std.sys.Process.kill(pid, INTERRUPT)) is .Ok(_) }
+    }
+    false
+}
+
+/// Ctrl+C for the interpreter itself, not for what it started.
+pub fn Runner.interrupt(mut r: Runner) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if r.exit is .None { if (try r.io.try_wait()) is .Ok(.Some(how)) { r.exit = .Some(how) } }
+    r.exit is .None && interrupt_child(r.pid)
+}
+
+/// Asks the process to end, makes it when it does not, and ends whatever it left running in its group.
+pub fn Runner.finish(move r: Runner) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Runner { io, pid, exit, .. } = move r
+    if exit is .None {
+        let _ = try io.write_some(std.bytes.of_str("{\"type\":\"exit\"}\n"))
+        io.close_stdin()
+        let _ = try io.wait_within(GRACE_MS * 1_000_000)
+    }
+    omp.shell.end_family(pid, GRACE_MS)
+    std.sys.IoChild.abort(move io)
+}
+
+test "0, 1 and this process are never interrupted" {
+    provide { std.sys.Host } {
+        for id in [0u64, 1, std.sys.Process.pid().to_u64()] { assert !interrupt_child(id) }
+    }
+}
+
+test "lines go in and out, and the end of the process is known" {
+    provide { std.sys.Host } {
+        let r = Runner.start("/bin/sh", ["-c", "read a; echo \"got $$a\"; printf 'half'; sleep 0.1; echo ' line'; echo bye >&2; exit 3"], ["PATH=/usr/bin:/bin"], "/")?
+        r.say("x")
+        let seen: Vec<str> = []
+        for _ in 0..500 {
+            let is_open = r.pump(10)
+            seen.append_cloned(r.lines())
+            if !is_open { break }
+        }
+        let words = r.last_words()
+        r.finish()
+        assert seen == ["got x", "half line"]
+        assert words == "exited with code 3; its last stderr output: bye"
+    }
+}
