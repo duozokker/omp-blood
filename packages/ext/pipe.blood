@@ -1,0 +1,157 @@
+/// The child process that runs the JavaScript host, and the lines between it and omp.
+namespace omp.ext
+
+/// Starts every message of the host; everything else on its stdout was printed by foreign code.
+priv const MARK: u8 = 0x1e
+/// The end of the host's stderr that a failure shows.
+priv const STDERR_TAIL: u64 = 4_096
+priv const LINE_MAX: u64 = 268_435_456
+/// How long a host that stops reading may block one message.
+priv const WRITE_MS: u64 = 10_000
+
+@derive(Show)
+pub struct HostFault { pub message: str }
+
+/// What one look at the host brought.
+pub struct Heard { pub messages: Vec<std.json.Value> = [], pub printed: str = "", pub is_open: bool = true }
+
+pub struct Pipe {
+    priv io: std.sys.IoChild
+    priv unread: std.bytes.Bytes
+    /// How far `unread` is known to hold no line end.
+    priv scanned: u64
+    priv stderr: std.bytes.Bytes
+}
+
+/// Starts `command` in a process group of its own, with omp's environment.
+pub fn Pipe.start(command: str, args: Vec<str>, cwd: str) -> Pipe needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(command)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    Pipe { io: std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?, unread: std.bytes.Bytes.new(), scanned: 0, stderr: std.bytes.Bytes.new() }
+}
+
+/// Writes one message. What the host prints meanwhile is kept, because it may be what blocks it.
+/// A host that is gone is no fault here; the next look at it tells.
+pub fn Pipe.send(mut p: Pipe, message: std.json.Value) needs { std.sys.Clock } fails { HostFault } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(message.encode())
+    line.push_str("\n")
+    let deadline = clock_ms() + WRITE_MS
+    let sent: u64 = 0
+    while sent < line.len() {
+        match (try p.io.write_some(line.view_of()[sent..line.len()])) {
+            .Ok(n) => { sent += n },
+            .Err(e) if e.kind is .WouldBlock => {
+                if clock_ms() >= deadline { fail HostFault { message: "it stopped reading" } }
+                let _ = p.fill(20_000_000)?
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Reads what arrives within the time. `false`: the host closed its output.
+priv fn Pipe.fill(mut p: Pipe, ns: u64) -> bool fails { HostFault } {
+    let is_open = match (try p.io.read_stdout_within(mut p.unread, ns)) {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is .TimedOut,
+    }
+    if p.unread.len() > LINE_MAX { fail HostFault { message: "it sent a line over $LINE_MAX bytes" } }
+    p.keep_stderr()
+    is_open
+}
+
+/// Waits up to `ns` for messages.
+pub fn Pipe.hear(mut p: Pipe, ns: u64) -> Heard fails { HostFault } {
+    let heard = Heard { is_open: p.fill(ns)? }
+    let from: u64 = 0
+    let at = p.scanned
+    loop {
+        let end = std.bytes.find_byte(p.unread.view_of(), at, p.unread.len(), '\n')
+        if end >= p.unread.len() { break }
+        let start = std.bytes.find_byte(p.unread.view_of(), from, end, MARK)
+        if start > from || start >= end { heard.printed.push(std.text.from_utf8_lossy(p.unread.view_of()[from..std.num.min(start, end)])) }
+        if start < end {
+            if (try std.json.Value.parse(std.text.from_utf8_lossy(p.unread.view_of()[start + 1..end]))) is .Ok(v) { heard.messages.push(v.clone()) }
+        } else { heard.printed.push("\n") }
+        from = end + 1
+        at = from
+    }
+    if from > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(p.unread.view_of()[from..p.unread.len()])
+        p.unread = move rest
+    }
+    p.scanned = p.unread.len()
+    heard
+}
+
+priv fn Pipe.keep_stderr(mut p: Pipe) {
+    let fresh = std.bytes.Bytes.new()
+    for _ in 0..64 { if ((try p.io.read_stderr_within(mut fresh, 0)).ok() ?? 0) == 0 { break } }
+    if fresh.is_empty() { return }
+    p.stderr.push_bytes(fresh.view_of())
+    if p.stderr.len() <= STDERR_TAIL { return }
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(p.stderr.view_of()[p.stderr.len() - STDERR_TAIL..p.stderr.len()])
+    p.stderr = move kept
+}
+
+/// Lets a host end that wants to.
+pub fn Pipe.close_input(mut p: Pipe) needs { std.sys.Process } { p.io.close_stdin() }
+
+/// Why the host is gone. Call it once its output is closed.
+pub fn Pipe.farewell(mut p: Pipe) -> str {
+    let exit = (try p.io.wait_within(2_000_000_000)).ok() ?? .None
+    p.keep_stderr()
+    let words = p.stderr.clone().into_str_lossy().trim().clone()
+    let how = match exit { .Some(.Code(n)) => "it exited with code $n", .Some(.Signal(n)) => "it was killed by signal $n", _ => "it closed its output" }
+    if words.is_empty() { how } else { "$how: $words" }
+}
+
+/// Closes the host's input, gives it `grace_ms` to end and as long again after a SIGTERM, then kills what is left of its process group.
+pub fn Pipe.stop(move p: Pipe, grace_ms: u64) needs { std.sys.Process } {
+    p.io.close_stdin()
+    if ((try p.io.wait_within(grace_ms * 1_000_000)).ok() ?? .None) is .None {
+        if ask_to_end(p.io.pid()) { let _ = try p.io.wait_within(grace_ms * 1_000_000) }
+    }
+    let Pipe { io, .. } = move p
+    std.sys.IoChild.abort(move io)
+}
+
+/// Sends SIGTERM to a process this package started. 0 and 1 stand for far more than one process, so nothing is sent.
+priv fn ask_to_end(pid: u32) -> bool needs { std.sys.Process } {
+    if pid <= 1 || pid == std.sys.Process.pid() { return false }
+    (try std.sys.Process.kill(pid.to_u64(), 15)) is .Ok(_)
+}
+
+pub fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+test "no signal goes to process 0, to process 1 or to omp itself" {
+    provide { std.sys.Process.Test } {
+        assert !ask_to_end(0)
+        assert !ask_to_end(1)
+        assert !ask_to_end(std.sys.Process.pid())
+    }
+}
+
+test "messages are told from what foreign code prints, and last words are kept" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let p = Pipe.start("/bin/sh", ["-c", r"read line; printf 'noise\n\036{\042got\042:1}\nhalf \036{}\n'; echo oops >&2; exit 3"], "/")?
+        let _ = try p.send(.Null)
+        let messages: u64 = 0
+        let printed = ""
+        loop {
+            let heard = (try p.hear(2_000_000_000)).ok() ?? Heard { is_open: false }
+            messages += heard.messages.len()
+            printed.push(heard.printed)
+            if !heard.is_open { break }
+        }
+        let words = p.farewell()
+        Pipe.stop(move p, 10)
+        assert messages == 2
+        assert printed == "noise\nhalf "
+        assert words == "it exited with code 3: oops"
+    }
+}

@@ -1,0 +1,310 @@
+/// Reads one page: as several user agents until one is let in, then in the best form the site has of it, and when nothing helps through a
+/// service that reads it from elsewhere.
+namespace omp.web
+
+@derive(Copy, Eq)
+pub enum Outcome { Read, Blob, Failed }
+
+/// What became of a page. A blob keeps its bytes for the one who can read them.
+pub struct Reading {
+    pub outcome: Outcome
+    pub content: str = ""
+    pub content_type: str = ""
+    /// Where the content came from in the end.
+    pub url: str
+    /// How it was got: `full`, `content-negotiation`, `github-issue` …
+    pub method: str = ""
+    pub status: u64 = 0
+    /// The protection that answered instead.
+    pub wall: str = ""
+    pub notes: Vec<str> = []
+    pub truncated: bool = false
+    pub body: Vec<u8> = []
+    /// With its dot, from the file name the server gave or the address.
+    pub extension: str = ""
+}
+
+priv const ACCEPT_PAGE: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+priv const ACCEPT_MARKDOWN: str = "text/markdown, text/plain;q=0.9, text/html;q=0.8"
+priv const MAX_REFRESHES: u64 = 5
+
+/// The state of one reading.
+pub struct Run {
+    requested: str
+    /// The page that is asked for now: the requested one, or where it forwards to.
+    target: str
+    raw: bool
+    timeout_ms: u64
+    agents: Vec<str>
+    attempt: u64 = 0
+    /// The best refusal so far, in case no agent gets further.
+    saved: Option<Refusal> = .None
+    hops: u64 = 0
+    notes: Vec<str> = []
+    remotes: Vec<Remote> = []
+    /// The first of them is asked before the page is rendered here.
+    prefers: bool = false
+}
+
+priv struct Refusal { status: u64, url: str, wall: str, text: str = "", content_type: str = "", truncated: bool = false }
+
+pub fn Run.is_last(r: Run) -> bool { r.attempt + 1 >= r.agents.len() }
+
+pub fn Run.request(r: Run, url: str, accept: str, is_page: bool) -> PageReq {
+    let agent = r.agents[std.num.min(r.attempt, r.agents.len() - 1)]
+    let headers: Vec<(str, str)> = [("User-Agent", agent.clone()), ("Accept", accept.clone()), ("Accept-Language", "en-US,en;q=0.5")]
+    // Only a browser sends these, and some sites let no browser in without them.
+    if agent.contains("AppleWebKit/") {
+        for h in [("Sec-Fetch-Dest", "document"), ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Site", "none"), ("Sec-Fetch-User", "?1"), ("Upgrade-Insecure-Requests", "1")] { headers.push((h.0.clone(), h.1.clone())) }
+    }
+    PageReq { url: url.clone(), headers, timeout_ms: r.timeout_ms, retry: if is_page && r.is_last() { .Limit } else { .Never }, skip_media: true }
+}
+
+/// Reads `url`. Does not fail; what went wrong is in the notes. With `raw` the body comes back as it was sent.
+pub fn read_page(url: str, raw: bool = false, timeout_ms: u64 = 30_000) -> Reading needs { http.Client, Access, omp.core.Settings, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let agents: Vec<str> = ["curl/8.0", "Mozilla/5.0 (compatible; TextBot/1.0)", chrome_agent("Windows NT 10.0; Win64; x64", latest_chrome())]
+    let r = Run { requested: url.clone(), target: url.clone(), raw, timeout_ms, agents, remotes: if raw { [] } else { remotes() }, prefers: prefers_remote() }
+    if (try page_url(url)) is .Err(e) { return Reading { outcome: .Failed, url: url.clone(), method: "failed", notes: ["Invalid URL: ${e.why}"] } }
+    let jar = http.CookieJar.new() ?? return Reading { outcome: .Failed, url: url.clone(), method: "failed", notes: ["Failed to fetch URL", "Cause: no random numbers"] }
+    loop { if r.step(mut jar) is .Some(done) { return done } }
+}
+
+/// One request for the page itself. `.None`: once more, as another agent or at another address.
+pub fn Run.step(mut r: Run, mut jar: http.CookieJar) -> Option<Reading> needs { http.Client, std.sys.Clock } {
+    let p = load_page(r.request(r.target, ACCEPT_PAGE, true), mut jar)
+    if p.status == 0 {
+        if !r.is_last() { r.attempt += 1; return .None }
+        if r.saved is .Some(s) { return .Some(r.refused(s, mut jar)) }
+        return .Some(r.failed(0, p.url, "", "", p.error))
+    }
+    let type_name = p.header("content-type")
+    if !r.is_last() && is_refusal(p.status) {
+        let name = wall_of(p.status, p.headers, "")
+        if r.saved is .None && !name.is_empty() { r.saved = .Some(Refusal { status: p.status, url: p.url.clone(), wall: name, content_type: type_name }) }
+        r.attempt += 1
+        return .None
+    }
+    let good = p.is_good()
+    if p.body.is_empty() && !good {
+        if r.saved is .Some(s) { if r.is_last() { return .Some(r.refused(s, mut jar)) }; r.attempt += 1; return .None }
+        return .Some(r.failed(p.status, p.url, type_name, "", ""))
+    }
+    let kind = body_kind(type_name, p.url, p.body.view_of())
+    let text = if kind == .Blob { "" } else { p.text() }
+    let wall = wall_of(p.status, p.headers, text)
+    let drawn: Option<Rendered> = if good && kind == .Html && !r.raw && wall.is_empty() { .Some(render_page(text, p.url)) } else { .None }
+    if drawn is .Some(d) { wall = d.wall.clone() }
+    if wall.is_empty() && kind == .Html && is_elsewhere(r.requested, p.url) && is_login(p.url) && !is_login(r.requested) { wall = "login wall" }
+    if !wall.is_empty() || !good {
+        let now = Refusal { status: p.status, url: p.url.clone(), wall: wall.clone(), text, content_type: type_name.clone(), truncated: p.truncated }
+        if !r.is_last() && !wall.is_empty() {
+            // A challenge outranks a refusal: others may still pass it.
+            if r.saved is .None || good { r.saved = .Some(now) }
+            r.attempt += 1
+            return .None
+        }
+        if !good { if r.saved is .Some(s) { if wall.is_empty() || s.status < 300 {
+            if r.is_last() { return .Some(r.refused(s, mut jar)) }
+            r.attempt += 1
+            return .None
+        } } }
+        return .Some(if wall.is_empty() { r.failed(p.status, p.url, type_name, "", "") } else { r.refused(now, mut jar) })
+    }
+    r.saved = .None
+    if p.status == 204 { return .Some(Reading { outcome: .Read, content_type: mime_of(type_name), url: p.url.clone(), method: "no-content", status: 204, notes: ["HTTP 204 No Content"] }) }
+    if r.forwards(p, drawn, text, kind) { return .None }
+    .Some(r.content(p, kind, text, drawn, mut jar))
+}
+
+/// Whether the page forwards to another one, which is then the next target.
+pub fn Run.forwards(mut r: Run, p: Page, drawn: Option<Rendered>, text: str, kind: Body) -> bool {
+    let to = parse_refresh(p.header("refresh"), p.url)
+    if to is .None {
+        if drawn is .Some(d) { to = d.facts.refresh.clone() } else if kind == .Html && text.lower().contains("refresh") { to = facts_of(Dom.parse(text), p.url).refresh.clone() }
+    }
+    if to is .Some(t) {
+        // A page of another host after a delay is the next step of a download, not the page that was asked for.
+        let patience: u64 = if host_of(t.url) == host_of(p.url) { 10 } else { 0 }
+        let is_web = t.url.starts_with("http://") || t.url.starts_with("https://")
+        if r.hops < MAX_REFRESHES && t.delay_s <= patience && is_web && t.url.split("#")[0] != p.url.split("#")[0] {
+            r.hops += 1
+            r.notes.push("Followed refresh from ${p.url} to ${t.url}")
+            r.target = t.url.clone()
+            return true
+        }
+    }
+    if r.hops > 0 && is_elsewhere(r.requested, p.url) {
+        let way = "from ${r.requested} to ${p.url}"
+        if r.notes[r.notes.len() - 1] != "Followed refresh $way" { r.notes.push("Redirected $way") }
+    }
+    false
+}
+
+priv fn host_of(url: str) -> str { (std.url.parse(url) ?? return "").host.clone() }
+
+/// Another page, not the same under another scheme, with `www.` or a slash at the end.
+priv fn is_elsewhere(from: str, to: str) -> bool {
+    let (a, b) = (host_of(from).lower(), host_of(to).lower())
+    if a.starts_with("www.") { a = a[4..a.len()].clone() }
+    if b.starts_with("www.") { b = b[4..b.len()].clone() }
+    a != b || bare_path(from) != bare_path(to)
+}
+
+priv fn bare_path(url: str) -> str { let p = path_of(url); while p.ends_with("/") { p = p[0..p.len() - 1].clone() }; p }
+
+priv fn blob_of(p: Page, notes: Vec<str>) -> Reading {
+    let mime = mime_of(p.header("content-type"))
+    Reading { outcome: .Blob, content_type: if mime.is_empty() { "application/octet-stream" } else { mime }, url: p.url.clone(), status: p.status, notes: notes.clone(), truncated: p.truncated, body: p.body.clone(), extension: extension_of(p) }
+}
+
+/// From the file name the server gives, else from the address; `.tar.gz` counts as one.
+priv fn extension_of(p: Page) -> str {
+    let d = p.header("content-disposition")
+    if (try d.lower().find("filename")) is .Ok(at) {
+        let rest = d[at + 8..d.len()].clone()
+        if (try rest.split_once("=")) is .Ok(x) {
+            let name = x.after.trim()
+            if name.starts_with("\"") || name.starts_with("'") { name = name[1..name.len()].clone() }
+            let ext = ending(name.split("\"")[0].split("'")[0].split(";")[0])
+            if !ext.is_empty() { return ext }
+        }
+    }
+    ending(path_of(p.url))
+}
+
+priv fn ending(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].lower()
+    if name.ends_with(".tar.gz") { return ".tar.gz" }
+    let dot = name.rfind(".") ?? return ""
+    if dot == 0 { return "" }
+    for i in dot + 1..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) { return "" } }
+    if dot + 1 == name.len() { "" } else { name[dot..name.len()].clone() }
+}
+
+/// The readable content of a page that was let through.
+pub fn Run.content(r: Run, p: Page, kind: Body, text: str, drawn: Option<Rendered>, mut jar: http.CookieJar) -> Reading needs { http.Client, std.sys.Clock } {
+    if kind == .Blob { return blob_of(p, r.notes) }
+    let out = Reading { outcome: .Read, content: text.clone(), content_type: mime_of(p.header("content-type")), url: p.url.clone(), method: "raw", status: p.status, notes: r.notes.clone(), truncated: p.truncated }
+    if r.raw { return out }
+    if drawn is .Some(d) { return r.best_form(p, d, mut jar) }
+    out.method = "text"
+    out.content = finalize(text)
+    if kind == .Json { if pretty_json(text) is .Some(j) { out.method = "json"; out.content = j } }
+    if kind == .Feed { if feed_markdown(text) is .Some(f) { out.method = "feed"; out.content = finalize(f) } }
+    if kind == .Markdown { out.content = finalize(markdown_body(text)) }
+    out
+}
+
+/// A form of the page that was written for readers, else the rendering.
+pub fn Run.best_form(r: Run, p: Page, d: Rendered, mut jar: http.CookieJar) -> Reading needs { http.Client, std.sys.Clock } {
+    let tries: Vec<(str, str)> = []
+    if !d.facts.markdown.is_empty() { tries.push(("alternate-markdown", d.facts.markdown.clone())) }
+    tries.push(("content-negotiation", p.url.clone()))
+    let asks_first = false
+    if !r.remotes.is_empty() && r.prefers { tries.push(("remote", p.url.clone())); asks_first = true }
+    if d.is_nothing() {
+        for f in first_of(d.facts.feeds, 2) { tries.push(("alternate-feed", f.clone())) }
+        for l in llms_candidates(p.url) { tries.push(("llms.txt", l.clone())) }
+        if !d.facts.document.is_empty() { tries.push(("linked", d.facts.document.clone())) }
+    }
+    for (way, url) in tries {
+        let found = if way == "remote" { r.through(r.remotes[0], url, "", mut jar) } else { r.other_form(way, url, mut jar) }
+        if found is .Some(x) { return x }
+    }
+    let out = r.rendering(p, d)
+    if !d.is_nothing() { return out }
+    r.ask_elsewhere(out, "The page rendered no usable content", if asks_first { 1 } else { 0 }, mut jar)
+}
+
+/// One other form of the page; `.None` when it does not exist or is not usable.
+pub fn Run.other_form(r: Run, way: str, url: str, mut jar: http.CookieJar) -> Option<Reading> needs { http.Client, std.sys.Clock } {
+    let p = load_page(r.request(url, if way == "content-negotiation" { ACCEPT_MARKDOWN } else { ACCEPT_PAGE }, false), mut jar)
+    if !p.is_good() { return .None }
+    let type_name = p.header("content-type")
+    let mime = mime_of(type_name)
+    let notes = r.notes.clone()
+    if way == "linked" {
+        if body_kind(type_name, p.url, p.body.view_of()) != .Blob { return .None }
+        notes.push("${r.target} rendered no readable content; read the document it links instead: ${p.url}")
+        return .Some(blob_of(p, notes))
+    }
+    let text = p.text()
+    let is_page = mime == "text/html" || mime == "application/xhtml+xml"
+    if !wall_of(p.status, p.headers, text).is_empty() || (is_page && way != "alternate-feed") { return .None }
+    let content = ""
+    match way {
+        "alternate-markdown" => if is_usable_markdown(text) { content = markdown_body(text); mime = "text/markdown"; notes.push("Used markdown alternate: $url") },
+        "llms.txt" => if is_usable_markdown(text) { content = markdown_body(text); mime = "text/plain"; notes.push("Used llms.txt fallback: $url") },
+        "alternate-feed" => if longer_than(text, 200) { content = feed_markdown(text) ?? ""; mime = "application/feed"; notes.push("Used feed alternate: $url") },
+        _ => if (mime.contains("markdown") || mime == "text/plain") && !looks_like_html(text) && !is_soft_404(text) { content = markdown_body(text); notes.push("Content negotiation returned $type_name") },
+    }
+    if content.trim().is_empty() { return .None }
+    .Some(Reading { outcome: .Read, content: finalize(content), content_type: mime, url: p.url.clone(), method: way.clone(), status: p.status, notes, truncated: p.truncated })
+}
+
+/// Where a site may keep a text for language models that covers this page.
+priv fn llms_candidates(url: str) -> Vec<str> {
+    let u = std.url.parse(url) ?? return []
+    if u.path == "/" { return ["${u.origin()}/.well-known/llms.txt", "${u.origin()}/llms.txt", "${u.origin()}/llms.md"] }
+    let parts = u.path.split("/").filter({ p => !p.is_empty() })
+    let depth = if u.path.ends_with("/") { parts.len() } else { std.num.max(parts.len(), 2) - 1 }
+    let folder = std.text.join(first_of(parts, depth), "/")
+    ["${u.origin()}/$folder/llms.txt", "${u.origin()}/$folder/llms.md"]
+}
+
+pub fn Run.rendering(r: Run, p: Page, d: Rendered) -> Reading {
+    let notes = r.notes.clone()
+    let method = if !d.summary.is_empty() { "embedded-summary" } else if d.embedded { "embedded" } else { "full" }
+    if d.verdict == .Empty { notes.push("HTML rendering produced no usable content") }
+    if d.verdict == .Shell {
+        notes.push(match method {
+            "embedded" => "Read from data embedded in the page",
+            "embedded-summary" => "Page appears to require JavaScript; read only its Open Graph summary",
+            _ => "Page appears to require JavaScript or is mostly navigation",
+        })
+    }
+    let content = finalize(first_of_two(d.summary, d.content))
+    if method == "full" && !content.is_empty() { content = "${d.facts.front_matter()}$content" }
+    Reading { outcome: .Read, content, content_type: mime_of(p.header("content-type")), url: p.url.clone(), method, status: p.status, notes, truncated: p.truncated }
+}
+
+/// The page through one service; `.None` when it did not get it either. Without a reason the service was asked first.
+pub fn Run.through(r: Run, service: Remote, url: str, reason: str, mut jar: http.CookieJar) -> Option<Reading> needs { http.Client, std.sys.Clock } {
+    let found = service.content(load_page(service.request(url, r.timeout_ms), mut jar))
+    if found.is_empty() { return .None }
+    let notes = r.notes.clone()
+    notes.push(if reason.is_empty() { "Read through ${service.kind} (preferred reader)" } else { "$reason; read through ${service.kind}" })
+    .Some(Reading { outcome: .Read, content: finalize(found), content_type: "text/markdown", url: url.clone(), method: service.kind.clone(), notes })
+}
+
+priv fn Run.ask_elsewhere(r: Run, otherwise: Reading, reason: str, from: u64, mut jar: http.CookieJar) -> Reading needs { http.Client, std.sys.Clock } {
+    for i in from..r.remotes.len() { if r.through(r.remotes[i], otherwise.url, reason, mut jar) is .Some(x) { return x } }
+    let out = otherwise.clone()
+    if from < r.remotes.len() { out.notes.push("No remote reader returned the page") }
+    out
+}
+
+/// No agent got past the protection.
+priv fn Run.refused(r: Run, s: Refusal, mut jar: http.CookieJar) -> Reading needs { http.Client, std.sys.Clock } {
+    let is_challenge = s.status / 100 == 2
+    if r.raw && is_challenge {
+        let notes = r.notes.clone()
+        notes.push("Blocked by bot protection (${s.wall}, HTTP ${s.status})")
+        return Reading { outcome: .Read, content: s.text.clone(), content_type: mime_of(s.content_type), url: s.url.clone(), method: "raw", status: s.status, wall: s.wall.clone(), notes, truncated: s.truncated }
+    }
+    let out = r.failed(s.status, s.url, s.content_type, s.wall, "")
+    // Only a page that answered with a challenge is asked for elsewhere: who is refused stays refused.
+    if is_challenge && !r.raw { r.ask_elsewhere(out, "Direct fetch was stopped by bot protection (${s.wall}, HTTP ${s.status})", 0, mut jar) } else { out }
+}
+
+priv fn Run.failed(r: Run, status: u64, url: str, content_type: str, wall: str, error: str) -> Reading {
+    let notes = r.notes.clone()
+    let is_challenge = !wall.is_empty() && status / 100 == 2
+    if is_challenge { notes.push("Blocked by bot protection ($wall, HTTP $status)") } else {
+        notes.push(if status == 0 { "Failed to fetch URL" } else { "Failed to fetch URL (HTTP $status)" })
+        if !wall.is_empty() { notes.push("Blocked by bot protection ($wall)") }
+    }
+    if !error.is_empty() { notes.push("Cause: $error") }
+    Reading { outcome: .Failed, content_type: mime_of(content_type), url: url.clone(), method: if is_challenge { "blocked" } else { "failed" }, status, wall: wall.clone(), notes }
+}

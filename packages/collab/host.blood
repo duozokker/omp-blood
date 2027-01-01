@@ -1,0 +1,731 @@
+/// The host's side of a shared session: who may join and do what, what guests are sent and when, and the questions they
+/// may answer.
+///
+///     let host = Host.open(relay, "", "ada", .Control)?
+///     fork host.run(Patience {})              // tells the program what guests want through the service `Stage`
+///     host.event(event) …  host.entry(e) …    // what happens in the session, from any task
+///     host.stop("host left")
+namespace omp.collab
+
+/// The version of the frames. A guest with another one is refused.
+pub const PROTO: u64 = 3
+
+/// The `customType` of the message that a guest's prompt becomes; `details.from` is the guest's name.
+pub const PROMPT_TYPE: str = "collab-prompt"
+
+@derive(Eq, Copy)
+pub enum Access { View, Control }
+
+/// Where the hosted session is.
+@derive(Copy)
+pub struct Phase {
+    /// The session of this room is the one that is open. Without it nobody reads or changes anything.
+    pub current: bool = true
+    /// Another session is being opened.
+    pub switching: bool = false
+    /// The program has not finished starting.
+    pub starting: bool = false
+}
+
+/// What a guest wants of the session, and what the host's own screen shows.
+pub enum Wish {
+    /// A message of `PROMPT_TYPE` by `name`: steers a running turn, or waits for it with `follow_up`. When it fails or is
+    /// dropped, `Host.refuse` tells the guest.
+    Prompt { peer: u32, name: str, text: str, images: Vec<std.json.Value>, follow_up: bool },
+    /// Interrupt; then the notice `<name> interrupted`.
+    Abort { name: str },
+    /// Go on as the host's own shortcut would.
+    Resume { peer: u32 },
+    /// Interrupt a run that has queued input, and go on with that input.
+    DeliverQueue { name: str },
+    /// `chat`, `kill` or `revive` for an agent. Advisors are not to be touched.
+    Agent { peer: u32, cmd: str, id: str, text: str },
+    Notice { level: str, text: str },
+    /// The line above the prompt.
+    Status { text: str },
+    /// How many take part, the host included.
+    Crowd { count: u64 },
+    /// The room is gone for good, and not because of `stop`.
+    Ended { reason: str },
+}
+
+/// The program around a shared session. Its calls come from the task that runs the host, without a lock held.
+pub shareable service Stage {
+    fn phase() -> Phase;
+    /// The first line of the session's file.
+    fn header() -> std.json.Value;
+    /// All entries, in the order of the file.
+    fn entries() -> Vec<omp.core.Entry>;
+    /// The fields of a `state` frame; the participants are added here.
+    fn state() -> std.json.Value;
+    /// The agents a guest may see, advisors left out.
+    fn agents() -> Vec<std.json.Value>;
+    /// The session file of an agent that is no advisor.
+    fn transcript(agent: str) -> Option<str>;
+    /// Starts what a guest wants and does not wait for it.
+    fn wish(w: Wish) -> ();
+}
+
+// Questions.
+
+/// How a question to guests ended.
+pub enum Answer {
+    /// A guest's answer; none when the guest cancelled.
+    Given { value: Option<str> },
+    /// Nobody can answer any more. That is not a cancel.
+    Gone,
+}
+
+priv struct Question {
+    id: u64
+    frame: str
+    /// `approval`, `ask` or `dialog`.
+    kind: str
+    /// Who was shown it and may answer.
+    holders: Vec<u32> = []
+    /// An answer that came while another session was being opened.
+    early: Option<(u32, Option<str>)> = .None
+}
+
+const MOST_QUESTIONS: u64 = 64
+
+priv struct Member { peer: u32, name: str, writes: bool }
+
+/// What waits while a snapshot is taken: a frame, and the id when it is an entry.
+priv struct Held { frame: str, topic: str, id: str }
+
+/// Everything the host knows, behind one lock.
+priv struct Desk {
+    members: Vec<Member> = []
+    questions: Vec<Question> = []
+    answers: Map<u64, Answer> = Map.new()
+    /// Never begins again: a late answer to an old question must not meet a new one.
+    asked: u64 = 0
+    messages: u64 = 0
+    last_state: str = ""
+    state_due: Option<u64> = .None
+    agents_due: Option<u64> = .None
+    beat_due: Option<u64> = .None
+    /// A compaction or a retry ended, and no state has said so yet.
+    compaction_ended: bool = false
+    retry_ended: bool = false
+    /// Guests that lost their place and could not be told.
+    untold: Set<u32> = Set.new()
+    untold_due: u64 = 0
+    /// Live frames that wait for a snapshot to be queued.
+    held: Option<Vec<Held>> = .None
+    connected: bool = false
+    opened: bool = false
+    started_ms: i64 = 0
+    ending: bool = false
+}
+
+pub struct Host {
+    pub room: Room
+    pub access: Access
+    /// The host's name among the participants.
+    pub name: str
+    priv web_url: str
+    priv line: Line
+    priv desk: std.sync.Shared<std.sync.Mutex<Desk>>
+}
+
+/// Makes a room at `relay`; nobody can join before `run` has connected.
+pub fn Host.open(relay: str, web_url: str, name: str, access: Access) -> Host needs { std.sys.Random } fails { LinkError } {
+    let room = Room.open(relay)?
+    let _ = room.web_link(web_url)?
+    Host { room, access, name: name.clone(), web_url: web_url.clone(), line: Line.new(), desk: std.sync.Shared.new_mutex<Desk>(Desk {}) }
+}
+
+pub fn Host.release(move h: Host) {
+    let Host { line, desk, .. } = move h
+    Line.release(move line)
+    std.sync.Shared.release_mutex(move desk)
+}
+
+/// The link for `omp join`, and the one for a browser.
+pub fn Host.links(h: Host, access: Access) -> (str, str) {
+    let room = if access == .View { h.room.view_only() } else { h.room.clone() }
+    (room.link(), room.web_link(h.web_url) ?? "")
+}
+
+priv fn Desk.find(d: Desk, peer: u32) -> Option<Member> {
+    for m in d.members { if m.peer == peer { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn Desk.forget(mut d: Desk, peer: u32) -> str {
+    let name = match d.find(peer) { .Some(m) => m.name.clone(), .None => "" }
+    d.members = d.members.filter({ m => m.peer != peer })
+    name
+}
+
+priv fn Desk.has_writer(d: Desk) -> bool { d.members.any({ m => m.writes }) }
+
+// Frames.
+
+priv fn frame_of(kind: str, fields: Vec<(str, std.json.Value)>) -> str {
+    let o = omp.core.Obj.new()
+    o.text("t", kind)
+    for (k, v) in fields { o.put(k, v.clone()) }
+    omp.core.Obj.encode(move o)
+}
+
+priv fn error_frame(message: str) -> str { frame_of("error", [("message", .Str(message.clone()))]) }
+
+/// A message that only `peer` sees, such as `prompt failed: …`.
+pub fn Host.refuse(h: Host, peer: u32, message: str) { let _ = h.line.put(peer, error_frame(message)) }
+
+/// A guest's prompt was taken and then dropped.
+pub fn Host.dropped(h: Host, peer: u32) { h.refuse(peer, "Prompt was not submitted. Please resend it when the host is ready.") }
+
+/// Queues a live frame for everybody, or behind the snapshot that is being taken. Without guests nobody misses it.
+priv fn Desk.live(mut d: Desk, line: Line, frame: str, topic: str, id: str) {
+    if d.ending { return }
+    if d.held is .Some(_) {
+        let all = std.mem.take(mut d.held) ?? []
+        all.push(Held { frame: frame.clone(), topic: topic.clone(), id: id.clone() })
+        d.held = .Some(move all)
+        return
+    }
+    if d.members.is_empty() { return }
+    let _ = if topic.is_empty() { line.put(0, frame) } else { line.put_latest(topic, frame) }
+}
+
+priv fn Desk.soon(mut d: Desk, now: u64) { if d.state_due is .None { d.state_due = .Some(now + 100) } }
+
+// What happens in the session.
+
+priv const STATE_EVENTS: [str; 14] = [
+    "agent_start", "agent_pause", "agent_end", "message_end", "tool_execution_end", "thinking_level_changed", "model_changed", "advisor_cost_changed",
+    "auto_compaction_end", "auto_compaction_start", "manual_compaction_end", "manual_compaction_start", "auto_retry_start", "auto_retry_end",
+]
+
+/// An event of the session, as RPC clients get it. An `agent_end` with `isTerminal: false` is a pause.
+pub fn Host.event(h: Host, event: std.json.Value) needs { std.sys.Clock } {
+    let kind = omp.core.text_or(event, "type", "")
+    let now = now_ms()
+    std.sync.Shared.with_mutex(h.desk) { mut d =>
+        if kind == "message_start" { d.messages += 1 }
+        if is_wire_event(kind) && (!d.members.is_empty() || d.held is .Some(_)) {
+            let frame = "{\"t\":\"event\",\"event\":${bounded_event(event)}}"
+            if kind == "notice" && d.held is .None {
+                if !d.ending { let _ = h.line.mention(frame) }
+            } else { d.live(h.line, frame, if kind == "message_update" { "message_update:${d.messages}" } else { "" }, "") }
+        }
+        if !STATE_EVENTS.any({ k => k == kind }) { return }
+        match kind {
+            "auto_compaction_start" | "manual_compaction_start" => d.compaction_ended = false,
+            "auto_compaction_end" | "manual_compaction_end" => d.compaction_ended = true,
+            "auto_retry_start" => d.retry_ended = false,
+            "auto_retry_end" => d.retry_ended = true,
+            "agent_start" => if d.beat_due is .None { d.beat_due = .Some(now + 2000) },
+            "agent_end" => if omp.core.flag_at(event, "isTerminal") != .Some(false) { d.beat_due = .None },
+            _ => {},
+        }
+        d.soon(now)
+    }
+}
+
+/// An entry was added to the session. `all` has the entries it may point to.
+pub fn Host.entry(h: Host, e: omp.core.Entry, all: Map<str, omp.core.Entry>) needs { std.sys.Clock } {
+    let now = now_ms()
+    let wanted = is_wire_entry(e.kind) && std.sync.Shared.with_mutex(h.desk) { mut d => !d.members.is_empty() || d.held is .Some(_) }
+    let (json, omitted) = if wanted { bounded_entry(linked(e, all)) } else { ("", false) }
+    std.sync.Shared.with_mutex(h.desk) { mut d =>
+        if wanted {
+            if omitted { d.live(h.line, "{\"t\":\"event\",\"event\":${omitted_notice(e.kind).encode()}}", "", "") }
+            d.live(h.line, "{\"t\":\"entry\",\"entry\":$json}", "", e.id)
+        }
+        d.soon(now)
+    }
+}
+
+/// What a subagent does. `channel` is `task:subagent:lifecycle` or `task:subagent:progress`; of the progress of one agent
+/// only the newest counts.
+pub fn Host.subagent(h: Host, channel: str, data: std.json.Value) {
+    let topic = if channel == "task:subagent:progress" {
+        match omp.core.text_at(omp.core.at(data, "progress") ?? .Null, "id") { .Some(id) => "bus-progress:$id", .None => "" }
+    } else { "" }
+    let frame = frame_of("bus", [("channel", .Str(channel.clone())), ("data", data.clone())])
+    std.sync.Shared.with_mutex(h.desk) { mut d => d.live(h.line, frame, topic, "") }
+}
+
+/// The list of agents changed.
+pub fn Host.agents_changed(h: Host) needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(h.desk) { mut d => if d.agents_due is .None { d.agents_due = .Some(now + 100) } }
+}
+
+/// Something guests see in the footer changed: the title, the model, the settings.
+pub fn Host.state_changed(h: Host) needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(h.desk) { mut d => d.soon(now) }
+}
+
+// What the program may ask.
+
+/// Everybody who takes part, the host first.
+pub fn Host.participants(h: Host) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = [participant(h.name, "host", true)]
+    for m in std.sync.Shared.with_mutex(h.desk, { mut d => d.members.clone() }) { out.push(participant(m.name, "guest", m.writes)) }
+    out
+}
+
+priv fn participant(name: str, role: str, writes: bool) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("name", name)
+    o.text("role", role)
+    if !writes { o.flag("readOnly", true) }
+    omp.core.Obj.done(move o)
+}
+
+pub fn Host.is_connected(h: Host) -> bool { std.sync.Shared.with_mutex(h.desk) { mut d => d.connected } }
+
+/// When the room first stood, in milliseconds of the wall clock; 0 before.
+pub fn Host.started_ms(h: Host) -> i64 { std.sync.Shared.with_mutex(h.desk) { mut d => d.started_ms } }
+
+/// The most urgent kind of question that waits: `approval`, `ask` or `dialog`.
+pub fn Host.waits_for(h: Host) -> Option<str> {
+    let kinds = std.sync.Shared.with_mutex(h.desk) { mut d => d.questions.map({ q => q.kind.clone() }) }
+    for k in ["approval", "ask", "dialog"] { if kinds.any({ x => x == k }) { return .Some(k.clone()) } }
+    .None
+}
+
+/// Shows a question to everybody who may write, and to those who still come. `request` has `kind` (`select` or `editor`),
+/// `title` and what belongs to it; `is_ask` marks a question of the model. None when guests cannot be asked.
+/// Afterwards `answer` tells how it ended and `withdraw` ends it from here.
+pub fn Host.ask(h: Host, request: std.json.Value, is_ask: bool) -> Option<u64> needs { Stage } {
+    if !Stage.phase().current { return .None }
+    let kind = if omp.core.text_at(request, "kind") == .Some("select") && omp.core.flag_at(request, "approval") == .Some(true) { "approval" } else if is_ask { "ask" } else { "dialog" }
+    let (id, large): (u64, bool) = std.sync.Shared.with_mutex(h.desk) { mut d =>
+        if d.ending || d.questions.len() >= MOST_QUESTIONS { return (0, false) }
+        let o = omp.core.Obj.new()
+        omp.core.each_field(request, { k, v => o.put(k, v.clone()) })
+        o.uint("reqId", d.asked + 1)
+        let frame = frame_of("ui-request", [("request", omp.core.Obj.done(move o))])
+        d.asked += 1
+        if frame.len() > MOST_PAYLOAD { return (0, true) }
+        let q = Question { id: d.asked, frame, kind }
+        let had_writer = d.has_writer()
+        q.holders = d.pose(h.line, q)
+        let refused = had_writer && q.holders.is_empty()
+        let id = q.id
+        d.questions.push(move q)
+        if refused { d.settle(h.line, id, .Gone) }
+        (id, false)
+    }
+    if large { Stage.wish(.Notice { level: "warning", text: "Prompt too large to share; answer on the host terminal." }) }
+    if id == 0 { .None } else { .Some(id) }
+}
+
+/// Shows a question to the writers that do not hold it yet, and answers who took it.
+priv fn Desk.pose(d: Desk, line: Line, q: Question) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for m in d.members { if m.writes && !q.holders.contains(m.peer) { if line.put(m.peer, q.frame) { out.push(m.peer) } } }
+    out
+}
+
+/// Ends a question and closes it on every guest's screen.
+priv fn Desk.settle(mut d: Desk, line: Line, id: u64, move how: Answer) {
+    let holders: Vec<u32> = []
+    for q in d.questions { if q.id == id { holders = q.holders.clone() } }
+    if !d.questions.any({ q => q.id == id }) { return }
+    d.questions = d.questions.filter({ q => q.id != id })
+    d.answers.insert(id, move how)
+    let frame = frame_of("ui-request-end", [("reqId", std.json.Value.from_u64(id))])
+    let missed = false
+    for m in d.members { if m.writes { if !line.put(m.peer, frame) && holders.contains(m.peer) { missed = true } } }
+    // A dialog nobody closes would stay open. Guests that never had it ignore this.
+    if missed { let _ = line.put(0, frame) }
+}
+
+/// How the question ended, once; none while it is open.
+pub fn Host.answer(h: Host, id: u64) -> Option<Answer> { std.sync.Shared.with_mutex(h.desk) { mut d => d.answers.remove(id) } }
+
+/// The question was answered at the host's own screen.
+pub fn Host.withdraw(h: Host, id: u64) {
+    std.sync.Shared.with_mutex(h.desk) { mut d =>
+        d.settle(h.line, id, .Gone)
+        let _ = d.answers.remove(id)
+    }
+}
+
+/// A guest cannot answer any more. Its questions wait for the next writer, unless writers are there who refused them.
+priv fn Desk.drop_holder(mut d: Desk, line: Line, peer: u32) {
+    let lost: Vec<u64> = []
+    let others = d.has_writer()
+    for i in 0..d.questions.len() {
+        if !d.questions[i].holders.contains(peer) { continue }
+        d.questions[i].holders = d.questions[i].holders.filter({ p => p != peer })
+        if others && d.questions[i].holders.is_empty() && d.questions[i].early is .None { lost.push(d.questions[i].id) }
+    }
+    for id in lost { d.settle(line, id, .Gone) }
+}
+
+/// Ends the room: guests get a goodbye with the reason, everybody who waits for an answer is told that none comes.
+pub fn Host.stop(h: Host, reason: str) {
+    let first = std.sync.Shared.with_mutex(h.desk) { mut d =>
+        let was = d.ending
+        d.close_up()
+        !was
+    }
+    if first { h.line.close(frame_of("bye", [("reason", .Str(reason.clone()))])) }
+}
+
+priv fn Desk.close_up(mut d: Desk) {
+    d.ending = true
+    d.connected = false
+    for q in d.questions { d.answers.insert(q.id, .Gone) }
+    d.questions = []
+    d.members = []
+}
+
+pub fn Host.is_ending(h: Host) -> bool { std.sync.Shared.with_mutex(h.desk) { mut d => d.ending } }
+
+// The task of the host.
+
+/// Keeps the room until it ends.
+pub fn Host.run(h: Host, p: Patience)
+    needs { Stage, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    h.line.run(h.room, .Host, p, { news => h.hear(news) })
+}
+
+priv fn Host.crowd(h: Host) needs { Stage, std.sys.Clock } {
+    let now = now_ms()
+    Stage.wish(.Crowd {
+        count: std.sync.Shared.with_mutex(h.desk) { mut d =>
+            d.soon(now)
+            d.members.len() + 1
+        },
+    })
+}
+
+priv fn Host.hear(h: Host, news: News) needs { Stage, std.sys.Fs, std.sys.Clock } {
+    match news {
+        .Turn => h.turn(now_ms()),
+        .Joined { .. } => {},
+        .Up => {
+            let wall = std.sys.Clock.wall().ns / 1_000_000
+            let again = std.sync.Shared.with_mutex(h.desk) { mut d =>
+                let again = d.opened
+                d.opened = true
+                d.connected = true
+                if !again { d.started_ms = wall }
+                again
+            }
+            if again { Stage.wish(.Status { text: "Collab relay reconnected" }) }
+        },
+        .NewRoom => {
+            // The numbers are given out again, so whoever gets one must not inherit what its old holder might do.
+            std.sync.Shared.with_mutex(h.desk) { mut d =>
+                d.members = []
+                d.untold = Set.new()
+                for i in 0..d.questions.len() { d.questions[i].holders = [] }
+            }
+            h.crowd()
+        },
+        .Left { peer } => {
+            let name = std.sync.Shared.with_mutex(h.desk) { mut d =>
+                let name = d.forget(peer)
+                d.drop_holder(h.line, peer)
+                name
+            }
+            if !Stage.phase().current { return }
+            if !name.is_empty() { Stage.wish(.Notice { level: "info", text: "$name left the collab session" }) }
+            h.crowd()
+        },
+        .Behind { peer } => {
+            let name = std.sync.Shared.with_mutex(h.desk) { mut d =>
+                let name = d.forget(peer)
+                d.drop_holder(h.line, peer)
+                let _ = d.untold.insert(peer)
+                d.untold_due = 0
+                name
+            }
+            if !name.is_empty() { Stage.wish(.Notice { level: "warning", text: "$name fell too far behind and was dropped; they can rejoin" }) }
+            h.crowd()
+        },
+        .Said { peer, frame } => h.said(peer, frame),
+        .Down { reason, again } => {
+            let (opened, ending) = std.sync.Shared.with_mutex(h.desk) { mut d =>
+                d.connected = false
+                let was = d.ending
+                // A room that never stood is not worth waiting for: nobody has its link yet.
+                if !again || !d.opened { d.close_up() }
+                (d.opened, was)
+            }
+            if ending { return }
+            if again && opened { Stage.wish(.Status { text: "Collab relay connection lost ($reason), reconnecting…" }) } else {
+                h.line.close("")
+                Stage.wish(.Ended { reason: reason.clone() })
+            }
+        },
+    }
+}
+
+const RESYNC: str = "the host discarded your backlog; rejoin to resync"
+
+priv fn resync_frame() -> str { frame_of("error", [("message", .Str(RESYNC.clone())), ("resync", .Bool(true))]) }
+
+/// What is due by the clock.
+priv fn Host.turn(h: Host, now: u64) needs { Stage, std.sys.Clock } {
+    let (state, agents, early) = std.sync.Shared.with_mutex(h.desk) { mut d =>
+        if d.ending { return (false, false, false) }
+        if d.beat_due is .Some(t) {
+            if now >= t {
+                d.beat_due = .Some(now + 2000)
+                d.soon(now)
+            }
+        }
+        if !d.untold.is_empty() && now >= d.untold_due {
+            let left: Set<u32> = Set.new()
+            for peer in d.untold.items_view() { if h.line.serves(peer) && d.find(peer) is .None { if !h.line.put(peer, resync_frame()) { let _ = left.insert(peer) } } }
+            d.untold = left
+            d.untold_due = now + 1000
+        }
+        let state = match d.state_due { .Some(t) => now >= t, .None => false }
+        let agents = match d.agents_due { .Some(t) => now >= t, .None => false }
+        if state { d.state_due = .None }
+        if agents { d.agents_due = .None }
+        // A guest that joins gets both with its welcome.
+        let heard = !d.members.is_empty()
+        (state && heard, agents && heard, d.questions.any({ q => q.early is .Some(_) }))
+    }
+    if !state && !agents && !early { return }
+    let phase = Stage.phase()
+    if !phase.current { return }
+    if early { h.settle_early() }
+    if agents {
+        let frame = frame_of("agents", [("agents", omp.core.list(Stage.agents()))])
+        if !h.line.mention(frame) { std.sync.Shared.with_mutex(h.desk) { mut d => d.agents_due = .Some(now + 100) } }
+    }
+    if state { h.send_state(now) }
+}
+
+priv fn Host.state_json(h: Host) -> std.json.Value needs { Stage } {
+    let o = omp.core.Obj.new()
+    omp.core.each_field(Stage.state(), { k, v => o.put(k, v.clone()) })
+    o.list("participants", h.participants())
+    omp.core.Obj.done(move o)
+}
+
+/// Sends the state when it differs from the last one, or when a compaction or retry ended that guests may still show.
+priv fn Host.send_state(h: Host, now: u64) needs { Stage } {
+    let state = h.state_json()
+    let json = state.encode()
+    std.sync.Shared.with_mutex(h.desk) { mut d =>
+        let compacted = d.compaction_ended && omp.core.flag_at(state, "isCompacting") != .Some(true)
+        let retried = d.retry_ended && omp.core.flag_at(state, "isRetrying") != .Some(true)
+        if json != d.last_state || compacted || retried {
+            if !h.line.mention("{\"t\":\"state\",\"state\":$json}") {
+                d.soon(now)
+                return
+            }
+            d.last_state = json.clone()
+            if compacted { d.compaction_ended = false }
+            if retried { d.retry_ended = false }
+        }
+        // The end can come before the session says so itself.
+        if d.compaction_ended || d.retry_ended { d.soon(now) }
+    }
+}
+
+/// Answers that came while the session was away count now, if their guests may still write.
+priv fn Host.settle_early(h: Host) {
+    std.sync.Shared.with_mutex(h.desk) { mut d =>
+        let ready: Vec<(u64, u32, Option<str>)> = []
+        for q in d.questions { if q.early is .Some((peer, value)) { ready.push((q.id, peer, value.clone())) } }
+        for (id, peer, value) in ready {
+            let writes = match d.find(peer) { .Some(m) => m.writes, .None => false }
+            if writes {
+                d.settle(h.line, id, .Given { value: value.clone() })
+                continue
+            }
+            let lost = false
+            for i in 0..d.questions.len() {
+                if d.questions[i].id != id { continue }
+                d.questions[i].early = .None
+                let more = d.pose(h.line, d.questions[i])
+                d.questions[i].holders.append_cloned(more)
+                lost = d.has_writer() && d.questions[i].holders.is_empty()
+            }
+            if lost { d.settle(h.line, id, .Gone) }
+        }
+    }
+}
+
+// What guests send.
+
+/// One frame of a guest.
+priv fn Host.said(h: Host, peer: u32, frame: std.json.Value) needs { Stage, std.sys.Fs, std.sys.Clock } {
+    let kind = omp.core.text_or(frame, "t", "")
+    let (member, ending) = std.sync.Shared.with_mutex(h.desk) { mut d => (d.find(peer), d.ending) }
+    if ending { return }
+    // Somebody the relay knows and the host does not: it lost its place, or its welcome found none.
+    if kind != "hello" && member is .None {
+        let _ = h.line.put(peer, resync_frame())
+        return
+    }
+    let phase = Stage.phase()
+    if kind == "ui-response" {
+        h.answered(peer, omp.core.uint_at(frame, "reqId") ?? 0, omp.core.text_at(frame, "value"), phase)
+        return
+    }
+    if !phase.current { return }
+    if kind == "hello" {
+        h.hello(peer, frame, phase)
+        return
+    }
+    let .Some(who) = member else { return }
+    if kind == "fetch-transcript" {
+        h.send_transcript(peer, frame)
+        return
+    }
+    let action = match kind {
+        "prompt" => "prompting",
+        "abort" | "deliver-queue" => "interrupting",
+        "resume" => "resuming",
+        "agent-cmd" => "agent control",
+        _ => return,
+    }
+    if phase.switching || phase.starting {
+        h.refuse(peer, "$action is unavailable until ${if phase.switching { "the session transition completes" } else { "the host finishes starting up" }}")
+        return
+    }
+    if !who.writes {
+        h.refuse(peer, "$action is disabled on a read-only link")
+        return
+    }
+    match kind {
+        "prompt" => {
+            let now = now_ms()
+            std.sync.Shared.with_mutex(h.desk) { mut d => d.soon(now) }
+            Stage.wish(.Prompt {
+                peer, name: who.name.clone(), text: omp.core.text_or(frame, "text", ""), images: omp.core.items_at(frame, "images")
+                follow_up: omp.core.flag_at(frame, "followUp") == .Some(true),
+            })
+        },
+        "abort" => Stage.wish(.Abort { name: who.name.clone() }),
+        "deliver-queue" => Stage.wish(.DeliverQueue { name: who.name.clone() }),
+        "resume" => Stage.wish(.Resume { peer }),
+        _ => {
+            let (cmd, id, text) = (omp.core.text_or(frame, "cmd", ""), omp.core.text_or(frame, "agentId", ""), omp.core.text_or(frame, "text", "").trim())
+            if cmd == "chat" && text.is_empty() { h.refuse(peer, "agent $id: empty chat message") } else if ["chat", "kill", "revive"].any({ c => c == cmd }) { Stage.wish(.Agent { peer, cmd, id, text }) }
+        },
+    }
+}
+
+/// Whether the guest showed the token of the full link. Takes as long for a wrong one as for the right one.
+priv fn Host.trusts(h: Host, token: str) -> bool {
+    let shown = std.enc.base64_decode_vec_with(std.bytes.of_str(token).view_of(), .UrlNoPad, .Lenient) catch { _ => return false }
+    if h.room.token.is_empty() || shown.len() != h.room.token.len() { return false }
+    let diff: u8 = 0
+    for i in 0..shown.len() { diff = diff | (shown[i] ^ h.room.token[i]) }
+    diff == 0
+}
+
+/// The name a guest goes by: at most 64 UTF-16 units, as upstream cuts it.
+priv fn guest_name(asked: str, peer: u32) -> str {
+    let out = first_units(asked.trim(), 64).0
+    if out.is_empty() { "guest-$peer" } else { out }
+}
+
+/// Somebody joins, or begins again: a welcome, the whole session, and the open questions, as one piece.
+priv fn Host.hello(h: Host, peer: u32, frame: std.json.Value, phase: Phase) needs { Stage, std.sys.Clock } {
+    if phase.switching {
+        h.refuse(peer, "Session transition in progress; join again when it completes")
+        return
+    }
+    let proto = omp.core.uint_at(frame, "proto") ?? 0
+    if proto != PROTO {
+        h.refuse(peer, "protocol mismatch: host speaks v$PROTO, guest sent v$proto")
+        return
+    }
+    let writes = h.trusts(omp.core.text_or(frame, "writeToken", ""))
+    let name = guest_name(omp.core.text_or(frame, "name", ""), peer)
+    // What happens while the session is read waits, so that nothing is lost between the snapshot and the first live frame.
+    let (before, first) = std.sync.Shared.with_mutex(h.desk) { mut d =>
+        d.held = .Some([])
+        let before = d.find(peer)
+        let first = d.members.is_empty()
+        let _ = d.forget(peer)
+        d.members.push(Member { peer, name: name.clone(), writes })
+        (before, first)
+    }
+    let entries = Stage.entries()
+    let rows = snapshot(entries, IMAGES_UP_TO)
+    let state = h.state_json()
+    let fields: Vec<(str, std.json.Value)> = [
+        ("proto", std.json.Value.from_u64(PROTO)), ("header", Stage.header()), ("state", state.clone()), ("agents", omp.core.list(Stage.agents())),
+        ("entryCount", std.json.Value.from_u64(rows.len())),
+    ]
+    if !writes { fields.push(("readOnly", .Bool(true))) }
+    let batch: Vec<str> = [frame_of("welcome", fields)]
+    batch.append_cloned(chunks(rows))
+    let known = by_id(entries)
+    let welcomed = std.sync.Shared.with_mutex(h.desk) { mut d =>
+        let held = d.held ?? []
+        d.held = .None
+        if d.ending { return false }
+        if writes { for q in d.questions { if q.early is .None { batch.push(q.frame.clone()) } } }
+        // Up to the last entry that the snapshot has already, the others get what waited before the newcomer's welcome,
+        // which ignores everything until then.
+        let cut: u64 = 0
+        for i in 0..held.len() { if known.lookup(held[i].id) is .Some(_) { cut = i + 1 } }
+        for i in 0..cut { d.live(h.line, held[i].frame, held[i].topic, "") }
+        let taken = h.line.put_batch(peer, batch)
+        if !taken {
+            let _ = d.forget(peer)
+            if before is .Some(m) { d.members.push(m.clone()) }
+        }
+        for i in cut..held.len() { d.live(h.line, held[i].frame, held[i].topic, "") }
+        if !taken { return false }
+        // Nobody else has an older state that would need an update.
+        if first { d.last_state = state.encode() }
+        if writes { for i in 0..d.questions.len() { if d.questions[i].early is .None && !d.questions[i].holders.contains(peer) { d.questions[i].holders.push(peer) } } } else { d.drop_holder(h.line, peer) }
+        true
+    }
+    if !welcomed { return }
+    Stage.wish(.Notice { level: "info", text: "$name joined the collab session${if writes { "" } else { " (read-only)" }}" })
+    h.crowd()
+}
+
+/// A guest answers a question.
+priv fn Host.answered(h: Host, peer: u32, id: u64, value: Option<str>, phase: Phase) {
+    if !phase.current && !phase.switching { return }
+    let refused = std.sync.Shared.with_mutex(h.desk) { mut d =>
+        let writes = match d.find(peer) { .Some(m) => m.writes, .None => false }
+        if !writes { return true }
+        for i in 0..d.questions.len() {
+            if d.questions[i].id != id { continue }
+            if !d.questions[i].holders.contains(peer) { return false }
+            if d.questions[i].early is .Some(_) {
+                // Its dialog is gone, so it has to be shown again if the first answer does not count.
+                d.questions[i].holders = d.questions[i].holders.filter({ p => p != peer })
+                return false
+            }
+            if !phase.current { d.questions[i].early = .Some((peer, value.clone())) } else { d.settle(h.line, id, .Given { value: value.clone() }) }
+            return false
+        }
+        // Settled long ago: a guest that came back after the end would wait for ever.
+        if phase.current { let _ = h.line.put(peer, frame_of("ui-request-end", [("reqId", std.json.Value.from_u64(id))])) }
+        false
+    }
+    if refused { h.refuse(peer, "responding to ask is disabled on a read-only link") }
+}
+
+priv fn Host.send_transcript(h: Host, peer: u32, frame: std.json.Value) needs { Stage, std.sys.Fs } {
+    let from = omp.core.uint_at(frame, "fromByte") ?? 0
+    let piece = match Stage.transcript(omp.core.text_or(frame, "agentId", "")) {
+        .Some(path) => read_piece(path, from, omp.core.flag_at(frame, "atRecordStart") == .Some(true), omp.core.at(frame, "file") ?? .Null, MOST_TRANSCRIPT),
+        .None => Piece { next: from, error: "no transcript available" },
+    }
+    let fields: Vec<(str, std.json.Value)> = [
+        ("reqId", omp.core.at(frame, "reqId") ?? .Null), ("text", .Str(piece.text.clone())), ("newSize", std.json.Value.from_u64(piece.next)),
+    ]
+    if !piece.error.is_empty() { fields.push(("error", .Str(piece.error.clone()))) }
+    if piece.file.is_object() { fields.push(("file", piece.file.clone())) }
+    let _ = h.line.put(peer, frame_of("transcript", fields))
+}
