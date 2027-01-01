@@ -313,7 +313,7 @@ Copy verbatim. Sizes in bytes.
 ### read: files behind internal URLs
 
 - [x] FILE-145 (P1) A whole-file `:raw` read of an internal-URL file above 50 KiB is refused with `Unbounded raw read blocked for <url> (<size>). Reading the whole file verbatim can exhaust memory. Use <url>:raw:1-3000 …`. packages/coding-agent/src/tools/read.ts:977, packages/coding-agent/src/tools/read.ts:3189
-- [ ] FILE-146 (P2) Large read-only files behind a URL add `[Backing file: <path>]`; skill files start with `[Skill file: <path>]`. packages/coding-agent/src/tools/read.ts:4009, packages/coding-agent/src/tools/read.ts:2870
+- [x] FILE-146 (P2) Large read-only files behind a URL add `[Backing file: <path>]`; skill files start with `[Skill file: <path>]`. packages/coding-agent/src/tools/read.ts:4009, packages/coding-agent/src/tools/read.ts:2870
 - [x] FILE-147 (P2) `Cannot combine query extraction with line selectors` when a URL has both a query and lines; `The ':img' selector requires a file-backed path.` for a URL without a file. packages/coding-agent/src/tools/read.ts:4165, packages/coding-agent/src/tools/read.ts:4120
 
 ### conflicts: detection
