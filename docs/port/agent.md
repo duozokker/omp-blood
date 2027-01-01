@@ -105,7 +105,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-056 (P1) Queued messages can be popped back last-in-first-out per queue (edit/dequeue key) and cleared per queue or all; clearing all also drops pending tool-choice directives. packages/agent/src/agent.ts:1972
 - [ ] AGENT-057 (P1) A queued batch dequeued but not yet in the transcript is restored to the front of its queue when the run aborts, and stays listed as pending until the request opens. packages/agent/src/agent.ts:1400
 - [x] AGENT-058 (P1) Tool arguments are validated against the tool schema (coercions from the validator); validation errors become the tool's error result. packages/agent/src/tool-arguments.ts:24
-- [ ] AGENT-059 (P2) In `one-at-a-time` mode adjacent records that belong together (grouping predicate) are delivered as one unit. packages/agent/src/agent.ts:1906
+- [x] AGENT-059 (P2) In `one-at-a-time` mode adjacent records that belong together (grouping predicate) are delivered as one unit. packages/agent/src/agent.ts:1906
 - [ ] AGENT-060 (P2) Esc can withdraw undelivered queued input (live-steered first, then per-batch, oldest first) so the aborted run neither records nor requeues it. packages/agent/src/agent.ts:1469
 - [ ] AGENT-061 (P2) Promoting queued follow-ups to steering / prioritising steering keeps relative order within both groups. packages/agent/src/agent.ts:1785
 - [ ] AGENT-062 (P2) `abort(reason, {detachTools:true})` first raises the cooperative signal so backgroundable tools detach into jobs, then aborts the run. packages/agent/src/agent.ts:2031
@@ -279,7 +279,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-203 (P1) Esc takes queued user messages back to the editor (restoring text, rich text, images); queued non-user work (advisor cards, custom messages) is recorded in the transcript without starting a turn. packages/coding-agent/src/session/agent-session.ts:14618
 - [x] AGENT-204 (P1) Submitting with an empty editor while streaming and input queued interrupts and sends the queue now. packages/coding-agent/src/session/agent-session.ts:14689
 - [ ] AGENT-205 (P2) Extension commands cannot be queued with steer/follow-up (error). packages/coding-agent/src/session/agent-session.ts:14099
-- [ ] AGENT-206 (P2) Messages queued while idle are drained automatically into a new turn. packages/coding-agent/src/session/agent-session.ts:13900
+- [x] AGENT-206 (P2) Messages queued while idle are drained automatically into a new turn. packages/coding-agent/src/session/agent-session.ts:13900
 - [ ] AGENT-207 (P2) Aside-mode messages (`steeringTarget: aside`) fold in non-interrupting and do not re-enable advisor auto-resume. packages/coding-agent/src/session/agent-session.ts:13660
 - [x] AGENT-208 (P2) ACP `_session/steering` admits a message only into a live client-owned run and otherwise returns it to the caller. packages/coding-agent/src/session/agent-session.ts:13437
 - [ ] AGENT-209 (P2) Prompts may carry follow-ups that queue right behind them once the run is live. packages/coding-agent/src/session/prompt-follow-ups.ts:23
