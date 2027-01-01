@@ -1,0 +1,329 @@
+/// The line over real sockets, with a relay of our own on this machine that keeps to the contract of upstream's
+/// `collab-web/scripts/local-relay.ts`.
+namespace omp.collab
+
+priv enum Outgoing { Text { text: str }, Binary { data: Vec<u8> }, Bye { code: u16, reason: str } }
+
+priv struct Seat { id: u64, room: str, peer: u32, out: Vec<Outgoing> = [] }
+
+/// All connections of the relay. Peer 0 is a room's host.
+pub struct Hall {
+    priv seats: Vec<Seat> = []
+    priv ids: u64 = 0
+    priv next: Map<str, u32> = Map.new()
+    priv closed: bool = false
+    /// Connections to cut without a word.
+    priv cut: Vec<u64> = []
+    /// Hosts to refuse although the room is free: the relay still holds their old connection.
+    priv refuse_hosts: u64 = 0
+}
+
+priv fn Hall.tell(mut h: Hall, room: str, peer: u32, what: Outgoing) { for i in 0..h.seats.len() { if h.seats[i].room == room && h.seats[i].peer == peer { h.seats[i].out.push(what.clone()) } } }
+
+priv fn Hall.has(h: Hall, room: str, peer: u32) -> bool { h.seats.any({ s => s.room == room && s.peer == peer }) }
+
+/// Takes a connection in, or says why not.
+priv fn Hall.enter(mut h: Hall, room: str, is_host: bool) -> Seat {
+    h.ids += 1
+    if is_host {
+        if h.refuse_hosts > 0 || h.has(room, 0) {
+            if h.refuse_hosts > 0 { h.refuse_hosts -= 1 }
+            return Seat { id: h.ids, room: "", peer: 0, out: [.Bye { code: 4009, reason: "a host is already connected for this room" }] }
+        }
+        h.next.insert(room.clone(), 1)
+        h.seats.push(Seat { id: h.ids, room: room.clone(), peer: 0 })
+    } else {
+        if !h.has(room, 0) { return Seat { id: h.ids, room: "", peer: 0, out: [.Bye { code: 4004, reason: "no such room" }] } }
+        let peer = h.next.lookup(room) ?? 1
+        h.next.insert(room.clone(), peer + 1)
+        h.seats.push(Seat { id: h.ids, room: room.clone(), peer })
+        h.tell(room, 0, .Text { text: "{\"t\":\"peer-joined\",\"peer\":$peer}" })
+    }
+    h.seats[h.seats.len() - 1].clone()
+}
+
+priv fn Hall.leave(mut h: Hall, s: Seat) {
+    if !h.seats.any({ x => x.id == s.id }) { return }
+    h.seats = h.seats.filter({ x => x.id != s.id })
+    if s.peer != 0 {
+        h.tell(s.room, 0, .Text { text: "{\"t\":\"peer-left\",\"peer\":${s.peer}}" })
+        return
+    }
+    for i in 0..h.seats.len() {
+        if h.seats[i].room != s.room { continue }
+        h.seats[i].out.push(.Text { text: "{\"t\":\"room-closed\"}" })
+        h.seats[i].out.push(.Bye { code: 4001, reason: "room closed" })
+    }
+}
+
+priv fn Hall.pass(mut h: Hall, s: Seat, data: Vec<u8>) {
+    let to = peer_of(data) ?? return
+    if s.peer == 0 {
+        for i in 0..h.seats.len() { if h.seats[i].room == s.room && h.seats[i].peer != 0 && (to == 0 || h.seats[i].peer == to) { h.seats[i].out.push(.Binary { data: data.clone() }) } }
+        return
+    }
+    let mine = data.clone()
+    mine[3] = (s.peer & 255).to_u8()
+    h.tell(s.room, 0, .Binary { data: mine })
+}
+
+priv fn framed(opcode: u8, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut out, true, opcode, data, .None)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// One connection of the relay, from its request to its end.
+priv fn seat_someone(hall: std.sync.Shared<std.sync.Mutex<Hall>>, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let sock = http.Socket.from_fd(move fd)?
+    let soon = http.read_deadline(std.sys.Clock.now(), 5_000)
+    defer sock.close_before(soon)
+    let (path, key) = ("", "")
+    loop {
+        let .Some(line) = sock.read_line_str(4_096, soon)? else { return }
+        if line.is_empty() { break }
+        if line.starts_with("GET ") { path = line.split(" ")[1].clone() }
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
+    }
+    sock.write_all("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n", soon)?
+    let room = path.split("?")[0].replace("/r/", "")
+    let seat = std.sync.Shared.with_mutex(hall) { mut h => h.enter(room, path.ends_with("role=host")) }
+    defer std.sync.Shared.with_mutex(hall) { mut h => h.leave(seat) }
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let (out, over): (Vec<Outgoing>, bool) = std.sync.Shared.with_mutex(hall) { mut h =>
+            if h.closed || h.cut.contains(seat.id) { return ([], true) }
+            if seat.room.is_empty() { return (seat.out.clone(), false) }
+            let out: Vec<Outgoing> = []
+            for i in 0..h.seats.len() { if h.seats[i].id == seat.id { out = std.mem.take(mut h.seats[i].out) } }
+            (out, false)
+        }
+        if over { return }
+        let until = http.read_deadline(std.sys.Clock.now(), 5_000)
+        for o in out {
+            match o {
+                .Text { text } => sock.write_all(framed(1, std.bytes.of_str(text).view_of()).view_of(), until)?,
+                .Binary { data } => sock.write_all(framed(2, data.view_of()).view_of(), until)?,
+                .Bye { code, reason } => {
+                    let body = std.bytes.Bytes.new()
+                    body.push_u16_be(code)
+                    body.push_str(reason)
+                    sock.write_all(framed(8, body.view_of()).view_of(), until)?
+                    return
+                },
+            }
+        }
+        let chunk = std.bytes.Bytes.new()
+        let got = sock.read(mut chunk, 65_536, http.read_deadline(std.sys.Clock.now(), 3)) catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { return }, _ => return }
+        if got == 0 { return }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let .Frame { frame, consumed } = http.ws_decode_frame(rx.view_of(), 67_108_864) else { break }
+            let (opcode, data) = (frame.opcode, frame.payload.clone())
+            rx.consume(consumed)
+            if opcode == 8 { return }
+            if opcode == 9 { sock.write_all(framed(10, data.view_of()).view_of(), until)? }
+            if opcode == 2 { std.sync.Shared.with_mutex(hall) { mut h => h.pass(seat, data) } }
+        }
+    }
+}
+
+/// Serves until the hall is closed.
+priv fn work(hall: std.sync.Shared<std.sync.Mutex<Hall>>, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    while !std.sync.Shared.with_mutex(hall, { mut h => h.closed }) {
+        match move (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => { seat_someone(hall, move fd) ?? () },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(3)),
+        }
+    }
+}
+
+/// Runs `job` beside a relay; it gets the relay's address and the relay itself.
+@inline
+pub fn with_relay(job: |str, std.sync.Shared<std.sync.Mutex<Hall>>| -> () from { job }) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError } {
+    let hall = std.sync.Shared.new_mutex<Hall>(Hall {})
+    defer hall.release_mutex()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let port = std.sys.Net.local_port(listener) ?? 0
+    scope {
+        let relay = fork { std.tasks.parallel_for(6) { _ => work(hall, listener) } }
+        job("ws://127.0.0.1:$port", hall)
+        std.sync.Shared.with_mutex(hall) { mut h => h.closed = true }
+        std.tasks.Task.join_ok(move relay)
+    }
+}
+
+/// A room there, or the test ends.
+priv fn room_at(url: str) -> Room needs { std.sys.Random } {
+    let made = try Room.open(url)
+    assert made is .Ok(_)
+    loop { if made is .Ok(r) { return r.clone() } }
+}
+
+pub layer Loopback = { std.sys.Host, tls.Unaudited, http.LiteralLookup, std.tasks.PoolTasks }
+
+priv fn write_down(d: std.sync.Shared<std.sync.Mutex<str>>, n: News) {
+    if n is .Turn { return }
+    let word = match n {
+        .Turn => "",
+        .Up => "up", .NewRoom => "new", .Joined { peer } => "+$peer", .Left { peer } => "-$peer", .Behind { peer } => "behind $peer"
+        .Said { peer, frame } => "$peer:${frame.encode()}", .Down { reason, again } => "${if again { "retry" } else { "end" }}($reason)"
+    }
+    std.sync.Shared.with_mutex(d) { mut s => s = "$s$word " }
+}
+
+/// Waits until the diary holds `what`; false after ten seconds.
+priv fn until(d: std.sync.Shared<std.sync.Mutex<str>>, what: str) -> bool needs { std.sys.Clock } {
+    for _ in 0..2000u64 {
+        if std.sync.Shared.with_mutex(d, { mut s => s.contains(what) }) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn read_all(d: std.sync.Shared<std.sync.Mutex<str>>) -> str { std.sync.Shared.with_mutex(d) { mut s => s.clone() } }
+
+test "host and guest talk, sealed, and learn who comes and goes" {
+    provide { Loopback } {
+        with_relay({ url, _ =>
+            let room = room_at(url)
+            let (host, guest) = (Line.new(), Line.new())
+            defer Line.release(move host)
+            defer Line.release(move guest)
+            let heard: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+            let seen: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+            defer heard.release_mutex()
+            defer seen.release_mutex()
+            scope {
+                let a = fork { host.run(room, .Host, Patience {}, { n => write_down(heard, n) }) }
+                assert until(heard, "up")
+                let b = fork { guest.run(room, .Guest, Patience {}, { n => write_down(seen, n) }) }
+                assert until(heard, "+1")
+                assert guest.put(0, r#"{"t":"hello"}"#) && until(heard, r#"1:{"t":"hello"}"#)
+                assert host.put_batch(1, [r#"{"n":1}"#, r#"{"n":2}"#]) && host.put(0, r#"{"n":3}"#) && until(seen, r#"1:{"n":1} 1:{"n":2} 0:{"n":3}"#)
+                guest.close("")
+                std.tasks.Task.join_ok(move b)
+                assert until(heard, "-1") && !host.serves(1) && !host.put(1, "{}")
+                host.close(r#"{"t":"bye"}"#)
+                std.tasks.Task.join_ok(move a)
+            }
+            assert read_all(seen).ends_with("end(closed) ") && read_all(heard).ends_with("-1 end(closed) ")
+        })?
+    }
+}
+
+test "a guest hears the last word, waits for the room, and gives up without one" {
+    provide { Loopback } {
+        with_relay({ url, hall =>
+            let room = room_at(url)
+            let (host, guest, late) = (Line.new(), Line.new(), Line.new())
+            defer Line.release(move host)
+            defer Line.release(move guest)
+            defer Line.release(move late)
+            let heard: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+            let seen: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+            defer heard.release_mutex()
+            defer seen.release_mutex()
+            late.run(room, .Guest, Patience {}, { n => write_down(seen, n) })
+            assert read_all(seen) == "up end(no such room) "
+            scope {
+                let a = fork { host.run(room, .Host, Patience {}, { n => write_down(heard, n) }) }
+                assert until(heard, "up")
+                let b = fork { guest.run(room, .Guest, Patience {}, { n => write_down(seen, n) }) }
+                assert until(heard, "+1")
+                // The host's connection breaks; the relay refuses it once, as if it still held the old one.
+                std.sync.Shared.with_mutex(hall) { mut h =>
+                    h.refuse_hosts = 1
+                    for s in h.seats { if s.peer == 0 { h.cut.push(s.id) } }
+                }
+                assert host.put(0, r#"{"kept":1}"#)
+                assert until(heard, "retry(the relay still holds this host's previous connection)") && until(heard, "new up")
+                // "up" is no proof for a guest: the relay refuses only after it took the connection.
+                assert until(seen, "retry(room closed)") && until(heard, "new up +1")
+                host.close(r#"{"t":"bye"}"#)
+                assert until(seen, r#"0:{"t":"bye"}"#)
+                guest.close("")
+                std.tasks.Task.join_ok(move a)
+                std.tasks.Task.join_ok(move b)
+            }
+        })?
+    }
+}
+
+test "a guest with the wrong key stops, a host lets rubbish pass" {
+    provide { Loopback } {
+        with_relay({ url, _ =>
+            let room = room_at(url)
+            let wrong = Room { key: room_at(url).key, ..room.clone() }
+            let (host, guest) = (Line.new(), Line.new())
+            defer Line.release(move host)
+            defer Line.release(move guest)
+            let heard: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+            let seen: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+            defer heard.release_mutex()
+            defer seen.release_mutex()
+            scope {
+                let a = fork { host.run(room, .Host, Patience {}, { n => write_down(heard, n) }) }
+                assert until(heard, "up")
+                let b = fork { guest.run(wrong, .Guest, Patience {}, { n => write_down(seen, n) }) }
+                assert until(heard, "+1") && guest.put(0, r#"{"t":"hello"}"#) && host.put(0, r#"{"n":1}"#)
+                std.tasks.Task.join_ok(move b)
+                assert until(heard, "-1")
+                host.close("")
+                std.tasks.Task.join_ok(move a)
+            }
+            assert read_all(seen).ends_with("end(bad key or corrupted frame) ") && !read_all(heard).contains("hello")
+        })?
+    }
+}
+
+test "pauses grow, and a host gets its room back for a while" {
+    let host = Comeback.new(.Host)
+    assert host.after(4009, "", 0) == ("a host is already connected for this room", .None)
+    assert host.after(1006, "", 1000) == ("connection lost (code 1006)", .Some(1000)) && host.after(1006, "gone", 2000) == ("gone", .Some(2000))
+    for want in [1000u64, 2000, 4000, 5000, 5000] { assert host.after(4009, "", 3000).1 == .Some(want) }
+    assert host.after(4009, "", 152_001).1 is .None
+    let guest = Comeback.new(.Guest)
+    assert guest.after(4004, "", 0).1 is .None && guest.after(4029, "", 0) == ("room is full", .None)
+    assert guest.after(4001, "", 0).1 == .Some(1000) && guest.after(4004, "", 0).1 == .Some(2000)
+    for _ in 0..9u64 { let _ = guest.after(4004, "", 0) }
+    assert guest.after(4004, "", 0).1 == .Some(30_000)
+}
+
+test "a slow guest loses its place, and the others keep theirs" {
+    let o = Outbox {}
+    let big = std.text.repeat("x", 6_000_000)
+    assert o.put(0, "head")
+    for i in 0..32u64 { assert o.put(1, "$i") }
+    assert !o.put(1, "one too many") && o.take_shed() == [1u32] && o.take_shed().is_empty()
+    assert o.put(1, "again") && o.put(2, big) && o.put(2, big) && !o.put(2, big)
+    // A frame for everybody takes the heaviest guest's place, a notice does not.
+    assert !o.mention(big) && o.put(0, big) && o.take_shed() == [2u32]
+    assert o.put(0, big) && !o.put(0, big) && o.is_overloaded()
+}
+
+test "newer frames take the place of older ones, and a batch stays together" {
+    let o = Outbox {}
+    assert o.put_latest("m", "1") && o.put_latest("m", "2") && o.put_latest("m", "3") && o.put(0, "end")
+    let order = ""
+    while o.first() is .Some((id, _, text)) {
+        order.push("$text ")
+        o.sent(id)
+    }
+    // The first one may be on its way already.
+    assert order == "1 3 end " && o.is_empty()
+    assert o.put(0, "a") && o.put_batch(1, ["old"]) && o.put_batch(1, ["w", "s1", "s2"]) && o.put(1, "b") && o.put(2, "c")
+    o.retire(2)
+    assert !o.put(2, "late") && !o.serves(2)
+    order = ""
+    while o.first() is .Some((id, peer, text)) {
+        order.push("$peer$text ")
+        o.sent(id)
+    }
+    assert order == "0a 1w 1s1 1s2 1b "
+    assert o.put(1, "x") && o.put(0, "y")
+    o.new_room()
+    assert o.serves(2) && o.first() is .Some((_, 0, "y"))
+}

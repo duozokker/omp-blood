@@ -1,0 +1,431 @@
+/// `omp stream`: takes the screens of the sessions in one folder and passes them on to the stream server.
+///
+/// One task owns the sessions' sockets, another one the connection to the server. Between them is a desk with the state of
+/// every screen, so that a server that was away gets everything again.
+namespace omp.stream
+
+/// The version of the frames between `omp stream` and its server.
+pub const SERVER_PROTO: u64 = 1
+pub const DEFAULT_SERVER: str = "https://live.omp.sh"
+priv const MOST_CHAT: u64 = 500
+/// The longest line a session may send.
+priv const MOST_LINE: u64 = 4_194_304
+
+/// The account at stencil.so that the stream belongs to.
+pub shareable service Account {
+    /// Asked before every connection; empty without an account.
+    fn token() -> str fails { AccountError };
+}
+
+pub struct AccountError { pub message: str }
+
+/// What the console of the stream shows.
+pub enum Event {
+    /// `state` is `connecting`, `live`, `reconnecting` or `stopped`.
+    Link { state: str, detail: str, channel: str = "", user: str = "" },
+    Pane { attached: bool, id: u64, title: str, cols: u64, rows: u64 },
+    Viewers { count: u64 },
+    Chat { name: str, text: str, at_ms: i64, is_host: bool },
+    Title { title: str },
+    Error { message: str },
+    Notice { message: str },
+}
+
+priv struct Pane { id: u64, title: str, screen: Screen, paused: bool = false }
+
+priv struct Desk {
+    title: str
+    panes: Vec<Pane> = []
+    ids: u64 = 0
+    viewers: Option<u64> = .None
+    channel: str = ""
+    url: str = ""
+    /// For the server. Nothing waits here while there is no connection: the next one begins with everything.
+    out: Vec<str> = []
+    up: bool = false
+    /// Lines for all sessions.
+    said: Vec<str> = []
+    events: Vec<Event> = []
+    /// Why and with which exit code it ends.
+    over: Option<(str, u8)> = .None
+}
+
+pub struct Hub {
+    priv desk: std.sync.Shared<std.sync.Mutex<Desk>>
+    /// The first pause before another try; it doubles up to 30 seconds.
+    priv pause_ms: u64
+}
+
+pub struct StreamError { pub message: str }
+
+/// The host address of a stream server.
+pub fn host_url(base: str) -> str fails { StreamError } {
+    let .Ok(url) = try std.url.parse(base) else { fail StreamError { message: "invalid stream server URL: $base" } }
+    let scheme = match url.scheme { "http" | "ws" => "ws", "https" | "wss" => "wss", _ => fail StreamError { message: "stream server URL must use http, https, ws, or wss: $base" } }
+    let whole = base.trim().clone()
+    let rest = whole[url.scheme.len() + 3..].clone().split("#")[0].split("?")[0].clone()
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    "$scheme://$rest/ws/host"
+}
+
+pub fn Hub.new(title: str, pause_ms: u64 = 1_000) -> Hub { Hub { desk: std.sync.Shared.new_mutex<Desk>(Desk { title: title.clone() }), pause_ms } }
+
+pub fn Hub.release(move h: Hub) {
+    let Hub { desk, .. } = move h
+    std.sync.Shared.release_mutex(move desk)
+}
+
+/// Ends the stream; `run` answers `code`.
+pub fn Hub.close(h: Hub, reason: str, code: u8) { std.sync.Shared.with_mutex(h.desk) { mut d => if d.over is .None { d.over = .Some((reason.clone(), code)) } } }
+
+priv fn Hub.is_over(h: Hub) -> bool { std.sync.Shared.with_mutex(h.desk) { mut d => d.over is .Some(_) } }
+
+priv fn Desk.send(mut d: Desk, move frame: std.json.Value) { if d.up { d.out.push(frame.encode()) } }
+
+priv fn titled(kind: str, title: str) -> omp.core.Obj {
+    let o = omp.core.Obj.new()
+    o.text("t", kind)
+    if kind == "hello" { o.uint("proto", SERVER_PROTO) }
+    o.text("title", title)
+    move o
+}
+
+/// What the streamer typed: a chat line, or `/title <text>`.
+pub fn Hub.say(h: Hub, typed: str) {
+    let text = typed.trim()
+    if text.is_empty() { return }
+    std.sync.Shared.with_mutex(h.desk) { mut d =>
+        if text.starts_with("/title ") {
+            let title = text[7..].trim()
+            if title.is_empty() { return }
+            if omp.util.utf16_len(title) > MOST_TITLE {
+                d.events.push(.Error { message: "title must be at most $MOST_TITLE characters" })
+                return
+            }
+            d.title = title.clone()
+            d.send(omp.core.Obj.done(titled("title", title)))
+            d.events.push(.Title { title })
+            return
+        }
+        let o = omp.core.Obj.new()
+        o.text("t", "chat")
+        o.text("text", omp.util.utf16_prefix(text, MOST_CHAT))
+        d.send(omp.core.Obj.done(move o))
+    }
+}
+
+// Sessions.
+
+priv struct Seat { peer: omp.collab.LocalPeer, pane: u64 = 0, gone: bool = false }
+
+priv fn Desk.welcome(d: Desk) -> str {
+    let o = omp.core.Obj.new()
+    o.text("t", "welcome")
+    o.uint("proto", LOCAL_PROTO)
+    o.text("channel", d.channel)
+    o.text("url", d.url)
+    omp.core.Obj.encode(move o)
+}
+
+priv fn viewers_line(n: u64) -> str { "{\"t\":\"viewers\",\"n\":$n}" }
+
+priv fn Pane.opening(p: Pane) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("t", "pane-open")
+    o.uint("pane", p.id)
+    o.text("title", p.title)
+    o.uint("cols", p.screen.cols)
+    o.uint("rows", p.screen.rows)
+    omp.core.Obj.done(move o)
+}
+
+priv fn paused_json(pane: u64, on: bool) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("t", "paused")
+    o.uint("pane", pane)
+    o.flag("paused", on)
+    omp.core.Obj.done(move o)
+}
+
+/// Takes a line of a session. Answers what to send back, or nothing when the session has to go.
+priv fn Desk.hear(mut d: Desk, mut pane: u64, line: str) -> Option<Vec<str>> {
+    let word = Word.read((try std.json.Value.parse(line)).ok()?)?
+    if pane == 0 {
+        let .Hello { proto, title, cols, rows, .. } = word else { return .None }
+        if proto != LOCAL_PROTO { return .None }
+        d.ids += 1
+        pane = d.ids
+        let screen = Screen { cols, rows }
+        fit(mut screen.page, rows)
+        let p = Pane { id: pane, title: omp.util.utf16_prefix(title, MOST_TITLE), screen }
+        d.send(p.opening())
+        d.events.push(.Pane { attached: true, id: pane, title: p.title.clone(), cols, rows })
+        d.panes.push(p)
+        let back: Vec<str> = [d.welcome()]
+        if d.viewers is .Some(n) { back.push(viewers_line(n)) }
+        return .Some(back)
+    }
+    for i in 0..d.panes.len() {
+        if d.panes[i].id != pane { continue }
+        match word {
+            .Hello { .. } => return .None,
+            .Paused { on } => {
+                d.panes[i].paused = on
+                d.send(paused_json(pane, on))
+            },
+            .Screen { change } => {
+                d.panes[i].screen.apply(change)
+                d.send(change.to_json(.Some(pane)))
+            },
+        }
+    }
+    .Some([])
+}
+
+priv fn Desk.leave(mut d: Desk, pane: u64) {
+    for p in d.panes.clone() {
+        if p.id != pane { continue }
+        d.panes = d.panes.filter({ x => x.id != pane })
+        let o = omp.core.Obj.new()
+        o.text("t", "pane-close")
+        o.uint("pane", pane)
+        d.send(omp.core.Obj.done(move o))
+        d.events.push(.Pane { attached: false, id: pane, title: p.title.clone(), cols: p.screen.cols, rows: p.screen.rows })
+    }
+}
+
+/// Closes the seats that are done.
+priv fn clear_seats(move seats: Vec<Seat>) -> Vec<Seat> needs { std.sys.Net } {
+    let rest: Vec<Seat> = Vec.new_linear()
+    for s in move seats {
+        if s.gone {
+            let Seat { peer, .. } = move s
+            omp.collab.LocalPeer.close(move peer)
+        } else { rest.push_linear(move s) }
+    }
+    move rest
+}
+
+/// So long a session may take to read a line before it has to go.
+priv const SESSION_WAIT_NS: u64 = 500_000_000
+/// Lines taken from one session before the others have their turn.
+priv const LINES_A_TURN: u64 = 64
+
+/// Runs until `close`, or until the server turns the stream away. `tell` hears everything; `listener` is from
+/// `omp.collab.listen_local`. Answers the exit code.
+pub fn Hub.run(h: Hub, listener: std.os.Fd, address: str, p: omp.collab.Patience, tell: Event -> () from { tell }) -> u8
+    needs { Account, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls }
+{
+    tell(.Notice { message: "connecting your stencil.so channel" })
+    tell(.Title { title: std.sync.Shared.with_mutex(h.desk) { mut d => d.title.clone() } })
+    tell(.Link { state: "connecting", detail: "" })
+    let code: u8 = 0
+    scope {
+        let line = fork { h.keep_line(address, p) }
+        code = h.serve_sessions(listener, tell)
+        std.tasks.Task.join_ok(move line)
+    }
+    code
+}
+
+priv fn Hub.serve_sessions(h: Hub, listener: std.os.Fd, tell: Event -> () from { tell }) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let seats: Vec<Seat> = Vec.new_linear()
+    let over: Option<(str, u8)> = .None
+    while over is .None {
+        while move omp.collab.accept_local(listener) is .Some(peer) { seats.push_linear(Seat { peer: move peer }) }
+        let idle = true
+        for i in 0..seats.len_linear() {
+            for _ in 0..LINES_A_TURN {
+                let line = match seats[i].peer.take(MOST_LINE) {
+                    .Line { text } => text.clone(),
+                    .Nothing => break,
+                    .Gone { .. } => { seats[i].gone = true; break },
+                }
+                idle = false
+                let pane = seats[i].pane
+                let back = std.sync.Shared.with_mutex(h.desk) { mut d =>
+                    let at = pane
+                    let back = d.hear(mut at, line)
+                    (back, at)
+                }
+                seats[i].pane = back.1
+                let .Some(lines) = back.0 else { seats[i].gone = true; break }
+                for l in lines { if (try seats[i].peer.send(l, std.sys.Clock.now() + SESSION_WAIT_NS)) is .Err(_) { seats[i].gone = true } }
+                if seats[i].gone { break }
+            }
+        }
+        let (said, events, end) = std.sync.Shared.with_mutex(h.desk) { mut d => (std.mem.take(mut d.said), std.mem.take(mut d.events), d.over.clone()) }
+        over = end
+        if over is .Some((reason, _)) {
+            let o = omp.core.Obj.new()
+            o.text("t", "bye")
+            o.text("reason", reason)
+            said.push(omp.core.Obj.encode(move o))
+        }
+        for i in 0..seats.len_linear() {
+            if seats[i].pane == 0 { continue }
+            for l in said { if !seats[i].gone && (try seats[i].peer.send(l, std.sys.Clock.now() + SESSION_WAIT_NS)) is .Err(_) { seats[i].gone = true } }
+            if seats[i].gone && over is .None {
+                let pane = seats[i].pane
+                std.sync.Shared.with_mutex(h.desk) { mut d => d.leave(pane) }
+            }
+            if over is .Some(_) { seats[i].gone = true }
+        }
+        for i in 0..seats.len_linear() { if over is .Some(_) { seats[i].gone = true } }
+        seats = clear_seats(move seats)
+        for e in events { tell(e.clone()) }
+        if idle { std.sys.Clock.sleep(std.time.millis(4)) }
+    }
+    Vec.drain_with(move seats) { move s =>
+        let Seat { peer, .. } = move s
+        omp.collab.LocalPeer.close(move peer)
+    }
+    let (reason, code) = over ?? ("", 0)
+    tell(.Link { state: "stopped", detail: reason })
+    code
+}
+
+// The server.
+
+priv const MOST_PAUSE_MS: u64 = 30_000
+priv const LINE_TURN_MS: u64 = 15
+
+/// What a close code says when there is no use in trying again.
+priv fn turned_away(code: u16, reason: str) -> Option<str> {
+    let words = match code {
+        4009 => return .Some("your channel already has a live host"),
+        4401 => "stream server rejected the stencil.so credential", 4403 => "channel belongs to another stencil.so account"
+        4004 | 4010 => "stream server rejected the connection ($code)", _ => return .None
+    }
+    .Some(if reason.is_empty() { words } else { reason.clone() })
+}
+
+priv fn Hub.fail_for_good(h: Hub, message: str) {
+    std.sync.Shared.with_mutex(h.desk) { mut d => d.events.push(.Error { message: message.clone() }) }
+    h.close(message, 1)
+}
+
+priv fn Hub.keep_line(h: Hub, address: str, p: omp.collab.Patience)
+    needs { Account, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    let tries: u64 = 0
+    while !h.is_over() {
+        let token = match (try Account.token()) {
+            .Ok(t) => t.clone(),
+            .Err(e) => { h.fail_for_good("could not read the stencil.so credential: ${e.message}"); return },
+        }
+        if token.is_empty() {
+            h.fail_for_good("no stencil.so credential")
+            return
+        }
+        if move (try omp.collab.Wire.open(address, [("Authorization", "Bearer $token")], p)) is .Ok(wire) {
+            let (code, reason, welcomed) = h.talk(move wire, p)
+            if welcomed { tries = 0 }
+            if turned_away(code, reason) is .Some(why) {
+                h.fail_for_good(why)
+                return
+            }
+        }
+        if h.is_over() { return }
+        let full = std.num.min(MOST_PAUSE_MS, h.pause_ms << std.num.min(tries, 15))
+        tries += 1
+        let spread = match (try std.sys.Random.bytes(1)) { .Ok(b) => b[0].to_u64() % 51, .Err(_) => 25 }
+        let pause = std.num.min(MOST_PAUSE_MS, full * (75 + spread) / 100)
+        std.sync.Shared.with_mutex(h.desk) { mut d => d.events.push(.Link { state: "reconnecting", detail: "retrying in ${(pause + 500) / 1000}s" }) }
+        let until = std.sys.Clock.now() + pause * 1_000_000
+        while std.sys.Clock.now() < until && !h.is_over() { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+
+/// One connection: everything there is, then what changes. Answers how it closed, and whether the server took it.
+priv fn Hub.talk(h: Hub, move wire: omp.collab.Wire, p: omp.collab.Patience) -> (u16, str, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    defer omp.collab.Wire.close(move wire)
+    std.sync.Shared.with_mutex(h.desk) { mut d =>
+        d.up = true
+        d.out = [omp.core.Obj.encode(titled("hello", d.title))]
+        for s in d.panes {
+            d.out.push(s.opening().encode())
+            d.out.push(Change.History { rows: s.screen.history.clone() }.to_json(.Some(s.id)).encode())
+            d.out.push(Change.Viewport { rows: s.screen.page.clone() }.to_json(.Some(s.id)).encode())
+            d.out.push(paused_json(s.id, s.paused).encode())
+        }
+    }
+    defer std.sync.Shared.with_mutex(h.desk) { mut d =>
+        d.up = false
+        d.out = []
+    }
+    let welcomed = false
+    loop {
+        let over = h.is_over()
+        for frame in std.sync.Shared.with_mutex(h.desk, { mut d => std.mem.take(mut d.out) }) {
+            if (try wire.send_text(frame, p)) is .Err(e) { return (1006, e.message, welcomed) }
+        }
+        if over { return (1000, "", welcomed) }
+        let got = wire.next(LINE_TURN_MS, p)
+        let text = match got {
+            .Quiet => continue,
+            .Closed { code, reason } => return (code, reason.clone(), welcomed),
+            .Text { text } => text.clone(),
+            .Binary { data } => std.text.from_utf8_lossy(data.view_of()),
+        }
+        if (try std.json.Value.parse(text)) is .Ok(frame) { if h.heard(frame) { welcomed = true } }
+    }
+}
+
+/// Takes a frame of the server. True for a welcome.
+priv fn Hub.heard(h: Hub, v: std.json.Value) -> bool {
+    std.sync.Shared.with_mutex(h.desk) { mut d =>
+        match omp.core.text_or(v, "t", "") {
+            "welcome" => {
+                let (proto, channel, url) = (omp.core.uint_at(v, "proto"), omp.core.text_at(v, "channel"), omp.core.text_at(v, "url"))
+                if proto is .None || channel is .None || url is .None { return false }
+                if proto != .Some(SERVER_PROTO) {
+                    let why = "stream protocol mismatch (server ${proto ?? 0}, client $SERVER_PROTO)"
+                    d.events.push(.Error { message: why.clone() })
+                    if d.over is .None { d.over = .Some((why, 1)) }
+                    return true
+                }
+                d.channel = channel ?? ""
+                d.url = url ?? ""
+                d.said.push(d.welcome())
+                d.events.push(.Link { state: "live", detail: d.url.clone(), channel: d.channel.clone(), user: omp.core.text_or(v, "user", "") })
+                return true
+            },
+            "viewers" => if omp.core.uint_at(v, "n") is .Some(n) {
+                d.said.push(viewers_line(n))
+                if d.viewers != .Some(n) { d.events.push(.Viewers { count: n }) }
+                d.viewers = .Some(n)
+            },
+            "chat" => {
+                let m = omp.core.at(v, "msg") ?? .Null
+                let (name, text, at) = (omp.core.text_at(m, "name"), omp.core.text_at(m, "text"), (omp.core.at(m, "ts") ?? .Null).as_i64())
+                if name is .None || text is .None || at is .None { return false }
+                d.said.push(v.encode())
+                d.events.push(.Chat { name: name ?? "", text: text ?? "", at_ms: at ?? 0, is_host: omp.core.flag_at(m, "host") == .Some(true) })
+            },
+            "error" => if omp.core.text_at(v, "message") is .Some(why) { d.events.push(.Error { message: "stream server: $why" }) },
+            _ => {},
+        }
+        false
+    }
+}
+
+/// An event for a console without a screen of its own, and whether it belongs to stderr; empty when nothing is said.
+pub fn Event.line(e: Event) -> (str, bool) needs { std.sys.Clock } {
+    match e {
+        .Link { state, detail, .. } => match state { "live" => ("live: $detail", false), "reconnecting" => ("stream server connection lost; $detail", true), _ => ("", false) },
+        .Pane { attached, id, title, cols, rows } => (if attached { "pane attached: #$id $title ${cols}x$rows" } else { "pane closed: #$id $title" }, false),
+        .Viewers { count } => ("viewers: $count", false),
+        .Chat { name, text, at_ms, .. } => ("[${local_time(at_ms)}] $name: $text", false),
+        .Title { title } => ("title: $title", false),
+        .Error { message } => (message.clone(), true),
+        .Notice { message } => (message.clone(), false),
+    }
+}
+
+/// `HH:MM` where the streamer is.
+priv fn local_time(at_ms: i64) -> str needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: at_ms / 1000 * 1_000_000_000 }
+    at.ns += (std.sys.Clock.zone_offset(at) ?? 0) * 1_000_000_000
+    std.time.format_rfc3339(at)[11..16].clone()
+}

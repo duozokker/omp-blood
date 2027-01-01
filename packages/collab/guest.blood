@@ -1,0 +1,395 @@
+/// A guest's side of a shared session: joins, keeps in step with the host, and asks it for things.
+///
+///     let guest = Guest.open(read_link(link)?, "ada")
+///     fork guest.run(Patience {}, { seen => … })    // ends with `.Over`, whatever happens
+///     guest.prompt("hello", [], false)
+///     guest.leave()
+namespace omp.collab
+
+/// What a guest sees, in the order the host sent it.
+pub enum Seen {
+    /// The whole session as it is now. Comes once after joining, and again whenever the connection broke (`again`).
+    Session { header: std.json.Value, entries: Vec<std.json.Value>, state: std.json.Value, agents: std.json.Value, read_only: bool, again: bool },
+    /// For the copy of the session, never for the screen: events show what happens.
+    Entry { entry: std.json.Value },
+    /// An `agent_end` with `isTerminal: false` is a pause. A `message_start` that the guest missed comes before the first
+    /// update of its message.
+    Event { event: std.json.Value },
+    State { state: std.json.Value },
+    Agents { agents: std.json.Value },
+    Subagent { channel: str, data: std.json.Value },
+    /// A question of the host; `Guest.answer` answers it. Shown again after a break while it is open.
+    Question { id: u64, request: std.json.Value },
+    /// Somebody answered it, or nobody can any more: close the dialog without an answer.
+    Answered { id: u64 },
+    /// The line above the prompt.
+    Status { text: str },
+    /// An error of the host for this guest.
+    Trouble { text: str },
+    /// The end. `joined` is false when the guest never got in.
+    Over { reason: str, joined: bool },
+}
+
+const WELCOME_MS: u64 = 30_000
+const TRANSCRIPT_MS: u64 = 20_000
+const REJOINS: u64 = 3
+const REJOIN_WINDOW_MS: u64 = 300_000
+
+priv struct Snapshot { welcome: std.json.Value, entries: Vec<std.json.Value> }
+
+priv struct Chair {
+    joined: bool = false
+    /// The snapshot is complete; until then nothing else counts.
+    synced: bool = false
+    read_only: bool = false
+    /// A welcome or the next piece of the snapshot has to come by then, and what was waited for.
+    due: Option<u64> = .None
+    waits_for_welcome: bool = false
+    snapshot: Option<Snapshot> = .None
+    rejoins: Vec<u64> = []
+    /// The start of the answer that streams was seen.
+    streams: bool = false
+    questions: Vec<u64> = []
+    requests: u64 = 0
+    transcripts: Map<u64, std.json.Value> = Map.new()
+    /// Transcripts asked for before this number are lost with their connection.
+    lost_below: u64 = 0
+    /// Why the line is closed from here.
+    last: str = ""
+    left: bool = false
+    agents: std.json.Value = .Null
+}
+
+pub struct Guest {
+    pub room: Room
+    pub name: str
+    priv line: Line
+    priv chair: std.sync.Shared<std.sync.Mutex<Chair>>
+}
+
+pub fn Guest.open(room: Room, name: str) -> Guest { Guest { room: room.clone(), name: name.clone(), line: Line.new(), chair: std.sync.Shared.new_mutex<Chair>(Chair {}) } }
+
+pub fn Guest.release(move g: Guest) {
+    let Guest { line, chair, .. } = move g
+    Line.release(move line)
+    std.sync.Shared.release_mutex(move chair)
+}
+
+/// Stays in the room until the guest leaves or the host ends it.
+pub fn Guest.run(g: Guest, p: Patience, tell: Seen -> () from { tell })
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    g.line.run(g.room, .Guest, p, { news => g.hear(news, tell) })
+}
+
+pub fn Guest.leave(g: Guest) {
+    std.sync.Shared.with_mutex(g.chair) { mut c => c.left = true }
+    g.line.close("")
+}
+
+// What a guest may ask for.
+
+/// True when the link only shows the session: the action is dropped, and the program says `This collab link is read-only`.
+pub fn Guest.is_read_only(g: Guest) -> bool { std.sync.Shared.with_mutex(g.chair) { mut c => c.read_only } }
+
+priv fn Guest.send(g: Guest, kind: str, fields: Vec<(str, std.json.Value)>) -> bool {
+    if g.is_read_only() { return false }
+    g.line.put(0, frame_of(kind, fields))
+}
+
+/// Steers a running turn, or waits for its end with `follow_up`.
+pub fn Guest.prompt(g: Guest, text: str, images: Vec<std.json.Value>, follow_up: bool) -> bool {
+    let fields: Vec<(str, std.json.Value)> = [("text", .Str(text.clone()))]
+    if !images.is_empty() { fields.push(("images", omp.core.list(images.clone()))) }
+    if follow_up { fields.push(("followUp", .Bool(true))) }
+    g.send("prompt", fields)
+}
+
+pub fn Guest.abort(g: Guest) -> bool { g.send("abort", []) }
+
+/// `chat`, `kill` or `revive` for an agent of the host.
+pub fn Guest.command(g: Guest, cmd: str, agent: str, text: str) -> bool {
+    let fields: Vec<(str, std.json.Value)> = [("cmd", .Str(cmd.clone())), ("agentId", .Str(agent.clone()))]
+    if !text.is_empty() { fields.push(("text", .Str(text.clone()))) }
+    g.send("agent-cmd", fields)
+}
+
+/// Answers a question; none cancels it. A question that is no longer open gets no answer.
+pub fn Guest.answer(g: Guest, id: u64, value: Option<str>) -> bool {
+    let open = std.sync.Shared.with_mutex(g.chair) { mut c =>
+        let open = c.questions.contains(id)
+        c.questions = c.questions.filter({ q => q != id })
+        open
+    }
+    if !open { return false }
+    let fields: Vec<(str, std.json.Value)> = [("reqId", std.json.Value.from_u64(id))]
+    if value is .Some(v) { fields.push(("value", .Str(v.clone()))) }
+    g.send("ui-response", fields)
+}
+
+/// A piece of an agent's transcript from the host: an object with `text`, `newSize`, `error?` and `file?`. None when the
+/// agent has none or the host does not answer. `file` is what the last piece said.
+pub fn Guest.transcript(g: Guest, agent: str, from: u64, at_start: bool, file: std.json.Value) -> Option<std.json.Value> needs { std.sys.Clock } {
+    let id: u64 = std.sync.Shared.with_mutex(g.chair) { mut c =>
+        let has = false
+        if c.agents is .List { items } { for i in 0..items.len() { if omp.core.text_at(items[i], "id") == .Some(agent.clone()) { has = omp.core.flag_at(items[i], "hasSessionFile") == .Some(true) } } }
+        if !has { return 0 }
+        c.requests += 1
+        c.requests
+    }
+    if id == 0 { return .None }
+    let fields: Vec<(str, std.json.Value)> = [("reqId", std.json.Value.from_u64(id)), ("agentId", .Str(agent.clone())), ("fromByte", std.json.Value.from_u64(from))]
+    if at_start { fields.push(("atRecordStart", .Bool(true))) }
+    if file.is_object() { fields.push(("file", file.clone())) }
+    if !g.line.put(0, frame_of("fetch-transcript", fields)) { return .None }
+    let until = now_ms() + TRANSCRIPT_MS
+    while now_ms() < until {
+        let (got, lost) = std.sync.Shared.with_mutex(g.chair) { mut c => (c.transcripts.remove(id), c.left || id < c.lost_below) }
+        if got is .Some(v) { return .Some(v.clone()) }
+        if lost { return .None }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+// The task of the guest.
+
+/// Says hello; the host answers with the whole session.
+priv fn Guest.greet_host(g: Guest) needs { std.sys.Clock } {
+    let until = now_ms() + WELCOME_MS
+    std.sync.Shared.with_mutex(g.chair) { mut c =>
+        c.synced = false
+        c.snapshot = .None
+        c.due = .Some(until)
+        c.waits_for_welcome = true
+    }
+    let fields: Vec<(str, std.json.Value)> = [("proto", std.json.Value.from_u64(PROTO)), ("name", .Str(g.name.clone()))]
+    if !g.room.token.is_empty() { fields.push(("writeToken", .Str(url64(g.room.token)))) }
+    let _ = g.line.put(0, frame_of("hello", fields))
+}
+
+/// Ends it from here, with a reason.
+priv fn Guest.give_up(g: Guest, reason: str) {
+    std.sync.Shared.with_mutex(g.chair) { mut c => if c.last.is_empty() { c.last = reason.clone() } }
+    g.line.close("")
+}
+
+/// The host lost this guest, or does not answer: begins again, but not for ever. Every time costs the host a snapshot.
+priv fn Guest.rejoin(g: Guest, why: str, tell: Seen -> () from { tell }) needs { std.sys.Clock } {
+    let now = now_ms()
+    let allowed = std.sync.Shared.with_mutex(g.chair) { mut c =>
+        c.due = .None
+        c.rejoins = c.rejoins.filter({ t => now - t < REJOIN_WINDOW_MS })
+        if c.rejoins.len() >= REJOINS { return false }
+        c.rejoins.push(now)
+        true
+    }
+    if !allowed {
+        tell(.Trouble { text: "Collab host: $why" })
+        return
+    }
+    tell(.Status { text: "Collab host: $why; rejoining…" })
+    g.close_questions(tell)
+    g.greet_host()
+}
+
+priv fn Guest.close_questions(g: Guest, tell: Seen -> () from { tell }) {
+    let open = std.sync.Shared.with_mutex(g.chair) { mut c =>
+        let open = c.questions.clone()
+        c.questions = []
+        open
+    }
+    // The newest first, so that none of the older ones is shown for a moment.
+    let i = open.len()
+    while i > 0 {
+        i -= 1
+        tell(.Answered { id: open[i] })
+    }
+}
+
+priv fn Guest.hear(g: Guest, news: News, tell: Seen -> () from { tell }) needs { std.sys.Clock } {
+    match news {
+        .Up => g.greet_host(),
+        .Turn => {
+            let now = now_ms()
+            let late: Option<(bool, str)> = std.sync.Shared.with_mutex(g.chair) { mut c =>
+                let over = match c.due { .Some(t) => now >= t, .None => false }
+                if !over { return .None }
+                .Some((c.joined, if c.waits_for_welcome { "timed out waiting for the host's welcome" } else { "timed out waiting for the host's session snapshot" }))
+            }
+            if late is .Some((joined, why)) { if joined { g.rejoin(why, tell) } else { g.give_up(why) } }
+        },
+        .Said { frame, .. } => g.take(frame, tell),
+        .Down { reason, again } => {
+            let (joined, left, last) = std.sync.Shared.with_mutex(g.chair) { mut c =>
+                c.due = .None
+                c.snapshot = .None
+                c.lost_below = c.requests + 1
+                (c.joined, c.left, c.last.clone())
+            }
+            if again && joined && !left && last.is_empty() {
+                tell(.Status { text: "Collab connection lost ($reason), reconnecting…" })
+                return
+            }
+            if again {
+                // Somebody who never got in does not wait for a relay that is not there.
+                g.give_up(reason)
+                return
+            }
+            g.close_questions(tell)
+            tell(.Over { reason: if left { "left" } else if last.is_empty() { reason.clone() } else { last.clone() }, joined })
+        },
+        _ => {},
+    }
+}
+
+/// One frame of the host.
+priv fn Guest.take(g: Guest, frame: std.json.Value, tell: Seen -> () from { tell }) needs { std.sys.Clock } {
+    let kind = omp.core.text_or(frame, "t", "")
+    let (joined, synced, greeting) = std.sync.Shared.with_mutex(g.chair) { mut c => (c.joined, c.synced, c.waits_for_welcome) }
+    match kind {
+        "welcome" => {
+            let until = now_ms() + WELCOME_MS
+            std.sync.Shared.with_mutex(g.chair) { mut c =>
+                c.waits_for_welcome = false
+                c.due = .Some(until)
+                c.snapshot = .Some(Snapshot { welcome: frame.clone(), entries: [] })
+            }
+            if omp.core.uint_at(frame, "entryCount") == .Some(0) { g.settle_in(tell) }
+            return
+        },
+        "snapshot-chunk" => {
+            let until = now_ms() + WELCOME_MS
+            let whole = std.sync.Shared.with_mutex(g.chair) { mut c =>
+                let .Some(s) = c.snapshot else { return false }
+                let all = s.entries.clone()
+                all.append_cloned(omp.core.items_at(frame, "entries"))
+                let whole = omp.core.flag_at(frame, "final") == .Some(true) || all.len() >= (omp.core.uint_at(s.welcome, "entryCount") ?? 0)
+                c.snapshot = .Some(Snapshot { welcome: s.welcome.clone(), entries: all })
+                c.due = .Some(until)
+                whole
+            }
+            if whole { g.settle_in(tell) }
+            return
+        },
+        "error" => {
+            let text = omp.core.text_or(frame, "message", "")
+            if omp.core.flag_at(frame, "resync") == .Some(true) {
+                // A hello on its way is answered or runs out by itself.
+                if !greeting { if joined { g.rejoin(text, tell) } else { g.give_up(text) } }
+                return
+            }
+            if !synced && !joined {
+                // The host's answer to the hello: no welcome will come.
+                g.give_up(text)
+                return
+            }
+            if !synced { std.sync.Shared.with_mutex(g.chair) { mut c => c.due = .None } }
+            tell(.Trouble { text: "Collab host: $text" })
+            return
+        },
+        "bye" => {
+            // A goodbye counts also for somebody who is still waiting.
+            g.give_up(omp.core.text_or(frame, "reason", ""))
+            return
+        },
+        _ => {},
+    }
+    if !synced { return }
+    match kind {
+        "entry" => tell(.Entry { entry: omp.core.at(frame, "entry") ?? .Null }),
+        "event" => g.pass_event(omp.core.at(frame, "event") ?? .Null, tell),
+        "state" => tell(.State { state: omp.core.at(frame, "state") ?? .Null }),
+        "bus" => tell(.Subagent { channel: omp.core.text_or(frame, "channel", ""), data: omp.core.at(frame, "data") ?? .Null }),
+        "agents" => {
+            let agents = omp.core.at(frame, "agents") ?? .Null
+            std.sync.Shared.with_mutex(g.chair) { mut c => c.agents = agents.clone() }
+            tell(.Agents { agents })
+        },
+        "ui-request" => {
+            let request = omp.core.at(frame, "request") ?? .Null
+            let id = omp.core.uint_at(request, "reqId") ?? 0
+            let fresh = std.sync.Shared.with_mutex(g.chair) { mut c =>
+                if c.read_only || c.questions.contains(id) { return false }
+                c.questions.push(id)
+                true
+            }
+            if fresh { tell(.Question { id, request }) }
+        },
+        "ui-request-end" => {
+            let id = omp.core.uint_at(frame, "reqId") ?? 0
+            let had = std.sync.Shared.with_mutex(g.chair) { mut c =>
+                let had = c.questions.contains(id)
+                c.questions = c.questions.filter({ q => q != id })
+                had
+            }
+            if had { tell(.Answered { id }) }
+        },
+        "transcript" => {
+            let id = omp.core.uint_at(frame, "reqId") ?? 0
+            std.sync.Shared.with_mutex(g.chair) { mut c => c.transcripts.insert(id, frame.clone()) }
+        },
+        _ => {},
+    }
+}
+
+/// The snapshot is whole.
+priv fn Guest.settle_in(g: Guest, tell: Seen -> () from { tell }) {
+    g.close_questions(tell)
+    let done: Option<(std.json.Value, Vec<std.json.Value>, bool, bool)> = std.sync.Shared.with_mutex(g.chair) { mut c =>
+        let .Some(s) = std.mem.take(mut c.snapshot) else { return .None }
+        let again = c.joined
+        c.due = .None
+        c.joined = true
+        c.synced = true
+        c.streams = false
+        c.read_only = omp.core.flag_at(s.welcome, "readOnly") == .Some(true)
+        c.agents = omp.core.at(s.welcome, "agents") ?? .Null
+        .Some((s.welcome.clone(), s.entries.clone(), c.read_only, again))
+    }
+    let .Some((welcome, entries, read_only, again)) = done else { return }
+    tell(.Session { header: omp.core.at(welcome, "header") ?? .Null, entries, state: omp.core.at(welcome, "state") ?? .Null, agents: omp.core.at(welcome, "agents") ?? .Null, read_only, again })
+    tell(.Status { text: "${if again { "Reconnected to" } else { "Joined" }} collab session${if read_only { " (read-only)" } else { "" }}" })
+}
+
+/// Who joins in the middle of an answer has not seen its start. Every update has the whole message, so the start is made
+/// from the first one.
+priv fn Guest.pass_event(g: Guest, event: std.json.Value, tell: Seen -> () from { tell }) {
+    let kind = omp.core.text_or(event, "type", "")
+    let message = omp.core.at(event, "message") ?? .Null
+    if (kind == "message_start" || kind == "message_update") && omp.core.text_at(message, "role") == .Some("assistant") {
+        let missed = std.sync.Shared.with_mutex(g.chair) { mut c =>
+            let missed = kind == "message_update" && !c.streams
+            c.streams = true
+            missed
+        }
+        if missed {
+            let o = omp.core.Obj.new()
+            o.text("type", "message_start")
+            o.put("message", message.clone())
+            tell(.Event { event: omp.core.Obj.done(move o) })
+        }
+    }
+    tell(.Event { event: event.clone() })
+}
+
+// The copy on disk.
+
+/// Writes the guest's copy of the session to `<config root>/collab/<room>-<id>.jsonl` and answers its path. It has an id
+/// of its own, `id`, and names the host's session as its parent. Nobody sees the file half written.
+pub fn write_copy(root: str, room: str, id: str, header: std.json.Value, entries: Vec<std.json.Value>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "collab")
+    std.sys.Fs.make_dir_all(dir)?
+    let o = omp.core.Obj.new()
+    omp.core.each_field(header, { k, v => o.put(k, v.clone()) })
+    o.text("id", id)
+    o.text("parentSession", omp.core.text_or(header, "id", ""))
+    o.text("forkTrigger", "collab")
+    // A task's own key is not handed on.
+    if omp.core.at(header, "taskPromptCacheKey") is .None { o.text("providerPromptCacheKey", omp.core.text_at(header, "providerPromptCacheKey") ?? omp.core.text_or(header, "id", "")) }
+    let text = "${omp.core.Obj.encode(move o)}\n"
+    for e in entries { text.push("${e.encode()}\n") }
+    let path = std.path.join(dir, "$room-$id.jsonl")
+    write_private(path, text)?
+    path
+}
