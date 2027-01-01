@@ -1285,7 +1285,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-1042 (P2) Streamable HTTP: POST with `Accept: application/json, text/event-stream`, JSON or SSE replies, `Mcp-Session-Id`, optional GET listener, `Last-Event-ID` resume (never replays a POST), DELETE on close; non-OK errors read `HTTP <status>: <text>`. packages/coding-agent/src/mcp/host/http-upstream.ts:172
 - [ ] EXT-1043 (P2) Legacy SSE: GET url, same-origin `endpoint` event, POST there; stream loss fails pending requests. packages/coding-agent/src/mcp/host/sse-upstream.ts:186
 - [x] EXT-1044 (P2) Revision 2026-07-28 servers are used statelessly (`server/discover`, `_meta` protocolVersion/clientInfo, `subscriptions/listen`, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` headers, ids as integers or snowflakes). docs/mcp-protocol-transports.md:99
-- [ ] EXT-1045 (P2) The server's era is probed once on a throwaway connection, remembered, and handshake verdicts rechecked after 7 days. packages/coding-agent/src/mcp/host/peers.ts:1020
+- [x] EXT-1045 (P2) The server's era is probed once on a throwaway connection, remembered, and handshake verdicts rechecked after 7 days. packages/coding-agent/src/mcp/host/peers.ts:1020
 - [x] EXT-1046 (P2) Protocol errors keep code/message/data; transport failures carry stage, failure, retryable flag, exit code and stderr tail. packages/coding-agent/src/mcp/errors.ts:10
 - [ ] EXT-1047 (P3) `callMCP` is a separate 60s-timeout HTTP helper used by Exa/web search. packages/coding-agent/src/mcp/json-rpc.ts:125
 
