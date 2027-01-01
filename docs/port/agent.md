@@ -412,7 +412,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 ### Session tools
 
 - [ ] AGENT-302 (P1) The active tool set can change mid-session (settings, mode, MCP, extensions): the model is told via roster/mount notices with the next user prompt and the system prompt/tool schemas are rebuilt (`context.applyToolChangesImmediately` false defers head changes to protect the cache). packages/coding-agent/src/session/session-tools.ts:2540
-- [x] AGENT-303 (P1) Tool calls are gated by approval mode/per-tool policy: ACP asks permission (`Tool call rejected by user (preference)`, `Permission request cancelled`), otherwise `Tool "X" requires approval, but <reason>.` packages/coding-agent/src/session/session-tools.ts:1649
+- [ ] AGENT-303 (P1) Tool calls are gated by approval mode/per-tool policy: ACP asks permission (`Tool call rejected by user (preference)`, `Permission request cancelled`), otherwise `Tool "X" requires approval, but <reason>.` packages/coding-agent/src/session/session-tools.ts:1649
 - [ ] AGENT-304 (P1) A forced tool choice (plan decision, todo, external thinking, user force) is queued and served once; an aborted turn requeues or rejects it. packages/coding-agent/src/session/tool-choice-queue.ts:87
 - [ ] AGENT-305 (P2) MCP tools and server instructions refresh live; changed instructions are announced by a notice. packages/coding-agent/src/session/session-tools.ts:2663
 - [ ] AGENT-306 (P2) New skills found on an unknown-name lookup or `/reload` are adopted and announced; skills can be hidden per session. packages/coding-agent/src/session/session-tools.ts:2843
