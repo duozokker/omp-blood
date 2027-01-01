@@ -60,7 +60,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-003 (P1) An unknown `model.api` fails with `Unhandled API: <api>` (`Unhandled API in mapOptionsForApi: <api>` from the option mapper). packages/ai/src/stream.ts:750
 - [x] WIRE-004 (P1) A provider disabled by its auth rules is never called, even with an explicit key. packages/ai/src/stream.ts:596
 - [x] WIRE-005 (P1) Without a `sessionId`, `streamSimple` generates a random UUID for the request. packages/ai/src/stream.ts:840
-- [ ] WIRE-006 (P1) The default `maxTokens` is `options.maxTokens ?? model.maxTokens`; with `cacheReplay` on a Responses surface it is 16. packages/ai/src/stream.ts:1664
+- [x] WIRE-006 (P1) The default `maxTokens` is `options.maxTokens ?? model.maxTokens`; with `cacheReplay` on a Responses surface it is 16. packages/ai/src/stream.ts:1664 Tests — `WIRE-006 Responses defaults to the model limit and replay overrides both limits`.
 - [x] WIRE-007 (P1) Sampling options are dropped when `compat.supportsSamplingParams === false` (all seven), and `temperature`/`top_p`/`top_k` individually when the route's allowed list omits them. packages/ai/src/stream.ts:854
 - [x] WIRE-008 (P1) Tool choice mapping: Anthropic/Bedrock `required`→`any`, named → `{type:"tool",name}`; OpenAI `any`→`required`, named → `{type:"function",function:{name}}`; Google `required`→`any`, named → `{mode:"ANY",allowedFunctionNames:[name]}`; `computer` maps to nothing. packages/ai/src/stream.ts:1378
 - [x] WIRE-009 (P1) A requested effort is clamped/mapped to the model: listed efforts pass, `compat.reasoningEffortMap`/`thinking.effortMap` entries pass, an unsupported one raises the catalog's unsupported-effort error; a model with `reasoning` but no `thinking` metadata sends no effort. packages/ai/src/stream.ts:1472
@@ -102,7 +102,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-039 (P1) OpenAI-family timeouts: `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` wins, and the first-event budget is never below the idle budget. packages/ai/src/utils/idle-iterator.ts:80
 - [ ] WIRE-040 (P1) Time the consumer spends on local work the provider waits for (tool bridges) does not count as provider silence. packages/ai/src/utils/event-stream.ts:207
 - [x] WIRE-041 (P1) A caller abort yields an `error` event with `stopReason: "aborted"`, message = the abort reason text or `Request was aborted`, zero usage and the Abort flag. packages/ai/src/providers/register-builtins.ts:175
-- [ ] WIRE-042 (P1) Aborting `stallSignal` ends the request as a retryable stream-timeout error, not a caller abort. packages/ai/src/providers/register-builtins.ts:106
+- [x] WIRE-042 (P1) Aborting `stallSignal` ends the request as a retryable stream-timeout error, not a caller abort. packages/ai/src/providers/register-builtins.ts:106 Tests — `events: without a limit before the first one, the one between events still counts`, `raw bytes: the limit before the first event counts until the answer begins, then the one between events`.
 - [x] WIRE-043 (P2) Google Interactions uses 300000 ms for both timeouts. packages/ai/src/providers/register-builtins.ts:81
 - [x] WIRE-044 (P2) `onProviderRetry` receives `{at, attempt, maxAttempts?, status?, reason (first line, 200 chars), delayMs}`; observer errors are ignored. packages/ai/src/utils/retry-wait.ts:15
 - [ ] WIRE-045 (P3) Extensions can register custom API streams and replace the Bedrock/Cursor implementation; `createAssistantMessageEventStream()` is public. packages/ai/src/providers/register-builtins.ts:30
@@ -180,7 +180,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-102 (P1) OpenAI Responses schemas: `oneOf`, unsupported regex lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`) and `unevaluatedItems` are rewritten or removed; unsupported `patternProperties` patterns fall back to `.*`; bare open objects are kept valid. packages/ai/src/utils/schema/normalize.ts:1188
 - [x] WIRE-103 (P1) Google schemas drop the unsupported keyword set, turn `type:["T","null"]` into `nullable`, multi-types into `anyOf`, `const` into `enum`, add `properties:{}` to bare objects, and append dropped constraints to the description as `{key: value}`. packages/ai/src/utils/schema/normalize.ts:858
 - [x] WIRE-104 (P1) `$ref`/`$defs` are inlined locally (cycles kept safe) where a provider needs it. packages/ai/src/utils/schema/dereference.ts:123
-- [ ] WIRE-105 (P1) Tool schemas that fail the strict meta-check report the first violation instead of being sent broken. packages/ai/src/utils/schema/strict-tool-validation.ts:85
+- [x] WIRE-105 (P1) Tool schemas that fail the strict meta-check report the first violation instead of being sent broken. packages/ai/src/utils/schema/strict-tool-validation.ts:85 Tests — `WIRE-105 invalid enum and const report the first upstream schema path`, `WIRE-105 a reply reports the offending tool once across retries`.
 - [x] WIRE-106 (P2) MCP, Moonshot/Kimi (MFJS), Ollama, Cursor and grammar-constrained hosts each have their own sanitizer (keyword sets in `fields.ts`). packages/ai/src/utils/schema/normalize.ts:923
 - [x] WIRE-107 (P2) Ollama schemas are reduced to the keywords its template understands, open subschemas widened. packages/ai/src/utils/schema/normalize.ts:1012
 - [x] WIRE-108 (P2) Grammar-based hosts get a schema without the keywords their grammar compiler rejects. packages/ai/src/utils/schema/normalize.ts:1102
@@ -212,8 +212,8 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### HTTP transport, proxy and diagnostics
 
-- [ ] WIRE-128 (P1) Proxy per provider from `PI_PROXY_<PROVIDER>` (uppercased, non-alphanumerics `_`) or `PI_PROXY`, else `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lowercase). packages/ai/src/utils/proxy.ts:134 (Open: the duels show the same requests; that discovery too takes a provider's own proxy is to be proved by `p1a-wire-proxy-own` on the next program.)
-- [x] WIRE-129 (P1) Loopback, private, link-local, `*.localhost` and metadata hosts never use a proxy; `NO_PROXY` supports `*`, `.suffix`, `host:port`. packages/ai/src/utils/proxy.ts:63
+- [x] WIRE-128 (P1) Proxy per provider from `PI_PROXY_<PROVIDER>` (uppercased, non-alphanumerics `_`) or `PI_PROXY`, else `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lowercase). packages/ai/src/utils/proxy.ts:134 Tests — `requests take the proxy that upstream takes`.
+- [x] WIRE-129 (P1) Loopback, private, link-local, `*.localhost` and metadata hosts never use a proxy; `NO_PROXY` supports `*`, `.suffix`, `host:port`. packages/ai/src/utils/proxy.ts:63 Tests — `requests take the proxy that upstream takes`.
 - [x] WIRE-130 (P1) OpenAI-style streaming POST makes up to 6 attempts, honoring `x-should-retry:false`, zero-allowance 429, `max_parallel_requests` admission rejections and policy refusals as final. packages/ai/src/utils/openai-http.ts:40
 - [x] WIRE-131 (P1) Non-2xx becomes `<status> <detail>` (detail <=4096 chars) or `<status> status code (no body)`; non-JSON non-HTML frames in the stream are checked for in-band errors. packages/ai/src/utils/openai-http.ts:238
 - [ ] WIRE-132 (P2) Request bodies >=1024 bytes are zstd/gzip compressed for hosts whose catalog rule allows it; a 400/403/415 refusal retries plain and remembers the rejected encoding per origin. packages/ai/src/utils/request-compression.ts:143

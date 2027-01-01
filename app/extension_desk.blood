@@ -18,6 +18,7 @@ struct DeskBook {
     has_clerk: bool = false
     /// `session_start` is over; nothing of the person goes out before.
     has_begun: bool = false
+    startup_jobs: bool = false
     is_over: bool = false
     /// The agent runs, and an extension asked it to stop.
     busy: bool = false
@@ -28,11 +29,17 @@ struct DeskBook {
     stop_asked: bool = false
     /// The facts an extension sees are others now.
     is_stale: bool = true
+    setting_mode: bool = false
+    mode_snapshot: std.json.Value = .Null
     steering: Vec<omp.core.Message> = []
     follow_up: Vec<omp.core.Message> = []
     /// What the agent took of both and may hand back unused.
     taken: Vec<omp.core.Message> = []
     asides: Vec<omp.core.Message> = []
+    excluded: Vec<omp.core.Message> = []
+    next_turn: Vec<omp.core.Message> = []
+    trigger_next: bool = false
+    next_session: str = ""
     /// Each begins a turn when nothing runs.
     prompts: Vec<omp.core.Message> = []
     /// What handlers say about the calls of this turn, and the order of the calls.
@@ -89,12 +96,14 @@ priv fn ExtDesk.ask_jobs(d: ExtDesk, what: str, args: std.json.Value) -> std.jso
         b.ids += 1
         b.ids
     })
+    if what is "startJob" | "startAgent" { d.edit({ mut b => if !b.has_begun { b.startup_jobs = true } }) }
     let ask = DeskAsk { id, what: what.clone(), args: args.clone() }
     if (if what == "cancelJob" { d.ends.send(ask) } else { d.jobs.send(ask) }) is .Err(_) { fail omp.ext.HostFault { message: "stopped" } }
-    d.await_answer(id)?
+    // Job workers outlive the session clerks so shutdown handlers can still inspect results.
+    d.await_answer(id, true)?
 }
 
-priv fn ExtDesk.await_answer(d: ExtDesk, id: u64) -> std.json.Value needs { omp.core.Front, std.sys.Clock } fails { omp.ext.HostFault } {
+priv fn ExtDesk.await_answer(d: ExtDesk, id: u64, job: bool = false) -> std.json.Value needs { omp.core.Front, std.sys.Clock } fails { omp.ext.HostFault } {
     let nap: i64 = 1
     loop {
         let said: Option<Result<std.json.Value, str>> = d.edit({ mut b =>
@@ -106,20 +115,27 @@ priv fn ExtDesk.await_answer(d: ExtDesk, id: u64) -> std.json.Value needs { omp.
                 .Err(why) => fail omp.ext.HostFault { message: why.clone() },
             }
         }
-        if d.edit({ mut b => b.is_over }) || omp.core.Front.stopped() { fail omp.ext.HostFault { message: "stopped" } }
+        if !job && (d.edit({ mut b => b.is_over }) || omp.core.Front.stopped()) { fail omp.ext.HostFault { message: "stopped" } }
         std.sys.Clock.sleep(std.time.millis(nap))
         if nap < 20 { nap *= 2 }
     }
 }
 
 /// Keeps a message until the agent passes, or begins a turn with it. True: it only joins the conversation, which is the caller's to do.
-fn ExtDesk.deliver(d: ExtDesk, m: omp.core.Message, way: str, begins: bool, is_silent: bool) -> bool {
+fn ExtDesk.deliver(d: ExtDesk, m: omp.core.Message, way: str, begins: bool, is_silent: bool, session: str = "") -> bool {
     d.edit({ mut b =>
         if b.busy {
+            if is_silent { b.excluded.push(m.clone()); return false }
             match way {
                 "followUp" => b.follow_up.push(m.clone()),
-                "aside" | "nextTurn" => b.asides.push(m.clone()),
-                _ => if is_silent { b.asides.push(m.clone()) } else { b.steering.push(m.clone()) },
+                "nextTurn" => {
+                    if b.next_session != session { b.next_turn = []; b.trigger_next = false }
+                    b.next_session = session.clone()
+                    b.next_turn.push(m.clone())
+                    if begins { b.trigger_next = true }
+                },
+                "aside" => b.asides.push(m.clone()),
+                _ => b.steering.push(m.clone()),
             }
             return false
         }
@@ -129,6 +145,14 @@ fn ExtDesk.deliver(d: ExtDesk, m: omp.core.Message, way: str, begins: bool, is_s
 }
 
 fn ExtDesk.take_prompts(d: ExtDesk) -> Vec<omp.core.Message> { d.edit({ mut b => std.mem.take(mut b.prompts) }) }
+
+/// A completed startup job belongs before the first prompt. Queue the snapshot
+/// after any completion on the same channel, without waiting for unfinished jobs.
+fn ExtDesk.deliver_startup(d: ExtDesk, ctx: omp.core.ToolContext) needs { omp.core.Front, omp.core.Session, omp.tasks.Crew, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !d.edit({ mut b => std.mem.replace(mut b.startup_jobs, false) }) { return }
+    let _ = try d.ask_jobs("jobs", .Null)
+    for m in omp.tasks.take_results(ctx) { join_in(m) }
+}
 
 /// Stores a message of an extension as upstream does: its own kind of entry, not one of the conversation's.
 priv fn store_custom(m: omp.core.Message) needs { omp.core.Session } {
@@ -147,10 +171,14 @@ priv fn ExtDesk.send_custom(d: ExtDesk, args: std.json.Value) needs { omp.core.F
     let m = omp.ext.custom_message(omp.core.at(args, "message") ?? .Null, "agent") ?? return
     let options = omp.core.at(args, "options") ?? .Null
     let way = omp.core.text_or(options, "deliverAs", "")
-    let begins = omp.core.flag_at(options, "triggerTurn") == .Some(true) || way == "steer" || way == "followUp" || way == "aside"
+    let begins = omp.core.flag_at(options, "triggerTurn") == .Some(true) || way == "aside"
     let hidden = omp.core.flag_at(m.to_json(), "excludeFromContext") == .Some(true)
-    if !d.deliver(m, way, begins, hidden) { return }
-    if way == "nextTurn" { store_custom(m) } else { join_in(m) }
+    if !d.deliver(m, way, begins, hidden, omp.core.Session.id()) { return }
+    store_custom(m)
+    if way != "nextTurn" && m.extra("display") == .Some(.Bool(true)) {
+        omp.core.Front.emit(.MessageStart { message: m.clone() })
+        omp.core.Front.emit(.MessageEnd { message: m.clone() })
+    }
 }
 
 /// A message of an extension becomes part of the conversation without a turn.
@@ -224,6 +252,11 @@ layer omp.ext.App.Running(desk: ExtDesk): omp.ext.App needs {
 } {
     fn answer(what: str, args: std.json.Value) -> std.json.Value fails { omp.ext.HostFault } {
         match what {
+            "takeNextTurn" => {
+                let session = omp.core.Session.id()
+                let messages = desk.edit({ mut b => b.next_messages(session) })
+                omp.core.list([m.to_json() for m in messages])
+            },
             "pendingApprovals" => {
                 let session = omp.core.Session.id()
                 let all: Vec<std.json.Value> = desk.edit { mut b =>
@@ -233,7 +266,7 @@ layer omp.ext.App.Running(desk: ExtDesk): omp.ext.App needs {
                 }
                 omp.core.list(move all)
             },
-            "startJob" | "jobs" | "cancelJob" => desk.ask_jobs(what, args)?,
+            "startJob" | "startAgent" | "closeAgent" | "jobs" | "cancelJob" => desk.ask_jobs(what, args)?,
             "waitForIdle" => {
                 while desk.edit({ mut b => (b.busy || !b.prompts.is_empty()) && !b.is_over }) { std.sys.Clock.sleep(std.time.millis(10)) }
                 .Null
@@ -272,6 +305,12 @@ fn DeskBook.take_context(mut b: DeskBook) -> Option<str> {
     if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n\n")) }
 }
 
+priv fn DeskBook.next_messages(mut b: DeskBook, session: str) -> Vec<omp.core.Message> {
+    b.trigger_next = false
+    let rows = std.mem.take(mut b.next_turn)
+    if b.next_session == session { rows } else { [] }
+}
+
 /// The agent's way past the desk: it takes along what extensions have for it.
 layer omp.core.Front.Fed(desk: ExtDesk): omp.core.Front needs { omp.core.Settings, omp.config.Secrets, std.sys.Random, omp.core.Front, omp.core.Session, omp.ext.Host, omp.ext.App, std.sys.Clock } {
     fn stands(still: bool) { omp.core.Front.stands(still) }
@@ -297,6 +336,17 @@ layer omp.core.Front.Fed(desk: ExtDesk): omp.core.Front needs { omp.core.Setting
                 _ => {},
             }
         })
+        if event is .AgentEnd { .. } {
+            let session = omp.core.Session.id()
+            let rows = desk.edit({ mut b =>
+                if b.trigger_next {
+                    let messages = b.next_messages(session)
+                    b.prompts.append_cloned(messages)
+                }
+                std.mem.take(mut b.excluded)
+            })
+            for m in rows { join_in(m) }
+        }
         omp.core.Front.emit(event)
     }
     fn stopped() -> bool { desk.edit({ mut b => b.stop }) || omp.core.Front.stopped() }
@@ -398,7 +448,7 @@ priv fn place_guest(link: omp.ui.Link, args: std.json.Value) needs { terminal.Te
     let (key, text) = (omp.core.text_or(args, "key", ""), omp.core.text_at(args, "text"))
     let news: omp.ui.GuestNews = match omp.core.text_or(args, "slot", "") {
         "status" => .Status { key, text },
-        "widget" => .Widget { key, rows: rows_of(args), below: is_below(args) },
+        "widget" => .Widget { key, rows: rows_of(args), below: is_below(args), drawn: omp.core.flag_at(args, "drawn") == .Some(true) },
         "working" => .Working { text },
         "editor" => .Draft { text: text ?? "" },
         "paste" => .Paste { text: text ?? "" },
@@ -437,8 +487,14 @@ priv fn client_answer(line: omp.modes.RpcLink, what: str, args: std.json.Value) 
 /// An extension behind the protocol: the client shows what it can.
 layer omp.ext.App.Served(line: omp.modes.RpcLink): omp.ext.App needs { omp.ext.App, std.sys.Clock } {
     fn answer(what: str, args: std.json.Value) -> std.json.Value fails { omp.ext.HostFault } {
-        if what == CLIENT_SCHEMES || what == CLIENT_READ || what == CLIENT_WRITE { client_answer(line, what, args)? } else { omp.ext.App.answer(what, args)? }
+        match what {
+            "client.dialog" => match (try client_dialog(line, args)) { .Ok(v) => v.clone(), .Err(e) => fail omp.ext.HostFault { message: e.message.clone() } },
+            "client.asksTogether" => .Bool(line.asks_together()),
+            _ => if what == CLIENT_SCHEMES || what == CLIENT_READ || what == CLIENT_WRITE { client_answer(line, what, args)? } else { omp.ext.App.answer(what, args)? },
+        }
     }
+    fn view(view: omp.ext.View) -> Option<Vec<omp.ext.ViewInput>> { omp.ext.App.view(view) }
+    fn close_view() { omp.ext.App.close_view() }
     fn told(what: str, args: std.json.Value) {
         if what != "ui" { return omp.ext.App.told(what, args) }
         let key = omp.core.text_or(args, "key", "")
@@ -456,10 +512,36 @@ layer omp.ext.App.Served(line: omp.modes.RpcLink): omp.ext.App needs { omp.ext.A
                 line.present("setWidget", fields)
             },
             "title" => line.present("setTitle", [("title", .Str(text ?? ""))]),
+            "notify" => {
+                let fields: Vec<(str, std.json.Value)> = [("message", .Str(text ?? ""))]
+                if omp.core.text_at(args, "type") is .Some(t) { fields.push(("notifyType", .Str(t.clone()))) }
+                line.present("notify", fields)
+            },
+            "close" => line.close_dialog(omp.core.text_or(args, "mark", "")),
             "editor" | "paste" => line.present("set_editor_text", [("text", .Str(text ?? ""))]),
             _ => {},
         }
     }
+}
+
+/// `frame` is the client's answer, or `data` that of a form; neither when the dialog was closed. `late`: its time was up.
+priv fn client_dialog(line: omp.modes.RpcLink, args: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { omp.modes.HostError } {
+    let request = omp.core.at(args, "request") ?? .Null
+    let (timeout, mark) = (omp.core.uint_at(args, "timeout"), omp.core.text_or(args, "mark", ""))
+    let o = omp.core.Obj.new()
+    if omp.core.text_or(request, "method", "") == "form" {
+        if line.ask_form(omp.core.text_or(request, "html", ""), timeout, mark)? is .Some((fields, is_late)) {
+            let data = omp.core.Obj.new()
+            for (k, v) in fields { data.put(k, v.clone()) }
+            o.put("data", data.done())
+            o.flag("late", is_late)
+        }
+        return o.done()
+    }
+    let end = line.consult(request, timeout, mark)?
+    if end.frame is .Some(f) { o.put("frame", f.clone()) }
+    o.flag("late", end.is_late)
+    o.done()
 }
 
 test "what handlers say follows the results in the order of the calls" {
@@ -475,7 +557,7 @@ test "a message waits for the agent while it runs, and begins a turn when it doe
     assert !d.deliver(m, "", true, false) && d.take_prompts().len() == 1
     d.edit({ mut b => b.busy = true })
     assert !d.deliver(m, "", true, false) && !d.deliver(m, "followUp", true, false) && !d.deliver(m, "nextTurn", false, false)
-    assert d.edit({ mut b => b.steering.len() == 1 && b.follow_up.len() == 1 && b.asides.len() == 1 && b.prompts.is_empty() })
+    assert d.edit({ mut b => b.steering.len() == 1 && b.follow_up.len() == 1 && b.next_turn.len() == 1 && b.asides.is_empty() && b.prompts.is_empty() })
 }
 
 /// Recorded from upstream: `p1a-scr-esc-card2`.
@@ -503,5 +585,22 @@ test "after Esc a visible message of an extension joins the conversation, a hidd
         let kept = omp.core.Session.branch().map({ e => e.body.encode() })
         assert kept.len() == 2 && kept[0].contains("card") && kept[1].contains("later")
     }
-    assert d.edit({ mut b => b.steering.is_empty() && b.follow_up.is_empty() && b.asides.len() == 1 })
+    assert d.edit({ mut b => b.steering.is_empty() && b.follow_up.is_empty() && b.next_turn.len() == 1 && b.asides.is_empty() })
+}
+
+test "custom nextTurn and excluded rows do not wake the current run" {
+    let d = ExtDesk.new(.Nowhere)
+    defer { (move d).release() }
+    d.edit({ mut b => b.busy = true })
+    let m = omp.core.Message { role: .Custom, content: [omp.core.Block.text("marker")], timestamp: 1 }
+    assert !d.deliver(m, "nextTurn", false, false, "s")
+    assert !d.deliver(m, "aside", true, true, "s")
+    assert !d.deliver(m, "followUp", true, true, "s")
+    d.edit({ mut b =>
+        assert b.excluded.len() == 2 && b.asides.is_empty() && b.follow_up.is_empty() && b.prompts.is_empty()
+        assert !b.trigger_next && b.next_messages("s").len() == 1
+        assert b.next_messages("s").is_empty()
+    })
+    assert !d.deliver(m, "nextTurn", true, false, "s")
+    assert d.edit({ mut b => b.trigger_next && b.next_messages("other").is_empty() && !b.trigger_next })
 }

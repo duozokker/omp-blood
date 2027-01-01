@@ -166,7 +166,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-029 (P1) `/` alone (or only slashes) means the workspace root for file tools, not the filesystem root. packages/coding-agent/src/tools/path-utils.ts:353
 - [x] FILE-030 (P1) Unicode spaces in a path are normalized to a plain space. packages/coding-agent/src/tools/path-utils.ts:42
 - [x] FILE-031 (P1) A missing path is searched as a unique suffix in the workspace (`**/<path>`, hidden files included, 5 s limit); exactly one hit is read and the text starts with "[Path 'x' not found; resolved to 'y' via suffix match]". packages/coding-agent/src/tools/path-utils.ts:1369, packages/coding-agent/src/tools/read-format.ts:781
-- [ ] FILE-032 (P1) A path that is found nowhere fails with "Path '<path>' not found" (plus a recovery hint when the name comes from a compacted conversation). packages/coding-agent/src/tools/read.ts:3141
+- [x] FILE-032 (P1) A path that is found nowhere fails with "Path '<path>' not found" (plus a recovery hint when the name comes from a compacted conversation). packages/coding-agent/src/tools/read.ts:3141 Tests — `FILE-032 only visible calls in the snapcompact span offer a missing path`, `binary files, wide lines, missing files and files found by their end`.
 - [x] FILE-033 (P1) Devices, FIFOs and sockets fail with "Cannot read '<path>': it is a FIFO, not a regular file or directory." (kinds: character device, block device, FIFO, socket, special file). packages/coding-agent/src/tools/read.ts:3147
 - [x] FILE-034 (P2) When a path does not exist the variants are tried in order: shell-escaped characters unescaped, narrow no-break space before AM/PM (macOS screenshots), NFD form, curly apostrophe, NFD plus curly. packages/coding-agent/src/tools/path-utils.ts:1321
 - [x] FILE-035 (P2) With `:raw` the suffix-match line is not put into the text, only into details. packages/coding-agent/src/tools/read-format.ts:65
@@ -221,7 +221,7 @@ Copy verbatim. Sizes in bytes.
 
 - [x] FILE-073 (P1) A directory read lists two levels: `.` first, then `  - name/ 3h` and `  - file.ts 1.2KB 5m` (relative age), newest first, hidden and ignored files included. packages/coding-agent/src/tools/read.ts:4210, packages/coding-agent/src/workspace-tree.ts:304
 - [x] FILE-074 (P1) The root listing is complete; each child directory shows at most 12 entries: the 11 newest, `- … N more`, then the oldest. packages/coding-agent/src/workspace-tree.ts:248, packages/coding-agent/src/workspace-tree.ts:320
-- [ ] FILE-075 (P1) An empty directory returns "(empty directory)"; failures "Cannot read directory: <message>". packages/coding-agent/src/tools/read.ts:4229
+- [x] FILE-075 (P1) An empty directory returns "(empty directory)"; failures "Cannot read directory: <message>". packages/coding-agent/src/tools/read.ts:4229 Tests — `reads answers like upstream`.
 - [x] FILE-076 (P2) `:N-M` and `:-N` page the listing: "[N more lines in listing. Use :M- to continue]", past the end "Line N is beyond end of listing (M lines total). …"; several ranges fail with "Multi-range line selectors are not supported for directory listings.". packages/coding-agent/src/tools/read.ts:4246, packages/coding-agent/src/tools/read.ts:3158
 - [ ] FILE-077 (P3) Unreadable child directories show ` [unreadable: <reason>]`; sockets, FIFOs and devices show their kind (`socket`, `fifo`, `char-device`, `block-device`) in place of the size. packages/coding-agent/src/workspace-tree.ts:304, packages/coding-agent/src/workspace-tree.ts:378
 
@@ -231,7 +231,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-079 (P1) An image file above 20 MiB fails with `Image file too large: <size> exceeds <limit> limit.` packages/coding-agent/src/tools/read.ts:2228, packages/coding-agent/src/utils/image-input.ts:5
 - [x] FILE-080 (P1) A model without image input gets a text block `Image metadata:` with `- MIME:`, `- Bytes:`, `- Dimensions:`, `- Channels:`, `- Alpha:` and the hint to read `<path>?q=<question>`; the hint is left out when `images.questionRouting` is `active`. packages/coding-agent/src/tools/read.ts:2202
 - [x] FILE-081 (P1) Images are shrunk to at most 1568x1568 and 500 KiB (JPEG quality 80, smallest side not below 200) and left untouched when already inside the box and at most a quarter of the byte limit; `images.noAutoResize` turns this off. packages/coding-agent/src/utils/image-resize.ts:45, packages/coding-agent/src/utils/image-resize.ts:512
-- [ ] FILE-082 (P1) Undecodable image data fails with `<label> is not a decodable <mime> image: <reason>`, reasons include `truncated JPEG data: no EOI marker` and `declared <a> but contains <b>`. packages/coding-agent/src/utils/image-input.ts:58, packages/coding-agent/src/utils/image-input.ts:138
+- [x] FILE-082 (P1) Undecodable image data fails with `<label> is not a decodable <mime> image: <reason>`, reasons include `truncated JPEG data: no EOI marker` and `declared <a> but contains <b>`. packages/coding-agent/src/utils/image-input.ts:58, packages/coding-agent/src/utils/image-input.ts:138 Tests — `images answers like upstream`.
 - [ ] FILE-083 (P2) WebP is never sent when `OMP_NO_WEBP=1` or the provider is `ollama`, `ollama-cloud`, `llama.cpp`, `lm-studio` or `local-server`. packages/coding-agent/src/utils/image-resize.ts:403, packages/coding-agent/src/utils/image-input.ts:15
 - [ ] FILE-084 (P2) `x.svg:img` (also `.svgz`) rasterizes with a longest edge of 2048; on other files the selector fails with `The ':img' selector only rasterizes .svg and .svgz files. Read a raster image such as PNG or JPEG without ':img'.`; a broken file says `Could not rasterize SVG: <reason>`. packages/coding-agent/src/tools/read.ts:2254, packages/coding-agent/src/utils/image-loading.ts:431
 - [ ] FILE-085 (P2) HEIF/HEIC and other non-web formats are transcoded with ffmpeg; tiled HEIF with an older ffmpeg fails with `ffmpeg <v> cannot decode tiled HEIF images such as camera photos; ffmpeg 8.1 or newer can.` packages/coding-agent/src/utils/video.ts:527
@@ -344,7 +344,7 @@ Copy verbatim. Sizes in bytes.
 
 - [x] FILE-166 (P1) Default text limits of tool results are 3000 lines, 50 KiB, and 512 characters per line where a tool sets no other cap. packages/coding-agent/src/tools/streaming-output.ts:13
 - [x] FILE-167 (P1) Cut output says `[Showing lines a-b of N. Use :M- to continue]`, with `(50KB limit)` when bytes were the reason. packages/coding-agent/src/tools/output-meta-format.ts:206, packages/coding-agent/src/tools/output-meta-format.ts:212
-- [ ] FILE-168 (P1) Tool output above `tools.artifactSpillThreshold` (50 KB) is saved in the session as `local://<N>.log`; the model gets the first `tools.artifactHeadBytes` (20 KB) and last `tools.artifactTailBytes` (20 KB, at most `tools.artifactTailLines` 500 lines) and `Read local://<N>.log for full output`. packages/coding-agent/src/tools/settings.ts:150, packages/coding-agent/src/tools/settings.ts:176, packages/coding-agent/src/tools/settings.ts:198, packages/coding-agent/src/tools/settings.ts:244, packages/coding-agent/src/tools/output-meta-format.ts:112
+- [x] FILE-168 (P1) Tool output above `tools.artifactSpillThreshold` (50 KB) is saved in the session as `local://<N>.log`; the model gets the first `tools.artifactHeadBytes` (20 KB) and last `tools.artifactTailBytes` (20 KB, at most `tools.artifactTailLines` 500 lines) and `Read local://<N>.log for full output`. packages/coding-agent/src/tools/settings.ts:150, packages/coding-agent/src/tools/settings.ts:176, packages/coding-agent/src/tools/settings.ts:198, packages/coding-agent/src/tools/settings.ts:244, packages/coding-agent/src/tools/output-meta-format.ts:112 Tests — `a long output is kept and its start and end are shown as the settings say`, `an output that is too long is cut where upstream cuts it`.
 - [x] FILE-169 (P1) The removed middle is marked `[…Nln elided…]`, or `[…NB elided…]` when it is one line or less. packages/coding-agent/src/tools/streaming-output.ts:619
 - [x] FILE-170 (P1) A head and tail result says `Showing lines 1-a and b-c of N; M middle lines (<size>) elided`. packages/coding-agent/src/tools/output-meta-format.ts:195
 - [ ] FILE-171 (P2) Command output lines are cut at `tools.outputMaxColumns` (768, 0 = off) with `…`, and the notice names the cap in characters or bytes and how to read the first cut line whole. packages/coding-agent/src/tools/settings.ts:222, packages/coding-agent/src/tools/output-meta-format.ts:251, packages/coding-agent/src/tools/output-meta-format.ts:259
@@ -796,10 +796,10 @@ Copy verbatim. Sizes in bytes.
 
 ### cfg:// settings
 
-- [ ] FILE-506 (P1) Bare `cfg://` prints the settings tree with choices, default and the first sentence of each description as comments; secrets are redacted. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
-- [ ] FILE-507 (P2) `cfg://<key>` shows type, default, source, current values and the description. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
-- [ ] FILE-508 (P2) An unknown key answers "Unknown setting: X…" with close names and "Read cfg:// for the full tree." packages/coding-agent/src/internal-urls/cfg-protocol.ts:219
-- [ ] FILE-509 (P2) Writing `cfg://<key>` changes the setting for this session, `cfg://<key>/save` for good. packages/coding-agent/src/internal-urls/cfg-protocol.ts:379 Open: `defaultThinkingLevel` does not switch the running session (upstream selector-controller.ts:923); saving a role that the session's model preset decides does not edit the preset (cfg-protocol.ts:190, 568).
+- [x] FILE-506 (P1) Bare `cfg://` prints the settings tree with choices, default and the first sentence of each description as comments; secrets are redacted. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
+- [x] FILE-507 (P2) `cfg://<key>` shows type, default, source, current values and the description. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
+- [x] FILE-508 (P2) An unknown key answers "Unknown setting: X…" with close names and "Read cfg:// for the full tree." packages/coding-agent/src/internal-urls/cfg-protocol.ts:219
+- [ ] FILE-509 (P2) Writing `cfg://<key>` changes the setting for this session, `cfg://<key>/save` for good. packages/coding-agent/src/internal-urls/cfg-protocol.ts:379 Open: only screen-cfg-level and screen-cfg-preset on a program that has them.
 - [ ] FILE-510 (P2) Every write needs the user's approval: subagents get "Subagents cannot change settings. …", sessions without a screen "Changing settings requires user approval, but this session has no interactive UI. …"; no answer in time has its own text. packages/coding-agent/src/internal-urls/cfg-protocol.ts:385, packages/coding-agent/src/internal-urls/cfg-protocol.ts:543
 - [ ] FILE-511 (P2) Writing a whole namespace is refused; a record setting takes a JSON patch in which null removes a key. packages/coding-agent/src/internal-urls/cfg-protocol.ts:436, packages/coding-agent/src/internal-urls/cfg-protocol.ts:165
 - [ ] FILE-512 (P2) The result says unchanged, declined or applied, and warns when an environment variable hides the new value. packages/coding-agent/src/internal-urls/cfg-protocol.ts:501
@@ -892,11 +892,11 @@ Copy verbatim. Sizes in bytes.
 
 ### Web addresses through read
 
-- [ ] FILE-575 (P1) `read` with an `http(s)://` address (also `www.…`, also with a collapsed `https:/x`) fetches the page and returns "URL: …", "Content-Type: …", "Method: …", an optional "Notes: …" line, "---" and the text. packages/coding-agent/src/tools/fetch.ts:159, packages/coding-agent/src/tools/fetch.ts:600
-- [ ] FILE-576 (P1) The text shown is cut at 300 lines or the byte limit of `read`; the whole text then goes to `local://<N>.log`. packages/coding-agent/src/tools/fetch.ts:59, packages/coding-agent/src/tools/fetch.ts:773
+- [x] FILE-575 (P1) `read` with an `http(s)://` address (also `www.…`, also with a collapsed `https:/x`) fetches the page and returns "URL: …", "Content-Type: …", "Method: …", an optional "Notes: …" line, "---" and the text. packages/coding-agent/src/tools/fetch.ts:159, packages/coding-agent/src/tools/fetch.ts:600 Tests — `what stands behind a web address`, `read and grep show web pages`.
+- [x] FILE-576 (P1) The text shown is cut at 300 lines or the byte limit of `read`; the whole text then goes to `local://<N>.log`. packages/coding-agent/src/tools/fetch.ts:59, packages/coding-agent/src/tools/fetch.ts:773 Tests — `read and grep show web pages`.
 - [x] FILE-577 (P1) `:raw` returns the body as sent, without header, site readers or browser; `:10-20`, `:5-10,20-30` and a tail count select lines of the result. packages/coding-agent/src/tools/fetch.ts:166, packages/coding-agent/src/tools/fetch.ts:598
 - [ ] FILE-578 (P1) The request times out after 30 seconds, capped by `tools.maxTimeout`. packages/coding-agent/src/tools/fetch.ts:583
-- [ ] FILE-579 (P1) PNG, JPEG, GIF and WebP are returned as an image, resized to at most 300 KiB; sources above 20 MiB are not shown and the note says why. packages/coding-agent/src/tools/fetch.ts:93, packages/coding-agent/src/tools/fetch.ts:94, packages/coding-agent/src/tools/fetch.ts:493
+- [x] FILE-579 (P1) PNG, JPEG, GIF and WebP are returned as an image, resized to at most 300 KiB; sources above 20 MiB are not shown and the note says why. packages/coding-agent/src/tools/fetch.ts:93, packages/coding-agent/src/tools/fetch.ts:94, packages/coding-agent/src/tools/fetch.ts:493 Duel `p1a-read-images` at 57528cb1.
 - [ ] FILE-580 (P2) Two range groups answer "URL selector has multiple range groups; combine them with commas (e.g. `:5-10,20-30`)."; others "Invalid URL line selector: X". packages/coding-agent/src/tools/fetch.ts:169, packages/coding-agent/src/tools/fetch.ts:175
 - [x] FILE-581 (P2) A payload labelled as an image that cannot be decoded answers "Fetched payload was labeled <type>, but bytes were not a valid image." packages/coding-agent/src/tools/fetch.ts:511
 - [ ] FILE-582 (P2) PDF, DOCX, PPTX, XLSX and EPUB are recognised by type, extension or `%PDF-` and converted to text with the note "Converted with markit"; 50 characters or fewer count as no usable output. packages/coding-agent/src/tools/fetch.ts:209, packages/coding-agent/src/tools/fetch.ts:538
@@ -910,7 +910,7 @@ Copy verbatim. Sizes in bytes.
 
 ### Shared file-system layer
 
-- [ ] FILE-590 (P1) One file system is used by the tools and by the built-in shell, so a shell command and a tool see the same files, addresses and errors. crates/vfs/src/lib.rs:1, crates/xfs/src/lib.rs:4
+- [x] FILE-590 (P1) One file system is used by the tools and by the built-in shell, so a shell command and a tool see the same files, addresses and errors. crates/vfs/src/lib.rs:1, crates/xfs/src/lib.rs:4 Duel `oe-fs-shared` at 57528cb1.
 - [ ] FILE-591 (P2) Path arithmetic never puts the working directory before an address, never climbs above `scheme://` with `..`, and percent-encodes names it joins. crates/vfs/src/path.rs:3
 - [ ] FILE-592 (P2) What one shell command changed is reported as a set of files by comparing contents before and after: temporary files that vanish, binary, very large and special files are left out. crates/vfs/src/changes.rs:3
 - [ ] FILE-593 (P2) A walk that starts on a local disk names network mounts it meets but does not enter them; a walk started on a network disk runs normally. crates/xfs/src/fs/mounts.rs:4
@@ -973,15 +973,15 @@ Copy verbatim. Sizes in bytes.
 
 ### Result details for front ends
 
-- [ ] FILE-638 (P1) A read result carries, where known: resolved path, directory flag, file size, total lines, cut statistics, summary counts, conflict count, suffix match from/to and the shown text with its start line; web reads carry address, final address, type, method and notes. packages/coding-agent/src/tools/details/read.ts:1, packages/coding-agent/src/tools/details/fetch.ts:1
+- [x] FILE-638 (P1) A read result carries, where known: resolved path, directory flag, file size, total lines, cut statistics, summary counts, conflict count, suffix match from/to and the shown text with its start line; web reads carry address, final address, type, method and notes. packages/coding-agent/src/tools/details/read.ts:1, packages/coding-agent/src/tools/details/fetch.ts:1 Tests — `reads answers like upstream`, `read and grep show web pages`.
 - [x] FILE-639 (P1) An edit result carries per file: path, diff, first changed line, operation (`create`, `delete`, `update`), move target, error text, diagnostics, old and new text. packages/coding-agent/src/tools/details/edit.ts:1
 - [x] FILE-640 (P1) A write result carries resolved path, diagnostics and whether the file was made executable. packages/coding-agent/src/tools/details/write.ts:1
-- [ ] FILE-641 (P1) `grep` and `glob` results carry counts, files, limits reached, missing paths and the shown text; `glob` also a timeout flag. packages/coding-agent/src/tools/details/grep.ts:1, packages/coding-agent/src/tools/details/glob.ts:1
+- [x] FILE-641 (P1) `grep` and `glob` results carry counts, files, limits reached, missing paths and the shown text; `glob` also a timeout flag. packages/coding-agent/src/tools/details/grep.ts:1, packages/coding-agent/src/tools/details/glob.ts:1 Tests — `grep answers like upstream`, `glob answers like upstream`.
 - [x] FILE-642 (P2) `ast_grep` and `ast_edit` results carry match or replacement counts, files searched, parse errors with their total, and for edits whether it was applied. packages/coding-agent/src/tools/details/ast-grep.ts:1, packages/coding-agent/src/tools/details/ast-edit.ts:1
 
 ### approval: modes and policies
 
-- [ ] FILE-643 (P1) `tools.approvalMode` is `yolo` by default; the others are `write`, `always-ask` and `always-ask-cached`; an unknown value counts as `yolo`, a call without settings as `always-ask`. packages/coding-agent/src/tools/settings.ts:451, packages/coding-agent/src/tools/approval.ts:117
+- [x] FILE-643 (P1) `tools.approvalMode` is `yolo` by default; the others are `write`, `always-ask` and `always-ask-cached`; an unknown value counts as `yolo`, a call without settings as `always-ask`. packages/coding-agent/src/tools/settings.ts:451, packages/coding-agent/src/tools/approval.ts:117 Tests — `every mix of tool, mode and person is decided as upstream decides it`, `an unknown mode counts as yolo`.
 - [x] FILE-644 (P1) Each call has a tier read, write or exec; `yolo` runs all, `write` runs read and write, `always-ask` runs only read without asking. packages/coding-agent/src/tools/approval.ts:213, packages/coding-agent/src/tools/approval.ts:547
 - [x] FILE-645 (P1) `--auto-approve` style contexts force `yolo` but still honour `deny` entries of `tools.approval`. packages/coding-agent/src/tools/approval.ts:117, packages/coding-agent/src/tools/approval.ts:484
 - [x] FILE-646 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
@@ -1007,16 +1007,16 @@ Copy verbatim. Sizes in bytes.
 
 ### approval: the question
 
-- [ ] FILE-660 (P1) The question reads `Allow tool: <name>`, for MCP tools `Origin: MCP server tool`, then `Reason: …` and the tool's details, else `Arguments:` with the values as indented text. packages/coding-agent/src/tools/approval.ts:761, packages/coding-agent/src/tools/approval.ts:749
+- [x] FILE-660 (P1) The question reads `Allow tool: <name>`, for MCP tools `Origin: MCP server tool`, then `Reason: …` and the tool's details, else `Arguments:` with the values as indented text. packages/coding-agent/src/tools/approval.ts:761, packages/coding-agent/src/tools/approval.ts:749 Tests — `the question names the tool, its origin, the reason and what it would do`.
 - [x] FILE-661 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
-- [ ] FILE-662 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143
+- [x] FILE-662 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143 Tests — `a question and its answer stand in the session file`.
 - [x] FILE-663 (P2) Grant labels: `Approve Directory: <path>`, `Always Approve Directory: <path>`, `Approve File`, `Always Approve File`, or `Approve`/`Always Approve` when the target is no file. packages/coding-agent/src/tools/approval.ts:894
 - [x] FILE-664 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
 - [x] FILE-665 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
 - [x] FILE-666 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
 - [x] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
 - [ ] FILE-668 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
-- [x] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
+- [x] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `Aborted: Cancelled` (recorded with 19.9.1). packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
 
 ## Gaps
 
