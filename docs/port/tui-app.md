@@ -385,7 +385,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Plan mode and plan review
 
-- [ ] APP-289 (P1) Entering plan mode switches to the plan model and says `Plan mode enabled. Plan file: <path>`; leaving restores model and tools and says `Plan mode disabled.` packages/coding-agent/src/modes/interactive-mode.ts:4958, packages/coding-agent/src/modes/interactive-mode.ts:5038
+- [x] APP-289 (P1) Entering plan mode switches to the plan model and says `Plan mode enabled. Plan file: <path>`; leaving restores model and tools and says `Plan mode disabled.` packages/coding-agent/src/modes/interactive-mode.ts:4958, packages/coding-agent/src/modes/interactive-mode.ts:5038
 - [x] APP-290 (P1) Entering is refused with `Exit goal mode first.`, `Exit vibe mode first.`, `Exit precise mode first.` or `Plan mode is unavailable in a --no-tools session.` packages/coding-agent/src/modes/interactive-mode.ts:4963
 - [x] APP-291 (P1) Leaving an active plan by the toggle asks `Exit plan mode?` / `This exits plan mode without approving a plan.` packages/coding-agent/src/modes/interactive-mode.ts:5788
 - [x] APP-292 (P1) A submitted plan opens the review `Plan mode - next step` with Approve and execute, Approve and compact context, Approve and keep context, Refine plan and Save. packages/coding-agent/src/modes/interactive-mode.ts:6426, packages/coding-agent/src/modes/interactive-mode.ts:6573
