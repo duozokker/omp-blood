@@ -168,15 +168,15 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-097 (P1) Same email in two orgs of an org-scoped provider stays two accounts; an org-less legacy row is upgraded by a login that carries the org. packages/ai/src/auth/sqlite-credential-store.ts:323
 - [x] AUTH-098 (P1) At load, duplicate OAuth rows of one identity are pruned keeping the newest. packages/ai/src/auth/pool.ts:471
 - [x] AUTH-099 (P2) Migration v7→v8 splits provider `singularityapi` into -dev (keys starting `sk-sapi-`) and -tech. packages/ai/src/auth/sqlite-credential-store.ts:1795
-- [ ] AUTH-100 (P2) A corrupt agent.db is preserved aside and recreated, salvaging readable credential and local-provider rows. packages/ai/src/auth/sqlite-credential-store.ts:1066
-- [ ] AUTH-101 (P2) Other processes' writes are noticed via data_version and a trigger-maintained auth_change_revision, and the in-memory pool reloads. packages/ai/src/auth/pool.ts:189
+- [x] AUTH-100 (P2) A corrupt agent.db is preserved aside and recreated, salvaging readable credential and local-provider rows. packages/ai/src/auth/sqlite-credential-store.ts:1066
+- [x] AUTH-101 (P2) Other processes' writes are noticed via data_version and a trigger-maintained auth_change_revision, and the in-memory pool reloads. packages/ai/src/auth/pool.ts:189
 - [x] AUTH-102 (P2) Tables auth_credential_blocks(credential_id, provider_key `<provider>:<type>`, block_scope, blocked_until_ms) keep the later of two expiries; expired rows are swept. packages/ai/src/auth/sqlite-credential-store.ts:1370
 - [x] AUTH-103 (P2) Table auth_credential_refresh_leases(credential_id, owner, expires_at_ms) is a cross-process refresh lock, taken over only once expired. packages/ai/src/auth/sqlite-credential-store.ts:1160
 - [x] AUTH-104 (P2) The same file holds cache(key,value,expires_at), usage_history, clients, client_usage and auth_broker_local_providers tables. packages/ai/src/auth/sqlite-credential-store.ts:1197
 - [x] AUTH-105 (P2) Sealing: AES-256-GCM, per-row 16-byte salt, key+nonce by HKDF-SHA256 info `omp credential v1`, data = base64(ciphertext+tag); master key 32 bytes in the OS vault (service `sh.omp.agent`, name `credential-key`). packages/ai/src/auth/credential-cipher.ts:55
-- [ ] AUTH-106 (P2) `auth.encrypt` (env OMP_AUTH_ENCRYPT): unset keeps the store's mode, fresh stores encrypt only when the vault answers without prompting (never over SSH, CI or Linux without display); false unseals; no vault leaves plaintext. packages/ai/src/auth/sqlite-credential-store.ts:769
+- [x] AUTH-106 (P2) `auth.encrypt` (env OMP_AUTH_ENCRYPT): unset keeps the store's mode, fresh stores encrypt only when the vault answers without prompting (never over SSH, CI or Linux without display); false unseals; no vault leaves plaintext. packages/ai/src/auth/sqlite-credential-store.ts:769
 - [ ] AUTH-107 (P2) Sealed rows that cannot be opened are skipped with a warning (different master key: log in again; vault locked: unlock), retried every 5 s; a request then fails with a sealed-credential error instead of \"no key\". packages/ai/src/auth/sqlite-credential-store.ts:992
-- [ ] AUTH-108 (P2) Disabled events are logged, delivered to listeners and buffered (max 32) until the first subscriber. packages/ai/src/auth/pool.ts:599
+- [x] AUTH-108 (P2) Disabled events are logged, delivered to listeners and buffered (max 32) until the first subscriber. packages/ai/src/auth/pool.ts:599
 - [ ] AUTH-109 (P3) Codex block scope `shared` is mirrored by triggers to `chat` and `spark` scopes and back for older binaries. packages/ai/src/auth/sqlite-credential-store.ts:1430
 - [x] AUTH-110 (P3) Rekey reseals all sealed auth_credentials and user_secrets rows, restores the previous vault key on failure, else raises CredentialRekeyError with the previous key. packages/ai/src/auth/sqlite-credential-store.ts:910
 - [ ] AUTH-111 (P3) Extensions may lend OAuth logins (credential source polled every 60 s): ids ≥ 2^52, never written to disk, refresh token replaced by the remote sentinel, a stored account of the same identity wins, refresh refetches and errors say `Lent <p> login unavailable: …`. packages/ai/src/auth/sources.ts:148
@@ -222,9 +222,9 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-139 (P1) Hard auth failure after refresh: invalidated-token errors delete the credential; other 401s mark it suspect and block 60 s; switched only if a sibling exists. packages/ai/src/auth/rotation.ts:592
 - [x] AUTH-140 (P2) Model-entitlement and account-policy refusals block only that model (`model-policy:<id>`) or account; organization-policy blocks last 7 days; model-only rate limits use `model-limit:<id>`. packages/ai/src/auth/blocks.ts:39
 - [x] AUTH-141 (P2) A requested model the account is simply not entitled to by name mismatch does not rotate. packages/ai/src/auth/rotation.ts:592
-- [ ] AUTH-142 (P2) A healthy live usage report (younger than 5 min, reset within 60 s of the block) clears a stale usage-limit block and logs it; auth, policy and service-tier blocks are never cleared by reports. packages/ai/src/auth/blocks.ts:728
+- [x] AUTH-142 (P2) A healthy live usage report (younger than 5 min, reset within 60 s of the block) clears a stale usage-limit block and logs it; auth, policy and service-tier blocks are never cleared by reports. packages/ai/src/auth/blocks.ts:728
 - [ ] AUTH-143 (P2) A refused service tier is remembered per credential+model without blocking standard speed. packages/ai/src/auth/blocks.ts:71
-- [ ] AUTH-144 (P3) SQLite corruption in the block store is logged once and blocks then live in memory only. packages/ai/src/auth/blocks.ts:132
+- [x] AUTH-144 (P3) SQLite corruption in the block store is logged once and blocks then live in memory only. packages/ai/src/auth/blocks.ts:132
 
 ### Auth retry policy
 
@@ -311,8 +311,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 ### Saved rate-limit resets
 
 - [ ] AUTH-215 (P2) Settings codexResets.autoRedeem5h/autoRedeemWeekly and claudeResets.autoRedeem5h/autoRedeemWeekly/autoRedeemFable take unset, yes or no; minBlockedMinutes 60, keepCredits 0, salvageHorizonHours 12, codexResets.expirySalvage true packages/coding-agent/src/session/settings.ts:1732
-- [ ] AUTH-216 (P2) A usage summary reports banked and redeemable reset counts, soonest expiry and why unusable: server reason, `cooldown until <t>`, `blocked by <windows>`, credit status, `not eligible`, `not usable right now` packages/coding-agent/src/session/usage-display.ts:134
-- [ ] AUTH-217 (P2) Listing resets covers openai-codex, anthropic and stencil in parallel over stored accounts, probing the active account first, one account at a time packages/coding-agent/src/session/agent-session.ts:20020
+- [x] AUTH-216 (P2) A usage summary reports banked and redeemable reset counts, soonest expiry and why unusable: server reason, `cooldown until <t>`, `blocked by <windows>`, credit status, `not eligible`, `not usable right now` packages/coding-agent/src/session/usage-display.ts:134
+- [x] AUTH-217 (P2) Listing resets covers openai-codex, anthropic and stencil in parallel over stored accounts, probing the active account first, one account at a time packages/coding-agent/src/session/agent-session.ts:20020
 - [x] AUTH-218 (P2) Codex resets: GET wham/rate-limit-reset-credits and POST .../consume with Bearer and ChatGPT-Account-Id; outcome code `reset` is success, `already_redeemed` and `no_credit` are terminal packages/ai/src/usage/openai-codex-reset.ts:27
 - [x] AUTH-219 (P2) Claude resets come from the usage payload (cedar_ember and juniper_tide programs) with eligibility, cooldown, grant list, clears/blocking windows; any malformed grant invalidates the whole inventory packages/ai/src/usage/claude-reset.ts:205
 - [x] AUTH-220 (P2) Claude redeem refuses with codes unknown_program, unavailable (reason credit_not_usable), invalid_credit, invalid_request, invalid_base_url, network_error, malformed_response, auth_error, organization_unavailable packages/ai/src/usage/claude-reset.ts:585
@@ -332,7 +332,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-234 (P2) /usage marks expiring resets `soon` within 7 days and `imminent` within 24h, with whether they are auto, ask or off under current settings packages/coding-agent/src/session/reset-expiry.ts:82
 - [x] AUTH-235 (P2) With retry.waitForUsageReset the turn sleeps to the reset time, polling every 5s and resuming early when a new unblocked account was logged in packages/coding-agent/src/session/usage-reset-wait.ts:36
 - [ ] AUTH-236 (P3) Stencil saved resets list with ETag and retry-after and redeem with JSON POST; a response code other than `reset` is returned as the failure code packages/ai/src/usage/stencil-reset.ts:65
-- [ ] AUTH-237 (P3) Every reset spend is logged at info `reset spend` with provider, credential id, credit id, trigger blocked/sweep/manual and result code packages/coding-agent/src/session/reset-fence.ts:56
+- [x] AUTH-237 (P3) Every reset spend is logged at info `reset spend` with provider, credential id, credit id, trigger blocked/sweep/manual and result code packages/coding-agent/src/session/reset-fence.ts:56
 
 ### Usage display rules
 
@@ -380,9 +380,9 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 - [ ] AUTH-271 (P3) `omp auth-gateway serve` needs a configured broker (else `… requires OMP_AUTH_BROKER_URL …The gateway is itself a broker client.`), listens on 127.0.0.1:4000 by default and prints URL, token file and upstream broker packages/coding-agent/src/cli/auth-gateway-cli.ts:398
 - [ ] AUTH-272 (P3) Gateway token lives in <config root>/auth-gateway.token (0600); `token` prints it, --regenerate replaces it; --no-auth disables auth with a printed warning and cannot be combined with --clients packages/coding-agent/src/cli/auth-gateway-cli.ts:401
-- [ ] AUTH-273 (P3) OPTIONS is answered 204 with CORS headers without auth; GET /healthz returns {ok,version}; a bad bearer is 401 {"error":"unauthorized"}; a gateway token appearing outside Authorization is 400 `gateway bearer token outside Authorization` packages/ai/src/auth-gateway/server.ts:1118
-- [ ] AUTH-274 (P3) --clients file maps name to {tokenSha256, models?, accounts?}; any unknown field or malformed entry rejects the whole file, errors never echo values packages/ai/src/auth-gateway/clients.ts:1
-- [ ] AUTH-275 (P3) The clients file is re-read on a timer; a rejected new file refuses every client token until fixed (logged error) packages/coding-agent/src/cli/auth-gateway-cli.ts:157
+- [x] AUTH-273 (P3) OPTIONS is answered 204 with CORS headers without auth; GET /healthz returns {ok,version}; a bad bearer is 401 {"error":"unauthorized"}; a gateway token appearing outside Authorization is 400 `gateway bearer token outside Authorization` packages/ai/src/auth-gateway/server.ts:1118
+- [x] AUTH-274 (P3) --clients file maps name to {tokenSha256, models?, accounts?}; any unknown field or malformed entry rejects the whole file, errors never echo values packages/ai/src/auth-gateway/clients.ts:1
+- [x] AUTH-275 (P3) The clients file is re-read on a timer; a rejected new file refuses every client token until fixed (logged error) packages/coding-agent/src/cli/auth-gateway-cli.ts:157
 - [ ] AUTH-276 (P3) A scoped client may call only granted models (exact provider/id or provider/*; [] none), and `accounts` pins per-provider OAuth accounts with no sibling or API-key fallback and doubles as a provider allow-list packages/ai/src/auth-gateway/clients.ts:1
 - [ ] AUTH-277 (P3) Scoped clients get 403 on gateway-wide routes /v1/usage and /v1/credentials/check, and their chat requests lose attribution, billing, transport options and upstream headers packages/ai/src/auth-gateway/server.ts:995
 - [ ] AUTH-278 (P3) A removed client is refused on its next request or tunnel turn; requests already admitted keep their restriction until they finish packages/ai/src/auth-gateway/clients.ts:1
@@ -397,8 +397,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [ ] AUTH-284 (P3) Unsupported options (parallelToolCalls, previousResponseId, seed, logitBias, user) are dropped with a debug log packages/ai/src/auth-gateway/server.ts:295
 - [ ] AUTH-285 (P3) Stencil speed header selects fast/ultrafast service tier only for unscoped callers: 403 `This client cannot select a Stencil speed`, 400 `Unsupported Stencil speed for this model` packages/ai/src/auth-gateway/server.ts:542
 - [ ] AUTH-286 (P3) POST /v1/pi/stream carries omp's native request and event stream; GET /v1/pi/models returns the served catalog as specs packages/ai/src/auth-gateway/server.ts:1015
-- [ ] AUTH-287 (P3) GET /v1/models lists each served model once as provider/id with owned_by, api, display_name, context_length, max_output_tokens, input_modalities (no video), supports_tools only when false, kind when not chat packages/ai/src/auth-gateway/server.ts:838
-- [ ] AUTH-288 (P3) GET /v1/usage and /v1/credentials/check expose usage reports and per-credential health packages/ai/src/auth-gateway/server.ts:994
+- [x] AUTH-287 (P3) GET /v1/models lists each served model once as provider/id with owned_by, api, display_name, context_length, max_output_tokens, input_modalities (no video), supports_tools only when false, kind when not chat packages/ai/src/auth-gateway/server.ts:838
+- [x] AUTH-288 (P3) GET /v1/usage and /v1/credentials/check expose usage reports and per-credential health packages/ai/src/auth-gateway/server.ts:994
 - [ ] AUTH-289 (P3) Media routes: images generations/edits, audio speech/transcriptions, embeddings, rerank, videos and systemone (/v1/systemone and /alpha/decisions), each with 400/404 model errors packages/ai/src/auth-gateway/server.ts:1022
 - [ ] AUTH-290 (P3) /v1/spotlight proxies to Stencil Cloud: 415 for encodings other than identity/gzip/zstd, 413 oversize, 504 after 120s, 502 unreachable packages/ai/src/auth-gateway/routes/spotlight.ts:24
 - [ ] AUTH-291 (P3) GET /v1/tunnel upgrades to a WebSocket delta tunnel (426 without the subprotocol) that routes each REQ like a POST, re-checking client admission per turn packages/ai/src/auth-gateway/server.ts:1146

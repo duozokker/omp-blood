@@ -125,7 +125,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-068 (P2) `/restart` restarts omp with the same launch flags and resumes this session and its running subagents. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:1002
 - [ ] APP-069 (P2) `/btw [question]` asks a side question or opens the BTW history; `/tan <work>` starts a background agent on side work; a draft that was not sent returns to the editor, images included. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:768, packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:776
 - [ ] APP-070 (P2) `/omfg <complaint>` and `/cleanse [request] [--all]` take text only; a draft with images is refused and returned to the editor. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:784, packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:792
-- [ ] APP-071 (P2) `/memory` with view, stats, diagnose, queue, sync, clear, reset, enqueue, rebuild and `mm list|show|refresh|history|seed|delete|reload`. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:840
+- [x] APP-071 (P2) `/memory` with view, stats, diagnose, queue, sync, clear, reset, enqueue, rebuild and `mm list|show|refresh|history|seed|delete|reload`. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:840
 - [ ] APP-072 (P2) `/jobs [full]` opens the jobs view, `/jobs kill <id>|all` cancels only jobs of this session: `Cancelled background job <id>.`, `No running background job with id "<id>".`, `No running background jobs to cancel.` packages/coding-agent/src/slash-commands/builtin-session.ts:558, packages/coding-agent/src/slash-commands/builtin-session.ts:163
 - [ ] APP-073 (P2) `/usage reset` opens the reset picker, `/usage reset <provider>/<credential id>[:<credit id>]` or `<provider>/active` spends a saved rate-limit reset. packages/coding-agent/src/slash-commands/builtin-session.ts:135, packages/coding-agent/src/slash-commands/builtin-session.ts:605
 - [ ] APP-074 (P2) `/session pin [account]` pins a stored OAuth account of the current provider by number, email or account id, and `/session unpin` returns to automatic choice; both refuse while streaming; an ambiguous match lists the numbers. packages/coding-agent/src/slash-commands/builtin-session.ts:182, packages/coding-agent/src/slash-commands/builtin-session.ts:223
@@ -140,8 +140,8 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-083 (P2) `/pause` freezes the main agent, subagents and advisors behind a full-screen pause screen, refreshed every second, and ends with `Resumed after <duration> — agents are running again.`; the gate is released even if the screen fails. packages/coding-agent/src/slash-commands/builtin-control.ts:64
 - [x] APP-084 (P2) `/forget-approvals` clears the remembered file and folder approvals: `Remembered approvals forgotten; the next read or write asks again.` packages/coding-agent/src/slash-commands/builtin-control.ts:172
 - [ ] APP-085 (P2) `/commit [instructions]` hands the agent a draft of its own changes with the last 5 commit subjects; without the eval tool and `commit.enabled` it answers `/commit needs the eval tool and the \`commit.enabled\` setting.` packages/coding-agent/src/slash-commands/builtin-commit.ts:13
-- [ ] APP-086 (P3) `/stats [--port <port>] [--host <host>]` starts the local stats dashboard and shows its address; `Stats dashboard failed: <error>`. packages/coding-agent/src/slash-commands/builtin-session.ts:614
-- [ ] APP-087 (P3) `/perf [days]` shows the CPU sampling report. packages/coding-agent/src/slash-commands/builtin-session.ts:655
+- [x] APP-086 (P3) `/stats [--port <port>] [--host <host>]` starts the local stats dashboard and shows its address; `Stats dashboard failed: <error>`. packages/coding-agent/src/slash-commands/builtin-session.ts:614
+- [x] APP-087 (P3) `/perf [days]` shows the CPU sampling report. packages/coding-agent/src/slash-commands/builtin-session.ts:655
 - [ ] APP-088 (P3) `/live` starts realtime voice; `/record` starts or stops recording the screen for `omp play`. packages/coding-agent/src/slash-commands/builtin-control.ts:145, packages/coding-agent/src/slash-commands/builtin-control.ts:154
 
 ### Slash commands: sharing, collab, copy, plugins, skills
@@ -163,7 +163,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-103 (P2) `/skills` with search, install (`-g`/`--global`), installed, update, learned, forget, help; installing a skill with scripts asks `Install skill with scripts?`; no change: `Registry skills are already up to date.` packages/coding-agent/src/slash-commands/builtin-skills.ts:102, packages/coding-agent/src/slash-commands/builtin-skills.ts:86
 - [x] APP-104 (P2) `/skills learned` lists learned skills with updated/created date, generator, session count, projects and latest session; `/skills forget <name>` deletes one. packages/coding-agent/src/slash-commands/builtin-skills.ts:40, packages/coding-agent/src/slash-commands/builtin-skills.ts:174
 - [ ] APP-105 (P2) Commands allowed for a focused subagent: btw, copy, effort, export, jobs (list only), model, retry, switch, usage (show only), advisor, changelog, computer, context, debug, dirs, dump, extended-context, fast, memory (read only), reload, rename, sampling, session info, share, skillful, slow, stats, todo (bare), tools, trace, ultrafast. packages/coding-agent/src/slash-commands/subagent-commands.ts:30
-- [ ] APP-106 (P3) `/trace` opens this session's trace in the stats dashboard; without a file: `No session file yet — send a message first.` packages/coding-agent/src/slash-commands/builtin-collaboration.ts:231
+- [x] APP-106 (P3) `/trace` opens this session's trace in the stats dashboard; without a file: `No session file yet — send a message first.` packages/coding-agent/src/slash-commands/builtin-collaboration.ts:231
 
 ### Slash command completion and hints
 
@@ -653,11 +653,11 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-497 (P2) The secret prompt shows only first and last characters; Enter without a name protects it for this session, a name saves it as `@s:<name>`. packages/coding-agent/src/ui/overlays/panels/secret-paste-prompt.tsx:35, packages/coding-agent/src/ui/overlays/panels/secret-paste-prompt.tsx:80
 - [ ] APP-498 (P2) The pause screen says whether work has settled, with the counts of open turns and jobs; Enter, Space, Esc and Ctrl+C resume. packages/coding-agent/src/ui/overlays/panels/pause-screen.tsx:42, packages/coding-agent/src/ui/overlays/panels/pause-screen.tsx:45
 - [ ] APP-499 (P2) The move dialog completes folders (8 at most) with Tab and confirms with Enter. packages/coding-agent/src/ui/overlays/panels/move-overlay.tsx:19
-- [ ] APP-500 (P2) The `/cleanse` view shows checkers, repair lanes with their files and tokens and ends with Clean, Diagnostics remain, No runnable checker, Cancelled or Error. packages/coding-agent/src/ui/overlays/panels/cleanse-panel.tsx:2, packages/coding-agent/src/ui/overlays/panels/cleanse-panel.tsx:81
+- [x] APP-500 (P2) The `/cleanse` view shows checkers, repair lanes with their files and tokens and ends with Clean, Diagnostics remain, No runnable checker, Cancelled or Error. packages/coding-agent/src/ui/overlays/panels/cleanse-panel.tsx:2, packages/coding-agent/src/ui/overlays/panels/cleanse-panel.tsx:81
 - [ ] APP-501 (P2) The `/omfg` view streams the drafted rule and ends saved, not saved, cancelled or with `Could not create rule.` packages/coding-agent/src/ui/overlays/panels/omfg-panel.tsx:2
 - [ ] APP-502 (P2) The result comparison sheet shows original and shaped text line by line with the reason, score and budget of each cut. packages/coding-agent/src/ui/overlays/panels/spotlight-sheet.tsx:2
 - [ ] APP-503 (P3) An early weekly reset or a new saved reset is celebrated with a card and fireworks. packages/coding-agent/src/ui/overlays/panels/codex-reset-fireworks.tsx:2
-- [ ] APP-504 (P3) The performance report shows busy time per thread, heaviest functions and stalls of 50 ms and more. packages/coding-agent/src/ui/overlays/panels/perf-report.tsx:2, packages/coding-agent/src/ui/overlays/panels/perf-report.tsx:252
+- [x] APP-504 (P3) The performance report shows busy time per thread, heaviest functions and stalls of 50 ms and more. packages/coding-agent/src/ui/overlays/panels/perf-report.tsx:2, packages/coding-agent/src/ui/overlays/panels/perf-report.tsx:252
 
 ### Settings screen
 
@@ -818,7 +818,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-620 (P2) `/omfg <complaint>` lets the model write a rule against what went wrong, tests it on earlier replies, tries at most 3 times and then offers project, global or `Amend with feedback…`. packages/coding-agent/src/modes/controllers/omfg-controller.ts:37, packages/coding-agent/src/modes/controllers/omfg-controller.ts:224
 - [ ] APP-621 (P2) A rule that matched nothing asks `Couldn't confirm this rule matches the conversation. Save anyway?`; an existing file asks `Overwrite TTSR rule?`. packages/coding-agent/src/modes/controllers/omfg-controller.ts:115, packages/coding-agent/src/modes/controllers/omfg-controller.ts:254
 - [ ] APP-622 (P2) A saved rule works at once in the running session. packages/coding-agent/src/modes/controllers/omfg-controller.ts:267
-- [ ] APP-623 (P2) `/cleanse [request] [--all] [--tests] [-n <agents>] [-m <model>]` offers the project's checkers or an own request and runs one at a time; Esc stops a run, then closes the panel. packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts:28, packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts:40
+- [x] APP-623 (P2) `/cleanse [request] [--all] [--tests] [-n <agents>] [-m <model>]` offers the project's checkers or an own request and runs one at a time; Esc stops a run, then closes the panel. packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts:28, packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts:40
 
 ### Side answers while the agent works
 
@@ -846,13 +846,13 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Background jobs: widgets and captions
 
-- [ ] APP-639 (P2) A background command older than 15 s with at least 3 lines gets a widget described once by the `widget` model role; from then on the numbers come from its output without the model (`async.widgets`, default on). packages/coding-agent/src/job-widgets/registry.ts:42, packages/coding-agent/src/job-widgets/registry.ts:52
+- [x] APP-639 (P2) A background command older than 15 s with at least 3 lines gets a widget described once by the `widget` model role; from then on the numbers come from its output without the model (`async.widgets`, default on). packages/coding-agent/src/job-widgets/registry.ts:42, packages/coding-agent/src/job-widgets/registry.ts:52
 - [ ] APP-640 (P2) Until then, and when the model declines, the job shows its newest output line. packages/coding-agent/src/job-widgets/registry.ts:71, packages/coding-agent/src/job-widgets/runtime.ts:639
-- [ ] APP-641 (P2) A widget has a title (48 characters), at most 12 rules and 4 blocks of the kinds spark, bars, meter, stat, grid and text. packages/coding-agent/src/job-widgets/spec.ts:157, packages/coding-agent/src/job-widgets/spec.ts:777
-- [ ] APP-642 (P2) A description is checked against sample lines and refused when no rule matches, a field is unknown, or a total or target appears nowhere in the job; one retry with the reason, at most 3 requests per job. packages/coding-agent/src/job-widgets/spec.ts:315, packages/coding-agent/src/job-widgets/registry.ts:34
-- [ ] APP-643 (P2) After 200 lines without a match and 90 s without new data the widget is described anew. packages/coding-agent/src/job-widgets/registry.ts:36, packages/coding-agent/src/job-widgets/registry.ts:294
-- [ ] APP-644 (P2) Secrets are removed from output samples before they are sent to the model. packages/coding-agent/src/job-widgets/author.ts:49
-- [ ] APP-645 (P2) Numbers print with at most 2 decimals and `12.3k` from 10000 on, trends as `▲ 15%` or `▼ 3.2%`. packages/coding-agent/src/job-widgets/format.ts:8, packages/coding-agent/src/job-widgets/format.ts:44
+- [x] APP-641 (P2) A widget has a title (48 characters), at most 12 rules and 4 blocks of the kinds spark, bars, meter, stat, grid and text. packages/coding-agent/src/job-widgets/spec.ts:157, packages/coding-agent/src/job-widgets/spec.ts:777
+- [x] APP-642 (P2) A description is checked against sample lines and refused when no rule matches, a field is unknown, or a total or target appears nowhere in the job; one retry with the reason, at most 3 requests per job. packages/coding-agent/src/job-widgets/spec.ts:315, packages/coding-agent/src/job-widgets/registry.ts:34
+- [x] APP-643 (P2) After 200 lines without a match and 90 s without new data the widget is described anew. packages/coding-agent/src/job-widgets/registry.ts:36, packages/coding-agent/src/job-widgets/registry.ts:294
+- [x] APP-644 (P2) Secrets are removed from output samples before they are sent to the model. packages/coding-agent/src/job-widgets/author.ts:49
+- [x] APP-645 (P2) Numbers print with at most 2 decimals and `12.3k` from 10000 on, trends as `▲ 15%` or `▼ 3.2%`. packages/coding-agent/src/job-widgets/format.ts:8, packages/coding-agent/src/job-widgets/format.ts:44
 - [ ] APP-646 (P2) A long or combined shell command gets one plain sentence saying what it does (at most 200 characters); a simple one up to 60 characters gets none. packages/coding-agent/src/job-widgets/caption.ts:26, packages/coding-agent/src/job-widgets/caption.ts:33
 
 ### Agent activity feed
