@@ -263,7 +263,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Text field: editing
 
-- [ ] TUI-174 (P1) The field wraps by words to its width, a longer word breaks by graphemes, whitespace at a soft break belongs to the row it ends; only changed lines are re-wrapped. packages/tui/src/term/painters/editor.ts:87
+- [x] TUI-174 (P1) The field wraps by words to its width, a longer word breaks by graphemes, whitespace at a soft break belongs to the row it ends; only changed lines are re-wrapped. packages/tui/src/term/painters/editor.ts:87
 - [x] TUI-175 (P1) Cursor left/right moves by grapheme; with a selection and no shift it collapses to that side. packages/tui/src/term/widgets/editor.ts:331
 - [x] TUI-176 (P1) Word motion and word delete treat runs of word chars, CJK, punctuation and blanks separately; an apostrophe or hyphen between word chars stays inside the word. packages/tui/src/term/widgets/editor.ts:67
 - [x] TUI-177 (P1) Home/End go to the logical line start/end. packages/tui/src/term/widgets/editor.ts:349
@@ -296,10 +296,10 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Composer: modes, chips, ghosts
 
-- [ ] TUI-201 (P1) A draft starting `!`/`!!` is bash mode, `$`/`$$` Python, `?` a /btw question: sigil and border take the mode colour (dimmed for the excluded doubles) and a title says `Runs in your shell` / `Runs in Python` / `Asks a /btw side question` (`· not sent to the model`). packages/coding-agent/src/ui/composer/composer.tsx:420 — built and tested in tui, nothing calls it yet.
+- [x] TUI-201 (P1) A draft starting `!`/`!!` is bash mode, `$`/`$$` Python, `?` a /btw question: sigil and border take the mode colour (dimmed for the excluded doubles) and a title says `Runs in your shell` / `Runs in Python` / `Asks a /btw side question` (`· not sent to the model`). packages/coding-agent/src/ui/composer/composer.tsx:420
 - [x] TUI-202 (P1) A paste over 10 lines or 1000 characters collapses into a text chip `📄 #N` showing `+N lines` or `N chars`; it expands to the full text on submit. packages/coding-agent/src/ui/composer/attachments.ts:35
 - [x] TUI-203 (P1) Chips (paste, image, video, audio, file, skill, mention, secret) are atomic: the caret never rests inside, one delete removes the whole, copy/cut/yank keep them, numbering is compacted after removal. packages/coding-agent/src/ui/composer/atom-doc.ts:100
-- [ ] TUI-204 (P1) Above the composer one card per attachment is shown (hidden when none): title token, preview lines or picture with pixel size, `Loading…` with progress; a failed load removes the chip; a submit waits for loads. packages/coding-agent/src/ui/composer/chips.tsx:30 — built and tested in tui, nothing calls it yet.
+- [x] TUI-204 (P1) Above the composer one card per attachment is shown (hidden when none): title token, preview lines or picture with pixel size, `Loading…` with progress; a failed load removes the chip; a submit waits for loads. packages/coding-agent/src/ui/composer/chips.tsx:30
 - [x] TUI-205 (P1) The dim ghost at the line end is, in order: selected completion hint, shown prediction, ` Tab N more`, the command's argument hint, the word completion. packages/coding-agent/src/ui/composer/composer.tsx:1665
 - [ ] TUI-206 (P2) Images restored from history are re-linked so their chips open the file again. packages/coding-agent/src/ui/composer/composer.tsx:1889
 - [x] TUI-207 (P2) Magic keywords in prose (not in code) glow with a moving 14-stop HSL gradient, 1800 ms per sweep, still under reduced motion; `magicKeywords.enabled` and per-word settings gate them. packages/coding-agent/src/ui/composer/magic-keywords.ts:40
@@ -337,7 +337,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 ### Symbols, spinners, key labels
 
-- [ ] TUI-233 (P1) `symbolPreset` `unicode` (default) | `nerd` | `ascii` picks ~330 glyphs (symbols.json); theme JSON may set `symbols.preset`, `overrides` (unknown keys logged and ignored) and `spinnerFrames` (array or `{status,activity}`); setting beats theme. packages/tui/src/theme/symbols.ts:88
+- [x] TUI-233 (P1) `symbolPreset` `unicode` (default) | `nerd` | `ascii` picks ~330 glyphs (symbols.json); theme JSON may set `symbols.preset`, `overrides` (unknown keys logged and ignored) and `spinnerFrames` (array or `{status,activity}`); setting beats theme. packages/tui/src/theme/symbols.ts:88
 - [x] TUI-234 (P1) Loading spinner is `⣾⣽⣻⢿⡿⣟⣯⣷` (ascii `[|] [/] [-] [\]`, nerd circle frames) at about 80 ms; activity spinner `⠙⠸⢰⣠⣄⡆⠇⠋` at about 33 ms. packages/tui/src/theme/data/symbols.json:1
 - [x] TUI-235 (P1) Box chrome uses rounded corners `╭╮╰╯` with sharp tees/cross; markdown tables use sharp corners; overrides of `boxRound.*` restyle borders. packages/tui/src/theme/symbols.ts:70
 - [x] TUI-236 (P1) Key labels: modifiers in order ctrl, alt, shift, super, using preset glyphs (mac variants on darwin) joined with `+` after letter labels; named keys (esc, enter, space, tab, arrows…) use glyphs, Home/End/PgUp/PgDn/Ins words; bare single letters stay as written, else uppercased; several keys join with `/`. packages/tui/src/theme/keys.ts:95
@@ -450,7 +450,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-314 (P1) `card` is a rounded box with head in the top edge and border in the status colour; collapsed with a preview keeps N rows then `… N more lines`; the generic `tool` has a head line (status, title, target, meta, badges, exit code) over its body. packages/tui/src/term/painters/card.ts:22
 - [x] TUI-315 (P1) `section`s show `▸`/`▾` and run time, children indented two cells; a collapsed one shows its head only. packages/tui/src/term/painters/section.ts:1
-- [ ] TUI-316 (P1) `code`: highlighted source with optional line numbers (dim `…` where numbers jump, marked lines `*`), wrap under the gutter or cut. packages/tui/src/term/painters/code.ts:1 — built and tested in tui, nothing calls it yet.
+- [x] TUI-316 (P1) `code`: highlighted source with optional line numbers (dim `…` where numbers jump, marked lines `*`), wrap under the gutter or cut. packages/tui/src/term/painters/code.ts:1
 - [x] TUI-317 (P1) `diff`: gutter rows `-12│old` `+13│new`, context muted and highlighted, `…` between hunks, wrapping under the gutter; accepts unified or compact text. packages/tui/src/term/painters/diff.ts:1
 - [x] TUI-318 (P1) `editor`/`input` paint: word wrap with grapheme fallback, block/underline/bar caret, inverse selection, dim ghost text, right-aligned placeholder, windowed by maxLines. packages/tui/src/term/painters/editor.ts:1
 - [x] TUI-319 (P1) `image` draws through kitty/iTerm2/SIXEL at natural size, only shrinking; otherwise the muted `alt` text in the same rows. packages/tui/src/term/painters/image.ts:1
