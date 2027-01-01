@@ -406,9 +406,7 @@ const POINTER_ACTIONS = new Set(["click", "dblclick", "hover", "check", "drag", 
 // Keys go wherever focus is, and a modal dialog leaves the page behind it unfocusable, so these refuse an element a
 // modal dialog covers. Under any other layer focus still reaches the element and the keys with it.
 const KEY_ACTIONS = new Set(["type", "fill", "press"]);
-const ENABLED_ACTIONS = new Set(["click", "dblclick", "check", "type", "fill", "press", "upload"]);
-const EDIT_ACTIONS = new Set(["type", "fill"]);
-const SETTER_INPUT_TYPES = new Set(["date", "datetime-local", "month", "week", "time", "color", "range"]);
+const ENABLED_ACTIONS = new Set(["click", "dblclick", "check", "press", "upload"]);
 const UNTYPABLE_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset", "image", "hidden", "file"]);
 const TRIVIAL_VALUE_INPUT_TYPES = new Set(["checkbox", "image", "radio"]);
 const HANDLE_ATTR = "data-omp-tern-handle";
@@ -625,18 +623,6 @@ const hiddenReason = el => {
 };
 const isEnabled = el => !el.matches(":disabled") && el.getAttribute("aria-disabled") !== "true";
 const isChecked = el => (typeof el.checked === "boolean" ? el.checked : el.getAttribute("aria-checked") === "true");
-const isEditable = (el, action) => {
-	const tag = el.localName;
-	if (tag === "textarea") return !el.readOnly;
-	if (tag === "input") {
-		const type = inputType(el);
-		if (UNTYPABLE_INPUT_TYPES.has(type)) return false;
-		if (action === "type" && (type === "color" || type === "range")) return false;
-		return !el.readOnly;
-	}
-	if (tag === "select") return action === "fill";
-	return !!el.isContentEditable;
-};
 const isTextEditable = el => {
 	if (!el) return false;
 	if (el.localName === "textarea") return !el.readOnly && !el.disabled;
@@ -674,22 +660,6 @@ const fileInputOf = el => {
 		return el.control;
 	}
 	return null;
-};
-const setNativeValue = (el, value) => {
-	let proto = Object.getPrototypeOf(el);
-	let descriptor;
-	while (proto && !(descriptor = Object.getOwnPropertyDescriptor(proto, "value"))) proto = Object.getPrototypeOf(proto);
-	if (descriptor && descriptor.set) descriptor.set.call(el, value);
-	else el.value = value;
-};
-const selectContents = el => {
-	const selection = getSelection();
-	if (!selection) return;
-	const range = document.createRange();
-	range.selectNodeContents(el);
-	selection.removeAllRanges();
-	selection.addRange(range);
-	return range;
 };
 const removeOverlay = id => {
 	for (const el of Array.from(document.querySelectorAll("[" + OVERLAY_ATTR + "]"))) {
@@ -812,12 +782,10 @@ const kit = {
 		const el = all[0];
 		if (!el) return { ok: false, reason: "missing", count };
 		const hidden = hiddenReason(el);
-		if (hidden) return { ok: false, reason: "hidden", count, detail: hidden };
+		// Text goes wherever the focus is: a field that cannot take it says so when it is focused.
+		if (hidden && action !== "fill" && action !== "type") return { ok: false, reason: "hidden", count, detail: hidden };
 		if (!fullyInView(el)) el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
 		if (ENABLED_ACTIONS.has(action) && !isEnabled(el)) return { ok: false, reason: "disabled", count };
-		if (EDIT_ACTIONS.has(action) && !isEditable(el, action)) {
-			return { ok: false, reason: "notEditable", count, detail: describeElement(el) };
-		}
 		const pointer = POINTER_ACTIONS.has(action);
 		let rect = el.getBoundingClientRect();
 		if (pointer) {
@@ -875,56 +843,9 @@ const kit = {
 	focus: sel => {
 		requireFirst(sel).focus({ preventScroll: true });
 	},
-	prepareFill: (sel, value) => {
-		const el = requireFirst(sel);
-		const tag = el.localName;
-		if (tag === "select") {
-			const options = Array.from(el.options);
-			const option =
-				options.find(candidate => candidate.value === value) ||
-				options.find(candidate => candidate.label === value || normalizeSpace(candidate.text) === value);
-			if (!option) throw new Error("No <select> option matches " + JSON.stringify(value));
-			setNativeValue(el, option.value);
-			fireInputChange(el);
-			return { mode: "done" };
-		}
-		if (tag === "input") {
-			const type = inputType(el);
-			if (type === "file") throw new Error("Cannot fill a file input; use tab.uploadFile()");
-			if (SETTER_INPUT_TYPES.has(type)) {
-				setNativeValue(el, value);
-				fireInputChange(el);
-				return { mode: "done" };
-			}
-			if (UNTYPABLE_INPUT_TYPES.has(type)) throw new Error("Cannot fill <input type=\"" + type + "\">");
-		}
-		if (tag === "input" || tag === "textarea") {
-			el.focus({ preventScroll: true });
-			el.select();
-			return { mode: "insert" };
-		}
-		if (el.isContentEditable) {
-			el.focus({ preventScroll: true });
-			selectContents(el);
-			return { mode: "insert" };
-		}
-		throw new Error("tab.fill() requires an input, textarea, select, or contenteditable element; got " + describeElement(el));
-	},
-	caretToEnd: sel => {
-		const el = requireFirst(sel);
-		el.focus({ preventScroll: true });
-		if (el.localName === "input" || el.localName === "textarea") {
-			const end = String(el.value || "").length;
-			try {
-				el.setSelectionRange(end, end);
-			} catch {
-				// Inputs like email/number reject selection APIs; focus already places the caret.
-			}
-			return;
-		}
-		const range = selectContents(el);
-		if (range) range.collapse(false);
-	},
+	// For the helpers of `fields.js`.
+	requireFirst,
+	markElement,
 	checkState: sel => {
 		const el = requireFirst(sel);
 		const type = el.localName === "input" ? inputType(el) : "";
