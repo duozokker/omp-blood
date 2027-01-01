@@ -287,7 +287,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-195 (P1) The last expression is printed; `print` and `console.*` stream to the cell output. packages/coding-agent/src/eval/js/shared/runtime.ts:1
 - [x] CODE-196 (P1) Abort or timeout unwinds within 1 s keeping state ("JS state kept") else kills the worker ("JS worker killed, state gone"); a crash reads "JS worker crashed while <x> ran: …; earlier state gone". Known difference: upstream counts the frames of its own JavaScript below a failed tool call ("(N omp frames hidden)", 2 for `read`, 8 for `agent`); those frames do not exist here and no number is made up. packages/coding-agent/src/eval/js/executor.ts:77, packages/coding-agent/src/eval/js/context-manager.ts:770
 - [x] CODE-197 (P2) Unhandled rejections are reported as "Unhandled rejection (missing await?): <msg>" (at most 10 late notices). packages/coding-agent/src/eval/js/worker-core.ts:72
-- [ ] CODE-198 (P2) Without Bun on PATH a `bun` stub prints "bun: not installed; install bun from https://bun.sh to use it from an omp eval cell". packages/coding-agent/src/eval/js/kernel-env.ts:28
+- [x] CODE-198 (P2) Without Bun on PATH a `bun` stub prints "bun: not installed; install bun from https://bun.sh to use it from an omp eval cell". packages/coding-agent/src/eval/js/kernel-env.ts:28
 - [x] CODE-199 (P2) Local modules imported by cells are reloaded when changed. packages/coding-agent/src/eval/js/shared/local-module-loader.ts:1
 - [ ] CODE-200 (P2) Writes by the Python kernel, the JS worker and the Python/Node/Bun programs they or the shell tool start are reported by the staged touch hook (`sitecustomize.py`, `_omp_pyhook.py`, `_omp_preload.cjs`, `_omp_touch.cjs` under the agent cache dir; env `PI_TOUCH_SOCK`, `PI_TOUCH_ID`, `PI_TOUCH_SYNC`, `PI_TOUCH_HOOK`), which snapshots each path before it changes. packages/coding-agent/src/eval/touch-hook/stage.ts:1, packages/coding-agent/src/eval/touch-hook/env.ts:14
 
@@ -406,19 +406,19 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 ### sharpshooter: capture and injection
 
 - [ ] CODE-286 (P2) Memory backend `sharpshooter` (main session only) keeps per project `memories/sharpshooter/<bank>/` with architecture.md, product.md, style.md, state.json, queue/<session>/<ts36>-<rand>.json. packages/coding-agent/src/sharpshooter/backend.ts:77, packages/coding-agent/src/sharpshooter/paths.ts:19
-- [ ] CODE-287 (P2) Settings `sharpshooter.model` (empty = smol), `minPromptLength` 16, `intervalMinutes` 5, `injectionTokenLimit` 15000. packages/coding-agent/src/sharpshooter/settings.ts:8
+- [x] CODE-287 (P2) Settings `sharpshooter.model` (empty = smol), `minPromptLength` 16, `intervalMinutes` 5, `injectionTokenLimit` 15000. packages/coding-agent/src/sharpshooter/settings.ts:8
 - [ ] CODE-288 (P2) Each user message of minPromptLength graphemes (floor 2) not starting with "/" starts one extraction (none while one runs) with previous human text (400 chars) and assistant context (800), code fences replaced "[code omitted]". packages/coding-agent/src/sharpshooter/extract.ts:199
 - [ ] CODE-289 (P2) Extraction requires tool `record_deltas` (2048 tokens, low reasoning); a delta needs kind (architecture_decision, product_decision, style_decision, constraint, rejected_approach, correction), source, three friction booleans and evidence that is a verbatim substring of the prompt. packages/coding-agent/src/sharpshooter/extract.ts:49
 - [x] CODE-290 (P2) Non-empty memory files are injected into the system prompt under "Project decision memory (sharpshooter). These are friction-earned decisions; follow them unless the user overrides.", cut at the token limit. packages/coding-agent/src/sharpshooter/backend.ts:126
-- [ ] CODE-291 (P2) Offline mode only uses the active session's provider, otherwise skips. packages/coding-agent/src/sharpshooter/extract.ts:173
+- [x] CODE-291 (P2) Offline mode only uses the active session's provider, otherwise skips. packages/coding-agent/src/sharpshooter/extract.ts:173
 
 ### sharpshooter: consolidation
 
 - [ ] CODE-292 (P2) Scheduler ticks every 60 s (once per bank, ref-counted) and consolidates when the interval passed, under a file lock. packages/coding-agent/src/sharpshooter/scheduler.ts:12, packages/coding-agent/src/sharpshooter/consolidate.ts:102
 - [x] CODE-293 (P2) Consolidation sends current files, AGENTS.md/CLAUDE.md (6000 tokens) and queued deltas; exactly one `replace_memory_files` call (≤32,768 output tokens, at least 1024). packages/coding-agent/src/sharpshooter/consolidate.ts:180
 - [x] CODE-294 (P2) Replacements: only the three files, no duplicates, ≤120 lines each, secrets redacted, never wipe to all-empty; written by temp+rename, consumed deltas deleted. packages/coding-agent/src/sharpshooter/consolidate.ts:322
-- [ ] CODE-295 (P2) Errors go to state.json lastError with failure count; retry backs off from max(1 min, interval) doubling up to 6 h; "length" stop reports truncation at the token limit. packages/coding-agent/src/sharpshooter/consolidate.ts:144
-- [ ] CODE-296 (P2) Memory commands: status (line counts, queue depth, last consolidated), stats, diagnose (model, interval, lock, due in), queue preview ("Queue is empty."), search (substring over lines), enqueue (force consolidate), clear (delete bank). packages/coding-agent/src/sharpshooter/backend.ts:159
+- [x] CODE-295 (P2) Errors go to state.json lastError with failure count; retry backs off from max(1 min, interval) doubling up to 6 h; "length" stop reports truncation at the token limit. packages/coding-agent/src/sharpshooter/consolidate.ts:144
+- [x] CODE-296 (P2) Memory commands: status (line counts, queue depth, last consolidated), stats, diagnose (model, interval, lock, due in), queue preview ("Queue is empty."), search (substring over lines), enqueue (force consolidate), clear (delete bank). packages/coding-agent/src/sharpshooter/backend.ts:159
 
 ## Gaps
 
