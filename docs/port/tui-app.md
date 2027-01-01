@@ -647,7 +647,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-491 (P2) The session panel shows id, file and folder with copy, context meter, counts, provider and cost. packages/coding-agent/src/ui/overlays/panels/session-info.tsx:2
 - [ ] APP-492 (P2) The add-server wizard asks name, transport, command or address, tests the connection, finds out about sign-in, asks scope and shows a review; the test failing does not stop saving. packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts:158, packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts:1016
 - [ ] APP-493 (P2) The wizard checks names (letters, numbers, dash, underscore, dot, colon) and addresses (`URL must use http:// or https:// scheme`), and accepts `!command` as key source. packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts:423, packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts:544, packages/coding-agent/src/ui/overlays/panels/mcp-add-wizard-model.ts:779
-- [ ] APP-494 (P2) The extension centre lists extensions, skills, tools, commands, rules, MCP servers, hooks, prompts, context and instructions per provider and switches single items or a whole provider. packages/coding-agent/src/ui/overlays/panels/extensions-data.ts:65, packages/coding-agent/src/ui/overlays/panels/extensions-dashboard-model.ts:196
+- [x] APP-494 (P2) The extension centre lists extensions, skills, tools, commands, rules, MCP servers, hooks, prompts, context and instructions per provider and switches single items or a whole provider. packages/coding-agent/src/ui/overlays/panels/extensions-data.ts:65, packages/coding-agent/src/ui/overlays/panels/extensions-dashboard-model.ts:196
 - [ ] APP-495 (P2) Shadowed items name the source that wins and cannot be switched; MCP servers show their health. packages/coding-agent/src/ui/overlays/panels/extension-list-model.ts:273, packages/coding-agent/src/ui/overlays/panels/extension-list-model.ts:361
 - [ ] APP-496 (P2) An interactive command opens a console: keys and pastes go to the program, Esc kills it, and it can be hidden while it runs. packages/coding-agent/src/ui/overlays/panels/pty-console.tsx:2, packages/coding-agent/src/ui/overlays/panels/pty-console.tsx:287
 - [x] APP-497 (P2) The secret prompt shows only first and last characters; Enter without a name protects it for this session, a name saves it as `@s:<name>`. packages/coding-agent/src/ui/overlays/panels/secret-paste-prompt.tsx:35, packages/coding-agent/src/ui/overlays/panels/secret-paste-prompt.tsx:80
@@ -841,8 +841,8 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Extension list
 
-- [ ] APP-637 (P2) `/extensions` lists skills, rules, tools, extension modules, MCP servers, prompts, commands, hooks and context files with their source, and says which layer set or shadowed an entry. packages/coding-agent/src/modes/components/extensions/state-manager.ts:104, packages/coding-agent/src/modes/components/extensions/dashboard-runtime.ts:48
-- [ ] APP-638 (P2) Switching an MCP server there connects or disconnects it at once, as `/mcp enable` does. packages/coding-agent/src/modes/components/extensions/mcp-runtime.ts:36
+- [x] APP-637 (P2) `/extensions` lists skills, rules, tools, extension modules, MCP servers, prompts, commands, hooks and context files with their source, and says which layer set or shadowed an entry. packages/coding-agent/src/modes/components/extensions/state-manager.ts:104, packages/coding-agent/src/modes/components/extensions/dashboard-runtime.ts:48
+- [x] APP-638 (P2) Switching an MCP server there connects or disconnects it at once, as `/mcp enable` does. packages/coding-agent/src/modes/components/extensions/mcp-runtime.ts:36
 
 ### Background jobs: widgets and captions
 
