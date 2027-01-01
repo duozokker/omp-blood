@@ -1,0 +1,92 @@
+/// GitLab Duo: a GitLab token buys a short-lived one for GitLab's proxies of Anthropic and OpenAI, whose own wires then do the work.
+namespace omp.llm.wire
+
+priv const GITLAB_DIRECT_ACCESS: str = "https://gitlab.com/api/v4/ai/third_party_agents/direct_access"
+priv const GITLAB_ANTHROPIC: str = "https://cloud.gitlab.com/ai/v1/proxy/anthropic/"
+priv const GITLAB_OPENAI: str = "https://cloud.gitlab.com/ai/v1/proxy/openai/v1"
+priv const GITLAB_TOKEN_MS: i64 = 1_500_000
+
+/// GitLab's name, the real model and the API that serves it.
+priv const GITLAB_MODELS: [(str, str, str); 10] = [
+    ("duo-chat-opus-4-6", "claude-opus-4-6", "anthropic-messages"),
+    ("duo-chat-sonnet-4-6", "claude-sonnet-4-6", "anthropic-messages"),
+    ("duo-chat-opus-4-5", "claude-opus-4-5-20251101", "anthropic-messages"),
+    ("duo-chat-sonnet-4-5", "claude-sonnet-4-5-20250929", "anthropic-messages"),
+    ("duo-chat-haiku-4-5", "claude-haiku-4-5-20251001", "anthropic-messages"),
+    ("duo-chat-gpt-5-1", "gpt-5.1-2025-11-13", "openai-completions"),
+    ("duo-chat-gpt-5-2", "gpt-5.2-2025-12-11", "openai-completions"),
+    ("duo-chat-gpt-5-mini", "gpt-5-mini-2025-08-07", "openai-completions"),
+    ("duo-chat-gpt-5-codex", "gpt-5-codex", "openai-responses"),
+    ("duo-chat-gpt-5-2-codex", "gpt-5.2-codex", "openai-responses"),
+]
+
+priv struct GitlabAccess { token: str, headers: Vec<(str, str)>, expires_ms: i64 }
+
+/// Tokens of the proxies by GitLab token. One for the whole process.
+pub struct GitlabTokens { priv known: Map<str, GitlabAccess> = Map.new() }
+
+pub fn GitlabTokens.cache() -> std.sync.Shared<std.sync.Mutex<GitlabTokens>> { std.sync.Shared.new_mutex<GitlabTokens>(GitlabTokens {}) }
+
+priv fn gitlab_access(key: str, cache: std.sync.Shared<std.sync.Mutex<GitlabTokens>>, patience: omp.llm.Patience) -> GitlabAccess
+    needs { http.Client, std.sys.Clock }
+    fails { omp.llm.Trouble }
+{
+    let now = omp.llm.now_ms()
+    let kept: Option<GitlabAccess> = std.sync.Shared.with_mutex(cache) { mut c => c.known.lookup(key) }
+    if kept is .Some(a) { if a.expires_ms > now { return a } }
+    let request = omp.llm.json_post(GITLAB_DIRECT_ACCESS, [("Authorization", "Bearer $key")], r#"{"feature_flags":{"DuoAgentPlatformNext":true}}"#)?
+    let s = match (try ByteStream.ask(request, patience)) { .Ok(s) => s, .Err(r) => fail gitlab_refusal(r) }
+    let all: Vec<u8> = []
+    let done = try s.read_all(mut all)
+    s.close()
+    done?
+    let v = std.json.Value.parse(std.bytes.to_str(all.view_of()) ?? "") ?? .Null
+    let token = omp.core.text_or(v, "token", "")
+    if token.is_empty() { fail bad_answer("GitLab Duo direct access response missing token") }
+    let named = omp.core.at(v, "headers") ?? .Null
+    if !named.is_object() { fail bad_answer("GitLab Duo direct access response missing headers") }
+    let headers: Vec<(str, str)> = []
+    omp.core.each_field(named) { k, h => if h is .Str(text) { headers.push((k.clone(), text.clone())) } }
+    let access = GitlabAccess { token, headers, expires_ms: now + GITLAB_TOKEN_MS }
+    std.sync.Shared.with_mutex(cache) { mut c => { let _ = c.known.put(key.clone(), access.clone()) } }
+    access
+}
+
+priv fn gitlab_refusal(r: Refusal) -> omp.llm.Trouble {
+    let out = r.trouble.clone()
+    if out.failure.status == 403 { out.message = "GitLab Duo access denied. Ensure Duo is enabled for this account. ${r.body}" }
+    else if out.failure.status > 0 { out.message = "Failed to get GitLab Duo direct access token: ${out.failure.status} ${r.body}" }
+    out
+}
+
+/// The request as the proxy wants it: the real model at the proxy's address, signed with the bought token.
+priv fn gitlab_request(req: omp.core.ModelRequest, model_id: str, api: str, access: GitlabAccess) -> omp.core.ModelRequest {
+    let out = req.clone()
+    out.model.id = model_id.clone()
+    out.model.request_id = .None
+    out.model.api = api.clone()
+    out.model.base_url = (if api == "anthropic-messages" { GITLAB_ANTHROPIC } else { GITLAB_OPENAI }).clone()
+    out.headers = access.headers.clone()
+    if req.credential is .Some(c) { for h in c.headers { out.headers.push(h.clone()) } }
+    for h in req.headers { out.headers.push(h.clone()) }
+    out.credential = .Some(omp.core.Credential { token: std.Redacted.new(access.token.clone()), is_oauth: api == "anthropic-messages" })
+    out
+}
+
+/// For models of the provider `gitlab-duo`, whatever API they name.
+pub fn gitlab_stream(config: omp.llm.LlmConfig, cache: std.sync.Shared<std.sync.Mutex<GitlabTokens>>, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random, omp.llm.Learned }
+{
+    let key = secret_of(req)
+    if key.is_empty() { return refuse(req.model, .Auth, "Missing GitLab access token. Run /login gitlab-duo or set GITLAB_TOKEN.") }
+    let found: Option<(str, str)> = .None
+    for (alias, id, api) in GITLAB_MODELS { if req.model.id == alias || req.model.id == id { found = .Some((id.clone(), api.clone())) } }
+    let .Some(route) = found else { return refuse(req.model, .ModelNotFound, "Unsupported GitLab Duo model: ${req.model.id}") }
+    if route.1 == "openai-responses" { return refuse(req.model, .BadRequest, "not ported yet: GitLab Duo models over openai-responses") }
+    let access = match (try gitlab_access(key, cache, omp.llm.Patience { first_ms: config.first_event_ms, idle_ms: config.idle_ms })) {
+        .Ok(a) => a,
+        .Err(t) => return t.reply(req.model, omp.llm.now_ms()),
+    }
+    let routed = gitlab_request(req, route.0, route.1, access)
+    if route.1 == "anthropic-messages" { anthropic_stream(config, routed, on) } else { chat_stream(config, routed, on) }
+}

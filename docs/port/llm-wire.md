@@ -504,7 +504,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### GitLab Duo
 - [ ] WIRE-375 (P2) GitLab Duo exchanges the GitLab token for a direct-access token (cached 25 minutes) and routes the model through cloud.gitlab.com's Anthropic or OpenAI proxy. packages/ai/src/providers/gitlab-duo.ts:18
-- [ ] WIRE-376 (P2) Errors: `Missing GitLab access token. Run /login gitlab-duo or set GITLAB_TOKEN.`, `Unsupported GitLab Duo model: <id>`, missing token or headers in the direct-access response. packages/ai/src/providers/gitlab-duo.ts:104
+- [x] WIRE-376 (P2) Errors: `Missing GitLab access token. Run /login gitlab-duo or set GITLAB_TOKEN.`, `Unsupported GitLab Duo model: <id>`, missing token or headers in the direct-access response. packages/ai/src/providers/gitlab-duo.ts:104
 - [ ] WIRE-377 (P3) Duo Agent Platform workflows run over a WebSocket: create the workflow, send the goal, answer tool actions with host MCP tools, and map checkpoints to stream events. packages/ai/src/providers/gitlab-duo-workflow.ts:42
 - [ ] WIRE-378 (P3) The root namespace is discovered per account and workspace (or pinned by option/env) and the Duo settings it needs are enabled. packages/ai/src/providers/gitlab-duo-workflow.ts:137
 - [ ] WIRE-379 (P3) Idle 90 s; step-limit restarts up to 4, stall restarts up to 2 then `GitLab Duo Agent stopped making progress (…)`, generic errors retried once. packages/ai/src/providers/gitlab-duo-workflow.ts:72
@@ -513,10 +513,10 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-382 (P3) GITLAB_DUO_WORKFLOW_TRACE writes a protocol trace file. packages/ai/src/providers/gitlab-duo-workflow.ts:36
 
 ### Devin
-- [ ] WIRE-383 (P2) Devin chat posts gzip-able Connect protobuf to `/exa.api_server_pb.ApiServerService/GetChatMessage` after GetUserJwt and AssignModel. packages/ai/src/providers/devin.ts:91
-- [ ] WIRE-384 (P2) HTTP and trailer errors are reported with bounded detail (4096 and 2000 characters; HTML bodies summarised); an empty body and empty JWT are errors. packages/ai/src/providers/devin.ts:121
-- [ ] WIRE-385 (P2) Frames are limited to 16 MiB; tool call ids to 40 characters; large histories over 512 KiB have a recovery path. packages/ai/src/providers/devin.ts:120
-- [ ] WIRE-386 (P3) Connect frames are 5-byte prefixed with gzip and end-of-stream flags; error details decode Cursor/Devin error info. packages/ai/src/providers/connect-frame.ts:11
+- [x] WIRE-383 (P2) Devin chat posts gzip-able Connect protobuf to `/exa.api_server_pb.ApiServerService/GetChatMessage` after GetUserJwt and AssignModel. packages/ai/src/providers/devin.ts:91
+- [x] WIRE-384 (P2) HTTP and trailer errors are reported with bounded detail (4096 and 2000 characters; HTML bodies summarised); an empty body and empty JWT are errors. packages/ai/src/providers/devin.ts:121
+- [x] WIRE-385 (P2) Frames are limited to 16 MiB; tool call ids to 40 characters; large histories over 512 KiB have a recovery path. packages/ai/src/providers/devin.ts:120
+- [x] WIRE-386 (P3) Connect frames are 5-byte prefixed with gzip and end-of-stream flags; error details decode Cursor/Devin error info. packages/ai/src/providers/connect-frame.ts:11
 
 ### Antigravity CLI and Apple on-device
 - [ ] WIRE-387 (P2) Antigravity CLI runs Google's `agy` binary as an agent-protocol child; without sign-in it says `Antigravity CLI requires sign-in. Run /login antigravity-cli.`. packages/ai/src/providers/antigravity-cli.ts:81
