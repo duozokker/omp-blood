@@ -1176,7 +1176,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-955 (P2) A module default-exports `factory(pi)` returning one tool or an array (`name,label,description,parameters,execute(id,params,onUpdate,ctx,signal),onSession?,renderCall?,renderResult?`). packages/coding-agent/src/extensibility/custom-tools/types.ts:183
 - [x] EXT-956 (P2) A name that collides with a built-in or an earlier custom tool is rejected and reported; other entries still load. packages/coding-agent/src/extensibility/custom-tools/loader.ts:74
 - [x] EXT-957 (P2) `onSession` receives start, switch, branch, tree, shutdown, auto_compaction_*, auto_retry_*, ttsr_triggered, todo_reminder; its errors are warnings. packages/coding-agent/src/extensibility/custom-tools/wrapper.ts:1
-- [ ] EXT-958 (P2) `pushPendingAction` stages a preview finalized by resolve/reject, else `Pending action store unavailable for custom tools in this runtime.`. packages/coding-agent/src/extensibility/custom-tools/loader.ts:200
+- [x] EXT-958 (P2) `pushPendingAction` stages a preview finalized by resolve/reject, else `Pending action store unavailable for custom tools in this runtime.`. packages/coding-agent/src/extensibility/custom-tools/loader.ts:200 The custom proposal test in packages/ext/pending_tests.blood checks session ownership, retry and one-time consumption.
 - [ ] EXT-959 (P2) Tools load per working directory: `/move` or resuming elsewhere loads the destination's tools and suspends the old ones. docs/custom-tools.md:29
 - [ ] EXT-960 (P2) With `tools.commands` on and bash active, discoverable custom tools are offered as bash commands (`<name> --help`) instead of top-level tools. docs/custom-tools.md:171
 
