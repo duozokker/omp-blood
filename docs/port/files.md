@@ -130,7 +130,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-002 (P1) The tool description is `prompts/tools/read.md` rendered with `IS_HL_MODE` (hashline display on) and `HAS_LINE_NUMBERS`, so the `:raw` line and the "Selected file: `[foo.ts#1A2B]`" bullet change with the edit mode. packages/coding-agent/src/tools/read.ts:1669
 - [x] FILE-003 (P1) Approval tier of a read is `read`; an internal URL uses the tier of its scheme; a PDF page image path (`x.pdf:page3.png`) without a selector is `exec`. packages/coding-agent/src/tools/read.ts:1595
 - [x] FILE-004 (P1) The approval prompt shows `Path: <path>` cut for the prompt, or `Path: (missing)` when `path` is empty. packages/coding-agent/src/tools/read.ts:1639
-- [ ] FILE-005 (P2) Remembered approvals for a read are keyed by its folder (file or missing selector stripped); public http(s) URLs are never remembered; a PDF page image keeps its own key. packages/coding-agent/src/tools/read.ts:1615
+- [x] FILE-005 (P2) Remembered approvals for a read are keyed by its folder (file or missing selector stripped); public http(s) URLs are never remembered; a PDF page image keeps its own key. packages/coding-agent/src/tools/read.ts:1615
 - [ ] FILE-006 (P2) A read waits for earlier calls of the same batch that touch the same file (a read after a write in one turn sees the write); a single web URL waits for nothing; a `;` list waits for everything. packages/coding-agent/src/tools/read.ts:1648
 - [ ] FILE-007 (P2) `help://read/sources` returns `read-sources.md` (binary-view lines only when `disassembler.backend` is set) and `help://read/urls` returns one `- ` line per registered URL scheme. packages/coding-agent/src/tools/read-doc-topics.ts:7
 
@@ -157,7 +157,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-023 (P2) List chunks joined by colons are folded: `f:10:20` becomes range 10-20 only inside a list, `f:1-5,:9-12` drops the repeated colon, and `raw` on each chunk (`:raw:1-5,raw:9-12`) is hoisted to one `:raw`. packages/utils/src/read-selector.ts:49
 - [x] FILE-024 (P2) When the folded path does not exist but the unfolded one does, the unfolded split is used. packages/coding-agent/src/tools/path-utils.ts:279
 - [x] FILE-025 (P2) `f:12:40` on an existing `f` fails with "Invalid line selector ':12:40'. Use :12 for a single line or :12-40 for a range." (range hint only when the second number is larger). packages/coding-agent/src/tools/read.ts:3121
-- [ ] FILE-026 (P2) Internal URLs peel selectors only when the scheme declares `selectors: lines`; a scheme with a port authority and no path (`ssh://host:22`) keeps the colon as port. packages/utils/src/read-selector.ts:107
+- [x] FILE-026 (P2) Internal URLs peel selectors only when the scheme declares `selectors: lines`; a scheme with a port authority and no path (`ssh://host:22`) keeps the colon as port. packages/utils/src/read-selector.ts:107
 - [ ] FILE-027 (P2) An unknown selector on an internal URL fails with "Invalid selector ':<sel>' on '<url>'. Use :N, …". packages/coding-agent/src/tools/read.ts:2773
 
 ### read: path resolution
@@ -271,7 +271,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-110 (P1) `db.sqlite?q=SELECT …` runs read-only SQL over the whole database, at most 1000 rows; it takes only `limit` and `offset` besides. packages/coding-agent/src/tools/sqlite-reader.ts:17, packages/coding-agent/src/tools/sqlite-reader.ts:523, packages/coding-agent/src/tools/sqlite-reader.ts:354
 - [x] FILE-111 (P2) Row counts are probed only to 50,000 and shown as `50000+`, or as `~N` from `sqlite_stat1`. packages/coding-agent/src/tools/sqlite-reader.ts:399, packages/coding-agent/src/tools/sqlite-reader.ts:626
 - [x] FILE-112 (P2) Result tables are at most 120 columns wide, columns 3 to 40; when the columns do not fit, rows are printed as vertical blocks `── Row 1 ──`. packages/coding-agent/src/tools/sqlite-reader.ts:18, packages/coding-agent/src/tools/sqlite-reader.ts:136
-- [ ] FILE-113 (P2) Cells show `NULL`, `<BLOB 12B>`, line breaks as `\n`; no rows is `(no rows)`, rows without named columns `(rows returned without named columns)`; large integers stay exact. packages/coding-agent/src/tools/sqlite-reader.ts:116, packages/coding-agent/src/tools/sqlite-reader.ts:132
+- [x] FILE-113 (P2) Cells show `NULL`, `<BLOB 12B>`, line breaks as `\n`; no rows is `(no rows)`, rows without named columns `(rows returned without named columns)`; large integers stay exact. packages/coding-agent/src/tools/sqlite-reader.ts:116, packages/coding-agent/src/tools/sqlite-reader.ts:132
 - [x] FILE-114 (P2) Parameter errors: `SQLite limit must be a positive integer; got '<v>'` style text, `Unsupported SQLite query parameter '<k>'`, `SQLite query parameters require a table selector or q=SELECT...`, `SQLite row lookups cannot be combined with query parameters`, `SQLite query parameter 'q' cannot be empty`. packages/coding-agent/src/tools/sqlite-reader.ts:166, packages/coding-agent/src/tools/sqlite-reader.ts:357, packages/coding-agent/src/tools/sqlite-reader.ts:363, packages/coding-agent/src/tools/sqlite-reader.ts:373, packages/coding-agent/src/tools/sqlite-reader.ts:383
 - [x] FILE-115 (P2) `where` with a comment or `;` fails with `SQLite 'where' clause must not contain comments or statement terminators; use '?q=SELECT ...' for raw SQL`; the words LIMIT, OFFSET, UNION, INTERSECT, EXCEPT, ATTACH, DETACH, PRAGMA are refused too. packages/coding-agent/src/tools/sqlite-reader.ts:262
 - [x] FILE-116 (P2) Schema errors: `SQLite table '<t>' not found`, `SQLite order column '<c>' not found in table schema`, `SQLite order direction must be 'asc' or 'desc'; got '<d>'`. packages/coding-agent/src/tools/sqlite-reader.ts:177, packages/coding-agent/src/tools/sqlite-reader.ts:243
@@ -313,7 +313,7 @@ Copy verbatim. Sizes in bytes.
 ### read: files behind internal URLs
 
 - [x] FILE-145 (P1) A whole-file `:raw` read of an internal-URL file above 50 KiB is refused with `Unbounded raw read blocked for <url> (<size>). Reading the whole file verbatim can exhaust memory. Use <url>:raw:1-3000 …`. packages/coding-agent/src/tools/read.ts:977, packages/coding-agent/src/tools/read.ts:3189
-- [ ] FILE-146 (P2) Large read-only files behind a URL add `[Backing file: <path>]`; skill files start with `[Skill file: <path>]`. packages/coding-agent/src/tools/read.ts:4009, packages/coding-agent/src/tools/read.ts:2870
+- [x] FILE-146 (P2) Large read-only files behind a URL add `[Backing file: <path>]`; skill files start with `[Skill file: <path>]`. packages/coding-agent/src/tools/read.ts:4009, packages/coding-agent/src/tools/read.ts:2870
 - [x] FILE-147 (P2) `Cannot combine query extraction with line selectors` when a URL has both a query and lines; `The ':img' selector requires a file-backed path.` for a URL without a file. packages/coding-agent/src/tools/read.ts:4165, packages/coding-agent/src/tools/read.ts:4120
 
 ### conflicts: detection
@@ -334,7 +334,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-158 (P2) `conflict://*` with lines `<id>: @side` (also `#<id> = @side`) resolves only these; unknown ids fail with `Bulk directive references unknown conflict id(s) …`, a doubled id with `Bulk directive lists conflict #N twice — each id may appear once.` packages/coding-agent/src/tools/conflict-uri.ts:208, packages/coding-agent/src/tools/conflict-uri.ts:254, packages/coding-agent/src/tools/conflict-uri.ts:368
 - [x] FILE-159 (P2) Literal text in such a list fails with `Malformed `conflict://*` per-id block: N line(s) are not `<id>: @side` directives …` instead of being written into every block. packages/coding-agent/src/tools/conflict-uri.ts:281
 - [x] FILE-160 (P2) Up to 12 content lines that repeat the code next to the block are dropped (only when brackets stay balanced) and reported as `Note: dropped N content line(s) that duplicated the code adjacent to the conflict region …`. packages/coding-agent/src/tools/conflict-detect.ts:541, packages/coding-agent/src/tools/conflict-uri.ts:178
-- [ ] FILE-161 (P2) Before writing, the block is searched again in the file; when it is gone: `Conflict #N no longer present in '<path>': the recorded marker block can't be located. …`; line endings and a BOM are kept. packages/coding-agent/src/tools/conflict-detect.ts:518, packages/coding-agent/src/tools/conflict-uri.ts:150
+- [x] FILE-161 (P2) Before writing, the block is searched again in the file; when it is gone: `Conflict #N no longer present in '<path>': the recorded marker block can't be located. …`; line endings and a BOM are kept. packages/coding-agent/src/tools/conflict-detect.ts:518, packages/coding-agent/src/tools/conflict-uri.ts:150
 - [x] FILE-162 (P2) An unknown id fails with `Conflict #N not found: it was resolved, became stale, …` and lists the registered ids per file. packages/coding-agent/src/tools/conflict-uri.ts:76
 - [x] FILE-163 (P2) A side URL is read-only for writes (`Conflict URI scope '/ours' is read-only — …`); bad ids and scopes have their own `Invalid conflict URI` texts. packages/coding-agent/src/tools/conflict-uri.ts:117, packages/coding-agent/src/tools/conflict-detect.ts:435, packages/coding-agent/src/tools/conflict-detect.ts:443
 - [x] FILE-164 (P2) A path like `src/a.ts:conflict://3` works; the file prefix is dropped with `Note: stripped erroneous '<file>:' prefix from path; …`. packages/coding-agent/src/tools/conflict-detect.ts:408
@@ -377,8 +377,8 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-192 (P2) An empty write to a missing path that ends in a read selector fails with `write target '<p>' ends with a read-tool selector ':<sel>' and no such file exists — refusing to create a literal file by that name. …`; a `;` list of selectors is refused too. packages/coding-agent/src/tools/write.ts:109, packages/coding-agent/src/tools/write.ts:135
 - [x] FILE-193 (P2) A path like `foo://bar` with an unknown scheme fails with `Unknown URI-like write target '<p>'. … Prefix the path with './' to write it as a filesystem path.`, and suggests `scheme://` for `scheme:/`. packages/coding-agent/src/tools/write.ts:93
 - [ ] FILE-194 (P2) Special files are refused: `Cannot write '<p>': it is a <kind>, not a regular file or directory.`; on Linux also a file another process holds open for execution. packages/coding-agent/src/tools/write.ts:739, packages/coding-agent/src/tools/write.ts:745, packages/coding-agent/src/tools/file-write-fallback.ts:362
-- [ ] FILE-195 (P2) With a language server the write may be formatted and diagnosed; a changed result adds `Note: the file on disk was reformatted on write and differs from what was sent …`, any other change `Note: the file on disk changed after write …`. packages/coding-agent/src/tools/write.ts:84, packages/coding-agent/src/tools/write.ts:457, packages/coding-agent/src/tools/write.ts:864
-- [ ] FILE-196 (P2) In an editor session that offers `writeTextFile` the text goes to the editor instead of the disk. packages/coding-agent/src/tools/write.ts:758, packages/coding-agent/src/tools/write.ts:818
+- [x] FILE-195 (P2) With a language server the write may be formatted and diagnosed; a changed result adds `Note: the file on disk was reformatted on write and differs from what was sent …`, any other change `Note: the file on disk changed after write …`. packages/coding-agent/src/tools/write.ts:84, packages/coding-agent/src/tools/write.ts:457, packages/coding-agent/src/tools/write.ts:864
+- [x] FILE-196 (P2) In an editor session that offers `writeTextFile` the text goes to the editor instead of the disk. packages/coding-agent/src/tools/write.ts:758, packages/coding-agent/src/tools/write.ts:818
 - [ ] FILE-197 (P2) A write refused with EPERM, EACCES or EROFS is offered to extension fallback handlers in order (same for deletes of confirmed files) before the original error is raised. packages/coding-agent/src/tools/file-write-fallback.ts:205, packages/coding-agent/src/tools/file-write-fallback.ts:296, packages/coding-agent/src/tools/file-write-fallback.ts:399
 - [ ] FILE-198 (P2) Files of 256 Ki characters and more are written in chunks; a cancelled call does not start writing. packages/coding-agent/src/tools/file-write-fallback.ts:356, packages/coding-agent/src/tools/write.ts:768
 
@@ -418,9 +418,9 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-221 (P2) A move writes the new file with the old permissions, then deletes the source; deletes and writes use the extension fallbacks on permission errors. packages/coding-agent/src/edit/index.ts:1355, packages/coding-agent/src/edit/index.ts:1330
 - [x] FILE-222 (P2) Old and new texts kept in the details of a many-file edit are limited to 32,768 characters together; dropped ones set `snapshotsPruned`. packages/coding-agent/src/edit/index.ts:353
 - [x] FILE-223 (P2) With a language server the edit formats (when set) and appends diagnostics; patch warnings are listed as `patch: …` with the summary `Patch warnings: N`. packages/coding-agent/src/edit/index.ts:211, packages/coding-agent/src/edit/index.ts:251
-- [ ] FILE-224 (P2) When an edit makes a file stop parsing the result adds `Warning: <path> no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.` packages/coding-agent/src/edit/index.ts:967
+- [x] FILE-224 (P2) When an edit makes a file stop parsing the result adds `Warning: <path> no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.` packages/coding-agent/src/edit/index.ts:967
 - [x] FILE-225 (P2) An edit in a different git checkout than the session's adds a checkout notice naming the file. packages/coding-agent/src/edit/index.ts:861, packages/coding-agent/src/edit/checkout-notice.ts:1
-- [ ] FILE-226 (P2) In an editor session that offers file writes the change goes through the editor. packages/coding-agent/src/edit/index.ts:1389
+- [x] FILE-226 (P2) In an editor session that offers file writes the change goes through the editor. packages/coding-agent/src/edit/index.ts:1389
 - [ ] FILE-227 (P2) Files of URL schemes: read-only ones fail with `<url> is read-only`, handler ones with `<url> is written through `write`, not edited`, unknown ones with `Unknown internal URL: <url>`. packages/coding-agent/src/edit/index.ts:1090
 - [ ] FILE-228 (P2) Remote text files (`ssh://` and similar) are fetched, edited and sent back with a checksum; create, delete and move are refused with `<scheme>:// files can only be updated in place, …`; a changed remote file asks to re-read and retry. packages/coding-agent/src/edit/index.ts:562, packages/coding-agent/src/edit/index.ts:1119, packages/coding-agent/src/edit/index.ts:1282
 
@@ -552,7 +552,7 @@ Copy verbatim. Sizes in bytes.
 ### Edit: diffs
 
 - [x] FILE-327 (P1) The diff shown to the user has rows `+N|text`, `-N|text`, ` N|text`; removed and context rows carry old line numbers, added rows new ones. Two context lines surround a change, a blank row marks a gap. crates/edit/src/diff_string.rs:79, crates/edit/src/diff_string.rs:276
-- [ ] FILE-328 (P2) The diff also shows the opening or closing line of the block around a change, found by syntax tree or, without a grammar, by scanning brackets outside strings and comments. crates/edit/src/diff_string.rs:188, crates/edit/src/diff_string.rs:466, crates/edit/src/diff_string.rs:529
+- [x] FILE-328 (P2) The diff also shows the opening or closing line of the block around a change, found by syntax tree or, without a grammar, by scanning brackets outside strings and comments. crates/edit/src/diff_string.rs:188, crates/edit/src/diff_string.rs:466, crates/edit/src/diff_string.rs:529
 - [x] FILE-329 (P2) The unified form uses 3 context lines, `@@ -a,b +c,d @@` headers with numbered rows, and "\ No newline at end of file". crates/edit/src/diff_string.rs:389
 
 ### Edit: hashline format
@@ -560,7 +560,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-330 (P2) `edit.mode: hashline` takes a text of sections `[PATH#TAG]` with ops below; the tag is the 4-digit hex tag printed by `read`, `grep` or the last edit. Prompt `hashline.md`, grammar `hashline.lark`; a short prompt `hashline-compact.md` exists. crates/edit/src/modes/hashline/mod.rs:68, crates/edit/src/modes/hashline/tokenizer.rs:568
 - [x] FILE-331 (P2) `PUT N.=M:` replaces lines N to M with the following `+` rows; `PUT N:` or `PUT N.=N:` one line. Line numbers always mean the file as it was read, not shifted by earlier hunks. crates/edit/src/modes/hashline/tokenizer.rs:433, crates/edit/src/modes/hashline/apply.rs:1145
 - [x] FILE-332 (P2) `PUT <N:` inserts before N, `PUT >N:` after N, `PUT <1:` at the top, `PUT >$:` at the end (before the final newline). crates/edit/src/modes/hashline/tokenizer.rs:433, crates/edit/src/modes/hashline/apply.rs:1222
-- [ ] FILE-333 (P2) `PUT N*:` replaces the syntax block that starts on line N, `PUT >N*:` inserts after it, `CUT N*` deletes it. crates/edit/src/modes/hashline/block.rs:109
+- [x] FILE-333 (P2) `PUT N*:` replaces the syntax block that starts on line N, `PUT >N*:` inserts after it, `CUT N*` deletes it. crates/edit/src/modes/hashline/block.rs:109
 - [x] FILE-334 (P2) `CUT N.=M` deletes lines and keeps them in a register; `CUT N.=M @name` in a named one (1 to 64 letters, digits, `_`, `-`). crates/edit/src/modes/hashline/tokenizer.rs:391, crates/edit/src/modes/hashline/clipboard.rs:107
 - [ ] FILE-335 (P2) `PUT <N @name`, `PUT >N @name`, `PUT N.=M @name` and `PUT N* @name` paste a register; `PUT >N` without colon pastes the unnamed one. crates/edit/src/modes/hashline/parser.rs:516, crates/edit/src/modes/hashline/clipboard.rs:146
 - [x] FILE-336 (P2) Named registers survive between calls and work across files; the unnamed one is cleared after each call. crates/edit/src/store.rs:60, crates/edit/src/modes/hashline/messages.rs:755
@@ -580,7 +580,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-347 (P2) Copied elision rows from `read` output are skipped with a warning. crates/edit/src/modes/hashline/parser.rs:365, crates/edit/src/modes/hashline/prefixes.rs:97
 - [x] FILE-348 (P2) A `+` row that is itself a valid op is written as text and reported in a warning. crates/edit/src/modes/hashline/messages.rs:269
 - [x] FILE-349 (P2) Two hunks for exactly the same range keep the last one with a warning; other overlaps fail with "anchor line N is already targeted by another hunk on line M. …". crates/edit/src/modes/hashline/parser.rs:623
-- [ ] FILE-350 (P2) A range that ends before it starts is refused with an explanation, a corrected count form and, if a block starts there, the block form. crates/edit/src/modes/hashline/messages.rs:168
+- [x] FILE-350 (P2) A range that ends before it starts is refused with an explanation, a corrected count form and, if a block starts there, the block form. crates/edit/src/modes/hashline/messages.rs:168
 - [x] FILE-351 (P2) `apply_patch` markers, unified-diff headers and headers without a verb are refused with the matching hashline form in the text. crates/edit/src/modes/hashline/parser.rs:805
 - [x] FILE-352 (P2) A range over 100,000 lines is refused. crates/edit/src/modes/hashline/parser.rs:26
 
@@ -600,12 +600,12 @@ Copy verbatim. Sizes in bytes.
 ### Edit: hashline boundaries
 
 - [x] FILE-363 (P2) A body that repeats the lines just outside its range is refused when it would duplicate or lose lines; the text names the lines and the range to use instead. crates/edit/src/modes/hashline/apply.rs:418, crates/edit/src/modes/hashline/apply.rs:1359
-- [ ] FILE-364 (P2) If the file parsed before and would not after the edit, and one small change of the range makes it parse, the edit is refused with that range ("Edit rejected: the file parses now but would not after this edit as written"). crates/edit/src/modes/hashline/apply.rs:807, crates/edit/src/modes/hashline/messages.rs:646
-- [ ] FILE-365 (P2) An insertion that breaks the file but fits past the closing brackets, inside the block or after it is refused with the line to use. crates/edit/src/modes/hashline/apply.rs:984
-- [ ] FILE-366 (P2) If no better reading exists the edit is applied with a warning naming the first syntax error near the edited lines. crates/edit/src/modes/hashline/apply.rs:1324, crates/edit/src/modes/hashline/messages.rs:698
-- [ ] FILE-367 (P2) A block op on a line that starts no block fails with the reason (blank, closing line, no grammar, embedded script), the next or enclosing block and the lines around; after-block inserts fall back to a plain insert with a warning. crates/edit/src/modes/hashline/block.rs:129, crates/edit/src/modes/hashline/messages.rs:338
-- [ ] FILE-368 (P2) A block op on a one-line statement is refused and names the plain form and the enclosing block. crates/edit/src/modes/hashline/messages.rs:1071
-- [ ] FILE-369 (P2) Successful block ops add a line such as "PUT 5*: → resolved lines 5-12 (8 lines)". crates/edit/src/modes/hashline/patcher.rs:843
+- [x] FILE-364 (P2) If the file parsed before and would not after the edit, and one small change of the range makes it parse, the edit is refused with that range ("Edit rejected: the file parses now but would not after this edit as written"). crates/edit/src/modes/hashline/apply.rs:807, crates/edit/src/modes/hashline/messages.rs:646
+- [x] FILE-365 (P2) An insertion that breaks the file but fits past the closing brackets, inside the block or after it is refused with the line to use. crates/edit/src/modes/hashline/apply.rs:984
+- [x] FILE-366 (P2) If no better reading exists the edit is applied with a warning naming the first syntax error near the edited lines. crates/edit/src/modes/hashline/apply.rs:1324, crates/edit/src/modes/hashline/messages.rs:698
+- [x] FILE-367 (P2) A block op on a line that starts no block fails with the reason (blank, closing line, no grammar, embedded script), the next or enclosing block and the lines around; after-block inserts fall back to a plain insert with a warning. crates/edit/src/modes/hashline/block.rs:129, crates/edit/src/modes/hashline/messages.rs:338
+- [x] FILE-368 (P2) A block op on a one-line statement is refused and names the plain form and the enclosing block. crates/edit/src/modes/hashline/messages.rs:1071
+- [x] FILE-369 (P2) Successful block ops add a line such as "PUT 5*: → resolved lines 5-12 (8 lines)". crates/edit/src/modes/hashline/patcher.rs:843
 - [x] FILE-370 (P2) An empty named register pastes nothing with a warning at a gap and is an error over a range; two pending unnamed cuts make an unnamed paste ambiguous and an error. crates/edit/src/modes/hashline/clipboard.rs:56
 - [x] FILE-371 (P2) A line beyond the end fails with "Line N does not exist (file has M lines)". crates/edit/src/modes/hashline/apply.rs:117
 
@@ -810,7 +810,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-514 (P1) Skill texts are returned whole, never cut by the read limits. packages/coding-agent/src/internal-urls/skill-protocol.ts:315
 - [x] FILE-515 (P1) Unknown skill: "Unknown skill: X" and "Available: a, b" (or "none"). packages/coding-agent/src/internal-urls/skill-protocol.ts:93
 - [x] FILE-516 (P2) No name: "skill:// URL requires a skill name: skill://<name>". packages/coding-agent/src/internal-urls/skill-protocol.ts:74
-- [ ] FILE-517 (P2) A namespaced skill `<ns>/<name>` is matched before a skill called `<ns>` with a path. packages/coding-agent/src/internal-urls/skill-protocol.ts:85
+- [x] FILE-517 (P2) A namespaced skill `<ns>/<name>` is matched before a skill called `<ns>` with a path. packages/coding-agent/src/internal-urls/skill-protocol.ts:85
 - [ ] FILE-518 (P2) A missing file answers "File not found: <path>"; a path out of the folder "Path traversal is not allowed"; a link out "skill:// path resolves outside the plugin root: …" (or "skill root"). packages/coding-agent/src/internal-urls/skill-protocol.ts:279, packages/coding-agent/src/internal-urls/skill-protocol.ts:120, packages/coding-agent/src/internal-urls/skill-protocol.ts:133
 - [ ] FILE-519 (P2) A skill added, moved or replaced on disk during the session is found by looking again before the error is given. packages/coding-agent/src/internal-urls/skill-protocol.ts:228, packages/coding-agent/src/internal-urls/skill-protocol.ts:265
 - [ ] FILE-520 (P2) In Markdown files of a plugin skill the plugin-root placeholder is replaced by the real folder. packages/coding-agent/src/internal-urls/skill-protocol.ts:293
@@ -845,7 +845,7 @@ Copy verbatim. Sizes in bytes.
 
 ### memory:// and attachment://
 
-- [ ] FILE-543 (P2) `memory://root` shows the project's memory summary, `memory://root/<path>` a file below it, `memory://<id>` one memory. packages/coding-agent/src/internal-urls/memory-protocol.ts:80
+- [x] FILE-543 (P2) `memory://root` shows the project's memory summary, `memory://root/<path>` a file below it, `memory://<id>` one memory. packages/coding-agent/src/internal-urls/memory-protocol.ts:80
 - [x] FILE-544 (P2) Missing: "Memory file not found…"; another namespace "Unknown memory namespace: X. Supported: root"; with the hindsight backend a text points to its own tools. packages/coding-agent/src/internal-urls/memory-protocol.ts:470, packages/coding-agent/src/internal-urls/memory-protocol.ts:80, packages/coding-agent/src/internal-urls/memory-protocol.ts:407
 - [ ] FILE-545 (P2) `attachment://<N>` is the Nth image the user attached and can be read again later; unknown: "Could not resolve image attachment 'X'. Available attachment URIs: …". packages/coding-agent/src/internal-urls/attachment-protocol.ts:29
 
@@ -868,8 +868,8 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-557 (P2) List errors: "Unsupported pr:// list parameter 'X'. Supported: …" (paging words add that lists do not paginate), "Invalid pr:// list state 'X'. Expected one of: …", "Invalid pr:// list limit 'X'. Expected a positive integer (max 100)." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:95, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:105, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:115
 - [x] FILE-558 (P2) A cut list ends with "More than N matches; list truncated." and how to narrow; no match prints "_No matches._". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:382
 - [x] FILE-559 (P2) `merged` is a valid state only for pull requests. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:100
-- [ ] FILE-560 (P2) `pr://<N>/diff` lists changed files, `/diff/<i>` one file (from 1), `/diff/all` everything; an index outside answers "… is out of range; PR has N files. Use …/diff to list available indices."; `?at=<generation>` pins a cached snapshot, an expired one is an error that says to run /review again. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:244, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:439, packages/coding-agent/src/internal-urls/forge-diff.ts:99
-- [ ] FILE-561 (P2) Items come from a cache with a note on their age; if the refresh fails the text starts with "> WARNING: Live GitHub refresh failed; this pr content is cached and may be stale." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:424
+- [x] FILE-560 (P2) `pr://<N>/diff` lists changed files, `/diff/<i>` one file (from 1), `/diff/all` everything; an index outside answers "… is out of range; PR has N files. Use …/diff to list available indices."; `?at=<generation>` pins a cached snapshot, an expired one is an error that says to run /review again. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:244, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:439, packages/coding-agent/src/internal-urls/forge-diff.ts:99
+- [x] FILE-561 (P2) Items come from a cache with a note on their age; if the refresh fails the text starts with "> WARNING: Live GitHub refresh failed; this pr content is cached and may be stale." packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:424
 - [x] FILE-562 (P2) Failures are prefixed "issue:// resolution failed: …", "pr:// listing failed: …", "pr:// diff resolution failed: …"; without a default repository the text says to use `<owner>/<repo>`. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:533, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:555, packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:287
 - [x] FILE-563 (P2) `mr://` does the same for GitLab, also with `?reviewer=`, `?source_branch=` on lists and `?comments=0&unresolved=1` on one item. packages/coding-agent/src/prompts/internal-urls/mr-reference.md:1
 
@@ -904,8 +904,8 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-584 (P2) Other binary content gives "[Binary content: <type>, <size>] <url>"; audio and video bodies are not downloaded unless the model can take them. packages/coding-agent/src/tools/fetch.ts:262, packages/coding-agent/src/tools/fetch.ts:241
 - [x] FILE-585 (P2) `<archive address>:<member>` reads one file or folder inside a remote archive; missing: '<url> has no member "X".' packages/coding-agent/src/tools/fetch.ts:694
 - [x] FILE-586 (P2) `?q=<jq filter>` on a JSON address is applied locally and not sent, only if the text looks like a jq filter; a note names the filter. packages/coding-agent/src/tools/fetch.ts:625, packages/coding-agent/src/tools/fetch.ts:665
-- [ ] FILE-587 (P2) A body cut at the download limit carries "Response body exceeded <size> and was cut mid-stream; content is incomplete". packages/coding-agent/src/tools/fetch.ts:591
-- [ ] FILE-588 (P2) A page behind a bot check is Method "blocked", an HTTP error "failed", both with empty text; 204 is "no-content". packages/coding-agent/src/tools/fetch.ts:465, packages/coding-agent/src/tools/fetch.ts:457
+- [x] FILE-587 (P2) A body cut at the download limit carries "Response body exceeded <size> and was cut mid-stream; content is incomplete". packages/coding-agent/src/tools/fetch.ts:591
+- [x] FILE-588 (P2) A page behind a bot check is Method "blocked", an HTTP error "failed", both with empty text; 204 is "no-content". packages/coding-agent/src/tools/fetch.ts:465, packages/coding-agent/src/tools/fetch.ts:457
 - [x] FILE-589 (P2) `grep` on a web address searches the fetched text; with `fetch.enabled` false: "URL reads are disabled by settings."; a failed fetch: "Cannot search <name>: …", with secrets in the address left out. packages/coding-agent/src/tools/fetch.ts:723, packages/coding-agent/src/tools/fetch.ts:731
 
 ### Shared file-system layer
@@ -920,16 +920,16 @@ Copy verbatim. Sizes in bytes.
 
 ### Session history in eval (archive)
 
-- [ ] FILE-597 (P2) With `archive.enabled` (default true) the `eval` tool has an `archive` object in JavaScript and Python; it is no tool of its own and never writes. packages/coding-agent/src/tools/settings.ts:992, packages/coding-agent/src/prompts/tools/archive.md:3
+- [x] FILE-597 (P2) With `archive.enabled` (default true) the `eval` tool has an `archive` object in JavaScript and Python; it is no tool of its own and never writes. packages/coding-agent/src/tools/settings.ts:992, packages/coding-agent/src/prompts/tools/archive.md:3
 - [ ] FILE-598 (P2) Methods: `projects`, `sessions`, `search`, `session`, `prompts`, `recaps`, `calls`, `grep`, `stats`, `messages`, `transcript`; each prints a list (off with `silent`) and returns plain records in which missing values are null. packages/coding-agent/src/prompts/tools/archive.md:7, packages/coding-agent/src/archive/archive.ts:3
 - [ ] FILE-599 (P2) `project` left out means the current project, `"*"` all; `limit` 1 to 500, default 20, and up to 10000 for `calls`, `grep`, `messages`. packages/coding-agent/src/prompts/tools/archive.md:9
 - [x] FILE-600 (P2) `since` and `until` take an age (`90m`, `36h`, `8d`, `2w`), an ISO date (local midnight) or a date-time; else 'archive since must be an age like "8d", an ISO date, or an ISO date-time; got "X"'; wrong order: "archive since must be before until". packages/coding-agent/src/archive/prelude-definition.ts:117, packages/coding-agent/src/archive/prelude-definition.ts:135
 - [x] FILE-601 (P2) A session is named by a unique id start or its file: 'No session id starts with "X".', '"X" matches N sessions (…); use a longer prefix.', "Not a readable session file: …". packages/coding-agent/src/archive/archive.ts:322, packages/coding-agent/src/archive/archive.ts:327, packages/coding-agent/src/archive/archive.ts:247
 - [ ] FILE-602 (P2) `search` finds sessions in which every word starts a word of the title, a recap or a message, without regard to case and accents, and says when the index is still catching up. packages/coding-agent/src/archive/archive.ts:172
-- [ ] FILE-603 (P2) `calls`, `grep` and `stats` filter tool calls and texts by tool, regex, error, time and project; `subagents: true` adds subagent transcripts; flags other than i, m, s: 'archive flags may hold only i, m, and s; got "X"'. packages/coding-agent/src/archive/prelude-definition.ts:147, packages/coding-agent/src/archive/activity.ts:123
+- [x] FILE-603 (P2) `calls`, `grep` and `stats` filter tool calls and texts by tool, regex, error, time and project; `subagents: true` adds subagent transcripts; flags other than i, m, s: 'archive flags may hold only i, m, and s; got "X"'. packages/coding-agent/src/archive/prelude-definition.ts:147, packages/coding-agent/src/archive/activity.ts:123
 - [x] FILE-604 (P2) `calls` shortens a result over 1,000 characters to its first and last 500 and an argument over 4,000 to its first and last 2,000; filters see the whole text. packages/coding-agent/src/prompts/tools/archive.md:30
 - [x] FILE-605 (P2) `transcript` renders one session within a budget of 500 to 1,000,000 characters (default 4,000), by detail level and turns. packages/coding-agent/src/archive/transcript.ts:16, packages/coding-agent/src/archive/prelude-definition.ts:86
-- [ ] FILE-606 (P2) A model that may not see archived reasoning gets no thinking records, and `reasoning` is null. packages/coding-agent/src/prompts/tools/archive.md:21
+- [x] FILE-606 (P2) A model that may not see archived reasoning gets no thinking records, and `reasoning` is null. packages/coding-agent/src/prompts/tools/archive.md:21
 
 ### Images as addresses instead of inline data
 
@@ -987,23 +987,23 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-646 (P1) `tools.approval.<tool>` may be `allow`, `deny` or `prompt` (case and spaces ignored); it beats the mode, a tool's own `deny` beats it. packages/coding-agent/src/tools/approval.ts:323, packages/coding-agent/src/tools/approval.ts:475, packages/coding-agent/src/tools/approval.ts:533
 - [x] FILE-647 (P1) A denied tool fails with `Tool "<name>" is blocked by user policy.` and `To allow: remove "tools.approval.<name>: deny" from config.`, or `Tool "<name>" is blocked by tool policy.` plus `Reason: …`. packages/coding-agent/src/tools/approval.ts:657
 - [x] FILE-648 (P2) Outside `yolo` a tool's own safety override always asks, whatever the user set to allow; in `yolo` it does not. packages/coding-agent/src/tools/approval.ts:494, packages/coding-agent/src/tools/approval.ts:513
-- [ ] FILE-649 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
-- [ ] FILE-650 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
+- [x] FILE-649 (P2) A renamed tool inherits `deny` and `prompt` (not `allow`) from the setting of its old name, and the error names the old key. packages/coding-agent/src/tools/approval.ts:463
+- [x] FILE-650 (P2) A tool without a declared tier, or with an unreadable one, counts as exec. packages/coding-agent/src/tools/approval.ts:333
 
 ### approval: restricted folders
 
 - [x] FILE-651 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
 - [x] FILE-652 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
-- [ ] FILE-653 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
+- [x] FILE-653 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
 - [x] FILE-654 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
 
 ### approval: remembered answers
 
-- [ ] FILE-655 (P2) In `always-ask-cached` a call runs when all its targets were approved before, by file or folder and for the same or a higher tier; a new target asks with `target not yet approved`; reads without targets run. packages/coding-agent/src/tools/approval.ts:241, packages/coding-agent/src/tools/approval.ts:253
+- [x] FILE-655 (P2) In `always-ask-cached` a call runs when all its targets were approved before, by file or folder and for the same or a higher tier; a new target asks with `target not yet approved`; reads without targets run. packages/coding-agent/src/tools/approval.ts:241, packages/coding-agent/src/tools/approval.ts:253
 - [x] FILE-656 (P2) "Always" answers are kept in `approval-cache.db` in the agent folder, table `grants(key, tool, approved_at)`, key `<tier>\0<path>`; others live until the session ends. packages/coding-agent/src/tools/approval-cache.ts:8, packages/coding-agent/src/tools/approval-cache.ts:20, packages/coding-agent/src/tools/approval-cache.ts:69
 - [x] FILE-657 (P2) A folder answer covers its direct files only; a recursive search is remembered as its own kind of key. packages/coding-agent/src/tools/approval.ts:229, packages/coding-agent/src/tools/approval-targets.ts:26
 - [x] FILE-658 (P2) Public web URLs are not asked per target; localhost, private, link-local and shared address ranges and names without a dot are. packages/coding-agent/src/tools/approval-targets.ts:36
-- [ ] FILE-659 (P2) Clearing the approvals empties the database and all sessions of that agent folder. packages/coding-agent/src/tools/approval-cache.ts:153
+- [x] FILE-659 (P2) Clearing the approvals empties the database and all sessions of that agent folder. packages/coding-agent/src/tools/approval-cache.ts:153
 
 ### approval: the question
 
@@ -1011,12 +1011,12 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-661 (P1) Choices are, in order: folder and file grants, their "Always" forms, `Approve` (`Approve Once` when grants exist), `Approve <tool> for this session`, `Deny`; closing the dialog denies. packages/coding-agent/src/tools/approval.ts:1277, packages/coding-agent/src/tools/approval.ts:1289
 - [ ] FILE-662 (P1) Without a user interface the call is denied and recorded with `no interactive UI available`; otherwise `denied by user` or `denied by extension`. packages/coding-agent/src/tools/approval.ts:1143
 - [x] FILE-663 (P2) Grant labels: `Approve Directory: <path>`, `Always Approve Directory: <path>`, `Approve File`, `Always Approve File`, or `Approve`/`Always Approve` when the target is no file. packages/coding-agent/src/tools/approval.ts:894
-- [ ] FILE-664 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
-- [ ] FILE-665 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
-- [ ] FILE-666 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
-- [ ] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
+- [x] FILE-664 (P2) A folder grant shows the folder content (24 entries, 4 in the compact form, 200 scanned at most) with `N entries (x folders, y files)`. packages/coding-agent/src/tools/approval.ts:854, packages/coding-agent/src/tools/approval-targets.ts:23, packages/coding-agent/src/tools/approval.ts:866
+- [x] FILE-665 (P2) Values are cut at 2000 characters with `[…Nch elided…]`; tabs and control characters are cleaned. packages/coding-agent/src/tools/approval.ts:320, packages/coding-agent/src/tools/approval.ts:692
+- [x] FILE-666 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
+- [x] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
 - [ ] FILE-668 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
-- [ ] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
+- [x] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
 
 ## Gaps
 

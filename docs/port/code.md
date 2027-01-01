@@ -50,7 +50,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-006 (P1) Every action but `reload` without `file` (and without the workspace form) fails with "Error: file parameter required. Use `*` for workspace scope where supported.". packages/coding-agent/src/lsp/tool.ts:1352
 - [ ] CODE-007 (P1) `--no-lsp` removes the tool and all write/edit LSP work for the run; an untrusted project never enables LSP. packages/coding-agent/src/main.ts:1769, packages/coding-agent/src/sdk.ts:2937
 - [x] CODE-008 (P2) A call waits for earlier calls of the same batch that change files, so it sees their results. packages/coding-agent/src/lsp/tool.ts:430
-- [ ] CODE-009 (P2) In a read-only LSP session any write action fails with "LSP action <a> is disabled in this read-only session". packages/coding-agent/src/lsp/tool.ts:446
+- [x] CODE-009 (P2) In a read-only LSP session any write action fails with "LSP action <a> is disabled in this read-only session". packages/coding-agent/src/lsp/tool.ts:446
 - [x] CODE-010 (P2) A result with `details.success=false` is marked as a tool error. packages/coding-agent/src/lsp/tool.ts:435
 
 ### lsp: server table and configuration
@@ -86,11 +86,11 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-036 (P1) Shutdown sends `shutdown` (5 s) then `exit`, waits 1 s, kills; all clients are shut down when omp exits. packages/coding-agent/src/lsp/client.ts:2843, packages/coding-agent/src/lsp/client.ts:3097
 - [ ] CODE-037 (P2) Documents unused for 5 minutes get `didClose` and reopen with a higher version. packages/coding-agent/src/lsp/client.ts:2125
 - [ ] CODE-038 (P2) Idle servers are shut down after `idleTimeoutMs` (default 15 minutes), checked every 60 s. packages/coding-agent/src/lsp/config.ts:495, packages/coding-agent/src/lsp/client.ts:404
-- [ ] CODE-039 (P2) `$/progress` tracks indexing; the project counts as loaded 500 ms after progress goes quiet, after 2 s without progress once a file is open, or after 15 s at the latest. packages/coding-agent/src/lsp/client.ts:905, packages/coding-agent/src/lsp/client.ts:1625
+- [x] CODE-039 (P2) `$/progress` tracks indexing; the project counts as loaded 500 ms after progress goes quiet, after 2 s without progress once a file is open, or after 15 s at the latest. packages/coding-agent/src/lsp/client.ts:905, packages/coding-agent/src/lsp/client.ts:1625
 - [ ] CODE-040 (P2) Server `watchFiles` registrations are served by the client's own watcher (flush after 50 ms quiet, 250 ms at most; `node_modules` and `.git/objects` excluded; at most a quarter of the inotify limit), sending `workspace/didChangeWatchedFiles`; `watchFiles:false` leaves watching to the server. packages/coding-agent/src/lsp/watched-files.ts:35, packages/coding-agent/src/lsp/client.ts:546
 - [x] CODE-041 (P2) Writes by omp's own tools are announced with `didChangeWatchedFiles` to clients of that cwd (2 s limit); created/deleted files also refresh open documents. packages/coding-agent/src/lsp/client.ts:2580
 - [ ] CODE-042 (P2) Extra workspace folders are added for files in sibling git worktrees of the same repository; a server that cannot load that checkout gets the note "note: <server> indexes <cwd> only and cannot load the checkout <dir>; these results may describe <cwd>'s copy of the code". packages/coding-agent/src/lsp/client.ts:972, packages/coding-agent/src/lsp/tool.ts:2090
-- [ ] CODE-043 (P2) typescript-language-server "tsserver exited" log messages surface as an error ending "Run lsp reload to restart TypeScript analysis.". packages/coding-agent/src/lsp/client.ts:772
+- [x] CODE-043 (P2) typescript-language-server "tsserver exited" log messages surface as an error ending "Run lsp reload to restart TypeScript analysis.". packages/coding-agent/src/lsp/client.ts:772
 - [x] CODE-044 (P2) clangd is started with `clangdFileStatus: true` and its file status is tracked. packages/coding-agent/src/lsp/client.ts:763
 - [ ] CODE-045 (P2) With `lsp.shared` (default true) servers run behind a per-project daemon broker: each connection gets its own server, a released one stays warm while another omp instance runs; it falls back to a private process. packages/coding-agent/src/lsp/client.ts:282, packages/coding-agent/src/lsp/mux/protocol.ts:1
 - [ ] CODE-046 (P2) `lsp.lazy` (default true) starts servers on first use; when false they are warmed at session start (5 s each, per-server `warmupTimeoutMs`) and the UI shows each as connecting, ready or error. packages/coding-agent/src/lsp/servers.ts:78, packages/coding-agent/src/sdk.ts:7310
@@ -167,7 +167,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-099 (P2) `lsp.diagnosticsDeduplicate` (true) reports per file only diagnostics not shown before (identity ignores line:column); an emptied set resets it. packages/coding-agent/src/lsp/diagnostics-ledger.ts:1
 - [x] CODE-100 (P2) Writethrough shows at most 50 messages; each server pipeline is cut at wait + 10 s so a wedged server never blocks an edit. packages/coding-agent/src/lsp/diagnostics.ts:41, packages/coding-agent/src/lsp/diagnostics.ts:73
 - [x] CODE-101 (P2) Multi-file edits are batched: files are written at once and format/diagnostics run when the last one flushes, merged into one result. packages/coding-agent/src/lsp/writethrough.ts:180
-- [ ] CODE-102 (P2) TypeScript codes 1375, 1378, 2307, 2580, 2591, 2792, 2867 are dropped for files with no project root marker above them. packages/coding-agent/src/lsp/diagnostics.ts:130
+- [x] CODE-102 (P2) TypeScript codes 1375, 1378, 2307, 2580, 2591, 2792, 2867 are dropped for files with no project root marker above them. packages/coding-agent/src/lsp/diagnostics.ts:130
 - [x] CODE-103 (P2) Creating a file makes typescript-language-server run `reloadProjects` through `typescript.tsserverRequest`. packages/coding-agent/src/lsp/writethrough.ts:40
 - [x] CODE-104 (P2) `biome` is run as a CLI (`lint --reporter=json`, `format --write`) instead of LSP, severity error/warning/info/hint mapped. packages/coding-agent/src/lsp/clients/biome-client.ts:1
 - [x] CODE-105 (P2) `swiftlint` runs `lint --quiet --reporter json` for diagnostics and does not format. packages/coding-agent/src/lsp/clients/swiftlint-client.ts:1
@@ -248,7 +248,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-165 (P1) A long cell is auto-backgrounded as an async job (label: title or first line, 120 chars), returning the preview and job notice; the result delivers later; an incoming user message also detaches; abort cancels. packages/coding-agent/src/tools/eval.ts:560 Done: the switch to the background with its name and notice, tools from there, the result as a follow-up, a waiting message, the stop, a reset. Open: `wait` and `proc://` do not know cells, and a JavaScript cell waits for one in the background, where upstream runs both beside each other.
 - [x] CODE-166 (P2) A clamped timeout is announced in the output. packages/coding-agent/src/tools/eval.ts:480
 - [ ] CODE-167 (P2) Live output updates at most every 50 ms; `phase()`, `read`, `write`, `env`, `output` and tool calls show as status events. packages/coding-agent/src/tools/eval.ts:100, packages/coding-agent/src/tools/eval.ts:640
-- [ ] CODE-168 (P2) `display`-style rich values emit table (pandas, polars), JSON and Markdown views for the UI (32 KiB per view, 256 KiB per cell) next to the plain text. packages/coding-agent/src/tools/eval.ts:890, packages/coding-agent/src/eval/py/runner.py:1424
+- [x] CODE-168 (P2) `display`-style rich values emit table (pandas, polars), JSON and Markdown views for the UI (32 KiB per view, 256 KiB per cell) next to the plain text. packages/coding-agent/src/tools/eval.ts:890, packages/coding-agent/src/eval/py/runner.py:1424
 - [ ] CODE-169 (P2) Files changed by a cell (writes, `sh`, tools) are collected into the result's file changes and listed on the card (`details.changes`). packages/coding-agent/src/tools/eval.ts:800, packages/coding-agent/src/eval/touch-log.ts:1
 - [x] CODE-170 (P2) Without a session file, user-approval preview shows "Language: python|javascript" and "Code:" cut for the prompt. packages/coding-agent/src/tools/eval.ts:220
 
@@ -273,7 +273,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-184 (P2) `python.kernelMode` `session` (default) keeps the kernel; `per-call` starts a fresh one each call. packages/coding-agent/src/eval/settings.ts:99
 - [x] CODE-185 (P2) After 5 unused turns a kernel over 2 GiB has `functools` caches cleared and `gc.collect()`; over 4 GiB the model is told to reset; both as hidden `python-memory-notice` messages. packages/coding-agent/src/eval/py/memory-guard.ts:1
 - [x] CODE-186 (P2) Shell escapes are limited to 1 MiB / 3000 lines with a truncation notice and kill their process tree on interrupt. packages/coding-agent/src/eval/py/runner.py:562
-- [ ] CODE-187 (P2) Matplotlib figures are flushed as PNG after the cell; image dicts `{type:"image"}` and PIL-like values emit images. packages/coding-agent/src/eval/py/runner.py:1311, packages/coding-agent/src/eval/py/runner.py:1831
+- [x] CODE-187 (P2) Matplotlib figures are flushed as PNG after the cell; image dicts `{type:"image"}` and PIL-like values emit images. packages/coding-agent/src/eval/py/runner.py:1311, packages/coding-agent/src/eval/py/runner.py:1831
 - [ ] CODE-188 (P2) The runner exits when its parent dies (watchdog) and the host shuts kernels down with 1 s grace at dispose. packages/coding-agent/src/eval/py/runner.py:2515, packages/coding-agent/src/eval/py/kernel.ts:61
 - [ ] CODE-189 (P2) `omp setup python --check` verifies the interpreter; on first launch with eval exposed a missing Python warns "Python eval unavailable (<reason>); eval will run JavaScript only. …" or "Eval tool unavailable: …". packages/coding-agent/src/eval/startup-warning.ts:1 Done: the warning at the first launch. Open: `omp setup python --check` (`omp setup` is not ported).
 - [ ] CODE-190 (P3) Windows interrupts use a named event (`PI_PYTHON_INTERRUPT_EVENT`); busy-kernel tool calls fail with the fixed Windows message. packages/coding-agent/src/eval/py/windows-interrupt.ts:1, packages/coding-agent/src/eval/py/kernel.ts:73
@@ -287,7 +287,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-195 (P1) The last expression is printed; `print` and `console.*` stream to the cell output. packages/coding-agent/src/eval/js/shared/runtime.ts:1
 - [x] CODE-196 (P1) Abort or timeout unwinds within 1 s keeping state ("JS state kept") else kills the worker ("JS worker killed, state gone"); a crash reads "JS worker crashed while <x> ran: …; earlier state gone". Known difference: upstream counts the frames of its own JavaScript below a failed tool call ("(N omp frames hidden)", 2 for `read`, 8 for `agent`); those frames do not exist here and no number is made up. packages/coding-agent/src/eval/js/executor.ts:77, packages/coding-agent/src/eval/js/context-manager.ts:770
 - [x] CODE-197 (P2) Unhandled rejections are reported as "Unhandled rejection (missing await?): <msg>" (at most 10 late notices). packages/coding-agent/src/eval/js/worker-core.ts:72
-- [ ] CODE-198 (P2) Without Bun on PATH a `bun` stub prints "bun: not installed; install bun from https://bun.sh to use it from an omp eval cell". packages/coding-agent/src/eval/js/kernel-env.ts:28
+- [x] CODE-198 (P2) Without Bun on PATH a `bun` stub prints "bun: not installed; install bun from https://bun.sh to use it from an omp eval cell". packages/coding-agent/src/eval/js/kernel-env.ts:28
 - [x] CODE-199 (P2) Local modules imported by cells are reloaded when changed. packages/coding-agent/src/eval/js/shared/local-module-loader.ts:1
 - [ ] CODE-200 (P2) Writes by the Python kernel, the JS worker and the Python/Node/Bun programs they or the shell tool start are reported by the staged touch hook (`sitecustomize.py`, `_omp_pyhook.py`, `_omp_preload.cjs`, `_omp_touch.cjs` under the agent cache dir; env `PI_TOUCH_SOCK`, `PI_TOUCH_ID`, `PI_TOUCH_SYNC`, `PI_TOUCH_HOOK`), which snapshots each path before it changes. packages/coding-agent/src/eval/touch-hook/stage.ts:1, packages/coding-agent/src/eval/touch-hook/env.ts:14
 
@@ -406,19 +406,19 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 ### sharpshooter: capture and injection
 
 - [ ] CODE-286 (P2) Memory backend `sharpshooter` (main session only) keeps per project `memories/sharpshooter/<bank>/` with architecture.md, product.md, style.md, state.json, queue/<session>/<ts36>-<rand>.json. packages/coding-agent/src/sharpshooter/backend.ts:77, packages/coding-agent/src/sharpshooter/paths.ts:19
-- [ ] CODE-287 (P2) Settings `sharpshooter.model` (empty = smol), `minPromptLength` 16, `intervalMinutes` 5, `injectionTokenLimit` 15000. packages/coding-agent/src/sharpshooter/settings.ts:8
+- [x] CODE-287 (P2) Settings `sharpshooter.model` (empty = smol), `minPromptLength` 16, `intervalMinutes` 5, `injectionTokenLimit` 15000. packages/coding-agent/src/sharpshooter/settings.ts:8
 - [ ] CODE-288 (P2) Each user message of minPromptLength graphemes (floor 2) not starting with "/" starts one extraction (none while one runs) with previous human text (400 chars) and assistant context (800), code fences replaced "[code omitted]". packages/coding-agent/src/sharpshooter/extract.ts:199
 - [ ] CODE-289 (P2) Extraction requires tool `record_deltas` (2048 tokens, low reasoning); a delta needs kind (architecture_decision, product_decision, style_decision, constraint, rejected_approach, correction), source, three friction booleans and evidence that is a verbatim substring of the prompt. packages/coding-agent/src/sharpshooter/extract.ts:49
 - [x] CODE-290 (P2) Non-empty memory files are injected into the system prompt under "Project decision memory (sharpshooter). These are friction-earned decisions; follow them unless the user overrides.", cut at the token limit. packages/coding-agent/src/sharpshooter/backend.ts:126
-- [ ] CODE-291 (P2) Offline mode only uses the active session's provider, otherwise skips. packages/coding-agent/src/sharpshooter/extract.ts:173
+- [x] CODE-291 (P2) Offline mode only uses the active session's provider, otherwise skips. packages/coding-agent/src/sharpshooter/extract.ts:173
 
 ### sharpshooter: consolidation
 
 - [ ] CODE-292 (P2) Scheduler ticks every 60 s (once per bank, ref-counted) and consolidates when the interval passed, under a file lock. packages/coding-agent/src/sharpshooter/scheduler.ts:12, packages/coding-agent/src/sharpshooter/consolidate.ts:102
 - [x] CODE-293 (P2) Consolidation sends current files, AGENTS.md/CLAUDE.md (6000 tokens) and queued deltas; exactly one `replace_memory_files` call (≤32,768 output tokens, at least 1024). packages/coding-agent/src/sharpshooter/consolidate.ts:180
 - [x] CODE-294 (P2) Replacements: only the three files, no duplicates, ≤120 lines each, secrets redacted, never wipe to all-empty; written by temp+rename, consumed deltas deleted. packages/coding-agent/src/sharpshooter/consolidate.ts:322
-- [ ] CODE-295 (P2) Errors go to state.json lastError with failure count; retry backs off from max(1 min, interval) doubling up to 6 h; "length" stop reports truncation at the token limit. packages/coding-agent/src/sharpshooter/consolidate.ts:144
-- [ ] CODE-296 (P2) Memory commands: status (line counts, queue depth, last consolidated), stats, diagnose (model, interval, lock, due in), queue preview ("Queue is empty."), search (substring over lines), enqueue (force consolidate), clear (delete bank). packages/coding-agent/src/sharpshooter/backend.ts:159
+- [x] CODE-295 (P2) Errors go to state.json lastError with failure count; retry backs off from max(1 min, interval) doubling up to 6 h; "length" stop reports truncation at the token limit. packages/coding-agent/src/sharpshooter/consolidate.ts:144
+- [x] CODE-296 (P2) Memory commands: status (line counts, queue depth, last consolidated), stats, diagnose (model, interval, lock, due in), queue preview ("Queue is empty."), search (substring over lines), enqueue (force consolidate), clear (delete bank). packages/coding-agent/src/sharpshooter/backend.ts:159
 
 ## Gaps
 

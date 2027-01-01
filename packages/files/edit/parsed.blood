@@ -1,0 +1,213 @@
+/// What the syntax tree of a file tells the edit engine: whether a text still parses, and where errors, blocks and constructs stand.
+namespace omp.files.edit
+
+/// The longest text that is parsed, in bytes. A longer one counts as a file type without a grammar.
+priv const MAX_PARSED: u64 = 4194304
+
+/// The grammar for the type of a file, unpacked once for a call.
+pub struct CodeKind {
+    path: str = ""
+    grammar: Option<omp.syntax.Grammar> = .None
+    /// Whether a syntax error says that the file is broken. Some grammars have gaps, and templates are no errors.
+    judged: bool = false
+    /// The grammar leaves scripts and styles inside the file aside.
+    embeds: bool = false
+}
+
+pub fn CodeKind.of(path: str) -> CodeKind {
+    let language = omp.syntax.language_of(path) ?? return CodeKind {}
+    let (judged, embeds) = match language {
+        "vue" | "svelte" | "astro" => (false, true),
+        "markdown" | "sql" | "powershell" | "bash" | "dockerfile" | "css" | "html" | "c" | "cpp" | "objc" | "kotlin" | "swift" => (false, false),
+        _ => (true, false),
+    }
+    CodeKind { path: path.clone(), grammar: omp.syntax.grammar(language), judged, embeds }
+}
+
+pub fn CodeKind.tree(k: CodeKind, text: str) -> Option<omp.syntax.Syntax> {
+    if text.len() > MAX_PARSED { return .None }
+    if k.grammar is .Some(g) { g.parse(text) } else { .None }
+}
+
+/// Whether the text parses without an error. `false` when nothing can be said.
+pub fn CodeKind.is_sound(k: CodeKind, text: str) -> bool {
+    if !k.judged || text.is_empty() { return false }
+    let s = k.tree(text) ?? return false
+    !s.broken()
+}
+
+/// The constructs around a line, the innermost first.
+priv fn CodeKind.around(k: CodeKind, text: str, line: u64) -> Vec<omp.syntax.Around> {
+    let s = k.tree(text) ?? return []
+    s.nodes_around(text, line.to_u32())
+}
+
+/// Whether an edit made a file that parsed stop parsing. The new text goes first, as most edits are sound.
+pub fn stops_parsing(path: str, before: str, now: str) -> bool {
+    let k = CodeKind.of(path)
+    if !k.judged || k.grammar.is_none() || before.len() > MAX_PARSED || now.len() > MAX_PARSED { return false }
+    !(now.is_empty() || k.is_sound(now)) && (before.is_empty() || k.is_sound(before))
+}
+
+/// The line of the first syntax error that touches one of the changed lines or stands next to them. Errors elsewhere are often gaps of a grammar.
+priv fn error_near(k: CodeKind, text: str, changed: Vec<(u64, u64)>) -> Option<u64> {
+    let s = k.tree(text) ?? return .None
+    for e in s.error_lines() {
+        let (from, to) = (e.start.to_u64(), e.end.to_u64())
+        for (first, last) in changed { if from <= last + 1 && to + 1 >= first { return .Some(std.num.max(from, first)) } }
+    }
+    .None
+}
+
+priv fn indent_width(line: str) -> u64 {
+    let width: u64 = 0
+    for c in std.bytes.of_str(indent_of(line)) { width += if c == '\t' { 4 - width % 4 } else { 1 } }
+    width
+}
+
+priv fn is_deeper(one: str, other: str) -> bool { one.len() > other.len() && one.starts_with(other) }
+
+/// A row such as `#ifdef`, whose place in the line says nothing about the code around it.
+priv fn is_directive(row: str) -> bool {
+    let t = js_trim(row)
+    if !t.starts_with("#") { return false }
+    let word = js_trim(t[1..t.len()])
+    let n: u64 = 0
+    while n < word.len() && word.byte(n) >= 'a' && word.byte(n) <= 'z' { n += 1 }
+    if n < word.len() && (word.byte(n) == '_' || is_letter(word.byte(n)) || (word.byte(n) >= '0' && word.byte(n) <= '9')) { return false }
+    match word[0..n].clone() {
+        "if" | "ifdef" | "ifndef" | "elif" | "elifdef" | "elifndef" | "else" | "endif" | "define" | "undef" | "include" | "pragma" | "error" | "warning" | "line" | "region" | "endregion" => true,
+        _ => false,
+    }
+}
+
+/// The indent that all rows of a body share. `.None` for a body of closing brackets, or with indents that do not fit together.
+priv fn body_indent(rows: Vec<str>) -> Option<str> {
+    let told = rows.filter({ r => !is_blank(r) && !is_directive(r) })
+    if told.all({ r => is_closer(r) }) { return .None }
+    let out = indent_of(told[0])
+    for r in told {
+        let own = indent_of(r)
+        if own.starts_with(out) { continue }
+        if !out.starts_with(own) { return .None }
+        out = own
+    }
+    .Some(out)
+}
+
+/// Whether the body is a run of whole constructs of which the last one has several lines.
+priv fn is_whole_block(rows: Vec<str>, k: CodeKind) -> bool {
+    let last = rows.len()
+    while last > 0 && is_blank(rows[last - 1]) { last -= 1 }
+    let text = std.text.join(rows, "\n")
+    let s = k.tree(text) ?? return false
+    let line: u64 = 1
+    while line <= last {
+        if is_blank(rows[line - 1]) {
+            line += 1
+            continue
+        }
+        let end: u64 = 0
+        for n in s.nodes_around(text, line.to_u32()) { if n.lines.start.to_u64() == line { end = std.num.max(end, n.lines.end.to_u64()) } }
+        if end == 0 { return false }
+        if end >= last { return end > line }
+        line = end + 1
+    }
+    false
+}
+
+/// The rows one `PUT >N:` puts behind a line.
+priv struct Inserted { row: u64, line: u64, rows: Vec<str> }
+
+/// What `landing_error` looks at.
+priv struct Landing { edits: Vec<LineEdit>, lines: Vec<str>, code: CodeKind, named: Vec<u64> }
+
+/// Whether the file parses with the rows of `g` behind line `to`.
+priv fn Landing.fits(l: Landing, g: Inserted, to: u64) -> bool {
+    let trial = l.edits.map({ e => match e.act {
+        .Insert { at, text, replaces } if e.row == g.row && !replaces && at == .After(g.line) => LineEdit { row: e.row, act: .Insert { at: .After(to), text: text.clone(), replaces } },
+        _ => e.clone(),
+    } })
+    l.code.is_sound(std.text.join(render_lines(l.lines, trial).lines, "\n"))
+}
+
+priv fn misplaced(message: str) -> Option<EditError> { .Some(rejected("ambiguous_boundary", message)) }
+
+/// Past the closing brackets below the line, for a body that is indented less than the line.
+priv fn Landing.past_closers(l: Landing, g: Inserted, indent: str) -> Option<EditError> {
+    let to = g.line
+    let crossed: u64 = 0
+    for line in g.line + 1..l.lines.len() + 1 {
+        let text = l.lines[line - 1].clone()
+        if is_blank(text) { continue }
+        let own = indent_of(text)
+        if !is_closer(text) || !own.starts_with(indent) { break }
+        if l.named.contains(line) { return .None }
+        to = line
+        crossed += 1
+        if own.len() == indent.len() { break }
+    }
+    if to == g.line || !l.fits(g, to) { return .None }
+    misplaced("`PUT >${g.line}:` rejected: with the body after line ${g.line} the file would no longer parse. The body is indented shallower than line ${g.line} and parses after line $to, past $crossed closing line${if crossed == 1 { "" } else { "s" }}. Nothing was applied. If it belongs there, re-issue as `PUT >$to:`; for the deeper position inside the block, indent the body to match.")
+}
+
+/// Before the closing line of the block that starts at `start`, for a body that is indented more than that line.
+priv fn Landing.inside_block(l: Landing, g: Inserted, indent: str, start: u64) -> Option<EditError> {
+    let to = g.line
+    let line = g.line
+    while line > start {
+        let text = l.lines[line - 1].clone()
+        if !is_blank(text) {
+            if !is_closer(text) || !is_deeper(indent, indent_of(text)) { break }
+            if line != g.line && l.named.contains(line) { return .None }
+        }
+        to = line - 1
+        line -= 1
+    }
+    if to == g.line || !l.fits(g, to) { return .None }
+    misplaced("`PUT >$start*:` rejected: it lands after the block's closing line ${g.line}, where the file would no longer parse. The body is indented deeper than that closer and parses inside the block, after line $to. Nothing was applied. If inside was intended, re-issue as `PUT >$to:`; otherwise indent the body to sibling depth.")
+}
+
+/// Past the block that the line opens, for a body that is indented less than the line.
+priv fn Landing.past_block(l: Landing, g: Inserted, indent: str) -> Option<EditError> {
+    let width = indent_width(indent)
+    if width >= indent_width(l.lines[g.line - 1]) { return .None }
+    let chain = l.code.around(std.text.join(l.lines, "\n"), g.line)
+    if !chain.any({ n => n.lines.start.to_u64() == g.line && n.lines.end.to_u64() > g.line }) || !is_whole_block(g.rows, l.code) { return .None }
+    let ends: Vec<u64> = []
+    for n in chain { if n.lines.end.to_u64() > g.line && indent_width(l.lines[n.lines.start.to_u64() - 1]) <= width { ends.push(n.lines.end.to_u64()) } }
+    for to in sorted_set(ends) {
+        if l.named.any({ n => n > g.line && n <= to }) { return .None }
+        if l.fits(g, to) {
+            return misplaced("`PUT >${g.line}:` rejected: line ${g.line} opens a block, so the body would land inside it, where the file would no longer parse. The body's indentation points outside the block, and it parses after line $to, past the whole construct. Nothing was applied. If it belongs there, re-issue as `PUT >$to:` or `PUT >${g.line}*:`.")
+        }
+    }
+    .None
+}
+
+/// For edits that break a file which parsed: the refusal of an insertion whose indent points to another place, where the file would parse.
+priv fn landing_error(edits: Vec<LineEdit>, lines: Vec<str>, blocks: Vec<FoundBlock>, code: CodeKind) -> Option<EditError> {
+    let groups: Vec<Inserted> = []
+    for e in edits {
+        let .Insert { at, text, replaces } = e.act else { continue }
+        let .After(line) = at else { continue }
+        if replaces { continue }
+        match groups.find_index({ g => g.row == e.row && g.line == line }) {
+            .Some(i) => groups[i].rows.push(text.clone()),
+            .None => groups.push(Inserted { row: e.row, line, rows: [text.clone()] }),
+        }
+    }
+    if groups.is_empty() { return .None }
+    let l = Landing { edits: edits.clone(), lines: lines.clone(), code: code.clone(), named: all_named_lines(edits) }
+    for g in groups {
+        let indent = body_indent(g.rows) ?? continue
+        let anchor = lines[g.line - 1].clone()
+        if !is_blank(anchor) && is_deeper(indent_of(anchor), indent) { if l.past_closers(g, indent) is .Some(e) { return .Some(e.clone()) } }
+        let found: Option<EditError> = match blocks.find({ b => b.row == g.row && b.lines.last == g.line && (b.verb == .InsertAfter || b.verb == .PasteAfter) }) {
+            .Some(b) => if is_closer(anchor) && is_deeper(indent, indent_of(anchor)) { l.inside_block(g, indent, b.lines.first) } else { .None },
+            .None => l.past_block(g, indent),
+        }
+        if found is .Some(e) { return .Some(e.clone()) }
+    }
+    .None
+}
