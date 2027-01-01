@@ -1,0 +1,641 @@
+/// `git://…`: a repository as pages to read. Upstream: `git-protocol.ts`.
+///
+/// `git://` is an overview; `status`, `log`, `diff`, `commit`, `branch`, `tag` and `show` are its views, and any other word is a revision.
+namespace omp.git
+
+priv const INLINE_PATCH: u64 = 65_536
+priv const LARGEST_PATCH: u64 = 67_108_864
+/// The most a file may hold, before and after the change together, to be compared line by line.
+priv const LARGEST_COMPARED: u64 = 268_435_456
+priv const LARGEST_SHOWN: u64 = 33_554_432
+priv const LARGEST_LINK: u64 = 4096
+priv const SHOWN_BRANCHES: u64 = 20
+priv const SHOWN_TAGS: u64 = 20
+priv const SHOWN_COMMITS: u64 = 15
+priv const NO_PARENT: str = "unavailable: shallow clone boundary, parent commit not fetched"
+
+priv fn said(message: str) -> omp.files.ToolFault { omp.files.ToolFault { message: message.clone() } }
+priv fn page(lines: Vec<str>) -> omp.files.Resource {
+    let text = std.text.join(lines, "\n")
+    omp.files.Resource { text: if text.ends_with("\n") { text } else { "$text\n" }, kind: "text/markdown" }
+}
+
+/// What `url` names in the repository around `cwd`. Patches too long to show are kept in the folder `keep_in`.
+pub fn read_address(url: str, cwd: str, keep_in: str) -> omp.files.Resource needs { std.sys.Fs, std.sys.Process } fails { omp.files.ToolFault } {
+    let u = omp.files.url_parts(url)
+    let host = omp.files.percent_decoded(u.authority) ?? u.authority
+    let target = decoded_target(u.path)?
+    let view = host.lower()
+    for (word, what) in [("commit", "<rev>"), ("branch", "<name>"), ("tag", "<name>")] { if view == word && target.is_empty() { fail said("Invalid git:// URL: expected git://$word/$what") } }
+    if view == "status" && !target.is_empty() { fail said("Invalid git:// URL: expected git://status") }
+    if view == "tree" { fail said("git://tree/ is not supported. Use git://show/<rev>:<path> instead.") }
+    let (rev, path) = match (try target.split_once(":")) { .Ok(p) => (p.before, p.after), .Err(_) => (target.clone(), "") }
+    if view == "show" && rev.is_empty() { fail said("Invalid git:// URL: expected git://show/<rev>:<path>") }
+    let span: Option<Span> = if view == "diff" && !target.is_empty() && target != "staged" && target != "unstaged" { range_of(target)? } else { .None }
+    let r = find(cwd) ?? return fail said("git:// requires a git repository (not found from '$cwd')")
+    let done: Result<omp.files.Resource, Trouble> = match view {
+        "" if target.is_empty() => try overview_page(r),
+        "status" => try status_page(r, u),
+        "log" => try log_page(r, u, target),
+        "branch" => try branch_page(r, target),
+        "tag" => try tag_page(r, target),
+        "diff" => try diff_page(r, u, target, span, keep_in),
+        "show" => try shown(r, rev, path),
+        "commit" => try commit_page(r, u, target, keep_in),
+        _ => try commit_page(r, u, if host.is_empty() { target } else if target.is_empty() { host } else { "$host/$target" }, keep_in),
+    }
+    match move done { .Ok(page) => page, .Err(t) => fail said(t.message()) }
+}
+
+priv fn wrong(message: str) -> Trouble { Trouble { kind: .Refused, err: message.clone() } }
+
+priv fn decoded_target(path: str) -> str fails { omp.files.ToolFault } {
+    let rest = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    if rest.is_empty() { return "" }
+    let out: Vec<str> = []
+    for part in rest.split("/") {
+        let plain = omp.files.percent_decoded(part) ?? return fail said("Invalid git:// URL: malformed percent-encoding in '$path'")
+        if plain.is_empty() { fail said("Invalid git:// URL: empty path segment in '$path'") }
+        out.push(plain)
+    }
+    std.text.join(out, "/")
+}
+
+/// Two revisions; `fork` compares from where they parted.
+priv struct Span { base: str, head: str, fork: bool }
+
+priv fn range_of(text: str) -> Option<Span> fails { omp.files.ToolFault } {
+    for (mark, fork) in [("...", true), ("..", false), ("…", true)] {
+        let at = (try text.find(mark)).ok() ?? continue
+        let base = text[0..at].clone()
+        let head = text[at + mark.len()..text.len()].clone()
+        let again = if mark == "…" { head.contains("…") } else { base.contains("..") || head.contains("..") }
+        if base.is_empty() || head.is_empty() || again { fail said("Invalid git range '$text': expected <base>${if fork { "..." } else { ".." }}<head>") }
+        return .Some(Span { base, head, fork })
+    }
+    .None
+}
+
+priv fn short(id: str) -> str { id[0..std.num.min(7, id.len())].clone() }
+priv fn subject(message: str) -> str { message.split("\n")[0].trim() }
+
+priv fn head_line(h: Head) -> str {
+    let branch: Option<str> = match h.ref_name { .Some(n) => (try std.text.strip_prefix(n, "refs/heads/")).ok(), .None => .None }
+    match (branch, h.commit.clone()) {
+        (.Some(b), .Some(c)) => "- Branch: `$b` (`${short(c)}`)",
+        (.Some(b), .None) => "- Branch: `$b` (unborn)",
+        (.None, .Some(c)) => "- Detached HEAD: `${short(c)}`",
+        (.None, .None) => "- HEAD: ${if h.ref_name is .Some(_) { "ref" } else { "detached" }}",
+    }
+}
+
+priv fn oneline(text: str) -> str { match (try text.split_once(" ")) { .Ok(p) => "- `${p.before}` ${p.after}", .Err(_) => "- `$text`" } }
+
+// git://
+
+priv fn overview_page(r: Repo) -> omp.files.Resource needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let head = r.head()
+    let now = head.branch() ?? ""
+    let lines: Vec<str> = ["# Git Repository", "", "## HEAD", head_line(head), "", "## Working Tree"]
+    let counts = (try r.status_counts()).ok()
+    let dirty = match counts { .Some(c) => c.staged + c.unstaged + c.untracked > 0, .None => false }
+    if counts is .Some(c) { lines.push(if dirty { "- Status: ${c.staged} staged, ${c.unstaged} unstaged, ${c.untracked} untracked" } else { "- Status: clean" }) }
+    if (try r.operation()) is .Ok(.Some(o)) { lines.push("- Operation: $o") }
+    lines.push(if dirty { "- Details: `git://status`, `git://diff`" } else { "- Details: `git://status`" })
+    let branches = r.branches()?
+    lines.push("")
+    lines.push("## Local Branches (${branches.len()})")
+    if branches.is_empty() { lines.push("- (none)") }
+    let most = std.num.min(branches.len(), SHOWN_BRANCHES)
+    let seen = branches[0..most].to_vec()
+    // The one checked out is always among them.
+    if most < branches.len() && branches.contains(now) && !seen.contains(now) { seen[most - 1] = now.clone() }
+    for b in seen { lines.push("- `$b`${if b == now { " *(HEAD)*" } else { "" }}") }
+    if most < branches.len() { lines.push("- … (+${branches.len() - most} more)") }
+    lines.push("")
+    let trees = (try r.worktrees()).ok() ?? []
+    if trees.len() > 1 {
+        lines.push("## Worktrees (${trees.len()})")
+        for t in trees {
+            let at = match (t.branch.clone(), t.head.clone()) { (.Some(b), _) => std.text.strip_prefix(b, "refs/heads/") ?? b, (.None, .Some(h)) => short(h), _ => "detached" }
+            lines.push("- `${t.path}` (`$at`)")
+        }
+        lines.push("")
+    }
+    let tags = all_tags(r)
+    lines.push("## Tags (${tags.len()})")
+    if tags.is_empty() { lines.push("- (none)") }
+    for t in tags[0..std.num.min(tags.len(), SHOWN_TAGS)] { lines.push("- `$t`") }
+    if tags.len() > SHOWN_TAGS { lines.push("- … (+${tags.len() - SHOWN_TAGS} more)") }
+    let recent = (try r.onelines(SHOWN_COMMITS)).ok() ?? []
+    lines.push("")
+    lines.push("## Recent Commits (${recent.len()})")
+    if recent.is_empty() { lines.push("- (none)") }
+    for c in recent { lines.push(oneline(c)) }
+    page(lines)
+}
+
+priv fn all_tags(r: Repo) -> Vec<str> needs { std.sys.Process } {
+    let words: Vec<str> = ["for-each-ref", "--format=%(refname:strip=2)", "refs/tags"]
+    // Of a repository whose refs only git can read, upstream lists the tags of HEAD.
+    if r.reftable { words.push("--points-at=HEAD") }
+    let out = ((try r.read(words)).ok() ?? "").lines()
+    out.sort_by { a, b => match by_numbers(b, a) { .Equal => std.text.cmp(b, a), o => o } }
+    out
+}
+
+/// Numbers inside a name count as numbers, and case does not count.
+priv fn by_numbers(a: str, b: str) -> std.Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if is_digit(a.byte(i)) && is_digit(b.byte(j)) {
+            let (x, next_i) = digits_at(a, i)
+            let (y, next_j) = digits_at(b, j)
+            if x.len() != y.len() { return if x.len() < y.len() { .Less } else { .Greater } }
+            match std.text.cmp(x, y) { .Equal => {}, o => return o }
+            i = next_i
+            j = next_j
+            continue
+        }
+        let (x, y) = (std.text.ascii_lower(a.byte(i)), std.text.ascii_lower(b.byte(j)))
+        if x != y { return if x < y { .Less } else { .Greater } }
+        i += 1
+        j += 1
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The number at `from` without zeros in front, and where it ends.
+priv fn digits_at(text: str, from: u64) -> (str, u64) {
+    let end = from
+    while end < text.len() && is_digit(text.byte(end)) { end += 1 }
+    let start = from
+    while start + 1 < end && text.byte(start) == '0' { start += 1 }
+    (text[start..end].clone(), end)
+}
+
+// git://status
+
+priv fn status_page(r: Repo, u: omp.files.UrlParts) -> omp.files.Resource needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let untracked: Untracked = .Normal
+    if u.first("untracked") is .Some(asked) {
+        untracked = match asked.trim().lower() { "no" => .No, "normal" => .Normal, "all" => .All, _ => return fail wrong("Invalid ?untracked=$asked: expected no, normal, or all") }
+    }
+    let paths = u.all("path").filter({ p => !p.is_empty() })
+    let head = r.head()
+    let parts = r.status(untracked, paths, true)?.split("\0")
+    let unmerged: Vec<str> = []
+    let staged: Vec<str> = []
+    let unstaged: Vec<str> = []
+    let new: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let entry = parts[i].clone()
+        i += 1
+        if entry.len() < 4 { continue }
+        let x = entry[0..1].clone()
+        let y = entry[1..2].clone()
+        let path = entry[3..entry.len()].clone()
+        let moved = x == "R" || x == "C" || y == "R" || y == "C"
+        let from = ""
+        if moved && i < parts.len() {
+            from = parts[i].clone()
+            i += 1
+        }
+        if x == "?" { new.push("- `$path`"); continue }
+        if x == "!" { continue }
+        if x == "U" || y == "U" || (x == y && (x == "A" || x == "D")) { unmerged.push("- `$x$y` `$path`"); continue }
+        if x != " " { staged.push("- `$x` ${label(x, from, path)}") }
+        if y != " " { unstaged.push("- `$y` ${label(y, from, path)}") }
+    }
+    let lines: Vec<str> = ["# Git Status", "", "## HEAD", head_line(head)]
+    if upstream_line(r, head) is .Some(l) { lines.push(l) }
+    if (try r.operation()) is .Ok(.Some(o)) { lines.push("- Operation: $o") }
+    lines.push("")
+    if unmerged.is_empty() && staged.is_empty() && unstaged.is_empty() && new.is_empty() {
+        lines.push(if paths.is_empty() { "Clean working tree." } else { "No matching changes." })
+        return page(lines)
+    }
+    for (title, list) in [("Unmerged", unmerged), ("Staged", staged.clone()), ("Unstaged", unstaged.clone()), ("Untracked", new)] {
+        if list.is_empty() { continue }
+        lines.push("## $title (${list.len()})")
+        lines.append_cloned(list)
+        lines.push("")
+    }
+    lines.push("## Diffs")
+    if !staged.is_empty() { lines.push("- Staged: `git://diff/staged`") }
+    if !unstaged.is_empty() { lines.push("- Unstaged: `git://diff/unstaged`") }
+    lines.push("- All uncommitted: `git://diff`")
+    page(lines)
+}
+
+priv fn label(mark: str, from: str, path: str) -> str { if !from.is_empty() && (mark == "R" || mark == "C") { "`$from` → `$path`" } else { "`$path`" } }
+
+priv fn upstream_line(r: Repo, head: Head) -> Option<str> needs { std.sys.Process } {
+    let commit = head.commit ?? return .None
+    let branch = head.branch() ?? return .None
+    let remote = r.config("branch.$branch.remote") ?? return .None
+    let merge = r.config("branch.$branch.merge") ?? return .None
+    let name = std.text.strip_prefix(merge, "refs/heads/") ?? merge
+    let theirs = r.resolve(if remote == "." { merge } else { "refs/remotes/$remote/$name" }) ?? return .None
+    let ahead = (try r.range(theirs, commit)).ok() ?? return .None
+    let behind = (try r.range(commit, theirs)).ok() ?? return .None
+    .Some("- Upstream: `${if remote == "." { name } else { "$remote/$name" }}` (${ahead.len()} ahead, ${behind.len()} behind)")
+}
+
+// git://log
+
+priv fn log_page(r: Repo, u: omp.files.UrlParts, target: str) -> omp.files.Resource needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let limit: u64 = 30
+    if u.first("limit") is .Some(asked) {
+        let t = asked.trim()
+        let n = if t.starts_with("+") { 0u64 } else { (try std.num.parse_u64(t)).ok() ?? 0 }
+        if n == 0 { fail wrong("Invalid ?limit=$asked: expected positive integer") }
+        limit = std.num.min(n, 200)
+    }
+    let paths = u.all("path").filter({ p => !p.is_empty() })
+    if paths.len() > 1 { fail wrong("git://log supports a single ?path=<p> filter") }
+    let l = Log { limit, path: if paths.is_empty() { .None } else { .Some(paths[0].clone()) } }
+    if u.first("grep") is .Some(g) && !g.is_empty() { l.grep = .Some(g) }
+    if !target.is_empty() {
+        l.rev = .Some(target.clone())
+        let span = match (try range_of(target)) { .Ok(s) => s, .Err(e) => return fail wrong(e.message) }
+        if span is .Some(s) {
+            if s.fork { fail wrong("git://log/$target: symmetric-difference '...' is not supported; use 'git://log/${s.base}..${s.head}' instead") }
+            l.base = .Some(s.base.clone())
+            l.rev = .Some(s.head.clone())
+        }
+    }
+    let lines: Vec<str> = ["# Git Log: `${if target.is_empty() { "HEAD" } else { target.clone() }}`", ""]
+    let all = r.log(l)?
+    if all.is_empty() { lines.push("No commits matched.") }
+    for c in all { lines.push("- `${c.short}` (${c.date[0..std.num.min(10, c.date.len())]}, ${c.author})${if c.subject.is_empty() { "" } else { " ${c.subject}" }}") }
+    page(lines)
+}
+
+// git://commit
+
+priv fn about(c: Commit) -> Vec<str> {
+    let lines: Vec<str> = ["- Commit: `${c.id}`", "- Author: ${c.author} <${c.email}>"]
+    if !c.date.is_empty() { lines.push("- Date: ${if c.date.ends_with("Z") { "${c.date[0..c.date.len() - 1]}+00:00" } else { c.date.clone() }}") }
+    if !c.parents.is_empty() { lines.push("- Parents: ${std.text.join(c.parents.map({ p => "`${short(p)}`" }), ", ")}") }
+    lines.push("")
+    lines.push(c.message.clone())
+    lines
+}
+
+/// Why git's library behind upstream finds no such revision.
+priv fn unknown_rev(r: Repo, rev: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if (rev == "HEAD" || rev == "@") && r.head().commit is .None { "The rev-spec is malformed and misses a ref name" } else { "couldn't parse revision, input=\"$rev\"" }
+}
+
+priv fn commit_page(r: Repo, u: omp.files.UrlParts, rev: str, keep_in: str) -> omp.files.Resource needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if r.resolve(rev) is .None { fail wrong("Git commit '$rev' could not be resolved: git show: ${unknown_rev(r, rev)}.") }
+    let c = match (try r.commit_details(rev)) { .Ok(c) => c, .Err(t) => return fail wrong("Git commit '$rev' could not be resolved: ${t.message()}.") }
+    let (stat_only, files) = diff_wish(u)?
+    let d = Diff { base: if c.parents.is_empty() { .None } else { .Some(c.parents[0].clone()) }, head: .Some(c.id.clone()), files: files.clone() }
+    let title = subject(c.message)
+    let lines: Vec<str> = ["# Commit `${short(c.id)}`${if title.is_empty() { "" } else { ": $title" }}", ""]
+    lines.append_cloned(about(c))
+    let skipped: Vec<str> = []
+    match (try stats(r, d)) {
+        .Ok(.Some(found)) => {
+            skipped = skipped_files(r, d, found)
+            if !found.is_empty() {
+                lines.push("")
+                lines.push("## Stats")
+                lines.append_cloned(stat_lines(found, skipped))
+            } else if !files.is_empty() {
+                lines.push("")
+                lines.push("No changes matching path filter: ${std.text.join(files.map({ f => "`$f`" }), ", ")}.")
+            }
+        },
+        .Ok(.None) => lines.append_cloned(["", "## Stats", TOO_LARGE]),
+        .Err(t) => {
+            if c.parents.is_empty() || !is_cut_off(r, c.id) { fail t }
+            lines.append_cloned(["", "## Stats", "[Stats $NO_PARENT.]"])
+            if !stat_only { lines.append_cloned(["", "## Patch", "[Patch $NO_PARENT.]"]) }
+            return page(lines)
+        },
+    }
+    if !stat_only { lines.append_cloned(patch_lines(r, d, skipped, keep_in)?) }
+    page(lines)
+}
+
+/// Whether the parents of this commit were left out when the repository was cloned.
+priv fn is_cut_off(r: Repo, id: str) -> bool needs { std.sys.Fs } {
+    let list = (try std.sys.Fs.read_text(std.path.join(r.common, "shallow"))).ok() ?? return false
+    list.split("\n").any({ l => l.trim() == id })
+}
+
+// git://diff
+
+priv const TOO_LARGE: str = "[Stats unavailable: diff exceeds limits.]"
+
+/// `?stat=` and `?path=`.
+priv fn diff_wish(u: omp.files.UrlParts) -> (bool, Vec<str>) fails { Trouble } {
+    let only = match u.first("stat") {
+        .None => false,
+        .Some(asked) => match asked.trim().lower() { "1" | "true" => true, "0" | "false" => false, _ => return fail wrong("Invalid ?stat=$asked: expected 1, true, 0, or false") },
+    }
+    (only, u.all("path").filter({ p => !p.is_empty() }))
+}
+
+priv fn diff_page(r: Repo, u: omp.files.UrlParts, target: str, span: Option<Span>, keep_in: str) -> omp.files.Resource needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let (stat_only, files) = diff_wish(u)?
+    let d = Diff { files: files.clone() }
+    let title = ""
+    if span is .Some(s) {
+        if s.fork {
+            let from = parted(r, s.base, s.head) ?? return fail wrong("git://diff/${s.base}...${s.head}: no merge base between '${s.base}' and '${s.head}'")
+            title = "Changes on `${s.head}` since `${s.base}` (merge base `${short(from)}` → `${s.head}`)"
+            d.base = .Some(from)
+        } else {
+            title = "Diff: `${s.base}` → `${s.head}`"
+            d.base = .Some(known(r, s.base)?)
+        }
+        d.head = .Some(known(r, s.head)?)
+    } else if target.is_empty() {
+        let born = r.head().commit is .Some(_)
+        d.base = .Some(if born { "HEAD" } else { r.empty_tree()? })
+        title = if born { "Uncommitted changes (HEAD → working tree)" } else { "Uncommitted changes (unborn HEAD → working tree)" }
+    } else if target == "staged" {
+        d.cached = true
+        title = "Staged changes (HEAD → index)"
+    } else if target == "unstaged" { title = "Unstaged changes (index → working tree)" } else {
+        let from = parted(r, target, "HEAD") ?? return fail wrong("git://diff/$target: no merge base between '$target' and HEAD")
+        title = "Changes on HEAD since `$target` (merge base `${short(from)}` → HEAD)"
+        d.base = .Some(from)
+        d.head = .Some("HEAD")
+    }
+    // A file in conflict has no one state to compare; `git://status` names it.
+    if d.head is .None { d.without = unmerged_files(r) }
+    // Upstream's view from HEAD leaves out a file that only moved; `git://diff/staged` shows it.
+    if span is .None && target.is_empty() { d.without.append_cloned(only_moved(r, d)) }
+    let lines: Vec<str> = ["# $title", ""]
+    let skipped: Vec<str> = []
+    match stats(r, d)? {
+        .None => lines.push(TOO_LARGE.clone()),
+        .Some(found) => {
+            if found.is_empty() {
+                lines.push("No changes.")
+                return page(lines)
+            }
+            skipped = skipped_files(r, d, found)
+            lines.append_cloned(stat_lines(found, skipped))
+        },
+    }
+    if !stat_only { lines.append_cloned(patch_lines(r, d, skipped, keep_in)?) }
+    page(lines)
+}
+
+priv fn known(r: Repo, rev: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } { r.resolve(rev) ?? return fail wrong("git diff revision: ${unknown_rev(r, rev)}") }
+
+/// The last commit both have.
+priv fn parted(r: Repo, a: str, b: str) -> Option<str> needs { std.sys.Process } {
+    let x = r.resolve("$a^{commit}") ?? return .None
+    let y = r.resolve("$b^{commit}") ?? return .None
+    r.merge_base(x, y)
+}
+
+priv fn unmerged_files(r: Repo) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    for line in nul_parts((try r.read(["ls-files", "--unmerged", "-z"])).ok() ?? "") {
+        let p = line.split_once("\t") ?? continue
+        if !out.contains(p.after) { out.push(p.after) }
+    }
+    out
+}
+
+/// Both names of every file that is the same under a new name.
+priv fn only_moved(r: Repo, d: Diff) -> Vec<str> needs { std.sys.Process } {
+    let words: Vec<str> = ["diff", "--raw", "--no-abbrev", "--no-ext-diff", "-M", "-z", (d.base ?? "HEAD").clone(), "--"]
+    words.append_cloned(d.files)
+    let parts = nul_parts((try r.read(words)).ok() ?? "")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        // `:old-mode new-mode old-id new-id letter`, then one name, or two after R and C.
+        let f = parts[i].split(" ")
+        let two = f.len() == 5 && (f[4].starts_with("R") || f[4].starts_with("C"))
+        if two && i + 2 < parts.len() && f[4].starts_with("R") && f[0] == ":${f[1]}" && f[2] == f[3] {
+            out.push(parts[i + 1].clone())
+            out.push(parts[i + 2].clone())
+        }
+        i += if two { 3 } else { 2 }
+    }
+    out
+}
+
+/// What changed by file. Files above the limit count as binary, so that git does not load them.
+priv fn stats(r: Repo, d: Diff) -> Option<Vec<Numstat>> needs { std.sys.Process } fails { Trouble } {
+    match (try r.numstat(with_limit(d))) { .Ok(n) => .Some(n), .Err(t) => if t.kind == .TooLarge { .None } else { fail t } }
+}
+
+priv fn with_limit(d: Diff) -> Diff { if d.largest_file > 0 { d.clone() } else { Diff { largest_file: LARGEST_COMPARED, ..d.clone() } } }
+
+priv fn blob_size(r: Repo, name: str) -> u64 needs { std.sys.Process } { match r.line_of(["cat-file", "-s", name.clone()]) { .Some(t) => count_of(t) ?? 0, .None => 0 } }
+
+/// The files of a comparison that were too large for it. Only those without line counts can be.
+priv fn skipped_files(r: Repo, d: Diff, all: Vec<Numstat>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let most = with_limit(d).largest_file
+    let out: Vec<str> = []
+    for n in all {
+        if n.added is .Some(_) || n.removed is .Some(_) { continue }
+        let before = blob_size(r, match d.base { .Some(b) => "$b:${n.path}", .None => if d.cached { "HEAD:${n.path}" } else { ":${n.path}" } })
+        let after = match d.head {
+            .Some(h) => blob_size(r, "$h:${n.path}"),
+            .None => if d.cached { blob_size(r, ":${n.path}") } else { match (try std.sys.Fs.stat(std.path.join(r.root, n.path))) { .Ok(s) => s.len, .Err(_) => 0 } },
+        }
+        if before + after > most { out.push(n.path.clone()) }
+    }
+    out
+}
+
+/// Says in a patch which files were not compared, where git calls them binary.
+priv fn with_skipped(patch: str, skipped: Vec<str>, most: u64) -> str {
+    if skipped.is_empty() { return patch.clone() }
+    let limit = if most >= 1_048_576 && most % 1_048_576 == 0 { "${most / 1_048_576} MiB" } else { "$most B" }
+    let out = ""
+    let parts = patch.split("\ndiff --git ")
+    for i in 0..parts.len() {
+        let part = if i == 0 { parts[0].clone() } else { "diff --git ${parts[i]}" }
+        for p in skipped { if part.starts_with("diff --git a/$p b/$p\n") { part = "diff --git a/$p b/$p\nFile $p exceeds input diff limit ($limit); skipped"; break } }
+        if i > 0 { out.push("\n") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn stat_lines(all: Vec<Numstat>, skipped: Vec<str>) -> Vec<str> {
+    let more: u64 = 0
+    let less: u64 = 0
+    let lines: Vec<str> = []
+    for n in all {
+        if skipped.contains(n.path) { lines.push("- `${n.path}` (skipped: exceeds diff input limit)"); continue }
+        if n.added is .None && n.removed is .None { lines.push("- `${n.path}` (binary)"); continue }
+        let (a, b) = (n.added ?? 0, n.removed ?? 0)
+        more += a
+        less += b
+        lines.push("- `${n.path}` (+$a -$b)")
+    }
+    let out: Vec<str> = ["Files changed: ${all.len()} (+$more -$less)", ""]
+    out.append_cloned(lines)
+    out
+}
+
+priv fn patch_lines(r: Repo, d: Diff, skipped: Vec<str>, keep_in: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let most = with_limit(d)
+    most.max_bytes = LARGEST_PATCH
+    let scope = "- Scope to a file/dir: append `?path=<path>` to this `git://` URL"
+    let whole = match (try r.diff(most)) {
+        .Ok(t) => with_skipped(t, skipped, most.largest_file),
+        .Err(t) => if t.kind == .TooLarge { return ["", "[Patch exceeds 64 MiB; stats only.]", scope] } else { return fail t },
+    }
+    let patch = whole.trim_end()
+    if patch.is_empty() { return [] }
+    if patch.len() <= INLINE_PATCH { return ["", "## Patch", "```diff", patch, "```"] }
+    let size = omp.files.format_bytes(patch.len())
+    match omp.files.keep_output(keep_in, whole) {
+        .Some(n) => ["", "## Patch", "Full patch ($size, ${std.text.count(patch, "\n") + 1} lines) saved to `local://$n.log`.", scope],
+        .None => ["", "[Patch ($size) exceeds the 64 KiB inline limit and could not be saved to an artifact; stats only. Append ?path=<path> to scope.]"],
+    }
+}
+
+// git://branch and git://tag
+
+/// The default branch, when it is another one.
+priv fn compared_to(r: Repo, name: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process } {
+    let main = r.default_branch() ?? return .None
+    if main == name { return .None }
+    for at in ["refs/heads/$main", main.clone(), "origin/$main"] { if r.resolve(at) is .Some(id) { return .Some((main, id)) } }
+    .None
+}
+
+priv fn branch_page(r: Repo, name: str) -> omp.files.Resource needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let id = r.resolve("refs/heads/$name") ?? r.resolve(name) ?? return fail wrong("Git branch not found: $name")
+    let c = r.commit_details(id)?
+    let head = r.head()
+    let lines: Vec<str> = ["# Branch `$name`", ""]
+    if head.branch() == .Some(name.clone()) { lines.push("- Status: current HEAD branch") }
+    let base = compared_to(r, name)
+    if base is .Some((main, from)) {
+        let ahead = (try r.range(from, id)).ok() ?? []
+        let behind = (try r.range(id, from)).ok() ?? []
+        lines.push("- Compared to `$main`: ${ahead.len()} ahead, ${behind.len()} behind")
+    }
+    lines.append_cloned(["", "## Tip Commit"])
+    lines.append_cloned(about(c))
+    let recent: Vec<str> = []
+    if head.commit == .Some(id.clone()) {
+        for l in (try r.onelines(SHOWN_COMMITS)).ok() ?? [] { recent.push(oneline(l)) }
+    } else {
+        let from = match base { .Some((_, b)) => b.clone(), .None => head.commit ?? "" }
+        if !from.is_empty() && from != id {
+            for l in (try r.log(Log { rev: .Some(id.clone()), base: .Some(from), limit: SHOWN_COMMITS })).ok() ?? [] { recent.push("- `${short(l.id)}`${if l.subject.is_empty() { "" } else { " ${l.subject}" }}") }
+        }
+    }
+    if !recent.is_empty() {
+        lines.append_cloned(["", "## Recent Commits (${recent.len()})"])
+        lines.append_cloned(recent)
+    }
+    page(lines)
+}
+
+priv fn tag_page(r: Repo, name: str) -> omp.files.Resource needs { std.sys.Process } fails { Trouble } {
+    let id = r.resolve("refs/tags/$name") ?? r.resolve(name) ?? return fail wrong("Git tag not found: $name")
+    let c = match (try r.commit_details(id)) { .Ok(c) => c, .Err(t) => return fail wrong("Git tag '$name' does not resolve to a commit: ${t.message()}") }
+    let same = ((try r.read(["for-each-ref", "--points-at=${c.id}", "--format=%(refname:strip=2)", "refs/tags"])).ok() ?? "").lines()
+    same.sort_by { a, b => match by_digits(b, a) { .Equal => std.text.cmp(b, a), o => o } }
+    let lines: Vec<str> = ["# Tag `$name`", ""]
+    if id != c.id { lines.push("- Tag Object: `$id`") }
+    if !same.is_empty() { lines.push("- Tags at Commit: ${std.text.join(same.map({ t => "`$t`" }), ", ")}") }
+    lines.append_cloned(["", "## Target Commit"])
+    lines.append_cloned(about(c))
+    lines.append_cloned(["", "Full diff: `git://commit/${c.id}`"])
+    page(lines)
+}
+
+/// Upstream's order here: digit by digit, and only what follows the last digit as text.
+priv fn by_digits(a: str, b: str) -> std.Ordering {
+    let x = digit_key(a)
+    let y = digit_key(b)
+    for i in 0..std.num.min(x.len(), y.len()) { match std.text.cmp(x[i], y[i]) { .Equal => {}, o => return o } }
+    x.len().cmp(y.len())
+}
+
+priv fn digit_key(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if !is_digit(text.byte(i)) { continue }
+        out.push("1${text[i..i + 1]}")
+        from = i + 1
+    }
+    if from < text.len() { out.push("0${text[from..text.len()]}") }
+    out
+}
+
+// git://show
+
+/// One line of `ls-tree`.
+priv struct Entry { mode: str, kind: str, id: str, size: u64, name: str }
+
+priv fn entries(r: Repo, words: Vec<str>) -> Vec<Entry> needs { std.sys.Process } fails { Trouble } {
+    let all: Vec<str> = ["ls-tree", "-z", "-l", "--full-tree"]
+    all.append_cloned(words)
+    let out: Vec<Entry> = []
+    for line in nul_parts(r.read(all)?) {
+        let p = line.split_once("\t") ?? continue
+        let f = p.before.split(" ").filter({ w => !w.is_empty() })
+        if f.len() < 4 { continue }
+        out.push(Entry { mode: f[0].clone(), kind: f[1].clone(), id: f[2].clone(), size: (try std.num.parse_u64(f[3])).ok() ?? 0, name: p.after })
+    }
+    out
+}
+
+priv fn listing(r: Repo, tree: str) -> omp.files.Resource needs { std.sys.Process } fails { Trouble } {
+    omp.files.Resource { text: omp.files.folder_list(entries(r, [tree.clone()])?.map({ e => (e.name.clone(), e.kind == "tree") })), folder: true }
+}
+
+priv fn shown(r: Repo, rev: str, path: str) -> omp.files.Resource needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if rev.starts_with("-") { fail wrong("Invalid git revision: $rev") }
+    let id = r.resolve(rev) ?? return fail wrong("Git revision not found: $rev")
+    let parts = path.split("/").filter({ p => !p.is_empty() && p != "." })
+    let name = if path.is_empty() { "." } else { path.clone() }
+    if parts.is_empty() { return listing(r, id)? }
+    let missing = "Path not found at git revision $rev: $name"
+    if parts.contains("..") { fail wrong(missing) }
+    let plain = std.text.join(parts, "/")
+    let found = entries(r, [id, "--", plain.clone()])?.filter({ e => e.name == plain })
+    if found.is_empty() { fail wrong(missing) }
+    let e = found[0].clone()
+    if e.kind == "tree" { return listing(r, e.id)? }
+    if e.kind == "commit" { return omp.files.Resource { text: "Submodule (gitlink) at $name ($rev)" } }
+    if e.mode == "120000" {
+        if e.size > LARGEST_LINK { fail wrong("Symlink '$name' at git revision $rev has a ${omp.files.format_bytes(e.size)} target, exceeding the ${omp.files.format_bytes(LARGEST_LINK)} limit.") }
+        return omp.files.Resource { text: "Symlink at $name ($rev) -> ${std.text.from_utf8_lossy(r.blob(e.id)?.view_of())}" }
+    }
+    if e.size > LARGEST_SHOWN { fail wrong("File '$name' at git revision $rev is ${omp.files.format_bytes(e.size)}, exceeding the ${omp.files.format_bytes(LARGEST_SHOWN)} read limit.") }
+    let data = r.blob(e.id)?
+    let ending = omp.files.ending_of(plain)
+    let text: Option<str> = if ending == ".pdf" || data.contains(0) { .None } else { (try std.text.from_utf8_slice(data.view_of())).ok() }
+    match text {
+        .None => omp.files.Resource { text: "", kind: "application/octet-stream", data: .Some(data) },
+        .Some(t) => omp.files.Resource {
+            text: if t.starts_with("\u{feff}") { t[3..t.len()].clone() } else { t.clone() }
+            kind: omp.files.kind_by_name(path)
+        },
+    }
+}
+
+test "tags in the order of their numbers" {
+    let tags: Vec<str> = ["v1.9", "v1.10", "ann", "V1.2", "v1.10-rc1"]
+    tags.sort_by { a, b => by_numbers(a, b) }
+    assert tags == ["ann", "V1.2", "v1.9", "v1.10", "v1.10-rc1"].to_vec()
+    assert by_digits("v1.9", "v1.25") is .Greater && by_digits("v1.2", "v1.19") is .Greater && by_digits("ann", "v1") is .Less
+}
