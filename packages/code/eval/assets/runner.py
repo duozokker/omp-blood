@@ -255,6 +255,54 @@ _CURRENT_ECHO_SKIPS: contextvars.ContextVar[list[Any] | None] = contextvars.Cont
 
 _STATE = _RunnerState()
 
+# Differs from upstream, which answers a cell without waiting for the drain thread and so loses what a
+# child wrote last, or shows it in the next cell. Whoever reads the pipe holds the lock until the frame is out.
+_CAPTURE_LOCK = threading.Lock()
+_CAPTURE_DECODER = codecs.getincrementaldecoder("utf-8")("replace")
+
+
+def _captured_bytes() -> int:
+    """How many bytes wait in the capture pipe; 0 where the system cannot tell."""
+    try:
+        import fcntl
+        import struct
+        import termios
+
+        return struct.unpack("i", fcntl.ioctl(_CAPTURE_READ_FD, termios.FIONREAD, bytes(4)))[0]
+    except (ImportError, OSError):
+        return 0
+
+
+def _forward_captured(size: int) -> int:
+    """Read at most `size` bytes of the capture pipe and send them on."""
+    chunk = os.read(_CAPTURE_READ_FD, size)
+    text = _CAPTURE_DECODER.decode(chunk)
+    if text:
+        rid = _STATE.capture_rid
+        if rid is None:
+            _RAW_STDERR.write(text)
+            _RAW_STDERR.flush()
+        else:
+            _emit({"type": "stdout", "id": rid, "data": text})
+    return len(chunk)
+
+
+def _flush_captured_stdout() -> None:
+    """Send on what children have written so far; one that goes on writing does not hold the cell up."""
+    if _CAPTURE_READ_FD is None:
+        return
+    with _CAPTURE_LOCK:
+        left = _captured_bytes()
+        while left > 0:
+            try:
+                size = _forward_captured(min(left, 65536))
+            except OSError:
+                return
+            if size == 0:
+                return
+            left -= size
+
+
 def _drain_captured_stdout() -> None:
     """Forward bytes written to the captured fd 1 as stdout frames.
 
@@ -263,25 +311,22 @@ def _drain_captured_stdout() -> None:
     """
     if _CAPTURE_READ_FD is None:
         return
-    import codecs
+    import select
 
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
     while True:
         try:
-            chunk = os.read(_CAPTURE_READ_FD, 65536)
-        except OSError:
+            if sys.platform == "win32":
+                # Pipes cannot be waited for there, nor asked how full they are.
+                if _forward_captured(65536) == 0:
+                    return
+                continue
+            select.select([_CAPTURE_READ_FD], [], [])
+            with _CAPTURE_LOCK:
+                # The end of a cell may have taken it meanwhile.
+                if select.select([_CAPTURE_READ_FD], [], [], 0)[0] and _forward_captured(65536) == 0:
+                    return
+        except (OSError, ValueError):
             return
-        if not chunk:
-            return
-        text = decoder.decode(chunk)
-        if not text:
-            continue
-        rid = _STATE.capture_rid
-        if rid is None:
-            _RAW_STDERR.write(text)
-            _RAW_STDERR.flush()
-        else:
-            _emit({"type": "stdout", "id": rid, "data": text})
 
 
 def _start_capture_drain() -> None:
@@ -2671,6 +2716,7 @@ def _handle_tool_request(req: dict) -> None:
         with _TOOL_CALLS_LOCK:
             _TOOL_CALLS.pop(rid, None)
         _flush_stream_proxies(rid)
+        _flush_captured_stdout()
         _emit(
             {
                 "type": "done",
@@ -2974,6 +3020,7 @@ async def _handle_request_async(req: dict) -> None:
                 pass
 
         _flush_stream_proxies(rid)
+        _flush_captured_stdout()
         _emit(
             {
                 "type": "done",
