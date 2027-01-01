@@ -3,11 +3,11 @@ namespace omp.auth
 
 /// The formats clients speak. Each has a file of its own that reads its requests and writes its answers.
 @derive(Copy, Eq)
-priv enum GatewayWire { Chat, Messages }
+priv enum GatewayWire { Chat, Messages, Responses, Native }
 
-priv fn GatewayWire.label(w: GatewayWire) -> str { match w { .Chat => "openai-chat", .Messages => "anthropic-messages" } }
+priv fn GatewayWire.label(w: GatewayWire) -> str { match w { .Chat => "openai-chat", .Messages => "anthropic-messages", .Responses => "openai-responses", .Native => "pi-native" } }
 /// The api whose models come first when several providers have one of this name.
-priv fn GatewayWire.api(w: GatewayWire) -> str { match w { .Chat => "openai-completions", .Messages => "anthropic-messages" } }
+priv fn GatewayWire.api(w: GatewayWire) -> str { match w { .Chat => "openai-completions", .Messages => "anthropic-messages", .Responses => "openai-responses", .Native => "" } }
 
 /// A request as it was understood.
 priv struct GatewayAsked {
@@ -51,7 +51,7 @@ priv struct GatewayRefusal { status: u16, kind: str, message: str, retry_s: u64 
 priv fn bad_ask(message: str) -> GatewayRefusal { GatewayRefusal { status: 400, kind: "invalid_request_error", message: message.clone() } }
 
 priv fn refusal_reply(r: GatewayRefusal, wire: GatewayWire) -> http.Response {
-    let answer = reply_json(r.status, match wire { .Chat => chat_error(r.kind, r.message), .Messages => messages_error(r.kind, r.message) })
+    let answer = reply_json(r.status, match wire { .Chat | .Responses => chat_error(r.kind, r.message), .Messages => messages_error(r.kind, r.message), .Native => native_error(r.kind, r.message) })
     if r.retry_s > 0 { answer.with_header("Retry-After", "${r.retry_s}") } else { answer }
 }
 
@@ -188,7 +188,7 @@ priv fn fit_to_model(mut asked: GatewayAsked, a: GatewayAsk, is_owner: bool) fai
     }
     if asked.key.trim().is_empty() { asked.key = derived_conversation(asked) }
     asked.req.session_id = asked.key.clone()
-    asked.req.options.push(("promptCacheKey", .Str(asked.key.clone())))
+    if omp.core.field(asked.req.options, "promptCacheKey") is .None { asked.req.options.push(("promptCacheKey", .Str(asked.key.clone()))) }
 }
 
 /// The service tier a header asks Stencil for. No field of the body selects what costs more.
@@ -236,17 +236,17 @@ priv fn begin_turn(wire: GatewayWire, a: GatewayAsk, visit: Option<Visit>) -> Ga
 {
     let started_ms = now_ms().to_i64()
     let body = std.json.Value.parse(a.body) catch { e => fail bad_ask("Invalid JSON body: $e") }
-    let name = omp.core.text_or(body, "model", "")
+    let name = if wire == .Native { native_name(body)? } else { omp.core.text_or(body, "model", "") }
     if name.is_empty() { fail bad_ask("Missing top-level `model` field") }
     let m = asked_model(name, wire.api(), visit)?
-    let asked = match wire { .Chat => read_chat(body, m, started_ms)?, .Messages => read_messages(body, m, started_ms)? }
-    asked.key = conversation_key(body, a)
+    let asked = match wire { .Chat => read_chat(body, m, started_ms)?, .Messages => read_messages(body, m, started_ms)?, .Responses => read_responses(body, m, started_ms)?, .Native => read_native(body, m, name)? }
+    if wire != .Native { asked.key = conversation_key(body, a) }
     let betas = (gateway_header(a, "anthropic-beta") ?? "").split(",").map({ b => b.trim().clone() }).filter({ b => !b.is_empty() })
     asked.tells_changes = betas.contains(BINDING_BETA)
     // The wire puts its own betas into that header, and these with them.
     if !betas.is_empty() { asked.req.options.push(("betas", omp.core.list(betas.map({ b => std.json.Value.Str(b.clone()) })))) }
     let is_owner = visit is .None
-    if m.provider == "stencil" { asked.req.service_tier = stencil_tier(m, a, is_owner)? }
+    if m.provider == "stencil" && wire != .Native { asked.req.service_tier = stencil_tier(m, a, is_owner)? }
     fit_to_model(mut asked, a, is_owner)?
     if !asked.dropped.is_empty() { std.Log.log(.Debug, "", "auth-gateway dropped unsupported typed options", [.Str("api", m.api), .Str("options", std.text.join(asked.dropped, ", "))]) }
     let found: Result<(str, Option<omp.core.Credential>), AuthError> = try {
@@ -333,13 +333,14 @@ priv fn whole_answer(t: GatewayTurn, has_left: || -> bool) -> http.Response
         tell(.Warn, "auth-gateway non-streaming failed", t.peer, [("format", t.wire.label()), ("reason", reply.message.stop.name()), ("error", r.message.clone())])
         return refusal_reply(r, t.wire)
     }
-    let answer = reply_json(200, match t.wire { .Chat => chat_answer(reply.message, t.asked.name), .Messages => messages_answer(reply.message, t.asked.name) })
+    let answer = reply_json(200, match t.wire { .Chat => chat_answer(reply.message, t.asked.name), .Messages => messages_answer(reply.message, t.asked.name), .Responses => responses_answer(reply.message, t.asked.name), .Native => native_answer(reply.message) })
     for (k, v) in turn_headers(t, .Some(reply.message.usage.cost.total)) { answer = answer.with_header(k, v) }
     answer
 }
 
-/// Runs a turn whose answer goes out as it comes. `write` answers `false` once nobody reads any more.
-priv fn streamed_answer(t: GatewayTurn, write: str -> bool)
+/// Runs a turn whose answer goes out as it comes. `write` answers `false` once nobody reads any more, and `is_behind` whether
+/// something written still waits to be read.
+priv fn streamed_answer(t: GatewayTurn, is_behind: || -> bool, write: str -> bool)
     needs { omp.core.Llm, Book, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     match t.wire {
@@ -355,6 +356,20 @@ priv fn streamed_answer(t: GatewayTurn, write: str -> bool)
             let s = MessagesStream { id: message_id(), name: t.asked.name.clone(), tells_changes: t.asked.tells_changes, is_signed: signs }
             let reply = ask_model(t, { e => write(messages_step(mut s, e, .None)) })
             let _ = write(messages_ending(mut s, reply.message))
+        },
+        .Responses => {
+            let req = t.asked.req.clone()
+            let s = ResponsesStream { id: item_id("resp"), name: t.asked.name.clone(), created: epoch(), functions: req.tools.map({ x => x.name.clone() }), splits_texts: req.model.api.ends_with("responses") }
+            let reply = ask_model(t, { e => write(responses_step(mut s, e)) })
+            let _ = write(responses_ending(mut s, reply.message))
+        },
+        .Native => {
+            let m = t.asked.req.model.clone()
+            let s = NativeStream { so_far: omp.core.Message { role: .Assistant, api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), timestamp: t.started_ms } }
+            // Something at once, so that nobody takes a model that thinks for a dead connection.
+            if !write(": keepalive\n\n") { return }
+            let reply = ask_model(t, { e => write(native_step(mut s, e, is_behind())) })
+            let _ = write(native_ending(mut s, reply.message))
         },
     }
 }
