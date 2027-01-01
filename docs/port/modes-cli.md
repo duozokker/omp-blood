@@ -517,8 +517,8 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 - [ ] CLI-370 (P2) A unit has state `starting|running|ready|restarting|stopping|exited|failed`, restart `no|on-failure|always`, hold `leases|persist|detached`, idle timeout with `stop|flush-stop`, and readiness by log regex and/or TCP port with a timeout. packages/coding-agent/src/daemon/daemon-types.ts:1
 - [ ] CLI-371 (P2) Daemon modules: agents, blob, disasm, infer, judgment, lsp, mcp, mutex, perf, predict, provider-slots, session-leases, speech, transcripts, each a versioned kind serving clients over tunnels or calls. packages/coding-agent/src/daemon/modules/index.ts:1
 - [ ] CLI-372 (P2) Supervised background processes started by the agent run as daemon units, visible to `omp ps` and `/ps` across sessions, with logs, stop signals, send-input and PTY support. packages/coding-agent/src/launch/services.ts:1
-- [ ] CLI-373 (P3) A daemon that fails to start is remembered and retried with growing delays from 5 s. packages/coding-agent/src/daemon/start-failure.ts:1
-- [ ] CLI-374 (P3) Captured process output is rendered through a terminal line model (carriage returns, cursor moves, escapes) before it is shown or matched. packages/coding-agent/src/launch/terminal-output.ts:1
+- [x] CLI-373 (P3) A daemon that fails to start is remembered and retried with growing delays from 5 s. packages/coding-agent/src/daemon/start-failure.ts:1
+- [x] CLI-374 (P3) Captured process output is rendered through a terminal line model (carriage returns, cursor moves, escapes) before it is shown or matched. packages/coding-agent/src/launch/terminal-output.ts:1
 
 ### SDK: createAgentSession
 
