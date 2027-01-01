@@ -172,14 +172,16 @@ function parsed(parameters, params) {
 	return isRecord(params) && isRecord(result) ? { ...params, ...result } : result;
 }
 
-async function callTool({ name, callId, params }, { signal, id }) {
+async function callTool({ name, callId, params, session }, { signal, id }) {
 	const { tool, isCustom } = findTool(name);
 	const context = [];
 	const ctx = api.createContext({ signal, context, nativeTool: !isCustom && isNative(name) ? name : undefined });
 	const input = parsed(tool.parameters, params);
 	const update = partial => tell("update", { id, partial });
-	const result = isCustom ? await tool.execute(callId, input, update, ctx, signal) : await tool.execute(callId, input, signal, update, ctx);
-	return { result: result ?? { content: [] }, context };
+	const { result, pending } = isCustom
+		? await api.runStaged(session, () => tool.execute(callId, input, update, ctx, signal))
+		: { result: await tool.execute(callId, input, signal, update, ctx) };
+	return { result: result ?? { content: [] }, context, pending };
 }
 
 /** An approval that depends on the arguments, and the lines a prompt shows. */
@@ -365,6 +367,7 @@ const JOBS = {
 	todoApply,
 	emit: ({ event, agent }, { signal }) => emit(event, { signal, agent }),
 	tool: callTool,
+	settleStaged: api.settleStaged,
 	command: runCommand,
 	codeCommand: runCodeCommand,
 	shortcut: pressShortcut,
