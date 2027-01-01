@@ -1,0 +1,162 @@
+/// Copies of a checkout that a file system makes at once: Btrfs snapshots and ZFS clones. Both only work when the checkout is
+/// the root of a subvolume or of a dataset; anywhere else the next way gets its turn.
+namespace omp.git
+
+/// What kind of file system holds `path`, in the words of `stat`; empty when it cannot tell.
+priv fn file_system_of(path: str) -> str needs { std.sys.Process } {
+    let ran = (run_tool("stat", ["-f", "-c", "%T", "--", path.clone()]) ?? .None) ?? return ""
+    if ran.code == 0 { std.text.from_utf8_lossy(ran.out.view_of()).trim().clone() } else { "" }
+}
+
+priv fn inode_of(path: str) -> str needs { std.sys.Process } {
+    let ran = (run_tool("stat", ["-c", "%i", "--", path.clone()]) ?? .None) ?? return ""
+    std.text.from_utf8_lossy(ran.out.view_of()).trim().clone()
+}
+
+/// What a command said, its errors first.
+priv fn words_of(ran: Ran) -> str {
+    let out = std.text.from_utf8_lossy(ran.out.view_of())
+    if !ran.err.trim().is_empty() { ran.err.trim().clone() } else if !out.trim().is_empty() { out.trim().clone() } else { "no command output" }
+}
+
+priv fn says_any(text: str, parts: Vec<str>) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    parts.any({ p => low.contains(p) })
+}
+
+priv fn is_no_subvolume(said: str) -> bool { says_any(said, ["not a subvolume", "not a btrfs filesystem", "not a btrfs file system"]) }
+priv fn is_no_btrfs(said: str) -> bool { is_no_subvolume(said) || says_any(said, ["not btrfs", "invalid argument", "operation not supported", "inappropriate ioctl"]) }
+
+/// Every subvolume's root has this inode number.
+priv const SUBVOLUME_ROOT: str = "256"
+
+priv fn btrfs_snapshot(home: Repo, to: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if !(std.os.target() is .Linux) { fail unavailable("btrfs snapshot isolation is only available on Linux") }
+    if inode_of(home.root) != SUBVOLUME_ROOT || file_system_of(home.root) != "btrfs" { fail unavailable("btrfs snapshot unsupported for ${home.root} -> $to: not a btrfs subvolume") }
+    make_dir(std.path.parent(to) ?? "/")?
+    btrfs_remove(to)?
+    let ran = run_tool("btrfs", ["subvolume", "snapshot", home.root.clone(), to.clone()])? ?? fail unavailable("`btrfs` CLI not on PATH")
+    if ran.code == 0 { return }
+    btrfs_remove(to) ?? ()
+    let said = words_of(ran)
+    if is_no_btrfs(said) { fail unavailable("btrfs snapshot unsupported for ${home.root} -> $to: $said") }
+    fail Trouble { kind: .Command, command: "btrfs subvolume snapshot", code: ran.code, err: "btrfs subvolume snapshot ${home.root} -> $to (exit ${ran.code}): $said" }
+}
+
+/// Deletes the subvolume at `at`, or the plain folder that is there instead.
+priv fn btrfs_remove(at: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if (try std.sys.Fs.lstat(at)).is_err() { return }
+    let ran = run_tool("btrfs", ["subvolume", "delete", at.clone()])? ?? {
+        remove_dir(at)?
+        return
+    }
+    if ran.code == 0 { return }
+    let said = words_of(ran)
+    if !is_no_btrfs(said) { fail Trouble { kind: .Command, command: "btrfs subvolume delete", code: ran.code, err: "btrfs subvolume delete $at (exit ${ran.code}): $said" } }
+    remove_dir(at)?
+}
+
+/// Snapshots and clones of ours begin with it. Nothing else is ever destroyed.
+priv const ZFS_MARK: str = "pi-iso-"
+
+priv fn is_zfs_absent(said: str) -> bool {
+    says_any(said, ["dataset does not exist", "no datasets available", "not a zfs filesystem", "not a zfs file system", "not supported", "no such pool", "modules are not loaded", "failed to initialize libzfs"])
+}
+
+/// Runs `zfs`; a refusal because there is no ZFS here is `.Unavailable`.
+priv fn zfs(args: Vec<str>) -> str needs { std.sys.Process } fails { Trouble } {
+    let ran = run_tool("zfs", args)? ?? fail unavailable("zfs CLI is unavailable")
+    if ran.code == 0 { return std.text.from_utf8_lossy(ran.out.view_of()) }
+    if is_zfs_absent(ran.err) { fail unavailable(ran.err.trim()) }
+    fail Trouble { kind: .Command, command: "zfs", code: ran.code, err: "zfs failed: ${ran.err.trim()}" }
+}
+
+priv fn is_our_name(name: str) -> bool {
+    if !name.starts_with(ZFS_MARK) { return false }
+    for i in ZFS_MARK.len()..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':') { return false }
+    }
+    true
+}
+
+priv fn is_our_snapshot(snapshot: str) -> bool {
+    let parts = snapshot.split("@")
+    parts.len() == 2 && is_our_name(parts[1])
+}
+
+priv fn is_our_clone(dataset: str, origin: str) -> bool {
+    let parts = dataset.split("/")
+    parts.len() > 1 && is_our_name(parts[parts.len() - 1]) && is_our_snapshot(origin)
+}
+
+/// The dataset mounted exactly at `path`, from `zfs list -H -o name,mountpoint`.
+priv fn dataset_in(list: str, path: str) -> Option<str> {
+    for line in list.lines() {
+        let two = line.split_once("\t") ?? continue
+        if two.after != "-" && two.after != "none" && two.after != "legacy" && two.after == path { return .Some(two.before.clone()) }
+    }
+    .None
+}
+
+priv fn dataset_at(path: str) -> Option<str> needs { std.sys.Process } fails { Trouble } { dataset_in(zfs(["list", "-H", "-o", "name,mountpoint", "-t", "filesystem"])?, path) }
+
+/// The name of the clone for the folder `to`, beside the dataset `source`.
+priv fn clone_name(source: str, to: str) -> str {
+    let parts = source.split("/")
+    let parent = if parts.len() > 1 { source[0..source.len() - parts[parts.len() - 1].len() - 1].clone() } else { source.clone() }
+    "$parent/$ZFS_MARK${zfs_suffix(to)}"
+}
+
+/// FNV-1a from a given start.
+priv fn fnv_from(start: u64, text: str) -> u64 {
+    let h = start
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+priv fn hex_of(n: u64) -> str {
+    let out = std.text.Builder.new()
+    out.push_hex(n, 16, .Lower)
+    out.finish()
+}
+
+priv fn zfs_suffix(path: str) -> str {
+    "${hex_of(fnv_from(0xcbf29ce484222325, path))}-${hex_of(fnv_from(0x84222325cbf29ce4 ^ path.len(), path))}"
+}
+
+priv fn zfs_clone(home: Repo, to: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let here = file_system_of(home.root)
+    let source = (if std.os.target() is .Linux && here != "zfs" { Option<str>.None } else { dataset_at(home.root)? }) ?? fail unavailable("${home.root} is not exactly a mounted ZFS dataset mountpoint")
+    make_dir(std.path.parent(to) ?? "/")?
+    zfs_remove(to)?
+    let clone = clone_name(source, to)
+    let snapshot = "$source@$ZFS_MARK${zfs_suffix(to)}"
+    // A clone of ours that a crashed run left behind; any other dataset of this name stays.
+    match (try zfs(["get", "-H", "-o", "value", "origin", clone.clone()])) {
+        .Ok(origin) => {
+            if !origin.trim().starts_with("$source@") || !is_our_snapshot(origin.trim()) { fail Trouble { kind: .Refused, err: "refusing to destroy existing non-stale ZFS dataset $clone" } }
+            let _ = zfs(["destroy", "-r", clone.clone()])?
+        },
+        .Err(t) => if t.kind != .Unavailable { fail t },
+    }
+    let _ = zfs(["destroy", snapshot.clone()]) ?? ""
+    let _ = zfs(["snapshot", snapshot.clone()])?
+    if (try zfs(["clone", "-o", "mountpoint=$to", snapshot.clone(), clone])) is .Err(t) {
+        let _ = zfs(["destroy", snapshot]) ?? ""
+        fail t
+    }
+}
+
+/// Destroys the clone mounted at `at` and its snapshot, if they are ours.
+priv fn zfs_remove(at: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if (try std.sys.Fs.lstat(at)).is_err() { return }
+    let dataset = match (try dataset_at(at)) { .Ok(d) => d, .Err(t) => if t.kind == .Unavailable { Option<str>.None } else { fail t } }
+    if dataset is .Some(d) {
+        let origin = zfs(["get", "-H", "-o", "value", "origin", d.clone()])?.trim().clone()
+        if !is_our_clone(d, origin) { fail Trouble { kind: .Refused, err: "refusing to destroy unrelated ZFS dataset $d mounted at $at" } }
+        let _ = zfs(["destroy", d.clone()])?
+        let _ = zfs(["destroy", origin])?
+    }
+    remove_dir(at)?
+}
