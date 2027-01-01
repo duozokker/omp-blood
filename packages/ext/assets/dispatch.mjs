@@ -309,7 +309,22 @@ async function assistantMessage(event, scope) {
 	return isDeepStrictEqual(content, original) ? undefined : { content };
 }
 
+// Picking a link is a user action. Its owner may open a dialog and wait for an answer.
+async function linkActivate(event) {
+	const owner = extensions.find(extension => extension.linkSchemes.includes(event.scheme));
+	if (!owner) return;
+	const context = createContext();
+	for (const handler of owner.handlers.get("link_activate") ?? []) {
+		try {
+			await handler(event, context);
+		} catch (error) {
+			reportError(owner.path, "link_activate", error);
+		}
+	}
+}
+
 const RULES = {
+	link_activate: linkActivate,
 	tool_call: toolCall,
 	tool_call_final: finalToolCall,
 	tool_result: toolResult,
