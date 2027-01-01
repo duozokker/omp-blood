@@ -1,0 +1,112 @@
+/// Sign-ins with a code to enter on another device (RFC 8628).
+namespace omp.auth
+
+/// What one look at the server found.
+priv enum Look { Done { value: std.json.Value }, Pending, SlowDown { wait_ms: i64 }, Failed { message: str } }
+
+/// Looks again and again until the person has agreed. `expires_s` below zero: no end is known.
+priv fn poll_until(interval_s: f64, expires_s: i64, look: || -> Result<Look, AuthError>) -> std.json.Value
+    needs { SignIn, std.sys.Clock, std.tasks.Tasks } fails { AuthError }
+{
+    let until = now_ms().to_i64() + expires_s * 1000
+    let interval = std.num.max(1_000, (interval_s * 1000.0).to_i64())
+    let was_slowed = false
+    while expires_s < 0 || now_ms().to_i64() < until {
+        go_on()?
+        let found = look()?
+        go_on()?
+        let wait = interval
+        match found {
+            .Done { value } => return value.clone(),
+            .Pending => {},
+            .Failed { message } => { if expires_s < 0 || now_ms().to_i64() < until { fail AuthError.of(message) } },
+            .SlowDown { wait_ms } => {
+                if wait_ms > 0 { wait = std.num.max(interval, wait_ms) } else {
+                    was_slowed = true
+                    interval += 5_000
+                    wait = interval
+                }
+            },
+        }
+        if expires_s >= 0 { wait = std.num.min(wait, until - now_ms().to_i64()) }
+        pause(wait)?
+    }
+    fail timed_out(was_slowed)
+}
+
+priv fn timed_out(was_slowed: bool) -> AuthError {
+    AuthError { code: "timeout", message: if was_slowed {
+        "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again."
+    } else { "Device flow timed out" } }
+}
+
+priv fn look_once(id: str, request: std.json.Value, grant: Vec<(str, str)>, vars: Vars, extra: Vec<(str, str)>) -> Look needs { http.Client } fails { AuthError } {
+    // The address stands in the request by now, so nothing is looked up in the environment.
+    provide { std.sys.Env.Empty } { device_look(id, token_call(id, request, grant, vars, extra, .Null, .Device)?) }
+}
+
+priv fn device_look(id: str, a: Answer) -> Look {
+    let error = dig(a.body, "error")
+    if is_good(a) && error is .Null { return .Done { value: a.body.clone() } }
+    let code = scalar(error)
+    match code {
+        "authorization_pending" => .Pending,
+        "slow_down" => .SlowDown { wait_ms: 0 },
+        "expired_token" => .Failed { message: "$id device code expired; restart the login" },
+        "access_denied" => .Failed { message: "$id device authorization was denied" },
+        _ => {
+            let why = omp.core.text_or(a.body, "error_description", code)
+            .Failed { message: "$id device token request failed: ${a.status} $why".trim() }
+        },
+    }
+}
+
+/// The rule's device login: a code for the person, then the login itself.
+priv fn device_login(p: Policy, rule: std.json.Value) -> std.json.Value
+    needs { SignIn, http.Client, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { AuthError }
+{
+    go_on()?
+    let vars = client_vars(p)?
+    let scope = scope_of(rule)
+    vars.of.push(("scope", scope.clone()))
+    let client = var_of(vars, "client_id")
+    let extra = headers_hook(omp.core.text_or(rule, "headersHook", ""))?
+    SignIn.progress("Requesting device authorization...")
+    let start = token_call(p.id, omp.core.at(rule, "device") ?? .Null, [("client_id", client.clone()), ("scope", scope)], vars, extra, .Null, .Device)?
+    if !is_good(start) { fail AuthError { message: "${p.id} device authorization failed: ${start.status} ${start.text}", status: start.status } }
+    let names = omp.core.at(rule, "response") ?? .Null
+    let user = field_named(start.body, names, "userCode")
+    let device = field_named(start.body, names, "deviceCode")
+    let page = field_named(start.body, names, "verificationUri")
+    if user.is_empty() || device.is_empty() || page.is_empty() { fail AuthError.of("${p.id} device authorization response missing required fields") }
+    let whole = field_named(start.body, names, "verificationUriComplete")
+    SignIn.show(if whole.is_empty() { page } else { whole }, .None, filled(Vars { of: [("user_code", user)] }, omp.core.text_or(rule, "instructions", "")))
+    SignIn.progress("Waiting for device authorization...")
+    vars.of.push(("device_code", device.clone()))
+    let request = with_url(omp.core.at(rule, "token") ?? .Null)?
+    let grant: Vec<(str, str)> = [("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("client_id", client), ("device_code", device)]
+    let interval = dig(start.body, omp.core.text_or(names, "interval", "")).as_f64() ?? 5.0
+    let expires = number(dig(start.body, omp.core.text_or(names, "expiresIn", ""))) ?? -1
+    let body = poll_until(interval, expires, { => try look_once(p.id, request, grant, vars, extra) })?
+    go_on()?
+    let login = with_userinfo(rule, login_of(p.id, omp.core.at(rule, "credential") ?? .Null, body, .Null)?, vars, extra)
+    after_grant(omp.core.text_or(rule, "afterExchange", ""), login, body, true, .Null)?
+}
+
+priv fn field_named(body: std.json.Value, names: std.json.Value, key: str) -> str {
+    let path = omp.core.text_or(names, key, "")
+    match dig(body, path) { .Str(s) => s.clone(), _ => "" }
+}
+
+priv fn scope_of(rule: std.json.Value) -> str {
+    let all: Vec<str> = []
+    for s in omp.core.items_at(rule, "scopes") { all.push(s.as_str() ?? "") }
+    std.text.join(all, omp.core.text_or(rule, "scopeSeparator", " "))
+}
+
+/// The request with its address looked up, so that a published address is read once and not with every look.
+priv fn with_url(request: std.json.Value) -> std.json.Value needs { std.sys.Env, http.Client } fails { AuthError } {
+    let fixed = omp.core.Obj.new()
+    fixed.text("value", rule_value_at(request, "url")?)
+    with_fields(request, [("url", omp.core.Obj.done(move fixed))])
+}

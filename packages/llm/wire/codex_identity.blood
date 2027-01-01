@@ -1,0 +1,171 @@
+/// Who Codex takes us for: the account inside the token, and the ids of session, thread, window and turn.
+namespace omp.llm.wire
+
+pub const CODEX_URL: str = "https://chatgpt.com/backend-api"
+/// The release of OpenAI's own client that decides which models the backend offers. A newer one may come from the caller.
+pub const CODEX_CLIENT: str = "0.172.0"
+
+/// Ids the backend uses for routing and accounting. They live as long as the session.
+pub struct CodexThread {
+    pub thread: str
+    pub window: str
+    pub turn: str = ""
+    pub turn_started_ms: i64 = 0
+    /// `x-codex-turn-state` by lane: the server's own routing token, sent back within the same turn only.
+    pub turn_states: Vec<(str, str)> = []
+    /// `x-models-etag`, sent back until something fails.
+    pub models_etag: str = ""
+    /// The websocket failed for good; the rest of the session uses plain HTTP.
+    pub is_http_only: bool = false
+}
+
+/// The threads of all sessions of this process.
+pub shareable service CodexThreads {
+    fn thread_of(session: str) -> Option<CodexThread>
+    fn keep(session: str, thread: CodexThread)
+}
+
+pub layer CodexThreads.Memory: CodexThreads {
+    let store: std.sync.Shared<std.sync.Mutex<std.Map<str, CodexThread>>> = std.sync.Shared.new_mutex<std.Map<str, CodexThread>>(std.Map.new())
+
+    fn thread_of(session: str) -> Option<CodexThread> { std.sync.Shared.with_mutex(store) { mut all => all.lookup(session) } }
+    fn keep(session: str, thread: CodexThread) {
+        std.sync.Shared.with_mutex(store) { mut all =>
+            let _ = all.put(session.clone(), thread.clone())
+            ()
+        }
+    }
+}
+
+/// Where a request goes: `<base>/codex/responses`, whatever part of it the base already has.
+pub fn codex_url(base: str) -> str {
+    let url = media_without_slashes(if base.trim().is_empty() { CODEX_URL } else { base })
+    if url.ends_with("/codex/responses") { url } else if url.ends_with("/codex") { "$url/responses" } else { "$url/codex/responses" }
+}
+
+/// What OpenAI writes about the account into the token. An opaque key has none.
+priv fn codex_claims(token: str) -> std.json.Value {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .Null }
+    let middle = parts[1].replace("=", "").replace("+", "-").replace("/", "_")
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(middle).view_of(), .UrlNoPad) ?? return .Null
+    let v = std.json.Value.parse(std.bytes.to_str(bytes.view_of()) ?? "") ?? .Null
+    omp.core.at(v, "https://api.openai.com/auth") ?? .Null
+}
+
+pub fn codex_account(token: str) -> str { omp.core.text_or(codex_claims(token), "chatgpt_account_id", "") }
+
+/// The region a workspace is bound to. The backend answers 401 to requests from elsewhere that do not name it.
+priv fn codex_residency(token: str) -> str {
+    let claims = codex_claims(token)
+    for name in ["chatgpt_data_residency", "chatgpt_compute_residency"] {
+        let place = omp.core.text_or(claims, name, "").trim().clone()
+        if !place.is_empty() { return if std.text.ascii_lower_str(place) == "no_constraint" { "" } else { place } }
+    }
+    ""
+}
+
+/// The user's last message opened the turn; tool results go on with it.
+priv fn codex_goes_on(messages: Vec<omp.core.Message>) -> bool {
+    for i in 1..messages.len() + 1 {
+        let role = messages[messages.len() - i].role
+        if role != .ToolResult { return role == .Assistant }
+    }
+    false
+}
+
+/// The thread of this session, in the turn this request belongs to.
+pub fn codex_thread(req: omp.core.ModelRequest, session: str) -> CodexThread needs { CodexThreads, std.sys.Clock, std.sys.Random } {
+    let t = CodexThreads.thread_of(session) ?? CodexThread { thread: fresh_uuid(), window: fresh_uuid() }
+    if codex_goes_on(req.messages) && !t.turn.is_empty() { return t }
+    t.turn = fresh_uuid()
+    t.turn_states = []
+    t.turn_started_ms = omp.llm.now_ms()
+    for m in req.messages { if m.role == .User { t.turn_started_ms = m.timestamp } }
+    CodexThreads.keep(session, t)
+    t
+}
+
+/// `client_metadata` of the body. The same facts travel once more as one JSON text, which is also a header.
+priv fn codex_metadata(req: omp.core.ModelRequest, t: CodexThread, session: str, install_id: str) -> (std.json.Value, str) {
+    let reserved = [
+        "installation_id", "x-codex-installation-id", "session_id", "thread_id", "turn_id", "window_id", "x-codex-window-id", "x-codex-turn-metadata", "x-codex-parent-thread-id"
+        "x-openai-subagent", "request_kind", "compaction", "turn_started_at_unix_ms", "forked_from_thread_id", "parent_thread_id", "parent_turn_id", "subagent_kind", "thread_source", "sandbox", "workspaces"
+    ]
+    let parent = omp.llm.option_text(req, "parentTurnId")
+    let facts = omp.core.Obj.new()
+    let rows: Vec<(str, str)> = [("installation_id", install_id.clone()), ("session_id", session.clone()), ("thread_id", t.thread.clone()), ("turn_id", t.turn.clone()), ("window_id", t.window.clone()), ("request_kind", "turn")]
+    for (k, v) in rows { facts.text(k, v) }
+    if !parent.trim().is_empty() { facts.text("parent_turn_id", parent) }
+    facts.int("turn_started_at_unix_ms", t.turn_started_ms)
+    if omp.llm.option(req, "clientMetadata") is .Some(own) {
+        omp.core.each_field(own) { k, v => if v is .Str(s) { if !reserved.any({ r => r == k }) { facts.text(k, s) } } }
+    }
+    let told = codex_ascii(facts.encode())
+    let all = omp.core.Obj.new()
+    let flat: Vec<(str, str)> = [("x-codex-installation-id", install_id.clone()), ("session_id", session.clone()), ("thread_id", t.thread.clone()), ("x-codex-window-id", t.window.clone()), ("turn_id", t.turn.clone())]
+    for (k, v) in flat { all.text(k, v) }
+    if !parent.trim().is_empty() { all.text("parent_turn_id", parent) }
+    all.text("x-codex-turn-metadata", told)
+    (omp.core.Obj.done(move all), told)
+}
+
+/// JSON a header can carry.
+priv fn codex_ascii(json: str) -> str {
+    let out = ""
+    for c in json.chars() {
+        let n: u32 = c
+        if n < 127 { out.push_char(c) } else if n < 0x10000 { out.push("\\u${codex_hex4(n)}") } else {
+            let rest = n - 0x10000
+            out.push("\\u${codex_hex4(0xd800 + (rest >> 10))}\\u${codex_hex4(0xdc00 + (rest & 0x3ff))}")
+        }
+    }
+    out
+}
+
+priv fn codex_hex4(n: u32) -> str {
+    let digits: Vec<u8> = []
+    digits.push_hex(n.to_u64(), 4, .Lower)
+    std.bytes.to_str(digits.view_of()) ?? ""
+}
+
+/// How a request is made known, apart from its body.
+pub struct CodexSender {
+    pub token: str
+    /// The session as cache key and in every session header.
+    pub session: str
+    /// The session whose prompt cache a fork reads.
+    pub affinity: str = ""
+    pub is_lite: bool = false
+    pub client: str = CODEX_CLIENT
+}
+
+/// `lane` names what a turn state is good for: one credential, backend, model and mode. `told` is the metadata as header.
+pub fn codex_headers(req: omp.core.ModelRequest, s: CodexSender, t: CodexThread, lane: str, told: str, tier: str, is_socket: bool) -> Vec<(str, str)> {
+    let h = omp.llm.Headers {}
+    for (k, v) in own_headers(req) { h.set(k, v) }
+    let gone = ["x-api-key", "x-oai-attestation", "x-client-request-id", "x-openai-internal-codex-responses-lite", "openai-beta", "x-codex-installation-id", "x-codex-turn-state", "x-models-etag", "accept", "content-type"]
+    for name in gone { h.drop(name) }
+    h.set("Authorization", "Bearer ${s.token}")
+    let account = codex_account(s.token)
+    if !account.is_empty() { h.set("chatgpt-account-id", account) }
+    h.set("x-codex-routing-hint", "model=${wire_id(req.model)}${if tier.is_empty() { "" } else { ";tier=$tier" }}")
+    let home = codex_residency(s.token)
+    if !home.is_empty() { h.set_missing("x-openai-internal-codex-residency", home) }
+    h.set("originator", "omp")
+    if !req.session_id.is_empty() { h.set("x-client-request-id", s.session) }
+    if s.is_lite { h.set("x-openai-internal-codex-responses-lite", "true") }
+    h.set("version", s.client)
+    h.set("User-Agent", "omp/${omp.core.VERSION}")
+    h.set("session-id", first_of(s.affinity, s.session))
+    h.set("thread-id", t.thread)
+    h.set("x-codex-window-id", t.window)
+    h.set("x-codex-turn-metadata", told)
+    for (name, state) in t.turn_states { if name == lane { h.set("x-codex-turn-state", state) } }
+    if !t.models_etag.is_empty() { h.set("x-models-etag", t.models_etag) }
+    if is_socket { h.set("OpenAI-Beta", "responses_websockets=2026-02-06") } else {
+        h.set("accept", "text/event-stream")
+        h.set("content-type", "application/json")
+    }
+    h.rows
+}

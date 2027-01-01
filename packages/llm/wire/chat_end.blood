@@ -1,0 +1,158 @@
+/// How a chat answer ends: tokens, finish reasons, and errors told inside a stream that began well.
+namespace omp.llm.wire
+
+/// The first of the values that is above zero.
+priv fn first_positive(values: [Option<u64>]) -> u64 {
+    for v in values { if v is .Some(n) { if n > 0 { return n } } }
+    0
+}
+
+priv fn cached_counts(u: std.json.Value) -> [Option<u64>; 4] {
+    [omp.core.uint_at(u, "cached_tokens"), omp.core.uint_at(u, "prompt_cache_hit_tokens"), omp.core.uint_at(omp.core.at(u, "prompt_tokens_details") ?? .Null, "cached_tokens"), omp.core.uint_at(u, "cachedContentTokenCount")]
+}
+
+/// Whether the usage already tells what came from the cache; else a later chunk may.
+pub fn tells_cache(u: std.json.Value) -> bool { first_positive(cached_counts(u)) > 0 }
+
+/// The tokens. `header` is Fireworks' `fireworks-cached-prompt-tokens`, for bodies that say nothing about the cache.
+pub fn chat_usage(u: std.json.Value, header: str) -> omp.core.Usage {
+    let counts = cached_counts(u)
+    let cached = first_positive(counts)
+    if !counts.any({ c => c is .Some(_) }) { cached = (try header.trim().parse_u64()).ok() ?? 0 }
+    let prompt = omp.core.uint_at(u, "prompt_tokens") ?? 0
+    let told = omp.core.uint_at(omp.core.at(u, "prompt_tokens_details") ?? .Null, "cache_write_tokens")
+    let missed = omp.core.uint_at(u, "prompt_cache_miss_tokens") ?? 0
+    // DeepSeek's misses are ordinary input, not writes.
+    let is_deepseek = omp.core.uint_at(u, "prompt_cache_hit_tokens") is .Some(_) && told is .None && missed > 0
+    let write = if is_deepseek { 0 } else { told ?? missed }
+    let out = omp.core.Usage { output: omp.core.uint_at(u, "completion_tokens") ?? 0, cache_read: cached, cache_write: write }
+    out.input = if prompt > cached + write { prompt - cached - write } else { 0 }
+    out.total = out.input + out.output + cached + write
+    let thought = omp.core.uint_at(omp.core.at(u, "completion_tokens_details") ?? .Null, "reasoning_tokens") ?? 0
+    if thought > 0 { out.reasoning = .Some(thought) }
+    out
+}
+
+priv fn dollars(v: std.json.Value, key: str) -> Option<f64> {
+    let n = (omp.core.at(v, key) ?? return .None).as_f64() ?? return .None
+    if n >= 0.0 { .Some(n) } else { .None }
+}
+
+/// What the host says the answer cost. With the user's own provider key, OpenRouter tells its fee and the provider's price apart.
+pub fn reported_cost(m: omp.core.Model, u: std.json.Value) -> Option<f64> {
+    let is_credits = omp.llm.is_one(m.provider, ["openrouter", "cline-pass"])
+    if !is_credits && m.provider != "litellm" { return .None }
+    let cost = dollars(u, "cost")
+    if is_credits && omp.core.flag_at(u, "is_byok") == .Some(true) {
+        if dollars(omp.core.at(u, "cost_details") ?? .Null, "upstream_inference_cost") is .Some(own) { return .Some(own + (cost ?? 0.0)) }
+    }
+    cost
+}
+
+/// The end a finish reason stands for, or the message of the error it is.
+pub fn chat_stop(reason: str) -> Result<omp.core.StopReason, str> {
+    let word = std.text.ascii_lower_str(reason)
+    match word {
+        "stop" | "end" => .Ok(.Stop),
+        "length" | "max_tokens" | "model_length" => .Ok(.Length),
+        "tool_calls" | "function_call" => .Ok(.ToolUse),
+        "error" => .Err("Provider returned error finish_reason"),
+        "insufficient_system_resource" | "unknown" | "other" | "unspecified" | "finish_reason_unspecified" => .Err("Provider returned error finish_reason: $word"),
+        "content_filter" | "network_error" => .Err("Provider finish_reason: $word"),
+        _ => .Err("Provider finish_reason: $reason"),
+    }
+}
+
+/// Failures a gateway hides behind an ordinary finish.
+pub fn native_failure(choice: std.json.Value) -> Option<str> {
+    let native = omp.core.text_or(choice, "native_finish_reason", "")
+    if omp.llm.is_one(std.text.ascii_upper_str(native), ["MALFORMED_RESPONSE", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "NETWORK_ERROR"]) { .Some("Provider returned error (native_finish_reason: $native)") } else { .None }
+}
+
+/// A server that noticed that the model repeats itself says so in either field.
+pub fn repetition_of(choice: std.json.Value) -> Option<str> {
+    let finish = omp.core.text_or(choice, "finish_reason", "")
+    let stop = omp.core.text_or(choice, "stop_reason", "")
+    if ![finish.clone(), stop.clone()].any({ s => omp.llm.is_one(std.text.ascii_lower_str(s), ["repetition", "repetition_detected"]) }) { return .None }
+    let parts: Vec<str> = []
+    if !finish.is_empty() { parts.push("finish_reason=$finish") }
+    if !stop.is_empty() { parts.push("stop_reason=$stop") }
+    .Some(std.text.join(parts, " "))
+}
+
+/// Codes that mean "ask again later", as the HTTP status they stand for.
+priv const THROTTLES: [str; 15] = ["rate_limit_error", "rate_limit_exceeded", "rate_limit", "rate_limit_reached", "rate_limited", "ratelimit", "too_many_requests", "request_throttled", "throttled", "throttling", "throttling_error", "throttling_exception", "throttling_allocation_quota", "request_limit_exceeded", "retry_later"]
+priv const OVERLOADS: [str; 8] = ["overloaded_error", "server_overloaded", "model_overloaded", "overloaded", "service_unavailable", "server_busy", "high_demand", "capacity_exceeded"]
+priv const LASTING: str = r"insufficient.?quota|usage.?limit|quota.?(?:exceeded|reached|insufficient)|invalid_request|content_filter|context_length|context_window|billing|balance"
+priv const PASSING: str = r"\brate.?limit|too many requests|too\s+many\s+concurren|service.{0,20}unavailable|temporarily\s+unavailable|server.?error|internal.?error|overloaded|capacity|throttl|retry\s+(?:your\s+)?request|please\s+retry"
+
+/// `Throttling.AllocationQuota` and `throttling_allocation_quota` are one code.
+priv fn code_word(v: std.json.Value) -> str {
+    let text = match v { .Str(s) => s.trim().clone(), _ => match v.as_u64() { .Some(n) => return "$n", .None => "" } }
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let is_upper = c >= 'A' && c <= 'Z'
+        let was_upper = i > 0 && text.byte(i - 1) >= 'A' && text.byte(i - 1) <= 'Z'
+        let is_gap = c == '-' || c == '.' || c == '_' || c == ' '
+        if (is_gap || is_upper && i > 0 && !was_upper) && !out.ends_with("_") { out.push("_") }
+        if !is_gap { out.push_byte(if is_upper { c + 32 } else { c }) }
+    }
+    out
+}
+
+priv fn status_of(v: Option<std.json.Value>) -> u64 {
+    match v ?? .Null { .Str(s) => if s.trim().len() == 3 { (try s.trim().parse_u64()).ok() ?? 0 } else { 0 }, other => other.as_u64() ?? 0 }
+}
+
+priv fn passes_later(status: u64) -> bool { status == 429 || status >= 500 && status <= 599 }
+
+/// A throttle inside a stream. Only fields give a status; a number in the prose never does.
+priv fn throttle_of(v: std.json.Value) -> Option<omp.llm.Trouble> {
+    let nested = omp.core.at(v, "error") ?? omp.core.at(omp.core.at(v, "response") ?? .Null, "error") ?? .Null
+    let e = nested.clone()
+    for _ in 0..2u64 { if omp.core.at(e, "error") is .Some(inner) { if inner is .Object { .. } { e = inner.clone() } } }
+    if !(e is .Object { .. }) { e = v.clone() }
+    let code = code_word(omp.core.at(e, "code") ?? .Null)
+    if code.is_empty() { code = code_word(omp.core.at(v, "code") ?? .Null) }
+    if code.is_empty() { code = code_word(omp.core.at(e, "type") ?? omp.core.at(v, "type") ?? .Null) }
+    if !code.is_empty() && omp.llm.says(code, LASTING) { return .None }
+    let is_error = nested != .Null || omp.core.at(v, "status") is .Some(_) || omp.core.at(v, "code") is .Some(_) || omp.core.at(v, "message") is .Some(_)
+    if !is_error && !omp.llm.says(code, PASSING) { return .None }
+    let detail = omp.core.text_or(e, "message", omp.core.text_or(v, "message", "")).trim().clone()
+    if detail.is_empty() && nested is .Str(s) { detail = s.trim().clone() }
+    let status: u64 = 0
+    for n in [status_of(omp.core.at(e, "status")), status_of(omp.core.at(e, "code")), status_of(omp.core.at(v, "status")), status_of(omp.core.at(v, "code"))] { if status == 0 && passes_later(n) { status = n } }
+    if status == 0 { status = if omp.llm.is_one(code, THROTTLES) { 429 } else if omp.llm.is_one(code, OVERLOADS) { 503 } else { 0 } }
+    if status == 0 && (detail.is_empty() || !omp.llm.says(detail, PASSING)) { return .None }
+    let text = if detail.is_empty() { "Provider returned an in-band error without details" } else { detail }
+    let shown = if status > 0 && !text.starts_with("$status") { "$status $text" } else { text.clone() }
+    if !code.is_empty() && code != "$status" && !shown.contains(code) { shown.push(" ($code)") }
+    let t = omp.llm.text_trouble(shown, code)
+    t.failure.kind = omp.llm.classify(status, code, shown)
+    t.failure.status = status
+    t.is_transient = t.failure.kind != .Billing
+    t.failure.final = false
+    .Some(t)
+}
+
+/// The error a chunk is, if it is one.
+pub fn chunk_trouble(v: std.json.Value) -> Option<omp.llm.Trouble> {
+    let e = omp.core.at(v, "error") ?? .Null
+    let has_text = e is .Str(_) || omp.core.at(v, "message") is .Some(.Str(_))
+    let is_object = e is .Object { .. }
+    // Every chunk comes by here; one with choices and no error is an ordinary one.
+    if !is_object && !has_text && omp.core.at(v, "choices") is .Some(_) { return .None }
+    if throttle_of(v) is .Some(t) { return .Some(t) }
+    if !is_object && !has_text { return .None }
+    let (told, code) = omp.llm.error_detail(v.encode())
+    let detail = if told == v.encode() { "Provider returned an in-band OpenAI completions stream error" } else { told }
+    let status = status_of(omp.core.at(e, "code"))
+    if status < 400 || status > 599 {
+        status = match std.text.ascii_upper_str(omp.core.text_or(e, "type", "").trim()) { "SERVICE_UNAVAILABLE" => 503, "TOO_MANY_REQUESTS" => 429, "REQUEST_TIMEOUT" => 408, "SERVER_ERROR" => 500, _ => 0 }
+    }
+    if status == 0 { return .Some(omp.llm.text_trouble(detail, code)) }
+    let t = omp.llm.http_trouble(status, detail, .None, .None)
+    t.failure.code = code
+    .Some(t)
+}
