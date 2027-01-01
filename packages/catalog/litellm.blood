@@ -1,0 +1,373 @@
+/// Models of a LiteLLM proxy. Its management pages know far more than `/v1/models`, but each knows something else and a key may not be
+/// allowed to read them all; so what they say about a model is put together. Mirrors `fetchLiteLLMRichModels`.
+namespace omp.catalog
+
+priv const LITE_PAGES: [str; 4] = ["/model_group/info", "/v2/model/info", "/model/info", "/v1/model/info"]
+
+/// More pages than this no proxy has; the count comes from the server.
+priv const MOST_PAGES: u64 = 100
+
+/// Names that stand for an access rule and not for a model.
+priv const ACCESS_NAMES: [str; 3] = ["all-team-models", "all-proxy-models", "no-default-models"]
+
+/// Which efforts a deployment takes.
+priv struct LiteLevels {
+    priv efforts: Vec<str>
+    priv takes_none: bool
+}
+
+/// A model with a note of what the server really said about it.
+priv struct LiteRow {
+    priv id: str
+    priv model: std.json.Value
+    /// `openai`, `other` or `unknown`.
+    priv route: str
+    priv sees: Option<bool>
+    priv reasons: Option<bool>
+    priv has_window: bool
+    priv has_output: bool
+    priv has_tools: bool
+    priv has_params: bool
+    priv has_mode: bool
+    /// A page that lists deployments has answered; only those name efforts.
+    priv is_deployed: bool
+    priv levels: Option<LiteLevels>
+    /// The prices it named, by field of the cost.
+    priv cost: std.json.Value
+}
+
+priv struct LitePage {
+    priv rows: Vec<LiteRow> = []
+    /// Models for something else than talking.
+    priv left_out: Vec<str> = []
+}
+
+priv fn list_litellm(r: Rules, refs: References, l: Lister, headers: Vec<(str, str)>, now: i64) -> Vec<std.json.Value> needs { http.Client } fails { ProbeError } {
+    let at = Lister { base_url: with_v1(if l.base_url == "" { "http://localhost:4000/v1" } else { l.base_url }), ..l.clone() }
+    let rows = lite_rows(r, refs, at, headers) ?? return list_openai(r, refs, at, headers, now)?
+    let out: Vec<std.json.Value> = []
+    for spec in rows { if built_row(r, at, Fields.of(spec), now) is .Some(m) { out.push(m) } }
+    out
+}
+
+/// Reads one page after the other until nothing is missing. Nothing when no page helped.
+priv fn lite_rows(r: Rules, refs: References, l: Lister, headers: Vec<(str, str)>) -> Option<Vec<std.json.Value>> needs { http.Client } {
+    let known = LitePage {}
+    let own: Vec<(str, str)> = [("Accept", "application/json")]
+    for (name, value) in headers { put_header(mut own, name, value) }
+    for page in LITE_PAGES {
+        let raw = match try lite_page(without_v1(l.base_url), page, own, l.wait_ms() ?? REMOTE_WAIT_MS) {
+            .Ok(raw) => raw,
+            .Err(e) => { if e.is_late { break } else { continue } },
+        }
+        add_page(mut known, read_page(r, refs, l, page, raw))
+        if !known.rows.is_empty() && !wants_more(known.rows) { break }
+    }
+    if known.rows.is_empty() && known.left_out.is_empty() { return .None }
+    let out: Vec<std.json.Value> = []
+    for row in known.rows { out.push(match row.levels { .Some(levels) => with_levels(r, row.model, levels), .None => row.model.clone() }) }
+    out.sort_by { a, b => id_order(omp.core.text_or(a, "id", ""), omp.core.text_or(b, "id", "")) }
+    .Some(out)
+}
+
+priv fn add_page(mut known: LitePage, page: LitePage) {
+    for id in page.left_out {
+        if lite_place(known.rows, id) is .Some(i) {
+            // An answered group keeps its place: a later page lists single deployments.
+            if !lacks_facts(known.rows[i]) { continue }
+            let _ = try known.rows.remove(i)
+        }
+        known.left_out.push(id.clone())
+    }
+    let is_first = known.rows.is_empty()
+    for next in page.rows {
+        if known.left_out.contains(next.id) { continue }
+        match lite_place(known.rows, next.id) {
+            .Some(i) => { known.rows[i] = if lacks_facts(known.rows[i]) { joined(known.rows[i], next) } else { with_efforts_of(known.rows[i], next) } },
+            .None => if is_first { known.rows.push(next.clone()) },
+        }
+    }
+}
+
+priv fn lite_place(rows: Vec<LiteRow>, id: str) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether a later page may still answer something about the group besides its efforts.
+priv fn lacks_facts(row: LiteRow) -> bool {
+    let prices = count_fields(row.cost)
+    row.sees is .None || row.route == "unknown" || !row.has_mode || (prices > 0 && prices < 4)
+}
+
+priv fn count_fields(v: std.json.Value) -> u64 {
+    let n: u64 = 0
+    omp.core.each_field(v) { _, _ => n += 1 }
+    n
+}
+
+priv fn wants_more(rows: Vec<LiteRow>) -> bool {
+    for row in rows { if lacks_facts(row) || (!row.is_deployed && row.levels is .None) { return true } }
+    false
+}
+
+// ---- one page
+
+/// The rows of a page. `/v2/model/info` may come in parts, which must fit together.
+priv fn lite_page(root: str, page: str, headers: Vec<(str, str)>, wait: u64) -> Vec<std.json.Value> needs { http.Client } fails { ProbeError } {
+    let url = "$root$page"
+    let first = ask_one(Ask { url: url.clone(), headers: headers.clone(), wait_ms: wait })?
+    let rows = rows_in(first) ?? []
+    if rows.is_empty() || page != "/v2/model/info" || !(has(first, "current_page") || has(first, "total_pages")) { return rows }
+    let pages = omp.core.uint_at(first, "total_pages") ?? 0
+    let total = omp.core.at(first, "total_count")
+    if omp.core.uint_at(first, "current_page") != .Some(1) || pages < 1 || pages > MOST_PAGES { fail bad_pages(url) }
+    let asks: Vec<Ask> = []
+    for n in 2..pages + 1 { asks.push(Ask { url: "$url?page=$n", headers: headers.clone(), wait_ms: wait }) }
+    let answers = ask_all(asks)
+    for i in 0..answers.len() {
+        let v = match answers[i] { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+        let more = rows_in(v) ?? []
+        if more.is_empty() || omp.core.uint_at(v, "current_page") != .Some(i + 2) || omp.core.uint_at(v, "total_pages") != .Some(pages) { fail bad_pages(url) }
+        if total is .Some(t) { if omp.core.at(v, "total_count") != .Some(t.clone()) { fail bad_pages(url) } }
+        rows.append_move(more)
+    }
+    if total is .Some(t) { if t.as_u64() != .Some(rows.len()) { fail bad_pages(url) } }
+    rows
+}
+
+priv fn bad_pages(url: str) -> ProbeError { ProbeError { message: "Invalid pages from $url" } }
+
+priv fn read_page(r: Rules, refs: References, l: Lister, page: str, raw: Vec<std.json.Value>) -> LitePage {
+    let out = LitePage {}
+    for entry in raw {
+        if is_access_rule(entry) { continue }
+        let id = lite_id(entry)
+        let place = lite_place(out.rows, id)
+        if !is_lite_mode(r, lite_at(entry, "mode")) {
+            if id != "" { out.left_out.push(id) }
+            if place is .Some(i) { let _ = try out.rows.remove(i) }
+            continue
+        }
+        if id == "" || out.left_out.contains(id) { continue }
+        let next = lite_row(r, l, page, id, entry, refs.find(r, id))
+        match place {
+            .Some(i) => {
+                // Any deployment of the group may get the call, so only what all of them take is offered.
+                next.levels = common_levels(out.rows[i].levels, next.levels)
+                out.rows[i] = joined(out.rows[i], next)
+            },
+            .None => out.rows.push(next),
+        }
+    }
+    out.rows.sort_by { a, b => id_order(a.id, b.id) }
+    out
+}
+
+priv fn common_levels(a: Option<LiteLevels>, b: Option<LiteLevels>) -> Option<LiteLevels> {
+    let x = a.clone() ?? return b.clone()
+    let y = b.clone() ?? return a.clone()
+    let both: Vec<str> = []
+    for e in y.efforts { if x.efforts.contains(e) { both.push(e.clone()) } }
+    .Some(LiteLevels { efforts: both, takes_none: x.takes_none && y.takes_none })
+}
+
+/// A field of the row or of its `model_info`.
+priv fn lite_at(entry: std.json.Value, key: str) -> Option<std.json.Value> {
+    let own = said(entry, key)
+    if own is .Some(_) { own } else { omp.core.at(part_at(entry, "model_info"), key) }
+}
+
+priv fn lite_flag(entry: std.json.Value, key: str) -> Option<bool> { match lite_at(entry, key) { .Some(v) => v.as_bool(), .None => .None } }
+
+priv fn lite_number(entry: std.json.Value, key: str) -> Option<f64> { match numeric(lite_at(entry, key)) { .Some(n) if n > 0.0 => .Some(n), _ => .None } }
+
+priv fn trimmed_at(v: std.json.Value, key: str) -> str { omp.core.text_or(v, key, "").trim().clone() }
+
+priv fn lite_id(entry: std.json.Value) -> str {
+    for key in ["model_group", "model_name", "id"] {
+        let s = trimmed_at(entry, key)
+        if s != "" { return s }
+    }
+    trimmed_at(part_at(entry, "litellm_params"), "model")
+}
+
+priv fn lite_params(entry: std.json.Value) -> Option<Vec<str>> { match lite_at(entry, "supported_openai_params") { .Some(.List { items }) => .Some(texts_in(.List { items })), _ => .None } }
+
+priv fn is_access_rule(entry: std.json.Value) -> bool {
+    let names = [trimmed_at(entry, "id"), trimmed_at(entry, "model_name"), trimmed_at(part_at(entry, "litellm_params"), "model")]
+    for n in names { if n != "" && !ACCESS_NAMES.to_vec().contains(n) { return false } }
+    if !ACCESS_NAMES.to_vec().contains(trimmed_at(entry, "model_group")) && !ACCESS_NAMES.to_vec().contains(names[0]) { return false }
+    if omp.core.at(entry, "providers") is .Some(p) { if !(p is .List { .. }) || !omp.core.items_at(entry, "providers").is_empty() { return false } }
+    if lite_number(entry, "max_input_tokens") is .Some(_) || lite_number(entry, "max_output_tokens") is .Some(_) { return false }
+    for key in ["supports_vision", "supports_reasoning", "supports_function_calling", "supports_tools"] { if lite_flag(entry, key) == .Some(true) { return false } }
+    (lite_params(entry) ?? []).is_empty()
+}
+
+/// Whether a model of this mode talks. An unknown mode may be an alias and stays.
+priv fn is_lite_mode(r: Rules, mode: Option<std.json.Value>) -> bool {
+    let .Some(.Str(name)) = mode else { return true }
+    for rule in omp.core.items_at(r.part("behavior"), "excludeDiscoveryModes") { if omp.core.text_or(rule, "provider", "") == "litellm" && texts_at(rule, "modes").contains(name) { return false } }
+    true
+}
+
+/// The API for a group: OpenAI's own models take Responses, those that only decide have their own page, others what the provider says.
+priv fn lite_api(r: Rules, entry: std.json.Value, id: str, usual: str) -> str {
+    if lite_at(entry, "mode") == .Some(text("decisions")) { return "openai-decisions" }
+    if lite_route(r, entry, id) == "openai" { "openai-responses" } else { usual.clone() }
+}
+
+/// Whose model it is behind the proxy.
+priv fn lite_route(r: Rules, entry: std.json.Value, id: str) -> str {
+    let makers: Vec<str> = []
+    for p in texts_at(entry, "providers") { if p.trim() != "" { makers.push(lower(p.trim())) } }
+    if makers.is_empty() {
+        let params = part_at(entry, "litellm_params")
+        let base = match lite_at(entry, "base_model") { .Some(.Str(s)) => s.clone(), _ => "" }
+        for name in [lower(trimmed_at(params, "custom_llm_provider")), maker_of(trimmed_at(params, "model")), maker_of(base.trim())] { if name != "" && makers.is_empty() { makers.push(name.clone()) } }
+    }
+    if !makers.is_empty() {
+        for m in makers { if m != "openai" { return "other" } }
+        return "openai"
+    }
+    if takes_responses(r, if lower(id).starts_with("openai/") { id[7..id.len()] } else { id }) { "openai" } else { "unknown" }
+}
+
+priv fn maker_of(model: str) -> str { match (try model.split_once("/")) { .Ok(h) => lower(h.before), .Err(_) => "" } }
+
+/// Whether an id looks like one of OpenAI's models for the Responses API.
+priv fn takes_responses(r: Rules, id: str) -> bool {
+    let rule = part_at(r.part("behavior"), "openaiResponsesHeuristic")
+    let name = id.trim()
+    for p in texts_at(rule, "excludePrefixes") { if name.starts_with(p) { return false } }
+    for p in texts_at(rule, "excludeSubstrings") { if name.contains(p) { return false } }
+    for p in texts_at(rule, "includePrefixes") { if name.starts_with(p) { return true } }
+    false
+}
+
+/// Resellers write what a call counts into the name: `GPT-5 (1.5x usage)`.
+priv fn without_usage(name: str) -> str {
+    let s = name.trim_end()
+    let low = lower(s)
+    if !low.ends_with(" usage)") { return name.clone() }
+    let at = (try s.rfind("(")).ok() ?? return name.clone()
+    let factor = low[at + 1..low.len() - 7]
+    let number = if factor.ends_with("x") { factor[0..factor.len() - 1].clone() } else if factor.ends_with("×") { factor[0..factor.len() - "×".len()].clone() } else { return name.clone() }
+    let parts: Vec<str> = number.clone().split(".")
+    if parts.len() > 2 { return name.clone() }
+    for p in parts {
+        if p == "" { return name.clone() }
+        for i in 0..p.len() { if !is_digit(p.byte(i)) { return name.clone() } }
+    }
+    let front = s[0..at]
+    if front.trim_end().len() == front.len() || front.trim() == "" { name.clone() } else { front.trim().clone() }
+}
+
+priv const PRICES: [(str, str); 4] = [("input", "input_cost_per_token"), ("output", "output_cost_per_token"), ("cacheRead", "cache_read_input_token_cost"), ("cacheWrite", "cache_creation_input_token_cost")]
+
+priv fn lite_row(r: Rules, l: Lister, page: str, id: str, entry: std.json.Value, reference: Option<std.json.Value>) -> LiteRow {
+    let from = reference ?? .Null
+    let at_home = omp.core.text_or(from, "provider", "") == l.provider
+    let own_window = lite_number(entry, "max_input_tokens")
+    let own_output = lite_number(entry, "max_output_tokens")
+    let window = own_window ?? (number_at(from, "contextWindow") ?? LIST_CONTEXT)
+    let sees = lite_flag(entry, "supports_vision")
+    let reasons = lite_flag(entry, "supports_reasoning")
+    let params = lite_params(entry)
+    let cost = Fields {}
+    for (leg, key) in PRICES { if lite_number(entry, key) is .Some(n) { cost.push(leg, std.json.Value.from_f64(n * 1000000.0)) } }
+    // The page of groups says "no" for everything it does not know.
+    let calls: Option<bool> = match lite_flag(entry, "supports_function_calling") { .Some(false) if page == "/model_group/info" => .None, said => said }
+    if calls is .None { if params is .Some(names) { if !names.is_empty() { calls = .Some(names.contains("tools") || names.contains("tool_choice") || names.contains("functions") || names.contains("function_call")) } } }
+
+    let api = lite_api(r, entry, id, l.api)
+    let own = trimmed_at(entry, "model_name")
+    let called = if own == "" { "" } else { without_usage(own) }
+    let f = row_named(l, id, if called != "" && called != id { called } else { without_usage(omp.core.text_or(from, "name", id)) }, api, l.base_url)
+    if runner_kind(api) is .Some(k) { f.push("kind", text(k)) }
+    f.push("contextWindow", std.json.Value.from_f64(window))
+    f.push("maxTokens", std.json.Value.from_f64(own_output ?? (number_at(from, "maxTokens") ?? (if window < LIST_OUTPUT { window } else { LIST_OUTPUT }))))
+    f.push("input", match sees { .Some(b) => text_input(b), .None => if reference is .Some(_) { lent_input(from, at_home) } else { text_input(false) } })
+    put_opt(mut f, "reasoning", match reasons { .Some(b) => .Some(.Bool(b)), .None => omp.core.at(from, "reasoning") })
+    put_opt(mut f, "thinking", omp.core.at(from, "thinking"))
+    let price: std.json.Value = no_cost()
+    if cost.has("input") || cost.has("output") { price = laid_over(.Some(price), .Some(cost.view())) ?? .Null } else if !(is_special_route(r, id) && !is_special_route(r, omp.core.text_or(from, "id", ""))) { price = omp.core.at(from, "cost") ?? price }
+    f.push("cost", price)
+    put_opt(mut f, "supportsTools", match calls { .Some(b) => .Some(.Bool(b)), .None => omp.core.at(from, "supportsTools") })
+    let lent = omp.core.at(from, "compat") ?? .Null
+    let c = Fields {}
+    c.push("supportsStore", .Bool(false))
+    c.push("supportsDeveloperRole", .Bool(false))
+    if params is .Some(names) { c.push("supportsReasoningEffort", .Bool(names.contains("reasoning_effort"))) } else if at_home { put_opt(mut c, "supportsReasoningEffort", omp.core.at(lent, "supportsReasoningEffort")) }
+    put_opt(mut c, "reasoningEffortMap", omp.core.at(lent, "reasoningEffortMap"))
+    if at_home { put_opt(mut c, "omitReasoningEffort", omp.core.at(lent, "omitReasoningEffort")) }
+    if sees == .Some(true) { c.push("stripImageInput", .Bool(false)) }
+    f.push("compat", c.done())
+    LiteRow {
+        id: id.clone(), model: f.done(), route: lite_route(r, entry, id), sees, reasons,
+        has_window: own_window is .Some(_), has_output: own_output is .Some(_), has_tools: lite_flag(entry, "supports_function_calling") is .Some(_) && calls is .Some(_) || !(params ?? []).is_empty(),
+        has_params: params is .Some(_), has_mode: lite_at(entry, "mode") is .Some(.Str(_)), is_deployed: page != "/model_group/info", levels: lite_levels(entry), cost: cost.done(),
+    }
+}
+
+/// The efforts a deployment declares. An empty list declares nothing.
+priv fn lite_levels(entry: std.json.Value) -> Option<LiteLevels> {
+    let names = texts_in(lite_at(entry, "reasoning_effort_levels") ?? .Null)
+    if names.is_empty() { return .None }
+    let efforts: Vec<str> = []
+    for e in EFFORTS { if names.contains(e) { efforts.push(e.clone()) } }
+    .Some(LiteLevels { efforts, takes_none: names.contains("none") })
+}
+
+// ---- putting pages together
+
+/// Two descriptions of a group: the later one wins where it says something.
+priv fn joined(old: LiteRow, next: LiteRow) -> LiteRow {
+    let route = if old.route == "other" || next.route == "other" { "other" } else if old.route == "openai" || next.route == "openai" { "openai" } else { "unknown" }
+    let next_api = omp.core.text_or(next.model, "api", "")
+    let old_api = omp.core.text_or(old.model, "api", "")
+    let api = if runner_kind(next_api) is .Some(_) { next_api.clone() } else if runner_kind(old_api) is .Some(_) { old_api.clone() } else if next.route == route { next_api.clone() } else { old_api.clone() }
+    let f = Fields.of(old.model)
+    f.put("api", text(api))
+    if runner_kind(api) is .Some(k) { f.put("kind", text(k)) }
+    for (key, is_said) in [("name", omp.core.text_or(next.model, "name", "") != next.id), ("contextWindow", next.has_window), ("maxTokens", next.has_output), ("input", next.sees is .Some(_)), ("reasoning", next.reasons is .Some(_)), ("supportsTools", next.has_tools)] { if is_said { put_opt(mut f, key, omp.core.at(next.model, key)) } }
+    let cost = laid_over(.Some(old.cost.clone()), .Some(next.cost.clone())) ?? .Null
+    f.put("cost", laid_over(omp.core.at(old.model, "cost"), .Some(cost.clone())) ?? .Null)
+    let before = omp.core.at(old.model, "compat") ?? .Null
+    let c = Fields.of(before)
+    c.merge(omp.core.at(next.model, "compat") ?? .Null)
+    // Only a list of parameters proves anything about efforts, not what a bundled model lent.
+    if !next.has_params {
+        c.remove("supportsReasoningEffort")
+        put_opt(mut c, "supportsReasoningEffort", omp.core.at(before, "supportsReasoningEffort"))
+    }
+    f.put("compat", c.done())
+    LiteRow {
+        id: next.id.clone(), model: f.done(), route, sees: next.sees, reasons: next.reasons,
+        has_window: old.has_window || next.has_window, has_output: old.has_output || next.has_output, has_tools: old.has_tools || next.has_tools,
+        has_params: old.has_params || next.has_params, has_mode: old.has_mode || next.has_mode, is_deployed: old.is_deployed || next.is_deployed,
+        levels: if next.levels is .Some(_) { next.levels.clone() } else { old.levels.clone() }, cost,
+    }
+}
+
+/// Takes nothing but the efforts: the page describes one deployment and must not change what is known of the group.
+priv fn with_efforts_of(old: LiteRow, next: LiteRow) -> LiteRow {
+    let out = old.clone()
+    if next.levels is .Some(_) { out.levels = next.levels.clone() }
+    out.is_deployed = old.is_deployed || next.is_deployed
+    out
+}
+
+/// Declared efforts are all the model has, whatever a bundled model of its name can do.
+priv fn with_levels(r: Rules, model: std.json.Value, levels: LiteLevels) -> std.json.Value {
+    let is_anthropic = omp.core.text_or(model, "api", "") == "anthropic-messages"
+    if !levels.efforts.is_empty() {
+        return advertised(r, model, Advert { efforts: levels.efforts.clone(), takes_none: levels.takes_none, always: if levels.takes_none { .Some(false) } else { .None } }, is_anthropic)
+    }
+    let f = Fields.of(model)
+    f.remove("thinking")
+    if is_anthropic { return f.done() }
+    f.put("reasoning", .Bool(true))
+    f.put("compat", own_effort_compat(model, [("trustExplicitThinkingOnly", .Bool(true)), ("reasoningDisableMode", text(if levels.takes_none { "none-effort" } else { "omit" }))]))
+    f.done()
+}

@@ -1,0 +1,353 @@
+/// The body of a Codex request, made of a history that already is a list of Responses items.
+namespace omp.llm.wire
+
+priv const CODEX_NO_OUTPUT: str = "[No tool output recorded: the tool call was interrupted before it produced a result.]"
+priv const CODEX_ORPHAN_MOST: u64 = 16_000
+/// The namespace of object ids, as a UUID.
+priv const CODEX_UUID_OID: str = "6ba7b812-9dad-11d1-80b4-00c04fd430c8"
+
+/// `PI_CODEX_RESPONSES_LITE` and `PI_CODEX_CONCURRENT_SUMMARIES`.
+@derive(Copy)
+pub struct CodexSwitches { pub lite: bool = false, pub concurrent_summaries: bool = false }
+
+/// Up to 64 characters of the letters the API allows. What had to change gets a hash, so that two ids stay two.
+pub fn codex_call_id(raw: str) -> str {
+    if raw.is_empty() { return "call_${omp.llm.hash36("empty")}" }
+    let base = raw.clone()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '|' || c == '\n' {
+            base = if i == 0 { raw[1..raw.len()].clone() } else { raw[0..i].clone() }
+            break
+        }
+    }
+    let clean = ""
+    for c in base.chars() {
+        let n: u32 = c
+        let is_plain = n >= 48 && n <= 57 || n >= 65 && n <= 90 || n >= 97 && n <= 122 || n == 45 || n == 95
+        if is_plain { clean.push_char(c) } else { clean.push(if n > 0xffff { "__" } else { "_" }) }
+    }
+    while clean.ends_with("_") { clean = clean[0..clean.len() - 1].clone() }
+    if !clean.is_empty() && clean.len() <= 64 && clean == base { return clean }
+    let hash = omp.llm.hash36(if base.is_empty() { raw } else { base })
+    let start = if clean.is_empty() { "call" } else { clean }
+    "${start[0..std.num.min(start.len(), 63 - hash.len())]}_$hash"
+}
+
+/// The session as cache key: itself, or a hash when it is too long.
+pub fn codex_cache_key(session: str) -> str { if utf16_len(session) <= 64 { session.clone() } else { "pc_${omp.llm.hash36(session)}" } }
+
+priv fn codex_uuid_bytes(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text.replace("-", "")) ?? [] }
+
+/// A UUID of version 5.
+priv fn codex_uuid5(name: str, space: str) -> str {
+    let data = codex_uuid_bytes(space)
+    data.push_bytes(std.bytes.of_str(name).view_of())
+    let d = std.crypto.sha1(data.view_of())
+    d[6] = d[6] & 0x0f | 0x50
+    d[8] = d[8] & 0x3f | 0x80
+    let out = ""
+    for i in 0u64..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let digits = "0123456789abcdef"
+        let high = (d[i] >> 4).to_u64()
+        let low = (d[i] & 15).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+/// `function`, `custom`, `computer`, … of a call, or of its output when `is_output`.
+priv fn codex_call_kind(item: omp.llm.Node, is_output: bool) -> str {
+    let kind = item.text("type") ?? ""
+    if is_output {
+        if !kind.ends_with("_call_output") { return "" }
+        kind = kind[0..kind.len() - 7].clone()
+    }
+    match kind {
+        "function_call" => "function",
+        "custom_tool_call" => "custom",
+        "computer_call" => "computer",
+        "video_metadata_call" => "video_metadata",
+        "video_read_call" => "video_read",
+        _ => "",
+    }
+}
+
+/// The items without the server's own marks, with ids the API accepts.
+priv fn codex_clean(items: Vec<std.json.Value>) -> Vec<omp.llm.Node> {
+    let out: Vec<omp.llm.Node> = []
+    for item in items {
+        let n = omp.llm.Node.of(item) ?? continue
+        let kind = n.text("type") ?? ""
+        if kind == "item_reference" { continue }
+        for mark in ["internal_chat_message_metadata_passthrough", "created_by"] { n.drop(mark) }
+        if kind == "shell_call_output" && n.items("output") is .Some(rows) {
+            n.set("output", omp.core.list(rows.map({ r =>
+                match omp.llm.Node.of(r) {
+                    .Some(o) => {
+                        o.drop("created_by")
+                        o.done()
+                    },
+                    .None => r.clone(),
+                }
+            })))
+        }
+        if !["computer_call", "video_metadata_call", "video_read_call"].any({ k => k == kind }) && !(n.get("id") is .Some(.Null)) { n.drop("id") }
+        if n.text("call_id") is .Some(id) { n.set("call_id", .Str(codex_call_id(id))) }
+        out.push(n)
+    }
+    out
+}
+
+/// The last one of an id counts.
+priv fn codex_kind_in(rows: Vec<(str, str)>, id: str) -> str {
+    let kind = ""
+    for r in rows { if r.0 == id { kind = r.1.clone() } }
+    kind
+}
+
+/// The API refuses a call without its output and an output without its call.
+priv fn codex_paired(items: Vec<omp.llm.Node>) -> Vec<std.json.Value> {
+    let calls: Vec<(str, str)> = []
+    let outputs: Vec<(str, str)> = []
+    for n in items {
+        let id = n.text("call_id") ?? continue
+        let call = codex_call_kind(n, false)
+        let output = codex_call_kind(n, true)
+        if !call.is_empty() { calls.push((id.clone(), call)) }
+        if !output.is_empty() { outputs.push((id, output)) }
+    }
+    let out: Vec<std.json.Value> = []
+    for n in items {
+        let whole = n.clone().done()
+        let id = n.text("call_id") ?? {
+            out.push(whole)
+            continue
+        }
+        let call = codex_call_kind(n, false)
+        let output = codex_call_kind(n, true)
+        if !output.is_empty() && codex_kind_in(calls, id) != output {
+            out.push(codex_said(codex_orphan(n, id)))
+            continue
+        }
+        if call.is_empty() || codex_kind_in(outputs, id) == call {
+            out.push(whole)
+            continue
+        }
+        if call == "computer" {
+            out.push(codex_said("[Computer call interrupted before a screenshot was recorded; call_id=$id]"))
+            continue
+        }
+        out.push(whole)
+        let o = omp.core.Obj.new()
+        o.text("type", match call { "custom" => "custom_tool_call_output", "function" => "function_call_output", _ => "${call}_call_output" })
+        if call.starts_with("video") { o.text("execution", "client") }
+        o.text("call_id", id)
+        if call == "video_read" { o.text("status", "completed") }
+        o.text("output", CODEX_NO_OUTPUT)
+        out.push(omp.core.Obj.done(move o))
+    }
+    out
+}
+
+priv fn codex_said(text: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("type", "message")
+    o.text("role", "assistant")
+    o.text("content", text)
+    omp.core.Obj.done(move o)
+}
+
+priv fn codex_orphan(n: omp.llm.Node, id: str) -> str {
+    let text = match n.get("output") { .Some(.Str(s)) => s.clone(), .Some(v) => v.encode(), .None => "undefined" }
+    if utf16_len(text) > CODEX_ORPHAN_MOST {
+        text = "${utf16_head(text, CODEX_ORPHAN_MOST)}\n...[truncated]"
+    }
+    "[Previous ${n.text("name") ?? "tool"} result; call_id=$id]: $text"
+}
+
+/// `{type: "message", role, content: [{type: "input_text", text}]}`
+priv fn codex_message(role: str, text: str) -> omp.llm.Node {
+    let part = omp.core.Obj.new()
+    part.text("type", "input_text")
+    part.text("text", text)
+    let n = omp.llm.Node {}
+    n.set("type", .Str("message"))
+    n.set("role", .Str(role.clone()))
+    n.set("content", omp.core.list([omp.core.Obj.done(move part)]))
+    n
+}
+
+/// The text of the last developer message, for a request that would show the model nothing else.
+priv fn codex_last_order(items: Vec<std.json.Value>) -> Option<str> {
+    let last: Option<str> = .None
+    for item in items {
+        if omp.core.text_or(item, "role", "") != "developer" { continue }
+        for part in omp.core.items_at(item, "content") {
+            let text = omp.core.text_or(part, "text", "")
+            if omp.core.text_or(part, "type", "") == "input_text" && !text.trim().is_empty() { last = .Some(text) }
+        }
+    }
+    last
+}
+
+/// The system prompt as the first developer message. Its id depends only on the session and the text.
+priv fn codex_instructions(text: str, cache_key: str) -> std.json.Value {
+    let n = omp.llm.Node {}
+    if !cache_key.is_empty() { n.set("id", .Str("msg_${codex_uuid5(text, codex_uuid5(cache_key, CODEX_UUID_OID))}")) }
+    for (k, v) in codex_message("developer", text).fields { n.set(k, v.clone()) }
+    n.set("internal_chat_message_metadata_passthrough", only("content_item_kinds", omp.core.list([.Str("model.base_instructions")])))
+    n.done()
+}
+
+/// The effort on the wire, or why there is none.
+priv fn codex_effort(m: omp.core.Model, e: omp.core.Effort) -> Result<str, str> {
+    let map = omp.core.at(omp.llm.thinking_of(m), "effortMap") ?? .Null
+    if !m.reasoning || !omp.llm.efforts_of(m).contains(e.name()) { return .Err(omp.llm.unsupported_effort(m, e.name())) }
+    if e == .Persistent {
+        return if omp.core.text_or(map, "persistent", "") == "disabled" { .Ok("disabled") } else { .Err("Missing persistent reasoning mapping for ${m.key()}") }
+    }
+    let own = omp.llm.quirk_value(m, "reasoningEffortMap") ?? .Null
+    let name = omp.core.text_at(own, e.name()) ?? omp.core.text_at(map, e.name()) ?? e.name()
+    if ["none", "minimal", "low", "medium", "high", "xhigh", "max"].any({ x => x == name }) { return .Ok(name) }
+    .Err("Effort map for ${m.key()} produced invalid Codex reasoning effort \"$name\"")
+}
+
+priv fn codex_least_effort(m: omp.core.Model) -> Option<omp.core.Effort> {
+    let all: Vec<omp.core.Effort> = [.Minimal, .Low, .Medium, .High, .XHigh, .Max]
+    for e in all { if omp.llm.efforts_of(m).contains(e.name()) { return .Some(e) } }
+    .None
+}
+
+/// `reasoning`, or nothing when the request says nothing about it.
+priv fn codex_reasoning(req: omp.core.ModelRequest, is_lite: bool) -> Result<Option<omp.llm.Node>, str> {
+    let m = req.model
+    let sums_up = omp.llm.quirk(m, "supportsReasoningSummary")
+    let summary = omp.llm.option(req, "reasoningSummary")
+    let is_off = omp.llm.option_on(req, "forceReasoningOff") || req.no_reasoning && m.reasoning && omp.llm.quirk_text(m, "reasoningDisableMode") == "none-effort"
+    let effort = if req.no_reasoning { codex_least_effort(m) } else { req.effort }
+    let n = omp.llm.Node {}
+    if is_off { n.set("effort", .Str("none")) } else if effort is .Some(e) {
+        match codex_effort(m, e) { .Ok(name) => n.set("effort", .Str(name)), .Err(why) => return .Err(why) }
+        // Without it the backend sums up nothing. Only a caller that hides thinking says `null`.
+        if sums_up && !(summary is .Some(.Null)) { n.set("summary", summary ?? .Str("auto")) }
+    } else if sums_up && summary is .Some(.Str(s)) { n.set("summary", .Str(s.clone())) }
+    let context = omp.llm.option_text(req, "reasoningContext")
+    if n.fields.is_empty() && !is_lite { context = "" }
+    if is_lite { context = "all_turns" } else if context == "all_turns" && !omp.llm.quirk(m, "supportsAllTurnsReasoningContext") { context = "" }
+    if !context.is_empty() { n.set("context", .Str(context)) }
+    if !is_off && omp.core.text_at(m.raw, "reasoningMode") is .Some(mode) { n.set("mode", .Str(mode)) }
+    .Ok(if n.fields.is_empty() { .None } else { .Some(n) })
+}
+
+/// Pictures without a pinned detail; tools as an item of the input; one call at a time.
+priv fn codex_lite(items: Vec<std.json.Value>, tools: Vec<std.json.Value>, choice: std.json.Value) -> (Vec<std.json.Value>, str) {
+    let offered = tools.clone()
+    let way = if choice is .Str(s) && (s == "none" || s == "required") { s.clone() } else { "auto" }
+    let kind = omp.core.text_or(choice, "type", "")
+    for t in tools {
+        let is_it = omp.core.text_or(t, "type", "") == kind && (kind == "computer" || kind == "function" && omp.core.text_at(t, "name") == omp.core.text_at(choice, "name"))
+        if is_it {
+            offered = [t.clone()]
+            way = "required"
+            break
+        }
+    }
+    let head = omp.core.Obj.new()
+    head.text("type", "additional_tools")
+    head.text("role", "developer")
+    head.list("tools", offered)
+    let out: Vec<std.json.Value> = [omp.core.Obj.done(move head)]
+    for item in items {
+        let n = omp.llm.Node.of(item) ?? continue
+        for key in ["content", "output"] {
+            if n.items(key) is .Some(parts) {
+                n.set(key, omp.core.list(parts.map({ p =>
+                    match omp.llm.Node.of(p) {
+                        .Some(part) if part.text("type") == .Some("input_image") => {
+                            part.drop("detail")
+                            part.done()
+                        },
+                        _ => p.clone(),
+                    }
+                })))
+            }
+        }
+        out.push(n.done())
+    }
+    (out, way)
+}
+
+priv fn codex_sells(tier: str, told: Option<std.json.Value>) -> bool {
+    if tier.is_empty() || tier == "auto" { return false }
+    if tier == "flex" || tier == "default" { return true }
+    let all = omp.llm.strings_of(told)
+    all.contains(tier) || all.is_empty() && tier != "ultrafast"
+}
+
+/// Whether the account may have this tier. A model that tells its tiers knows better than the rule.
+priv fn codex_tier(m: omp.core.Model, tier: str, account: str) -> bool {
+    let told = omp.core.at(m.raw, "serviceTiers")
+    if !codex_sells(tier, told) { return false }
+    let accounts = omp.core.at(m.raw, "accountAccess") ?? .Null
+    let is_reported = false
+    omp.core.each_field(accounts) { _, a => if omp.core.at(a, "serviceTiers") is .Some(_) { is_reported = true } }
+    if !is_reported { return true }
+    match omp.core.at(accounts, account) { .Some(a) => codex_sells(tier, omp.core.at(a, "serviceTiers")), .None => true }
+}
+
+/// `history` are the Responses items of the messages, `tools` the declared tools, `choice` the caller's wish about them or `Null`.
+/// `client_metadata` is the session's to add.
+pub fn codex_body(
+    req: omp.core.ModelRequest, history: Vec<std.json.Value>, tools: Vec<std.json.Value>, choice: std.json.Value, switches: CodexSwitches, account: str
+) -> Result<omp.llm.Node, str> {
+    let is_lite = match omp.llm.option(req, "responsesLite") { .Some(.Bool(b)) => b, _ => switches.lite }
+    let reasoning = match codex_reasoning(req, is_lite) { .Ok(r) => r, .Err(why) => return .Err(why) }
+    let system = req.system.filter({ s => !s.trim().is_empty() })
+    let orders: Vec<std.json.Value> = []
+    for i in 1..std.num.max(system.len(), 1) { orders.push(codex_message("developer", system[i]).done()) }
+    let input = orders.clone()
+    for item in codex_paired(codex_clean(history)) { input.push(item.clone()) }
+    if input.all({ x => omp.core.text_or(x, "role", "") == "developer" }) {
+        // A model that sees no message answers nothing, so the last order also stands as one.
+        let last: Option<str> = match codex_last_order(orders) { .Some(t) => .Some(t), .None => codex_last_order(input) }
+        if last is .None && !system.is_empty() { last = .Some(system[0].clone()) }
+        if last is .Some(text) { input.push(codex_message("user", text).done()) }
+    }
+    let cache = omp.llm.option_text(req, "promptCacheKey")
+    let key = if req.cache == "none" { "" } else { codex_cache_key(first_of(cache, req.session_id)) }
+    if !system.is_empty() {
+        let all: Vec<std.json.Value> = [codex_instructions(system[0], key)]
+        for x in input { all.push(x.clone()) }
+        input = all
+    }
+    // The routing fields stand before an input that can be megabytes long.
+    let o = omp.llm.Node {}
+    o.set("model", .Str(wire_id(req.model)))
+    o.set("stream", .Bool(true))
+    if req.service_tier is .Some(t) { if codex_tier(req.model, t, account) { o.set("service_tier", .Str(t.clone())) } }
+    if is_lite {
+        let (items, way) = codex_lite(input, tools, choice)
+        o.set("input", omp.core.list(items))
+        o.set("tool_choice", .Str(way))
+        o.set("parallel_tool_calls", .Bool(false))
+    } else {
+        o.set("input", omp.core.list(input))
+        if !tools.is_empty() { o.set("tools", omp.core.list(tools.clone())) }
+        if !(choice is .Null) { o.set("tool_choice", choice.clone()) }
+    }
+    if !key.is_empty() { o.set("prompt_cache_key", .Str(key)) }
+    o.set("store", .Bool(false))
+    if reasoning is .Some(r) {
+        if r.has("summary") && switches.concurrent_summaries { o.set("stream_options", only("reasoning_summary_delivery", .Str("sequential_cutoff"))) }
+        o.set("reasoning", r.clone().done())
+    }
+    let verbosity = omp.llm.option_text(req, "textVerbosity")
+    if !verbosity.is_empty() { o.set("text", only("verbosity", .Str(verbosity))) }
+    let include = omp.llm.strings_of(omp.llm.option(req, "include"))
+    if !include.contains("reasoning.encrypted_content") { include.push("reasoning.encrypted_content") }
+    o.set("include", omp.core.list(include.map({ s => std.json.Value.Str(s.clone()) })))
+    .Ok(o)
+}

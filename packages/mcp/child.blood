@@ -1,0 +1,202 @@
+/// A local server: a child process that speaks one JSON message per line.
+namespace omp.mcp
+
+/// The end of the server's stderr that a failure shows.
+priv const STDERR_TAIL: u64 = 4_096
+/// The longest line a server may send.
+priv const LINE_MAX: u64 = 268_435_456
+/// How long a server that stops reading its input may block one message.
+priv const WRITE_MS: u64 = 10_000
+
+/// How long a server that closed its output gets until its exit status is known.
+priv const EXIT_NS: u64 = 5_000_000_000
+
+pub struct Child {
+    priv io: std.sys.IoChild
+    priv unread: std.bytes.Bytes
+    /// How far `unread` is known to hold no line end.
+    priv scanned: u64
+    priv stderr: std.bytes.Bytes
+}
+
+/// Starts the server in a process group of its own. `env` is its whole environment.
+pub fn Child.start(command: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str) -> Child needs { std.sys.Process } fails { Fault } {
+    let cmd = std.sys.command(command)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    let vars: Vec<str> = []
+    for e in env { vars.push("${e.0}=${e.1}") }
+    cmd.env = .Some(vars)
+    match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+        .Ok(io) => Child { io: move io, unread: std.bytes.Bytes.new(), scanned: 0, stderr: std.bytes.Bytes.new() },
+        .Err(e) => {
+            let why = if e.kind is .NotFound { "Executable not found in $$PATH: \"$command\"" } else { "Could not start \"$command\": ${e.kind.message()}" }
+            fail Fault { transport: "stdio", stage: .Connect, failure: .Unknown, message: why }
+        },
+    }
+}
+
+/// The process id while the server runs, 0 afterwards.
+pub fn Child.pid(c: Child) -> u32 { c.io.pid() }
+
+pub fn Child.last_words(c: Child) -> str { c.stderr.clone().into_str_lossy().trim().clone() }
+
+/// Writes one message. What the server prints meanwhile is kept, because it may be what blocks it.
+/// A server that no longer reads is no fault here: it may have answered or be about to exit, and only reading tells.
+pub fn Child.send(mut c: Child, frame: str) needs { std.sys.Clock } fails { Fault } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(frame)
+    line.push_str("\n")
+    let deadline = now_ms() + WRITE_MS
+    let sent: u64 = 0
+    while sent < line.len() {
+        match (try c.io.write_some(line.view_of()[sent..line.len()])) {
+            .Ok(n) => { sent += n },
+            .Err(e) if e.kind is .WouldBlock => {
+                if now_ms() >= deadline { fail Fault { transport: "stdio", stage: .Send, failure: .Timeout, message: "The server stopped reading its input" } }
+                let _ = c.fill(20_000_000)?
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Reads what arrives within the time. Answers `false` once the server closed its output.
+pub fn Child.fill(mut c: Child, ns: u64) -> bool fails { Fault } {
+    let is_open = match (try c.io.read_stdout_within(mut c.unread, ns)) {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is .TimedOut,
+    }
+    if c.unread.len() > LINE_MAX { fail malformed("stdio", "The server sent a line over $LINE_MAX bytes") }
+    c.keep_stderr()
+    is_open
+}
+
+/// Takes what is still in the pipe of a server that has exited.
+pub fn Child.drain(mut c: Child) {
+    loop {
+        let known = c.unread.len()
+        if !((try c.fill(0)).ok() ?? false) || c.unread.len() == known { return }
+    }
+}
+
+priv fn Child.keep_stderr(mut c: Child) {
+    let fresh = std.bytes.Bytes.new()
+    for _ in 0..64 { if ((try c.io.read_stderr_within(mut fresh, 0)).ok() ?? 0) == 0 { break } }
+    if fresh.is_empty() { return }
+    c.stderr.push_bytes(fresh.view_of())
+    if c.stderr.len() <= STDERR_TAIL { return }
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(c.stderr.view_of()[c.stderr.len() - STDERR_TAIL..c.stderr.len()])
+    c.stderr = move kept
+}
+
+/// The complete lines that have arrived.
+pub fn Child.lines(mut c: Child) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at = c.scanned
+    loop {
+        let end = std.bytes.find_byte(c.unread.view_of(), at, c.unread.len(), '\n')
+        if end >= c.unread.len() { break }
+        out.push(std.text.from_utf8_slice(c.unread.view_of()[from..end]) ?? "")
+        from = end + 1
+        at = from
+    }
+    if from > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(c.unread.view_of()[from..c.unread.len()])
+        c.unread = move rest
+    }
+    c.scanned = c.unread.len()
+    out
+}
+
+/// Whether the process has ended by itself.
+pub fn Child.has_exited(mut c: Child) -> bool { match (try c.io.try_wait()) { .Ok(.None) => false, _ => true } }
+
+/// Why no more answers come. Call it once the output is closed.
+pub fn Child.farewell(mut c: Child) -> Fault {
+    let exit = (try c.io.wait_within(EXIT_NS)).ok() ?? .None
+    c.keep_stderr()
+    let (message, code): (str, Option<str>) = match exit {
+        .Some(.Code(n)) => ("MCP subprocess exited with code $n before responding", .Some("$n")),
+        .Some(.Signal(n)) => ("MCP subprocess was killed by signal ${signal_name(n)} before responding", .Some(signal_name(n))),
+        _ => ("MCP subprocess closed stdout before responding", .None),
+    }
+    Fault { transport: "stdio", stage: .Receive, failure: .Eof, message, code }
+}
+
+priv fn signal_name(n: u8) -> str {
+    match n { 1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 6 => "SIGABRT", 9 => "SIGKILL", 11 => "SIGSEGV", 13 => "SIGPIPE", 15 => "SIGTERM", _ => "$n" }
+}
+
+/// What a shell command prints when it ends well within the time.
+pub fn output_of(script: str, env: Vec<(str, str)>, cwd: str, ms: u64) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let started = move (try Child.start("/bin/sh", ["-c", script.clone()], env, cwd))
+    let .Ok(c) = move started else { return .None }
+    let child = move c
+    child.io.close_stdin()
+    let deadline = now_ms() + ms
+    let is_open = true
+    while is_open && now_ms() < deadline { is_open = (try child.fill(50_000_000)).ok() ?? false }
+    let exit = if is_open { Option<std.sys.Exit>.None } else { (try child.io.wait_within(1_000_000_000)).ok() ?? .None }
+    let text = (std.text.from_utf8_slice(child.unread.view_of()) ?? "").trim().clone()
+    Child.stop(move child, 0)
+    if exit is .Some(.Code(0)) && !text.is_empty() { .Some(text) } else { .None }
+}
+
+/// Closes the server's input, asks it to end after `step_ms`, and kills what is left of its process group after the same time again.
+pub fn Child.stop(move c: Child, step_ms: u64) needs { std.sys.Process } {
+    c.io.close_stdin()
+    if ((try c.io.wait_within(step_ms * 1_000_000)).ok() ?? .None) is .None {
+        if ask_to_end(c.io.pid()) { let _ = try c.io.wait_within(step_ms * 1_000_000) }
+    }
+    let Child { io, .. } = move c
+    std.sys.IoChild.abort(move io)
+}
+
+/// Sends SIGTERM to a process this package started. 0 and 1 stand for far more than one process, so nothing is sent.
+priv fn ask_to_end(pid: u32) -> bool needs { std.sys.Process } {
+    if pid <= 1 || pid == std.sys.Process.pid() { return false }
+    (try std.sys.Process.kill(pid.to_u64(), 15)) is .Ok(_)
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+test "no signal goes to process 0, to process 1 or to omp itself" {
+    provide { std.sys.Process.Test } {
+        assert !ask_to_end(0)
+        assert !ask_to_end(1)
+        assert !ask_to_end(std.sys.Process.pid())
+    }
+}
+
+test "a server that ignores the end of its input is ended by signals, and its last words are kept" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let script = "trap '' TERM; echo oops >&2; echo '{\"a\":1}'; echo half; while :; do sleep 0.1; done"
+        let c = Child.start("/bin/sh", ["-c", script], [("PATH", "/usr/bin:/bin")], "/")?
+        let seen: Vec<str> = []
+        while seen.len() < 2 && ((try c.fill(2_000_000_000)).ok() ?? false) { for l in c.lines() { seen.push(l.clone()) } }
+        assert seen == [r#"{"a":1}"#, "half"] && !c.has_exited()
+        let _ = try c.fill(100_000_000)
+        assert c.last_words() == "oops"
+        let before = now_ms()
+        Child.stop(move c, 100)
+        assert now_ms() - before >= 200
+    }
+}
+
+test "a server that ends says how" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let c = Child.start("/bin/sh", ["-c", "echo broken >&2; exit 7"], [], "/")?
+        while (try c.fill(2_000_000_000)).ok() ?? false {}
+        let f = c.farewell()
+        assert f.message == "MCP subprocess exited with code 7 before responding" && c.last_words() == "broken"
+        Child.stop(move c, 10)
+        match move (try Child.start("no-such-program", [], [], "/")) {
+            .Ok(odd) => { Child.stop(move odd, 0); assert false },
+            .Err(f) => assert f.message == "Executable not found in $$PATH: \"no-such-program\"",
+        }
+    }
+}
