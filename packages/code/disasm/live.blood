@@ -1,0 +1,410 @@
+/// The databases as units of the daemon (see [[omp.daemon]], kind `disasm`), and the lines this program has to them.
+namespace omp.code.disasm
+
+/// How long one call waits for a database to open. The analysis goes on for as long as its session, and a later call finds it.
+priv const OPEN_WAIT_MS: u64 = 120_000
+/// So often a unit is started anew that closes under our hands.
+priv const OPEN_ATTEMPTS: u64 = 3
+/// What an interrupted request may take on top of its time.
+priv const ANSWER_SLACK_MS: u64 = 10_000
+priv const QUICK_MS: u64 = 5_000
+
+/// A raw line to one unit. What is retained over it ends with it.
+priv linear struct Tunnel {
+    key: str
+    unit: str
+    label: str
+    peer: omp.collab.LocalPeer
+    ids: u64
+    lease: str
+    /// The session that waits for it to open; empty once it is open.
+    waiter: str
+}
+
+priv fn close_tunnel(move t: Tunnel) needs { std.sys.Net } {
+    let Tunnel { peer, .. } = move t
+    omp.collab.LocalPeer.close(move peer)
+}
+
+/// Why a request brought nothing. `gone`: the unit is closing or closed, and a new one can be opened.
+priv struct Refused { message: str, gone: bool = false, late: bool = false }
+
+fn Tunnel.ask(mut t: Tunnel, op: str, ms: u64, fields: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Refused } {
+    t.ids += 1
+    let o = omp.core.Obj.new()
+    o.uint("id", t.ids)
+    o.text("op", op)
+    omp.core.each_field(fields) { k, v => o.put(k, v.clone()) }
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let gone = Refused { message: "${t.label} database ${t.key} closed; see `omp ps logs ${t.unit}`", gone: true }
+    if (try t.peer.send(omp.core.Obj.encode(move o), until)) is .Err(_) { fail gone }
+    loop {
+        let line = match (try t.peer.line(16_777_216, until)) {
+            .Ok(.Some(text)) => text.clone(),
+            .Err(.Trouble { .. }) => fail Refused { message: "${t.label} database ${t.key} did not answer in time", late: true },
+            _ => fail gone,
+        }
+        let v = std.json.Value.parse(line) ?? .Null
+        if omp.core.uint_at(v, "id") != .Some(t.ids) { continue }
+        if omp.core.flag_at(v, "ok") == .Some(true) { return omp.core.at(v, "result") ?? .Null }
+        fail Refused { message: omp.core.text_or(v, "error", ""), gone: omp.core.flag_at(v, "gone") ?? false }
+    }
+}
+
+priv linear struct Desk {
+    tunnels: Vec<Tunnel>
+    held: Vec<Held>
+    /// By [[Start.key]]. Failures are not kept, so what is installed meanwhile is found.
+    runtimes: Map<str, std.json.Value>
+    install: Option<Install>
+}
+
+/// The one installation at a time. Who waits for it looks here.
+priv struct Install {
+    start: Start
+    is_taken: bool = false
+    status: str = ""
+    /// Why it failed, once it is over.
+    failure: Option<str> = .None
+}
+
+/// Where the daemon is, and how it is started.
+pub struct Seat {
+    pub place: omp.daemon.Place
+    pub caller: omp.daemon.Caller
+    /// omp's own environment, from [[omp.shell.read_env]].
+    pub env: Vec<str>
+    /// How long one call waits for a database to open.
+    pub wait_ms: u64 = OPEN_WAIT_MS
+}
+
+fn Seat.vars(s: Seat) -> std.sys.EnvMap { std.sys.EnvMap.from_in(.Exact, pairs(s.env)) ?? std.sys.EnvMap.empty() }
+
+priv struct Lines { desk: std.sync.Shared<std.sync.Mutex<Desk>> }
+
+priv fn Lines.new() -> Lines { Lines { desk: std.sync.Shared.new_mutex<Desk>(Desk { tunnels: Vec.new_linear<Tunnel>(), held: [], runtimes: Map.new(), install: .None }) } }
+
+priv fn Lines.end(move l: Lines) needs { std.sys.Net } {
+    let Lines { desk } = move l
+    std.sync.Shared.release_mutex_with(move desk) { move d =>
+        let Desk { tunnels, .. } = move d
+        tunnels.drain_with({ move t => close_tunnel(move t) })
+    }
+}
+
+fn Lines.keep(l: Lines, move t: Tunnel) needs { std.sys.Net } {
+    let (key, lease) = (t.key.clone(), t.lease.clone())
+    // One without a lease is enough for each database.
+    let old = std.sync.Shared.with_mutex(l.desk) { mut d =>
+        let old: Option<Tunnel> = if lease.is_empty() { take_line(mut d, key, "") } else { .None }
+        d.tunnels.push_linear(move t)
+        move old
+    }
+    if move old is .Some(o) { close_tunnel(move o) }
+}
+
+/// Takes a hold over a line, which then stays for as long as the hold.
+fn Lines.retain_on(l: Lines, move t: Tunnel, handle: str) -> (str, u64) needs { std.sys.Net, std.sys.Clock } fails { Refused } {
+    match (try t.ask("retain", OPEN_WAIT_MS, field_of("handle", handle))) {
+        .Ok(v) => {
+            let lease = omp.core.text_or(v, "lease", "")
+            t.lease = lease.clone()
+            l.keep(move t)
+            (lease, omp.core.uint_at(v, "references") ?? 1)
+        },
+        .Err(e) => {
+            close_tunnel(move t)
+            fail e
+        },
+    }
+}
+
+fn Lines.runtime_known(l: Lines, key: str) -> Option<std.json.Value> { std.sync.Shared.with_mutex(l.desk) { mut d => (try d.runtimes.get(key)).ok().map({ move v => v.clone() }) } }
+
+priv fn runtime_for(l: Lines, backend: Backend, start: Start, own: Vec<str>, until: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
+    let key = start.key(backend)
+    if l.runtime_known(key) is .Some(v) { return v.clone() }
+    if backend is .Ghidra {
+        loop {
+            let (status, failure) = std.sync.Shared.with_mutex(l.desk) { mut d =>
+                let now = d.install.clone()
+                if now is .Some(i) && i.start.key(.Ghidra) == key {
+                    if i.failure is .Some(_) { d.install = .None }
+                    return (i.status.clone(), i.failure.clone())
+                }
+                // One for other settings goes first.
+                if now is .None || (now is .Some(i) && i.failure is .Some(_)) { d.install = .Some(Install { start: start.clone() }) }
+                (if now is .Some(i) { i.status.clone() } else { "" }, .None)
+            }
+            if failure is .Some(why) { fail fault(why) }
+            if l.runtime_known(key) is .Some(v) { return v.clone() }
+            if omp.code.now_ms() >= until { fail fault("Ghidra is still being installed (${if status.is_empty() { "waiting" } else { status }}); it continues in the background. Retry later.") }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+    let found = worker_runtime(backend, start, own)?
+    std.sync.Shared.with_mutex(l.desk) { mut d => d.runtimes.insert(key, found.clone()) }
+    found
+}
+
+/// Takes a line out of the desk for as long as it is used.
+priv fn take_line(mut d: Desk, key: str, lease: str) -> Option<Tunnel> from {} {
+    for n in 0..d.tunnels.len_linear() {
+        if d.tunnels[n].key == key && d.tunnels[n].lease == lease { return (try d.tunnels.swap_remove(n)).ok() }
+    }
+    .None
+}
+
+priv fn status_of(v: std.json.Value, backend: Backend) -> Database {
+    Database {
+        id: omp.core.text_or(v, "id", ""), backend, source: omp.core.text_or(v, "ref", ""), path: omp.core.text_or(v, "idbPath", ""), info: omp.core.at(v, "info") ?? .Null
+        handle: omp.core.text_or(v, "handle", ""), references: omp.core.uint_at(v, "references") ?? 0, fat: omp.core.at(v, "fat") ?? .Null
+    }
+}
+
+/// What the unit has to know of the file.
+priv fn location(p: Place, backend: Backend, agent: str) -> std.json.Value needs { std.sys.Fs } {
+    let o = omp.core.Obj.new()
+    o.text("id", p.id)
+    o.text("sourcePath", p.source)
+    if p.in_place {
+        let real = std.sys.Fs.resolve(p.source) ?? p.source.clone()
+        let dir = (std.path.parent(real) ?? "/").clone()
+        o.text("dir", dir)
+        o.text("stagedPath", real)
+        o.text("kind", "inplace")
+        o.text("openPath", real)
+        o.flag("isNew", false)
+        // A database of our own store, opened by its path, has the lock that its unit takes.
+        let store = std.path.join(agent, backend.store())
+        let inside = (std.path.parent(dir) ?? "/") == (std.sys.Fs.resolve(store) ?? store.clone())
+        o.text("lockTarget", if inside { std.path.join(std.path.join(store, std.path.file_name(dir) ?? ""), "db") } else { real })
+        return omp.core.Obj.done(move o)
+    }
+    let dir = std.path.join(std.path.join(agent, backend.store()), p.id)
+    let staged = std.path.join(dir, safe_name(std.path.file_name(p.source) ?? ""))
+    o.text("dir", dir)
+    o.text("stagedPath", staged)
+    o.text("kind", "store")
+    o.text("openPath", staged)
+    o.flag("isNew", true)
+    o.text("lockTarget", std.path.join(dir, "db"))
+    if p.slice is .Some(s) {
+        let fat = omp.core.Obj.new()
+        fat.put("slice", s.to_json())
+        fat.list("slices", p.parts.map({ x => x.to_json() }))
+        o.put("fat", omp.core.Obj.done(move fat))
+    }
+    omp.core.Obj.done(move o)
+}
+
+fn Backend.store(b: Backend) -> str { match b { .Ida => "idbs", .Ghidra => "ghidra-projects", .Binja => "bndbs" } }
+
+fn Slice.to_json(s: Slice) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("arch", s.arch)
+    o.uint("cpuType", s.cpu)
+    o.uint("offset", s.offset)
+    o.uint("size", s.size)
+    omp.core.Obj.done(move o)
+}
+
+priv fn nothing() -> std.json.Value { omp.core.Obj.done(omp.core.Obj.new()) }
+
+priv fn field_of(key: str, text: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text(key, text)
+    omp.core.Obj.done(move o)
+}
+
+/// The daemon, if it runs.
+priv fn find_daemon(seat: Seat) -> Option<omp.daemon.Client> from {} needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process } {
+    provide { std.sys.Unix.Live, std.sys.Env.Fixed(seat.vars()) } { omp.daemon.Client.probe(seat.place, seat.caller) }
+}
+
+/// The daemon, which is started if need be.
+priv fn reach_daemon(seat: Seat) -> omp.daemon.Client from {} needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Fault } {
+    provide { std.sys.Unix.Live, std.sys.Env.Fixed(seat.vars()) } { omp.daemon.Client.reach(seat.place, seat.caller) catch { e => fail fault(e.message) } }
+}
+
+/// A new line to a unit that runs. The daemon is not started for it.
+priv fn dial_unit(seat: Seat, key: str, label: str) -> Option<Tunnel> from {}
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process }
+{
+    let found = find_daemon(seat)
+    let .Some(c) = move found else { return .None }
+    let line = omp.daemon.Client.into_tunnel(move c, "disasm", key)
+    match move line {
+        .Some((peer, card)) => .Some(Tunnel { key: key.clone(), unit: card.id.clone(), label: label.clone(), peer: move peer, ids: 0, lease: "", waiter: "" }),
+        .None => .None,
+    }
+}
+
+/// What the unit says of its database right now, if it runs.
+priv fn look_at_unit(seat: Seat, key: str, backend: Backend) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process }
+{
+    let found = dial_unit(seat, key, backend.label())
+    let .Some(t) = move found else { return .None }
+    let status = (try t.ask("status", QUICK_MS, nothing())).ok()
+    close_tunnel(move t)
+    status
+}
+
+/// Leaving the layer lets go of all that is held.
+pub layer Databases.Live(seat: Seat): Databases needs {
+    std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Random
+} {
+    let lines: Lines = Lines.new()
+    defer Lines.end(move lines)
+
+    fn list(backend: Backend) -> Vec<Database> {
+        let found = find_daemon(seat)
+        let .Some(c) = move found else { return [] }
+        let units = c.units() ?? []
+        omp.daemon.Client.close(move c)
+        let out: Vec<Database> = []
+        for u in units {
+            if u.kind != "disasm" || u.state.is_over() || !u.key.starts_with("${backend.id()}:") { continue }
+            if look_at_unit(seat, u.key, backend) is .Some(v) { out.push(status_of(v, backend)) }
+        }
+        out
+    }
+    fn find(backend: Backend, id: str) -> Option<Database> {
+        let v = look_at_unit(seat, "${backend.id()}:$id", backend)?
+        if omp.core.text_or(v, "state", "") == "open" { .Some(status_of(v, backend)) } else { .None }
+    }
+    fn open(backend: Backend, place: Place, start: Start, session: str) -> Database fails { Fault } {
+        let key = "${backend.id()}:${place.id}"
+        let until = std.sys.Clock.now() / 1_000_000 + seat.wait_ms
+        let params: std.json.Value = .Null
+        for attempt in 0..OPEN_ATTEMPTS + 1 {
+            let mine = std.sync.Shared.with_mutex(lines.desk) { mut d => take_line(mut d, key, "") }
+            let line: Option<Tunnel> = if move mine is .Some(t) { .Some(move t) } else { dial_unit(seat, key, backend.label()) }
+            if move line is .Some(t) {
+                let left = until.saturating_sub(std.sys.Clock.now() / 1_000_000)
+                match (try t.ask("open", std.num.max(left, 1), nothing())) {
+                    .Ok(v) => {
+                        let d = status_of(v, backend)
+                        t.waiter = ""
+                        lines.keep(move t)
+                        return d
+                    },
+                    .Err(e) => {
+                        if e.late {
+                            // The line stays, or the daemon would take it that nobody waits.
+                            let unit = t.unit.clone()
+                            t.waiter = session.clone()
+                            lines.keep(move t)
+                            fail fault(still_opening(seat, backend, place, unit))
+                        }
+                        close_tunnel(move t)
+                        if !e.gone { fail fault(e.message) }
+                    },
+                }
+            }
+            if attempt == OPEN_ATTEMPTS { break }
+            if params.is_null() {
+                let o = omp.core.Obj.new()
+                o.text("backend", backend.id())
+                o.put("loc", location(place, backend, provide { std.sys.Env.Fixed(seat.vars()) } { omp.core.agent_dir() }))
+                o.put("runtime", runtime_for(lines, backend, start, seat.env, until)?)
+                o.uint("idleCloseMs", start.idle_ms)
+                o.uint("maxOpen", start.most)
+                params = omp.core.Obj.done(move o)
+            }
+            let c = reach_daemon(seat)?
+            let opened = try c.open(omp.daemon.Order { kind: "disasm", scope: .Global, key: key.clone(), label: "${backend.label()} ${place.name()}", params: params.clone(), lease: false })
+            omp.daemon.Client.close(move c)
+            if opened is .Err(e) { fail fault(e.message) }
+        }
+        fail fault("${backend.label()} database $key exited right after starting; see `omp ps`")
+    }
+    fn retain(database: Database) -> (str, u64) fails { Fault } {
+        let key = "${database.backend.id()}:${database.id}"
+        let mine = std.sync.Shared.with_mutex(lines.desk) { mut d => take_line(mut d, key, "") }
+        if move mine is .Some(t) {
+            match (try lines.retain_on(move t, database.handle)) {
+                .Ok(held) => return held,
+                // It may have been of an opening that is over.
+                .Err(e) => { if !e.gone { fail fault(e.message) } },
+            }
+        }
+        let line = dial_unit(seat, key, database.backend.label())
+        let .Some(t) = move line else { fail fault(EXPIRED) }
+        lines.retain_on(move t, database.handle) catch { e => fail fault(e.message) }
+    }
+    fn release(database: Database, lease: str, save: bool, ms: u64) fails { Fault } {
+        let key = "${database.backend.id()}:${database.id}"
+        // Without its line the daemon has let go already.
+        let mine = std.sync.Shared.with_mutex(lines.desk) { mut d => take_line(mut d, key, lease) }
+        let .Some(t) = move mine else { return }
+        let o = omp.core.Obj.new()
+        o.text("lease", lease)
+        o.flag("save", save)
+        let done = try t.ask("release", ms, omp.core.Obj.done(move o))
+        close_tunnel(move t)
+        if done is .Err(e) { if !e.gone { fail fault(e.message) } }
+    }
+    fn ask(database: Database, method: str, params: std.json.Value, ms: u64) -> std.json.Value fails { Fault } {
+        // Each on its own line: two cells may ask at once.
+        let line = dial_unit(seat, "${database.backend.id()}:${database.id}", database.backend.label())
+        let .Some(t) = move line else { fail fault(EXPIRED) }
+        let o = omp.core.Obj.new()
+        o.text("method", method)
+        o.put("params", params.clone())
+        o.uint("timeoutMs", ms)
+        let answer = try t.ask("call", ms + ANSWER_SLACK_MS, omp.core.Obj.done(move o))
+        close_tunnel(move t)
+        match answer { .Ok(v) => v, .Err(e) => fail fault(e.message) }
+    }
+    fn forget(alive: (str) -> bool) {
+        std.sync.Shared.with_mutex(lines.desk) { mut d =>
+            let n: u64 = 0
+            while n < d.tunnels.len_linear() {
+                if d.tunnels[n].waiter.is_empty() || alive(d.tunnels[n].waiter) {
+                    n += 1
+                    continue
+                }
+                if move (try d.tunnels.swap_remove(n)) is .Ok(t) { close_tunnel(move t) }
+            }
+        }
+    }
+    fn next_install() -> Option<(Start, Vec<str>)> {
+        std.sync.Shared.with_mutex(lines.desk) { mut d =>
+            let i = d.install.clone()?
+            if i.is_taken { return .None }
+            d.install = .Some(Install { is_taken: true, ..i.clone() })
+            .Some((i.start.clone(), seat.env.clone()))
+        }
+    }
+    fn tell_install(text: str) { std.sync.Shared.with_mutex(lines.desk) { mut d => if d.install.clone() is .Some(i) { d.install = .Some(Install { status: text.clone(), ..i.clone() }) } } }
+    fn end_install(made: Result<std.json.Value, str>) {
+        std.sync.Shared.with_mutex(lines.desk) { mut d =>
+            let i = d.install.clone() ?? return
+            match made {
+                .Ok(v) => {
+                    d.runtimes.insert(i.start.key(.Ghidra), v.clone())
+                    d.install = .None
+                },
+                .Err(why) => d.install = .Some(Install { failure: .Some(why.clone()), ..i.clone() }),
+            }
+        }
+    }
+    fn with_held(f: (mut Vec<Held>) -> ()) { std.sync.Shared.with_mutex(lines.desk) { mut d => f(mut d.held) } }
+}
+
+priv fn still_opening(seat: Seat, backend: Backend, place: Place, unit: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process }
+{
+    let began: u64 = 0
+    let found = find_daemon(seat)
+    if move found is .Some(c) {
+        for u in c.units() ?? [] { if u.id == unit && !u.state.is_over() { began = u.started_ms } }
+        omp.daemon.Client.close(move c)
+    }
+    let what = "${backend.label()} is still analyzing ${place.name()}"
+    if began == 0 { return "$what (opening); the analysis continues. Retry later" }
+    let minutes = (omp.code.now_ms().saturating_sub(began) + 30_000) / 60_000
+    "$what (opening for ${minutes}m); the analysis continues in unit `$unit`. Retry later, or stop it with `omp ps stop $unit`"
+}
