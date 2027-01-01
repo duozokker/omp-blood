@@ -1,0 +1,119 @@
+/// `/slow` on an Anthropic model: at the limit of a Claude subscription the session goes on at low priority, if Anthropic offers it.
+/// The lane itself is `omp.llm.SlowLane`. Here is what the person sees of it, and what the model hears when nothing goes on after
+/// the wrap-up allowance.
+namespace omp
+
+priv const SETTING: str = "providers.anthropic.slowMode"
+priv const WRAP_UP: str = "anthropic-usage-wrap-up"
+
+fn may_slow() -> bool needs { omp.core.Settings } { omp.core.setting_text(SETTING, "off") == "auto" }
+
+/// What the wire needs to know of a request to Anthropic. `used` is the login it goes out with.
+fn lane_options(provider: str, used: Option<omp.core.Credential>) -> Vec<(str, std.json.Value)> needs { omp.core.Settings, omp.auth.Book, std.sys.Clock } {
+    if provider != "anthropic" { return [] }
+    let out: Vec<(str, std.json.Value)> = [("slowMode", .Str(if may_slow() { "auto" } else { "off" }))]
+    if used is .Some(c) && c.id is .Some(id) && has_fresh_account(provider, id) { out.push(("slowAlone", .Bool(false))) }
+    out
+}
+
+/// Whether another account of the person could go on at full speed.
+priv fn has_fresh_account(provider: str, used: i64) -> bool needs { omp.auth.Book, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let others = omp.auth.Book.logins(provider, false).filter({ l => l.kind == .OAuth && l.id != used })
+    if others.is_empty() { return false }
+    let blocks = omp.auth.Book.blocks("").filter({ b => b.until_ms > now && b.provider_key.starts_with(provider) })
+    others.any({ l => !blocks.any({ b => b.login == l.id }) })
+}
+
+/// Says what the lane has to say to this session.
+fn tell_of_lane(session: str) needs { omp.llm.Learned, omp.core.Front } {
+    for (level, text) in omp.llm.take_slow_words(session) {
+        omp.core.Front.emit(.Notice { level: if level == "warning" { .Warning } else { .Info }, text: text.clone(), source: "anthropic-slow-mode" })
+    }
+}
+
+/// The stage of the limit, for the status band; empty when there is none.
+fn slow_label(m: omp.core.Model) -> str needs { omp.llm.Learned, omp.core.Session, omp.core.Settings, std.sys.Clock } {
+    if m.provider != "anthropic" { return "" }
+    let place = omp.llm.slow_place_of(omp.core.Session.id())
+    if place == "" { return "" }
+    let now = std.sys.Clock.wall()
+    let lane = omp.llm.lane_at(place)
+    lane.label(may_slow(), now.ns / 1_000_000, std.sys.Clock.zone_offset(now) ?? 0)
+}
+
+/// The mode for the status band, with the stage of the limit. `/session info` shows that too.
+fn Chat.band_mode(c: Chat) -> omp.ui.Mode needs { omp.llm.Learned, omp.core.Session, omp.core.Settings, std.sys.Clock } {
+    let limit = slow_label(c.model_now())
+    c.room.edit({ mut s => s.limit = limit.clone() })
+    omp.ui.Mode { limit, ..c.mode_now() }
+}
+
+/// Switches the lane on or off, for every session.
+fn set_slow_lane(on: bool) -> omp.ui.Act needs { omp.config.Config, omp.llm.Learned, omp.core.Session, omp.core.Settings, std.sys.Clock } {
+    if (try omp.config.Config.set(SETTING, .Str(if on { "auto" } else { "off" }), true)) is .Err(e) { return .Fail { text: e.message } }
+    let place = omp.llm.slow_place_of(omp.core.Session.id())
+    let lane = if place == "" { omp.llm.SlowLane {} } else { omp.llm.lane_at(place) }
+    let now = std.sys.Clock.wall()
+    let (ms, zone) = (now.ns / 1_000_000, std.sys.Clock.zone_offset(now) ?? 0)
+    // Why it cannot start yet is no news: it starts with the next offer.
+    if on { let _ = lane.enter(ms, zone) } else { let _ = lane.stop() }
+    if place != "" { omp.llm.keep_lane(place, lane) }
+    if !on { return .Say { text: "Slow mode off: at your Claude usage limit, requests may get a short wrap-up allowance, then wait for the limit to reset." } }
+    match lane.active_until(ms) {
+        .Some(at) => .Say { text: "Slow mode on: continuing at low priority until your limit resets at ${omp.llm.reset_clock(at, ms, zone)}. Your weekly limit still applies, and responses may pause while waiting for spare capacity." },
+        .None => .Say { text: "Slow mode on: when your Claude subscription hits its session limit and Anthropic offers low priority, requests switch to it after any wrap-up allowance." },
+    }
+}
+
+/// What is known of the turn for the word to the model.
+priv struct Wrapping { goes_on: bool = false, told: str = "" }
+
+/// Tells the model once for each wrap-up allowance to bring its step to an end, between two requests of a run.
+layer omp.core.Front.WrappingUp: omp.core.Front needs { omp.core.Front, omp.core.Session, omp.core.Settings, omp.llm.Learned, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Wrapping>> = std.sync.Shared.new_mutex<Wrapping>(Wrapping {})
+
+    fn emit(event: omp.core.Event) {
+        if event is .TurnEnd { message, results } {
+            let goes_on = message.provider == "anthropic" && !results.is_empty()
+            std.sync.Shared.with_mutex(state) { mut s => s.goes_on = goes_on }
+        }
+        omp.core.Front.emit(event)
+    }
+    fn take_steering() -> Vec<omp.core.Message> {
+        let out = omp.core.Front.take_steering()
+        let (goes_on, told) = std.sync.Shared.with_mutex(state) { mut s => (std.mem.replace(mut s.goes_on, false), s.told.clone()) }
+        if !goes_on { return out }
+        let place = omp.llm.slow_place_of(omp.core.Session.id())
+        if place == "" { return out }
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let lane = omp.llm.lane_at(place)
+        let .Some(n) = lane.wrap_up_number(may_slow(), now) else { return out }
+        if told == "$place#$n" { return out }
+        std.sync.Shared.with_mutex(state) { mut s => s.told = "$place#$n" }
+        out.push(wrap_up_note(now))
+        out
+    }
+    // The note is the program's own: what a stopped run never used does not go back into the person's draft.
+    fn give_back(messages: Vec<omp.core.Message>, follow_up: bool) { omp.core.Front.give_back(messages.filter({ m => m.extra("customType") != .Some(.Str(WRAP_UP)) }), follow_up) }
+    fn approve(prompt: omp.core.ApprovalPrompt) -> omp.core.ApprovalAnswer { omp.core.Front.approve(prompt) }
+    fn stopped() -> bool { omp.core.Front.stopped() }
+    fn paused() -> bool { omp.core.Front.paused() }
+    fn take_follow_up() -> Vec<omp.core.Message> { omp.core.Front.take_follow_up() }
+    fn take_asides(stop: bool) -> Vec<omp.core.Message> { omp.core.Front.take_asides(stop) }
+    fn waiting() -> omp.core.Waiting { omp.core.Front.waiting() }
+    fn select(title: str, choices: Vec<omp.core.Choice>) -> Option<u64> { omp.core.Front.select(title, choices) }
+    fn confirm(title: str, text: str) -> bool { omp.core.Front.confirm(title, text) }
+    fn input(title: str, placeholder: str) -> Option<str> { omp.core.Front.input(title, placeholder) }
+    fn secret(title: str) -> Option<str> { omp.core.Front.secret(title) }
+    fn edit(title: str, text: str) -> Option<str> { omp.core.Front.edit(title, text) }
+    fn form(html: str) -> Option<Vec<(str, std.json.Value)>> { omp.core.Front.form(html) }
+}
+
+priv fn wrap_up_note(now: i64) -> omp.core.Message {
+    let text = omp.prompt.asset_text("system/anthropic-usage-wrap-up.md", .Null) catch { _ => "" }
+    omp.core.Message {
+        role: .Custom, content: [omp.core.Block.text(text.trim())], plain: true, timestamp: now
+        carry: [("customType", .Str(WRAP_UP)), ("display", .Bool(false)), ("attribution", .Str("agent"))]
+    }
+}
