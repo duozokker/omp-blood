@@ -26,7 +26,7 @@ Written and tested on its own, but not connected to the program yet: web search 
 
 ## Build
 
-You need the Blood compiler, version 0.0.28, and about 10 GB of free memory. The build takes several minutes.
+You need the Blood compiler, version 0.0.28. The optimized build takes several minutes and a lot of memory.
 
 ```bash
 git clone https://github.com/duozokker/omp-blood
