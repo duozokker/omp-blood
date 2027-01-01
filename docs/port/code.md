@@ -415,8 +415,8 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 ### sharpshooter: consolidation
 
 - [ ] CODE-292 (P2) Scheduler ticks every 60 s (once per bank, ref-counted) and consolidates when the interval passed, under a file lock. packages/coding-agent/src/sharpshooter/scheduler.ts:12, packages/coding-agent/src/sharpshooter/consolidate.ts:102
-- [ ] CODE-293 (P2) Consolidation sends current files, AGENTS.md/CLAUDE.md (6000 tokens) and queued deltas; exactly one `replace_memory_files` call (≤32,768 output tokens, at least 1024). packages/coding-agent/src/sharpshooter/consolidate.ts:180
-- [ ] CODE-294 (P2) Replacements: only the three files, no duplicates, ≤120 lines each, secrets redacted, never wipe to all-empty; written by temp+rename, consumed deltas deleted. packages/coding-agent/src/sharpshooter/consolidate.ts:322
+- [x] CODE-293 (P2) Consolidation sends current files, AGENTS.md/CLAUDE.md (6000 tokens) and queued deltas; exactly one `replace_memory_files` call (≤32,768 output tokens, at least 1024). packages/coding-agent/src/sharpshooter/consolidate.ts:180
+- [x] CODE-294 (P2) Replacements: only the three files, no duplicates, ≤120 lines each, secrets redacted, never wipe to all-empty; written by temp+rename, consumed deltas deleted. packages/coding-agent/src/sharpshooter/consolidate.ts:322
 - [ ] CODE-295 (P2) Errors go to state.json lastError with failure count; retry backs off from max(1 min, interval) doubling up to 6 h; "length" stop reports truncation at the token limit. packages/coding-agent/src/sharpshooter/consolidate.ts:144
 - [ ] CODE-296 (P2) Memory commands: status (line counts, queue depth, last consolidated), stats, diagnose (model, interval, lock, due in), queue preview ("Queue is empty."), search (substring over lines), enqueue (force consolidate), clear (delete bank). packages/coding-agent/src/sharpshooter/backend.ts:159
 
