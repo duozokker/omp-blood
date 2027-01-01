@@ -1,6 +1,7 @@
 // What an extension gets: `pi` (upstream's ExtensionAPI) and `ctx` (ExtensionContext, ExtensionCommandContext).
 import { spawn } from "node:child_process";
 import * as path from "node:path";
+import { createRunning } from "./running.mjs";
 import { createSessionManager } from "./session.mjs";
 import * as arktype from "./arktype.mjs";
 import * as sdk from "./sdk.mjs";
@@ -252,8 +253,8 @@ const models = {
 };
 
 /** `scope` carries what belongs to one handler or call: its signal, its budget, the agent it serves. */
-export function createContext({ signal, budget, agent, context } = {}) {
-	return {
+export function createContext({ signal, budget, agent, context, nativeTool } = {}) {
+	const own = {
 		ui: createUi(signal, budget),
 		mode: facts.mode,
 		hasUI: facts.hasUI,
@@ -295,22 +296,22 @@ export function createContext({ signal, budget, agent, context } = {}) {
 			}),
 		...managed,
 		...(context ? { addAdditionalContext: text => context.push(text) } : {}),
+		// An extension's tool that took the name of a built-in one may still run that.
+		...(nativeTool ? { invokeTool: (params, options) => ask("invokeTool", { name: nativeTool, params }, options?.signal ?? signal) } : {}),
 	};
+	return Object.defineProperties(own, Object.getOwnPropertyDescriptors(createRunning(facts, own.agent)));
 }
 
 /** What only a command's handler may do. */
-export const createCommandContext = signal => ({
-	...createContext({ signal }),
-	get model() {
-		return facts.model;
-	},
-	waitForIdle: () => ask("waitForIdle"),
-	newSession: ({ parentSession } = {}) => ask("newSession", { parentSession }),
-	switchSession: sessionPath => ask("switchSession", { path: sessionPath }),
-	branch: entryId => ask("branch", { entryId }),
-	navigateTree: (targetId, options) => ask("navigateTree", { targetId, ...options }),
-	reload: () => ask("reload"),
-});
+export const createCommandContext = signal =>
+	Object.assign(createContext({ signal }), {
+		waitForIdle: () => ask("waitForIdle"),
+		newSession: ({ parentSession } = {}) => ask("newSession", { parentSession }),
+		switchSession: sessionPath => ask("switchSession", { path: sessionPath }),
+		branch: entryId => ask("branch", { entryId }),
+		navigateTree: (targetId, options) => ask("navigateTree", { targetId, ...options }),
+		reload: () => ask("reload"),
+	});
 
 // ── pi ───────────────────────────────────────────────────────────────────────
 
@@ -332,6 +333,7 @@ export function flushRegistry() {
 const SCHEME = /^[a-z][a-z0-9+.-]+$/;
 const TAKEN = ["about", "blob", "data", "file", "ftp", "http", "https", "javascript", "mailto", "ssh", "ws", "wss"];
 const OWN = ["agent", "attachment", "cfg", "conflict", "git", "help", "history", "issue", "local", "mcp", "memory", "mr", "omp", "pr", "proc", "rule", "security", "session", "skill", "ssh", "vault"];
+const SHAPES = ["box", "band", "claude", "pi", "borderless", "rule", "field", "rail"];
 const TIERS = {
 	openai: ["auto", "default", "flex", "scale", "priority", "ultrafast"],
 	anthropic: ["priority"],
@@ -340,8 +342,9 @@ const TIERS = {
 };
 
 export function createExtension(given, resolved) {
-	const maps = ["handlers", "tools", "commands", "flags", "shortcuts", "messageRenderers", "todoBackends", "providers"];
-	return { path: given, resolvedPath: resolved, linkSchemes: [], thinkingRenderers: [], textRenderers: [], ...Object.fromEntries(maps.map(name => [name, new Map()])) };
+	const maps = ["handlers", "tools", "commands", "flags", "shortcuts", "messageRenderers", "todoBackends", "providers", "composerShapes"];
+	const lists = ["linkSchemes", "thinkingRenderers", "textRenderers", "presenters", "writeFallbacks", "deleteFallbacks"];
+	return { path: given, resolvedPath: resolved, ...Object.fromEntries(lists.map(name => [name, []])), ...Object.fromEntries(maps.map(name => [name, new Map()])) };
 }
 
 /** Functions only, no `this`: extensions take `pi.on` and its siblings off the object. */
@@ -352,10 +355,6 @@ export function createApi(extension) {
 	};
 	const events = eventBus();
 	extension.disposeEvents = events.dispose;
-	const later = name => () => {
-		sdk.logger.warn(`not ported yet: pi.${name}`, { path: extension.path });
-		return () => {};
-	};
 	return {
 		supportsFinalToolCall: true,
 		logger: sdk.logger,
@@ -387,10 +386,30 @@ export function createApi(extension) {
 			extension.textRenderers.push(renderer);
 			changed();
 		},
-		registerTranscriptPresenter: later("registerTranscriptPresenter"),
-		registerComposerShape: later("registerComposerShape"),
-		registerFileWriteFallback: later("registerFileWriteFallback"),
-		registerFileDeleteFallback: later("registerFileDeleteFallback"),
+		registerTranscriptPresenter: presenter => {
+			if (typeof presenter !== "function") throw new TypeError(`registerTranscriptPresenter expects a function, got ${typeof presenter} (extension ${extension.resolvedPath})`);
+			extension.presenters.push(presenter);
+			changed();
+			let registered = true;
+			return () => {
+				if (!registered) return;
+				registered = false;
+				extension.presenters.splice(extension.presenters.indexOf(presenter), 1);
+				changed();
+			};
+		},
+		registerComposerShape: shape => {
+			const { id, label } = shape;
+			if (typeof id !== "string" || id.length === 0 || id !== id.trim()) throw new TypeError("Composer shape id must be a non-empty trimmed string");
+			if (typeof label !== "string" || label.trim().length === 0) throw new TypeError(`Composer shape "${id}" must have a label`);
+			if (typeof shape.row !== "function" || typeof shape.sideWidth !== "function") {
+				throw new TypeError(`Composer shape "${id}" must implement row() and sideWidth() (see the ComposerShape contract in docs/extensions.md)`);
+			}
+			if (SHAPES.includes(id)) throw new Error(`Cannot replace built-in composer shape "${id}"`);
+			put(extension.composerShapes, id, shape);
+		},
+		registerFileWriteFallback: handler => void extension.writeFallbacks.push(handler),
+		registerFileDeleteFallback: handler => void extension.deleteFallbacks.push(handler),
 		registerLinkScheme: scheme => {
 			const name = scheme.toLowerCase();
 			if (!SCHEME.test(name)) throw new Error(`registerLinkScheme: "${scheme}" is not a URL scheme of two or more characters (letters, digits, "+", "-", ".")`);
