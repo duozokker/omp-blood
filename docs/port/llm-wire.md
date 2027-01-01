@@ -55,7 +55,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Dispatch, keys and options
 
-- [ ] WIRE-001 (P1) `streamSimple`/`completeSimple` accept `apiKey` as a string or a resolver; with neither a stored nor an environment key (and the provider not `allowsMissingApiKey`, Vertex or Bedrock) they fail with a MissingApiKey error naming the provider. packages/ai/src/stream.ts:623
+- [x] WIRE-001 (P1) `streamSimple`/`completeSimple` accept `apiKey` as a string or a resolver; with neither a stored nor an environment key (and the provider not `allowsMissingApiKey`, Vertex or Bedrock) they fail with a MissingApiKey error naming the provider. packages/ai/src/stream.ts:623
 - [ ] WIRE-002 (P1) Dispatch order: `transport: "pi-native"` first, then a provider stream hook, then an extension-registered custom API, then Vertex/Bedrock, then keyless providers, then `gitlab-duo`, `gitlab-duo-agent`, Kimi Code endpoint, `synthetic`, else the `model.api` switch. packages/ai/src/stream.ts:1157
 - [x] WIRE-003 (P1) An unknown `model.api` fails with `Unhandled API: <api>` (`Unhandled API in mapOptionsForApi: <api>` from the option mapper). packages/ai/src/stream.ts:750
 - [x] WIRE-004 (P1) A provider disabled by its auth rules is never called, even with an explicit key. packages/ai/src/stream.ts:596
@@ -290,7 +290,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-190 (P1) `tool_use` blocks are moved after text in an assistant turn; two adjacent assistant turns or a trailing assistant get a `Continue.` user message between/after. packages/ai/src/providers/anthropic.ts:5197
 - [x] WIRE-191 (P1) Unsigned thinking is sent with `signature:""` on hosts that replay it, otherwise as demoted text; hosts requiring a thinking block get `(no reasoning was returned for this turn)`. packages/ai/src/providers/anthropic.ts:5080
 - [x] WIRE-192 (P1) Developer messages become `system` role messages where the model supports mid-conversation system and the position allows, else user messages. packages/ai/src/providers/anthropic.ts:5126
-- [ ] WIRE-193 (P1) All strings are made well-formed UTF-16 before sending. packages/ai/src/providers/anthropic.ts:4772
+- [x] WIRE-193 (P1) All strings are made well-formed UTF-16 before sending. packages/ai/src/providers/anthropic.ts:4772
 - [x] WIRE-194 (P1) Tool input schemas keep only the accepted keyword set per type, root combinators are folded, string formats are limited to the allow-list. packages/ai/src/providers/anthropic.ts:5433
 - [x] WIRE-195 (P1) `strict:true` is used only for `python, edit, find, yield`, at most 20 tools, 24 optional and 16 union parameters. packages/ai/src/providers/anthropic.ts:5256
 - [x] WIRE-196 (P1) `eager_input_streaming` is set on supporting hosts except for `yield`; hosts without it get the fine-grained-tool-streaming beta. packages/ai/src/providers/anthropic.ts:5268

@@ -1,0 +1,212 @@
+/// `tar -t` and `tar -x`.
+namespace omp.shell.tools
+
+/// A folder gets its rights and its time when everything in it is there.
+priv struct LateFolder { path: str, name: str, mode: u16, mtime: u64 }
+
+priv struct TarTake {
+    list: TarList, root: str, real_root: str, mask: u16
+    /// The names of the command line, and which of them were found.
+    wanted: Vec<(str, bool)> = []
+    folders: Vec<LateFolder> = []
+}
+
+priv fn tar_read(mut h: Host, t: Tar) needs { Machine } fails { Quit } {
+    let base = ""
+    let m = TarTake { list: TarList.new(h, t, t.to_stdout), root: "", real_root: "", mask: umask() }
+    for w in t.words {
+        match w {
+            .Folder { path } => base = tar_folder(mut h, base, path)?
+            .Name { name } => m.wanted.push((without_slashes(name), false))
+            .Names { list } => for name in tar_names(mut h, list, t.null)? { m.wanted.push((without_slashes(name), false)) }
+        }
+    }
+    m.root = if base == "" { h.path(".") } else { base.clone() }
+    m.real_root = canonical(h, m.root, .All, true) ?? m.root.clone()
+    let from_input = t.archive == "-"
+    if from_input && terminal_columns(h.io.stdin).is_some() { fail tar_fatal(mut h, "Refusing to read archive contents from terminal (missing -f option?)") }
+    let file = if from_input { h.input() } else { match move (try h.open(t.archive)) { .Ok(f) => f, .Err(e) => fail tar_fatal(mut h, "${tar_quoted(t.archive)}: Cannot open: ${errno_text(e)}") } }
+    let fd = file.fd
+    defer { if !from_input { std.sys.close_raw(fd) } }
+    let stream = TarIn.new(move file, t.packing)
+    if (try m.members(mut h, t, mut stream)) is .Err(e) { fail tar_fatal(mut h, if stream.file.failed is .Some(why) && !from_input { "${tar_quoted(t.archive)}: Cannot read: $why" } else { e.message }) }
+    for i in 0..m.folders.len() {
+        let f = m.folders[m.folders.len() - 1 - i]
+        tar_rights(mut h, f.name, f.path, f.mode)
+        if !t.touches { tar_time(mut h, f.name, f.path, f.mtime, true) }
+    }
+    for (name, found) in m.wanted { if !found && !h.stopped { tar_error(mut h, "${tar_quoted(name)}: Not found in archive") } }
+}
+
+priv fn not_tar(mut h: Host) needs { Machine } { tar_error(mut h, "This does not look like a tar archive") }
+
+priv fn TarTake.members(mut m: TarTake, mut h: Host, t: Tar, mut s: TarIn) needs { Machine } fails { TarFault } {
+    let (first, long_name, long_link) = (true, "", "")
+    let records: Vec<(str, str)> = []
+    loop {
+        if h.tick() { return }
+        let block = match (try s.block()) {
+            .Ok(b) => b,
+            // Too short for a single header.
+            .Err(e) => { if !first || e.message != cut_short().message { fail e }; not_tar(mut h); return },
+        }
+        let .Some(b) = block else { return }
+        if b.to_vec().all({ x => x == 0 }) {
+            // Two empty blocks end the archive; what stands behind them is padding.
+            let .Some(next) = s.block()? else { return }
+            if next.to_vec().all({ x => x == 0 }) { return }
+            b = next
+        }
+        let .Some(head) = tar_head_of(b) else {
+            if !first { fail TarFault { message: "Archive contains a damaged header" } }
+            not_tar(mut h)
+            return
+        }
+        first = false
+        if head.kind == 'L' || head.kind == 'K' || head.kind == 'x' || head.kind == 'g' {
+            let all: Vec<u8> = []
+            s.data(head.size, { part => all.push_bytes(part) })?
+            let text = if all.is_empty() { "" } else { std.text.from_utf8_lossy(all.view_of()[0..all.len() - 1]) }
+            match head.kind { 'L' => long_name = text, 'K' => long_link = text, 'x' => records = pax_of(all.view_of()), _ => {} }
+            continue
+        }
+        if long_name != "" { head.name = long_name }
+        if long_link != "" { head.link = long_link }
+        head.takes(records)
+        long_name = ""
+        long_link = ""
+        records = []
+        m.member(mut h, t, mut s, move head)?
+    }
+}
+
+/// Lists or unpacks one member. What is wrong with the member is told; what is wrong with the archive fails.
+priv fn TarTake.member(mut m: TarTake, mut h: Host, t: Tar, mut s: TarIn, move head: TarHead) needs { Machine } fails { TarFault } {
+    let front: u64 = 0
+    while front < head.name.len() && head.name.byte(front) == '/' { front += 1 }
+    if front > 0 { m.list.removed(mut h, head.name[0..front].clone()) }
+    let name = if front == head.name.len() { "./" } else { head.name[front..head.name.len()].clone() }
+    let bare = without_slashes(name)
+    let is_wanted = m.wanted.is_empty()
+    for i in 0..m.wanted.len() {
+        let w = m.wanted[i].0.clone()
+        if bare == w || bare.starts_with("$w/") { m.wanted[i] = (w, true); is_wanted = true }
+    }
+    // Links and folders hold no data, whatever their size says.
+    let size = if head.kind == '1' || head.kind == '2' || head.kind == '5' { 0 } else { head.size }
+    let is_file = head.kind == '0' || head.kind == 0 || head.kind == '7' || head.kind == 'S'
+    if !is_wanted || t.excludes(bare) { s.data(size, { _ => {} })?; return }
+    if t.mode == .List { m.list.member(mut h, head, name); s.data(size, { _ => {} })?; return }
+    let parts = bare.split("/").filter({ p => p != "" })
+    if parts.any({ p => p == ".." }) { tar_error(mut h, "${tar_quoted(name)}: Member name contains '..'"); s.data(size, { _ => {} })?; return }
+    if (t.strip > 0 && parts.len() <= t.strip) || (t.to_stdout && !is_file) { s.data(size, { _ => {} })?; return }
+    m.list.member(mut h, head, name)
+    if t.to_stdout { s.data(size, { part => h.put(part) })?; return }
+    parts = parts.slice(t.strip, parts.len())
+    let short = std.text.join(parts, "/")
+    let path = match (try m.prepare(h, parts.filter({ p => p != "." }))) { .Ok(p) => p, .Err(f) => { tar_error(mut h, "${tar_quoted(short)}: ${f.message}"); s.data(size, { _ => {} })?; return } }
+    let mode = if t.preserves { head.mode } else { head.mode & ~m.mask }
+    if is_file || !"123456D".contains(std.text.from_scalar(head.kind.to_u32())) {
+        if !is_file { h.warn_raw("tar: ${tar_quoted(short)}: Unknown file type '${std.text.from_scalar(head.kind.to_u32())}', extracted as normal file\n") }
+        tar_file(mut h, t, mut s, short, path, mode, head)?
+        return
+    }
+    match head.kind {
+        '5' | 'D' => {
+            if path != m.root { tar_make_folder(mut h, t, short, path) }
+            m.folders.push(LateFolder { path, name: short, mode, mtime: head.mtime })
+        }
+        '2' => {
+            if !tar_clears(mut h, t, short, path) { } else if (try std.os.symlink(head.link, path)) is .Err(e) { tar_fault(mut h, short, "Cannot create symlink to '${tar_quoted(head.link)}'", e) }
+            else if !t.touches { let _ = try std.os.utimens(path, tar_moment(head.mtime), std.os.AT_SYMLINK_NOFOLLOW) }
+        }
+        '1' => m.hard_link(mut h, t, short, path, head.link)
+        '6' => if tar_clears(mut h, t, short, path) {
+            if ((try outside(["mkfifo", "-m", octal(mode.to_u64(), 4), "--", path.clone()], quiet_io(h.io))).ok() ?? 1) != 0 { tar_error(mut h, "${tar_quoted(short)}: Cannot mkfifo: Operation not permitted") } else if !t.touches { tar_time(mut h, short, path, head.mtime, true) }
+        }
+        _ => tar_error(mut h, "${tar_quoted(short)}: Cannot mknod: Operation not permitted")
+    }
+    s.data(size, { _ => {} })?
+}
+
+/// Where a member goes, with the folders above it. A link on the way must not lead out of the root.
+priv fn TarTake.prepare(m: TarTake, h: Host, parts: Vec<str>) -> str needs { Machine } fails { TarFault } {
+    let path = m.root.clone()
+    for i in 0..parts.len() {
+        path = join(path, parts[i])
+        if i + 1 == parts.len() { break }
+        match (try std.os.lstat_bytes(path)) {
+            .Ok(st) => {
+                if is_dir(st) { continue }
+                if !is_link(st) { fail TarFault { message: "Cannot open: Not a directory" } }
+                let to = canonical(h, path, .All, true) catch { e => fail TarFault { message: "Cannot open: ${errno_text(e)}" } }
+                if !path_within(to, m.real_root) { fail TarFault { message: "Cannot open: Path leads outside the extraction directory through a symbolic link" } }
+                if !h.is_dir(to) { fail TarFault { message: "Cannot open: Not a directory" } }
+            }
+            .Err(e) => {
+                if e.code != std.os.ENOENT { fail TarFault { message: "Cannot open: ${errno_text(e)}" } }
+                if (try std.os.mkdir_bytes(path, 0o777)) is .Err(why) { if why.code != std.os.EEXIST { fail TarFault { message: "Cannot mkdir: ${errno_text(why)}" } } }
+            }
+        }
+    }
+    path
+}
+
+priv fn TarTake.hard_link(m: TarTake, mut h: Host, t: Tar, name: str, path: str, target: str) needs { Machine } {
+    let parts = target.split("/").filter({ p => p != "" })
+    if parts.any({ p => p == ".." }) { tar_error(mut h, "${tar_quoted(target)}: Member name contains '..'"); return }
+    if t.strip > 0 && parts.len() <= t.strip { return }
+    let source = m.root.clone()
+    for p in parts.slice(t.strip, parts.len()) { if p != "." { source = join(source, p) } }
+    let what = "Cannot hard link to '${tar_quoted(target)}'"
+    let above = canonical(h, dir_name(source), .All, true) ?? ""
+    if above == "" || !path_within(above, m.real_root) { tar_fault(mut h, name, what, std.os.Errno { code: std.os.ENOENT }); return }
+    if !tar_clears(mut h, t, name, path) { return }
+    if (try std.os.link_bytes(source, path)) is .Err(e) { tar_fault(mut h, name, what, e) }
+}
+
+/// Makes room for something new: nothing is ever written through what lies there. False when it stays.
+priv fn tar_clears(mut h: Host, t: Tar, name: str, path: str) -> bool needs { Machine } {
+    let done: Result<(), std.os.Errno> = match (try std.os.lstat_bytes(path)) {
+        .Err(e) => if e.code == std.os.ENOENT { return true } else { .Err(e) }
+        .Ok(_) if t.keeps => .Err(std.os.Errno { code: std.os.EEXIST })
+        .Ok(st) => if is_dir(st) { try std.os.rmdir_bytes(path) } else { try std.os.unlink_bytes(path) }
+    }
+    if done is .Err(e) { tar_fault(mut h, name, "Cannot open", e); return false }
+    true
+}
+
+priv fn tar_make_folder(mut h: Host, t: Tar, name: str, path: str) needs { Machine } {
+    if (try std.os.lstat_bytes(path)) is .Ok(st) {
+        if is_dir(st) { return }
+        if t.keeps { tar_fault(mut h, name, "Cannot mkdir", std.os.Errno { code: std.os.EEXIST }); return }
+        if (try std.os.unlink_bytes(path)) is .Err(e) { tar_fault(mut h, name, "Cannot mkdir", e); return }
+    }
+    if (try std.os.mkdir_bytes(path, 0o777)) is .Err(e) { tar_fault(mut h, name, "Cannot mkdir", e) }
+}
+
+priv fn tar_file(mut h: Host, t: Tar, mut s: TarIn, name: str, path: str, mode: u16, head: TarHead) needs { Machine } fails { TarFault } {
+    if !tar_clears(mut h, t, name, path) { s.data(head.size, { _ => {} })?; return }
+    let fd = match (try std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)) {
+        .Ok(fd) => std.os.into_raw(move fd)
+        .Err(e) => { tar_fault(mut h, name, "Cannot open", e); s.data(head.size, { _ => {} })?; return }
+    }
+    let wrong: Option<std.os.Errno> = .None
+    let cancel = h.io.cancel
+    let read = try s.data(head.size, { part => if wrong is .None { if (try write_fd(fd, part, cancel)) is .Err(e) { wrong = .Some(e) } } })
+    std.sys.close_raw(fd)
+    if read is .Err(e) { fail e }
+    if wrong is .Some(e) { if e.code != std.os.ECANCELED { tar_fault(mut h, name, "Cannot write", e) }; return }
+    tar_rights(mut h, name, path, mode)
+    if !t.touches { tar_time(mut h, name, path, head.mtime, false) }
+}
+
+priv fn tar_rights(mut h: Host, name: str, path: str, mode: u16) needs { Machine } {
+    if (try set_mode(h, path, mode)) is .Err(e) { let rights = mode_text(mode); tar_fault(mut h, name, "Cannot change mode to ${rights[1..rights.len()]}", e) }
+}
+
+priv fn tar_moment(mtime: u64) -> std.os.FileTimes { std.os.FileTimes { access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_NOW }, modified: std.os.Timespec { sec: mtime.to_i64(), nsec: 0 } } }
+
+priv fn tar_time(mut h: Host, name: str, path: str, mtime: u64, follow: bool) needs { Machine } {
+    if (try std.os.utimens(path, tar_moment(mtime), if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })) is .Err(e) { tar_fault(mut h, name, "Cannot utime", e) }
+}
