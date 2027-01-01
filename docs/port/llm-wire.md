@@ -73,7 +73,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-016 (P1) Google thinking: `google-level` models send a thinking level and grow `maxOutputTokens` by the effort budget; budget models send `thinkingBudget` (custom, catalog, else -1 dynamic), shrink it to `maxTokens-1024`, and turn thinking off if that is <= 0. packages/ai/src/stream.ts:1573
 - [x] WIRE-017 (P1) Thinking off on Google sends budget 0 for budget models that allow it, level `MINIMAL` for suppress-when-off level models. packages/ai/src/stream.ts:1494
 - [x] WIRE-018 (P1) API `openrouter` goes to the Responses adapter unless `PI_OPENROUTER_RESPONSES=0`, which selects chat completions. packages/ai/src/stream.ts:668
-- [ ] WIRE-019 (P1) `resolveHeaders` models resolve their headers before every request, including retries. packages/ai/src/stream.ts:512
+- [x] WIRE-019 (P1) `resolveHeaders` models resolve their headers before every request, including retries. packages/ai/src/stream.ts:512
 - [x] WIRE-020 (P2) Bedrock-Claude budgets: minimal 1024, low 2048, medium 8192, high 16384, xhigh 16384, max 32768; the output cap is raised to budget+1024 when possible, else the budget is cut to cap-1024. packages/ai/src/stream.ts:1359
 - [ ] WIRE-021 (P2) Effort `persistent` is allowed only on Codex models that support it (`Persistent reasoning requires a supported Codex model`); with reasoning disabled it is cleared. packages/ai/src/stream.ts:1461
 - [ ] WIRE-022 (P2) Explicit OpenAI prompt caching on a model without `supportsPromptCacheBreakpoints` fails with `OpenAI explicit prompt caching is unsupported for <provider>/<id>; enable compat.supportsPromptCacheBreakpoints only for a compatible endpoint.` packages/ai/src/stream.ts:1565
@@ -85,8 +85,8 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### Credential rotation and auth retry
 
-- [ ] WIRE-028 (P1) Before anything replay-unsafe was emitted (only `start` buffered), a 401, a 403 (not a concurrency cap), a usage limit or a model-entitlement denial asks the key resolver for another credential and re-sends; after the first content event the error is surfaced. packages/ai/src/stream.ts:970
-- [ ] WIRE-029 (P1) Signed-content rejections, "client access disabled" messages and the OpenCode free-tier gate never rotate credentials. packages/ai/src/stream.ts:784
+- [x] WIRE-028 (P1) Before anything replay-unsafe was emitted (only `start` buffered), a 401, a 403 (not a concurrency cap), a usage limit or a model-entitlement denial asks the key resolver for another credential and re-sends; after the first content event the error is surfaced. packages/ai/src/stream.ts:970
+- [x] WIRE-029 (P1) Signed-content rejections, "client access disabled" messages and the OpenCode free-tier gate never rotate credentials. packages/ai/src/stream.ts:784
 - [ ] WIRE-030 (P1) A resolver that throws fails with `Failed to resolve API key for provider <p>: <cause>`; a sealed-credential error passes through unchanged. packages/ai/src/stream.ts:1078
 - [ ] WIRE-031 (P1) When every credential fails, the most informative of the failures is reported and its buffered events are flushed first. packages/ai/src/stream.ts:1115
 - [ ] WIRE-032 (P2) Each attempt's `credentialId` is stamped on the partial and final message; a credential known not to offer the requested service tier has the tier withheld and `disabledFeatures` records it. packages/ai/src/stream.ts:981
@@ -138,7 +138,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-069 (P1) Errors delivered inside a 200 stream are turned into HTTP-like errors: known codes map to 429/503, message `<status> <detail> (<code>)`, detail stripped of tags/control chars and capped at 4096; quota/invalid-request/context codes are not retryable. packages/ai/src/error/body-error.ts:275
 - [ ] WIRE-070 (P2) Account-policy denials (Codex `cyber_policy` / ChatGPT-account model refusal, Cursor plan, Anthropic `oauth_not_allowed_for_organization`/`permission_error`, Google AI plan required, Gemini verification) flag AccountPolicy so another account is tried. packages/ai/src/error/flags.ts:267
 - [ ] WIRE-071 (P2) Strict-tool/grammar rejections, fast-mode-unsupported and `cache_control` rejections get their own flags so the provider drops that feature and retries. packages/ai/src/error/flags.ts:418
-- [ ] WIRE-072 (P2) Model-entitlement denials (including `Unknown model ID: X`, per-user quota model refusal) rotate credentials only when the named model matches the requested one. packages/ai/src/error/flags.ts:1154
+- [x] WIRE-072 (P2) Model-entitlement denials (including `Unknown model ID: X`, per-user quota model refusal) rotate credentials only when the named model matches the requested one. packages/ai/src/error/flags.ts:1154
 - [x] WIRE-073 (P2) A limit worded "limit for this model" blocks only that model on the credential (`errorModelScoped`). packages/ai/src/error/rate-limit.ts:635
 - [ ] WIRE-074 (P2) OAuth refresh failures are definitive on `invalid_grant|invalid_token|unauthorized_client|revoked|refresh token expired` or a non-transient 401. packages/ai/src/error/flags.ts:510
 - [ ] WIRE-075 (P2) Provider-specific error text is rewritten: GitHub Copilot, ClinePass, llama.cpp malformed tool JSON (`Local Ollama model emitted malformed tool-call JSON ...`), OpenCode free-tier gate. packages/ai/src/error/format.ts:41
@@ -248,7 +248,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-154 (P1) Same model: signed thinking replays natively; on signing Anthropic endpoints unsigned same-model thinking is dropped. packages/ai/src/providers/transform-messages.ts:1409
 - [x] WIRE-155 (P1) Cross-model reasoning is replayed natively only for the same model on another host (non-summary, target has a plaintext slot), else demoted to text in the target's thinking dialect; Claude-to-Claude unsigned reasoning from non-Anthropic wires is dropped (narration becomes text). packages/ai/src/providers/transform-messages.ts:1402
 - [x] WIRE-156 (P1) `redactedThinking` survives only same-model/same-deployment replay; `thoughtSignature` is cleared for another model; assistant images are never replayed. packages/ai/src/providers/transform-messages.ts:1468
-- [ ] WIRE-157 (P1) Signed thinking from another credential, or before a history rewrite on prefix-binding models, is dropped (non-Claude plain reasoning is kept as text). packages/ai/src/providers/transform-messages.ts:1239
+- [x] WIRE-157 (P1) Signed thinking from another credential, or before a history rewrite on prefix-binding models, is dropped (non-Claude plain reasoning is kept as text). packages/ai/src/providers/transform-messages.ts:1239
 - [x] WIRE-158 (P1) Models without vision get `[image omitted: model does not support vision]` (audio/video have the same kind of placeholder; video may fall back to its preview image). packages/ai/src/providers/vision-guard.ts:15
 - [x] WIRE-159 (P2) `server_tool_use`/search results replay only to the same Anthropic provider; `fallback` markers only to Anthropic targets. packages/ai/src/providers/transform-messages.ts:1493
 - [x] WIRE-160 (P2) `splitToolCalls` hosts get one assistant message per call followed by its result. packages/ai/src/providers/transform-messages.ts:1871
@@ -433,6 +433,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-314 (P2) OpenRouter-reported cost overrides computed cost where given. packages/ai/src/providers/openai-shared.ts:496
 - [x] WIRE-315 (P2) GitHub Copilot requests add the editor headers, `X-Initiator` user or agent from the last message, a vision header when images are present, and count premium requests. packages/ai/src/providers/github-copilot-headers.ts:305 (Without changing the client's name after a refusal: D20.)
 - [x] WIRE-316 (P2) Copilot's billed usage (AI units) reported in the stream is recorded on usage. packages/ai/src/providers/github-copilot-billing.ts:26
+- [ ] WIRE-455 (P2) When an organization refuses a Copilot client, the request goes out again under the name of another GitHub client, and the name that got through is remembered. packages/ai/src/providers/github-copilot-headers.ts:191 (Left out on purpose: D20. The refusal names the HTTP status and the organization's policy.)
 
 ### Amazon Bedrock
 - [x] WIRE-317 (P2) Uses the Converse stream over HTTPS at `bedrock-runtime.<region>.amazonaws.com`; region comes from the ARN in the model id, an inference-profile geography, the environment, the guardrail ARN or the base URL, else us-east-1. packages/ai/src/providers/amazon-bedrock.ts:422
