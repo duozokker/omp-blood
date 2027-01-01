@@ -1,0 +1,118 @@
+/// Ask the small model to mark old turns. The newest user turn stays verbatim.
+namespace omp.agent
+
+priv fn scan_cut(entries: Vec<omp.core.Entry>) -> Option<Cut> {
+    let rows: Vec<omp.core.Message> = []
+    let tail: u64 = 0
+    let kept = ""
+    let previous: Option<str> = .None
+    let start = first_sent(entries)
+    for i in 0..entries.len() {
+        if entries[i].kind == "reset_boundary" {
+            start = std.num.max(start, i + 1)
+            previous = .None
+        }
+        if entries[i].kind == "compaction" { previous = omp.core.text_at(entries[i].body, "summary") }
+    }
+    let prelude = false
+    for i in start..entries.len() {
+        let e = entries[i].clone()
+        if i == start { prelude = !(entry_row(e) is .Some(first) && first.role == .User) }
+        let .Some(m) = entry_row(e) else { continue }
+        if m.role == .User {
+            tail = rows.len()
+            kept = e.id.clone()
+        }
+        rows.push(m.clone())
+    }
+    if kept.is_empty() || (tail == 0 && !prelude) { return .None }
+    let files = Touched {}
+    note_files(mut files, rows, rows.len())
+    .Some(Cut { prelude, kept, history: span(rows, 0, tail), recent: span(rows, tail, rows.len()), files, previous })
+}
+
+/// Session maintenance uses the configured Spotlight target for both ranking methods.
+priv fn scan_budget(tail: u64) -> u64 needs { omp.core.Settings } {
+    let target = omp.core.setting_uint("compaction.spotlightTargetTokens", SHAKE_TARGET)
+    std.num.max(6000, target - std.num.min(tail, target * 4 / 10))
+}
+
+priv fn scan_turns(l: Loop, c: Cut, focus: str) -> Written
+    needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let missing = Written.Failed { why: "smolscan requires a configured @smol model", failure: omp.core.Failure { kind: .ModelNotFound, final: true } }
+    let role = role_model("smol") ?? return missing
+    let model = if role.key == l.o.model.key() { l.o.model.clone() } else { Routes.scan_model(role.key) ?? Routes.find(role.key) ?? return missing }
+    if off_limits(model, l.o.model) { return missing }
+    let cells: Vec<ScanCell> = []
+    let archive: Vec<str> = []
+    let start: u64 = 0
+    let turn: u64 = if c.prelude { 0 } else { 1 }
+    for i in 0..c.history.len() + 1 {
+        if i == 0 && !c.prelude { continue }
+        if i < c.history.len() && c.history[i].role != .User { continue }
+        let rows = span(c.history, start, i)
+        let records = scan_records(rows)
+        scan_split(mut cells, turn, records)
+        let tokens: u64 = 0
+        for row in rows { tokens += message_tokens(row, l.o.model) }
+        archive.push("=== Turn #$turn (~$tokens tok) ===")
+        for r in records {
+            if r.kind == "call" { archive.push("[call ${r.tool}] ${r.args.encode()}") }
+            else if r.kind == "result" { archive.push("[toolResult:${r.tool}${if r.failed { " error" } else { "" }}]\n${r.text}") }
+            else if !r.text.is_empty() { archive.push("[${r.kind}]\n${r.text}") }
+        }
+        archive.push("")
+        start = i
+        turn += 1
+    }
+    let tail: u64 = 0
+    for m in c.recent { tail += message_tokens(m, l.o.model) }
+    let ledger = scan_ledger(c.files, cells)
+    let budget = scan_budget(tail)
+    let cap: u64 = if cells.len() > 48 { 4500 } else { 7500 }
+    let rendered = cells.map({ cell => scan_prompt(cell, cap) })
+    let prompt = worded("session/smolscan-mark", [
+        ("ledger", .Str(ledger.clone())), ("query", .Str(focus.trim().clone())), ("liveTurn", .Str(scan_ends(scan_dialogue(scan_records(c.recent)), 6000, 40)))
+        ("cells", .Str(std.text.join(rendered, "\n\n"))), ("cellCount", number(cells.len())), ("keepTokens", number(budget * 4 / 5))
+    ])
+    let info = omp.core.Obj.new()
+    info.text("model", model.key())
+    let req = omp.core.ModelRequest { model, messages: [omp.core.Message.user(prompt, now_ms())] }
+    let answer = match told(ask_aside(req, "compaction:smolscan"), "smolscan model call failed") {
+        .Stopped => return .Stopped,
+        .Failed { why, failure } => return .Failed { why, failure },
+        .Text { text } => text.clone(),
+    }
+    let marks = scan_marks(cells, answer)
+    let fallback = !marks.any({ m => m is .Some(_) })
+    let chars = budget * 7 / 2
+    if fallback { scan_fallback(cells, mut marks, chars) }
+    let hint = ""
+    if omp.core.Session.spill(std.text.join(archive, "\n")) is .Some(id) {
+        ledger.push("\n- **Full archived turns:** local://$id.log")
+        hint = " — recover: local://$id.log"
+        info.text("artifactId", id)
+    }
+    let terms = scan_terms(focus)
+    let body = scan_assemble(cells, marks, ledger, hint, chars, terms)
+    let tokens = text_tokens(l.o.model, body)
+    if tokens > budget {
+        body = scan_assemble(cells, marks, ledger, hint, chars * budget * 95 / (tokens * 100), terms)
+        tokens = text_tokens(l.o.model, body)
+    }
+    let kept: Vec<std.json.Value> = []
+    let rewritten: Vec<std.json.Value> = []
+    for i in 0..marks.len() {
+        if marks[i] is .Some(s) {
+            if s.is_empty() { kept.push(number(i + 1)) } else { rewritten.push(number(i + 1)) }
+        }
+    }
+    let short = "Smolscan (${kept.len()} kept + ${rewritten.len()} rewritten of ${cells.len()} cells)"
+    info.uint("totalCells", cells.len())
+    info.flag("usedFallback", fallback)
+    info.uint("tokensAfter", tokens + tail)
+    info.list("keptCells", move kept)
+    info.list("rewrittenCells", move rewritten)
+    .Done { summary: Summary { text: body, short: .Some(short), scan: .Some(omp.core.Obj.done(move info)) } }
+}
