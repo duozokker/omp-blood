@@ -321,7 +321,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-247 (P2) Clipboard read/write/copy/paste. packages/coding-agent/src/tools/browser/actions.ts:1
 - [ ] WEB-248 (P2) `cookies/setCookies/clearCookies` (objects, `Cookie:` header, cURL dump, JSON), `storage/setStorage/clearStorage`, `saveState/loadState`. packages/coding-agent/src/tools/browser/storage-state.ts:1
 - [x] WEB-249 (P2) `addInitScript/removeInitScript/initScripts` and `init_scripts` open option (file path relative to cwd, else inline source). packages/coding-agent/src/tools/browser/open-options.ts:6
-- [ ] WEB-250 (P2) `fetchFile(url,{dir,filename})` downloads with page cookies in 2 MiB chunks (same-site/CORS, Chromium). packages/coding-agent/src/tools/browser/downloads.ts:760
+- [x] WEB-250 (P2) `fetchFile(url,{dir,filename})` downloads with page cookies in 2 MiB chunks (same-site/CORS, Chromium). packages/coding-agent/src/tools/browser/downloads.ts:760
 - [ ] WEB-251 (P2) `console({level,since,limit,clear})`/`errors` return `{entries,nextSeq,dropped}` (buffer 500, args 8 KiB, text 16 KiB, stack 32 KiB); local/private/`file:`/`data:` pages capture from load, public sites from first use. packages/coding-agent/src/tools/browser/console-capture.ts:104
 - [ ] WEB-252 (P2) `requests({filter,type,method,status,since,limit})` keeps 200, `request(id)` adds bodies ≤1 MiB; cookie/authorization headers read `[redacted]`. packages/coding-agent/src/tools/browser/network.ts:10
 - [ ] WEB-253 (P2) `route(glob,{abort,status,headers,contentType,body,delay,resourceType})`, `unroute`, `routes`; unknown option is rejected naming that list. packages/coding-agent/src/tools/browser/network.ts:581
