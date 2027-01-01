@@ -810,7 +810,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-514 (P1) Skill texts are returned whole, never cut by the read limits. packages/coding-agent/src/internal-urls/skill-protocol.ts:315
 - [x] FILE-515 (P1) Unknown skill: "Unknown skill: X" and "Available: a, b" (or "none"). packages/coding-agent/src/internal-urls/skill-protocol.ts:93
 - [x] FILE-516 (P2) No name: "skill:// URL requires a skill name: skill://<name>". packages/coding-agent/src/internal-urls/skill-protocol.ts:74
-- [ ] FILE-517 (P2) A namespaced skill `<ns>/<name>` is matched before a skill called `<ns>` with a path. packages/coding-agent/src/internal-urls/skill-protocol.ts:85
+- [x] FILE-517 (P2) A namespaced skill `<ns>/<name>` is matched before a skill called `<ns>` with a path. packages/coding-agent/src/internal-urls/skill-protocol.ts:85
 - [ ] FILE-518 (P2) A missing file answers "File not found: <path>"; a path out of the folder "Path traversal is not allowed"; a link out "skill:// path resolves outside the plugin root: …" (or "skill root"). packages/coding-agent/src/internal-urls/skill-protocol.ts:279, packages/coding-agent/src/internal-urls/skill-protocol.ts:120, packages/coding-agent/src/internal-urls/skill-protocol.ts:133
 - [ ] FILE-519 (P2) A skill added, moved or replaced on disk during the session is found by looking again before the error is given. packages/coding-agent/src/internal-urls/skill-protocol.ts:228, packages/coding-agent/src/internal-urls/skill-protocol.ts:265
 - [ ] FILE-520 (P2) In Markdown files of a plugin skill the plugin-root placeholder is replaced by the real folder. packages/coding-agent/src/internal-urls/skill-protocol.ts:293
