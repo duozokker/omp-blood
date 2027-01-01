@@ -77,9 +77,19 @@ priv fn column(s: str, n: u64) -> str {
     if n < f.len() { f[n].clone() } else { "" }
 }
 
+/// Variables of the shell itself: neither the process's environment nor a run's may set them.
+priv const OWN: str = " BASH_ENV ENV HISTFILE HISTTIMEFORMAT HISTCMD PS0 PS1 PS2 PS4 READLINE_LINE READLINE_POINT BASH BASHOPTS BASH_ALIASES BASH_ARGV0 BASH_CMDS BASH_SOURCE BASH_SUBSHELL BASH_VERSINFO BASH_VERSION SHELLOPTS SHLVL SHELL COMP_WORDBREAKS DIRSTACK EPOCHREALTIME EPOCHSECONDS FUNCNAME GROUPS IFS LINENO MACHTYPE OSTYPE OPTERR OPTIND PIPESTATUS PPID PWD OLDPWD RANDOM SRANDOM SECONDS UID EUID HOSTNAME HOSTTYPE "
+
+priv fn settable(name: str) -> bool { is_name(name) && !OWN.contains(" $name ") }
+
 pub fn Session.open(o: SessionOptions) -> Session needs { Machine } {
     let _ = std.sys.ProcSys.signal(PIPE, std.sys.SIG_IGN)
-    Session { sh: .Some(Shell.fresh(o)), c: Control.new() }
+    let env: Vec<str> = []
+    for line in o.env { if (try line.split_once("=")) is .Ok(p) && settable(p.before) && !listed(GIT_PLACES, p.before) { env.push(line.clone()) } }
+    let sh = Shell.fresh(SessionOptions { cwd: o.cwd.clone(), env: move env, name: o.name.clone() })
+    // So that `$env:NAME` in a command for PowerShell arrives as it is.
+    sh.scopes[0].vars.insert("env", Var.of("$$env"))
+    Session { sh: .Some(move sh), c: Control.new() }
 }
 
 /// A shell as it starts: the variables of its environment and its own.
@@ -88,7 +98,7 @@ pub fn Shell.fresh(o: SessionOptions) -> Shell needs { Machine } {
     sh.name = o.name.clone()
     for line in o.env {
         let .Ok(p) = (try line.split_once("=")) else { continue }
-        if listed(GIT_PLACES, p.before) || p.before == "SHELLOPTS" || p.before == "BASHOPTS" { continue }
+        if p.before == "SHELLOPTS" || p.before == "BASHOPTS" { continue }
         if p.before.starts_with("BASH_FUNC_") && p.before.ends_with("%%") {
             sh.import_function(p.before[10..p.before.len() - 2].clone(), p.after)
             continue
@@ -187,6 +197,7 @@ priv fn run_turn(move t: Turn) -> Over needs { Machine } {
     let stopped = match run { .Err(.Stop(n)) => n, _ => c.stopped() }
     let left = run is .Err(.Exit)
     if stopped != 0 {
+        c.settle()
         sh.status = (128 + stopped).to_u8()
         c.revive()
     }
@@ -230,15 +241,19 @@ pub fn Session.run(mut s: Session, command: str, o: RunOptions = RunOptions {}, 
         s.sh = .Some(move sh)
         return Exit { code: 2, unsupported: .Some(what) }
     }
+    if !o.cwd.is_empty() && o.cwd != sh.cwd {
+        let why = if !o.cwd.starts_with("/") { " is not an absolute path" } else { match (try sh.go(o.cwd, false)) { .Ok(_) => "", .Err(e) => ": ${e.text}" } }
+        if !why.is_empty() {
+            s.sh = .Some(move sh)
+            on_output(bytes_of("Failed to set cwd: ${o.cwd}$why\n"))
+            return Exit { code: 1, cwd: s.cwd() }
+        }
+    }
     s.c.revive()
     let out = pipe_raw() ?? { return s.give_up(move sh, "no descriptors left") }
     let bell = pipe_raw() ?? { return s.give_up(move sh, "no descriptors left") }
     let input = match o.stdin { .Some(text) => text_file(bytes_of(text)) ?? -1, .None => open_raw("/dev/null", std.os.O_RDONLY, 0) ?? -1 }
     sh.slots = [Slot { fd: 0, real: input }, Slot { fd: 1, real: out.write }, Slot { fd: 2, real: twin(out.write) ?? -1 }]
-    if !o.cwd.is_empty() && o.cwd != sh.cwd {
-        sh.cwd = o.cwd.clone()
-        sh.set("PWD", o.cwd)
-    }
     sh.args = o.args.clone()
     sh.file = sh.name.clone()
     sh.turn(ERREXIT, false)
@@ -246,6 +261,7 @@ pub fn Session.run(mut s: Session, command: str, o: RunOptions = RunOptions {}, 
     let before: Vec<(str, Option<Var>)> = []
     for line in o.env {
         let .Ok(p) = (try line.split_once("=")) else { continue }
+        if !settable(p.before) { continue }
         before.push((p.before.clone(), sh.scopes[0].vars.lookup(p.before)))
         sh.scopes[0].vars.insert(p.before.clone(), Var { value: .Text(p.after.clone()), exported: true })
     }
@@ -271,10 +287,12 @@ pub fn Session.run(mut s: Session, command: str, o: RunOptions = RunOptions {}, 
         let set = std.os.poll_batch(out.read, std.os.POLLIN)
         set.items[1] = std.os.PollFd { fd: if over { -1 } else { bell.read }, events: std.os.POLLIN, revents: 0 }
         let wait_ms = if over { 0i32 } else { -1 }
+        // Told to stop from elsewhere: the same grace.
+        set.items[2] = std.os.PollFd { fd: if over || killed > 0 { -1 } else { s.c.bell() }, events: std.os.POLLIN, revents: 0 }
         if !over && end is .Some(stop) {
             let now = std.sys.Clock.now()
             if now >= stop {
-                timed_out = true
+                if killed == 0 { timed_out = true }
                 // Two seconds to end by itself, then for good.
                 s.c.cancel(if killed == 0 { TERM } else { KILL })
                 killed += 1
@@ -283,7 +301,11 @@ pub fn Session.run(mut s: Session, command: str, o: RunOptions = RunOptions {}, 
             }
             wait_ms = std.num.min((stop - now) / 1_000_000 + 1, 1_000_000).to_i32()
         }
-        if (try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(2), wait_ms)) is .Err(e) && e.code != std.os.EINTR { break }
+        if (try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(3), wait_ms)) is .Err(e) && e.code != std.os.EINTR { break }
+        if set.items[2].revents != 0 {
+            killed = 1
+            end = .Some(std.sys.Clock.now() + 2_000_000_000)
+        }
         if set.items[0].revents != 0 {
             let n = std.sys.read_raw(out.read, mut buf) ?? 0
             if n > 0 {
