@@ -50,7 +50,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-006 (P1) Every action but `reload` without `file` (and without the workspace form) fails with "Error: file parameter required. Use `*` for workspace scope where supported.". packages/coding-agent/src/lsp/tool.ts:1352
 - [ ] CODE-007 (P1) `--no-lsp` removes the tool and all write/edit LSP work for the run; an untrusted project never enables LSP. packages/coding-agent/src/main.ts:1769, packages/coding-agent/src/sdk.ts:2937
 - [x] CODE-008 (P2) A call waits for earlier calls of the same batch that change files, so it sees their results. packages/coding-agent/src/lsp/tool.ts:430
-- [ ] CODE-009 (P2) In a read-only LSP session any write action fails with "LSP action <a> is disabled in this read-only session". packages/coding-agent/src/lsp/tool.ts:446
+- [x] CODE-009 (P2) In a read-only LSP session any write action fails with "LSP action <a> is disabled in this read-only session". packages/coding-agent/src/lsp/tool.ts:446
 - [x] CODE-010 (P2) A result with `details.success=false` is marked as a tool error. packages/coding-agent/src/lsp/tool.ts:435
 
 ### lsp: server table and configuration
