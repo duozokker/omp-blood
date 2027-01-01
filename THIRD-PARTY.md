@@ -43,6 +43,17 @@ omp-blood is a rewrite of oh-my-pi in Blood and is under the [MIT License](LICEN
 | tree-sitter | 0.26.13 | [MIT License](#mit-license) | Copyright (c) 2018 Max Brunsfeld | https://github.com/tree-sitter/tree-sitter | `packages/syntax/engine/` (`recover.blood` and the weighing of errors in `tree.blood`) | yes, rewritten in Blood |
 | Wyhash of the Zig standard library | not stated | [MIT License](#mit-license) | Copyright (c) Zig contributors | https://github.com/ziglang/zig | `packages/util/bun_hash.blood` | yes, rewritten in Blood |
 
+## The shell and GNU bash
+
+oh-my-pi publishes its shell under the MIT License, and says in its sources that parts of it are ports of GNU bash 5.3. GNU bash is under the GNU General Public License, version 3 or later (Copyright (C) Free Software Foundation, Inc., https://www.gnu.org/software/bash/, licence text at https://www.gnu.org/licenses/gpl-3.0.html). oh-my-pi names these parts:
+
+- tokens and words of the parser: `read_token`, `special_case_tokens`, `read_token_word` and the rules of quoting
+- printing functions: `print_cmd.c`
+- matching patterns: `lib/glob/sm_loop.c`; expanding file names: `glob_filename`, `glob_vector`; the operand of `=~`
+- `test` and `[`: `test.c`
+
+The shell of omp-blood, `packages/shell/bash/`, was written in Blood after oh-my-pi's shell, not after the sources of GNU bash. It repeats the synopses and messages of bash that a person sees, such as `exec [-cl] [-a name] [command [argument ...]] [redirection ...]`, but not the help texts that oh-my-pi's shell has. The notice of GNU bash was missing in oh-my-pi and is given here. Whether these parts are a work based on GNU bash, so that the GPL applies to them and to a program built with them, is not settled. If you pass omp-blood on and this matters to you, have it checked.
+
 ## Parse tables of tree-sitter grammars
 
 | Part | Version or commit | Licence | Copyright | Source | Where | Changed |
