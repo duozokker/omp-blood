@@ -49,8 +49,8 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-005 (P1) The call's own deadline fails with "LSP <action> timed out after <N>s on <server>. The server may still be indexing; try again or pass timeout=<larger>."; a user cancel stays an abort. packages/coding-agent/src/lsp/tool.ts:455
 - [x] CODE-006 (P1) Every action but `reload` without `file` (and without the workspace form) fails with "Error: file parameter required. Use `*` for workspace scope where supported.". packages/coding-agent/src/lsp/tool.ts:1352
 - [ ] CODE-007 (P1) `--no-lsp` removes the tool and all write/edit LSP work for the run; an untrusted project never enables LSP. packages/coding-agent/src/main.ts:1769, packages/coding-agent/src/sdk.ts:2937
-- [ ] CODE-008 (P2) A call waits for earlier calls of the same batch that change files, so it sees their results. packages/coding-agent/src/lsp/tool.ts:430
-- [ ] CODE-009 (P2) In a read-only LSP session any write action fails with "LSP action <a> is disabled in this read-only session". packages/coding-agent/src/lsp/tool.ts:446
+- [x] CODE-008 (P2) A call waits for earlier calls of the same batch that change files, so it sees their results. packages/coding-agent/src/lsp/tool.ts:430
+- [x] CODE-009 (P2) In a read-only LSP session any write action fails with "LSP action <a> is disabled in this read-only session". packages/coding-agent/src/lsp/tool.ts:446
 - [x] CODE-010 (P2) A result with `details.success=false` is marked as a tool error. packages/coding-agent/src/lsp/tool.ts:435
 
 ### lsp: server table and configuration
@@ -68,8 +68,8 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-021 (P2) Below the session directory a server whose marker is in a nested folder is activated on first use of a matching file, preferring that folder's local binaries. packages/coding-agent/src/lsp/config.ts:591
 - [x] CODE-022 (P2) For a file outside the session directory servers come from its nearest marker folder, from PATH only (no project-local binaries). packages/coding-agent/src/lsp/config.ts:633
 - [x] CODE-023 (P2) `$PID` in omnisharp args is the omp process id. packages/coding-agent/src/lsp/config.ts:190
-- [ ] CODE-024 (P2) A rustup proxy rust-analyzer is resolved to the active toolchain's binary before spawning. packages/coding-agent/src/lsp/client.ts:1796
-- [ ] CODE-025 (P2) A project virtual environment overlays the server's environment (`virtualEnvOverlay`). packages/coding-agent/src/lsp/client.ts:1818
+- [x] CODE-024 (P2) A rustup proxy rust-analyzer is resolved to the active toolchain's binary before spawning. packages/coding-agent/src/lsp/client.ts:1796
+- [x] CODE-025 (P2) A project virtual environment overlays the server's environment (`virtualEnvOverlay`). packages/coding-agent/src/lsp/client.ts:1818
 - [ ] CODE-026 (P3) Windows also tries `.exe`, `.cmd`, `.bat` for project-local binaries. packages/coding-agent/src/lsp/config.ts:291
 
 ### lsp: client lifecycle and protocol
@@ -86,12 +86,12 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-036 (P1) Shutdown sends `shutdown` (5 s) then `exit`, waits 1 s, kills; all clients are shut down when omp exits. packages/coding-agent/src/lsp/client.ts:2843, packages/coding-agent/src/lsp/client.ts:3097
 - [ ] CODE-037 (P2) Documents unused for 5 minutes get `didClose` and reopen with a higher version. packages/coding-agent/src/lsp/client.ts:2125
 - [ ] CODE-038 (P2) Idle servers are shut down after `idleTimeoutMs` (default 15 minutes), checked every 60 s. packages/coding-agent/src/lsp/config.ts:495, packages/coding-agent/src/lsp/client.ts:404
-- [ ] CODE-039 (P2) `$/progress` tracks indexing; the project counts as loaded 500 ms after progress goes quiet, after 2 s without progress once a file is open, or after 15 s at the latest. packages/coding-agent/src/lsp/client.ts:905, packages/coding-agent/src/lsp/client.ts:1625
+- [x] CODE-039 (P2) `$/progress` tracks indexing; the project counts as loaded 500 ms after progress goes quiet, after 2 s without progress once a file is open, or after 15 s at the latest. packages/coding-agent/src/lsp/client.ts:905, packages/coding-agent/src/lsp/client.ts:1625
 - [ ] CODE-040 (P2) Server `watchFiles` registrations are served by the client's own watcher (flush after 50 ms quiet, 250 ms at most; `node_modules` and `.git/objects` excluded; at most a quarter of the inotify limit), sending `workspace/didChangeWatchedFiles`; `watchFiles:false` leaves watching to the server. packages/coding-agent/src/lsp/watched-files.ts:35, packages/coding-agent/src/lsp/client.ts:546
 - [x] CODE-041 (P2) Writes by omp's own tools are announced with `didChangeWatchedFiles` to clients of that cwd (2 s limit); created/deleted files also refresh open documents. packages/coding-agent/src/lsp/client.ts:2580
 - [ ] CODE-042 (P2) Extra workspace folders are added for files in sibling git worktrees of the same repository; a server that cannot load that checkout gets the note "note: <server> indexes <cwd> only and cannot load the checkout <dir>; these results may describe <cwd>'s copy of the code". packages/coding-agent/src/lsp/client.ts:972, packages/coding-agent/src/lsp/tool.ts:2090
 - [ ] CODE-043 (P2) typescript-language-server "tsserver exited" log messages surface as an error ending "Run lsp reload to restart TypeScript analysis.". packages/coding-agent/src/lsp/client.ts:772
-- [ ] CODE-044 (P2) clangd is started with `clangdFileStatus: true` and its file status is tracked. packages/coding-agent/src/lsp/client.ts:763
+- [x] CODE-044 (P2) clangd is started with `clangdFileStatus: true` and its file status is tracked. packages/coding-agent/src/lsp/client.ts:763
 - [ ] CODE-045 (P2) With `lsp.shared` (default true) servers run behind a per-project daemon broker: each connection gets its own server, a released one stays warm while another omp instance runs; it falls back to a private process. packages/coding-agent/src/lsp/client.ts:282, packages/coding-agent/src/lsp/mux/protocol.ts:1
 - [ ] CODE-046 (P2) `lsp.lazy` (default true) starts servers on first use; when false they are warmed at session start (5 s each, per-server `warmupTimeoutMs`) and the UI shows each as connecting, ready or error. packages/coding-agent/src/lsp/servers.ts:78, packages/coding-agent/src/sdk.ts:7310
 - [ ] CODE-047 (P3) When `lspmux` is installed and `lspmux status` answers within 1 s, rust-analyzer is started through it (`client` with `LSPMUX_SERVER`); `PI_DISABLE_LSPMUX` turns this off. packages/coding-agent/src/lsp/lspmux.ts:1
@@ -104,7 +104,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-051 (P1) Locations print as `path:line:col` (relative to cwd, 1-indexed); definition/type_definition/implementation show one context line each side as "    N: text". packages/coding-agent/src/lsp/utils.ts:236, packages/coding-agent/src/lsp/diagnostics.ts:200
 - [x] CODE-052 (P1) Each single-file action goes to the first server (rank order) that advertises it; if none does, the first that started is still asked; when nothing can, "No configured language server for <ext> supports <action>:" plus "<name>: does not implement <method>" or "failed to start (…)". packages/coding-agent/src/lsp/tool.ts:268
 - [x] CODE-053 (P1) Other server errors come back as "LSP error: <message>". packages/coding-agent/src/lsp/tool.ts:2110
-- [ ] CODE-054 (P2) While progress is active, cross-file results end "note: <server> is still indexing; results may be incomplete". packages/coding-agent/src/lsp/tool.ts:2076
+- [x] CODE-054 (P2) While progress is active, cross-file results end "note: <server> is still indexing; results may be incomplete". packages/coding-agent/src/lsp/tool.ts:2076
 
 ### lsp: definition, references, hover, symbols
 
@@ -114,10 +114,10 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-058 (P1) `hover` returns the joined hover text (strings, `{value}`, arrays joined by a blank line) or "No hover information". packages/coding-agent/src/lsp/tool.ts:1791, packages/coding-agent/src/lsp/utils.ts:573
 - [x] CODE-059 (P1) `symbols` with a file lists "Symbols in <path>:" (hierarchy indented, kind icon, detail, "@ line N"); `query` filters names case-insensitively, shows "(in A.B)" containers; "No symbols found" / `No symbols matching "q" in <path>`. packages/coding-agent/src/lsp/tool.ts:1962, packages/coding-agent/src/lsp/utils.ts:341
 - [x] CODE-060 (P1) `symbols` with `file:"*"` or no file needs `query` ("Error: query parameter required for workspace symbol search"), asks all servers, filters on name/container/path, dedupes, shows 200 then "[…N symbols elided…]", lists "Server failures:". packages/coding-agent/src/lsp/tool.ts:1366
-- [ ] CODE-061 (P2) A project-aware `references` answer that is empty or only the queried declaration is retried twice, 250 ms apart, after project load. packages/coding-agent/src/lsp/tool.ts:1731
-- [ ] CODE-062 (P2) Results lines that do not contain the symbol add "⚠ N location(s) do not mention <name> (a, b, c)", with "; clangd has no compile_commands.json and is parsing with fallback flags" when true. packages/coding-agent/src/lsp/tool.ts:298
-- [ ] CODE-063 (P2) A text search (same extension, 3 s, 2000 matches) adds "⚠ N textual occurrence(s) of <name> in M file(s) are not in the result (comments and strings included; the server's index may be incomplete): <5 examples>". packages/coding-agent/src/lsp/completeness.ts:1
-- [ ] CODE-064 (P2) rust-analyzer empty lookups on a file in no crate add "note: rust-analyzer loaded no crate that contains this file, so it cannot resolve its symbols; check `cargo metadata` in its checkout and whether a `mod` declares the file". packages/coding-agent/src/lsp/tool.ts:2078
+- [x] CODE-061 (P2) A project-aware `references` answer that is empty or only the queried declaration is retried twice, 250 ms apart, after project load. packages/coding-agent/src/lsp/tool.ts:1731
+- [x] CODE-062 (P2) Results lines that do not contain the symbol add "⚠ N location(s) do not mention <name> (a, b, c)", with "; clangd has no compile_commands.json and is parsing with fallback flags" when true. packages/coding-agent/src/lsp/tool.ts:298
+- [x] CODE-063 (P2) A text search (same extension, 3 s, 2000 matches) adds "⚠ N textual occurrence(s) of <name> in M file(s) are not in the result (comments and strings included; the server's index may be incomplete): <5 examples>". packages/coding-agent/src/lsp/completeness.ts:1
+- [x] CODE-064 (P2) rust-analyzer empty lookups on a file in no crate add "note: rust-analyzer loaded no crate that contains this file, so it cannot resolve its symbols; check `cargo metadata` in its checkout and whether a `mod` declares the file". packages/coding-agent/src/lsp/tool.ts:2078
 - [ ] CODE-065 (P2) Project-aware queries wait for project load first (rust-analyzer: workspace ready, 5 s, settle 2 s). packages/coding-agent/src/lsp/client.ts:1578, packages/coding-agent/src/lsp/tool.ts:1640
 
 ### lsp: rename, rename_file, code_actions
@@ -145,10 +145,10 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-083 (P1) Waiting: pull (`textDocument/diagnostic`) when supported, else publish matching the document version or quiet for 250 ms; single-file servers get 3 s, project-aware ones the wait budget after project load; an empty unversioned publish from a server younger than 12 s is not trusted. packages/coding-agent/src/lsp/diagnostics.ts:42, packages/coding-agent/src/lsp/diagnostics.ts:328
 - [ ] CODE-084 (P2) Pull errors -32801, or -32802 without `retriggerRequest:false`, are retried; a `null` report ends the wait one settle window later; a failed pull with no publish is an error, not "OK". packages/coding-agent/src/lsp/diagnostics.ts:277
 - [ ] CODE-085 (P2) Files are re-synced before diagnosing: pull servers from disk, build-status servers by `rebuild`, version-publishing ones by reopen. packages/coding-agent/src/lsp/tool.ts:620
-- [ ] CODE-086 (P2) Past the deadline in a multi-file run: "Deadline reached; unverified: <files>". packages/coding-agent/src/lsp/tool.ts:580
+- [x] CODE-086 (P2) Past the deadline in a multi-file run: "Deadline reached; unverified: <files>". packages/coding-agent/src/lsp/tool.ts:580
 - [ ] CODE-087 (P2) `file:"*"` runs project checkers in cwd, two at a time: `cargo check --message-format=short`, `tsc --noEmit`, `go build ./...` (go.work modules), `pyright`; header "Workspace diagnostics (Rust (cargo check) + …):", sections "=== d ===", 50 lines then "[…Nln elided…]". packages/coding-agent/src/lsp/workspace-diagnostics.ts:1
 - [x] CODE-088 (P2) Workspace texts: "No issues found"; "Failed to run <cmd>: the checker exited with code N without reporting anything, so the workspace was not verified"; "Cannot detect project type. Supported: …"; "TypeScript check skipped: no `tsc` …". packages/coding-agent/src/lsp/workspace-diagnostics.ts:20
-- [ ] CODE-089 (P2) `lsp.workspaceDiagnostics=false` (operator layers only) answers 'Workspace diagnostics are disabled (lsp.workspaceDiagnostics). Pass a file path or glob instead of "*".'. packages/coding-agent/src/lsp/tool.ts:540
+- [x] CODE-089 (P2) `lsp.workspaceDiagnostics=false` (operator layers only) answers 'Workspace diagnostics are disabled (lsp.workspaceDiagnostics). Pass a file path or glob instead of "*".'. packages/coding-agent/src/lsp/tool.ts:540
 
 ### lsp: status, reload, capabilities, request
 
@@ -167,10 +167,10 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-099 (P2) `lsp.diagnosticsDeduplicate` (true) reports per file only diagnostics not shown before (identity ignores line:column); an emptied set resets it. packages/coding-agent/src/lsp/diagnostics-ledger.ts:1
 - [x] CODE-100 (P2) Writethrough shows at most 50 messages; each server pipeline is cut at wait + 10 s so a wedged server never blocks an edit. packages/coding-agent/src/lsp/diagnostics.ts:41, packages/coding-agent/src/lsp/diagnostics.ts:73
 - [x] CODE-101 (P2) Multi-file edits are batched: files are written at once and format/diagnostics run when the last one flushes, merged into one result. packages/coding-agent/src/lsp/writethrough.ts:180
-- [ ] CODE-102 (P2) TypeScript codes 1375, 1378, 2307, 2580, 2591, 2792, 2867 are dropped for files with no project root marker above them. packages/coding-agent/src/lsp/diagnostics.ts:130
+- [x] CODE-102 (P2) TypeScript codes 1375, 1378, 2307, 2580, 2591, 2792, 2867 are dropped for files with no project root marker above them. packages/coding-agent/src/lsp/diagnostics.ts:130
 - [x] CODE-103 (P2) Creating a file makes typescript-language-server run `reloadProjects` through `typescript.tsserverRequest`. packages/coding-agent/src/lsp/writethrough.ts:40
-- [ ] CODE-104 (P2) `biome` is run as a CLI (`lint --reporter=json`, `format --write`) instead of LSP, severity error/warning/info/hint mapped. packages/coding-agent/src/lsp/clients/biome-client.ts:1
-- [ ] CODE-105 (P2) `swiftlint` runs `lint --quiet --reporter json` for diagnostics and does not format. packages/coding-agent/src/lsp/clients/swiftlint-client.ts:1
+- [x] CODE-104 (P2) `biome` is run as a CLI (`lint --reporter=json`, `format --write`) instead of LSP, severity error/warning/info/hint mapped. packages/coding-agent/src/lsp/clients/biome-client.ts:1
+- [x] CODE-105 (P2) `swiftlint` runs `lint --quiet --reporter json` for diagnostics and does not format. packages/coding-agent/src/lsp/clients/swiftlint-client.ts:1
 
 ### debug: tool shape and errors
 
@@ -193,8 +193,8 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-119 (P1) Launch arguments are launchDefaults + overrides + program, cwd, args; defaults stop on entry. `dlv` uses `mode: debug` for directories and `.go`, else `exec`. packages/coding-agent/src/dap/session.ts:307, packages/coding-agent/src/dap/config.ts:448
 - [x] CODE-120 (P1) debugpy runs `python -m debugpy.adapter`; a "No module named debugpy" failure reads "adapter 'debugpy' is not available: install with 'pip install debugpy'". packages/coding-agent/src/dap/session.ts:172
 - [x] CODE-121 (P2) `dap.json`/`.dap.*` files from the config dirs merge per adapter (`{adapters:{}}` or flat; launch/attach defaults merged key by key); invalid entries are ignored with a warning. packages/coding-agent/src/dap/config.ts:65
-- [ ] CODE-122 (P2) Relative adapter commands (`./`, `../`) resolve against cwd; bare ones may come from project-local bin folders of the program's root. packages/coding-agent/src/dap/config.ts:110
-- [ ] CODE-123 (P2) js-debug is found through `JS_DEBUG_DAP_SERVER`, mason's package or `~/.local/opt/js-debug`, run as `node dapDebugServer.js <port> 127.0.0.1` (TCP). packages/coding-agent/src/dap/config.ts:126
+- [x] CODE-122 (P2) Relative adapter commands (`./`, `../`) resolve against cwd; bare ones may come from project-local bin folders of the program's root. packages/coding-agent/src/dap/config.ts:110
+- [x] CODE-123 (P2) js-debug is found through `JS_DEBUG_DAP_SERVER`, mason's package or `~/.local/opt/js-debug`, run as `node dapDebugServer.js <port> 127.0.0.1` (TCP). packages/coding-agent/src/dap/config.ts:126
 - [ ] CODE-124 (P2) Attach without `adapter`: by the pid's executable (node/deno/electron, python, dotnet, ruby, php), by port (V8 inspector probe `/json/version` 1 s → js-debug, else debugpy), else gdb, lldb-dap, first available. packages/coding-agent/src/dap/config.ts:405
 - [x] CODE-125 (P2) `attach` sends attachDefaults + cwd, pid/processId, port, host; `skipAttachRequest` only completes configuration. packages/coding-agent/src/dap/session.ts:335
 
@@ -212,7 +212,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-135 (P2) `startDebugging` opens a child session on the same TCP server with root breakpoints; non-TCP adapters fail "DAP adapter <n> cannot accept child session connections". packages/coding-agent/src/dap/session.ts:1145
 - [x] CODE-136 (P2) Breakpoint changes are serialised per session and mirrored to child sessions. packages/coding-agent/src/dap/session.ts:460
 - [ ] CODE-137 (P2) Sessions idle 10 minutes or with a dead adapter are removed (checked every 30 s; liveness every 5 s); all are ended at exit. packages/coding-agent/src/dap/session.ts:111
-- [ ] CODE-138 (P2) Request and write timeouts default to 30 s; a closed transport fails waiting requests with the adapter's stderr. packages/coding-agent/src/dap/client.ts:39
+- [x] CODE-138 (P2) Request and write timeouts default to 30 s; a closed transport fails waiting requests with the adapter's stderr. packages/coding-agent/src/dap/client.ts:39
 
 ### debug: actions and output
 
@@ -248,7 +248,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-165 (P1) A long cell is auto-backgrounded as an async job (label: title or first line, 120 chars), returning the preview and job notice; the result delivers later; an incoming user message also detaches; abort cancels. packages/coding-agent/src/tools/eval.ts:560 Done: the switch to the background with its name and notice, tools from there, the result as a follow-up, a waiting message, the stop, a reset. `wait` and `proc://` know cells, with their rows, results and the stop. Open: a JavaScript cell waits for one in the background, where upstream runs both beside each other.
 - [x] CODE-166 (P2) A clamped timeout is announced in the output. packages/coding-agent/src/tools/eval.ts:480
 - [ ] CODE-167 (P2) Live output updates at most every 50 ms; `phase()`, `read`, `write`, `env`, `output` and tool calls show as status events. packages/coding-agent/src/tools/eval.ts:100, packages/coding-agent/src/tools/eval.ts:640
-- [ ] CODE-168 (P2) `display`-style rich values emit table (pandas, polars), JSON and Markdown views for the UI (32 KiB per view, 256 KiB per cell) next to the plain text. packages/coding-agent/src/tools/eval.ts:890, packages/coding-agent/src/eval/py/runner.py:1424
+- [x] CODE-168 (P2) `display`-style rich values emit table (pandas, polars), JSON and Markdown views for the UI (32 KiB per view, 256 KiB per cell) next to the plain text. packages/coding-agent/src/tools/eval.ts:890, packages/coding-agent/src/eval/py/runner.py:1424
 - [ ] CODE-169 (P2) Files changed by a cell (writes, `sh`, tools) are collected into the result's file changes and listed on the card (`details.changes`). packages/coding-agent/src/tools/eval.ts:800, packages/coding-agent/src/eval/touch-log.ts:1
 - [x] CODE-170 (P2) Without a session file, user-approval preview shows "Language: python|javascript" and "Code:" cut for the prompt. packages/coding-agent/src/tools/eval.ts:220
 
@@ -273,7 +273,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-184 (P2) `python.kernelMode` `session` (default) keeps the kernel; `per-call` starts a fresh one each call. packages/coding-agent/src/eval/settings.ts:99
 - [x] CODE-185 (P2) After 5 unused turns a kernel over 2 GiB has `functools` caches cleared and `gc.collect()`; over 4 GiB the model is told to reset; both as hidden `python-memory-notice` messages. packages/coding-agent/src/eval/py/memory-guard.ts:1
 - [x] CODE-186 (P2) Shell escapes are limited to 1 MiB / 3000 lines with a truncation notice and kill their process tree on interrupt. packages/coding-agent/src/eval/py/runner.py:562
-- [ ] CODE-187 (P2) Matplotlib figures are flushed as PNG after the cell; image dicts `{type:"image"}` and PIL-like values emit images. packages/coding-agent/src/eval/py/runner.py:1311, packages/coding-agent/src/eval/py/runner.py:1831
+- [x] CODE-187 (P2) Matplotlib figures are flushed as PNG after the cell; image dicts `{type:"image"}` and PIL-like values emit images. packages/coding-agent/src/eval/py/runner.py:1311, packages/coding-agent/src/eval/py/runner.py:1831
 - [ ] CODE-188 (P2) The runner exits when its parent dies (watchdog) and the host shuts kernels down with 1 s grace at dispose. packages/coding-agent/src/eval/py/runner.py:2515, packages/coding-agent/src/eval/py/kernel.ts:61
 - [ ] CODE-189 (P2) `omp setup python --check` verifies the interpreter; on first launch with eval exposed a missing Python warns "Python eval unavailable (<reason>); eval will run JavaScript only. …" or "Eval tool unavailable: …". packages/coding-agent/src/eval/startup-warning.ts:1 Done: the warning at the first launch. Open: `omp setup python --check` (`omp setup` is not ported).
 - [ ] CODE-190 (P3) Windows interrupts use a named event (`PI_PYTHON_INTERRUPT_EVENT`); busy-kernel tool calls fail with the fixed Windows message. packages/coding-agent/src/eval/py/windows-interrupt.ts:1, packages/coding-agent/src/eval/py/kernel.ts:73
@@ -409,14 +409,14 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [ ] CODE-287 (P2) Settings `sharpshooter.model` (empty = smol), `minPromptLength` 16, `intervalMinutes` 5, `injectionTokenLimit` 15000. packages/coding-agent/src/sharpshooter/settings.ts:8
 - [ ] CODE-288 (P2) Each user message of minPromptLength graphemes (floor 2) not starting with "/" starts one extraction (none while one runs) with previous human text (400 chars) and assistant context (800), code fences replaced "[code omitted]". packages/coding-agent/src/sharpshooter/extract.ts:199
 - [ ] CODE-289 (P2) Extraction requires tool `record_deltas` (2048 tokens, low reasoning); a delta needs kind (architecture_decision, product_decision, style_decision, constraint, rejected_approach, correction), source, three friction booleans and evidence that is a verbatim substring of the prompt. packages/coding-agent/src/sharpshooter/extract.ts:49
-- [ ] CODE-290 (P2) Non-empty memory files are injected into the system prompt under "Project decision memory (sharpshooter). These are friction-earned decisions; follow them unless the user overrides.", cut at the token limit. packages/coding-agent/src/sharpshooter/backend.ts:126
+- [x] CODE-290 (P2) Non-empty memory files are injected into the system prompt under "Project decision memory (sharpshooter). These are friction-earned decisions; follow them unless the user overrides.", cut at the token limit. packages/coding-agent/src/sharpshooter/backend.ts:126
 - [ ] CODE-291 (P2) Offline mode only uses the active session's provider, otherwise skips. packages/coding-agent/src/sharpshooter/extract.ts:173
 
 ### sharpshooter: consolidation
 
 - [ ] CODE-292 (P2) Scheduler ticks every 60 s (once per bank, ref-counted) and consolidates when the interval passed, under a file lock. packages/coding-agent/src/sharpshooter/scheduler.ts:12, packages/coding-agent/src/sharpshooter/consolidate.ts:102
-- [ ] CODE-293 (P2) Consolidation sends current files, AGENTS.md/CLAUDE.md (6000 tokens) and queued deltas; exactly one `replace_memory_files` call (≤32,768 output tokens, at least 1024). packages/coding-agent/src/sharpshooter/consolidate.ts:180
-- [ ] CODE-294 (P2) Replacements: only the three files, no duplicates, ≤120 lines each, secrets redacted, never wipe to all-empty; written by temp+rename, consumed deltas deleted. packages/coding-agent/src/sharpshooter/consolidate.ts:322
+- [x] CODE-293 (P2) Consolidation sends current files, AGENTS.md/CLAUDE.md (6000 tokens) and queued deltas; exactly one `replace_memory_files` call (≤32,768 output tokens, at least 1024). packages/coding-agent/src/sharpshooter/consolidate.ts:180
+- [x] CODE-294 (P2) Replacements: only the three files, no duplicates, ≤120 lines each, secrets redacted, never wipe to all-empty; written by temp+rename, consumed deltas deleted. packages/coding-agent/src/sharpshooter/consolidate.ts:322
 - [ ] CODE-295 (P2) Errors go to state.json lastError with failure count; retry backs off from max(1 min, interval) doubling up to 6 h; "length" stop reports truncation at the token limit. packages/coding-agent/src/sharpshooter/consolidate.ts:144
 - [ ] CODE-296 (P2) Memory commands: status (line counts, queue depth, last consolidated), stats, diagnose (model, interval, lock, due in), queue preview ("Queue is empty."), search (substring over lines), enqueue (force consolidate), clear (delete bank). packages/coding-agent/src/sharpshooter/backend.ts:159
 
