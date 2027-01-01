@@ -147,7 +147,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Slash commands: sharing, collab, copy, plugins, skills
 
 - [x] APP-089 (P1) `/copy` opens the copy picker; `/copy code`, `cmd`/`command`, `link`/`url` copy the last one of its kind (`Copied code block to clipboard`, `Copied bash command to clipboard`, `Copied link to clipboard`) or say `No code block to copy.`, `No command to copy.`, `No link to copy.` packages/coding-agent/src/slash-commands/builtin-collaboration.ts:133, packages/coding-agent/src/slash-commands/builtin-collaboration.ts:512
-- [ ] APP-090 (P1) `/export [--themes] [path]` writes the session as HTML. packages/coding-agent/src/slash-commands/builtin-collaboration.ts:211
+- [x] APP-090 (P1) `/export [--themes] [path]` writes the session as HTML. packages/coding-agent/src/slash-commands/builtin-collaboration.ts:211
 - [x] APP-091 (P2) `/copy local` creates the session's local folder if needed and copies its path; other text shows `Usage: /copy [code|cmd|link|local]`. packages/coding-agent/src/slash-commands/builtin-collaboration.ts:524
 - [x] APP-092 (P2) `/open [link]` opens the last link of the conversation in the browser: `Opening <url>` or `No link to open.` packages/coding-agent/src/slash-commands/builtin-collaboration.ts:541
 - [ ] APP-093 (P2) `/dump` copies the transcript and writes the LLM request JSON to tmp, `/dump all` writes a zip with subagents, `/dump anon` an anonymized zip; empty session: `No messages to dump yet.` packages/coding-agent/src/slash-commands/builtin-collaboration.ts:255
@@ -386,7 +386,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Plan mode and plan review
 
 - [ ] APP-289 (P1) Entering plan mode switches to the plan model and says `Plan mode enabled. Plan file: <path>`; leaving restores model and tools and says `Plan mode disabled.` packages/coding-agent/src/modes/interactive-mode.ts:4958, packages/coding-agent/src/modes/interactive-mode.ts:5038
-- [ ] APP-290 (P1) Entering is refused with `Exit goal mode first.`, `Exit vibe mode first.`, `Exit precise mode first.` or `Plan mode is unavailable in a --no-tools session.` packages/coding-agent/src/modes/interactive-mode.ts:4963
+- [x] APP-290 (P1) Entering is refused with `Exit goal mode first.`, `Exit vibe mode first.`, `Exit precise mode first.` or `Plan mode is unavailable in a --no-tools session.` packages/coding-agent/src/modes/interactive-mode.ts:4963
 - [x] APP-291 (P1) Leaving an active plan by the toggle asks `Exit plan mode?` / `This exits plan mode without approving a plan.` packages/coding-agent/src/modes/interactive-mode.ts:5788
 - [x] APP-292 (P1) A submitted plan opens the review `Plan mode - next step` with Approve and execute, Approve and compact context, Approve and keep context, Refine plan and Save. packages/coding-agent/src/modes/interactive-mode.ts:6426, packages/coding-agent/src/modes/interactive-mode.ts:6573
 - [x] APP-293 (P1) Approve and execute starts a fresh context with only the plan; compact first summarizes; keep continues the conversation and is disabled above 95 % context (`Context is over 95% full`). packages/coding-agent/src/modes/interactive-mode.ts:693, packages/coding-agent/src/modes/interactive-mode.ts:5361, packages/coding-agent/src/modes/interactive-mode.ts:6433
@@ -524,7 +524,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 - [ ] APP-399 (P1) Bash shows the command (6 lines before `more`), the last 10 output rows live, then exit code, time, and a warning when output was truncated. packages/coding-agent/src/ui/tools/run.tsx:24, packages/coding-agent/src/ui/tools/bash.tsx:176
 - [ ] APP-400 (P1) Run states read Running, In background, Done, Failed, Cancelled, Timed out; a non-zero exit reads `exit <n>`. packages/coding-agent/src/ui/tools/run.tsx:30, packages/coding-agent/src/ui/tools/run.tsx:53
-- [ ] APP-401 (P1) Eval shows each cell with language, source, outputs in print order and the last 8 helper events. packages/coding-agent/src/ui/tools/eval.tsx:102, packages/coding-agent/src/ui/tools/eval.tsx:247
+- [x] APP-401 (P1) Eval shows each cell with language, source, outputs in print order and the last 8 helper events. packages/coding-agent/src/ui/tools/eval.tsx:102, packages/coding-agent/src/ui/tools/eval.tsx:247
 - [ ] APP-402 (P1) Task shows one row per agent with state, model, tools, requests, context fill and cost; 4 rows while folded, finished ones first. packages/coding-agent/src/ui/tools/task/model.ts:26, packages/coding-agent/src/ui/tools/task/rows.ts:205
 - [x] APP-403 (P1) Todo shows the phases as a checklist; a folded card shows only the phases the update touched. packages/coding-agent/src/ui/tools/todo.tsx:94
 - [x] APP-404 (P1) Ask shows the questions while they stream, then the answers; a timeout is marked `auto-selected after timeout — not a user choice`, an empty one `(no answer)`. packages/coding-agent/src/ui/tools/ask.tsx:70
