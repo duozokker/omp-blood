@@ -105,14 +105,14 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-056 (P1) Queued messages can be popped back last-in-first-out per queue (edit/dequeue key) and cleared per queue or all; clearing all also drops pending tool-choice directives. packages/agent/src/agent.ts:1972
 - [ ] AGENT-057 (P1) A queued batch dequeued but not yet in the transcript is restored to the front of its queue when the run aborts, and stays listed as pending until the request opens. packages/agent/src/agent.ts:1400
 - [x] AGENT-058 (P1) Tool arguments are validated against the tool schema (coercions from the validator); validation errors become the tool's error result. packages/agent/src/tool-arguments.ts:24
-- [ ] AGENT-059 (P2) In `one-at-a-time` mode adjacent records that belong together (grouping predicate) are delivered as one unit. packages/agent/src/agent.ts:1906
+- [x] AGENT-059 (P2) In `one-at-a-time` mode adjacent records that belong together (grouping predicate) are delivered as one unit. packages/agent/src/agent.ts:1906
 - [ ] AGENT-060 (P2) Esc can withdraw undelivered queued input (live-steered first, then per-batch, oldest first) so the aborted run neither records nor requeues it. packages/agent/src/agent.ts:1469
 - [ ] AGENT-061 (P2) Promoting queued follow-ups to steering / prioritising steering keeps relative order within both groups. packages/agent/src/agent.ts:1785
 - [ ] AGENT-062 (P2) `abort(reason, {detachTools:true})` first raises the cooperative signal so backgroundable tools detach into jobs, then aborts the run. packages/agent/src/agent.ts:2031
 - [ ] AGENT-063 (P2) Continuing with queued messages: when the transcript ends on an assistant reply, the next queued steering/follow-up starts the run; with nothing queued: `No messages to continue from`. packages/agent/src/agent.ts:2160
 - [ ] AGENT-064 (P2) A tool result that arrives after a request already went out without it is delivered as a separate user-role late-result notice, never by rewriting the earlier call slot. packages/agent/src/agent.ts:1993
 - [ ] AGENT-065 (P2) Wire tool definitions are pinned per session/model so tool changes mid-session do not rewrite the cached prompt prefix; withdrawn tools remain declared as inactive. packages/agent/src/sent-tool-definitions.ts:8
-- [ ] AGENT-066 (P2) A side request (for `/btw`, handoff, recaps) is built from the same system prompt, tools and stream options as the main conversation so it hits the prompt cache. packages/agent/src/agent.ts:1236
+- [x] AGENT-066 (P2) A side request (for `/btw`, handoff, recaps) is built from the same system prompt, tools and stream options as the main conversation so it hits the prompt cache. packages/agent/src/agent.ts:1236
 - [x] AGENT-067 (P2) A tool marked `lenientArgValidation` keeps unknown root keys and, on schema mismatch, receives raw arguments with `__parseError`/`__rawJson` removed; unparseable provider JSON is never lenient. packages/agent/src/tool-arguments.ts:24
 - [x] AGENT-068 (P2) API-level refusals (`stopDetails.type` `refusal`/`sensitive` with `stopReason:error`) are not replayed to the provider; a provider-error tool placeholder is replayed as `Tool call was not executed because the provider stream ended with an error before the tool could run.` without the provider's error text. packages/agent/src/replay-policy.ts:13
 - [ ] AGENT-069 (P3) Process pause: `pause()` returns false if already paused; host holds are independent of the user pause; resume wakes every parked loop. packages/agent/src/pause.ts:20
@@ -279,7 +279,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-203 (P1) Esc takes queued user messages back to the editor (restoring text, rich text, images); queued non-user work (advisor cards, custom messages) is recorded in the transcript without starting a turn. packages/coding-agent/src/session/agent-session.ts:14618
 - [x] AGENT-204 (P1) Submitting with an empty editor while streaming and input queued interrupts and sends the queue now. packages/coding-agent/src/session/agent-session.ts:14689
 - [ ] AGENT-205 (P2) Extension commands cannot be queued with steer/follow-up (error). packages/coding-agent/src/session/agent-session.ts:14099
-- [ ] AGENT-206 (P2) Messages queued while idle are drained automatically into a new turn. packages/coding-agent/src/session/agent-session.ts:13900
+- [x] AGENT-206 (P2) Messages queued while idle are drained automatically into a new turn. packages/coding-agent/src/session/agent-session.ts:13900
 - [ ] AGENT-207 (P2) Aside-mode messages (`steeringTarget: aside`) fold in non-interrupting and do not re-enable advisor auto-resume. packages/coding-agent/src/session/agent-session.ts:13660
 - [x] AGENT-208 (P2) ACP `_session/steering` admits a message only into a live client-owned run and otherwise returns it to the caller. packages/coding-agent/src/session/agent-session.ts:13437
 - [ ] AGENT-209 (P2) Prompts may carry follow-ups that queue right behind them once the run is live. packages/coding-agent/src/session/prompt-follow-ups.ts:23
@@ -412,7 +412,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 ### Session tools
 
 - [ ] AGENT-302 (P1) The active tool set can change mid-session (settings, mode, MCP, extensions): the model is told via roster/mount notices with the next user prompt and the system prompt/tool schemas are rebuilt (`context.applyToolChangesImmediately` false defers head changes to protect the cache). packages/coding-agent/src/session/session-tools.ts:2540
-- [ ] AGENT-303 (P1) Tool calls are gated by approval mode/per-tool policy: ACP asks permission (`Tool call rejected by user (preference)`, `Permission request cancelled`), otherwise `Tool "X" requires approval, but <reason>.` packages/coding-agent/src/session/session-tools.ts:1649
+- [x] AGENT-303 (P1) Tool calls are gated by approval mode/per-tool policy: ACP asks permission (`Tool call rejected by user (preference)`, `Permission request cancelled`), otherwise `Tool "X" requires approval, but <reason>.` packages/coding-agent/src/session/session-tools.ts:1649
 - [ ] AGENT-304 (P1) A forced tool choice (plan decision, todo, external thinking, user force) is queued and served once; an aborted turn requeues or rejects it. packages/coding-agent/src/session/tool-choice-queue.ts:87
 - [ ] AGENT-305 (P2) MCP tools and server instructions refresh live; changed instructions are announced by a notice. packages/coding-agent/src/session/session-tools.ts:2663
 - [ ] AGENT-306 (P2) New skills found on an unknown-name lookup or `/reload` are adopted and announced; skills can be hidden per session. packages/coding-agent/src/session/session-tools.ts:2843
