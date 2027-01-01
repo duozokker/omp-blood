@@ -7,7 +7,7 @@ A rewrite of the coding agent [oh-my-pi](https://github.com/can1357/oh-my-pi) (`
 > affiliated with this project. For the real thing, with support and docs, go to
 > [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi).
 
-**Status: work in progress.** 3,759 of 6,389 upstream behaviours are proven by a test or a recorded run against the
+**Status: work in progress.** 3,761 of 6,389 upstream behaviours are proven by a test or a recorded run against the
 original. What is missing says "not ported yet" instead of pretending. The lists are in [docs/port](docs/port).
 
 ## What works
@@ -50,6 +50,10 @@ HOME=/tmp/omp-try ./omp
   as omp. Whether Anthropic accepts that is untested; it may refuse such requests or bill them differently. API keys are not affected.
 - **JavaScript extensions** run in the `bun` or `node` on your machine, as a separate process. Without one of them, extensions are not loaded.
 - **Saved secrets** are kept in a file only you can read. The system keychain is not used yet.
+- **Google sign-ins:** the original carries Google's OAuth clients for Google AI Ultra and Antigravity; this port does not. Set
+  `OMP_GOOGLE_AI_ULTRA_CLIENT_ID` and `OMP_GOOGLE_AI_ULTRA_CLIENT_SECRET`, or `OMP_ANTIGRAVITY_CLIENT_ID` and
+  `OMP_ANTIGRAVITY_CLIENT_SECRET`, in the environment or in `~/.omp/agent/.env`. Without them, signing in to Google AI Ultra and
+  renewing an Antigravity login do not work.
 - **The exported session page** loads its viewer from the original's address.
 
 ## How it was made
@@ -76,4 +80,5 @@ Pick an open row in [docs/port](docs/port), port the behaviour, add a test that 
 
 ## License
 
-[MIT](LICENSE), like the original. Copyright of the original work: Mario Zechner, Can Bölük, Stencil Labs, Inc.
+[MIT](LICENSE), like the original. Copyright of the original work: Mario Zechner, Can Bölük, Stencil Labs, Inc. Code and data of others, with their licenses, are listed in [THIRD-PARTY.md](THIRD-PARTY.md). It also says what is open about the shell, parts of
+which go back to GNU bash by way of the original.

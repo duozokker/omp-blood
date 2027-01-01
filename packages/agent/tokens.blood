@@ -1,23 +1,105 @@
 /// How full the context is.
 namespace omp.agent
 
-/// The size of one row, estimated.
-pub fn message_tokens(m: omp.core.Message) -> u64 {
-    let sum: u64 = 0
-    for b in m.content {
-        sum += match b {
-            .Text { text, .. } | .Thinking { text, .. } => omp.core.token_estimate(text),
-            .Image { .. } => IMAGE_TOKENS,
-            .Call(call) => omp.core.token_estimate(call.name) + omp.core.token_estimate(call.arguments.encode()),
-            .Other(value) => omp.core.token_estimate(value.encode()),
+/// The tokens of a text under the tokenizer of this model.
+pub fn text_tokens(model: omp.core.Model, text: str) -> u64 needs { omp.util.tokens.TokenCount } {
+    omp.util.tokens.TokenCount.count(omp.core.text_or(model.raw, "tokenizer", ""), text)
+}
+
+/// The size of one row in a request to this model. Each text is counted alone, as upstream counts it.
+pub fn message_tokens(m: omp.core.Message, model: omp.core.Model) -> u64 needs { omp.util.tokens.TokenCount } {
+    if (m.extra("excludeFromContext") ?? .Null).as_bool() == .Some(true) { return 0 }
+    match m.role {
+        .Assistant => answer_size(m, model)
+        .BranchSummary => field_tokens(m, "summary", model)
+        .CompactionSummary => {
+            let sum = field_tokens(m, "summary", model)
+            for key in ["retainedPrompts", "blocks"] {
+                let .Some(.List { items }) = m.extra(key) else { continue }
+                for i in 0..items.len() { sum += text_tokens(model, omp.core.text_or(items[i], "text", "")) }
+            }
+            sum
+        }
+        .BashExecution | .PythonExecution => field_tokens(m, "command", model) + field_tokens(m, "code", model) + field_tokens(m, "output", model)
+        .FileMention => {
+            let sum: u64 = 0
+            let .List { items } = m.extra("files") ?? .Null else { return 0 }
+            for i in 0..items.len() {
+                let f = items[i]
+                sum += text_tokens(model, omp.core.text_or(f, "path", "")) + text_tokens(model, omp.core.text_or(f, "content", ""))
+                if omp.core.at(f, "image") is .Some(_) { sum += IMAGE_TOKENS }
+            }
+            sum
+        }
+        _ => {
+            let sum: u64 = 0
+            for b in m.content {
+                sum += match b { .Text { text, .. } => text_tokens(model, text), .Image { .. } => IMAGE_TOKENS, _ => 0 }
+            }
+            sum
         }
     }
-    for key in ["command", "code", "output", "summary"] { if m.extra(key) is .Some(.Str(s)) { sum += omp.core.token_estimate(s) } }
-    if m.extra("files") is .Some(files) { sum += omp.core.token_estimate(files.encode()) }
+}
+
+priv fn field_tokens(m: omp.core.Message, key: str, model: omp.core.Model) -> u64 needs { omp.util.tokens.TokenCount } {
+    if m.extra(key) is .Some(.Str(s)) { text_tokens(model, s) } else { 0 }
+}
+
+/// What the model reads of an earlier answer. Claude bills the thinking behind a signature as large as it was when it was written,
+/// other models are charged for the signature itself.
+priv fn answer_size(m: omp.core.Message, model: omp.core.Model) -> u64 needs { omp.util.tokens.TokenCount } {
+    let bills_output = omp.core.text_or(model.raw, "tokenizer", "").starts_with("claude")
+    let is_own = m.api == model.api && m.provider == model.provider && m.model == model.id
+    // Another model's signature is taken out before it is sent.
+    let is_stripped = !is_own && STRIPPING.any({ a => a == model.api }) && !(m.api == "anthropic-messages" && model.api == m.api)
+    let is_broken = m.stop == .Error || m.stop == .Aborted
+    let (sum, is_signed, is_redacted): (u64, bool, bool) = (0, false, false)
+    for i in 0..m.content.len() {
+        sum += match m.content[i] {
+            .Text { text, .. } => text_tokens(model, text)
+            .Thinking { text, signature, .. } => {
+                let sign = signature ?? ""
+                // The last block of a broken answer may hold half a signature.
+                if !sign.is_empty() && !(is_broken && i + 1 == m.content.len()) { is_signed = true }
+                text_tokens(model, text) + if bills_output || is_stripped { 0 } else { text_tokens(model, sign) }
+            }
+            .Call(call) => text_tokens(model, call.name) + text_tokens(model, call.arguments.encode())
+            .Image { .. } => 0
+            .Other(value) => match omp.core.text_or(value, "type", "") {
+                "redactedThinking" => {
+                    is_redacted = true
+                    if bills_output || is_stripped { 0 } else { text_tokens(model, omp.core.text_or(value, "data", "")) }
+                }
+                "anthropicServerTool" => text_tokens(model, (omp.core.at(value, "block") ?? .Null).encode())
+                _ => 0
+            }
+        }
+    }
+    let is_abandoned = !is_broken && m.stop != .ToolUse && !m.calls().is_empty()
+    if bills_output && is_own && (is_redacted || (is_signed && !is_abandoned)) { std.num.max(sum, m.usage.output) } else { sum }
+}
+
+/// The system prompt and the tools, which stand in every request.
+pub fn head_tokens(system: Vec<str>, tools: Vec<omp.core.ToolSpec>, model: omp.core.Model) -> u64 needs { omp.util.tokens.TokenCount } {
+    let sum: u64 = 0
+    for s in system { sum += text_tokens(model, s) }
+    for t in tools { sum += tool_tokens(t, model) }
     sum
 }
 
+/// One tool as the model reads it; nothing where the provider keeps tools out of the context.
+pub fn tool_tokens(t: omp.core.ToolSpec, model: omp.core.Model) -> u64 needs { omp.util.tokens.TokenCount } {
+    if omp.core.flag_at(model.raw, "toolSchemasInContext") == .Some(false) { return 0 }
+    text_tokens(model, t.name) + text_tokens(model, t.description) + text_tokens(model, t.parameters.encode())
+}
+
 const IMAGE_TOKENS: u64 = 1_200
+
+/// Wires that send what the program itself made of the conversation. Others hand it to a server that does so.
+priv const STRIPPING: [str; 13] = [
+    "openai-completions", "openai-responses", "openrouter", "openai-codex-responses", "azure-openai-responses", "anthropic-messages", "bedrock-converse-stream"
+    "google-generative-ai", "google-vertex", "google-interactions", "ollama-chat", "apple-foundation-models", "kiro-api"
+]
 
 /// The context an answer leaves behind, as its provider counts it: `contextTokens` when it names them, else everything without
 /// the tokens it spent on orchestration, which never come back in a prompt. 0 when it says nothing.
@@ -39,25 +121,28 @@ pub fn prompt_tokens(m: omp.core.Message) -> u64 {
 /// Whether the usage of an answer says how large its request was.
 priv fn counts(m: omp.core.Message) -> bool { m.stop != .Error && m.stop != .Aborted && answer_tokens(m) > 0 }
 
+/// What was taken out of the conversation before this answer since it was given.
+priv fn rewritten(m: omp.core.Message) -> u64 { omp.core.uint_at(m.extra("contextSnapshot") ?? .Null, "historyRewriteTokensRemoved") ?? 0 }
+
 /// The size of the next request. `fixed` is the system prompt and the tools. The last answer says what it read and wrote, unless
-/// the conversation was compacted since; everything after it is estimated. Never less than the estimate of the whole.
-pub fn context_tokens(rows: Vec<omp.core.Message>, fixed: u64) -> u64 {
-    let (all, since) = both_counts(rows, fixed, { m => answer_tokens(m) })
+/// the conversation was compacted since; everything after it is counted here. Never less than the count of the whole.
+pub fn context_tokens(rows: Vec<omp.core.Message>, fixed: u64, model: omp.core.Model) -> u64 needs { omp.util.tokens.TokenCount } {
+    let (all, since) = both_counts(rows, fixed, model, { m => answer_tokens(m) })
     std.num.max(all, since)
 }
 
-/// The same for people: what the last request held as its provider reported it, also where the estimate is higher, and what came after.
-pub fn context_shown(rows: Vec<omp.core.Message>, fixed: u64) -> u64 { both_counts(rows, fixed, { m => prompt_tokens(m) }).1 }
+/// The same for people: what the last request held as its provider reported it, also where the count here is higher, and what came after.
+pub fn context_shown(rows: Vec<omp.core.Message>, fixed: u64, model: omp.core.Model) -> u64 needs { omp.util.tokens.TokenCount } { both_counts(rows, fixed, model, { m => prompt_tokens(m) }).1 }
 
-priv fn both_counts(rows: Vec<omp.core.Message>, fixed: u64, said: |omp.core.Message| -> u64) -> (u64, u64) {
+priv fn both_counts(rows: Vec<omp.core.Message>, fixed: u64, model: omp.core.Model, said: |omp.core.Message| -> u64) -> (u64, u64) needs { omp.util.tokens.TokenCount } {
     let all = fixed
     let since = fixed
     let compacted: i64 = 0
     for m in rows { if m.role == .CompactionSummary { compacted = m.timestamp } }
     for m in rows {
-        let own = message_tokens(m)
+        let own = message_tokens(m, model)
         all += own
-        if m.role == .Assistant && counts(m) && m.timestamp >= compacted { since = said(m) } else { since += own }
+        if m.role == .Assistant && counts(m) && m.timestamp >= compacted { since = said(m).saturating_sub(rewritten(m)) } else { since += own }
     }
     (all, since)
 }
