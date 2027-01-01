@@ -62,6 +62,8 @@ function describe() {
 		shortcuts: of("shortcuts", (key, { description }, extension) => ({ key, description, path: extension.path })),
 		flags: of("flags", (name, { description, type, default: fallback }, extension) => ({ name, description, type, default: fallback, path: extension.path })),
 		messageRenderers: of("messageRenderers", name => name),
+		drawsThinking: extensions.some(extension => extension.thinkingRenderers.length > 0),
+		drawsText: extensions.some(extension => extension.textRenderers.length > 0),
 		todoBackends: of("todoBackends", (id, { label, description, apply }) => ({ id, label, description, apply: apply !== undefined })),
 		providers: of("providers", (name, config, extension) => ({
 			name,
@@ -155,6 +157,8 @@ async function load({ paths = [], tools = [], commands = [], builtins = [], flag
 	Object.assign(limits, given);
 	for (const [name, value] of Object.entries(flags)) flagValues.set(name, value);
 	errors.length = 0;
+	// The theme of contexts is not asynchronous, so what draws is there before the first module.
+	if (facts.hasUI) await api.loadDrawing();
 	// Imports may run side by side; factories run one after another in load order.
 	await Promise.allSettled(paths.map(path => importModule(api.resolveFile(path, facts.cwd), fresh)));
 	for (const path of paths) await loadExtension(path, fresh);
@@ -238,19 +242,56 @@ async function pressShortcut({ key }) {
 	await owner?.shortcuts.get(key).handler(api.createContext());
 }
 
+const rowsIn = (draw, output, width, origin) => {
+	const rows = draw.rowsOnce(output, width, error => api.reportError("<ui>", origin, error));
+	return rows === undefined ? {} : { rows };
+};
+
 /** Rows a tool draws for itself; nothing when it has no renderer of its own. */
-function render({ name, part, args, result, options, width }) {
+async function render({ name, part, args, result, options, width }) {
+	const draw = await api.loadDrawing();
 	const { tool } = findTool(name);
-	const theme = api.themeNow();
-	const more = Object.assign(Object.create(theme), options);
-	const made = part === "call" ? tool.renderCall?.(args, more, theme) : tool.renderResult?.(result, more, theme, args);
-	return made === undefined ? {} : { rows: api.rowsOf(made, width) ?? [] };
+	const theme = draw.themeNow();
+	const more = new Proxy(theme, { get: (target, key) => (Object.hasOwn(options ?? {}, key) ? options[key] : target[key]) });
+	return rowsIn(draw, part === "call" ? tool.renderCall?.(args, more, theme) : tool.renderResult?.(result, more, theme, args), width, name);
 }
 
-function renderMessage({ message, expanded, width }) {
+async function renderMessage({ message, expanded, width }) {
+	const draw = await api.loadDrawing();
 	const renderer = last("messageRenderers", message.customType)?.messageRenderers.get(message.customType);
-	const made = renderer?.(message, { expanded }, api.themeNow());
-	return made === undefined ? {} : { rows: api.rowsOf(made, width) };
+	return rowsIn(draw, renderer?.(message, { expanded }, draw.themeNow()), width, message.customType);
+}
+
+/** What extensions draw under a thinking block, one below the other. */
+async function renderThinking({ width, ...context }) {
+	const draw = await api.loadDrawing();
+	const rows = [];
+	for (const extension of extensions) {
+		for (const renderer of extension.thinkingRenderers) {
+			try {
+				rows.push(...(rowsIn(draw, renderer({ ...context, requestRender() {} }, draw.themeNow()), width, "thinking").rows ?? []));
+			} catch (error) {
+				api.reportError(extension.path, "assistant_thinking", error);
+			}
+		}
+	}
+	return { rows };
+}
+
+/** The markdown to show for a text block of an answer; each renderer gets what the one before it made. */
+function renderText({ text, ...context }) {
+	let now = text;
+	for (const extension of extensions) {
+		for (const renderer of extension.textRenderers) {
+			try {
+				const made = renderer({ ...structuredClone(context), text: now });
+				if (typeof made === "string") now = made;
+			} catch (error) {
+				api.reportError(extension.path, "assistant_text", error);
+			}
+		}
+	}
+	return { text: now };
 }
 
 async function toolSession({ event }) {
@@ -266,6 +307,7 @@ async function toolSession({ event }) {
 /** Takes everything back, so that `load` starts from nothing. */
 function unload() {
 	api.clearTimers();
+	api.drawn()?.closeViews();
 	for (const extension of extensions) extension.disposeEvents();
 	extensions.length = customTools.length = codeCommands.length = 0;
 }
@@ -284,6 +326,9 @@ const JOBS = {
 	codeCommand: runCodeCommand,
 	shortcut: pressShortcut,
 	message: renderMessage,
+	thinking: renderThinking,
+	text: renderText,
+	viewInput: request => api.drawn()?.input(request),
 	toolSession,
 	flags: ({ values }) => Object.entries(values).forEach(([name, value]) => flagValues.set(name, value)),
 	live: () => void api.goLive(),
@@ -291,7 +336,10 @@ const JOBS = {
 };
 
 async function serve(request) {
-	if (request.facts) Object.assign(facts, request.facts);
+	if (request.facts) {
+		Object.assign(facts, request.facts);
+		api.drawn()?.factsChanged();
+	}
 	if (request.abort !== undefined) return running.get(request.abort)?.abort();
 	const { id, do: job } = request;
 	if (!job) return;

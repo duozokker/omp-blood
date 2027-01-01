@@ -1,0 +1,156 @@
+/// Packages for JavaScript cells: `%bun add` installs them where the cells' imports look after the project's own.
+///
+/// The interpreter is not touched by an install, so one that fails costs nothing.
+namespace omp.code.eval
+
+priv const INSTALL_MS: u64 = 600_000
+priv const NAMES_MAX: u64 = 32
+
+/// Where packages go and are found.
+pub struct PackagePlace { pub root: str, pub about: str }
+
+/// `mode` is `managed`, a folder of omp's own for this project, or `project`, the project itself.
+pub fn package_place(cwd: str, mode: str) -> PackagePlace needs { std.sys.Fs, std.sys.Env } {
+    let project = std.sys.Fs.resolve(cwd) ?? cwd
+    if mode == "project" { return PackagePlace { root: project.clone(), about: "project environment at $project" } }
+    let root = std.path.join(omp.core.agent_dir(), "cache/eval-js/environments/${folder_key(project)}")
+    PackagePlace { about: "OMP-managed environment at $root", root }
+}
+
+priv fn folder_key(path: str) -> str {
+    let key = ""
+    for b in std.crypto.sha256(std.bytes.of_str(path).view_of())[0..8] { key.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    key
+}
+
+/// The requirements without repeats, or why they cannot be meant.
+priv fn checked(packages: Vec<str>) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    for p in packages {
+        let name = p.trim().clone()
+        if name.is_empty() || name.starts_with("-") || name.contains("\n") || name.contains("\r") || name.contains("\0") {
+            return .Err("Eval packages must be nonempty distribution requirements, not installer flags or control characters.")
+        }
+        if !out.contains(name) { out.push(name) }
+    }
+    .Ok(out)
+}
+
+/// `left-pad, zod (+3 more)`, from the package.json of `root`.
+priv fn dependency_names(root: str) -> str needs { std.sys.Fs } {
+    let found: Option<str> = try std.sys.Fs.read_text(std.path.join(root, "package.json"))
+    let .Some(text) = found else { return "unavailable (package.json could not be read)" }
+    let .Ok(manifest) = (try std.json.Value.parse(text)) else { return "unavailable (package.json could not be read)" }
+    let names: Vec<str> = []
+    omp.core.each_field(omp.core.at(manifest, "dependencies") ?? .Null) { key, value => if value.as_str() is .Some(_) { names.push(key.clone()) } }
+    names.sort()
+    if names.is_empty() { return "none recorded" }
+    let more = names.len().saturating_sub(NAMES_MAX)
+    names.truncate(NAMES_MAX)
+    let shown = std.text.join(names, ", ")
+    if more > 0 { "$shown (+$more more)" } else { shown }
+}
+
+@derive(Copy, Eq)
+priv enum Lock { Taken, Stopped, Late }
+
+/// Holds the folder against another omp that installs into it.
+priv fn take_lock(lock: str, is_stopped: () -> bool) -> Lock needs { std.sys.Fs, std.sys.Clock } {
+    let until = omp.code.now_ms() + INSTALL_MS
+    while omp.code.now_ms() < until {
+        if is_stopped() { return .Stopped }
+        if (try std.sys.Fs.create_dir_mode(lock, 0o700)) is .Ok(_) { return .Taken }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    .Late
+}
+
+priv fn project_lock(project: str) -> str needs { std.sys.Env } {
+    std.path.join(omp.core.agent_dir(), "cache/eval-js/project-locks/${folder_key(project)}.lock")
+}
+
+/// Installs `packages` and prints into the cell what came of it. `false`: nothing was installed and the cell is over.
+pub fn install_packages(packages: Vec<str>, cwd: str, mode: str, mut c: Cell, is_stopped: () -> bool) -> bool
+    needs { Kernels, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Env }
+{
+    match installed(packages, cwd, mode, is_stopped) {
+        .Done(summary) => {
+            c.print("$summary\n")
+            true
+        },
+        .Failed(why) => {
+            c.print("ToolError: $why")
+            c.has_failed = true
+            false
+        },
+        .Stopped(why) => {
+            if !why.is_empty() { c.print("[package install $why; JS state kept]") }
+            c.was_cancelled = true
+            false
+        },
+    }
+}
+
+priv enum Install { Done(str), Failed(str), Stopped(str) }
+
+priv fn installed(packages: Vec<str>, cwd: str, mode: str, is_stopped: () -> bool) -> Install
+    needs { Kernels, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Env }
+{
+    let wanted = match checked(packages) { .Ok(w) => w, .Err(why) => return .Failed(why) }
+    let bun = match find_js(own_env()) {
+        .Some(engine) => if engine.before.is_empty() { engine.program.clone() } else { return .Failed("%bun add needs `bun` on PATH; these cells run in Node.") },
+        .None => return .Failed("%bun add needs `bun` on PATH."),
+    }
+    let place = package_place(cwd, mode)
+    let lock = if mode == "project" { project_lock(place.root) } else { "${place.root}.install.lock" }
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(lock) ?? "/")
+    match take_lock(lock, is_stopped) {
+        .Taken => {},
+        .Stopped => return .Stopped(""),
+        .Late => return .Stopped("timed out after ${INSTALL_MS / 1000}s"),
+    }
+    let answer = install_into(place, bun, wanted, mode, is_stopped)
+    std.sys.Fs.remove_tree(lock) ?? ()
+    answer
+}
+
+priv fn install_into(place: PackagePlace, bun: str, wanted: Vec<str>, mode: str, is_stopped: () -> bool) -> Install
+    needs { Kernels, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+{
+    let manifest = std.path.join(place.root, "package.json")
+    if mode != "project" && !is_there(manifest) {
+        if !omp.core.setting_flag("eval.autoProvision", true) {
+            return .Failed("The ${place.about} has not been provisioned and eval.autoProvision is disabled. Enable eval.autoProvision or explicitly select %environment project. Any existing retained JS worker was left unchanged.")
+        }
+        let _ = try std.sys.Fs.make_dir_all(place.root)
+        let text = "{\n\t\"private\": true,\n\t\"type\": \"module\",\n\t\"dependencies\": {}\n}\n"
+        if (try std.sys.Fs.write(manifest, std.bytes.of_str(text))) is .Err(e) { return .Failed("Cannot create $manifest: ${e.kind}") }
+    }
+    let args: Vec<str> = ["add", "--cwd", place.root.clone(), "--ignore-scripts"]
+    args.append_cloned(wanted)
+    let run = match move (try Runner.start(bun, args, js_env(own_env()), place.root)) { .Ok(r) => move r, .Err(e) => return .Failed("Cannot start $bun: ${e.kind}") }
+    let until = omp.code.now_ms() + INSTALL_MS
+    let printed: Vec<str> = []
+    let stopped: Option<str> = .None
+    while run.pump(50) {
+        printed.append_cloned(run.lines())
+        if is_stopped() { stopped = .Some("") } else if omp.code.now_ms() > until { stopped = .Some("timed out after ${INSTALL_MS / 1000}s") }
+        if stopped is .Some(_) { break }
+    }
+    printed.append_cloned(run.lines())
+    let (code, said) = run.outcome()
+    run.finish()
+    if stopped is .Some(why) { return .Stopped(why) }
+    if code == .Some(0) { return .Done("[installed into ${place.about}; deps: ${dependency_names(place.root)}; lifecycle scripts skipped]") }
+    let parts: Vec<str> = []
+    for part in [std.text.join(printed, "\n").trim_end().clone(), said] { if !part.is_empty() { parts.push(part.clone()) } }
+    let detail = if parts.is_empty() { "Bun produced no diagnostic output." } else { std.text.join(parts, "\n") }
+    let shown = if code is .Some(n) { "$n" } else { "unknown" }
+    .Failed("Bun could not update the ${place.about} (exit $shown). Any existing retained JS worker was not restarted. Lifecycle scripts are disabled for eval installs; packages that require postinstall/native builds must be prepared explicitly outside eval.\n$detail")
+}
+
+test "requirements are names, not flags" {
+    assert checked(["a", " a ", "b@1"]) is .Ok(names) && names == ["a", "b@1"]
+    assert checked(["--global"]) is .Err(_)
+    assert checked([" "]) is .Err(_)
+}

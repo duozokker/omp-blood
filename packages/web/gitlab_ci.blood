@@ -1,0 +1,304 @@
+/// Pipelines and jobs of the `gitlab` tool.
+namespace omp.web
+
+priv const MR_SCOPE: str = "pipeline/job operations"
+
+/// A pipeline and the API path of its project, which on a fork is another one than the target's.
+priv struct PipelineAt { id: u64, api: str }
+
+priv struct Pipeline { data: std.json.Value, jobs: Vec<std.json.Value>, bridges: Vec<std.json.Value> }
+
+/// The log of a job in plain text. `is_cut`: it was longer than what is kept.
+priv struct Trace { text: str, is_cut: bool }
+
+priv fn is_escape_end(b: u8) -> bool { b >= 0x40 && b <= 0x7E }
+
+/// Takes out colours and the marks GitLab puts around the sections of a log.
+priv fn plain_trace(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != 0x1B || i + 1 >= bytes.len() || bytes[i + 1] != '[' { out.push(bytes[i]); i += 1; continue }
+        i += 2
+        while i < bytes.len() && !is_escape_end(bytes[i]) { i += 1 }
+        i += 1
+        let rest = bytes[std.num.min(i, bytes.len())..bytes.len()]
+        if !rest.starts_with(std.bytes.of_str("section_start:")) && !rest.starts_with(std.bytes.of_str("section_end:")) { continue }
+        while i < bytes.len() && bytes[i] != '\r' && bytes[i] != '\n' { i += 1 }
+        if i < bytes.len() && bytes[i] == '\r' { i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of()).replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn trace_of(cwd: str, host: str, job_path: str) -> Trace needs { Forge, std.sys.Env } fails { ForgeError } {
+    let args = lab_args(host, "", "$job_path/trace", [])
+    let r = glab_run(cwd, args, true)?
+    if r.code != 0 { fail forge_error(glab_failure(args, r)) }
+    let mark = "\n[glab subprocess output truncated after 8 MiB]\n"
+    Trace { text: plain_trace(if r.is_cut && r.out.ends_with(mark) { r.out[0..r.out.len() - mark.len()].clone() } else { r.out }), is_cut: r.is_cut }
+}
+
+// Which pipeline
+
+/// The number in `#12`, `12` or an address. Nothing when the text is a name.
+priv fn ci_number(text: str, url_kind: str, kind: str, hint: str) -> Option<u64> fails { ForgeError } {
+    if text.starts_with("-") { fail forge_error("Invalid $kind identifier '$text'. Pass a $hint.") }
+    either(item_of(text, url_kind).1, item_number(if text.starts_with("#") { text[1..text.len()] } else { text }))
+}
+
+/// The project of a call. Addresses of a job, a pipeline and a merge request in one call have to mean the same one.
+priv fn ci_project(args: std.json.Value, with_job: bool, cwd: str) -> LabPlace needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env } fails { ForgeError } {
+    let named = ""
+    for (text, kind) in [(if with_job { filled_at(args, "job") } else { "" }, "jobs"), (filled_at(args, "pipeline"), "pipelines"), (one_mr(args, MR_SCOPE)?, "merge_requests")] {
+        let found = item_of(text, kind).0
+        if found.is_empty() { continue }
+        if !named.is_empty() && named.lower() != found.lower() { fail forge_error("Conflicting GitLab project URLs: '$named' does not match '$found'.") }
+        named = found
+    }
+    lab_project(args, named, cwd)?
+}
+
+priv fn pipeline_at(p: LabPlace, v: std.json.Value, project_id: Option<u64>) -> Option<PipelineAt> {
+    let id = omp.core.uint_at(v, "id") ?? return .None
+    .Some(PipelineAt { id, api: match either(omp.core.uint_at(v, "project_id"), project_id) { .Some(n) => "projects/$n", .None => p.api() } })
+}
+
+priv fn newest_pipeline(cwd: str, p: LabPlace, path: str, query: Vec<(str, str)>, project_id: Option<u64>) -> Option<PipelineAt> needs { Forge, std.sys.Env } fails { ForgeError } {
+    let asked = query.clone()
+    asked.push(("per_page", "1"))
+    let rows = items_of(lab_get(cwd, p.host, p.api(path), asked)?)
+    if rows.is_empty() { .None } else { pipeline_at(p, rows[0], project_id) }
+}
+
+priv fn pipeline_of_mr(cwd: str, p: LabPlace, mr: std.json.Value, n: u64) -> Option<PipelineAt> needs { Forge, std.sys.Env } fails { ForgeError } {
+    let source = omp.core.uint_at(mr, "source_project_id")
+    let head = if is_object(deep(mr, "head_pipeline")) { deep(mr, "head_pipeline") } else { deep(mr, "pipeline") }
+    if pipeline_at(p, head, source) is .Some(found) { return .Some(found) }
+    newest_pipeline(cwd, p, "merge_requests/$n/pipelines", [], source)?
+}
+
+/// The pipeline a call means: named, of a merge request, of a ref, or the newest for the current branch.
+priv fn wanted_pipeline(args: std.json.Value, p: LabPlace, cwd: str) -> Option<PipelineAt> needs { Forge, std.sys.Env } fails { ForgeError } {
+    let named = filled_at(args, "pipeline")
+    if !named.is_empty() {
+        let id = ci_number(named, "pipelines", "pipeline", "pipeline ID or URL")? ?? fail forge_error("Invalid GitLab pipeline identifier '$named'. Pass a numeric ID or URL.")
+        return .Some(PipelineAt { id, api: p.api() })
+    }
+    let mr = one_mr(args, MR_SCOPE)?
+    if !mr.is_empty() {
+        let n = mr_number(cwd, p, mr)?
+        return pipeline_of_mr(cwd, p, lab_get(cwd, p.host, p.api("merge_requests/$n"))?, n)?
+    }
+    let at = filled_at(args, "ref")
+    if !at.is_empty() { return newest_pipeline(cwd, p, "pipelines", [("ref", at.clone())], .None)? }
+    let branch = current_branch(cwd)?
+    let open = items_of(lab_get(cwd, p.host, p.api("merge_requests"), [("source_branch", branch.clone()), ("state", "opened"), ("per_page", "5")])?).filter({ m => omp.core.uint_at(m, "iid") is .Some(_) })
+    if open.len() > 1 {
+        let names = mr_names(uints_of(open, "iid"))
+        fail forge_error("Ambiguous open merge requests for current branch '$branch' in ${p.full()} ($names). Pass `mr` or `pipeline` explicitly.")
+    }
+    if !open.is_empty() { if pipeline_of_mr(cwd, p, open[0], omp.core.uint_at(open[0], "iid") ?? 0)? is .Some(found) { return .Some(found) } }
+    newest_pipeline(cwd, p, "pipelines", [("ref", branch.clone())], .None)?
+}
+
+priv fn fetch_pipeline(cwd: str, host: str, at: PipelineAt) -> Pipeline needs { Forge, std.sys.Env } fails { ForgeError } {
+    let path = "${at.api}/pipelines/${at.id}"
+    let data = lab_get(cwd, host, path)?
+    let jobs = lab_pages(cwd, host, "$path/jobs")?.0
+    // Servers without child pipelines refuse this one.
+    let bridges = match (try lab_pages(cwd, host, "$path/bridges", [], 5)) { .Ok((rows, _)) => rows, .Err(_) => [] }
+    Pipeline { data, jobs, bridges }
+}
+
+// Texts
+
+priv fn status_of(v: std.json.Value) -> str { omp.core.text_or(v, "status", "unknown") }
+
+/// Seconds a job ran, or has been running. -1 before its start.
+priv fn job_seconds(job: std.json.Value, now: i64) -> i64 {
+    if deep(job, "duration").as_f64() is .Some(d) { return std.num.max(0i64, std.f64.floor(d + 0.5).to_i64()) }
+    let from = unix_time(omp.core.text_or(job, "started_at", "")) ?? return -1
+    std.num.max(0i64, (unix_time(omp.core.text_or(job, "finished_at", "")) ?? now) - from)
+}
+
+priv fn allowed(job: std.json.Value) -> str { if is_set(job, "allow_failure") { " (allowed to fail)" } else { "" } }
+
+/// The pipeline that a trigger job started.
+priv fn downstream(bridge: std.json.Value, with_url: bool) -> str {
+    let d = deep(bridge, "downstream_pipeline")
+    if !is_object(d) { return "" }
+    " → #${omp.core.uint_at(d, "id") ?? 0} [${status_of(d)}]${if with_url { " ${omp.core.text_or(d, "web_url", "")}" } else { "" }}"
+}
+
+priv fn stages_of(jobs: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in jobs { let s = omp.core.text_or(j, "stage", "default"); if !out.contains(s) { out.push(s) } }
+    out
+}
+
+/// A pipeline with its jobs by stage; `is_long` adds ids, reasons and addresses.
+priv fn pipeline_lines(repo: str, p: Pipeline, id: u64, is_long: bool, now: i64) -> Vec<str> {
+    let out: Vec<str> = ["# Pipeline #${omp.core.uint_at(p.data, "id") ?? id} [${status_of(p.data)}]", "", "Project: $repo"]
+    field_at(mut out, "Ref", p.data, "ref")
+    field(mut out, "Commit", short_sha(omp.core.text_or(p.data, "sha", ""), 12))
+    field_at(mut out, "Source", p.data, "source")
+    if deep(p.data, "duration").as_f64() is .Some(d) { out.push("Duration: ${std.f64.floor(d + 0.5).to_i64()}s") }
+    if is_long { field_at(mut out, "Created", p.data, "created_at"); field_at(mut out, "Finished", p.data, "finished_at") }
+    field_at(mut out, "URL", p.data, "web_url")
+    if p.jobs.is_empty() && is_long { for l in ["", "## Jobs", "", "No jobs reported."] { out.push(l.clone()) } }
+    if !p.jobs.is_empty() { out.push(""); out.push("## Jobs (${p.jobs.len()})") }
+    for stage in stages_of(p.jobs) {
+        for l in ["", "### Stage: $stage", ""] { out.push(l.clone()) }
+        for j in p.jobs {
+            if omp.core.text_or(j, "stage", "default") != stage { continue }
+            let s = job_seconds(j, now)
+            let (why, id) = (omp.core.text_or(j, "failure_reason", ""), match omp.core.uint_at(j, "id") { .Some(n) => "  id:$n", .None => "" })
+            let more = if is_long { "${if why.is_empty() { "" } else { " — $why" }}$id" } else { "" }
+            out.push("- [${status_of(j)}] ${omp.core.text_or(j, "name", "job")}${if s < 0 { "" } else { " (${s}s)" }}${allowed(j)}$more")
+            if is_long { field_at(mut out, "  URL", j, "web_url") }
+        }
+    }
+    if !p.bridges.is_empty() { for l in ["", "## Downstream Bridges (${p.bridges.len()})", ""] { out.push(l.clone()) } }
+    for b in p.bridges { out.push("- [${status_of(b)}] ${omp.core.text_or(b, "name", "bridge")} (${omp.core.text_or(b, "stage", "default")})${if is_long { "" } else { allowed(b) }}${downstream(b, true)}") }
+    out
+}
+
+/// What a result says about its pipeline besides the text.
+priv fn pipeline_details(repo: str, v: std.json.Value, id: u64) -> omp.core.Obj {
+    let o = omp.core.Obj.new()
+    o.text("repo", repo)
+    if v is .Null { return move o }
+    for (name, key) in [("branch", "ref"), ("headSha", "sha"), ("status", "status")] { o.text_opt(name, omp.core.text_at(v, key)) }
+    o.uint("pipelineId", id)
+    move o
+}
+
+// Operations
+
+priv fn pipeline_list(args: std.json.Value, cwd: str) -> ForgeAnswer needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ForgeError } {
+    let mr = one_mr(args, MR_SCOPE)?
+    let p = lab_project(args, item_of(mr, "merge_requests").0, cwd)?
+    let limit = count_arg(args, "limit", 10, 50)?
+    let (path, scope) = ("pipelines", "")
+    let query: Vec<(str, str)> = [("per_page", "$limit")]
+    if mr.is_empty() {
+        let at = filled_at(args, "ref")
+        if !at.is_empty() { scope = "ref $at" }
+        for q in [("ref", at.clone()), ("status", filled_at(args, "state")), ("updated_after", lab_bound(filled_at(args, "since"), false)?), ("updated_before", lab_bound(filled_at(args, "until"), true)?)] { query.push(q.clone()) }
+    } else {
+        let n = mr_number(cwd, p, mr)?
+        path = "merge_requests/$n/pipelines"
+        scope = "MR !$n"
+    }
+    let rows = items_of(lab_get(cwd, p.host, p.api(path), query)?)
+    let out: Vec<str> = ["# GitLab Pipelines in ${p.full()}", ""]
+    field(mut out, "Scope", scope)
+    out.push("Count: ${rows.len()}")
+    if rows.is_empty() { out.push(""); out.push("No pipelines found.") }
+    for v in rows {
+        out.push("")
+        out.push("- #${match omp.core.uint_at(v, "id") { .Some(n) => "$n", .None => "?" }} [${status_of(v)}]")
+        field_at(mut out, "  Ref", v, "ref")
+        field(mut out, "  Commit", short_sha(omp.core.text_or(v, "sha", ""), 12))
+        field_at(mut out, "  Source", v, "source")
+        field(mut out, "  Updated", omp.core.text_or(v, "updated_at", omp.core.text_or(v, "created_at", "")))
+        field_at(mut out, "  URL", v, "web_url")
+    }
+    ForgeAnswer { text: lines_text(out), details: place(p.full(), "", p.web("pipelines")) }
+}
+
+priv fn pipeline_view(args: std.json.Value, cwd: str) -> ForgeAnswer needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ForgeError } {
+    let p = ci_project(args, false, cwd)?
+    let at = wanted_pipeline(args, p, cwd)? ?? fail forge_error("No pipeline found in ${p.full()} for the requested target.")
+    let v = fetch_pipeline(cwd, p.host, at)?
+    let o = pipeline_details(p.full(), v.data, omp.core.uint_at(v.data, "id") ?? at.id)
+    ForgeAnswer { text: lines_text(pipeline_lines(p.full(), v, at.id, true, now_s())), details: with_source(omp.core.Obj.done(move o), omp.core.text_or(v.data, "web_url", "")) }
+}
+
+/// A job. `pipeline` is 0 when it was named by its number.
+priv struct JobAt { host: str, repo: str, id: u64, pipeline: u64, path: str }
+
+priv fn wanted_job(args: std.json.Value, cwd: str) -> JobAt needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env } fails { ForgeError } {
+    let p = ci_project(args, true, cwd)?
+    let job = filled_at(args, "job")
+    if job.is_empty() { fail forge_error("job must not be empty") }
+    if ci_number(job, "jobs", "job", "job ID, URL, or job name")? is .Some(id) { return JobAt { host: p.host, repo: p.full(), id, pipeline: 0, path: p.api("jobs/$id") } }
+    let at = wanted_pipeline(args, p, cwd)? ?? fail forge_error("Could not find a pipeline in ${p.full()} to look up job '$job'.")
+    let jobs = lab_pages(cwd, p.host, "${at.api}/pipelines/${at.id}/jobs")?.0
+    // A retried job keeps its name; the newest counts.
+    let id: u64 = 0
+    let names: Vec<str> = []
+    for j in jobs {
+        let name = omp.core.text_or(j, "name", "")
+        if name == job { id = std.num.max(id, omp.core.uint_at(j, "id") ?? 0) }
+        if !name.is_empty() && !names.contains(name) { names.push(name) }
+    }
+    if id == 0 { fail forge_error("Job '$job' not found in pipeline #${at.id}. Available jobs: ${if names.is_empty() { "(none)" } else { std.text.join(names, ", ") }}.") }
+    JobAt { host: p.host, repo: p.full(), id, pipeline: at.id, path: "${at.api}/jobs/$id" }
+}
+
+priv fn job_log(args: std.json.Value, cwd: str, keep: |str| -> Option<str>) -> ForgeAnswer needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env } fails { ForgeError } {
+    let tail: u64 = 200
+    if omp.core.at(args, "tail") is .Some(given) {
+        let n = given.as_f64() ?? 0.0
+        if n < 1.0 { fail forge_error("tail must be a positive number (>= 1)") }
+        tail = if n >= 2_000.0 { 2_000 } else { std.f64.floor(n).to_u64() }
+    }
+    let at = wanted_job(args, cwd)?
+    let job = lab_get(cwd, at.host, at.path)?
+    let t = trace_of(cwd, at.host, at.path)?
+    let text = if t.text.ends_with("\n") { t.text[0..t.text.len() - 1].clone() } else { t.text.clone() }
+    let lines: Vec<str> = if text.is_empty() { [] } else { text.split("\n").map({ l => l.clone() }) }
+    let is_long = lines.len() > tail
+    let kept = if is_long || t.is_cut { keep(t.text) ?? "" } else { "" }
+    let (id, pipeline) = (omp.core.uint_at(job, "id") ?? at.id, omp.core.uint_at(deep(job, "pipeline"), "id") ?? at.pipeline)
+    let out: Vec<str> = ["# Job #$id: ${omp.core.text_or(job, "name", "job")} [${status_of(job)}]", "", "Project: ${at.repo}"]
+    field_at(mut out, "Stage", job, "stage")
+    if pipeline > 0 { out.push("Pipeline: $pipeline") }
+    for (label, key) in [("Ref", "ref"), ("Failure reason", "failure_reason"), ("URL", "web_url")] { field_at(mut out, label, job, key) }
+    let cut = "trace truncated after 8 MiB; end of job log not captured"
+    let title = if t.is_cut { if is_long { "Last $tail of ${lines.len()} captured log lines ($cut):" } else { "Partial log (${lines.len()} lines; $cut):" } } else if is_long { "Last $tail of ${lines.len()} log lines:" } else { "Log (${lines.len()} lines):" }
+    for l in ["", title, "```text", if is_long { std.text.join(lines[lines.len() - tail..lines.len()].to_vec(), "\n") } else { text }, "```"] { out.push(l.clone()) }
+    let o = omp.core.Obj.new()
+    o.text("repo", at.repo)
+    o.text_opt("branch", omp.core.text_at(job, "ref"))
+    if pipeline > 0 { o.uint("pipelineId", pipeline) }
+    o.uint("jobId", id)
+    o.text_opt("status", omp.core.text_at(job, "status"))
+    o.text_opt("artifactId", filled(kept))
+    ForgeAnswer {
+        text: with_kept(lines_text(out), if t.is_cut { "Partial job log (capture truncated after 8 MiB)" } else { "Full job log" }, kept)
+        details: with_source(omp.core.Obj.done(move o), omp.core.text_or(job, "web_url", ""))
+    }
+}
+
+priv fn job_retry(args: std.json.Value, cwd: str) -> ForgeAnswer needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env } fails { ForgeError } {
+    let at = wanted_job(args, cwd)?
+    let v = glab_json(cwd, lab_args(at.host, "POST", "${at.path}/retry", []))?
+    let pipeline = omp.core.uint_at(deep(v, "pipeline"), "id") ?? at.pipeline
+    let out: Vec<str> = ["# Retried Job #${at.id}", ""]
+    for (label, key) in [("New job ID", "id"), ("Name", "name"), ("Stage", "stage"), ("Status", "status")] { field_at(mut out, label, v, key) }
+    if pipeline > 0 { out.push("Pipeline: $pipeline") }
+    field_at(mut out, "URL", v, "web_url")
+    let o = omp.core.Obj.new()
+    o.text("repo", at.repo)
+    if pipeline > 0 { o.uint("pipelineId", pipeline) }
+    if omp.core.uint_at(v, "id") is .Some(n) { o.uint("jobId", n) }
+    o.text_opt("status", omp.core.text_at(v, "status"))
+    ForgeAnswer { text: lines_text(out), details: with_source(omp.core.Obj.done(move o), omp.core.text_or(v, "web_url", "")) }
+}
+
+priv fn ci_lint(args: std.json.Value, cwd: str) -> ForgeAnswer needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env } fails { ForgeError } {
+    let repo = if filled_at(args, "repo").is_empty() { "" } else { lab_project(args, "", cwd)?.full() }
+    let asked: Vec<str> = ["ci", "lint"]
+    if !repo.is_empty() { add_one(mut asked, "-R", "https://$repo") }
+    if is_set(args, "dryRun") { asked.push("--dry-run") }
+    let (at, path) = (filled_at(args, "ref"), filled_at(args, "path"))
+    add_one(mut asked, "--ref", at)
+    if is_set(args, "includeJobs") { asked.push("--include-jobs") }
+    if path.starts_with("-") { fail forge_error("Invalid CI config path '$path': path must not start with '-'.") }
+    if !path.is_empty() { asked.push(path) }
+    let out = glab_text(cwd, asked)?
+    ForgeAnswer { text: if out.is_empty() { "CI configuration is valid." } else { out }, details: place(repo, at) }
+}

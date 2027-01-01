@@ -1,0 +1,420 @@
+/// Pull requests of the `github` tool: making, changing, checking out, pushing.
+namespace omp.web
+
+priv const MADE_FIELDS: str = "author,baseRefName,createdAt,headRefName,isDraft,labels,number,state,title,url"
+priv const CHECKOUT_FIELDS: str = "baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,number,title,url"
+priv const FETCH_TIMEOUT_MS: u64 = 1_800_000
+priv const MOST_PATHS: u64 = 100
+
+/// One text or a list of them, without the empty ones.
+priv fn names_at(args: std.json.Value, key: str) -> Vec<str> {
+    let given = match omp.core.at(args, key) { .Some(.Str(s)) => [s.clone()].to_vec(), .Some(v) => texts_of(.Some(omp.core.list(items_of(v)))), .None => [] }
+    given.map({ s => s.trim().clone() }).filter({ s => !s.is_empty() })
+}
+
+/// Puts a long text in a file of its own, as arguments have a length limit. Its owner calls `drop_body_file`.
+priv fn body_file(body: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { ForgeError } {
+    let dir = std.path.join(env("TMPDIR") ?? "/tmp", "gh-pr-body-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}")
+    let file = std.path.join(dir, "body.md")
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail forge_error("The text could not be stored: $e") }
+    omp.util.write_file_atomically(file, body) catch { e => { drop_body_file(file); fail forge_error("The text could not be stored: $e") } }
+    file
+}
+
+priv fn drop_body_file(file: str) needs { std.sys.Fs } { if (try std.path.parent(file)) is .Ok(dir) { std.sys.Fs.remove_tree(dir) ?? () } }
+
+priv fn add_each(mut args: Vec<str>, flag: str, values: Vec<str>) { for v in values { args.push(flag.clone()); args.push(v.clone()) } }
+
+priv fn add_one(mut args: Vec<str>, flag: str, value: str) { if !value.is_empty() { args.push(flag.clone()); args.push(value.clone()) } }
+
+/// The first value as text that is set: of the answer, else of the arguments.
+priv fn either_field(mut lines: Vec<str>, label: str, v: std.json.Value, key: str, args: std.json.Value, name: str) {
+    if deep(v, key) is .Null { field_at(mut lines, label, args, name) } else { field_at(mut lines, label, v, key) }
+}
+
+priv fn pr_create(args: std.json.Value, cwd: str) -> ForgeAnswer needs { Forge, std.sys.Fs, std.sys.Env, std.sys.Random } fails { ForgeError } {
+    let (repo, title, base, head) = (filled_at(args, "repo"), filled_at(args, "title"), filled_at(args, "base"), filled_at(args, "head"))
+    let body = omp.core.text_at(args, "body")
+    let is_filled = is_set(args, "fill")
+    if !is_filled && title.is_empty() { fail forge_error("title is required unless fill is true") }
+    if is_filled && (!title.is_empty() || body is .Some(_)) { fail forge_error("fill is mutually exclusive with title and body") }
+    let asked: Vec<str> = ["pr", "create"]
+    add_repo(mut asked, repo)
+    add_one(mut asked, "--title", title)
+    add_one(mut asked, "--base", base)
+    add_one(mut asked, "--head", head)
+    if is_set(args, "draft") { asked.push("--draft") }
+    if is_filled { asked.push("--fill") }
+    for (flag, key) in [("--reviewer", "reviewer"), ("--assignee", "assignee"), ("--label", "label")] { add_each(mut asked, flag, names_at(args, key)) }
+    let text = body ?? ""
+    let how = GhCall { has_repo: !repo.is_empty() }
+    let file = if is_filled || text.is_empty() { "" } else { body_file(text)? }
+    defer drop_body_file(file)
+    // Without a text `gh` would open an editor.
+    if !file.is_empty() { add_one(mut asked, "--body-file", file) } else if !is_filled { asked.push("--body"); asked.push("") }
+    let made = try gh_text(cwd, asked, how)
+    let out = match made { .Ok(t) => t, .Err(e) => fail forge_error("${e.message}${fork_hint(cwd, repo, head, e.message)}") }
+    let url = out.trim().clone()
+    for l in out.split("\n") { if l.trim().starts_with("https://") { url = l.trim().clone(); break } }
+    let item = item_of_address(url, "pull")
+    let v: std.json.Value = .Null
+    if item is .Some((its_repo, n)) {
+        v = gh_json(cwd, ["pr", "view", "$n", "--repo", if repo.is_empty() { its_repo.clone() } else { repo.clone() }, "--json", MADE_FIELDS], true) ?? std.json.Value.Null
+    }
+    let number = match item { .Some((_, n)) => " #$n", .None => "" }
+    let lines: Vec<str> = ["# Created Pull Request$number: ${omp.core.text_or(v, "title", if title.is_empty() { "Untitled" } else { title })}", ""]
+    field(mut lines, "URL", url)
+    field_at(mut lines, "State", v, "state")
+    field(mut lines, "Draft", "${omp.core.flag_at(v, "isDraft") ?? is_set(args, "draft")}")
+    field(mut lines, "Base", omp.core.text_or(v, "baseRefName", base))
+    field(mut lines, "Head", omp.core.text_or(v, "headRefName", head))
+    field(mut lines, "Author", author_of(deep(v, "author")))
+    field_at(mut lines, "Created", v, "createdAt")
+    field(mut lines, "Labels", label_names(v))
+    ForgeAnswer { text: lines_text(lines), details: with_source(.Null, url) }
+}
+
+/// What to try when a branch is missing because it was pushed to a fork.
+priv fn fork_hint(cwd: str, repo: str, head: str, message: str) -> str needs { Forge, std.sys.Env } {
+    let said = message.lower()
+    if head.is_empty() || head.contains(":") || !(said.contains("head ref must be a branch") || said.contains("head sha can't be blank")) { return "" }
+    let (origin, _) = match (try origin_repo(cwd)) { .Ok(.Some(found)) => found, _ => return "" }
+    let target = if repo.is_empty() { checkout_repo(cwd) ?? "" } else { repo.clone() }
+    if !target.is_empty() && is_same_repo(target, origin) { return "" }
+    let slug = repo_ref(origin).slug
+    "\nHint: 'origin' points to '$slug'; if '$head' was pushed to a user-owned fork, retry with head=\"${slug.split("/")[0]}:$head\"."
+}
+
+/// Which pull request a change is for.
+priv struct ChangedPr { number: u64, repo: str, name: str }
+
+priv fn changed_pr(args: std.json.Value, cwd: str) -> ChangedPr needs { Forge, std.sys.Env } fails { ForgeError } {
+    let pr = filled_at(args, "pr")
+    let named = item_of_address(pr, "pull")
+    let repo = filled_at(args, "repo")
+    if named is .Some((its_repo, _)) && !repo.is_empty() && !is_same_repo(repo, its_repo) { fail forge_error("pr URL repository does not match the provided repo") }
+    if named is .Some((its_repo, n)) { return ChangedPr { number: n, repo: its_repo, name: pr } }
+    if repo.is_empty() { repo = checkout_repo(cwd) ?? "" }
+    if item_number(if pr.starts_with("#") { pr[1..pr.len()] } else { pr }) is .Some(n) { return ChangedPr { number: n, repo, name: "$n" } }
+    // A branch: its number first, so that every step means the same pull request.
+    let asked: Vec<str> = ["pr", "view", pr.clone()]
+    add_repo(mut asked, repo, pr)
+    asked.push("--json")
+    asked.push("number,url")
+    let v = gh_json(cwd, asked, !repo.is_empty())?
+    let n = omp.core.uint_at(v, "number") ?? fail forge_error("Could not resolve pull request identifier '$pr' to a PR number")
+    let url = omp.core.text_or(v, "url", "")
+    ChangedPr { number: n, repo: match item_of_address(url, "pull") { .Some((r, _)) => r, .None => repo }, name: if url.is_empty() { "$n" } else { url } }
+}
+
+priv fn apply_steps(cwd: str, t: ChangedPr, steps: Vec<(str, Vec<str>)>, edits: Vec<str>) needs { Forge, std.sys.Env } fails { ForgeError } {
+    let done: Vec<str> = []
+    for (label, words) in steps {
+        let asked = words.clone()
+        add_repo(mut asked, t.repo, t.name)
+        if label == "edit" { for a in edits { asked.push(a.clone()) } }
+        gh_text(cwd, asked, GhCall { has_repo: !t.repo.is_empty() }) catch { e => fail forge_error(if done.is_empty() { e.message } else { "${e.message} (already applied: ${std.text.join(done, ", ")})" }) }
+        done.push(label.clone())
+    }
+}
+
+priv fn pr_update(args: std.json.Value, cwd: str) -> ForgeAnswer
+    needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { ForgeError }
+{
+    if omp.core.at(args, "pr") is .Some(.List { .. }) { fail forge_error("pr_update accepts a single PR identifier, not an array") }
+    let pr = filled_at(args, "pr")
+    if pr.is_empty() { fail forge_error("pr must not be empty") }
+    if pr.starts_with("-") { fail forge_error("pr_update pr identifier must not start with '-'") }
+    let (title, base, state) = (filled_at(args, "title"), filled_at(args, "base"), omp.core.text_or(args, "state", ""))
+    // An empty text is taken as left out, so it never wipes the description.
+    let body = if filled_at(args, "body").is_empty() { "" } else { omp.core.text_or(args, "body", "") }
+    let edits: Vec<str> = []
+    add_one(mut edits, "--title", title)
+    add_one(mut edits, "--base", base)
+    let adds: Vec<str> = []
+    for (flag, key) in [("--add-reviewer", "reviewer"), ("--add-assignee", "assignee"), ("--add-label", "label")] { add_each(mut adds, flag, names_at(args, key)) }
+    let has_edit = !edits.is_empty() || !adds.is_empty() || !body.is_empty()
+    let draft = omp.core.flag_at(args, "draft")
+    if !has_edit && draft is .None && state.is_empty() { fail forge_error("pr_update requires at least one field to update") }
+    let t = changed_pr(args, cwd)?
+
+    // `gh pr ready` refuses a closed pull request, so reopening comes first and closing last.
+    let steps: Vec<(str, Vec<str>)> = []
+    if state == "open" { steps.push(("reopen", ["pr", "reopen", t.name.clone()])) }
+    if has_edit { steps.push(("edit", ["pr", "edit", t.name.clone()])) }
+    if draft is .Some(on) { steps.push((if on { "draft" } else { "ready" }, if on { ["pr", "ready", t.name.clone(), "--undo"] } else { ["pr", "ready", t.name.clone()] })) }
+    if state == "closed" { steps.push(("close", ["pr", "close", t.name.clone()])) }
+    let file = if body.is_empty() { "" } else { body_file(body)? }
+    defer drop_body_file(file)
+    add_one(mut edits, "--body-file", file)
+    for a in adds { edits.push(a.clone()) }
+    let changed = try apply_steps(cwd, t, steps, edits)
+    forget_item(t.number, t.repo)
+    if changed is .Err(e) { fail e }
+
+    let asked: Vec<str> = ["pr", "view", t.name.clone()]
+    add_repo(mut asked, t.repo, t.name)
+    asked.push("--json")
+    asked.push(MADE_FIELDS.clone())
+    let v = gh_json(cwd, asked, true) ?? std.json.Value.Null
+    let lines: Vec<str> = ["# Updated Pull Request #${omp.core.uint_at(v, "number") ?? t.number}: ${omp.core.text_or(v, "title", if title.is_empty() { pr } else { title })}", ""]
+    field_at(mut lines, "URL", v, "url")
+    field(mut lines, "State", omp.core.text_or(v, "state", state.upper()))
+    either_field(mut lines, "Draft", v, "isDraft", args, "draft")
+    field(mut lines, "Base", omp.core.text_or(v, "baseRefName", base))
+    field_at(mut lines, "Head", v, "headRefName")
+    field(mut lines, "Labels", label_names(v))
+    ForgeAnswer { text: lines_text(lines), details: with_source(.Null, omp.core.text_or(v, "url", "")) }
+}
+
+// Checkouts
+
+/// Runs `git` and fails with its own words.
+priv fn git_do(cwd: str, args: Vec<str>, timeout_ms: u64 = FORGE_TIMEOUT_MS) -> str needs { Forge } fails { ForgeError } {
+    let r = Forge.run("git", cwd, args, timeout_ms)?
+    if r.code != 0 { fail forge_error(filled(r.err) ?? filled(r.out) ?? "git ${std.text.join(args, " ")} failed with exit code ${r.code}") }
+    r.out.trim().clone()
+}
+
+priv fn checkout_root(cwd: str) -> str needs { Forge } fails { ForgeError } {
+    git_line(cwd, ["rev-parse", "--show-toplevel"]) ?? fail forge_error("Current git repository is unavailable.")
+}
+
+/// A worktree of a repository. The first one of the list is the main checkout.
+priv struct Worktree { path: str, branch: str = "" }
+
+priv fn worktrees_of(root: str) -> Vec<Worktree> needs { Forge } fails { ForgeError } {
+    let out: Vec<Worktree> = []
+    for l in git_do(root, ["worktree", "list", "--porcelain"])?.split("\n") {
+        if l.starts_with("worktree ") { out.push(Worktree { path: l[9..l.len()].clone() }) }
+        if l.starts_with("branch refs/heads/") && !out.is_empty() { let last = out.len() - 1; out[last].branch = l[18..l.len()].clone() }
+    }
+    if out.is_empty() { fail forge_error("Current git repository is unavailable.") }
+    out
+}
+
+priv fn has_branch(root: str, name: str) -> bool needs { Forge } { git_line(root, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"]) is .Some(_) }
+
+/// The remote that holds the head of a pull request: `origin`, or the one of the fork, added when it is not known yet.
+priv fn head_remote(root: str, v: std.json.Value) -> (str, str) needs { Forge } fails { ForgeError } {
+    let origin = git_line(root, ["remote", "get-url", "origin"]) ?? ""
+    if !is_set(v, "isCrossRepository") {
+        if origin.is_empty() { fail forge_error("origin remote is unavailable for this repository.") }
+        return ("origin", origin.clone())
+    }
+    let fork_repo = filled_at(deep(v, "headRepository"), "nameWithOwner")
+    if fork_repo.is_empty() { fail forge_error("head repository must not be empty") }
+    let host = match item_of_address(omp.core.text_or(v, "url", ""), "pull") { .Some((r, _)) => repo_ref(r).host, .None => "" }
+    let r = gh_json(root, ["repo", "view", with_host(host, fork_repo), "--json", "nameWithOwner,sshUrl,url"], true)?
+    let (web, ssh) = (filled_at(r, "url"), filled_at(r, "sshUrl"))
+    let address = clone_address(origin, web, ssh)
+    if address.is_empty() { fail forge_error("Could not determine a clone URL for $fork_repo.") }
+    add_remote(root, omp.core.text_or(deep(v, "headRepositoryOwner"), "login", fork_repo.split("/")[0]), address)?
+}
+
+/// Of the two addresses the kind that `origin` uses, as the login for it works already.
+priv fn clone_address(origin: str, web: str, ssh: str) -> str {
+    let is_web = origin.starts_with("http://") || origin.starts_with("https://")
+    if (is_web && !web.is_empty()) || ssh.is_empty() { web.clone() } else { ssh.clone() }
+}
+
+/// The remote with this address, or a new one named after its owner.
+priv fn add_remote(root: str, owner: str, address: str) -> (str, str) needs { Forge } fails { ForgeError } {
+    let known = git_remotes(root)
+    for r in known { if git_line(root, ["remote", "get-url", r.clone()]) == .Some(address.clone()) { return (r.clone(), address.clone()) } }
+    let slug = omp.util.slugify(owner)
+    let wanted = if slug.is_empty() { "fork" } else { "fork-$slug" }
+    let name = wanted.clone()
+    let n: u64 = 2
+    while known.contains(name) { name = "$wanted-$n"; n += 1 }
+    git_do(root, ["remote", "add", name.clone(), address.clone()])?
+    (name, address.clone())
+}
+
+/// Puts the local branch on `start`. One that stands elsewhere is only moved with `force`, so own work is not lost.
+priv fn place_branch(root: str, name: str, start: str, commit: str, force: bool) needs { Forge } fails { ForgeError } {
+    let now = git_line(root, ["rev-parse", "--verify", "--quiet", "refs/heads/$name"]) ?? ""
+    if now == commit { return }
+    if now.is_empty() { let _ = git_do(root, ["branch", "--no-track", name.clone(), start.clone()])?; return }
+    if !force { fail forge_error("local branch $name already exists at ${short_sha(now, 12)}; pass force=true to reset it") }
+    let _ = git_do(root, ["branch", "--force", "--no-track", name.clone(), start.clone()])?
+    ()
+}
+
+priv fn worktrees_dir() -> str needs { omp.core.Settings, std.sys.Env } {
+    for dir in [env("OMP_WORKTREE_DIR") ?? "", omp.core.setting_text("worktree.base", "")] {
+        let d = dir.trim()
+        if d.starts_with("/") { return d.clone() }
+        if d.starts_with("~/") { return std.path.join(omp.core.user_home(), d[2..d.len()].clone()) }
+    }
+    std.path.join(omp.core.config_root(), "wt")
+}
+
+/// A new worktree at the first free name of `wanted`, `wanted-2`, ….
+priv fn add_worktree(root: str, branch: str, wanted: str, known: Vec<Worktree>) -> str needs { Forge, std.sys.Fs } fails { ForgeError } {
+    std.sys.Fs.make_dir_all(std.path.parent(wanted) ?? "/") catch { e => fail forge_error("The worktree folder could not be made: $e") }
+    for n in 1..MOST_PATHS + 1 {
+        let path = if n == 1 { wanted.clone() } else { "$wanted-$n" }
+        if known.any({ w => w.path == path }) || (std.sys.Fs.exists(path) ?? true) { continue }
+        git_do(root, ["worktree", "add", path.clone(), branch.clone()], FETCH_TIMEOUT_MS)?
+        return std.sys.Fs.resolve(path) ?? path
+    }
+    fail forge_error("could not find an unused worktree path under $wanted (tried $MOST_PATHS suffixes)")
+}
+
+/// Waits for the other checkouts of the repository.
+priv fn checkout_turn(root: str) -> std.sys.Fs.Lock needs { Forge, std.sys.Fs, std.sys.Clock } fails { ForgeError } {
+    // All worktrees share one configuration, which git locks without waiting, so checkouts of a repository take turns.
+    let shared = git_do(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    std.sys.Fs.lock_path_within(std.path.join(shared, "omp-checkout"), std.time.millis(FETCH_TIMEOUT_MS.to_i64())) catch { e => fail forge_error("Another checkout is still running: $e") }
+}
+
+/// A branch in its worktree. `data` is the pull or merge request.
+priv struct Checkout { data: std.json.Value, branch: str, path: str, remote: str, address: str, head: str, is_reused: bool }
+
+priv fn check_out(args: std.json.Value, pr: str, cwd: str) -> Checkout needs { Forge, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ForgeError } {
+    if pr.starts_with("-") { fail forge_error("invalid PR identifier: $pr. Pass a PR number, URL, or branch name.") }
+    let repo = filled_at(args, "repo")
+    let asked: Vec<str> = ["pr", "view"]
+    if !pr.is_empty() { asked.push(pr.clone()) }
+    add_repo(mut asked, repo, pr)
+    asked.push("--json")
+    asked.push(CHECKOUT_FIELDS.clone())
+    let v = gh_json(cwd, asked, !repo.is_empty())?
+    let number = omp.core.uint_at(v, "number") ?? fail forge_error("GitHub CLI did not return a pull request number.")
+    let (head, commit) = (filled_at(v, "headRefName"), filled_at(v, "headRefOid"))
+    if head.is_empty() { fail forge_error("head branch must not be empty") }
+    if commit.is_empty() { fail forge_error("head commit must not be empty") }
+    let root = checkout_root(cwd)?
+    let main = worktrees_of(root)?[0].path.clone()
+    let turn = checkout_turn(root)?
+    let result = try placed_checkout(v, root, main, number, head, commit, is_set(args, "force"))
+    std.sys.Fs.Lock.release(move turn)
+    result?
+}
+
+priv fn placed_checkout(v: std.json.Value, root: str, main: str, number: u64, head: str, commit: str, force: bool) -> Checkout
+    needs { Forge, omp.core.Settings, std.sys.Fs, std.sys.Env } fails { ForgeError }
+{
+    let branch = "pr-$number"
+    let known = worktrees_of(root)?
+    let (remote, address) = head_remote(root, v)?
+    let start = "refs/remotes/$remote/$head"
+    git_do(root, ["fetch", remote.clone(), "+refs/heads/$head:$start"], FETCH_TIMEOUT_MS)?
+    let present = ""
+    for w in known { if w.branch == branch { present = w.path.clone() } }
+    if present.is_empty() { place_branch(root, branch, start, commit, force)? }
+    for (key, value) in [
+        ("remote", remote.clone()), ("merge", "refs/heads/$head"), ("pushRemote", remote.clone()), ("ompPrHeadRef", head.clone()), ("ompPrUrl", omp.core.text_or(v, "url", ""))
+        ("ompPrIsCrossRepository", "${is_set(v, "isCrossRepository")}"), ("ompPrMaintainerCanModify", "${is_set(v, "maintainerCanModify")}")
+    ] { git_do(root, ["config", "branch.$branch.$key", value.clone()])? }
+    let id = fingerprint(main, 7)
+    let path = if present.is_empty() { add_worktree(root, branch, std.path.join(worktrees_dir(), "$number-$id"), known)? } else { std.sys.Fs.resolve(present) ?? present }
+    Checkout { data: v.clone(), branch, path, remote, address, head: head.clone(), is_reused: !present.is_empty() }
+}
+
+priv fn checkout_text(c: Checkout) -> str {
+    let number = omp.core.uint_at(c.data, "number") ?? 0
+    let out: Vec<str> = [if c.is_reused { "# Pull Request #$number Worktree" } else { "# Checked Out Pull Request #$number" }, ""]
+    for (label, key) in [("Title", "title"), ("URL", "url"), ("Base", "baseRefName"), ("Head", "headRefName")] { field_at(mut out, label, c.data, key) }
+    for (label, value) in [("Local branch", c.branch.clone()), ("Worktree", c.path.clone()), ("Remote", c.remote.clone()), ("Remote URL", c.address.clone())] { field(mut out, label, value) }
+    field_at(mut out, "Cross repository", c.data, "isCrossRepository")
+    field_at(mut out, "Maintainer can modify", c.data, "maintainerCanModify")
+    out.push("")
+    out.push(if c.is_reused { "Reused the existing PR worktree." } else { "Created a dedicated worktree for this PR and configured the local branch to push back to the PR head branch." })
+    lines_text(out)
+}
+
+/// A checkout as `details.checkouts` lists it; `key` names the number.
+priv fn checkout_row(c: Checkout, key: str, number: u64, url: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.uint(key, number)
+    o.text_opt("url", filled(url))
+    for (key, value) in [("branch", c.branch.clone()), ("worktreePath", c.path.clone()), ("remote", c.remote.clone()), ("remoteBranch", c.head.clone())] { o.text(key, value) }
+    o.flag("reused", c.is_reused)
+    omp.core.Obj.done(move o)
+}
+
+/// Several checkouts as one text. `title` is `Pull Request` or `Merge Request`.
+priv fn counted_checkouts(title: str, texts: Vec<str>, reused: u64, total: u64, failures: Vec<str>) -> str {
+    let counts: Vec<str> = []
+    if texts.len() > reused { counts.push("${texts.len() - reused} checked out") }
+    if reused > 0 { counts.push("$reused reused") }
+    let head = if failures.is_empty() { "# ${texts.len()} $title Worktrees (${std.text.join(counts, ", ")})" } else { "# ${texts.len()}/$total $title Worktrees checked out (${failures.len()} failed)" }
+    let parts = std.text.join(texts, "\n\n---\n\n")
+    "$head\n\n$parts${if failures.is_empty() { "" } else { "\n\n## Failed\n${std.text.join(failures, "\n")}" }}"
+}
+
+/// The failures as lines. When nothing worked at all that is the error.
+priv fn checkout_failures(failures: Vec<(str, str)>, noun: str, is_all: bool) -> Vec<str> fails { ForgeError } {
+    let lines = failures.map({ f => "- ${if f.0.is_empty() { "(current branch)" } else { f.0 }}: ${f.1}" })
+    if is_all && failures.len() == 1 { fail forge_error(failures[0].1) }
+    if is_all { fail forge_error("all ${failures.len()} $noun checkouts failed:\n${std.text.join(lines, "\n")}") }
+    lines
+}
+
+priv fn pr_checkout(args: std.json.Value, cwd: str) -> ForgeAnswer needs { Forge, omp.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ForgeError } {
+    let wanted = names_at(args, "pr")
+    if wanted.is_empty() { wanted.push("") }
+    let done: Vec<Checkout> = []
+    let failures: Vec<(str, str)> = []
+    for pr in wanted { match (try check_out(args, pr, cwd)) { .Ok(c) => done.push(c), .Err(e) => failures.push((pr.clone(), e.message)) } }
+    let failed = checkout_failures(failures, "PR", done.is_empty())?
+    let repo = filled_at(args, "repo")
+    let o = omp.core.Obj.new()
+    o.list("checkouts", done.map({ c => checkout_row(c, "prNumber", omp.core.uint_at(c.data, "number") ?? 0, omp.core.text_or(c.data, "url", "")) }))
+    if wanted.len() > 1 {
+        o.text_opt("repo", filled(repo))
+        return ForgeAnswer { text: counted_checkouts("Pull Request", done.map({ c => checkout_text(c) }), done.filter({ c => c.is_reused }).len(), wanted.len(), failed), details: omp.core.Obj.done(move o) }
+    }
+    let c = done[0].clone()
+    o.text_opt("repo", either(filled(repo), omp.core.text_at(deep(c.data, "headRepository"), "nameWithOwner")))
+    for (key, value) in [("branch", c.branch.clone()), ("worktreePath", c.path.clone()), ("remote", c.remote.clone()), ("remoteBranch", c.head.clone())] { o.text(key, value) }
+    ForgeAnswer { text: checkout_text(c), details: with_source(omp.core.Obj.done(move o), omp.core.text_or(c.data, "url", "")) }
+}
+
+priv fn current_branch(cwd: str) -> str needs { Forge } fails { ForgeError } {
+    git_line(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? fail forge_error("Current git branch is unavailable. Pass `branch` or `run` explicitly.")
+}
+
+priv fn branch_setting(root: str, branch: str, key: str) -> str needs { Forge } { git_line(root, ["config", "--get", "branch.$branch.$key"]) ?? "" }
+
+/// Pushes a local branch to `head` of the remote.
+priv fn push_branch(root: str, branch: str, remote: str, head: str, is_forced: bool) needs { Forge } fails { ForgeError } {
+    let from = if (git_line(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? "") == branch { "HEAD" } else { "refs/heads/$branch" }
+    let asked: Vec<str> = ["push"]
+    if is_forced { asked.push("--force-with-lease") }
+    asked.push(remote.clone())
+    asked.push("$from:refs/heads/$head")
+    let _ = git_do(root, asked, FETCH_TIMEOUT_MS)?
+    ()
+}
+
+priv fn pr_push(args: std.json.Value, cwd: str) -> ForgeAnswer needs { Forge, ForgeMemory, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ForgeError } {
+    let root = checkout_root(cwd)?
+    let named = names_at(args, "pr")
+    let branch = filled_at(args, "branch")
+    if branch.is_empty() && !named.is_empty() {
+        let pr = named[0]
+        let number = either(item_number(if pr.starts_with("#") { pr[1..pr.len()] } else { pr }), match item_of_address(pr, "pull") { .Some((_, n)) => .Some(n), .None => .None })
+        if number is .Some(n) { branch = "pr-$n" }
+    }
+    if branch.is_empty() { branch = current_branch(root)? }
+    if !has_branch(root, branch) { fail forge_error("local branch $branch does not exist") }
+    let head = branch_setting(root, branch, "ompPrHeadRef")
+    if head.is_empty() { fail forge_error("branch $branch has no PR push metadata; check it out via op: pr_checkout first") }
+    let remote = filled(branch_setting(root, branch, "pushRemote")) ?? branch_setting(root, branch, "remote")
+    if remote.is_empty() { fail forge_error("branch $branch has no configured push remote") }
+    let (url, address) = (branch_setting(root, branch, "ompPrUrl"), git_line(root, ["remote", "get-url", remote.clone()]) ?? "")
+    let is_forced = is_set(args, "forceWithLease")
+    push_branch(root, branch, remote, head, is_forced)?
+    if item_of_address(url, "pull") is .Some((repo, n)) { forget_item(n, repo) }
+
+    let out: Vec<str> = ["# Pushed Pull Request Branch", ""]
+    for (label, value) in [("Local branch", branch.clone()), ("Remote", remote.clone()), ("Remote branch", head.clone()), ("Remote URL", address.clone()), ("PR", url.clone()), ("Force with lease", "$is_forced")] { field(mut out, label, value) }
+    out.push("")
+    out.push("Pushed $branch to $remote:$head.")
+    let o = omp.core.Obj.new()
+    for (key, value) in [("branch", branch.clone()), ("remote", remote.clone()), ("remoteBranch", head.clone())] { o.text(key, value) }
+    ForgeAnswer { text: lines_text(out), details: with_source(omp.core.Obj.done(move o), url) }
+}
