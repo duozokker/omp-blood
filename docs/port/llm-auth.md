@@ -344,7 +344,7 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Auth broker: server
 
-- [ ] AUTH-243 (P2) `omp auth-broker serve [--bind=…] [--trust-proxy-headers]` serves the local store on 127.0.0.1:8765 by default, logs to console only, and exits 0 on SIGINT/SIGTERM after in-flight refreshes are saved packages/coding-agent/src/cli/auth-broker-cli.ts:210
+- [x] AUTH-243 (P2) `omp auth-broker serve [--bind=…] [--trust-proxy-headers]` serves the local store on 127.0.0.1:8765 by default, logs to console only, and exits 0 on SIGINT/SIGTERM after in-flight refreshes are saved packages/coding-agent/src/cli/auth-broker-cli.ts:210
 - [x] AUTH-244 (P2) The bearer token is loaded or created in <config root>/auth-broker.token with mode 0600; every route except GET /v1/healthz needs `Authorization: Bearer`, else 401 {"error":"unauthorized"} packages/ai/src/auth-broker/server.ts:870
 - [x] AUTH-245 (P2) GET /v1/healthz returns {ok:true,version}; every response carries the broker version header `OMP-Auth-Broker-Version` packages/ai/src/auth-broker/server.ts:75
 - [x] AUTH-246 (P2) GET /v1/snapshot returns credentials (refresh tokens replaced by the sentinel) with ETag "<generation>" and Cache-Control no-store; If-None-Match plus wait long-polls up to 30s and answers 304 when unchanged packages/ai/src/auth-broker/server.ts:495
@@ -378,8 +378,8 @@ Tables that live in code and must be carried over as data: usage provider list a
 
 ### Auth gateway: access and lifecycle
 
-- [ ] AUTH-271 (P3) `omp auth-gateway serve` needs a configured broker (else `… requires OMP_AUTH_BROKER_URL …The gateway is itself a broker client.`), listens on 127.0.0.1:4000 by default and prints URL, token file and upstream broker packages/coding-agent/src/cli/auth-gateway-cli.ts:398
-- [ ] AUTH-272 (P3) Gateway token lives in <config root>/auth-gateway.token (0600); `token` prints it, --regenerate replaces it; --no-auth disables auth with a printed warning and cannot be combined with --clients packages/coding-agent/src/cli/auth-gateway-cli.ts:401
+- [x] AUTH-271 (P3) `omp auth-gateway serve` needs a configured broker (else `… requires OMP_AUTH_BROKER_URL …The gateway is itself a broker client.`), listens on 127.0.0.1:4000 by default and prints URL, token file and upstream broker packages/coding-agent/src/cli/auth-gateway-cli.ts:398
+- [x] AUTH-272 (P3) Gateway token lives in <config root>/auth-gateway.token (0600); `token` prints it, --regenerate replaces it; --no-auth disables auth with a printed warning and cannot be combined with --clients packages/coding-agent/src/cli/auth-gateway-cli.ts:401
 - [x] AUTH-273 (P3) OPTIONS is answered 204 with CORS headers without auth; GET /healthz returns {ok,version}; a bad bearer is 401 {"error":"unauthorized"}; a gateway token appearing outside Authorization is 400 `gateway bearer token outside Authorization` packages/ai/src/auth-gateway/server.ts:1118
 - [x] AUTH-274 (P3) --clients file maps name to {tokenSha256, models?, accounts?}; any unknown field or malformed entry rejects the whole file, errors never echo values packages/ai/src/auth-gateway/clients.ts:1
 - [x] AUTH-275 (P3) The clients file is re-read on a timer; a rejected new file refuses every client token until fixed (logged error) packages/coding-agent/src/cli/auth-gateway-cli.ts:157
@@ -414,9 +414,9 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-298 (P1) Paste-code providers also accept `Paste the address from your browser (or the code it shows):` while the callback server waits packages/coding-agent/src/cli/oauth-terminal.ts:1
 - [x] AUTH-299 (P1) Escape, Ctrl+C, SIGINT or closed stdin cancels with `Login cancelled` (`Login cancelled: stdin closed`); failures print `Login failed: …` and exit 1 packages/coding-agent/src/cli/oauth-terminal.ts:1
 - [x] AUTH-300 (P1) Success prints `Logged in to <name> as <email> (<org>)`, follow-up warnings (`<name> is off: the sign-in did not grant it. Run … to turn it on.`), `Manage omp's access: <url>`, `Credentials saved to <store>` and refreshes that provider's models; nothing stored prints `No credentials were stored for <name>.` packages/coding-agent/src/cli/login-cli.ts:1
-- [ ] AUTH-301 (P1) TUI /login [provider] opens the provider selector or logs in; a non-provider argument is fed to the pending flow as pasted redirect URL (`OAuth callback received; completing login…`, else `No OAuth login is waiting for a manual callback.`) packages/coding-agent/src/slash-commands/builtin-session.ts:829
-- [ ] AUTH-302 (P1) TUI /logout [provider] opens the account selector for removal; unknown provider warns `Unknown OAuth provider: <id>` packages/coding-agent/src/slash-commands/builtin-session.ts:858
-- [ ] AUTH-303 (P1) /usage (and `/usage show`) shows provider usage and limits; ACP gets the same as text packages/coding-agent/src/slash-commands/builtin-session.ts:588
+- [x] AUTH-301 (P1) TUI /login [provider] opens the provider selector or logs in; a non-provider argument is fed to the pending flow as pasted redirect URL (`OAuth callback received; completing login…`, else `No OAuth login is waiting for a manual callback.`) packages/coding-agent/src/slash-commands/builtin-session.ts:829
+- [x] AUTH-302 (P1) TUI /logout [provider] opens the account selector for removal; unknown provider warns `Unknown OAuth provider: <id>` packages/coding-agent/src/slash-commands/builtin-session.ts:858
+- [x] AUTH-303 (P1) /usage (and `/usage show`) shows provider usage and limits; ACP gets the same as text packages/coding-agent/src/slash-commands/builtin-session.ts:588
 - [x] AUTH-304 (P2) `omp auth export` prints {version:1, credentials} with all active secrets to stdout and warns on stderr about OAuth refresh tokens packages/coding-agent/src/commands/auth.ts:250
 - [x] AUTH-305 (P2) `omp auth import <file\|->` merges: OAuth replaces the same account, an API key replaces the provider's key, others kept; errors name the entry (`… is not valid JSON.`, wrong version, missing key, missing refresh token from a broker snapshot, unknown type) packages/coding-agent/src/commands/auth.ts:104
 - [x] AUTH-306 (P2) `omp auth key [<key>\|-]` prints the agent.db master key or installs one and re-encrypts under it packages/coding-agent/src/commands/auth.ts:1
@@ -448,14 +448,14 @@ Tables that live in code and must be carried over as data: usage provider list a
 - [x] AUTH-326 (P2) `auth-broker login <provider>` runs the flow against the local store and prints `Credentials saved to <agent.db>`; unknown id lists all known ids packages/coding-agent/src/cli/auth-broker-cli.ts:250
 - [x] AUTH-327 (P2) `auth-broker logout` and `list [--json]` remove stored credentials (`Logged out of <p>`, `No credentials stored.`) and list providers packages/coding-agent/src/cli/auth-broker-cli.ts:362
 - [x] AUTH-328 (P2) `auth-broker status` prints `OK <url> (version=…)` with skew note, `FAILED <url>: …`, or `No auth-broker configured (set OMP_AUTH_BROKER_URL to enable).` packages/coding-agent/src/cli/auth-broker-cli.ts:1105
-- [ ] AUTH-329 (P3) `login --via=user@host` runs ssh with `-L port:127.0.0.1:port`, ExitOnForwardFailure and OMP_AUTH_BROKER_CALLBACK_PORT; --dry-run prints the command; providers without a fixed callback port error `No known OAuth callback port for '<p>'. Use device-code flow on the broker host directly.` packages/coding-agent/src/cli/auth-broker-cli.ts:305
+- [x] AUTH-329 (P3) `login --via=user@host` runs ssh with `-L port:127.0.0.1:port`, ExitOnForwardFailure and OMP_AUTH_BROKER_CALLBACK_PORT; --dry-run prints the command; providers without a fixed callback port error `No known OAuth callback port for '<p>'. Use device-code flow on the broker host directly.` packages/coding-agent/src/cli/auth-broker-cli.ts:305
 - [x] AUTH-330 (P3) `auth-broker import <file\|dir>` reads CLIProxyAPI JSON files (claude→anthropic, codex→openai-codex, filename fallback, expiry parsing), skips disabled unless --include-disabled, with --provider and --dry-run packages/coding-agent/src/cli/auth-broker-cli.ts:398
 - [x] AUTH-331 (P3) `auth-broker migrate --from-local` uploads local API keys (--include-env adds env keys, --include-oauth moves OAuth logins) without overwriting newer broker logins, retires the local copy only after the broker refreshed it, else keeps it with a stated reason packages/coding-agent/src/cli/auth-broker-cli.ts:895
 
 ### Session wiring: broker configuration
 
 - [x] AUTH-332 (P1) Credential storage shows as the agent.db path, or `auth broker <url>`; device-bound and broker-local providers report local packages/coding-agent/src/session/auth-broker-config.ts:175
-- [ ] AUTH-333 (P1) Project-level config can never set the broker URL/token or unpause providers packages/coding-agent/src/config/model-settings.ts:122
+- [x] AUTH-333 (P1) Project-level config can never set the broker URL/token or unpause providers packages/coding-agent/src/config/model-settings.ts:122
 - [ ] AUTH-334 (P2) Changing broker settings swaps the credential store live (`Auth credential store switched after broker settings change`); failure keeps the current one with `Auth broker change not applied; keeping the current credential store` packages/coding-agent/src/session/auth-broker-config.ts:228
 - [x] AUTH-335 (P2) Non-interactive startup retries an unreachable broker printing `Waiting for auth broker at <url> (<msg>); retrying for up to <n>s...` packages/coding-agent/src/session/auth-broker-config.ts:353
 - [x] AUTH-336 (P2) An unreachable broker is a startup error that states it will not fall back to local credentials and names `omp auth-broker serve` and `omp config reset auth.broker.url`/`auth.broker.token` packages/coding-agent/src/session/auth-broker-config.ts:437
