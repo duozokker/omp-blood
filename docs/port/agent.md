@@ -85,7 +85,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [x] AGENT-039 (P1) Each tool emits `tool_execution_start{toolCallId,toolName,args,intent}`, `tool_execution_update{partialResult}`*, `tool_execution_end{result,isError}`. packages/agent/src/agent-loop.ts:4013
 - [ ] AGENT-040 (P1) Arguments are validated (and `beforeToolCall` run) before the assistant `message_end`, so a hook's argument rewrite is what history, events and execution all see; a validation failure becomes an error result with the validation text. packages/agent/src/agent-loop.ts:3499
 - [x] AGENT-041 (P1) Unknown tool: `Tool <name> not found`, plus `. Did you mean <x>?` or `. Closest available: a, b, c` for names sharing the last `__`/`_` segment (≥3 chars). packages/agent/src/agent-loop.ts:3342
-- [ ] AGENT-042 (P1) A blocked call (hook) errors with the block reason; a thrown error becomes an error result whose text is the error message. packages/agent/src/agent-loop.ts:4051
+- [x] AGENT-042 (P1) A blocked call (hook) errors with the block reason; a thrown error becomes an error result whose text is the error message. packages/agent/src/agent-loop.ts:4051
 - [x] AGENT-043 (P1) A user interrupt (abort) reaches every running tool; a call aborted before start answers `Tool was not executed because the run was aborted: <reason>.` packages/agent/src/agent-loop.ts:4500
 - [ ] AGENT-044 (P1) Queued steering during a batch aborts only `interruptible` (pure wait) tools and skips unstarted ones; other tools get a cooperative steering signal (auto-backgroundable work detaches) and are never killed. packages/agent/src/agent-loop.ts:3847
 - [x] AGENT-045 (P1) Skipped text: `Skipped due to queued user message. Do not count this skipped result as completed work or verification. After the queued message is handled on the next step, retry the skipped tool if it is still needed.` with variants for parent steering, system advisory, peer interrupt, queued aside and background completion. packages/agent/src/agent-loop.ts:4511
@@ -101,7 +101,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 ### Agent object, queues, pause, tool arguments
 
 - [x] AGENT-054 (P1) The agent refuses a second concurrent run: `Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.` (`continue` while busy likewise). packages/agent/src/agent.ts:138
-- [ ] AGENT-055 (P1) Two queues: steering (delivered at the next boundary inside the run) and follow-up (delivered only when the agent would stop). Each has mode `one-at-a-time` (default) or `all`. packages/agent/src/agent.ts:611
+- [x] AGENT-055 (P1) Two queues: steering (delivered at the next boundary inside the run) and follow-up (delivered only when the agent would stop). Each has mode `one-at-a-time` (default) or `all`. packages/agent/src/agent.ts:611
 - [ ] AGENT-056 (P1) Queued messages can be popped back last-in-first-out per queue (edit/dequeue key) and cleared per queue or all; clearing all also drops pending tool-choice directives. packages/agent/src/agent.ts:1972
 - [ ] AGENT-057 (P1) A queued batch dequeued but not yet in the transcript is restored to the front of its queue when the run aborts, and stays listed as pending until the request opens. packages/agent/src/agent.ts:1400
 - [x] AGENT-058 (P1) Tool arguments are validated against the tool schema (coercions from the validator); validation errors become the tool's error result. packages/agent/src/tool-arguments.ts:24
@@ -191,7 +191,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 
 - [x] AGENT-128 (P1) `/compact [mode] [focus]`: mode one of remote, snapcompact, handoff, spotlight, shake, smolscan, soft; non-mode first word means focus text; `/compact snapcompact|shake` with focus → `/compact <mode> does not take focus instructions.` packages/coding-agent/src/session/compaction/registry.ts:300
 - [ ] AGENT-129 (P1) Manual compaction aborts a live turn, emits `manual_compaction_start`/`_end`, ends the order with `soft` if missing, and resumes an interrupted turn afterwards. packages/coding-agent/src/session/session-maintenance.ts:1719
-- [ ] AGENT-130 (P1) Manual no-ops: `Already compacted`, `Nothing to compact (session too small)`, `Nothing to shake`; concurrent: `Compaction already in progress`; no model: `No model selected`. packages/coding-agent/src/session/session-maintenance.ts:2060
+- [x] AGENT-130 (P1) Manual no-ops: `Already compacted`, `Nothing to compact (session too small)`, `Nothing to shake`; concurrent: `Compaction already in progress`; no model: `No model selected`. packages/coding-agent/src/session/session-maintenance.ts:2060
 - [ ] AGENT-131 (P2) Cancelling yields `Compaction cancelled`; a session that changed while summarising discards with `Conversation changed while compacting; discarded the summary`. packages/coding-agent/src/session/session-maintenance.ts:2297
 - [ ] AGENT-132 (P2) Idle compaction (`compaction.idleEnabled` true, methods `["spotlight","shake"]`, ≥`idleThresholdTokens` 200000, after `idleTimeoutSeconds` 300 clamped 60–3600, or 5 s before a long-cache refresh); never while streaming. packages/coding-agent/src/session/compaction/idle-gate.ts:60
 - [ ] AGENT-133 (P2) Cold resume: on the next user turn after the cache expired, idle timeout passed or model switched, prefix-free methods run before sending; a pending chip previews method and tokens and can be cancelled. packages/coding-agent/src/session/session-maintenance.ts:3999
@@ -275,7 +275,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 
 - [x] AGENT-200 (P1) Enter while streaming queues a steer (delivered at the next tool/model boundary); the follow-up key queues a message delivered after the run would stop. packages/coding-agent/src/session/agent-session.ts:13299
 - [ ] AGENT-201 (P1) Queued chips stay listed until the transcript records them; `queue_update{steering,followUp,liveSteered}` is emitted only when the visible queue changes. packages/coding-agent/src/session/agent-session.ts:14697
-- [ ] AGENT-202 (P1) Dequeue shortcut pops the newest steer, else newest follow-up, with its hidden companions, back into the editor. packages/coding-agent/src/session/agent-session.ts:14855
+- [x] AGENT-202 (P1) Dequeue shortcut pops the newest steer, else newest follow-up, with its hidden companions, back into the editor. packages/coding-agent/src/session/agent-session.ts:14855
 - [ ] AGENT-203 (P1) Esc takes queued user messages back to the editor (restoring text, rich text, images); queued non-user work (advisor cards, custom messages) is recorded in the transcript without starting a turn. packages/coding-agent/src/session/agent-session.ts:14618
 - [x] AGENT-204 (P1) Submitting with an empty editor while streaming and input queued interrupts and sends the queue now. packages/coding-agent/src/session/agent-session.ts:14689
 - [ ] AGENT-205 (P2) Extension commands cannot be queued with steer/follow-up (error). packages/coding-agent/src/session/agent-session.ts:14099
@@ -315,7 +315,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 
 - [ ] AGENT-225 (P1) Switching model (`/model`, setModel) needs credentials (`No API key for p/id`), records a model_change entry (optionally persists the role), clears fallback state, resets provider sessions and reapplies the thinking level (model default). packages/coding-agent/src/session/model-controls.ts:284
 - [ ] AGENT-226 (P1) Cycle model forward/backward: through `--models` scoped models when set, else available models; role cycling walks the configured role order. packages/coding-agent/src/session/model-controls.ts:430
-- [ ] AGENT-227 (P1) Cycle thinking level through the model's supported levels (off, minimal, low, medium, high, xhigh, max, persistent, auto); emits `thinking_level_changed{thinkingLevel,configured}` and persists a thinking entry. packages/coding-agent/src/session/model-controls.ts:754
+- [x] AGENT-227 (P1) Cycle thinking level through the model's supported levels (off, minimal, low, medium, high, xhigh, max, persistent, auto); emits `thinking_level_changed{thinkingLevel,configured}` and persists a thinking entry. packages/coding-agent/src/session/model-controls.ts:754
 - [ ] AGENT-228 (P1) Level selectors accept unique prefixes; unsupported levels are clamped to the model; `off` on a model that requires effort becomes its lowest; metadata labels min/low(~2k)/medium(~8k)/high(~16k)/xhigh(~32k). packages/coding-agent/src/thinking/levels.ts:1
 - [ ] AGENT-229 (P1) New session level: role's level, else `defaultThinkingLevel` (`high`) if auto/persistent, else the model default. packages/coding-agent/src/thinking/levels.ts:1
 - [ ] AGENT-230 (P2) Temporary switches (prewalk, fallback, agent) are recorded with temporary/ephemeral roles and do not persist. packages/coding-agent/src/session/model-controls.ts:330
@@ -412,7 +412,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 ### Session tools
 
 - [ ] AGENT-302 (P1) The active tool set can change mid-session (settings, mode, MCP, extensions): the model is told via roster/mount notices with the next user prompt and the system prompt/tool schemas are rebuilt (`context.applyToolChangesImmediately` false defers head changes to protect the cache). packages/coding-agent/src/session/session-tools.ts:2540
-- [ ] AGENT-303 (P1) Tool calls are gated by approval mode/per-tool policy: ACP asks permission (`Tool call rejected by user (preference)`, `Permission request cancelled`), otherwise `Tool "X" requires approval, but <reason>.` packages/coding-agent/src/session/session-tools.ts:1649
+- [x] AGENT-303 (P1) Tool calls are gated by approval mode/per-tool policy: ACP asks permission (`Tool call rejected by user (preference)`, `Permission request cancelled`), otherwise `Tool "X" requires approval, but <reason>.` packages/coding-agent/src/session/session-tools.ts:1649
 - [ ] AGENT-304 (P1) A forced tool choice (plan decision, todo, external thinking, user force) is queued and served once; an aborted turn requeues or rejects it. packages/coding-agent/src/session/tool-choice-queue.ts:87
 - [ ] AGENT-305 (P2) MCP tools and server instructions refresh live; changed instructions are announced by a notice. packages/coding-agent/src/session/session-tools.ts:2663
 - [ ] AGENT-306 (P2) New skills found on an unknown-name lookup or `/reload` are adopted and announced; skills can be hidden per session. packages/coding-agent/src/session/session-tools.ts:2843

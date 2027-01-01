@@ -1,0 +1,202 @@
+/// The gateway's routes for vectors, ranking, pictures, speech, recordings and films (`auth-gateway/routes/`): one question, one answer.
+/// `omp.llm` asks the provider; here the login is chosen and, after a refusal, the next one.
+namespace omp.auth
+
+priv const MEDIA_ROUTES: str = "POST /v1/images/generations|POST /v1/images|POST /v1/images/edits|POST /v1/audio/speech|POST /v1/audio/transcriptions|POST /v1/embeddings|POST /v1/rerank|POST /v1/videos|GET /v1/videos/{id}|GET /v1/videos/{id}/content"
+
+priv fn is_media(a: GatewayAsk) -> bool { MEDIA_ROUTES.split("|").contains("${a.method} ${a.path}") || a.method == "GET" && a.path.starts_with("/v1/videos/") && a.path.len() > 11 }
+
+/// The name of the format in the log, and what failed when it did.
+priv fn media_words(k: MediaAsk) -> (str, str) {
+    match k {
+        .Vectors(_) => ("embeddings", "embeddings"), .Ranks(_) => ("rerank", "rerank"), .Pictures(_) => ("images", "image generation"), .Speech(_) => ("speech", "speech"), .Recording(_) => ("transcriptions", "transcription")
+        .Film(_) => ("video-submit", "video submit"), .FilmState(_) => ("video-poll", "video poll"), .FilmContent(_) => ("video-content", "video content"),
+    }
+}
+
+/// Why the model cannot do it, or `""`.
+priv fn misfit(ask: MediaAsk, m: omp.core.Model, name: str) -> str {
+    match ask {
+        .Vectors(_) => if m.api == "openai-embeddings" { "" } else { "Model $name does not support embeddings" },
+        .Ranks(_) => if m.api == "openrouter-rerank" { "" } else { "Model $name does not support reranking" },
+        .Pictures(_) => match m.api {
+            "openai-images" | "openrouter-images" | "google-generative-ai" => "",
+            "openai-responses" | "openai-codex-responses" => "Model $name requires a hosted image carrier, which the auth gateway cannot resolve",
+            _ => "Model $name does not support image generation",
+        },
+        .Speech(_) => if omp.llm.wire.is_speech_api(m.api) { "" } else {
+            let route = match omp.core.text_or(m.raw, "kind", "") { "image" => "/v1/images/generations", "stt" => "/v1/audio/transcriptions", "judge" => "/v1/systemone", _ => "" }
+            if route.is_empty() { "Model $name does not synthesize speech" } else { "Model $name does not synthesize speech; use POST $route" }
+        },
+        .Recording(_) => if omp.llm.wire.is_transcription_api(m.api) { "" } else if m.api == "local-inference" { "Model $name runs on-device only and cannot be served by the auth gateway" } else { "Model $name does not support audio transcription" },
+        .Film(_) => if m.api == "openrouter-video" { "" } else { "Model $name does not support video generation" },
+        _ => if m.api == "openrouter-video" { "" } else { "Model ${m.id} does not support video generation" },
+    }
+}
+
+/// An answer before it has its headers.
+priv struct MediaDone { bytes: Vec<u8>, mime: str = "application/json", status: u16 = 200, usage: omp.core.Usage = omp.core.Usage {}, tells_cost: bool = true }
+
+priv fn media_told(move o: omp.core.Obj, usage: omp.core.Usage) -> MediaDone { MediaDone { bytes: std.bytes.of_str(omp.core.Obj.encode(move o)), usage: usage.clone() } }
+
+priv fn film_told(c: omp.llm.wire.MediaCall, job: omp.llm.wire.VideoJob, origin: str, status: u16) -> MediaDone {
+    let name = film_name(c.model, job.id)
+    let o = omp.core.Obj.new()
+    o.text("id", name)
+    o.text("status", job.state)
+    o.text("polling_url", "$origin/v1/videos/$name")
+    o.text_opt("generation_id", job.generation_id)
+    if !job.content_urls.is_empty() { o.list("unsigned_urls", job.content_urls.map({ _ => std.json.Value.Str("$origin/v1/videos/$name/content") })) }
+    o.text_opt("error", job.error)
+    if job.cost is .Some(x) { let u = omp.core.Obj.new(); u.float("cost", x); o.put("usage", omp.core.Obj.done(move u)) }
+    let done = media_told(move o, omp.core.Usage { cost: omp.core.Cost { total: job.cost ?? 0.0 } })
+    done.status = status
+    done.tells_cost = status == 200 && job.cost is .Some(_)
+    done
+}
+
+/// Asks the provider once.
+priv fn media_once(c: omp.llm.wire.MediaCall, q: MediaAsked, origin: str) -> MediaDone needs { http.Client, std.sys.Clock, std.sys.Random } fails { omp.llm.Trouble } {
+    let o = omp.core.Obj.new()
+    let u = omp.core.Obj.new()
+    match q.ask {
+        .Vectors(ask) => {
+            let r = c.embed(ask)?
+            o.text("object", "list")
+            o.list("data", r.rows.map({ e =>
+                let row = omp.core.Obj.new()
+                row.text("object", "embedding")
+                row.uint("index", e.index)
+                row.put("embedding", e.vector.clone())
+                omp.core.Obj.done(move row)
+            }))
+            o.text("model", q.name)
+            u.uint("prompt_tokens", r.usage.input)
+            u.uint("total_tokens", r.usage.total)
+            if r.credits is .Some(x) { u.float("cost", x) }
+            o.put("usage", omp.core.Obj.done(move u))
+            media_told(move o, r.usage)
+        },
+        .Ranks(ask) => {
+            let r = c.rerank(ask)?
+            o.text("model", q.name)
+            o.list("results", r.rows.map({ x =>
+                let row = omp.core.Obj.new()
+                row.int("index", x.index)
+                row.float("relevance_score", x.score)
+                let text: Option<str> = if x.index >= 0 && x.index.to_u64() < ask.documents.len() { .Some(ask.documents[x.index.to_u64()].clone()) } else { x.document.clone() }
+                if ask.returns_documents == .Some(true) && text is .Some(t) { let d = omp.core.Obj.new(); d.text("text", t); row.put("document", omp.core.Obj.done(move d)) }
+                omp.core.Obj.done(move row)
+            }))
+            u.uint("total_tokens", r.usage.total)
+            u.float("cost", r.usage.cost.total)
+            o.put("usage", omp.core.Obj.done(move u))
+            media_told(move o, r.usage)
+        },
+        .Pictures(ask) => {
+            let r = c.draw(ask)?
+            o.uint("created", now_ms() / 1000)
+            o.list("data", r.images.map({ p => let row = omp.core.Obj.new(); row.text("b64_json", p.data); omp.core.Obj.done(move row) }))
+            u.uint("prompt_tokens", r.usage.input)
+            u.uint("completion_tokens", r.usage.output)
+            u.uint("total_tokens", r.usage.total)
+            u.float("cost", r.usage.cost.total)
+            o.put("usage", omp.core.Obj.done(move u))
+            media_told(move o, r.usage)
+        },
+        .Speech(ask) => { let r = c.speak(ask)?; MediaDone { bytes: r.audio.clone(), mime: r.mime.clone(), usage: r.usage.clone() } },
+        .Recording(ask) => {
+            let r = c.transcribe(ask)?
+            o.text("text", r.text)
+            o.text_opt("language", r.language)
+            if r.duration is .Some(x) { o.float("duration", x) }
+            if r.segments is .Some(x) { o.list("segments", x.clone()) }
+            if r.words is .Some(x) { o.list("words", x.clone()) }
+            u.uint("input_tokens", r.usage.input)
+            u.uint("output_tokens", r.usage.output)
+            u.uint("total_tokens", r.usage.total)
+            u.float("cost", r.usage.cost.total)
+            if r.seconds is .Some(x) { u.float("seconds", x) }
+            o.put("usage", omp.core.Obj.done(move u))
+            media_told(move o, r.usage)
+        },
+        .Film(ask) => film_told(c, c.submit_video(ask)?, origin, 202),
+        .FilmState(id) => film_told(c, c.poll_video(id)?, origin, 200),
+        .FilmContent(id) => {
+            let ask = http.ClientRequest.get("${base_or(c.model.base_url, "")}/videos/${encoded(id)}/content")
+            for (k, v) in c.headers([("Accept", "video/*")]).rows { ask = ask.with_header(k, v) ?? fail omp.llm.Trouble.of(.BadRequest, "The header $k has characters HTTP does not allow") }
+            let s = c.open(ask, 0, "video API error", .Envelope)?
+            let mime = s.header("content-type") ?? "application/octet-stream"
+            let bytes: Vec<u8> = []
+            let whole = try s.read_all(mut bytes)
+            s.close()
+            whole?
+            MediaDone { bytes, mime, tells_cost: false }
+        },
+    }
+}
+
+priv fn refusal_of_trouble(t: omp.llm.Trouble, m: omp.core.Model) -> GatewayRefusal {
+    // A wish the model has no field for, found before anything was sent.
+    if t.failure.kind == .BadRequest && t.failure.status == 0 { return bad_ask(t.message) }
+    refusal_of_reply(t.reply(m, 0))
+}
+
+priv fn media_reply(a: GatewayAsk, visit: Option<Visit>, has_left: || -> bool) -> http.Response
+    needs { Book, GatewayModels, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { GatewayRefusal }
+{
+    let started_ms = now_ms().to_i64()
+    let q = read_media(a)?
+    let m = named_model(q.name, "", visit) ?? fail no_such_model(q.name)
+    let why = misfit(q.ask, m, q.name)
+    if !why.is_empty() { fail bad_ask(why) }
+    let (format, failure) = media_words(q.ask)
+    // No conversation to go by: each model keeps to one login as long as that works.
+    let (session, first) = gateway_login(m.provider, m.id, uuid_of("${if format.starts_with("video") { "video" } else { format }}\0${m.key()}"), TierWish {}, visit, a.peer)?
+    let request_id = log_asked(a.peer, format, q.name, m, q.ask is .FilmContent(_), visit, first)?
+    let origin = "http://${gateway_header(a, "host") ?? "gateway"}"
+    let call = omp.llm.wire.MediaCall { model: m.clone(), credential: first.clone(), session_id: if q.ask is .Ranks(_) { "" } else { session.clone() }, xai_base: env("XAI_BASE_URL") ?? "" }
+    // Nothing to change for a provider that needs no key.
+    let tries: Vec<Attempts> = match first { .Some(c) => [Attempts.start(c)], .None => [] }
+    loop {
+        let got = try media_once(call, q, origin)
+        if has_left() { fail client_left() }
+        let t = match got {
+            .Ok(done) => {
+                let u = done.usage.clone()
+                let is_film_done = q.ask is .FilmState(_) && done.tells_cost
+                if is_film_done || u.input + u.output + u.cache_read + u.cache_write > 0 { burn_usage(burner_of(a), m, u) }
+                let r = http.Response.bytes(done.status, done.bytes.clone()).with_content_type(done.mime)
+                for (k, v) in answer_headers(m, request_id, started_ms, .Some(if done.tells_cost { u.cost.total } else { -1.0 })) { r = r.with_header(k, v) }
+                return if done.mime == "application/json" { r } else { r.with_header("Cache-Control", "no-store") }
+            },
+            .Err(t) => t,
+        }
+        let next: Option<omp.core.Credential> = .None
+        if call.credential is .Some(used) && !(t.failure.kind == .BadRequest && t.failure.status == 0) { next = tries[0].again(used, t.reply(m, now_ms().to_i64()), m, session) }
+        if next is .None {
+            let r = refusal_of_trouble(t, m)
+            tell(.Warn, "auth-gateway $failure failed", a.peer, [("format", format.clone()), ("error", r.message.clone())])
+            fail r
+        }
+        std.Log.log(.Debug, "", "auth-gateway rotated credential after provider error", [.Str("format", format), .Str("provider", m.provider), .Str("modelId", m.id)])
+        call.credential = next
+    }
+}
+
+priv fn media_answer(a: GatewayAsk, visit: Option<Visit>, has_left: || -> bool) -> http.Response
+    needs { Book, GatewayModels, http.Client, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    match move (try media_reply(a, visit, has_left)) { .Ok(r) => r, .Err(r) => coded_refusal(r) }
+}
+
+/// `{error: {code, type, message}}`, as these routes word it.
+priv fn coded_refusal(r: GatewayRefusal) -> http.Response {
+    let e = omp.core.Obj.new()
+    e.uint("code", r.status.to_u64())
+    e.text("type", r.kind)
+    e.text("message", r.message)
+    let o = omp.core.Obj.new()
+    o.put("error", omp.core.Obj.done(move e))
+    reply_json(r.status, omp.core.Obj.done(move o)).with_header("Cache-Control", "no-store")
+}

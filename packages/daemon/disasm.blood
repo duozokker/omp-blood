@@ -1,0 +1,706 @@
+/// Units of the kind `disasm`: one open database of a disassembler each, shared by every program of the user.
+///
+/// A unit has the lock of its database and a Python worker that runs in a session of its own, listens on a socket and answers
+/// one request after another, each a line of JSON. Clients send theirs over tunnels. Who retains the database keeps it open;
+/// the last one to let go closes it. The worker outlives the daemon, and the next one takes it back.
+namespace omp.daemon
+
+/// A starting worker gets this long until it listens.
+const CONNECT_MS: u64 = 30_000
+const CONNECT_RETRY_MS: u64 = 100
+/// A worker that was interrupted gets this long to answer before it is killed.
+const INTERRUPT_MS: u64 = 5_000
+/// A close with its last save, and a save that somebody waits for.
+const CLOSE_MS: u64 = 120_000
+/// How long a worker may take to end after it answered the close.
+const LEAVE_MS: u64 = 10_000
+/// Changes are saved after so long without a request.
+const AUTOSAVE_MS: u64 = 10_000
+/// A unit that could not be opened says why for so long.
+const LINGER_MS: u64 = 10_000
+const TAIL_LINES: u64 = 20
+const TAIL_OF_LOG: u64 = 65_536
+const WORKER_TOKEN: str = "OMP_DISASM_WORKER_TOKEN"
+
+/// A request for the worker. `conn` 0: the daemon's own.
+pub struct Ask {
+    conn: u64
+    id: u64 = 0
+    method: str
+    params: std.json.Value
+    until: Option<u64> = .None
+    /// Answered instead of what the worker says.
+    answer: Option<std.json.Value> = .None
+}
+
+pub linear struct Analysis {
+    unit: str
+    params: std.json.Value
+    tool: Disassembler
+    spot: Spot
+    /// Another one with every opening, so that an old handle does not fit a new one.
+    instance: str
+    token: str
+    endpoint: str
+    alias: str
+    started_ms: u64
+    /// At most one each.
+    locks: Vec<std.os.Fd>
+    peers: Vec<omp.collab.LocalPeer>
+    dial_at: u64
+    dial_until: u64
+    info: std.json.Value
+    opened: bool
+    /// An earlier daemon started the worker, so nobody knows what is unsaved.
+    adopted: bool
+    /// The first one is with the worker while `running`.
+    asks: Vec<Ask>
+    running: bool
+    /// The worker's number for it.
+    number: u64
+    running_since_ms: u64
+    interrupted_at: Option<u64>
+    /// Requests that wait for the database to open.
+    waiting: Vec<(u64, std.json.Value)>
+    /// The leases and the connections that hold them.
+    references: Vec<(str, u64)>
+    changed: bool
+    /// Code ran since the last save; it can change things without saying so.
+    ran_code: bool
+    save_at: Option<u64>
+    used_ms: u64
+    closing: bool
+    /// Somebody who let go wants it saved.
+    saves: bool
+    /// The close only saves if there is something to save.
+    saves_if_needed: bool
+    close_trouble: str
+    left_at: Option<u64>
+    /// Who let go last hears of it when the worker is gone.
+    farewell: Vec<(u64, u64, std.json.Value)>
+    /// Who wants to open it again hears then that it has to be started anew.
+    returning: Vec<(u64, u64)>
+    failure: str
+    linger_until: u64
+    /// Its process is gone and cleared away.
+    cleared: bool
+}
+
+// Words.
+
+priv fn disasm_policy(params: std.json.Value) -> Policy {
+    let idle = omp.core.uint_at(params, "idleCloseMs") ?? 900_000
+    Policy { hold: if idle > 0 { "leases" } else { "persist" }, idle_ms: idle, on_idle: "flush-stop", cap: .Some(std.num.max(1, omp.core.uint_at(params, "maxOpen") ?? 4)), survive: "detached" }
+}
+
+priv fn check_disasm(params: std.json.Value) fails { DaemonError } {
+    let runtime = omp.core.at(params, "runtime") ?? .Null
+    let known = Disassembler.named(omp.core.text_or(params, "backend", "")) is .Some(_) && Spot.from_json(omp.core.at(params, "loc") ?? .Null) is .Some(_)
+    if !known || omp.core.text_at(runtime, "pythonPath") is .None { refuse("Malformed disasm unit params")? }
+}
+
+priv fn letter(id: u64, value: std.json.Value) -> str {
+    let o = omp.core.Obj.new()
+    o.uint("id", id)
+    o.flag("ok", true)
+    o.put("result", value.clone())
+    omp.core.Obj.encode(move o)
+}
+
+priv fn refusal(id: u64, why: str, gone: bool) -> str {
+    let o = omp.core.Obj.new()
+    o.uint("id", id)
+    o.flag("ok", false)
+    o.text("error", why)
+    if gone { o.flag("gone", true) }
+    omp.core.Obj.encode(move o)
+}
+
+priv fn one(key: str, value: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.put(key, value.clone())
+    omp.core.Obj.done(move o)
+}
+
+fn Analysis.needs_save(a: Analysis) -> bool { a.changed || a.ran_code }
+fn Analysis.handle(a: Analysis) -> str { "dsm://${a.tool.id}/${a.spot.id}/${a.instance}" }
+
+/// How the database stands, for clients.
+fn Analysis.status(a: Analysis) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("id", a.spot.id)
+    o.text("ref", a.spot.name())
+    o.text("handle", a.handle())
+    o.uint("references", a.references.len())
+    if !a.spot.fat.is_null() { o.put("fat", a.spot.fat.clone()) }
+    o.text("idbPath", a.spot.open_path)
+    o.put("info", a.info.clone())
+    o.text("state", if a.opened { "open" } else { "opening" })
+    o.flag("busy", !a.opened || !a.asks.is_empty())
+    o.uint("lastUsed", if a.opened { a.used_ms } else { a.started_ms })
+    let now: std.json.Value = .Null
+    if a.opened && a.running {
+        let c = omp.core.Obj.new()
+        c.text("method", a.asks[0].method)
+        c.uint("startedAt", a.running_since_ms)
+        now = omp.core.Obj.done(move c)
+    }
+    o.put("current", now)
+    o.flag("dirty", a.opened && a.needs_save())
+    omp.core.Obj.done(move o)
+}
+
+priv fn no_info() -> std.json.Value {
+    let o = omp.core.Obj.new()
+    for key in ["module", "format", "arch"] { o.text(key, "") }
+    o.uint("bitness", 0)
+    omp.core.Obj.done(move o)
+}
+
+fn Analysis.learn(mut a: Analysis, v: std.json.Value) {
+    a.spot.open_path = omp.core.text_or(v, "idb", a.spot.open_path)
+    let o = omp.core.Obj.new()
+    for key in ["module", "format", "arch"] { o.text(key, omp.core.text_or(v, key, "")) }
+    o.uint("bitness", omp.core.uint_at(v, "bitness") ?? 0)
+    a.info = omp.core.Obj.done(move o)
+    a.opened = true
+}
+
+/// How the worker ended, with the last it wrote.
+priv fn exit_words(a: Analysis, code: Option<i64>, log: str) -> str needs { std.sys.Fs } {
+    let size = size_of(log)
+    let text = std.text.from_utf8_lossy(read_part(log, size.saturating_sub(TAIL_OF_LOG), TAIL_OF_LOG).view_of()).trim_end().clone()
+    let lines = text.split("\n").map({ l => l.clone() })
+    let from = lines.len().saturating_sub(TAIL_LINES)
+    let tail = std.text.join(lines.slice(from, lines.len()), "\n")
+    let how = match code { .Some(n) => "code $n", .None => "unknown code" }
+    "${a.tool.label} worker for ${a.spot.id} exited ($how)${if tail.is_empty() { "" } else { ": $tail" }}"
+}
+
+fn Table.analysis_of(t: Table, i: u64) -> Option<u64> {
+    for n in 0..t.analyses.len_linear() { if t.analyses[n].unit == t.units[i].card.id { return .Some(n) } }
+    .None
+}
+
+fn Table.answer_line(mut t: Table, conn: u64, line: str) { if conn != 0 { t.letters.push((conn, line.clone())) } }
+
+fn Table.say_closing(mut t: Table, n: u64, conn: u64, id: u64) {
+    t.answer_line(conn, refusal(id, "${t.analyses[n].tool.label} database ${t.analyses[n].spot.id} is closing", true))
+}
+
+// The start.
+
+/// Writes the worker where its interpreter finds it, once for every version.
+priv fn stage_worker(dir: str, id: str, script: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let sum = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(script).view_of()))
+    let path = std.path.join(dir, "$id-${sum[0..16]}.py")
+    if (std.sys.Fs.read_text(path) ?? "") == script { return path }
+    let part = "$path.${new_id()}"
+    std.sys.write_text(part, script)?
+    std.sys.Fs.rename(part, path)?
+    path
+}
+
+pub fn Table.begin_disasm(mut t: Table, i: u64, params: std.json.Value, now: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, pty.PtySys } {
+    let .Some(tool) = Disassembler.named(omp.core.text_or(params, "backend", "")) else { return }
+    let .Some(spot) = Spot.from_json(omp.core.at(params, "loc") ?? .Null) else { return }
+    let unit = t.units[i].card.id.clone()
+    t.add_analysis(unit, params, tool, spot, new_id(), now)
+    let n = t.analyses.len_linear() - 1
+    match (try t.prepare_worker(n, now)) {
+        .Ok(p) => {
+            t.units[i].program = .Some(p)
+            t.launch(i, now)
+        },
+        .Err(e) => t.fail_opening(i, n, e.message, now),
+    }
+    if t.units[i].card.state.is_over() { return }
+    t.units[i].card.state = .Ready
+    t.units[i].card.ready_ms = .Some(unix_ms())
+    t.changed(i)
+}
+
+fn Table.add_analysis(mut t: Table, unit: str, params: std.json.Value, tool: Disassembler, spot: Spot, instance: str, now: u64) needs { std.sys.Clock } {
+    t.analyses.push_linear(Analysis {
+        unit: unit.clone(), params: params.clone(), tool: tool.clone(), spot: spot.clone(), instance: instance.clone(), token: "", endpoint: "", alias: "", started_ms: unix_ms()
+        locks: Vec.new_linear<std.os.Fd>(), peers: Vec.new_linear<omp.collab.LocalPeer>(), dial_at: now, dial_until: now + CONNECT_MS, info: no_info(), opened: false, adopted: false
+        asks: [], running: false, number: unix_ms() * 1000, running_since_ms: 0, interrupted_at: .None, waiting: [], references: [], changed: false, ran_code: false, save_at: .None, used_ms: unix_ms()
+        closing: false, saves: false, saves_if_needed: false, close_trouble: "", left_at: .None, farewell: [], returning: [], failure: "", linger_until: 0, cleared: false
+    })
+}
+
+/// Takes the lock, lays out the files and says how the worker is called.
+fn Table.prepare_worker(mut t: Table, n: u64, now: u64) -> Program needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { DaemonError } {
+    let label = t.analyses[n].tool.label.clone()
+    let spot = t.analyses[n].spot.clone()
+    if !spot.in_place { std.sys.Fs.make_dir_all(spot.dir) catch { e => fail io_trouble(e) } }
+    match move (lock_spot(spot) catch { e => fail io_trouble(e) }) {
+        .Some(fd) => t.analyses[n].locks.push_linear(move fd),
+        .None => fail DaemonError { message: "$label database ${spot.id} is in use by another process" },
+    }
+    prepare_spot(t.analyses[n].tool, t.home, mut spot)?
+    t.analyses[n].spot = spot.clone()
+    let dir = t.place.module("disasm")
+    omp.collab.private_dir(t.place.module("")) catch { e => fail io_trouble(e) }
+    omp.collab.private_dir(dir) catch { e => fail io_trouble(e) }
+    let id = t.analyses[n].tool.id.clone()
+    let .Some((_, text)) = t.workers.find({ w => w.0 == id }) else { fail DaemonError { message: "not ported yet: the worker of $label" } }
+    let script = stage_worker(dir, id, text) catch { e => fail io_trouble(e) }
+    let endpoint = omp.collab.endpoint(dir, "worker-${t.analyses[n].unit}")
+    if endpoint.starts_with("/tmp/omp-") { omp.collab.private_dir(std.path.parent(endpoint) ?? "") catch { e => fail io_trouble(e) } }
+    let _ = try std.sys.Fs.remove(endpoint)
+    t.analyses[n].endpoint = endpoint.clone()
+    if t.analyses[n].tool.needs_alias {
+        let alias = "/tmp/omp-$id-project-${new_id()}"
+        std.sys.Fs.create_dir_mode(alias, 0o700) catch { e => fail io_trouble(e) }
+        t.analyses[n].alias = alias.clone()
+        std.sys.Fs.symlink(spot.dir, std.path.join(alias, "project")) catch { e => fail io_trouble(e) }
+    }
+    t.analyses[n].token = new_id()
+    let first = omp.core.Obj.new()
+    first.text("path", spot.open_path)
+    first.flag("new", spot.is_new)
+    first.text("binary", spot.staged)
+    first.text("project", if t.analyses[n].alias.is_empty() { spot.dir.clone() } else { std.path.join(t.analyses[n].alias, "project") })
+    t.analyses[n].asks.push(Ask { conn: 0, method: "open", params: omp.core.Obj.done(move first) })
+    t.analyses[n].dial_until = now + CONNECT_MS
+    let runtime = omp.core.at(t.analyses[n].params, "runtime") ?? .Null
+    let p = Program { application: omp.core.text_or(runtime, "pythonPath", ""), args: ["-u", script, "--socket", endpoint], cwd: spot.dir.clone() }
+    if omp.core.at(runtime, "env") is .Some(env) { omp.core.each_field(env, { k, v => if v.as_str() is .Some(text) { p.env.push((k.clone(), text.clone())) } }) }
+    p.env.push((WORKER_TOKEN.clone(), t.analyses[n].token.clone()))
+    p
+}
+
+/// The database cannot be opened. All who wait hear why, and for a while everybody who comes.
+fn Table.fail_opening(mut t: Table, i: u64, n: u64, why: str, now: u64) needs { std.sys.Fs, std.sys.Process } {
+    if !t.analyses[n].failure.is_empty() { return }
+    t.analyses[n].failure = why.clone()
+    t.analyses[n].linger_until = now + LINGER_MS
+    for (conn, request) in std.mem.take(mut t.analyses[n].waiting) { t.answer_line(conn, refusal(omp.core.uint_at(request, "id") ?? 0, why, false)) }
+    t.analyses[n].asks = []
+    t.analyses[n].running = false
+    t.kill_worker(i)
+}
+
+fn Table.kill_worker(mut t: Table, i: u64) needs { std.sys.Fs, std.sys.Process } { signal_all(t.reached(i, true), 9) }
+
+// A turn.
+
+pub fn Table.tend_disasm(mut t: Table, i: u64, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } {
+    let n = t.analysis_of(i) ?? return
+    if !t.analyses[n].failure.is_empty() {
+        if now >= t.analyses[n].linger_until {
+            let why = t.analyses[n].failure.clone()
+            t.settle(i, .Some(1), why, now)
+        }
+        return
+    }
+    if t.analyses[n].cleared { return }
+    t.reach_worker(i, n, now)
+    t.hear_worker(i, n, now)
+    // What the worker said may have ended everything.
+    let n = t.analysis_of(i) ?? return
+    if t.analyses[n].failure.is_empty() { t.go_on(i, n, now) }
+}
+
+fn Table.reach_worker(mut t: Table, i: u64, n: u64, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix } {
+    if t.analyses[n].peers.len_linear() > 0 || now < t.analyses[n].dial_at { return }
+    t.analyses[n].dial_at = now + CONNECT_RETRY_MS
+    if move (try omp.collab.call_local(t.analyses[n].endpoint)) is .Ok(peer) {
+        let sent = try peer.send(one("token", .Str(t.analyses[n].token.clone())).encode(), std.sys.Clock.now() + 1_000_000_000)
+        if sent is .Ok(_) { t.analyses[n].peers.push_linear(move peer) } else { omp.collab.LocalPeer.close(move peer) }
+        return
+    }
+    if now < t.analyses[n].dial_until { return }
+    let why = "${t.analyses[n].tool.label} worker for ${t.analyses[n].spot.id} did not accept a connection within ${CONNECT_MS / 1000}s; see ${log_file(t.place.logs(t.units[i].card.id))}"
+    if t.analyses[n].opened { t.kill_worker(i) } else { t.fail_opening(i, n, why, now) }
+}
+
+fn Table.hear_worker(mut t: Table, i: u64, n: u64, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    while t.analyses[n].peers.len_linear() > 0 {
+        match t.analyses[n].peers[0].take(MOST_WAITING) {
+            .Nothing => return,
+            .Line { text } => t.take_answer(i, n, std.json.Value.parse(text) ?? .Null, now),
+            .Gone { .. } => {
+                t.hang_up_worker(n)
+                t.analyses[n].dial_at = now
+                t.analyses[n].dial_until = now + CONNECT_MS
+                // One that is over or being ended tells by its exit.
+                if !t.units[i].stopping.is_empty() && !t.analyses[n].opened { return }
+                if t.reached(i, false).is_empty() { return }
+                // The worker keeps its database; only the answer is lost.
+                if t.analyses[n].running && t.analyses[n].left_at is .None {
+                    let ask = t.take_first(n)
+                    let why = "${t.analyses[n].tool.label} worker connection for ${t.analyses[n].spot.id} dropped"
+                    if ask.method == "open" || ask.method == "status" { t.fail_opening(i, n, why, now) } else if ask.method == "close" { t.close_failed(i, n, why) } else { t.answer_line(ask.conn, refusal(ask.id, why, false)) }
+                }
+                return
+            },
+        }
+    }
+}
+
+fn Table.hang_up_worker(mut t: Table, n: u64) needs { std.sys.Net } {
+    while t.analyses[n].peers.len_linear() > 0 { if move (try t.analyses[n].peers.swap_remove(0)) is .Ok(p) { omp.collab.LocalPeer.close(move p) } }
+}
+
+/// Takes the request off that the worker was busy with.
+fn Table.take_first(mut t: Table, n: u64) -> Ask {
+    let ask = t.analyses[n].asks[0].clone()
+    let _ = try t.analyses[n].asks.remove(0)
+    t.analyses[n].running = false
+    t.analyses[n].interrupted_at = .None
+    ask
+}
+
+fn Table.take_answer(mut t: Table, i: u64, n: u64, v: std.json.Value, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    // Also an answer to a request of the daemon before this one.
+    if !t.analyses[n].running || omp.core.uint_at(v, "id") != .Some(t.analyses[n].number) { return }
+    let ask = t.take_first(n)
+    t.analyses[n].used_ms = unix_ms()
+    t.units[i].used = now
+    if omp.core.flag_at(v, "ok") == .Some(true) {
+        if omp.core.flag_at(v, "dirty") is .Some(dirty) { t.analyses[n].changed = dirty }
+        let result = omp.core.at(v, "result") ?? .Null
+        match ask.method {
+            "open" => t.now_open(i, n, result, now),
+            "status" => if omp.core.flag_at(result, "open") == .Some(true) {
+                t.analyses[n].ran_code = true
+                t.now_open(i, n, result, now)
+            } else { t.fail_opening(i, n, "${t.analyses[n].tool.label} worker for ${t.analyses[n].spot.id} lost its database across a daemon restart", now) },
+            "close" => t.analyses[n].left_at = .Some(now),
+            _ => {
+                if ask.method == "exec" { t.analyses[n].ran_code = true }
+                if ask.method == "save" { t.analyses[n].ran_code = false }
+                t.answer_line(ask.conn, letter(ask.id, ask.answer ?? result))
+            },
+        }
+    } else {
+        let inner = omp.core.at(v, "error") ?? .Null
+        let why = omp.core.text_or(inner, "message", "${t.analyses[n].tool.label} worker request failed")
+        match ask.method {
+            "open" | "status" => t.fail_opening(i, n, why, now),
+            "close" => t.close_failed(i, n, why),
+            _ => t.answer_line(ask.conn, refusal(ask.id, why, false)),
+        }
+    }
+    t.analyses[n].save_at = if t.analyses[n].opened && t.analyses[n].changed && t.analyses[n].asks.is_empty() && !t.analyses[n].closing { .Some(now + AUTOSAVE_MS) } else { .None }
+}
+
+fn Table.now_open(mut t: Table, i: u64, n: u64, v: std.json.Value, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    t.analyses[n].learn(v)
+    t.changed(i)
+    for (conn, request) in std.mem.take(mut t.analyses[n].waiting) { t.answer_disasm(i, n, conn, request, now) }
+}
+
+fn Table.close_failed(mut t: Table, i: u64, n: u64, why: str) needs { std.sys.Fs, std.sys.Process } {
+    t.analyses[n].close_trouble = why.clone()
+    t.kill_worker(i)
+}
+
+/// Moves the queue: what waited too long goes, the next one is sent, and one that takes too long is interrupted.
+fn Table.go_on(mut t: Table, i: u64, n: u64, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let first: u64 = if t.analyses[n].running { 1 } else { 0 }
+    let k = first
+    while k < t.analyses[n].asks.len() {
+        let ask = t.analyses[n].asks[k].clone()
+        if ask.conn == 0 || !(ask.until is .Some(at) && now >= at) {
+            k += 1
+            continue
+        }
+        let _ = try t.analyses[n].asks.remove(k)
+        let what = "${t.analyses[n].tool.label} ${t.analyses[n].spot.id} busy"
+        let why = if t.analyses[n].running { "$what: ${t.analyses[n].asks[0].method} running for ${(unix_ms() - t.analyses[n].running_since_ms + 500) / 1000}s; retry later or raise timeout" } else { "$what: queued requests did not finish in time" }
+        t.answer_line(ask.conn, refusal(ask.id, why, false))
+    }
+    if t.analyses[n].save_at is .Some(at) && now >= at {
+        t.analyses[n].save_at = .None
+        if t.analyses[n].asks.is_empty() && !t.analyses[n].closing { t.analyses[n].asks.push(Ask { conn: 0, method: "save", params: empty(), until: .Some(now + CLOSE_MS) }) }
+    }
+    if !t.analyses[n].running && !t.analyses[n].asks.is_empty() && t.analyses[n].peers.len_linear() > 0 { t.send_next(n) }
+    if t.analyses[n].running {
+        if t.analyses[n].interrupted_at is .Some(at) {
+            if now >= at + INTERRUPT_MS {
+                let ask = t.take_first(n)
+                let why = "${t.analyses[n].tool.label} ${ask.method} did not stop after interrupt; worker killed, changes since the last save are lost"
+                if ask.method == "close" { t.analyses[n].close_trouble = why } else { t.answer_line(ask.conn, refusal(ask.id, why, false)) }
+                t.kill_worker(i)
+            }
+        } else if t.analyses[n].asks[0].until is .Some(at) && now >= at { t.interrupt_worker(i, n, now) }
+    }
+    if t.analyses[n].left_at is .Some(at) && now >= at + LEAVE_MS { t.kill_worker(i) }
+}
+
+fn Table.send_next(mut t: Table, n: u64) needs { std.sys.Clock, std.sys.Net } {
+    if t.analyses[n].asks[0].method == "close" {
+        let saves = if t.analyses[n].saves_if_needed { t.analyses[n].needs_save() } else { t.analyses[n].saves }
+        t.analyses[n].asks[0].params = one("save", .Bool(saves))
+    }
+    t.analyses[n].number += 1
+    t.analyses[n].running = true
+    t.analyses[n].running_since_ms = unix_ms()
+    t.analyses[n].interrupted_at = .None
+    t.analyses[n].save_at = .None
+    let o = omp.core.Obj.new()
+    o.uint("id", t.analyses[n].number)
+    o.text("method", t.analyses[n].asks[0].method)
+    o.put("params", t.analyses[n].asks[0].params.clone())
+    // A line that does not go out is noticed when the connection is read.
+    let _ = try t.analyses[n].peers[0].send(omp.core.Obj.encode(move o), std.sys.Clock.now() + 1_000_000_000)
+}
+
+fn Table.interrupt_worker(mut t: Table, i: u64, n: u64, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } {
+    if t.analyses[n].interrupted_at is .Some(_) { return }
+    t.analyses[n].interrupted_at = .Some(now)
+    if t.analyses[n].tool.hears_interrupts {
+        if t.analyses[n].peers.len_linear() > 0 { let _ = try t.analyses[n].peers[0].send(one("interrupt", std.json.Value.from_u64(t.analyses[n].number)).encode(), std.sys.Clock.now() + 1_000_000_000) }
+        return
+    }
+    let pids = t.units[i].card.pids
+    if !pids.is_empty() { signal_all(t.reached(i, false).filter({ p => p.pid == pids[0] }), 2) }
+}
+
+// Clients.
+
+pub fn Table.is_disasm_busy(t: Table, i: u64) -> bool {
+    let n = t.analysis_of(i) ?? return false
+    if t.analyses[n].closing { return false }
+    !t.analyses[n].opened || !t.analyses[n].asks.is_empty() || !t.analyses[n].references.is_empty()
+}
+
+pub fn Table.hear_disasm(mut t: Table, i: u64, conn: u64, line: str, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let n = t.analysis_of(i) ?? return
+    let v = std.json.Value.parse(line) ?? return
+    if omp.core.uint_at(v, "id") is .None { return }
+    t.answer_disasm(i, n, conn, v, now)
+}
+
+fn Table.answer_disasm(mut t: Table, i: u64, n: u64, conn: u64, v: std.json.Value, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let id = omp.core.uint_at(v, "id") ?? 0
+    let op = omp.core.text_or(v, "op", "")
+    let closing = t.analyses[n].closing || t.units[i].card.state == .Stopping
+    if op == "cancel" {
+        let target = omp.core.uint_at(v, "target") ?? return
+        for k in 0..t.analyses[n].asks.len() {
+            if t.analyses[n].asks[k].conn != conn || t.analyses[n].asks[k].id != target { continue }
+            if k == 0 && t.analyses[n].running { t.interrupt_worker(i, n, now) } else {
+                let _ = try t.analyses[n].asks.remove(k)
+                t.answer_line(conn, refusal(target, "Operation aborted", false))
+            }
+            return
+        }
+        return
+    }
+    if op == "open" && closing {
+        t.analyses[n].returning.push((conn, id))
+        return
+    }
+    if closing { return t.say_closing(n, conn, id) }
+    if op == "status" { return t.answer_line(conn, letter(id, t.analyses[n].status())) }
+    if !t.analyses[n].failure.is_empty() { return t.answer_line(conn, refusal(id, t.analyses[n].failure, false)) }
+    if !t.analyses[n].opened {
+        t.analyses[n].waiting.push((conn, v.clone()))
+        return
+    }
+    t.units[i].used = now
+    match op {
+        "open" => t.answer_line(conn, letter(id, t.analyses[n].status())),
+        "retain" => {
+            let handle = t.analyses[n].handle()
+            if omp.core.text_or(v, "handle", "") != handle { return t.answer_line(conn, refusal(id, "dsm handle has expired; the original database is no longer open", false)) }
+            let lease = new_id()
+            t.analyses[n].references.push((lease.clone(), conn))
+            let o = omp.core.Obj.new()
+            o.text("lease", lease)
+            o.text("handle", handle)
+            o.uint("references", t.analyses[n].references.len())
+            t.answer_line(conn, letter(id, omp.core.Obj.done(move o)))
+        },
+        "release" => {
+            let lease = omp.core.text_or(v, "lease", "")
+            let before = t.analyses[n].references.len()
+            t.analyses[n].references = t.analyses[n].references.filter({ r => !(r.0 == lease && r.1 == conn) })
+            let left = t.analyses[n].references.len()
+            if left == before { return t.answer_line(conn, refusal(id, "Database reference is not owned by this connection or was already released", false)) }
+            if omp.core.flag_at(v, "save") ?? false { t.analyses[n].saves = true }
+            let answer = one("references", std.json.Value.from_u64(left))
+            if left > 0 { return t.answer_line(conn, letter(id, answer)) }
+            t.analyses[n].farewell.push((conn, id, answer))
+            t.close_released(i, n, now)
+        },
+        "close" => {
+            let held = t.analyses[n].references.len()
+            if held > 0 { return t.answer_line(conn, refusal(id, "Database has $held active dsm references; each owner must close its own handle", false)) }
+            if omp.core.flag_at(v, "save") ?? false { t.analyses[n].saves = true }
+            t.analyses[n].farewell.push((conn, id, one("closed", .Bool(true))))
+            t.close_released(i, n, now)
+        },
+        "flush" => {
+            if !t.analyses[n].needs_save() { return t.answer_line(conn, letter(id, one("saved", .Bool(false)))) }
+            t.analyses[n].asks.push(Ask { conn, id, method: "save", params: empty(), until: .Some(now + CLOSE_MS), answer: .Some(one("saved", .Bool(true))) })
+        },
+        "call" => {
+            let method = omp.core.text_or(v, "method", "")
+            if !["view", "exec", "rename", "comment", "set_type", "make_function", "save"].any({ m => m == method }) { return }
+            let until: Option<u64> = match omp.core.uint_at(v, "timeoutMs") { .Some(ms) => .Some(now + ms), .None => .None }
+            t.analyses[n].save_at = .None
+            t.analyses[n].asks.push(Ask { conn, id, method, params: omp.core.at(v, "params") ?? empty(), until })
+        },
+        _ => {},
+    }
+}
+
+/// Nobody holds it any more, so it is closed.
+fn Table.close_released(mut t: Table, i: u64, n: u64, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if t.analyses[n].closing { return }
+    t.units[i].stopping = "worker exited"
+    t.begin_close(i, n, now)
+    t.units[i].card.state = .Stopping
+    t.units[i].card.idle_ms = .None
+    t.units[i].idle_at = .None
+    t.changed(i)
+}
+
+/// The last request. If even that takes too long, [[Table.press]] ends the process.
+fn Table.begin_close(mut t: Table, i: u64, n: u64, now: u64) {
+    t.analyses[n].closing = true
+    t.analyses[n].save_at = .None
+    t.analyses[n].asks.push(Ask { conn: 0, method: "close", params: empty(), until: .Some(now + CLOSE_MS) })
+    t.units[i].kill_at = .Some(now + CLOSE_MS + INTERRUPT_MS + LEAVE_MS)
+    t.units[i].give_up_at = .Some(now + CLOSE_MS + INTERRUPT_MS + LEAVE_MS + 1_000)
+}
+
+pub fn Table.stop_disasm(mut t: Table, i: u64, why: str, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let n = t.analysis_of(i) ?? return false
+    if !t.analyses[n].failure.is_empty() || t.units[i].card.pids.is_empty() {
+        t.units[i].give_up_at = .Some(now)
+        return true
+    }
+    // An analysis nobody will read is not worth waiting for. What an earlier daemon started may hold changes.
+    if !t.analyses[n].opened && !t.analyses[n].adopted { return false }
+    if t.analyses[n].closing { return true }
+    t.analyses[n].saves_if_needed = true
+    if (why == "idle" || why == "evicted") && t.analyses[n].needs_save() { t.analyses[n].asks.push(Ask { conn: 0, method: "save", params: empty(), until: .Some(now + CLOSE_MS) }) }
+    t.begin_close(i, n, now)
+    true
+}
+
+pub fn Table.lose_disasm_tunnel(mut t: Table, i: u64, conn: u64, is_last: bool, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let n = t.analysis_of(i) ?? return
+    t.analyses[n].waiting = t.analyses[n].waiting.filter({ w => w.0 != conn })
+    let runs = t.analyses[n].running && t.analyses[n].asks[0].conn == conn
+    if runs { t.interrupt_worker(i, n, now) }
+    let kept: Vec<Ask> = []
+    for k in 0..t.analyses[n].asks.len() { if (k == 0 && runs) || t.analyses[n].asks[k].conn != conn { kept.push(t.analyses[n].asks[k].clone()) } }
+    t.analyses[n].asks = kept
+    if t.units[i].card.state.is_over() || t.units[i].card.state == .Stopping || !t.analyses[n].failure.is_empty() { return }
+    if !t.analyses[n].opened && !t.analyses[n].adopted {
+        if is_last { t.stop(i, 2_000, "abandoned while opening", now) }
+        return
+    }
+    let before = t.analyses[n].references.len()
+    t.analyses[n].references = t.analyses[n].references.filter({ r => r.1 != conn })
+    if t.analyses[n].references.len() == before { return }
+    // Who vanished cannot say whether the changes were meant.
+    t.analyses[n].saves = true
+    if t.analyses[n].references.is_empty() { t.close_released(i, n, now) }
+}
+
+// The end.
+
+/// The process is gone: lets go of the lock and removes what was only for it.
+fn Table.clear_away(mut t: Table, n: u64) needs { std.sys.Fs, std.sys.Net } {
+    if t.analyses[n].cleared { return }
+    t.analyses[n].cleared = true
+    t.hang_up_worker(n)
+    if !t.analyses[n].endpoint.is_empty() { let _ = try std.sys.Fs.remove(t.analyses[n].endpoint) }
+    if !t.analyses[n].alias.is_empty() { let _ = try std.sys.Fs.remove_tree(t.analyses[n].alias) }
+    let owns = t.analyses[n].locks.len_linear() > 0
+    if owns && !t.analyses[n].opened && !t.analyses[n].adopted && !t.analyses[n].spot.in_place && t.analyses[n].spot.is_new { t.analyses[n].spot.sweep() }
+    while t.analyses[n].locks.len_linear() > 0 { if move (try t.analyses[n].locks.swap_remove(0)) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) } }
+}
+
+pub fn Table.end_disasm(mut t: Table, i: u64, code: Option<i64>, error: str, now: u64) -> Option<(Option<i64>, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let n = t.analysis_of(i) ?? return .Some((code, error.clone()))
+    // The answer to a close is often still on its way.
+    if !t.analyses[n].cleared && t.analyses[n].failure.is_empty() { t.hear_worker(i, n, now) }
+    let asked = !t.units[i].stopping.is_empty()
+    let words = if error.is_empty() { exit_words(t.analyses[n], code, log_file(t.place.logs(t.units[i].card.id))) } else { error.clone() }
+    if !asked && !t.analyses[n].opened { t.fail_opening(i, n, words, now) }
+    t.clear_away(n)
+    if !t.analyses[n].failure.is_empty() && !asked && now < t.analyses[n].linger_until {
+        t.units[i].card.pids = []
+        return .None
+    }
+    let label = "${t.analyses[n].tool.label} database ${t.analyses[n].spot.id}"
+    for (conn, request) in t.analyses[n].waiting.clone() { t.answer_line(conn, refusal(omp.core.uint_at(request, "id") ?? 0, "$label was stopped while opening", false)) }
+    for ask in t.analyses[n].asks.clone() { t.answer_line(ask.conn, refusal(ask.id, words, false)) }
+    let trouble = t.analyses[n].close_trouble.clone()
+    let was_closed = t.analyses[n].left_at is .Some(_)
+    for (conn, id, value) in t.analyses[n].farewell.clone() { t.answer_line(conn, if was_closed { letter(id, value) } else { refusal(id, if trouble.is_empty() { words.clone() } else { trouble.clone() }, false) }) }
+    for (conn, id) in t.analyses[n].returning.clone() { t.say_closing(n, conn, id) }
+    let failure = t.analyses[n].failure.clone()
+    if move (try t.analyses.swap_remove(n)) is .Ok(a) { drop_analysis(move a) }
+    if failure.is_empty() { .Some((code, error.clone())) } else { .Some((.Some(1), failure)) }
+}
+
+/// Lets go of an analysis; its worker goes on.
+priv fn drop_analysis(move a: Analysis) needs { std.sys.Fs, std.sys.Net } {
+    let Analysis { locks, peers, .. } = move a
+    peers.drain_with(|move p| omp.collab.LocalPeer.close(move p))
+    locks.drain_with(|move fd| std.sys.Fs.close_quiet(move fd))
+}
+
+// From one daemon to the next.
+
+pub fn Table.disasm_state(t: Table, i: u64) -> std.json.Value {
+    let n = t.analysis_of(i) ?? return .Null
+    let o = omp.core.Obj.new()
+    o.put("params", t.analyses[n].params.clone())
+    o.text("instance", t.analyses[n].instance)
+    o.uint("startedAt", t.analyses[n].started_ms)
+    let w = omp.core.Obj.new()
+    w.text("endpoint", t.analyses[n].endpoint)
+    w.text("token", t.analyses[n].token)
+    if !t.analyses[n].alias.is_empty() { w.text("aliasDir", t.analyses[n].alias) }
+    w.text("idbPath", t.analyses[n].spot.open_path)
+    w.put("info", t.analyses[n].info.clone())
+    o.put("worker", omp.core.Obj.done(move w))
+    omp.core.Obj.done(move o)
+}
+
+pub fn Table.take_back_disasm(mut t: Table, i: u64, state: std.json.Value, now: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let params = omp.core.at(state, "params") ?? .Null
+    let .Some(tool) = Disassembler.named(omp.core.text_or(params, "backend", "")) else { return false }
+    let .Some(spot) = Spot.from_json(omp.core.at(params, "loc") ?? .Null) else { return false }
+    let worker = omp.core.at(state, "worker") ?? .Null
+    let held: Option<std.os.Fd> = match move (try lock_spot(spot)) { .Ok(l) => move l, .Err(_) => .None }
+    let .Some(lock) = move held else {
+        // Somebody else opened the database meanwhile; this worker must not save over it.
+        t.kill_worker(i)
+        forget_disasm(state)
+        return false
+    }
+    spot.open_path = omp.core.text_or(worker, "idbPath", spot.open_path)
+    t.add_analysis(t.units[i].card.id, params, tool, spot, omp.core.text_or(state, "instance", ""), now)
+    let n = t.analyses.len_linear() - 1
+    t.analyses[n].locks.push_linear(move lock)
+    t.analyses[n].started_ms = omp.core.uint_at(state, "startedAt") ?? unix_ms()
+    t.analyses[n].endpoint = omp.core.text_or(worker, "endpoint", "")
+    t.analyses[n].token = omp.core.text_or(worker, "token", "")
+    t.analyses[n].alias = omp.core.text_or(worker, "aliasDir", "")
+    t.analyses[n].info = omp.core.at(worker, "info") ?? no_info()
+    t.analyses[n].adopted = true
+    t.analyses[n].asks.push(Ask { conn: 0, method: "status", params: empty() })
+    t.units[i].card.state = .Ready
+    true
+}
+
+pub fn forget_disasm(state: std.json.Value) needs { std.sys.Fs } {
+    let worker = omp.core.at(state, "worker") ?? return
+    // Only what this daemon names so itself: the row may come from another program.
+    let endpoint = omp.core.text_or(worker, "endpoint", "")
+    if base_name(endpoint).ends_with(".sock") { let _ = try std.sys.Fs.remove(endpoint) }
+    let alias = omp.core.text_or(worker, "aliasDir", "")
+    if alias.starts_with("/tmp/omp-") && alias.contains("-project-") && !alias.contains("..") { let _ = try std.sys.Fs.remove_tree(alias) }
+}

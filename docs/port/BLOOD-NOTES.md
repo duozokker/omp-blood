@@ -69,3 +69,8 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - Two test files of one package must not give a layer the same name: `bl check` refuses the second one (`duplicate_definition`), also for `priv` layers.
 - A layer that provides a service and needs the same one must pass on every function it does not change. One that is left out is answered
   by the service's own default, for everything inside, and neither `check` nor a package test says so. A function new in a service means a look at every such layer.
+- Every different stack of layers makes a copy of all code below it. Never choose between layers with a `match` whose arms each hold `provide { … } { the_rest(…) }`:
+  three ways to be in front times two extension desks had the whole session in the program nine times (505 MB, builds over 20 GB; afterwards 191 MB and five minutes).
+  Write one layer that takes the choice as a parameter and looks it up in each function; see `app/ways.blood`. The same holds for a layer that can be off: pass an `Option`.
+- A layer cannot be provided inside a closure, and a failure cannot leave a `Shared.with` callback with `?`: call a function that provides, take the result out with `try`, and match outside.
+- A value filled inside the closure of a service call (`Servers.with { … }`) and then moved out, in a function that also passes a closure on, can stop the program build although the type check passes. Fetch the value in a function of its own.
