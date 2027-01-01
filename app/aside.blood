@@ -46,6 +46,7 @@ layer omp.core.Side.Asked(own: Vec<str>, finder: omp.catalog.Finder, over_respon
         if q.role.contains("/") { if aside_model(finder, q.role) is .Some(m) { models.push(m.clone()) } } else {
             for c in finder.chain(pool_of(true), q.role, role_list(), .None) { models.push(c.model.clone()) }
         }
+        let lost: Vec<(str, omp.core.Message)> = []
         for m in models {
             let req = omp.core.ModelRequest { max_tokens: .Some(q.most_tokens), temperature: .None, ..aside_request(m, q.role, q.system, [prompt.clone()]) }
             if q.tool is .Some(t) {
@@ -53,23 +54,47 @@ layer omp.core.Side.Asked(own: Vec<str>, finder: omp.catalog.Finder, over_respon
                 req.force_tool = .Some(t.name.clone())
             }
             last = provide { std.sys.Env.Fixed(env_of(own)) } { send_signed(req, finder.rules, over_responses, omp.catalog.Models.is_keyless(m.provider), { _ => true }) }
-            if last.message.stop is .Error { continue }
-            return last
+            last = with_lost(last, lost)
+            if !(last.message.stop is .Error) { return last }
+            lost = last.discarded.clone()
+            // The next model's answer takes its place, but it may have cost something.
+            if last.message.usage.total > 0 { lost.push(("provider-error", last.message.clone())) }
         }
         last
+    }
+}
+
+/// The answer with what was thrown away before it.
+priv fn with_lost(r: omp.core.Reply, lost: Vec<(str, omp.core.Message)>) -> omp.core.Reply {
+    let all = lost.clone()
+    all.append_cloned(r.discarded)
+    omp.core.Reply { discarded: all, ..r.clone() }
+}
+
+/// Books what was thrown away on the way to an answer: the provider bills it all the same.
+priv fn book_thrown(r: omp.core.Reply, role: str, asked: Vec<omp.core.Message>, spot: omp.core.Spot) needs { omp.core.Session } {
+    for (why, m) in r.discarded {
+        if m.usage.total == 0 { continue }
+        let fields: Vec<(str, std.json.Value)> = [("purpose", .Str("stream-retry:$why"))]
+        for f in aside_entry(role, asked, m) { if f.0 != "purpose" && f.0 != "role" { fields.push(f.clone()) } }
+        spot.note("model_usage", fields)
     }
 }
 
 /// Books every answer in the session, under the role that was asked.
 layer omp.core.Side.Booked: omp.core.Side needs { omp.core.Side, omp.core.Session } {
     fn ask(role: str, system: str, messages: Vec<omp.core.Message>) -> omp.core.Reply {
+        let spot = omp.core.spot()
         let reply = omp.core.Side.ask(role, system, messages)
-        if reply.message.usage.total > 0 { let _ = omp.core.Session.append("model_usage", aside_entry(role, messages, reply.message)) }
+        book_thrown(reply, role, messages, spot)
+        if reply.message.usage.total > 0 { spot.note("model_usage", aside_entry(role, messages, reply.message)) }
         reply
     }
     fn put(q: omp.core.SideQuestion) -> omp.core.Reply {
+        let spot = omp.core.spot()
         let reply = omp.core.Side.put(q)
-        if reply.message.usage.total > 0 { let _ = omp.core.Session.append("model_usage", [f.clone() for f in aside_entry(q.purpose, [omp.core.Message.user(q.prompt, 0)], reply.message) if f.0 != "role"]) }
+        book_thrown(reply, q.role, [omp.core.Message.user(q.prompt, 0)], spot)
+        if reply.message.usage.total > 0 { spot.note("model_usage", [f.clone() for f in aside_entry(q.purpose, [omp.core.Message.user(q.prompt, 0)], reply.message) if f.0 != "role"]) }
         reply
     }
 }
@@ -94,4 +119,37 @@ test "a question beside the conversation is short and plain" {
     assert r.system.is_empty() && r.no_reasoning && r.max_tokens == .Some(1024) && r.messages.len() == 1
     let entry = aside_entry("memory", [omp.core.Message.user("who?", 1)], omp.core.Message { role: .Assistant, content: [omp.core.Block.text("you")], stop: .Stop, timestamp: 2 })
     assert entry[0].0 == "purpose" && entry[entry.len() - 1].1.encode() == r#"{"prompt":"who?","reply":"you"}"#
+}
+
+/// Its answer failed, and one before it was thrown away.
+priv layer omp.core.Side.Costly: omp.core.Side {
+    fn ask(_role: str, _system: str, _messages: Vec<omp.core.Message>) -> omp.core.Reply { costly(5) }
+    fn put(_q: omp.core.SideQuestion) -> omp.core.Reply { costly(0) }
+}
+
+priv fn costly(last: u64) -> omp.core.Reply {
+    let spent = omp.core.Message { role: .Assistant, stop: .Error, model: "m" }
+    let thrown = spent.clone()
+    thrown.usage.total = 7
+    spent.usage.total = last
+    omp.core.Reply { message: spent, discarded: [("empty-completion", thrown.clone()), ("free", omp.core.Message { role: .Assistant })] }
+}
+
+test "answers that were thrown away beside the conversation are booked too" {
+    let log = std.sync.Shared.new_mutex<Vec<omp.core.Entry>>([])
+    provide { omp.core.Session.Memory(log) } { provide { omp.core.Side.Costly } { provide { omp.core.Side.Booked } {
+        let _ = omp.core.Side.ask("smol", "", [omp.core.Message.user("who?", 1)])
+        let _ = omp.core.Side.put(omp.core.SideQuestion { role: "smol", purpose: "title", system: "", prompt: "who?" })
+    } } }
+    let booked = std.sync.Shared.with_mutex(log) { mut l => [omp.core.text_or(e.body, "purpose", "") for e in l] }
+    log.release_mutex()
+    assert booked == ["stream-retry:empty-completion", "smol", "stream-retry:empty-completion"]
+}
+
+test "a model that failed before the next one answered keeps its costs" {
+    let first = costly(5)
+    let lost = first.discarded.clone()
+    lost.push(("provider-error", first.message.clone()))
+    let all = with_lost(costly(0), lost)
+    assert all.discarded.map({ x => x.0.clone() }) == ["empty-completion", "free", "provider-error", "empty-completion", "free"]
 }

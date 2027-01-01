@@ -1,0 +1,139 @@
+/// One store for both programs: upstream's own `agent.db` (`testdata/upstream_store.json`, made by omp 19.9.1 with made-up logins).
+namespace omp.auth
+
+priv fn put_upstream_store(path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text("packages/auth/testdata/upstream_store.json")?) ?? fail NotFound {}
+    let packed = std.enc.base64_decode_vec(std.bytes.of_str(omp.core.text_or(v, "file", "")).view_of(), .Standard)?
+    std.sys.Fs.write(path, std.compress.zstd.decompress(packed, 10_000_000) ?? fail NotFound {})?
+}
+
+/// What SQLite's own reader sees, without this port's store in between.
+priv fn stored_text(path: str, sql: str) -> str needs { std.sys.Fs } {
+    let db = match move (try bsqlite.Database.open(path)) { .Ok(d) => move d, .Err(_) => return "unreadable" }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql) catch { _ => return "failed" }
+    let out: Vec<str> = []
+    for r in rows.rows { for v in r.vals { out.push(v.as_str() ?? "${v.as_i64() ?? 0}") } }
+    std.text.join(out, " ")
+}
+
+priv fn opens_for_writing(path: str) -> bool needs { std.sys.Fs } { match move (try bsqlite.Database.open_rw_trusted(path)) { .Ok(db) => { bsqlite.Database.close(move db); true }, .Err(_) => false } }
+
+test "a login of upstream's file is renewed in that file, under its lease, and nothing is kept beside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "agent.db")
+        put_upstream_store(path)?
+        // This is the file that could not be written.
+        assert !opens_for_writing(path)
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a2","refresh_token":"r2","expires_in":3600}"#)
+        provide { Book.File(path, .None, false) } {
+            let l = Book.logins("anthropic", false)[0]
+            assert l.access() == "a1" && renew(l, "")?.access() == "a2"
+            assert Book.lease(l.id, "peer", now_ms().to_i64() + 60_000) is .Taken { stalled: .None }
+            assert stored_text(path, "SELECT owner FROM auth_credential_refresh_leases") == "peer"
+        }
+        assert !(std.sys.Fs.exists(own_path(path))?)
+        assert stored_text(path, "SELECT json_extract(data, '$$.refresh') FROM auth_credentials WHERE provider = 'anthropic'") == "r2"
+        assert stored_text(path, "SELECT count(*) FROM auth_credentials WHERE disabled_cause IS NULL") == "3"
+    }
+}
+
+test "blocks of a Codex account reach the old and the new scopes in upstream's file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "agent.db")
+        put_upstream_store(path)?
+        make_writable(path)?
+        make_writable(path)?
+        let db = bsqlite.Database.open_rw_trusted(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO auth_credential_blocks VALUES (1, 'openai-codex:oauth', 'shared', 500, 7)")?
+        assert block_rows(mut db)? == "chat 500 7 shared 500 7 spark 500 7"
+        let _ = db.exec("UPDATE auth_credential_blocks SET blocked_until_ms = 400, updated_at = 9 WHERE block_scope = 'shared'")?
+        assert block_rows(mut db)? == "chat 500 9 shared 400 9 spark 500 9"
+        // As upstream writes: an upsert, whose rule also holds inside the triggers.
+        let _ = db.exec("INSERT INTO auth_credential_blocks VALUES (1, 'openai-codex:oauth', 'shared', 450, 8) ON CONFLICT(credential_id, provider_key, block_scope) DO UPDATE SET blocked_until_ms = MAX(blocked_until_ms, excluded.blocked_until_ms), updated_at = excluded.updated_at")?
+        assert block_rows(mut db)? == "chat 500 9 shared 450 8 spark 500 9"
+        let _ = db.exec("UPDATE auth_credential_blocks SET blocked_until_ms = 900, updated_at = 11 WHERE block_scope = 'chat'")?
+        assert block_rows(mut db)? == "chat 900 11 shared 900 11 spark 500 9"
+        let _ = db.exec("DELETE FROM auth_credential_blocks WHERE block_scope = 'chat'")?
+        assert block_rows(mut db)? == "shared 500 9 spark 500 9"
+        let _ = db.exec("DELETE FROM auth_credential_blocks WHERE block_scope = 'shared'")?
+        assert block_rows(mut db)? == "" && db.query("SELECT 1 FROM auth_credential_block_mirror_guard")?.is_empty()
+    }
+}
+
+priv fn block_rows(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    for r in db.query("SELECT block_scope, blocked_until_ms, updated_at FROM auth_credential_blocks ORDER BY block_scope")?.rows { out.push("${r.vals[0].as_str() ?? ""} ${r.vals[1].as_i64() ?? 0} ${r.vals[2].as_i64() ?? 0}") }
+    std.text.join(out, " ")
+}
+
+test "what was kept beside the store comes home once it can be written, unless it was only borrowed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "agent.db")
+        put_upstream_store(path)?
+        provide { Book.File(own_path(path), .None, false) } {
+            // Renewed there while upstream's file kept the spent token.
+            let _ = Book.save(oauth("anthropic", r#"{"access":"a9","refresh":"r9","expires":2,"email":"a@example.test","accountId":"u1","orgId":"o1"}"#))?
+            let _ = Book.save(as_borrowed(oauth("xai-oauth", r#"{"access":"x1","refresh":"x1","expires":2,"email":"b@example.test"}"#)))?
+        }
+        provide { Book.File(path, .None, false) } {
+            assert Book.logins("anthropic", false).len() == 1 && Book.logins("anthropic", false)[0].refresh() == "r9"
+            assert Book.logins("xai-oauth", false).is_empty()
+        }
+        assert stored_text(own_path(path), "SELECT count(*) FROM auth_credentials") == "0"
+    }
+}
+
+test "a login of a store that cannot be written is used but never renewed, until the person signs in here" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "agent.db")
+        provide { Book.File(path, .None, false) } {
+            let _ = Book.save(oauth("anthropic", r#"{"access":"a1","refresh":"r1","expires":8640000000000000,"email":"a@x.io","orgId":"o1"}"#))?
+        }
+        make_foreign(path)?
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a2","refresh_token":"r2","expires_in":3600}"#)
+        provide { Book.File(path, .None, false) } {
+            let l = Book.logins("anthropic", false)[0]
+            assert l.access() == "a1" && l.refresh() == "" && renew(l, "")?.access() == "a1"
+            assert (try renew(l, "a1")) is .Err(e) && e.message == borrowed_text("anthropic") && e.definitive == .Some(false)
+            assert spent() == 0 && Book.logins("anthropic", false).len() == 1
+            let _ = Book.save(oauth("anthropic", r#"{"access":"own","refresh":"mine","expires":5,"email":"a@x.io","orgId":"o1"}"#))?
+        }
+        // A later change over there does not take the place of the login made here.
+        provide { Book.File(path, .None, false) } { assert Book.logins("anthropic", false)[0].refresh() == "mine" }
+    }
+}
+
+// upstream: agent-storage.ts, #hardenPermissions
+test "the store and its folder are their owner's alone, also when they were not before" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.path.join(dir.path(), "deep/agent")
+        let path = std.path.join(folder, "agent.db")
+        provide { Book.File(path, .None, false) } { let _ = Book.save(Login.of_key("groq", "k", true))? }
+        assert mode_of(folder)? == 0o700 && mode_of(path)? == 0o600
+        loosen(path, 0o644)?
+        loosen(folder, 0o755)?
+        assert mode_of(folder)? == 0o755 && mode_of(path)? == 0o644
+        provide { Book.File(path, .None, false) } { assert Book.logins("groq", false).len() == 1 }
+        assert mode_of(folder)? == 0o700 && mode_of(path)? == 0o600
+    }
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { (std.sys.Fs.stat(path)?.mode & 0o777).to_u32() }
+
+priv fn loosen(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
