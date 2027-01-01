@@ -299,7 +299,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-132 (P1) A `.pdf`, `.docx`, `.pptx`, `.xlsx` or `.epub` file is converted to Markdown and paged by lines; a failure returns `[Cannot read .docx file: <error>]`; `:raw` skips the conversion. packages/coding-agent/src/utils/markit.ts:22, packages/coding-agent/src/tools/read.ts:3360
 - [x] FILE-133 (P1) A `.ipynb` file is shown as editable cell text; `:raw` shows the JSON. packages/coding-agent/src/tools/read.ts:3342
 - [ ] FILE-134 (P2) DOCX goes through HTML to Markdown; pictures become `<!-- image: image_N -->`. packages/coding-agent/src/markit/converters/docx.ts:1
-- [ ] FILE-135 (P2) XLSX gives `## <sheet>` and one pipe table per non-empty sheet, the first row as header, short rows filled up; booleans are `TRUE`/`FALSE`, formulas show their stored value. packages/coding-agent/src/markit/converters/xlsx.ts:33, packages/coding-agent/src/markit/converters/xlsx.ts:84
+- [x] FILE-135 (P2) XLSX gives `## <sheet>` and one pipe table per non-empty sheet, the first row as header, short rows filled up; booleans are `TRUE`/`FALSE`, formulas show their stored value. packages/coding-agent/src/markit/converters/xlsx.ts:33, packages/coding-agent/src/markit/converters/xlsx.ts:84
 - [x] FILE-136 (P2) PPTX gives `<!-- Slide N -->` per slide, the first text as `# …` and tables as pipe tables. packages/coding-agent/src/markit/converters/pptx.ts:1
 - [x] FILE-137 (P2) EPUB gives `**Title:** …` style metadata and then the chapters in spine order. packages/coding-agent/src/markit/converters/epub.ts:1
 - [x] FILE-138 (P2) Damaged office files say `Invalid XLSX: missing workbook.xml`, `Invalid PPTX: missing presentation.xml` or `Invalid EPUB: missing container.xml`; several converter errors are listed under `Conversion failed:`; an empty result is `Conversion produced no output`. packages/coding-agent/src/markit/converters/xlsx.ts:60, packages/coding-agent/src/markit/registry.ts:56, packages/coding-agent/src/utils/markit.ts:85
@@ -322,7 +322,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-149 (P1) A marker counts only at column 0 and as the marker alone or marker, one space, label. packages/coding-agent/src/tools/conflict-detect.ts:173
 - [x] FILE-150 (P1) `<path>:conflicts` lists every block of a file: `⚠ N unresolved conflicts in <path>`, labels of ours/theirs/base, notices and one row `#id  Lstart-end  (3-way)`; without any: `No unresolved git merge conflicts in <path>.` packages/coding-agent/src/tools/conflict-detect.ts:881, packages/coding-agent/src/tools/read.ts:4086
 - [x] FILE-151 (P2) In the warning equal sides are folded to `=== base ≡ ours`, `=== base ≡ theirs`, `>>> theirs ≡ ours`; an empty side is `(empty)`. packages/coding-agent/src/tools/conflict-detect.ts:848
-- [ ] FILE-152 (P2) The scan stops at 10 MiB and says at which line; blocks after it are neither counted nor registered. packages/coding-agent/src/tools/conflict-detect.ts:126, packages/coding-agent/src/tools/conflict-detect.ts:165
+- [x] FILE-152 (P2) The scan stops at 10 MiB and says at which line; blocks after it are neither counted nor registered. packages/coding-agent/src/tools/conflict-detect.ts:126, packages/coding-agent/src/tools/conflict-detect.ts:165
 - [x] FILE-153 (P2) A block keeps its number while its text is the same, also when it moves; a changed block gets a new number and the old one is dropped. packages/coding-agent/src/tools/conflict-detect.ts:190, packages/coding-agent/src/tools/conflict-detect.ts:212
 
 ### conflicts: conflict:// URLs
@@ -351,7 +351,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-172 (P2) Saved output is itself capped at `tools.artifactMaxBytes` (16 MB, 0 = none): 3 MiB head and a rolling tail around `[ARTIFACT TRUNCATED: kept first X + last Y of Z; W elided from the middle]`; the notice then says `Read … for a head/tail sample of the output; X from its middle was not saved`. packages/coding-agent/src/tools/settings.ts:265, packages/coding-agent/src/tools/streaming-output.ts:30, packages/coding-agent/src/tools/streaming-output.ts:1628, packages/coding-agent/src/tools/output-meta-format.ts:110
 - [ ] FILE-173 (P2) A failed save is reported as `Full output was not saved completely (artifact open failed)` (or write, flush, end) and never promises a link. packages/coding-agent/src/tools/output-meta-format.ts:225
 - [ ] FILE-174 (P2) Result limits print `N matches limit reached. Use limit=2N for more`; at a hard cap `N results limit reached (limit=X clamped to the max of N)`. packages/coding-agent/src/tools/output-meta-format.ts:229, packages/coding-agent/src/tools/output-meta-format.ts:245
-- [ ] FILE-175 (P2) Diagnostics are appended as `LSP Diagnostics (<summary>):` with messages grouped by folder and file. packages/coding-agent/src/tools/output-meta-format.ts:84, packages/coding-agent/src/tools/output-meta-format.ts:270
+- [x] FILE-175 (P2) Diagnostics are appended as `LSP Diagnostics (<summary>):` with messages grouped by folder and file. packages/coding-agent/src/tools/output-meta-format.ts:84, packages/coding-agent/src/tools/output-meta-format.ts:270
 - [ ] FILE-176 (P2) A paged result that its own source can re-read is not saved again; the byte cap leaves 2 KiB of slack so a result is not saved twice. packages/coding-agent/src/tools/output-meta.ts:526, packages/coding-agent/src/tools/output-meta.ts:591
 - [ ] FILE-177 (P2) Live output of a running command is sent in batches, not per chunk; CR progress lines overwrite each other and only the final state stays. packages/coding-agent/src/tools/streaming-output.ts:1130
 - [ ] FILE-178 (P2) Only lines that survived the cut count as seen for later edits. packages/coding-agent/src/tools/output-meta.ts:456
@@ -360,7 +360,7 @@ Copy verbatim. Sizes in bytes.
 
 - [x] FILE-179 (P1) The `write` tool takes `{path, content}` (strings), label `Write`, strict schema, load mode `essential`; its description is `prompts/tools/write.md`, short when `help://` is readable. packages/coding-agent/src/tools/write.ts:142, packages/coding-agent/src/tools/write.ts:436
 - [x] FILE-180 (P1) Approval tier is `write`, or the write tier of an internal URL scheme; the prompt shows `Path: …` and `Content:` with the text cut at 2000 characters. packages/coding-agent/src/tools/write.ts:396, packages/coding-agent/src/tools/write.ts:405
-- [ ] FILE-181 (P2) A write waits for earlier calls of the same batch that touch the same file. packages/coding-agent/src/tools/write.ts:622
+- [x] FILE-181 (P2) A write waits for earlier calls of the same batch that touch the same file. packages/coding-agent/src/tools/write.ts:622
 
 ### write: plain files
 
@@ -406,7 +406,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-212 (P2) Models with a free-form tool format get the mode's Lark grammar (`sloppy.lark`, `hashline.lark`, `apply_patch.lark`); in `apply_patch` mode the wire name is `apply_patch`. packages/coding-agent/src/edit/index.ts:640
 - [x] FILE-213 (P2) patch and apply_patch modes ship call examples (create, update, rename, delete, several entries). packages/coding-agent/src/edit/index.ts:141, packages/coding-agent/src/edit/index.ts:170
 - [x] FILE-214 (P2) Models with the `compact` prompt variant get `hashline-compact.md` in hashline mode. packages/coding-agent/src/edit/index.ts:184
-- [ ] FILE-215 (P2) An edit waits for earlier calls of the batch that touch the same files; edits of one file never run at the same time. packages/coding-agent/src/edit/index.ts:811, packages/coding-agent/src/tools/file-mutation-queue.ts:21
+- [x] FILE-215 (P2) An edit waits for earlier calls of the batch that touch the same files; edits of one file never run at the same time. packages/coding-agent/src/edit/index.ts:811, packages/coding-agent/src/tools/file-mutation-queue.ts:21
 - [x] FILE-216 (P2) One sloppy call may only target files of one repository. packages/coding-agent/src/edit/index.ts:823, packages/coding-agent/src/edit/payload-scope.ts:1
 
 ### edit: applying and results
@@ -716,8 +716,8 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-444 (P2) The proposal starts with a pending notice and lists the first line (120 characters) before and after each change under "file (N replacements)". packages/coding-agent/src/tools/ast-edit.ts:397, packages/coding-agent/src/tools/ast-edit.ts:575
 - [x] FILE-445 (P2) Applying answers "Applied N replacements in M files." with new edit tags; if files changed meanwhile it is an error "Preview is stale / no longer matches; …". packages/coding-agent/src/tools/ast-edit.ts:546, packages/coding-agent/src/tools/ast-edit.ts:568
 - [x] FILE-446 (P2) No match answers "No replacements made"; two ops with one pattern fail with "Duplicate rewrite pattern: x"; web addresses are refused. packages/coding-agent/src/tools/ast-edit.ts:287, packages/coding-agent/src/tools/ast-edit.ts:307, packages/coding-agent/src/tools/ast-edit.ts:366
-- [ ] FILE-447 (P2) At most 1,000 files are changed per call (`PI_MAX_AST_FILES`); beyond "Limit reached; narrow paths." packages/coding-agent/src/tools/ast-edit.ts:292, packages/coding-agent/src/tools/ast-edit.ts:449
-- [ ] FILE-448 (P2) Each file is parsed in its own language; a pattern changes only files in which it parses. packages/coding-agent/src/prompts/tools/ast-edit.md:1
+- [x] FILE-447 (P2) At most 1,000 files are changed per call (`PI_MAX_AST_FILES`); beyond "Limit reached; narrow paths." packages/coding-agent/src/tools/ast-edit.ts:292, packages/coding-agent/src/tools/ast-edit.ts:449
+- [x] FILE-448 (P2) Each file is parsed in its own language; a pattern changes only files in which it parses. packages/coding-agent/src/prompts/tools/ast-edit.md:1
 
 ### Syntax trees
 
@@ -814,7 +814,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-518 (P2) A missing file answers "File not found: <path>"; a path out of the folder "Path traversal is not allowed"; a link out "skill:// path resolves outside the plugin root: …" (or "skill root"). packages/coding-agent/src/internal-urls/skill-protocol.ts:279, packages/coding-agent/src/internal-urls/skill-protocol.ts:120, packages/coding-agent/src/internal-urls/skill-protocol.ts:133
 - [ ] FILE-519 (P2) A skill added, moved or replaced on disk during the session is found by looking again before the error is given. packages/coding-agent/src/internal-urls/skill-protocol.ts:228, packages/coding-agent/src/internal-urls/skill-protocol.ts:265
 - [ ] FILE-520 (P2) In Markdown files of a plugin skill the plugin-root placeholder is replaced by the real folder. packages/coding-agent/src/internal-urls/skill-protocol.ts:293
-- [ ] FILE-521 (P2) An unknown skill name is also looked up as an exact MCP resource, with a bounded wait for servers still starting. packages/coding-agent/src/internal-urls/skill-protocol.ts:355
+- [x] FILE-521 (P2) An unknown skill name is also looked up as an exact MCP resource, with a bounded wait for servers still starting. packages/coding-agent/src/internal-urls/skill-protocol.ts:355
 - [x] FILE-522 (P2) `rule://<name>` returns a rule; unknown: "Unknown rule: X" and "Available: …". packages/coding-agent/src/internal-urls/rule-protocol.ts:37
 - [ ] FILE-523 (P2) `omp://` lists the built-in documentation, `omp://<file>` shows one; unknown: "Documentation file not found: X" with "Did you mean: …" (at most 5) or "Use omp:// to list available files." packages/coding-agent/src/internal-urls/omp-protocol.ts:145
 - [x] FILE-524 (P2) `help://<tool>` lists its topics, `help://<tool>/<topic>` shows one; errors: "Unknown topic 'X' for Y. Available: …", "Tool 'X' has no doc topics.", "No tool 'X' in this session." packages/coding-agent/src/internal-urls/help-protocol.ts:45, packages/coding-agent/src/internal-urls/help-protocol.ts:61, packages/coding-agent/src/internal-urls/help-protocol.ts:79
@@ -839,14 +839,14 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-537 (P1) `mcp://<uri>` reads a resource from the connected server that offers it and notes "MCP server: <name>". packages/coding-agent/src/internal-urls/mcp-protocol.ts:220
 - [x] FILE-538 (P1) Bare `mcp://` lists resources and templates of all servers under "MCP resources (read one with mcp://<uri>; fill a template's {placeholders} first):", or "(none)". packages/coding-agent/src/internal-urls/mcp-protocol.ts:141
 - [ ] FILE-539 (P2) An exact address wins; else the template with the most literal characters, then fewest placeholders, then server order. packages/coding-agent/src/internal-urls/mcp-protocol.ts:80
-- [ ] FILE-540 (P2) If nothing matches, servers still connecting are awaited once before the error 'No MCP server has resource "X".' with the available list. packages/coding-agent/src/internal-urls/mcp-protocol.ts:127, packages/coding-agent/src/internal-urls/mcp-protocol.ts:271
+- [x] FILE-540 (P2) If nothing matches, servers still connecting are awaited once before the error 'No MCP server has resource "X".' with the available list. packages/coding-agent/src/internal-urls/mcp-protocol.ts:127, packages/coding-agent/src/internal-urls/mcp-protocol.ts:271
 - [ ] FILE-541 (P2) Several text parts are joined with "---" lines; binary parts show "[Binary content: <type>, base64 length N]"; a single binary part is decoded like a file; nothing: "(empty resource)". packages/coding-agent/src/internal-urls/mcp-protocol.ts:210, packages/coding-agent/src/internal-urls/mcp-protocol.ts:195
 - [ ] FILE-542 (P2) Failures: "MCP resource read error: …", 'Server "X" returned no content for "Y".', "No MCP manager available. MCP servers may not be configured.", "This agent has no MCP servers (`mcp: none`)." packages/coding-agent/src/internal-urls/mcp-protocol.ts:186, packages/coding-agent/src/internal-urls/mcp-protocol.ts:190, packages/coding-agent/src/internal-urls/mcp-protocol.ts:263, packages/coding-agent/src/internal-urls/mcp-protocol.ts:257
 
 ### memory:// and attachment://
 
 - [ ] FILE-543 (P2) `memory://root` shows the project's memory summary, `memory://root/<path>` a file below it, `memory://<id>` one memory. packages/coding-agent/src/internal-urls/memory-protocol.ts:80
-- [ ] FILE-544 (P2) Missing: "Memory file not found…"; another namespace "Unknown memory namespace: X. Supported: root"; with the hindsight backend a text points to its own tools. packages/coding-agent/src/internal-urls/memory-protocol.ts:470, packages/coding-agent/src/internal-urls/memory-protocol.ts:80, packages/coding-agent/src/internal-urls/memory-protocol.ts:407
+- [x] FILE-544 (P2) Missing: "Memory file not found…"; another namespace "Unknown memory namespace: X. Supported: root"; with the hindsight backend a text points to its own tools. packages/coding-agent/src/internal-urls/memory-protocol.ts:470, packages/coding-agent/src/internal-urls/memory-protocol.ts:80, packages/coding-agent/src/internal-urls/memory-protocol.ts:407
 - [ ] FILE-545 (P2) `attachment://<N>` is the Nth image the user attached and can be read again later; unknown: "Could not resolve image attachment 'X'. Available attachment URIs: …". packages/coding-agent/src/internal-urls/attachment-protocol.ts:29
 
 ### git://
@@ -906,7 +906,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-586 (P2) `?q=<jq filter>` on a JSON address is applied locally and not sent, only if the text looks like a jq filter; a note names the filter. packages/coding-agent/src/tools/fetch.ts:625, packages/coding-agent/src/tools/fetch.ts:665
 - [ ] FILE-587 (P2) A body cut at the download limit carries "Response body exceeded <size> and was cut mid-stream; content is incomplete". packages/coding-agent/src/tools/fetch.ts:591
 - [ ] FILE-588 (P2) A page behind a bot check is Method "blocked", an HTTP error "failed", both with empty text; 204 is "no-content". packages/coding-agent/src/tools/fetch.ts:465, packages/coding-agent/src/tools/fetch.ts:457
-- [ ] FILE-589 (P2) `grep` on a web address searches the fetched text; with `fetch.enabled` false: "URL reads are disabled by settings."; a failed fetch: "Cannot search <name>: …", with secrets in the address left out. packages/coding-agent/src/tools/fetch.ts:723, packages/coding-agent/src/tools/fetch.ts:731
+- [x] FILE-589 (P2) `grep` on a web address searches the fetched text; with `fetch.enabled` false: "URL reads are disabled by settings."; a failed fetch: "Cannot search <name>: …", with secrets in the address left out. packages/coding-agent/src/tools/fetch.ts:723, packages/coding-agent/src/tools/fetch.ts:731
 
 ### Shared file-system layer
 
@@ -977,7 +977,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-639 (P1) An edit result carries per file: path, diff, first changed line, operation (`create`, `delete`, `update`), move target, error text, diagnostics, old and new text. packages/coding-agent/src/tools/details/edit.ts:1
 - [ ] FILE-640 (P1) A write result carries resolved path, diagnostics and whether the file was made executable. packages/coding-agent/src/tools/details/write.ts:1
 - [ ] FILE-641 (P1) `grep` and `glob` results carry counts, files, limits reached, missing paths and the shown text; `glob` also a timeout flag. packages/coding-agent/src/tools/details/grep.ts:1, packages/coding-agent/src/tools/details/glob.ts:1
-- [ ] FILE-642 (P2) `ast_grep` and `ast_edit` results carry match or replacement counts, files searched, parse errors with their total, and for edits whether it was applied. packages/coding-agent/src/tools/details/ast-grep.ts:1, packages/coding-agent/src/tools/details/ast-edit.ts:1
+- [x] FILE-642 (P2) `ast_grep` and `ast_edit` results carry match or replacement counts, files searched, parse errors with their total, and for edits whether it was applied. packages/coding-agent/src/tools/details/ast-grep.ts:1, packages/coding-agent/src/tools/details/ast-edit.ts:1
 
 ### approval: modes and policies
 
@@ -992,10 +992,10 @@ Copy verbatim. Sizes in bytes.
 
 ### approval: restricted folders
 
-- [ ] FILE-651 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
+- [x] FILE-651 (P2) A call that touches a folder in `tools.restrictedFolders` (list of paths, `~` and relative allowed, default empty) always asks, even in `yolo`, with reason `Restricted folder: <path>`. packages/coding-agent/src/tools/settings.ts:523, packages/coding-agent/src/tools/approval.ts:421, packages/coding-agent/src/tools/approval.ts:614
 - [ ] FILE-652 (P2) A recursive search above a restricted folder asks too; symlinks and missing path parts are resolved before comparing; tools without targets are checked by their working directory. packages/coding-agent/src/tools/approval.ts:572, packages/coding-agent/src/tools/approval-cache.ts:115
 - [ ] FILE-653 (P2) Such a request cannot be answered by an extension and gets no "for this session" choice. packages/coding-agent/src/tools/approval.ts:181, packages/coding-agent/src/tools/approval.ts:646
-- [ ] FILE-654 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
+- [x] FILE-654 (P3) A non-list value fails with `tools.restrictedFolders must be a list of folder paths`. packages/coding-agent/src/tools/settings.ts:539
 
 ### approval: remembered answers
 
