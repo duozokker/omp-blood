@@ -7,7 +7,7 @@ A rewrite of the coding agent [oh-my-pi](https://github.com/can1357/oh-my-pi) (`
 > affiliated with this project. For the real thing, with support and docs, go to
 > [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi).
 
-**Status: work in progress.** 3,681 of 6,388 upstream behaviours are proven by a test or a recorded run against the
+**Status: work in progress.** 3,759 of 6,389 upstream behaviours are proven by a test or a recorded run against the
 original. What is missing says "not ported yet" instead of pretending. The lists are in [docs/port](docs/port).
 
 ## What works
