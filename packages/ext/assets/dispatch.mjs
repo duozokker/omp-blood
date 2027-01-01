@@ -10,7 +10,7 @@ const TIMED_OUT = Symbol("timed out");
 const ABORTED = Symbol("aborted");
 
 /** Gates may ask the person; the time of a dialog does not count against their limit. */
-const isGate = type => type === "tool_call" || type === "tool_call_final" || type === "todo_apply" || type.startsWith("session_before_");
+const isGate = type => type === "tool_call" || type === "tool_call_final" || type === "todo_backend_apply" || type.startsWith("session_before_");
 
 /** Races a handler against its limit and against a stop. */
 function race(run, limit, outer) {
@@ -56,7 +56,8 @@ function race(run, limit, outer) {
 	});
 }
 
-async function runHandler(extension, handler, event, { limit = limits.handler, signal, agent, failed } = {}) {
+/** `failed` makes the answer of a handler that threw (it gets the error) or took too long. */
+export async function runHandler(extension, handler, event, { limit = limits.handler, signal, agent, failed } = {}) {
 	if (signal?.aborted) return undefined;
 	let result;
 	try {
@@ -67,7 +68,7 @@ async function runHandler(extension, handler, event, { limit = limits.handler, s
 		);
 	} catch (error) {
 		reportError(extension.path, event.type, error);
-		return failed?.(`Extension ${extension.path} failed: ${textOf(error)}`);
+		return failed?.(`Extension ${extension.path} failed: ${textOf(error)}`, error);
 	}
 	if (result === ABORTED) return undefined;
 	if (result !== TIMED_OUT) return result ?? undefined;

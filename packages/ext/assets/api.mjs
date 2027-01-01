@@ -314,8 +314,8 @@ export function createContext({ signal, budget, agent, context } = {}) {
 }
 
 /** What only a command's handler may do. */
-export const createCommandContext = () => ({
-	...createContext(),
+export const createCommandContext = signal => ({
+	...createContext({ signal }),
 	get model() {
 		return facts.model;
 	},

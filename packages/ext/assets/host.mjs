@@ -4,6 +4,7 @@ import * as api from "./api.mjs";
 import { OmpErrors } from "./arktype.mjs";
 import { emit, limits } from "./dispatch.mjs";
 import { hookImports, importModule } from "./resolve.mjs";
+import { todoApply, todoList } from "./todo.mjs";
 import { captureConsole, exitThroughOmp, listen, send, tell } from "./wire.mjs";
 
 const { codeCommands, customTools, extensions, facts, flagValues, textOf } = api;
@@ -57,7 +58,7 @@ function describe() {
 			completes: typeof command.getArgumentCompletions === "function",
 			path: extension.path,
 		})),
-		codeCommands: codeCommands.map(({ command, path, source }) => ({ name: command.name, description: command.description, path, source })),
+		codeCommands: codeCommands.map(({ command, path, source }) => ({ name: command.name, description: command.description, completes: typeof command.getArgumentCompletions === "function", path, source })),
 		shortcuts: of("shortcuts", (key, { description }, extension) => ({ key, description, path: extension.path })),
 		flags: of("flags", (name, { description, type, default: fallback }, extension) => ({ name, description, type, default: fallback, path: extension.path })),
 		messageRenderers: of("messageRenderers", name => name),
@@ -210,16 +211,26 @@ async function runCommand({ name, args }) {
 	await owner.commands.get(name).handler(args, api.createCommandContext());
 }
 
-async function runCodeCommand({ name, args }) {
-	const found = codeCommands.find(({ command }) => command.name === name);
-	if (!found) throw new Error(`Unknown command: ${name}`);
-	const text = await found.command.execute(args, api.createCommandContext());
-	return typeof text === "string" ? { prompt: text } : {};
+const findCodeCommand = name => codeCommands.find(({ command }) => command.name === name)?.command;
+
+/** `words` are the arguments as omp splits them, `args` the text behind the name. A command that was stopped ends without an error. */
+async function runCodeCommand({ name, words, args }, { signal }) {
+	const command = findCodeCommand(name);
+	if (!command) throw new Error(`Unknown command: ${name}`);
+	const ctx = api.createCommandContext(signal);
+	try {
+		const text = await command.execute(words, { ...ctx, hasQueuedMessages: ctx.hasPendingMessages }, args);
+		return typeof text === "string" ? { prompt: text } : {};
+	} catch (error) {
+		if (signal.aborted && (error === signal.reason || error?.name === "AbortError")) return {};
+		throw error;
+	}
 }
 
 async function complete({ name, prefix }) {
-	const items = await last("commands", name)?.commands.get(name).getArgumentCompletions?.(prefix);
-	return items ?? [];
+	const owner = last("commands", name)?.commands.get(name);
+	const items = owner ? await owner.getArgumentCompletions?.(prefix) : await findCodeCommand(name)?.getArgumentCompletions?.(prefix, facts.cwd);
+	return { items: items ?? [] };
 }
 
 async function pressShortcut({ key }) {
@@ -233,19 +244,13 @@ function render({ name, part, args, result, options, width }) {
 	const theme = api.themeNow();
 	const more = Object.assign(Object.create(theme), options);
 	const made = part === "call" ? tool.renderCall?.(args, more, theme) : tool.renderResult?.(result, more, theme, args);
-	return { rows: api.rowsOf(made, width) ?? [] };
+	return made === undefined ? {} : { rows: api.rowsOf(made, width) ?? [] };
 }
 
 function renderMessage({ message, expanded, width }) {
 	const renderer = last("messageRenderers", message.customType)?.messageRenderers.get(message.customType);
 	const made = renderer?.(message, { expanded }, api.themeNow());
 	return made === undefined ? {} : { rows: api.rowsOf(made, width) };
-}
-
-async function todo({ id, what, request }) {
-	const backend = last("todoBackends", id)?.todoBackends.get(id);
-	if (!backend) throw new Error(`Todo backend "${id}" is not registered`);
-	return backend[what]?.(request, api.createContext());
 }
 
 async function toolSession({ event }) {
@@ -271,7 +276,8 @@ const JOBS = {
 	approve,
 	complete,
 	render,
-	todo,
+	todoList,
+	todoApply,
 	emit: ({ event, agent }, { signal }) => emit(event, { signal, agent }),
 	tool: callTool,
 	command: runCommand,
@@ -279,6 +285,7 @@ const JOBS = {
 	shortcut: pressShortcut,
 	message: renderMessage,
 	toolSession,
+	flags: ({ values }) => Object.entries(values).forEach(([name, value]) => flagValues.set(name, value)),
 	live: () => void api.goLive(),
 	ping: () => true,
 };
