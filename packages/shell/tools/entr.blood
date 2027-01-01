@@ -1,0 +1,586 @@
+/// `entr`: runs a utility whenever a listed file changes, as entr 5.9 does (upstream `crates/builtins/src/entr.rs`).
+/// Each file is watched by name through its folder, so one that is replaced stays under watch. Changes are gathered until
+/// the files were quiet for a moment; what the utility itself writes does not run it again.
+namespace omp.shell.tools
+
+priv const ENTR_USAGE: str = "release: 5.9\nusage: entr [-acdnprsxz] utility [argument [/_] ...] < filenames\n"
+priv const ENTR_SUMMARY: str = "summary:\n    -a  Do not consolidate events\n    -c  Clear screen before execution\n    -d  Track files added or removed from directories\n    -n  Non-interactive mode\n    -p  Wait for first event\n    -r  Run as a background process, use signal to restart\n    -s  Evaluate using a shell\n    -x  Format exit status\n    -z  Exit after the utility completes\ndocs:\n    man entr\n"
+/// What `-x` installs when there is no script.
+priv const ENTR_SCRIPT: str = "# http://eradman.com/entrproject/status-filters.html\n/^signal/ { print $$3, \"terminated by signal\", $$2; }\n/^exit/ { print $$3, \"returned exit code\", $$2; }\n"
+
+priv const QUIET_MS: u64 = 50
+/// After the utility ran, changes do not count until the files were quiet this long.
+priv const SETTLE_MS: u64 = 100
+/// The longest a burst holds a run back.
+priv const BURST_MS: u64 = 1000
+priv const RETRY_MS: i64 = 100
+/// How often a wait looks at the terminal, the utility and the caller.
+priv const LOOK_MS: u64 = 20
+
+/// What happened to a listed path.
+priv const NOTE_GONE: u32 = 1
+priv const NOTE_WRITTEN: u32 = 2
+priv const NOTE_CAME: u32 = 4
+priv const NOTE_ATTRIBUTES: u32 = 8
+priv const NOTE_ENTRIES: u32 = 16
+priv const NOTE_LOST: u32 = 32
+
+priv struct EntrAsk { all: bool = false, clear: u64 = 0, folders: u64 = 0, quiet: bool = false, postpone: bool = false, restart: bool = false, shell: bool = false, status: u64 = 0, once: bool = false }
+
+/// A listed file with what was last seen of it, or a folder with the number of its entries.
+priv struct Listed { path: str, name: str, folder: bool, entries: u64 = 0, mode: u32 = 0, file: u64 = 0, sec: i64 = 0, nsec: i64 = 0 }
+
+priv struct EntrHit { entry: u64, notes: u32 }
+
+priv struct Entr {
+    ask: EntrAsk
+    utility: Vec<str>
+    shell: str
+    signal: i32
+    follow: bool
+    trace: bool
+    list: Vec<Listed>
+    /// The listed files and folders by where they really are.
+    places: std.Map<str, u64>
+    /// What `/_` stands for, and whether a change since the last run chose it.
+    leading: u64 = 0
+    chosen: bool = false
+    pending: bool = false
+    altered: bool = false
+    /// The utility of `-r` or `-z`, and earlier ones that a change started another beside.
+    child: i32 = 0
+    older: Vec<i32> = []
+    /// How one ended that was over, or could not start, before anybody waited for it.
+    past: Option<Ended> = .None
+    /// What `-x` tells its awk.
+    lines: i32 = -1
+    awk: i32 = 0
+    label: str
+    keys: Option<EntrKeys> = .None
+    counted: Vec<u64> = []
+}
+
+/// The terminal the commands come from, and how it was before.
+priv struct EntrKeys { fd: i32, before: std.os.SockValue, listening: bool = false }
+
+priv enum EntrWake { Quiet, Hits(Vec<EntrHit>), Key(u8), Over(Ended), AwkGone, GaveUp }
+
+priv fn entr(mut h: Host, args: Vec<str>) needs { Machine } fails { Quit } {
+    if !args.is_empty() && (args[0] == "-h" || args[0] == "--help") {
+        h.put("$ENTR_USAGE$ENTR_SUMMARY")
+        return
+    }
+    let (ask, at) = entr_options(mut h, args)?
+    if at >= args.len() { fail entr_usage(mut h) }
+    if ask.status > 0 && ask.restart { fail h.fatal("-r and -x may not be combined", 1) }
+    if ask.shell && args.len() > at + 1 { fail h.fatal("-s requires commands to be formatted as a single argument", 1) }
+    let signal = entr_signal(h.io.var("ENTR_RESTART_SIGNAL")) catch { x => fail h.fatal("unrecognized signal: ${x.name} <> (HUP, INT, QUIT, TERM, USR1, USR2)", 1) }
+    if !(h.io.var("ENTR_INOTIFY_WORKAROUND") is .None) { h.warn_raw("entr: broken inotify workaround enabled\n") }
+    else if !(h.io.var("ENTR_INOTIFY_SYMLINK") is .None) { h.warn_raw("entr: monitoring symlinks\n") }
+    if terminal_columns(h.io.stdin).is_some() { fail entr_usage(mut h) }
+    let shell = h.io.var("SHELL") ?? "/bin/sh"
+    let utility = args.slice(at, args.len())
+    let label = base_name(if ask.shell { shell } else { utility[0] })
+    if base_name(shell) is "sh" | "bash" | "zsh" { shell = base_name(shell) }
+    let e = Entr { ask: ask.clone(), utility: move utility, shell, signal, follow: !(h.io.var("ENTR_FOLLOW_SYMLINK") is .None), trace: !(h.io.var("EV_TRACE") is .None), list: [], places: std.Map.new(), label }
+    let roots: Vec<WatchRoot> = []
+    entr_list(mut h, mut e, mut roots)?
+    if h.stopped { return }
+    if e.list.is_empty() { fail h.fatal("No regular files to watch", 1) }
+    if h.io.var("PAGER") is .None { h.io.set_var("PAGER", "/bin/cat") }
+    // Watching begins before the first run, so that nothing is missed.
+    let w = start_watching(move roots, [], false, false, false, 0) catch { x => fail h.fatal(x.why, 1) }
+    defer w.close()
+    if !ask.quiet { e.keys = entr_keys(h.io) }
+    defer entr_keys_back(mut e)
+    let code = match (try entr_awk(mut h, mut e)) {
+        .Ok(()) => entr_loop(mut h, mut w, mut e),
+        .Err(_) => 1,
+    }
+    entr_finish(h, mut e)
+    h.code = code
+}
+
+priv fn entr_usage(mut h: Host) -> Quit needs { std.os.Libc } {
+    h.warn_raw("${ENTR_USAGE}hint: use -h to display option summary\n")
+    Quit.Code { code: 1 }
+}
+
+priv fn entr_options(mut h: Host, args: Vec<str>) -> (EntrAsk, u64) needs { Machine } fails { Quit } {
+    let a = EntrAsk {}
+    let at: u64 = 0
+    while at < args.len() {
+        if args[at] == "--" { return (a, at + 1) }
+        if args[at].len() < 2 || args[at].byte(0) != '-' { break }
+        for i in 1..args[at].len() {
+            match args[at].byte(i) {
+                'a' => a.all = true,
+                'c' => a.clear = std.num.min(a.clear + 1, 2),
+                'd' => a.folders = std.num.min(a.folders + 1, 2),
+                'n' => a.quiet = true,
+                'p' => a.postpone = true,
+                'r' => a.restart = true,
+                's' => a.shell = true,
+                'x' => a.status = std.num.min(a.status + 1, 2),
+                'z' => a.once = true,
+                _ => {
+                    h.warn_raw("entr: invalid option -- '${first_chars_of(args[at][i..args[at].len()])}'\n")
+                    fail entr_usage(mut h)
+                },
+            }
+        }
+        at += 1
+    }
+    (a, at)
+}
+
+/// The signal that ends the utility under `-r`. Fails with a name that is none of entr's.
+priv fn entr_signal(given: Option<str>) -> i32 fails { UnknownSignal } {
+    let name = given.clone() ?? "TERM"
+    if name.starts_with("SIG") { name = name[3..name.len()].clone() }
+    match name { "HUP" => 1, "INT" => 2, "QUIT" => 3, "TERM" => 15, "USR1" => 10, "USR2" => 12, _ => fail UnknownSignal { name: name.clone() } }
+}
+
+priv struct UnknownSignal { name: str }
+
+// ── the list ──
+
+priv fn entr_list(mut h: Host, mut e: Entr, mut roots: Vec<WatchRoot>) needs { Machine } fails { Quit } {
+    let input = h.input()
+    let all = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.new()
+    while input.chunk(mut part) {
+        all.push_bytes(part.view_of())
+        if h.tick() { return }
+    }
+    if input.failed is .Some(why) { fail h.fatal(why, 1) }
+    for line in std.text.from_utf8_lossy(all.view_of()).split("\n") {
+        if line.is_empty() { continue }
+        if line.len() + 1 > 4096 { fail h.fatal("path too long: ${line[0..100]}..", 1) }
+        let st = match (try h.stat(line, e.follow)) {
+            .Ok(st) => st,
+            .Err(_) => {
+                h.warn_raw("entr: unable to stat '$line'\n")
+                continue
+            },
+        }
+        if is_dir(st) {
+            entr_folder(mut h, mut e, mut roots, line)?
+            continue
+        }
+        if !is_file(st) && !is_link(st) { continue }
+        let real = entr_real(h, line)
+        let entry = e.list.len()
+        if e.follow { entr_watch(mut e, mut roots, std.sys.Fs.resolve(real) ?? real, entry, false) }
+        entr_watch(mut e, mut roots, real, entry, false)
+        let l = Listed { path: entr_path(h, line), name: line.clone(), folder: false }
+        let _ = l.seen(st)
+        e.list.push(l)
+        if e.ask.folders == 0 { continue }
+        let folder = if line.contains("/") { let cut = line.rfind("/") ?? 0; if cut == 0 { "/" } else { line[0..cut].clone() } } else { "." }
+        if e.list.any({ x => x.folder && x.name == folder }) { continue }
+        match (try h.stat(folder, true)) {
+            .Ok(s) => if is_dir(s) { entr_folder(mut h, mut e, mut roots, folder)? },
+            .Err(_) => h.warn_raw("entr: unable to stat '$folder'\n"),
+        }
+    }
+}
+
+priv fn entr_folder(mut h: Host, mut e: Entr, mut roots: Vec<WatchRoot>, name: str) needs { Machine } fails { Quit } {
+    let n = entr_count(h, name, e.ask.folders == 2) ?? { fail h.fatal("unable to open directory: '$name'", 1) }
+    let entry = e.list.len()
+    entr_watch(mut e, mut roots, entr_real(h, name), entry, true)
+    e.list.push(Listed { path: entr_path(h, name), name: name.clone(), folder: true, entries: n })
+}
+
+/// What the utility gets: the listed path made absolute; an address stays as it is.
+priv fn entr_path(h: Host, name: str) -> str { if name.contains("://") { name.clone() } else { clean(h.path(name)) } }
+
+priv fn entr_real(h: Host, name: str) -> str { clean(h.path(name)) }
+
+/// The first listing of a path counts.
+priv fn entr_watch(mut e: Entr, mut roots: Vec<WatchRoot>, path: str, entry: u64, folder: bool) {
+    let root = if folder { path.clone() } else { let cut = path.rfind("/") ?? 0; if cut == 0 { "/" } else { path[0..cut].clone() } }
+    if !roots.any({ r => r.path == root }) { roots.push(WatchRoot { path: root, recursive: false }) }
+    if !e.places.contains(path) { e.places.insert(path.clone(), entry) }
+}
+
+/// How many entries a folder has; those with a dot in front only when asked for.
+priv fn entr_count(h: Host, path: str, hidden: bool) -> u64 needs { Machine } fails { std.os.Errno } {
+    let n: u64 = 0
+    for x in std.os.list_dir(h.path(path))? { if hidden || !x.name.starts_with(".") { n += 1 } }
+    n
+}
+
+/// Takes in how a file is now; true when its permissions, identity or time differ.
+priv fn Listed.seen(mut l: Listed, st: std.sys.CStat) -> bool {
+    let time = std.sys.stat_mtime(st)
+    let (mode, file) = (std.sys.stat_mode(st).to_u32(), std.sys.stat_ino(st))
+    let differs = l.mode != mode || l.file != file || l.sec != time.sec || l.nsec != time.nsec
+    l.mode = mode
+    l.file = file
+    l.sec = time.sec
+    l.nsec = time.nsec
+    differs
+}
+
+priv fn entr_hits(e: Entr, changes: Vec<Change>) -> Vec<EntrHit> {
+    let out: Vec<EntrHit> = []
+    for c in changes {
+        let notes: u32 = 0
+        if c.flags & (SEEN_REMOVED | SEEN_RENAMED | SEEN_MOVED_FROM) != 0 { notes |= NOTE_GONE }
+        if c.flags & (SEEN_CREATED | SEEN_MOVED_TO) != 0 { notes |= NOTE_CAME }
+        if c.flags & (SEEN_UPDATED | SEEN_CLOSE_WRITE) != 0 { notes |= NOTE_WRITTEN }
+        if c.flags & (SEEN_ATTRIBUTES | SEEN_OWNER | SEEN_LINK) != 0 { notes |= NOTE_ATTRIBUTES }
+        if c.flags & SEEN_OVERFLOW != 0 { out.push(EntrHit { entry: 0, notes: NOTE_LOST }) }
+        let moved = notes & (NOTE_GONE | NOTE_CAME) != 0
+        if e.places.lookup(c.path) is .Some(entry) {
+            if !e.list[entry].folder { out.push(EntrHit { entry, notes }) } else if moved { out.push(EntrHit { entry, notes: NOTE_ENTRIES }) }
+        }
+        let cut = c.path.rfind("/") ?? 0
+        let above = if cut == 0 { "/" } else { c.path[0..cut].clone() }
+        if moved && e.places.lookup(above) is .Some(entry) && e.list[entry].folder { out.push(EntrHit { entry, notes: NOTE_ENTRIES }) }
+    }
+    out
+}
+
+// ── the terminal ──
+
+/// The terminal behind the output or the errors.
+priv fn entr_keys(io: Io) -> Option<EntrKeys> needs { Machine } {
+    let fd = if terminal_columns(io.stdout).is_some() { io.stdout } else if terminal_columns(io.stderr).is_some() { io.stderr } else { return .None }
+    // 256 is `O_NOCTTY`.
+    let own = std.os.into_raw(std.os.open("/proc/self/fd/$fd", std.os.O_RDONLY | 256 | std.os.O_CLOEXEC, 0) ?? { return .None })
+    let before = std.os.SockValue { bytes: [0; 128] }
+    if (try std.os.Libc.ioctl(own, TCGETS, mut before)) is .Err(_) {
+        std.sys.close_raw(own)
+        return .None
+    }
+    .Some(EntrKeys { fd: own, before })
+}
+
+priv const TCGETS: u64 = 0x5401
+priv const TCSETS: u64 = 0x5402
+
+/// Every key a command, or the terminal as it was.
+priv fn entr_listen(mut e: Entr, on: bool) needs { std.os.Libc } {
+    let .Some(k) = e.keys else { return }
+    if k.listening == on { return }
+    let mode = k.before
+    // Without line editing (2) and echo (8).
+    if on { std.os.SockValue.put_u32_le(mut mode, 12, std.os.SockValue.load_u32_le(mode, 12) & ~10u32) }
+    let _ = try std.os.Libc.ioctl(k.fd, TCSETS, mut mode)
+    e.keys = .Some(EntrKeys { fd: k.fd, before: k.before, listening: on })
+}
+
+priv fn entr_keys_back(mut e: Entr) needs { Machine } {
+    entr_listen(mut e, false)
+    if e.keys is .Some(k) { std.sys.close_raw(k.fd) }
+    e.keys = .None
+}
+
+/// A key that is there already.
+priv fn entr_key(mut e: Entr) -> Option<u8> needs { Machine } {
+    let .Some(k) = e.keys else { return .None }
+    if !cancelled(k.fd) { return .None }
+    let one: [u8; 1] = [0]
+    if ((try std.os.Libc.read(k.fd, mut one)).ok() ?? 0) == 1 { return .Some(one[0]) }
+    // The terminal is gone.
+    entr_keys_back(mut e)
+    .None
+}
+
+// ── the script of `-x` ──
+
+priv fn entr_awk(mut h: Host, mut e: Entr) needs { Machine } fails { Quit } {
+    if e.ask.status == 0 { return }
+    let script = h.io.var("ENTR_STATUS_SCRIPT") ?? ""
+    if script.is_empty() { script = "${h.io.var("HOME") ?? { fail h.fatal("getpwuid", 1) }}/.entr/status.awk" }
+    let path = h.path(script)
+    if (try std.os.stat_bytes(path)) is .Err(_) {
+        let folder = path[0..path.rfind("/") ?? 0].clone()
+        if !folder.is_empty() { let _ = try std.os.mkdir(folder, 511) }
+        h.put("entr: created '$script'\n")
+        h.flush()
+        let fd = h.open_out(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC) catch { x => fail h.fatal("open: ${errno_text(x)}", 1) }
+        let _ = try write_fd(fd, ENTR_SCRIPT, -1)
+        std.sys.close_raw(fd)
+    }
+    // With one `x` the script is held by the sandbox of the system's awk.
+    let argv: Vec<str> = [if e.ask.status == 1 && (try std.os.stat_bytes("/usr/bin/awk")) is .Ok(_) { "/usr/bin/awk" } else { "awk" }, "-F", "|", "-f", script]
+    if e.ask.status == 1 { argv.push("-S") }
+    let program = find_program(argv[0], h.io) catch { _ => fail h.fatal("could not exec /usr/bin/awk", 1) }
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC) catch { x => fail h.fatal("pipe: ${errno_text(x)}", 1) }
+    let io = h.io.clone()
+    io.stdin = pair.read
+    let pid = start(program, argv, io, false) catch { x => {
+        std.sys.close_raw(pair.read)
+        std.sys.close_raw(pair.write)
+        fail h.fatal("pipe: ${errno_text(x)}", 1)
+    } }
+    std.sys.close_raw(pair.read)
+    e.lines = pair.write
+    e.awk = pid
+}
+
+priv fn entr_report(e: Entr, end: Ended) needs { Machine } {
+    if e.lines < 0 { return }
+    let _ = try write_fd(e.lines, if end.signal != 0 { "signal|${end.signal}|${e.label}\n" } else { "exit|${end.code}|${e.label}\n" }, -1)
+}
+
+// ── the loop ──
+
+/// Waits for the next thing that matters, or until nothing happened for `ms`.
+priv fn entr_wait(mut h: Host, mut w: Watching, mut e: Entr, ms: Option<u64>) -> EntrWake needs { Machine } fails { WatchFailed } {
+    let until = clock_ns() + (ms ?? 0) * 1_000_000
+    loop {
+        if h.tick() { return .GaveUp }
+        if e.past is .Some(end) {
+            e.past = .None
+            return .Over(end)
+        }
+        if e.child > 1 && poll_child(e.child) is .Some(end) {
+            e.child = 0
+            return .Over(end)
+        }
+        if e.awk > 1 && !(poll_child(e.awk) is .None) {
+            e.awk = 0
+            return .AwkGone
+        }
+        if entr_key(mut e) is .Some(key) { return .Key(key) }
+        let now = clock_ns()
+        let left = if ms is .None { LOOK_MS } else if now >= until { 0 } else { std.num.min(LOOK_MS, (until - now) / 1_000_000 + 1) }
+        let changes = w.take(left)?
+        if !changes.is_empty() {
+            // What belongs together comes within moments.
+            for c in w.take(10)? { changes.push(Change { path: c.path.clone(), flags: c.flags, native: c.native, id: c.id }) }
+            let hits = entr_hits(e, changes)
+            if !hits.is_empty() { return .Hits(move hits) }
+        }
+        if !(ms is .None) && clock_ns() >= until { return .Quiet }
+    }
+}
+
+/// Runs the utility, then again with every change; answers the exit status of `entr`.
+priv fn entr_loop(mut h: Host, mut w: Watching, mut e: Entr) -> u8 needs { Machine } {
+    // 0: nothing waits. 1: a change waits for its burst to end. 2: the utility just ran and changes do not count yet.
+    let phase: u64 = 0
+    let since = clock_ns()
+    if !e.ask.postpone {
+        if !entr_run(mut h, mut e) { return if h.stopped { 130 } else { 1 } }
+        if !e.ask.all { phase = 2; since = clock_ns() }
+    }
+    loop {
+        h.flush()
+        entr_listen(mut e, true)
+        let wake = try entr_wait(mut h, mut w, mut e, match phase { 0 => .None, 1 => .Some(QUIET_MS), _ => .Some(SETTLE_MS) })
+        entr_listen(mut e, false)
+        let now = false
+        let hits: Vec<EntrHit> = []
+        match wake {
+            .Err(x) => {
+                h.warn_raw("entr: ${x.why}\n")
+                return 1
+            },
+            .Ok(.GaveUp) => return 130,
+            .Ok(.Quiet) => {},
+            .Ok(.Hits(found)) => for x in found { hits.push(EntrHit { entry: x.entry, notes: x.notes }) },
+            .Ok(.Key(' ')) => now = true,
+            .Ok(.Key('q')) => return 0,
+            .Ok(.Key(_)) => continue,
+            .Ok(.Over(end)) => {
+                if !e.ask.once { continue }
+                if !e.ask.restart { entr_report(e, end) }
+                return end.status()
+            },
+            .Ok(.AwkGone) => {
+                h.warn_raw("entr: status process terminated\n")
+                return 0
+            },
+        }
+        let young = clock_ns() - since < BURST_MS * 1_000_000
+        if phase == 2 {
+            if !entr_recover(mut h, mut e, hits) { return if h.stopped { 130 } else { 1 } }
+            if !now && !hits.is_empty() && young { continue }
+            phase = 0
+            if !now { continue }
+        } else {
+            let .Some(changed) = entr_absorb(mut h, mut e, hits) else { return if h.stopped { 130 } else { 1 } }
+            if changed && !now {
+                if phase == 0 {
+                    since = clock_ns()
+                    young = true
+                }
+                phase = 1
+                if young { continue }
+            }
+            phase = 0
+        }
+        if now || e.pending {
+            e.pending = false
+            if !entr_run(mut h, mut e) { return if h.stopped { 130 } else { 1 } }
+            e.chosen = false
+            if !e.ask.all { phase = 2; since = clock_ns() }
+        }
+        if e.altered {
+            h.warn_raw("entr: directory altered\n")
+            return 2
+        }
+    }
+}
+
+/// Takes the changes in: whether one calls for a run. `.None`: `entr` is over, and why is said.
+priv fn entr_absorb(mut h: Host, mut e: Entr, hits: Vec<EntrHit>) -> Option<bool> needs { Machine } {
+    let changed = false
+    e.counted = []
+    for at in 0..hits.len() {
+        let x = hits[at]
+        if x.notes & NOTE_LOST != 0 {
+            // Anything may have changed.
+            e.pending = true
+            changed = true
+            for i in 0..e.list.len() { if e.list[i].folder { let _ = entr_recount(mut h, mut e, i)? } }
+            continue
+        }
+        if e.list[x.entry].folder {
+            if entr_recount(mut h, mut e, x.entry)? { changed = true }
+            continue
+        }
+        let replaced = x.notes & (NOTE_GONE | NOTE_CAME) != 0
+        let counts = replaced || x.notes & NOTE_WRITTEN != 0
+        if replaced { if !entr_reappears(mut h, mut e, x.entry) { return .None } } else if entr_look(h, mut e, x.entry) { counts = true }
+        if e.trace { h.warn_raw("$at/${hits.len()}: fflags: 0x${std.text.fmt_hex_u64(x.notes.to_u64(), 1)} r ${octal_text(e.list[x.entry].mode.to_u64())} ${e.list[x.entry].path}\n") }
+        if !counts { continue }
+        changed = true
+        e.pending = true
+        if !e.chosen {
+            e.leading = x.entry
+            e.chosen = true
+        }
+    }
+    .Some(changed)
+}
+
+priv fn octal_text(n: u64) -> str {
+    let text = ""
+    let left = n
+    loop {
+        text = "${left % 8}$text"
+        left = left / 8
+        if left == 0 { return text }
+    }
+}
+
+/// Changes made while the utility ran: no run for them, but a file that went away is waited for.
+priv fn entr_recover(mut h: Host, mut e: Entr, hits: Vec<EntrHit>) -> bool needs { Machine } {
+    for x in hits {
+        if x.notes & NOTE_LOST != 0 || e.list[x.entry].folder { continue }
+        if x.notes & (NOTE_GONE | NOTE_CAME) != 0 { if !entr_reappears(mut h, mut e, x.entry) { return false } } else { let _ = entr_look(h, mut e, x.entry) }
+    }
+    true
+}
+
+priv fn entr_look(h: Host, mut e: Entr, entry: u64) -> bool needs { Machine } {
+    match (try h.stat(e.list[entry].path, e.follow)) { .Ok(st) => e.list[entry].seen(st), .Err(_) => false }
+}
+
+/// Waits for a file that was removed or replaced to be there again.
+priv fn entr_reappears(mut h: Host, mut e: Entr, entry: u64) -> bool needs { Machine } {
+    let tries: u64 = 0
+    loop {
+        match (try h.stat(e.list[entry].path, e.follow)) {
+            .Ok(st) => {
+                let _ = e.list[entry].seen(st)
+                return true
+            },
+            .Err(x) => if tries == 10 {
+                h.warn_raw("entr: cannot open '${e.list[entry].name}': ${errno_text(x)}\n")
+                return false
+            },
+        }
+        tries += 1
+        std.time.sleep(std.time.millis(RETRY_MS))
+        if h.tick() { return false }
+    }
+}
+
+/// Counts a folder, once per wait: whether the number is still another after a save had time to end.
+priv fn entr_recount(mut h: Host, mut e: Entr, entry: u64) -> Option<bool> needs { Machine } {
+    if e.altered || e.counted.contains(entry) { return .Some(false) }
+    e.counted.push(entry)
+    for i in 0..5 {
+        if i > 0 { std.time.sleep(std.time.millis(RETRY_MS)) }
+        if h.tick() { return .None }
+        match (try entr_count(h, e.list[entry].path, e.ask.folders == 2)) {
+            .Ok(n) => if n == e.list[entry].entries { return .Some(false) },
+            .Err(_) => {
+                h.warn_raw("entr: unable to open directory: '${e.list[entry].name}'\n")
+                return .None
+            },
+        }
+    }
+    e.altered = true
+    if !e.ask.restart { e.pending = true }
+    .Some(true)
+}
+
+/// Runs the utility to its end, or with `-r` and `-z` only starts it. False when the caller gave up.
+priv fn entr_run(mut h: Host, mut e: Entr) -> bool needs { Machine } {
+    if e.child > 1 {
+        if e.ask.restart {
+            let _ = stop_child(e.child, e.signal)
+            let _ = wait_child(e.child, h.io.cancel)
+        } else { e.older.push(e.child) }
+        e.child = 0
+    }
+    if e.ask.clear > 0 { h.put(if e.ask.clear == 1 { "\u{1b}[2J\u{1b}[H" } else { "\u{1b}[2J\u{1b}[3J\u{1b}[H" }) }
+    h.flush()
+    if h.tick() { return false }
+    let first = e.list[e.leading].path.clone()
+    let argv: Vec<str> = []
+    if e.ask.shell { argv = [e.shell.clone(), "-c", e.utility[0].clone(), first] } else {
+        let replaced = false
+        for a in e.utility {
+            argv.push(if !replaced && a == "/_" { first.clone() } else { a.clone() })
+            if a == "/_" { replaced = true }
+        }
+    }
+    let io = h.io.clone()
+    // One that stays reads nothing; any other may ask on the terminal.
+    if !e.ask.restart && e.keys is .Some(k) { io.stdin = k.fd }
+    if e.ask.restart || e.ask.once {
+        match (try find_program(argv[0], io)) {
+            .Ok(program) => match (try start(program, argv, io, false)) {
+                .Ok(pid) => { e.child = pid; return true },
+                .Err(x) => { entr_unstarted(mut h, argv[0], x); e.past = .Some(Ended { code: 1 }); return true },
+            },
+            // A utility of this shell that is no program runs to its end here.
+            .Err(x) => if !has(argv[0]) { entr_unstarted(mut h, argv[0], x); e.past = .Some(Ended { code: 1 }); return true },
+        }
+    }
+    let end = Ended { code: 1 }
+    match (try ended(argv, io)) { .Ok(x) => end = x, .Err(x) => entr_unstarted(mut h, argv[0], x) }
+    if h.tick() { return false }
+    if e.ask.restart || e.ask.once { e.past = .Some(end) } else { entr_report(e, end) }
+    true
+}
+
+priv fn entr_unstarted(mut h: Host, name: str, x: std.os.Errno) needs { Machine } { h.warn_raw("entr: exec $name: ${errno_text(x)}\n") }
+
+/// Ends what still runs.
+priv fn entr_finish(h: Host, mut e: Entr) needs { Machine } {
+    if e.child > 1 { e.older.push(e.child) }
+    for pid in e.older {
+        let _ = stop_child(pid, e.signal)
+        let _ = wait_child(pid, h.io.cancel)
+    }
+    if e.lines >= 0 { std.sys.close_raw(e.lines) }
+    if e.awk > 1 { let _ = wait_child(e.awk, h.io.cancel) }
+}
+
+priv fn first_chars_of(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push_char(c); break }
+    out
+}
