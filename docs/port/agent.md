@@ -259,7 +259,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-186 (P1) A prompt starting with `/` runs extension commands, then custom commands (which may return replacement text; empty = handled), then file slash commands and prompt templates; locally handled prompts never reach the model. packages/coding-agent/src/session/agent-session.ts:11906
 - [ ] AGENT-187 (P1) A prompt while a run streams needs `streamingBehavior` steer/followUp/aside, else it fails with the agent-busy error; turns the agent started itself are waited out instead. packages/coding-agent/src/session/agent-session.ts:12034
 - [x] AGENT-188 (P1) Without a model: error `No model selected.` + hint to use /login, set an API key or create the agent db, then /model. packages/coding-agent/src/session/agent-session.ts:12753
-- [ ] AGENT-189 (P1) Without a key (and no fallback): `No API key found for <provider>.` + same hint; the typed text is handed back. packages/coding-agent/src/session/agent-session.ts:12779
+- [x] AGENT-189 (P1) Without a key (and no fallback): `No API key found for <provider>.` + same hint; the typed text is handed back. packages/coding-agent/src/session/agent-session.ts:12779
 - [ ] AGENT-190 (P1) A prompt dropped before dispatch (Esc, preflight refusal, cost cap, preparation error) is returned to the editor with its follow-ups and not persisted. packages/coding-agent/src/session/agent-session.ts:12220
 - [ ] AGENT-191 (P1) Per turn the message list is: plan reference, plan/goal/vibe mode messages, roster/tool/skill notices, preludes and keyword notices, the user message, pending next-turn messages, @file mention messages, extension `before_agent_start` messages. packages/coding-agent/src/session/agent-session.ts:12799
 - [ ] AGENT-192 (P1) `@path` mentions are read automatically and attached as messages (hashline rows when that display mode is on; images auto-resized unless `images.noAutoResize`). packages/coding-agent/src/session/agent-session.ts:12845
@@ -366,7 +366,7 @@ Copy verbatim (bytes, `du -b`), paths under `packages/`:
 - [ ] AGENT-266 (P2) `syncBacklog` off/1/3/5/strict: primary waits (≤30 s, strict unbounded) for backlog; released by abort/failure. packages/coding-agent/src/session/session-advisors.ts:820
 - [ ] AGENT-267 (P2) Advisor failures walk its fallback chain, retry 3 times then drop; 3 dropped cycles halt it; quota pauses it until a usable credential appears. packages/coding-agent/src/advisor/runtime.ts:398
 - [ ] AGENT-268 (P3) Advisor turns with destructive/injection output are quarantined and discarded; twice in a row warns and resets; repeated tool calls aborted by the loop guard. packages/coding-agent/src/advisor/runtime.ts:179
-- [ ] AGENT-269 (P3) Advisor transcripts persist as `__advisor.<slug>.jsonl` with cost/usage; `/advisor status` shows state, model, context, tokens, cost. packages/coding-agent/src/advisor/transcript-recorder.ts:38
+- [x] AGENT-269 (P3) Advisor transcripts persist as `__advisor.<slug>.jsonl` with cost/usage; `/advisor status` shows state, model, context, tokens, cost. packages/coding-agent/src/advisor/transcript-recorder.ts:38
 - [ ] AGENT-270 (P3) Print mode waits up to 10 min for final reviews (30 s on error exit), late notes preserved without new turns. packages/coding-agent/src/session/agent-session.ts:9971
 
 ### Goal mode
