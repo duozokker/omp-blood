@@ -160,13 +160,13 @@ Paths are below upstream `packages/catalog/src`.
 
 ### `omp models`
 
-- [ ] CAT-086 (P1) `omp models` = `ls`; `list` is an alias; actions `ls find refresh`; any other first word is a provider filter; flags `--json --kind <kind|all> (default chat) -e <ext> --no-extensions --config <file>`. packages/coding-agent/src/commands/models.ts:13
+- [x] CAT-086 (P1) `omp models` = `ls`; `list` is an alias; actions `ls find refresh`; any other first word is a provider filter; flags `--json --kind <kind|all> (default chat) -e <ext> --no-extensions --config <file>`. packages/coding-agent/src/commands/models.ts:13
 - [ ] CAT-087 (P1) Listing uses the cache when fresh (`online-if-uncached`), never runs `!command` keys or headers; `refresh` forces `online`, mints command credentials, and prints `Refreshing models from all providers…` on a TTY stderr. packages/coding-agent/src/cli/models-cli.ts:293
-- [ ] CAT-088 (P1) `ls <p>` shows the exact provider if it matches, else (and for `find`) substring over `provider/id`, name, provider display name; sorted by provider then id. packages/coding-agent/src/cli/models-cli.ts:151
-- [ ] CAT-089 (P1) Output: per provider a bold heading `<Display Name> (<count>)` and a box table `model context max-out thinking images audio`; numbers compacted, `-` unknown; thinking = effort list, `yes`, or `-`; images reflects what is sent on the wire. packages/coding-agent/src/cli/models-cli.ts:105
-- [ ] CAT-090 (P1) Empty: `No models available. Set API keys in environment variables.` / `No models matching "<pattern>"`. packages/coding-agent/src/cli/models-cli.ts:151
-- [ ] CAT-091 (P2) `find` without pattern: ``omp models find` requires a search substring, e.g. `omp models find minimax``` on stderr, exit 1. packages/coding-agent/src/cli/models-cli.ts:295
-- [ ] CAT-092 (P2) `--json` prints `{"models":[{provider,kind,id,selector,name,contextWindow,maxTokens,reasoning,thinking,input,cost,pricingStatus,compat}]}`; `compat.extraBody` values (also under `whenThinking`) are `[redacted]`; current time-band prices. packages/coding-agent/src/cli/models-cli.ts:69
+- [x] CAT-088 (P1) `ls <p>` shows the exact provider if it matches, else (and for `find`) substring over `provider/id`, name, provider display name; sorted by provider then id. packages/coding-agent/src/cli/models-cli.ts:151
+- [x] CAT-089 (P1) Output: per provider a bold heading `<Display Name> (<count>)` and a box table `model context max-out thinking images audio`; numbers compacted, `-` unknown; thinking = effort list, `yes`, or `-`; images reflects what is sent on the wire. packages/coding-agent/src/cli/models-cli.ts:105
+- [x] CAT-090 (P1) Empty: `No models available. Set API keys in environment variables.` / `No models matching "<pattern>"`. packages/coding-agent/src/cli/models-cli.ts:151
+- [x] CAT-091 (P2) `find` without pattern: ``omp models find` requires a search substring, e.g. `omp models find minimax``` on stderr, exit 1. packages/coding-agent/src/cli/models-cli.ts:295
+- [x] CAT-092 (P2) `--json` prints `{"models":[{provider,kind,id,selector,name,contextWindow,maxTokens,reasoning,thinking,input,cost,pricingStatus,compat}]}`; `compat.extraBody` values (also under `whenThinking`) are `[redacted]`; current time-band prices. packages/coding-agent/src/cli/models-cli.ts:69
 - [ ] CAT-093 (P2) Listing warns on stderr for extension load errors, config warnings and `Warning: <provider> model discovery failed (<status>): <error>`; models.yml errors print `Warning: models.yml validation failed — custom providers disabled` (or `— the entries named below were skipped`) with the message. packages/coding-agent/src/cli/models-cli.ts:151
 - [ ] CAT-094 (P2) Extensions (`-e`, `extensions` setting) register providers before listing and their catalogs are discovered. packages/coding-agent/src/cli/models-cli.ts:240
 

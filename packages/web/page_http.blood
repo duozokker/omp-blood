@@ -1,0 +1,273 @@
+/// Requests as a browser makes them: cookies, redirects, one patient retry, and a body cut off at a limit.
+namespace omp.web
+
+priv const MAX_REDIRECTS: u64 = 10
+priv const TIMED_OUT: str = "The operation timed out."
+
+/// When a request is repeated once: never, after `429`, or after any passing trouble that promises to be short.
+@derive(Copy, std.Eq)
+priv enum Retry { Never, Limit, Passing }
+
+priv struct PageReq {
+    method: http.Method = .Get
+    url: str
+    headers: Vec<(str, str)> = []
+    body: str = ""
+    timeout_ms: u64 = 20_000
+    max_bytes: u64 = 52_428_800
+    retry: Retry = .Limit
+    /// Sound and film are left on the server.
+    skip_media: bool = false
+}
+
+/// An answer. `status` is 0 when none came, and `error` then says why.
+pub struct Page {
+    pub status: u64
+    /// Where the redirects ended.
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub truncated: bool = false
+    pub error: str = ""
+    pub timed_out: bool = false
+}
+
+pub fn Page.is_good(p: Page) -> bool { p.status / 100 == 2 }
+
+/// The first header of this lowercase name.
+pub fn Page.header(p: Page, name: str) -> str { header_of(p.headers, name) }
+
+priv fn header_of(headers: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in headers { if std.text.eq_ignore_ascii_case(k, name) { return v.clone() } }
+    ""
+}
+
+priv fn without_headers(headers: Vec<(str, str)>, names: str) -> Vec<(str, str)> { headers.filter({ h => !names.contains(" ${h.0.lower()} ") }) }
+
+priv fn with_header(headers: Vec<(str, str)>, name: str, value: str) -> Vec<(str, str)> {
+    let out = without_headers(headers, " ${name.lower()} ")
+    out.push((name.clone(), value.clone()))
+    out
+}
+
+/// The media type without its parameters.
+priv fn mime_of(content_type: str) -> str { content_type.split(";")[0].trim().lower() }
+
+priv fn page_url(text: str) -> std.url.Url fails { Unfit } {
+    let u = std.url.parse(text) ?? fail Unfit { why: "Invalid URL" }
+    if u.scheme != "http" && u.scheme != "https" { fail Unfit { why: "Expected an HTTP(S) URL" } }
+    if !u.username().is_empty() || !u.password().is_empty() { fail Unfit { why: "Credentials in URLs are not permitted" } }
+    u
+}
+
+/// How long the server asks to wait.
+priv fn asked_wait_ms(value: str) -> Option<i64> needs { std.sys.Clock } {
+    if value.is_empty() { return .None }
+    if (try std.num.parse_f64(value.trim())) is .Ok(s) { return .Some(std.num.max(0, (s * 1000.0).to_i64())) }
+    .Some(std.num.max(0, (unix_time(value) ?? return .None) * 1000 - now_ms()))
+}
+
+priv fn retry_wait(retry: Retry, status: u64, after: str) -> Option<i64> needs { std.sys.Clock } {
+    let asked = asked_wait_ms(after)
+    match retry {
+        .Never => .None,
+        .Limit => if status == 429 { .Some(std.num.min(asked ?? 1_000, 10_000)) } else { .None },
+        .Passing => {
+            if status != 408 && status != 429 && status < 500 { return .None }
+            if asked is .Some(ms) { if ms > 2_000 { return .None } }
+            .Some(asked ?? 500)
+        },
+    }
+}
+
+priv fn unpacked(move body: Vec<u8>, encoding: str, max: u64) -> Vec<u8> fails { Unfit } {
+    let name = encoding.trim().lower()
+    if name.is_empty() || name == "identity" { return body }
+    if name == "br" { return brotli.decompress(body.view_of(), max) ?? fail Unfit { why: "The response has a broken brotli body" } }
+    http.decode_content(name, body.view_of(), max) ?? fail Unfit { why: "The response has a broken $name body" }
+}
+
+priv fn unanswered(e: http.ClientError) -> Unfit {
+    if e is .Request { kind: .Timeout { .. }, .. } { Unfit { why: TIMED_OUT, timed_out: true } } else { Unfit { why: e.describe() } }
+}
+
+priv fn is_redirection(status: u64) -> bool { (status >= 301 && status <= 303) || status == 307 || status == 308 }
+
+/// One answer without following anything.
+priv fn page_hop(c: http.ClientRequest, r: PageReq) -> Page needs { http.Client } fails { Unfit } {
+    let opened = http.Client.open(c) catch { e => fail unanswered(e) }
+    let (status, heads, body) = http.OpenedResponse.into_parts(move opened)
+    let out = Page { status: status.to_u64(), url: r.url.clone() }
+    for h in heads.entries() { out.headers.push((h.name.lower(), std.text.from_utf8_lossy(h.value.view_of()))) }
+    let kind = mime_of(out.header("content-type"))
+    let moves = is_redirection(out.status)
+    let broken: Option<Unfit> = .None
+    if !moves && !(r.skip_media && (kind.starts_with("audio/") || kind.starts_with("video/"))) {
+        loop {
+            match (try http.Client.read_body(mut body, 65_536)) {
+                .Ok(chunk) => {
+                    out.body.push_bytes(chunk.data.view_of())
+                    if out.body.len() > r.max_bytes { out.body.truncate(r.max_bytes); out.truncated = true; break }
+                    if chunk.done { break }
+                },
+                .Err(e) => { broken = .Some(unanswered(e)); break },
+            }
+        }
+    }
+    http.Client.close_body(move body) ?? ()
+    if broken is .Some(e) { fail e.clone() }
+    let encoding = out.header("content-encoding")
+    if !moves && !encoding.is_empty() && !out.body.is_empty() {
+        let whole = std.mem.take(mut out.body)
+        out.body = unpacked(move whole, encoding, r.max_bytes)?
+    }
+    out
+}
+
+priv fn method_name(m: http.Method) -> str { match m { .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Delete => "DELETE", .Patch => "PATCH", _ => "OPTIONS" } }
+
+/// Loads a page. Never fails: what went wrong is in the answer.
+priv fn load_page(r: PageReq, mut jar: http.CookieJar) -> Page needs { http.Client, std.sys.Clock } {
+    let at = r.url.clone()
+    let heard = std.time.Timer.start()
+    let outcome = try { follow(r, mut jar, mut at, heard)? }
+    match move outcome {
+        .Ok(p) => p,
+        .Err(e) => Page { status: 0, url: at, error: e.why.clone(), timed_out: e.timed_out },
+    }
+}
+
+priv fn follow(r: PageReq, mut jar: http.CookieJar, mut at: str, heard: std.time.Timer) -> Page needs { http.Client, std.sys.Clock } fails { Unfit } {
+    let now = r.clone()
+    let u = page_url(r.url)?
+    if header_of(now.headers, "accept-encoding").is_empty() { now.headers.push(("Accept-Encoding", "gzip, deflate, br, zstd")) }
+    let redirects: u64 = 0
+    let has_retried = false
+    loop {
+        now.url = u.href()
+        at = now.url.clone()
+        let spent = heard.elapsed_ms()
+        if spent >= r.timeout_ms { fail Unfit { why: TIMED_OUT, timed_out: true } }
+        let is_safe = u.scheme == "https"
+        let heads = now.headers.clone()
+        if jar.cookie_header(u.host, u.path, is_safe, now_s()) is .Some(c) {
+            let own = header_of(heads, "cookie")
+            heads = with_header(heads, "Cookie", if own.is_empty() { c.clone() } else { "$own; $c" })
+        }
+        let c = client_request(Req { method: now.method, url: now.url.clone(), headers: heads, body: now.body.clone(), max_bytes: now.max_bytes }, r.timeout_ms - spent)?
+        let p = page_hop(c, now)?
+        for (k, v) in p.headers { if k == "set-cookie" { let _ = jar.store_set_cookie(u.host, u.path, is_safe, v, now_s()) } }
+        if is_redirection(p.status) {
+            if redirects == MAX_REDIRECTS { fail Unfit { why: "Too many HTTP redirects" } }
+            redirects += 1
+            let to = p.header("location")
+            if to.is_empty() { fail Unfit { why: "HTTP redirect has no Location" } }
+            let next = page_url((std.url.resolve(now.url, to) ?? fail Unfit { why: "Invalid URL" }).href())?
+            if is_safe && next.scheme == "http" { fail Unfit { why: "Refusing HTTPS to HTTP redirect" } }
+            let is_away = u.origin() != next.origin()
+            if p.status == 303 || (now.method == .Post && (p.status == 301 || p.status == 302)) {
+                now.method = .Get
+                now.body = ""
+                now.headers = without_headers(now.headers, " content-encoding content-language content-length content-location content-type transfer-encoding ")
+            } else if is_away && now.method != .Get && now.method != .Head {
+                fail Unfit { why: "Refusing to forward ${method_name(now.method)} on a cross-origin redirect" }
+            }
+            if is_away { now.headers = without_headers(now.headers, " authorization cookie host proxy-authorization referer ") }
+            u = next
+            continue
+        }
+        if !has_retried {
+            if retry_wait(r.retry, p.status, p.header("retry-after")) is .Some(ms) {
+                has_retried = true
+                std.sys.Clock.sleep(std.time.millis(ms))
+                continue
+            }
+        }
+        return p
+    }
+}
+
+/// The name in `charset=…`, lowercase; empty without one.
+priv fn charset_in(text: str) -> str {
+    let t = text.lower()
+    let at = t.find("charset") ?? return ""
+    let rest = t[at + 7..t.len()].trim().clone()
+    if !rest.starts_with("=") { return "" }
+    rest = rest[1..rest.len()].trim().replace("\"", "").replace("'", "")
+    let end: u64 = 0
+    while end < rest.len() && (std.text.is_ascii_alnum(rest.byte(end)) || rest.byte(end) == '-' || rest.byte(end) == '_') { end += 1 }
+    rest[0..end].clone()
+}
+
+/// What an HTML document says about its own encoding, within its first 2 KB.
+priv fn charset_of_markup(body: [u8]) -> str {
+    let head = std.text.from_utf8_lossy(body[0..std.num.min(2048, body.len())])
+    for tag in head.lower().split("<meta") { let name = charset_in(tag.split(">")[0]); if !name.is_empty() && tag.len() < head.len() { return name } }
+    ""
+}
+
+/// The text of a body in the encoding it declares. Of the old encodings only the western one is known; the rest is read as UTF-8.
+pub fn body_text(body: [u8], content_type: str) -> str {
+    let name = charset_in(content_type)
+    if name.is_empty() && (content_type.trim().is_empty() || content_type.lower().contains("html")) { name = charset_of_markup(body) }
+    if !name.is_empty() && " iso-8859-1 latin1 windows-1252 cp1252 us-ascii ascii iso8859-1 iso_8859-1 ".contains(" $name ") {
+        let out = ""
+        for b in body { std.text.push_char(mut out, std.text.windows_1252_char(b)) }
+        return out
+    }
+    let from: u64 = if body.len() >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf { 3 } else { 0 }
+    std.text.from_utf8_lossy(body[from..body.len()])
+}
+
+pub fn Page.text(p: Page) -> str { body_text(p.body.view_of(), p.header("content-type")) }
+
+/// Chrome and Firefox publish a major version every four weeks.
+priv fn latest_chrome() -> i64 needs { std.sys.Clock } { 131 + std.num.max(0, (now_s() - 1_731_369_600) / (28 * DAY_S)) }
+priv fn latest_firefox() -> i64 needs { std.sys.Clock } { 133 + std.num.max(0, (now_s() - 1_732_579_200) / (28 * DAY_S)) }
+
+priv const MAC: str = "Macintosh; Intel Mac OS X 10_15_7"
+
+priv fn chrome_agent(system: str, version: i64) -> str { "Mozilla/5.0 ($system) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$version.0.0.0 Safari/537.36" }
+
+priv fn dice(n: u64) -> u64 needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(1) ?? return 0
+    b[0].to_u64() % n
+}
+
+priv const PAGE_TYPES: str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+
+/// The headers of somebody opening a page in Chrome on a Mac.
+priv fn steady_browser() -> Vec<(str, str)> needs { std.sys.Clock } {
+    let v = latest_chrome()
+    [
+        ("Accept", PAGE_TYPES.clone()), ("Accept-Encoding", "gzip, deflate, br, zstd"), ("Accept-Language", "en-US,en;q=0.9"), ("Cache-Control", "max-age=0"),
+        ("Priority", "u=0, i"), ("Sec-Ch-Ua", "\"Google Chrome\";v=\"$v\", \"Chromium\";v=\"$v\", \";Not A Brand\";v=\"99\""), ("Sec-Ch-Ua-Mobile", "?0"),
+        ("Sec-Ch-Ua-Platform", "\"macOS\""), ("Sec-Fetch-Dest", "document"), ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Site", "none"), ("Sec-Fetch-User", "?1"),
+        ("Upgrade-Insecure-Requests", "1"), ("User-Agent", chrome_agent(MAC, v)),
+    ]
+}
+
+/// The headers of one of seven usual browsers on one of their last three versions.
+priv fn some_browser() -> Vec<(str, str)> needs { std.sys.Clock, std.sys.Random } {
+    let which = dice(7)
+    let systems: [(str, str); 3] = [("Windows NT 10.0; Win64; x64", "Windows"), (MAC, "macOS"), ("X11; Linux x86_64", "Linux")]
+    let back = dice(3).to_i64()
+    let system = systems[if which < 3 { which } else if which < 6 { which - 3 } else { 1 }].clone()
+    let agent = ""
+    let hints: Vec<(str, str)> = []
+    if which < 3 {
+        let v = latest_chrome() - back
+        agent = chrome_agent(system.0, v)
+        hints = [("sec-ch-ua", "\"Google Chrome\";v=\"$v\", \"Chromium\";v=\"$v\", \"Not_A Brand\";v=\"24\""), ("sec-ch-ua-mobile", "?0"), ("sec-ch-ua-platform", "\"${system.1}\"")]
+    } else if which < 6 {
+        let v = latest_firefox() - back
+        agent = "Mozilla/5.0 (${system.0}; rv:$v.0) Gecko/20100101 Firefox/$v.0"
+    } else { agent = "Mozilla/5.0 ($MAC) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.$back Safari/605.1.15" }
+    let out: Vec<(str, str)> = [
+        ("Accept", if which < 3 { PAGE_TYPES.clone() } else { "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" }), ("User-Agent", agent),
+        ("Accept-Encoding", if which == 6 { "gzip, deflate, br" } else { "gzip, deflate, br, zstd" }), ("Accept-Language", "en-US,en;q=0.9"),
+        ("Upgrade-Insecure-Requests", "1"), ("Sec-Fetch-Dest", "document"), ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Site", "none"), ("Sec-Fetch-User", "?1"),
+    ]
+    out.append_move(move hints)
+    out
+}
