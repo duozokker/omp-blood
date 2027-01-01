@@ -262,7 +262,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 
 ### eval: Python kernel
 
-- [x] CODE-176 (P1) The kernel is `python -u runner.py` (asset, copied verbatim) speaking NDJSON: requests `{id,code,cwd,filename,env}`, `tool`, `tool_cancel`, `memory`, `interrupt`, `exit`; frames started, stdout, stderr, view, image, status, reply, error, done{status,executionCount,cancelled}. packages/coding-agent/src/eval/py/runner.py:1
+- [x] CODE-176 (P1) The kernel is `python -u runner.py` (asset, copied; unlike upstream it hands on what child processes wrote before it answers a cell) speaking NDJSON: requests `{id,code,cwd,filename,env}`, `tool`, `tool_cancel`, `memory`, `interrupt`, `exit`; frames started, stdout, stderr, view, image, status, reply, error, done{status,executionCount,cancelled}. packages/coding-agent/src/eval/py/runner.py:1
 - [ ] CODE-177 (P1) Interpreter order: `python.interpreter` (exact), active `VIRTUAL_ENV`/`CONDA_PREFIX`, `./.venv`, `./venv`, `~/.omp/python-env`, `python`, `python3`; a working one must pass the version probe (≥3.9) before use. packages/coding-agent/src/eval/py/runtime.ts:200, packages/coding-agent/src/eval/py/kernel.ts:173
 - [x] CODE-178 (P1) The kernel environment is filtered by an allow list (PATH, HOME, locale, TERM, TMPDIR, XDG_*, SSH_*, CONDA_*, VIRTUAL_ENV, PYTHONPATH, LD_LIBRARY_PATH, `LC_`/`XDG_`/`PI_` prefixes, Windows set) minus provider API keys; `eval.envPassthrough.names/prefixes` add more. packages/coding-agent/src/eval/py/runtime.ts:1
 - [ ] CODE-179 (P1) Startup times out after 10 s. packages/coding-agent/src/eval/py/kernel.ts:62
@@ -337,7 +337,7 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 - [x] CODE-233 (P2) Report bundle `omp-report-<ts>.tar.gz` in the reports dir: system.json, env.json, config.json, agents.md, raw-sse/<id>, session.jsonl, artifacts/, logs.txt (1000 lines per same-day process), session-logs.txt, profile/memory/work files when taken. packages/coding-agent/src/debug/report-bundle.ts:105
 - [x] CODE-234 (P2) Environment values whose names match key, secret, token, pass, auth, credential, api, private are "[REDACTED]". packages/coding-agent/src/debug/system-info.ts:100
 - [ ] CODE-235 (P2) Performance report profiles CPU (100 µs sampling) until submit, then bundles; memory report warns "Review before sharing: session data, artifacts, logs and settings may contain secrets.". packages/coding-agent/src/debug/index.tsx:263, packages/coding-agent/src/debug/profiler.ts:42
-- [ ] CODE-236 (P2) Clear artifact cache asks, then removes saved tool outputs of sessions unused 30 days; transcripts stay; "Artifact cache is empty.". packages/coding-agent/src/debug/index.tsx:492
+- [x] CODE-236 (P2) Clear artifact cache asks, then removes saved tool outputs of sessions unused 30 days; transcripts stay; "Artifact cache is empty.". packages/coding-agent/src/debug/index.tsx:492
 - [ ] CODE-237 (P2) Logs view shows today's recent entries ("No log entries found for today."); system info and terminal state print inline; transcript export writes a temp txt; artifacts folder opens ("Artifact folder does not exist yet."). packages/coding-agent/src/debug/index.tsx:355
 - [ ] CODE-238 (P2) Live provider requests view refreshes every second with each agent's request phase, timing, retries, headers ("No request yet: …"). packages/coding-agent/src/debug/index.tsx:154
 - [ ] CODE-239 (P2) Raw SSE viewer keeps 1000 events / 512,000 chars (64,000 per event), eliding long tool schemas and descriptions (200 chars). packages/coding-agent/src/debug/raw-sse-buffer.ts:4
@@ -396,12 +396,12 @@ Below `packages/coding-agent/src/`, sizes in bytes.
 
 ### cleanse: repair loop
 
-- [ ] CODE-280 (P2) A request starts a discovery agent (agent "task", structured `checkers[{label, language?, cwd?, command[], parser?}]`); "Checker discovery failed: …", "Checker discovery produced no runnable command.". packages/coding-agent/src/cleanse/agent.ts:126
-- [ ] CODE-281 (P2) Diagnostics group by file (weights error 5, warning 3, info 1) into file-disjoint batches of about total/maxAgents; at most maxAgents workers `CleanseA<n>` (agent "sonic", LSP and IRC on). packages/coding-agent/src/cleanse/balance.ts:4, packages/coding-agent/src/cleanse/loop.ts:146
+- [x] CODE-280 (P2) A request starts a discovery agent (agent "task", structured `checkers[{label, language?, cwd?, command[], parser?}]`); "Checker discovery failed: …", "Checker discovery produced no runnable command.". packages/coding-agent/src/cleanse/agent.ts:126
+- [x] CODE-281 (P2) Diagnostics group by file (weights error 5, warning 3, info 1) into file-disjoint batches of about total/maxAgents; at most maxAgents workers `CleanseA<n>` (agent "sonic", LSP and IRC on). packages/coding-agent/src/cleanse/balance.ts:4, packages/coding-agent/src/cleanse/loop.ts:146
 - [x] CODE-282 (P2) New diagnostics for an owned file go to its worker as a follow-up message; undeliverable ones are requeued when it ends. packages/coding-agent/src/cleanse/loop.ts:93
 - [x] CODE-283 (P2) Worker assignment carries write scope, diagnostics (message cut at 4000 chars), checker commands and peer ownership (prompts/assignment.md). packages/coding-agent/src/cleanse/agent.ts:238
 - [x] CODE-284 (P2) After workers, checkers rerun: "Clean: …" exit 0, else "Unresolved: N diagnostic(s)." with up to 50 files, exit 1; SIGINT/SIGTERM cancel, exit 130. packages/coding-agent/src/cleanse/index.ts:260
-- [ ] CODE-285 (P2) The run is a persisted session "Cleanse" with cleanse, cleanse_discovery, cleanse_dispatch, cleanse_follow_up entries; board logs "Model: …", "Session: …", "Checkers done: N diagnostics across M files.", "Verification: N diagnostics remaining.". packages/coding-agent/src/cleanse/agent.ts:84, packages/coding-agent/src/cleanse/index.ts:188
+- [x] CODE-285 (P2) The run is a persisted session "Cleanse" with cleanse, cleanse_discovery, cleanse_dispatch, cleanse_follow_up entries; board logs "Model: …", "Session: …", "Checkers done: N diagnostics across M files.", "Verification: N diagnostics remaining.". packages/coding-agent/src/cleanse/agent.ts:84, packages/coding-agent/src/cleanse/index.ts:188
 
 ### sharpshooter: capture and injection
 

@@ -1,0 +1,402 @@
+/// What `completion()`, `judge()` and `judge_batch()` of a cell ask of the program, and the handles they get.
+namespace omp.judge
+
+priv fn done(move value: std.json.Value) -> omp.core.ToolResult { omp.core.ToolResult { content: [], details: .Some(value) } }
+
+priv fn owner_of(ctx: omp.core.ToolContext) -> str { "${ctx.session_id}/${ctx.agent}" }
+
+/// Answers `__completion__`, `__judge__`, `__judge_batch__`, and `__wait__`, `__status__` and `__cancel__` as far as they are about
+/// completions, with the value in `details`. `.None`: it is another call. `agents` answers a `__wait__` for the agents among its handles.
+pub fn helper_call(call: omp.core.ToolCall, ctx: omp.core.ToolContext, agents: (omp.core.ToolCall) -> Option<omp.core.ToolResult>) -> Option<omp.core.ToolResult>
+    needs { Desk, omp.core.Front, omp.core.Session, std.sys.Clock, std.sys.Random }
+{
+    let answer: Result<std.json.Value, str> = match call.name {
+        "__completion__" => start_completion(call.arguments, ctx),
+        "__judge__" => judge_now(call.arguments, ctx),
+        "__judge_batch__" => batch_call(call.arguments, ctx),
+        "__wait__" => {
+            if !names_completion(omp.core.items_at(call.arguments, "items")) { return .None }
+            wait_mixed(call, ctx, agents)
+        },
+        "__status__" => match only_completion(call.arguments) { .Some(id) => status_of(id, ctx), .None => return .None },
+        "__cancel__" => match only_completion(call.arguments) { .Some(id) => cancel_completion(id, ctx), .None => return .None },
+        _ => return .None,
+    }
+    write_books(owner_of(ctx))
+    .Some(match answer { .Ok(v) => done(v), .Err(why) => omp.core.ToolResult.error(why) })
+}
+
+priv fn is_completion(item: std.json.Value) -> bool { omp.core.text_or(item, "kind", "") == "completion" && !omp.core.text_or(item, "id", "").is_empty() }
+
+priv fn names_completion(items: Vec<std.json.Value>) -> bool { items.any({ i => is_completion(i) }) }
+
+priv fn only_completion(args: std.json.Value) -> Option<str> {
+    let item = omp.core.at(args, "item") ?? return .None
+    if is_completion(item) { .Some(omp.core.text_or(item, "id", "")) } else { .None }
+}
+
+/// What a value is, in the words of upstream's checks.
+priv fn kind_name(v: std.json.Value) -> str {
+    match v { .Null => "null", .Bool(_) => "boolean", .Str(_) => "a string", .List { .. } => "an array", .Object { .. } => "an object", _ => "a number" }
+}
+
+priv fn start_completion(args: std.json.Value, ctx: omp.core.ToolContext) -> Result<std.json.Value, str> needs { Desk, omp.core.Front, std.sys.Clock, std.sys.Random } {
+    let front = "completion() received invalid arguments: "
+    let prompt = ""
+    match omp.core.at(args, "prompt") {
+        .Some(.Str(s)) => if s.is_empty() { return .Err("${front}prompt must be at least length 1 (was 0)") } else { prompt = s.clone() },
+        .None => return .Err("${front}prompt must be a string (was missing)"),
+        .Some(v) => return .Err("${front}prompt must be a string (was ${kind_name(v)})"),
+    }
+    for key in ["model", "system"] { if omp.core.at(args, key) is .Some(v) && !(v is .Str(_)) { return .Err("$front$key must be a string (was ${kind_name(v)})") } }
+    let schema = omp.core.at(args, "schema")
+    if schema is .Some(v) && !(v is .Object { .. }) { return .Err("${front}schema must be an object (was ${kind_name(v)})") }
+    sweep(wall_ms())
+    let id = new_id("cmp")
+    let c = Completion {
+        id: id.clone(), owner: owner_of(ctx), prompt, system: omp.core.text_or(args, "system", ""), schema, asked: omp.core.text_or(args, "model", "default")
+        active: ctx.model.clone(), session: ctx.session_id.clone()
+    }
+    at_desk { mut t => t.completions.push(c.clone()) }
+    Desk.ring()
+    // A name without a model is said here and not by the handle.
+    loop {
+        let known = at_desk { mut t => match completion_at(t, id) { .Some(i) => Option.Some((t.completions[i].tries is .Some(_), t.completions[i].error.clone(), t.closing)), .None => Option<(bool, str, bool)>.None } }
+        let .Some((is_known, why, is_closing)) = known else { return .Err("completion() request aborted.") }
+        if is_known { break }
+        if !why.is_empty() {
+            at_desk { mut t => t.completions = t.completions.filter({ x => x.id != id }) }
+            return .Err(why)
+        }
+        if is_closing || omp.core.Front.stopped() {
+            change_completion(id) { mut x => x.stop = true }
+            return .Err("bridge call \"__completion__\" aborted: eval cell was interrupted")
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let o = omp.core.Obj.new()
+    o.text("id", id)
+    .Ok(omp.core.Obj.done(move o))
+}
+
+priv fn completion_of(id: str, ctx: omp.core.ToolContext) -> Result<Completion, str> needs { Desk } {
+    let owner = owner_of(ctx)
+    let found = at_desk { mut t => match completion_at(t, id) { .Some(i) => if t.completions[i].owner == owner { Option.Some(t.completions[i].clone()) } else { Option<Completion>.None }, .None => Option<Completion>.None } }
+    match found { .Some(c) => .Ok(c.clone()), .None => .Err("unknown completion handle $id; result expired") }
+}
+
+priv fn Completion.status(c: Completion) -> str {
+    if !c.is_over { "running" } else if c.error.is_empty() { "completed" } else if c.stop { "cancelled" } else { "failed" }
+}
+
+priv fn Completion.snapshot(c: Completion, with_attempts: bool) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("kind", "completion")
+    o.text("id", c.id)
+    o.text("status", c.status())
+    if c.is_over { if c.error.is_empty() { o.text("text", c.text) } else { o.text("error", c.error) } }
+    if with_attempts { o.list("attempts", c.attempts.map({ a =>
+        let row = omp.core.Obj.new()
+        row.text("model", a.model)
+        row.put("effort", match a.effort { .Some(e) => .Str(e.clone()), .None => .Null })
+        row.text("outcome", a.outcome)
+        if !a.error.is_empty() { row.text("error", a.error) }
+        omp.core.Obj.done(move row)
+    })) }
+    omp.core.Obj.done(move o)
+}
+
+priv fn status_of(id: str, ctx: omp.core.ToolContext) -> Result<std.json.Value, str> needs { Desk } {
+    match completion_of(id, ctx) { .Ok(c) => .Ok(c.snapshot(true)), .Err(why) => .Err(why) }
+}
+
+priv fn cancel_completion(id: str, ctx: omp.core.ToolContext) -> Result<std.json.Value, str> needs { Desk } {
+    let c = match completion_of(id, ctx) { .Ok(x) => x, .Err(why) => return .Err(why) }
+    if !c.is_over { change_completion(id) { mut x => x.stop = true } }
+    let o = omp.core.Obj.new()
+    o.flag("cancelled", !c.is_over)
+    .Ok(omp.core.Obj.done(move o))
+}
+
+priv fn given_up(name: str) -> str { "bridge call \"$name\" aborted: eval cell was interrupted" }
+
+/// Waits for completions, then lets `agents` wait for the rest with what is left of the time. The states come back in the order asked.
+priv fn wait_mixed(call: omp.core.ToolCall, ctx: omp.core.ToolContext, agents: (omp.core.ToolCall) -> Option<omp.core.ToolResult>) -> Result<std.json.Value, str>
+    needs { Desk, omp.core.Front, std.sys.Clock }
+{
+    let args = call.arguments
+    let items = omp.core.items_at(args, "items")
+    for i in items {
+        if !(i is .Object { .. }) { return .Err("handle must be an object with kind and id") }
+        let kind = omp.core.text_or(i, "kind", "")
+        if (kind != "agent" && kind != "completion") || omp.core.text_or(i, "id", "").is_empty() { return .Err("handle must contain kind agent|completion and a non-empty id") }
+    }
+    let limit: Option<f64> = .None
+    if omp.core.at(args, "timeoutMs") is .Some(v) {
+        let ms = v.as_f64() ?? -1.0
+        if !(ms >= 0.0) { return .Err("wait() timeoutMs must be a non-negative finite number") }
+        limit = .Some(ms)
+    }
+    let raises = match omp.core.at(args, "raiseErrors") { .None => true, .Some(.Bool(b)) => b, .Some(_) => return .Err("wait() raiseErrors must be a boolean") }
+    let lost: Vec<str> = []
+    for i in items {
+        let why = if is_completion(i) { match completion_of(omp.core.text_or(i, "id", ""), ctx) { .Ok(_) => "", .Err(w) => w.clone() } } else { "" }
+        if raises && !why.is_empty() { return .Err(why) }
+        lost.push(why)
+    }
+    let begun = wall_ms()
+    loop {
+        let is_open = false
+        for i in 0..items.len() {
+            if is_completion(items[i]) && lost[i].is_empty() { if completion_of(omp.core.text_or(items[i], "id", ""), ctx) is .Ok(c) { is_open = is_open || !c.is_over } }
+        }
+        if !is_open { break }
+        if omp.core.Front.stopped() {
+            for i in items { if is_completion(i) { change_completion(omp.core.text_or(i, "id", "")) { mut x => x.stop = true } } }
+            return .Err(given_up("__wait__"))
+        }
+        if limit is .Some(ms) && (wall_ms() - begun).to_f64() >= ms { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let others = items.filter({ i => !is_completion(i) })
+    let theirs: Vec<std.json.Value> = []
+    if !others.is_empty() {
+        let o = omp.core.Obj.new()
+        o.list("items", others.clone())
+        if limit is .Some(ms) { o.put("timeoutMs", omp.util.js_value(std.num.max(0.0, ms - (wall_ms() - begun).to_f64()))) }
+        o.flag("raiseErrors", raises)
+        let r = agents(omp.core.ToolCall { id: call.id.clone(), name: call.name.clone(), arguments: omp.core.Obj.done(move o) }) ?? return .Err("not ported yet: wait() for agents here")
+        if r.is_error { return .Err(text_in(omp.core.Message { role: .ToolResult, content: r.content.clone() })) }
+        theirs = omp.core.items_at(r.details ?? .Null, "items")
+    }
+    let out: Vec<std.json.Value> = []
+    let next: u64 = 0
+    for i in 0..items.len() {
+        if !is_completion(items[i]) {
+            if next < theirs.len() { out.push(theirs[next].clone()) }
+            next += 1
+            continue
+        }
+        let id = omp.core.text_or(items[i], "id", "")
+        let state = if lost[i].is_empty() { completion_of(id, ctx) } else { Result<Completion, str>.Err(lost[i].clone()) }
+        out.push(match state { .Ok(c) => c.snapshot(false), .Err(why) => unresolved(id, why) })
+    }
+    let o = omp.core.Obj.new()
+    o.list("items", move out)
+    .Ok(omp.core.Obj.done(move o))
+}
+
+priv fn unresolved(id: str, why: str) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("kind", "completion")
+    o.text("id", id)
+    o.text("status", "failed")
+    o.text("error", why)
+    o.flag("unresolved", true)
+    omp.core.Obj.done(move o)
+}
+
+/// Pictures for a judge are not read yet. An empty list is none.
+priv fn images_flaw(args: std.json.Value, helper: str) -> str {
+    match omp.core.at(args, "images") {
+        .None => "",
+        .Some(.List { .. }) => if omp.core.items_at(args, "images").is_empty() { "" } else { "not ported yet: $helper(images)" },
+        _ => "invalid judgment image source: images must be an array of paths or image attachments",
+    }
+}
+
+priv fn judge_now(args: std.json.Value, ctx: omp.core.ToolContext) -> Result<std.json.Value, str> needs { Desk, omp.core.Front, std.sys.Clock, std.sys.Random } {
+    if !(args is .Object { .. }) { return .Err("judge() received invalid arguments: expected { state, questions }") }
+    let state = omp.core.at(args, "state")
+    if state_flaw(state) is .Some(why) { return .Err(why) }
+    let questions = match read_questions(omp.core.at(args, "questions")) { .Ok(q) => q, .Err(why) => return .Err(why) }
+    let flaw = images_flaw(args, "judge")
+    if !flaw.is_empty() { return .Err(flaw) }
+    let id = new_id("jdg")
+    let j = Judging { id: id.clone(), state: state ?? .Null, questions, owner: owner_of(ctx), active: ctx.model.clone(), session: ctx.session_id.clone() }
+    at_desk { mut t => t.judgings.push(j.clone()) }
+    Desk.ring()
+    loop {
+        let is_stopped = omp.core.Front.stopped()
+        let over = at_desk { mut t => match judging_at(t, id) {
+            .Some(i) => {
+                if is_stopped || t.closing { t.judgings[i].stop = true }
+                // One that nobody has begun is simply taken off.
+                if t.judgings[i].is_over || (t.judgings[i].stop && !t.judgings[i].is_taken) {
+                    let x = t.judgings[i].clone()
+                    t.judgings = t.judgings.filter({ y => y.id != id })
+                    Option.Some(x)
+                } else { Option<Judging>.None }
+            },
+            .None => Option<Judging>.None,
+        } }
+        if over is .Some(x) {
+            if x.stop { return .Err(given_up("__judge__")) }
+            if !x.error.is_empty() { return .Err(x.error) }
+            let o = omp.core.Obj.new()
+            o.put("answers", x.answers.clone())
+            o.text("model", x.model)
+            return .Ok(omp.core.Obj.done(move o))
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn bad_batch(detail: str) -> Result<std.json.Value, str> { .Err("judge_batch() received invalid arguments: $detail") }
+
+/// A whole number of the options, `usual` when it is not given.
+priv fn count_of(args: std.json.Value, key: str, usual: u64) -> Result<u64, str> {
+    let v = omp.core.at(args, key) ?? return .Ok(usual)
+    match v.as_u64() { .Some(n) => .Ok(n), .None => .Err("judge_batch() received invalid arguments: $key must be a non-negative integer") }
+}
+
+priv fn bad_items(detail: str) -> Result<Vec<Item>, str> { .Err("judge_batch() received invalid arguments: $detail") }
+
+priv fn read_items(args: std.json.Value) -> Result<Vec<Item>, str> {
+    if !(omp.core.at(args, "items") is .Some(.List { .. })) { return bad_items("items must be an array of { key, state }") }
+    let rows = omp.core.items_at(args, "items")
+    if rows.is_empty() { return bad_items("items must not be empty") }
+    let out: Vec<Item> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..rows.len() {
+        let key = omp.core.at(rows[i], "key") ?? .Null
+        let is_key = match key { .Str(s) => !s.is_empty(), _ => key.as_f64() is .Some(_) }
+        if !is_key { return bad_items("item $i needs a string or number key") }
+        if seen.contains(key.encode()) { return bad_items("duplicate item key ${key.encode()}") }
+        seen.insert(key.encode(), true)
+        let state = omp.core.at(rows[i], "state")
+        if state_flaw(state) is .Some(why) { return .Err(why) }
+        let flaw = images_flaw(rows[i], "judge_batch")
+        if flaw.starts_with("invalid") { flaw = "images for input ${std.json.Value.Str(match key { .Str(s) => s.clone(), _ => key.encode() }).encode()} must be an array of paths or image attachments" }
+        out.push(Item { key, state: state ?? .Null, flaw })
+    }
+    .Ok(out)
+}
+
+priv fn read_batch(args: std.json.Value, ctx: omp.core.ToolContext, id: str, now: u64) -> Result<Batch, str> {
+    if omp.core.at(args, "images") is .Some(_) { return .Err("judge_batch() received invalid arguments: images must be provided on each item") }
+    let items = match read_items(args) { .Ok(x) => x, .Err(why) => return .Err(why) }
+    let questions = match read_questions(omp.core.at(args, "questions")) { .Ok(q) => q, .Err(why) => return .Err(why) }
+    let concurrency = match count_of(args, "concurrency", MOST_AT_ONCE) { .Ok(n) => n, .Err(why) => return .Err(why) }
+    let retries = match count_of(args, "retries", 1) { .Ok(n) => n, .Err(why) => return .Err(why) }
+    let min_ok = match count_of(args, "minOk", 1) { .Ok(n) => n, .Err(why) => return .Err(why) }
+    let intent = match omp.core.at(args, "intent") { .None => "Judging", .Some(.Str(s)) => s.clone(), .Some(_) => "" }
+    if intent.trim().is_empty() { return .Err("judge_batch() received invalid arguments: intent must be a non-empty string") }
+    .Ok(Batch {
+        id: id.clone(), owner: owner_of(ctx), intent, questions, active: ctx.model.clone(), session: ctx.session_id.clone()
+        concurrency: if concurrency == 0 { MOST_AT_ONCE } else { std.num.min(concurrency, MOST_AT_ONCE) }, retries, min_ok: std.num.min(min_ok, items.len()), items, begun_ms: now
+    })
+}
+
+pub fn Batch.status(b: Batch, now: u64) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("id", b.id)
+    o.text("intent", b.intent)
+    o.uint("total", b.items.len())
+    o.uint("done", b.settled.len())
+    o.uint("failed", b.failures())
+    o.put("cost", omp.util.js_value(b.cost))
+    o.flag("running", b.running)
+    if !b.model.is_empty() { o.text("model", b.model) }
+    o.put("elapsedS", omp.util.js_value(b.elapsed(now)))
+    if !b.error.is_empty() { o.text("error", b.error) }
+    omp.core.Obj.done(move o)
+}
+
+/// How long a drain that has one result waits for more.
+priv const LINGER_MS: u64 = 100
+
+priv fn batch_call(args: std.json.Value, ctx: omp.core.ToolContext) -> Result<std.json.Value, str> needs { Desk, omp.core.Front, std.sys.Clock, std.sys.Random } {
+    let .Some(op) = omp.core.text_at(args, "op") else { return bad_batch("expected { op, … }") }
+    let now = wall_ms()
+    sweep(now)
+    if op == "create" {
+        let b = match read_batch(args, ctx, new_id("jdgb"), now) { .Ok(x) => x, .Err(why) => return .Err(why) }
+        at_desk { mut t => t.batches.push(b.clone()) }
+        Desk.ring()
+        return .Ok(b.status(now))
+    }
+    if !["attach", "status", "drain", "results", "failed", "cancel", "close"].any({ x => x == op }) { return bad_batch("unknown op \"$op\"") }
+    let id = omp.core.text_or(args, "id", "")
+    if id.is_empty() { return bad_batch("op requires a batch id") }
+    let b = open_batch(id, ctx) ?? return .Err("unknown judge_batch \"$id\"")
+    let o = omp.core.Obj.new()
+    match op {
+        "attach" | "status" => return .Ok(b.status(now)),
+        "drain" => {
+            let limit: Option<f64> = .None
+            if omp.core.at(args, "timeoutMs") is .Some(v) {
+                let ms = v.as_f64() ?? -1.0
+                if !(ms >= 0.0) { return bad_batch("timeoutMs must be a non-negative finite number") }
+                limit = .Some(ms)
+            }
+            return drain(id, ctx, limit)
+        },
+        "results" | "failed" => {
+            let rows = omp.core.Obj.new()
+            for s in b.settled {
+                let key = match s.key { .Str(k) => k.clone(), _ => s.key.encode() }
+                if op == "results" && s.error.is_empty() { rows.put(key, s.answers.clone()) }
+                if op == "failed" && !s.error.is_empty() { rows.text(key, s.error) }
+            }
+            o.put(op, omp.core.Obj.done(move rows))
+        },
+        _ => {
+            let was_running = at_desk { mut t => match batch_at(t, id) {
+                .Some(i) => {
+                    let x = t.batches[i].clone()
+                    let did = x.cancel(now)
+                    if op == "close" { x.closed = true }
+                    t.batches[i] = x
+                    did
+                },
+                .None => false,
+            } }
+            if op == "close" { o.flag("closed", true) } else { o.flag("cancelled", was_running) }
+        },
+    }
+    .Ok(omp.core.Obj.done(move o))
+}
+
+priv fn open_batch(id: str, ctx: omp.core.ToolContext) -> Option<Batch> needs { Desk } {
+    let owner = owner_of(ctx)
+    at_desk { mut t => match batch_at(t, id) { .Some(i) => if t.batches[i].owner == owner && !t.batches[i].closed { .Some(t.batches[i].clone()) } else { .None }, .None => .None } }
+}
+
+/// What was settled since the last time. Waits for the first, and a moment longer for those that come right behind it.
+priv fn drain(id: str, ctx: omp.core.ToolContext, limit: Option<f64>) -> Result<std.json.Value, str> needs { Desk, omp.core.Front, std.sys.Clock } {
+    let begun = wall_ms()
+    let first: Option<u64> = .None
+    loop {
+        let state = at_desk { mut t => match batch_at(t, id) { .Some(i) => Option.Some((t.batches[i].settled.len() > t.batches[i].cursor, t.batches[i].running)), .None => Option<(bool, bool)>.None } }
+        let .Some((has_some, runs)) = state else { break }
+        let now = wall_ms()
+        if !runs || (has_some && first is .None && now == begun) { break }
+        if limit is .Some(ms) && (now - begun).to_f64() >= ms { break }
+        if has_some && first is .None { first = .Some(now) }
+        if first is .Some(at) && now >= at + LINGER_MS { break }
+        if omp.core.Front.stopped() { return .Err(given_up("__judge_batch__")) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let taken = at_desk { mut t => match batch_at(t, id) {
+        .Some(i) => {
+            let rows: Vec<Settled> = []
+            for k in t.batches[i].cursor..t.batches[i].settled.len() { rows.push(t.batches[i].settled[k].clone()) }
+            t.batches[i].cursor = t.batches[i].settled.len()
+            (rows, if t.batches[i].running { "" } else { t.batches[i].error.clone() })
+        },
+        .None => (Vec<Settled>.new(), ""),
+    } }
+    if taken.0.is_empty() && !taken.1.is_empty() { return .Err(taken.1) }
+    let o = omp.core.Obj.new()
+    o.list("items", taken.0.map({ s =>
+        let row = omp.core.Obj.new()
+        row.put("key", s.key.clone())
+        if s.error.is_empty() {
+            row.put("answers", s.answers.clone())
+            row.text("model", s.model)
+        } else { row.text("error", s.error) }
+        omp.core.Obj.done(move row)
+    }))
+    .Ok(omp.core.Obj.done(move o))
+}
