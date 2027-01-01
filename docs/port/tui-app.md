@@ -611,7 +611,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 - [ ] APP-468 (P1) A tool call that needs approval shows the tool, the full command or details (8 rows, scrollable, expandable) and why; choices are Approve, session and remembered scopes, and Deny. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:2, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:147, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:186
 - [ ] APP-469 (P1) The parts of a compound command are marked allowed `✓` or needing approval `?`. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:110, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:140
-- [ ] APP-470 (P1) Typing starts a message: Enter then denies and sends it to the agent; arrow keys first lift that so Enter picks the highlighted choice. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:171, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:485
+- [x] APP-470 (P1) Typing starts a message: Enter then denies and sends it to the agent; arrow keys first lift that so Enter picks the highlighted choice. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:171, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:485
 - [ ] APP-471 (P2) With `tools.approvalKeys: strict` Enter does nothing; only the approve key, click and cancel answer. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:78, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:328
 - [ ] APP-472 (P2) A timeout denies after its time without input; every key restarts it. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:83, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:253
 
@@ -738,7 +738,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Status bar data
 
-- [ ] APP-564 (P1) Git facts are read again after runs and commands, at most every 5 s; a skipped read is made up later. packages/coding-agent/src/modes/interactive/status-line.ts:52, packages/coding-agent/src/modes/interactive/status-line.ts:880
+- [x] APP-564 (P1) Git facts are read again after runs and commands, at most every 5 s; a skipped read is made up later. packages/coding-agent/src/modes/interactive/status-line.ts:52, packages/coding-agent/src/modes/interactive/status-line.ts:880
 - [ ] APP-565 (P1) While a reply streams, tokens and speed refresh at most every 100 ms. packages/coding-agent/src/modes/interactive/status-line.ts:59
 - [ ] APP-566 (P1) Active time counts only time a run worked, per viewed session. packages/coding-agent/src/modes/interactive/status-line.ts:94, packages/coding-agent/src/modes/interactive/status-line.ts:156
 - [ ] APP-567 (P2) A branch's pull request is looked up at most once a minute and never for the default branch. packages/coding-agent/src/modes/interactive/status-line.ts:61, packages/coding-agent/src/modes/interactive/status-line.ts:927
@@ -833,7 +833,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Dialogs of extensions and questions
 
 - [ ] APP-631 (P1) One dialog at a time takes the composer's place; the next waits, and an aborted one never appears. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:213, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:2015
-- [ ] APP-632 (P1) While a question stands above the composer, sending a plain message skips it, after the notice `Sending your message skips these questions`. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:130, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:905
+- [x] APP-632 (P1) While a question stands above the composer, sending a plain message skips it, after the notice `Sending your message skips these questions`. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:130, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:905
 - [x] APP-633 (P2) A dialog is mirrored to collab guests; the first answer wins and closes the other. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:804
 - [ ] APP-634 (P2) Before a pay-per-use or reserved account is used it asks `Coding-plan reserve reached`; No keeps the current plan. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:379
 - [ ] APP-635 (P2) Extensions can set widgets above or below the composer, status texts, titles, own views and raw key listeners; all are taken down when the session changes. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:520, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:1846
