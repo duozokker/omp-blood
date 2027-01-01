@@ -1,0 +1,282 @@
+/// `subscriptions/listen`: how a server of the stateless revision says something without being asked. Each such request stays open;
+/// what the server says on it carries its id.
+namespace omp.mcp
+
+priv const ACKNOWLEDGED: str = "notifications/subscriptions/acknowledged"
+priv const SUBSCRIPTION_ID: str = "io.modelcontextprotocol/subscriptionId"
+
+/// An open request. The server has to accept it before it counts.
+pub struct Standing { pub id: str, pub is_accepted: bool = false }
+
+/// The answer of a web server to such a request, which goes on as long as the request does.
+pub linear struct Stand { id: str, stream: Stream }
+
+/// The open request of one kind: for changed lists, or for the resources somebody watches.
+pub struct Watch {
+    pub id: str = ""
+    /// What was asked for last. If the server refuses a new filter, the request with the earlier one stays.
+    pub about: str = ""
+    /// Somebody opens it right now.
+    pub is_opening: bool = false
+    /// The server said no, and would say it again.
+    pub is_refused: bool = false
+    pub opened_at: u64 = 0
+    pub again_at: u64 = 0
+    pub pause_ms: u64 = PAUSE_MIN_MS
+}
+
+priv const PAUSE_MIN_MS: u64 = 250
+priv const PAUSE_MAX_MS: u64 = 10_000
+
+/// The same after it ended or could not be opened: the pause before the next try grows unless it held for a while.
+pub fn Watch.rested(w: Watch, now: u64) -> Watch {
+    let pause = if w.opened_at > 0 && now - w.opened_at >= PAUSE_MAX_MS { PAUSE_MIN_MS } else { w.pause_ms }
+    Watch { about: w.about.clone(), again_at: now + pause, pause_ms: std.num.min(pause * 2, PAUSE_MAX_MS) }
+}
+
+/// Which changed lists a server can report; nothing when it reports none.
+pub fn list_filter(capabilities: std.json.Value) -> Option<std.json.Value> {
+    let o = omp.core.Obj.new()
+    let any = false
+    for (name, flag) in [("tools", "toolsListChanged"), ("prompts", "promptsListChanged"), ("resources", "resourcesListChanged")] {
+        if omp.core.flag_at(omp.core.at(capabilities, name) ?? .Null, "listChanged") != .Some(true) { continue }
+        o.flag(flag, true)
+        any = true
+    }
+    let filter = omp.core.Obj.done(move o)
+    if any { .Some(filter) } else { .None }
+}
+
+pub fn resource_filter(uris: Vec<str>) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.list("resourceSubscriptions", omp.core.texts(uris))
+    omp.core.Obj.done(move o)
+}
+
+/// The id a message belongs to, as the wire keeps it; empty for none.
+priv fn subscription_of(params: std.json.Value) -> str {
+    match omp.core.at(omp.core.at(params, "_meta") ?? .Null, SUBSCRIPTION_ID) { .Some(.Null) | .None => "", .Some(id) => id.encode() }
+}
+
+/// The parameters as the server meant them, without the id of the request.
+priv fn untagged(params: std.json.Value) -> std.json.Value {
+    let meta = omp.core.Obj.new()
+    let is_empty = true
+    omp.core.each_field(omp.core.at(params, "_meta") ?? .Null) { k, v => if k != SUBSCRIPTION_ID { meta.put(k, v.clone()); is_empty = false } }
+    let kept = omp.core.Obj.done(move meta)
+    let o = omp.core.Obj.new()
+    omp.core.each_field(params) { k, v => if k != "_meta" { o.put(k, v.clone()) } else if !is_empty { o.put(k, kept.clone()) } }
+    omp.core.Obj.done(move o)
+}
+
+/// Takes in what a server of the stateless revision said by itself. What belongs to no open request is nobody's.
+pub fn Wire.heard(mut w: Wire, method: str, params: std.json.Value) -> Option<Note> {
+    if method == "notifications/cancelled" {
+        let id = (omp.core.at(params, "requestId") ?? .Null).encode()
+        w.standing = w.standing.filter({ s => s.id != id })
+        w.forget(id)
+        return .None
+    }
+    let id = subscription_of(params)
+    for i in 0..w.standing.len() {
+        if w.standing[i].id != id { continue }
+        if method == ACKNOWLEDGED {
+            w.standing[i].is_accepted = true
+            return .None
+        }
+        return .Some(Note { method: method.clone(), params: untagged(params) })
+    }
+    .None
+}
+
+/// Opens such a request and waits until the server has accepted it. Answers its id.
+pub fn Conn.subscribe(c: Conn, filter: std.json.Value, limits: Deadline, go_on: || -> bool) -> str
+    needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } fails { Fault }
+{
+    let o = omp.core.Obj.new()
+    o.put("notifications", filter.clone())
+    let r = Request { method: "subscriptions/listen", params: omp.core.Obj.done(move o) }
+    let begun = c.begin(r)?
+    std.sync.Shared.with_mutex(c.wire) { mut w => w.standing.push(Standing { id: begun.id.clone() }) }
+    let done = try c.accepted(r, begun, limits, go_on)
+    if done is .Err(f) {
+        c.unsubscribe(begun.id)
+        fail f.clone()
+    }
+    begun.id.clone()
+}
+
+priv fn Conn.accepted(c: Conn, r: Request, begun: Begun, limits: Deadline, go_on: || -> bool) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } fails { Fault } {
+    let until = now_ms() + limits.total_ms
+    if begun.remote is .Some(to) { c.post_stand(to, r, begun, until, limits.total_ms, go_on)? }
+    loop {
+        c.look_at_stands()
+        let (answer, standing) = std.sync.Shared.with_mutex(c.wire) { mut w =>
+            w.pump()
+            let ready = w.take_answer(begun.id)
+            // Its answer is its end.
+            if ready is .Some(_) { w.standing = w.standing.filter({ s => s.id != begun.id }) }
+            if ready is .None && w.ended is .Some(f) { ready = .Some(Result<std.json.Value, Fault>.Err(f.clone())) }
+            (ready, w.standing.filter({ s => s.id == begun.id }))
+        }
+        if answer is .Some(.Err(f)) { fail f.clone() }
+        if answer is .Some(.Ok(_)) || standing.is_empty() { fail Fault { transport: c.transport(), stage: .Receive, failure: .Closed, message: "MCP subscription ended before it was acknowledged" } }
+        if standing[0].is_accepted { return }
+        if rest(until, limits.total_ms, go_on) is .Some(.Err(f)) { fail f.clone() }
+    }
+}
+
+priv fn Conn.post_stand(c: Conn, to: Remote, r: Request, begun: Begun, until: u64, total_ms: u64, go_on: || -> bool) needs { std.sys.Clock, http.Client, std.tasks.Tasks } fails { Fault } {
+    omp.core.beside({ => try c.open_stand(to, r, begun) }, { => rest(until, total_ms, go_on) })?
+}
+
+/// Posts the request. The stream it answers with goes where the next look finds it; an answer without a stream is its end.
+priv fn Conn.open_stand(c: Conn, to: Remote, r: Request, begun: Begun) needs { http.Client } fails { Fault } {
+    let opened = to.open(.Post, to.url, r.standard_headers(), .Some(begun.frame.clone()), Bounds { look_ms: LOOK_AT_STREAM_MS })?
+    let trace = traced(opened)
+    let is_stream = std.text.ascii_lower_str(opened.header("content-type") ?? "").contains("text/event-stream")
+    let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+    if is_stream {
+        std.sync.Shared.with_mutex(c.stands) { mut all => all.push_linear(Stand { id: begun.id.clone(), stream: Stream.of(move body) }) }
+        return
+    }
+    let read = try read_text(mut body)
+    http.Client.close_body_quiet(move body)
+    let .Ok(message) = try std.json.Value.parse(read?) else { fail malformed("http", "Malformed JSON-RPC response") }
+    c.take_in(to, message, trace)
+}
+
+/// Hands out what came on the open streams. One that is over takes its request with it.
+pub fn Conn.look_at_stands(c: Conn) needs { http.Client } {
+    let (messages, over) = std.sync.Shared.with_mutex(c.stands) { mut all =>
+        let messages: Vec<std.json.Value> = []
+        let over: Vec<str> = []
+        let kept = Vec.new_linear<Stand>()
+        std.mem.replace<Vec<Stand>>(mut all, Vec.new_linear<Stand>()).drain_with({ move s =>
+            let Stand { id, stream } = move s
+            let open = move stream
+            let place = Place {}
+            if open.take_messages(mut messages, mut place, true) is .None { kept.push_linear(Stand { id, stream: move open }) } else {
+                Stream.close(move open)
+                over.push(id)
+            }
+        })
+        std.mem.replace<Vec<Stand>>(mut all, move kept).drain_with({ move s => Stand.close(move s) })
+        (messages, over)
+    }
+    if messages.is_empty() && over.is_empty() { return }
+    std.sync.Shared.with_mutex(c.wire) { mut w =>
+        for m in messages { let _ = w.receive(m, .None) }
+        w.standing = w.standing.filter({ s => !over.contains(s.id) })
+        for id in over { if !w.has_answer(id) { w.forget(id) } }
+    }
+}
+
+pub fn Stand.close(move s: Stand) needs { http.Client } {
+    let Stand { stream, .. } = move s
+    Stream.close(move stream)
+}
+
+/// Whether the request is still open.
+pub fn Conn.is_standing(c: Conn, id: str) -> bool {
+    std.sync.Shared.with_mutex(c.wire) { mut w =>
+        // Its answer is its end.
+        if w.has_answer(id) {
+            w.forget(id)
+            w.standing = w.standing.filter({ s => s.id != id })
+        }
+        w.standing.any({ s => s.id == id })
+    }
+}
+
+/// Ends the request. A local server is told, for a remote one the closed stream says it.
+pub fn Conn.unsubscribe(c: Conn, id: str) needs { std.sys.Clock, std.sys.Process, http.Client } {
+    std.sync.Shared.with_mutex(c.wire) { mut w =>
+        let was_open = w.standing.any({ s => s.id == id }) && !w.has_answer(id)
+        w.standing = w.standing.filter({ s => s.id != id })
+        w.forget(id)
+        if was_open { w.send(cancel_notice(id, "Request cancelled by the client")) ?? () }
+    }
+    std.sync.Shared.with_mutex(c.stands) { mut all =>
+        let kept = Vec.new_linear<Stand>()
+        std.mem.replace<Vec<Stand>>(mut all, Vec.new_linear<Stand>()).drain_with({ move s => if s.id == id { Stand.close(move s) } else { kept.push_linear(move s) } })
+        std.mem.replace<Vec<Stand>>(mut all, move kept).drain_with({ move s => Stand.close(move s) })
+    }
+}
+
+/// Keeps the two requests of a server open that it can serve, and opens one again that ended.
+pub fn Hub.tend(h: Hub, name: str, around: Around) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let .Some(slot) = h.slot(name) else { return }
+    if slot.is_modern != .Some(true) { return }
+    h.hold(name, false, list_filter(slot.hello.capabilities), around)
+    h.tend_reads(name, around)
+}
+
+/// The same for the watched resources only.
+pub fn Hub.tend_reads(h: Hub, name: str, around: Around) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let .Some(slot) = h.slot(name) else { return }
+    h.hold(name, true, if slot.watched.is_empty() { .None } else { .Some(resource_filter(slot.watched)) }, around)
+}
+
+priv fn Slot.watch(s: Slot, of_resources: bool) -> Watch { if of_resources { s.reads.clone() } else { s.lists.clone() } }
+
+priv fn Slot.set_watch(mut s: Slot, of_resources: bool, w: Watch) { if of_resources { s.reads = w.clone() } else { s.lists = w.clone() } }
+
+/// Brings one request in line with its filter; without one it ends. A new one is opened before the old one ends, so that nothing
+/// is missed in between. Nothing happens while it is being opened elsewhere, or is not due yet: the next look comes back to it.
+priv fn Hub.hold(h: Hub, name: str, of_resources: bool, filter: Option<std.json.Value>, around: Around) needs { std.sys.Clock, std.sys.Process, http.Client, std.tasks.Tasks } {
+    let .Some(slot) = h.slot(name) else { return }
+    let old = slot.watch(of_resources)
+    let about = match filter { .Some(f) => f.encode(), .None => "" }
+    if old.id.is_empty() && about.is_empty() { return }
+    let .Some(c) = move h.conn(name) else { return }
+    let now = now_ms()
+    let stands = old.id != "" && c.is_standing(old.id)
+    let mine = false
+    let _ = h.note(name, slot.epoch, { mut s =>
+        let w = s.watch(of_resources)
+        if w.is_opening || w.id != old.id { return }
+        if about.is_empty() {
+            mine = true
+            s.set_watch(of_resources, Watch {})
+            return
+        }
+        if w.about == about {
+            if stands || w.is_refused || now < w.again_at { return }
+            if w.id != "" {
+                // It ended just now.
+                s.set_watch(of_resources, w.rested(now))
+                return
+            }
+        }
+        mine = true
+        s.set_watch(of_resources, Watch { is_opening: true, about: about.clone(), is_refused: false, ..w })
+    })
+    if mine && filter is .Some(f) {
+        let opened = try c.subscribe(f, slot.limits(around, "subscriptions/listen", .Null), { => h.is_current(name, slot.epoch) })
+        let _ = h.note(name, slot.epoch, { mut s =>
+            let w = Watch { is_opening: false, ..s.watch(of_resources) }
+            s.set_watch(of_resources, match opened {
+                .Ok(id) => Watch { id: id.clone(), opened_at: now_ms(), again_at: 0, ..w },
+                .Err(_) if stands => w,
+                .Err(f) => if f.failure is .Rpc { Watch { about: about.clone(), is_refused: true } } else { w.rested(now_ms()) },
+            })
+        })
+        if opened is .Err(_) { mine = false }
+    }
+    if mine && stands { c.unsubscribe(old.id) }
+    Conn.release(move c)
+}
+
+test "only what a server says on an open request counts, and the request's id is taken off" {
+    assert list_filter(std.json.Value.parse(r#"{"tools":{"listChanged":true},"prompts":{},"resources":{"listChanged":true}}"#)?) is .Some(f) && f.encode() == r#"{"toolsListChanged":true,"resourcesListChanged":true}"#
+    assert list_filter(std.json.Value.parse(r#"{"tools":{}}"#)?) is .None
+    let params = std.json.Value.parse(r#"{"uri":"a","_meta":{"io.modelcontextprotocol/subscriptionId":3,"x":1}}"#)?
+    assert subscription_of(params) == "3" && untagged(params).encode() == r#"{"uri":"a","_meta":{"x":1}}"#
+    let w = Watch {}
+    for want in [250u64, 500, 1_000, 2_000, 4_000, 8_000, 10_000, 10_000] {
+        w = w.rested(100)
+        assert w.again_at == 100 + want
+    }
+    assert Watch { opened_at: 1, pause_ms: 8_000 }.rested(20_000).again_at == 20_250
+}
