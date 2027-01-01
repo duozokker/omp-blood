@@ -1,0 +1,265 @@
+/// What providers streamed, kept as it came over the wire: `/debug raw-sse`, and `raw-sse/` in a report.
+namespace omp.extras.debug
+
+priv const MOST_RECORDS: u64 = 1_000
+priv const MOST_CHARS: u64 = 512_000
+priv const EVENT_CHARS: u64 = 64_000
+/// Room for the lines that say what was cut.
+priv const MARKER_ROOM: u64 = 200
+/// What stays of a tool's schema and description in an event that is too long.
+priv const TOOL_TEXT: u64 = 200
+
+/// The beginning of an answer, or one event of it.
+pub struct Record {
+    pub number: u64
+    pub at: i64
+    /// The lines as they came, or what stands for the beginning of an answer.
+    pub lines: Vec<str>
+    pub is_event: bool
+    pub truncated: bool = false
+    /// Its length before it was cut, in UTF-16 units as all lengths here.
+    pub original: u64 = 0
+    priv chars: u64
+}
+
+/// The latest records of an agent, and what had to go.
+pub struct Capture {
+    pub records: Vec<Record> = []
+    pub dropped: u64 = 0
+    pub dropped_chars: u64 = 0
+    pub events: u64 = 0
+    /// 0 before the first.
+    pub updated: i64 = 0
+    priv chars: u64 = 0
+    priv next: u64 = 1
+}
+
+priv fn chars_of(lines: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for l in lines { n += omp.util.utf16_len(l) + 1 }
+    n
+}
+
+/// What comes behind the first `units`.
+priv fn utf16_rest(text: str, units: u64) -> str { text[omp.util.utf16_prefix(text, units).len()..text.len()].clone() }
+
+priv fn elided(text: str) -> str {
+    let n = omp.util.utf16_len(text)
+    if n <= TOOL_TEXT { text.clone() } else { "${omp.util.utf16_prefix(text, TOOL_TEXT)}… (+${n - TOOL_TEXT} chars)" }
+}
+
+/// A tool with a short schema and description, or nothing when it is short already.
+priv fn short_tool(tool: std.json.Value) -> Option<std.json.Value> {
+    let .Object { keys, values } = tool else { return .None }
+    let out = omp.core.Obj.new()
+    let changed = false
+    for i in 0..keys.len() {
+        let v = values[i].clone()
+        let shorter: Option<std.json.Value> = match keys[i].clone() {
+            "function" => short_tool(v),
+            "parameters" | "input_schema" => {
+                let text = match v { .Str(s) => s.clone(), .Null => "", _ => omp.util.js_json(v) }
+                if omp.util.utf16_len(text) > TOOL_TEXT { .Some(.Str(elided(text))) } else { .None }
+            },
+            "description" => match v { .Str(s) if omp.util.utf16_len(s) > TOOL_TEXT => .Some(.Str(elided(s))), _ => .None },
+            _ => .None,
+        }
+        changed = changed || shorter is .Some(_)
+        out.put(keys[i], shorter ?? v)
+    }
+    let all = omp.core.Obj.done(move out)
+    if changed { .Some(all) } else { .None }
+}
+
+/// The same value with every list named `tools` in it made short, or nothing when there is none to shorten.
+priv fn short_tools(v: std.json.Value) -> Option<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            let changed = false
+            for i in 0..items.len() {
+                let s = short_tools(items[i])
+                changed = changed || s is .Some(_)
+                out.push(s ?? items[i].clone())
+            }
+            if changed { .Some(omp.core.list(out)) } else { .None }
+        },
+        .Object { keys, values } => {
+            let out = omp.core.Obj.new()
+            let changed = false
+            for i in 0..keys.len() {
+                let s: Option<std.json.Value> = .None
+                if keys[i] == "tools" && values[i] is .List { items } {
+                    let tools: Vec<std.json.Value> = []
+                    for k in 0..items.len() {
+                        let t = short_tool(items[k])
+                        if t is .Some(_) { s = .Some(.Null) }
+                        tools.push(t ?? items[k].clone())
+                    }
+                    if s is .Some(_) { s = .Some(omp.core.list(tools)) }
+                } else { s = short_tools(values[i]) }
+                changed = changed || s is .Some(_)
+                out.put(keys[i], s ?? values[i].clone())
+            }
+            let all = omp.core.Obj.done(move out)
+            if changed { .Some(all) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn with_short_tools(line: str) -> str {
+    if !line.starts_with("data:") || omp.util.utf16_len(line) <= TOOL_TEXT { return line.clone() }
+    let text = line[(if line.starts_with("data: ") { 6u64 } else { 5u64 })..line.len()].clone()
+    let v = std.json.Value.parse(text) ?? return line.clone()
+    match short_tools(v) { .Some(s) => "data: ${omp.util.js_json(s)}", .None => line.clone() }
+}
+
+/// The first and the last part of an event: the model stands in front, the usage at the end.
+priv fn without_middle(lines: Vec<str>, budget: u64, total: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let front = budget / 2
+    let i: u64 = 0
+    while i < lines.len() && omp.util.utf16_len(lines[i]) + 1 <= front {
+        front -= omp.util.utf16_len(lines[i]) + 1
+        out.push(lines[i].clone())
+        i += 1
+    }
+    let back = budget - budget / 2
+    let end = lines.len()
+    while end > i && omp.util.utf16_len(lines[end - 1]) + 1 <= back {
+        back -= omp.util.utf16_len(lines[end - 1]) + 1
+        end -= 1
+    }
+    let gone = total - chars_of(out) - chars_of(lines.slice(end, lines.len()))
+    if i < end {
+        let head = omp.util.utf16_prefix(lines[i], front.saturating_sub(2))
+        let last = lines[end - 1].clone()
+        let start = (omp.util.utf16_len(last) + 2).saturating_sub(back)
+        if i == end - 1 { start = std.num.max(start, omp.util.utf16_len(head)) }
+        let tail = utf16_rest(last, start)
+        gone = gone.saturating_sub(omp.util.utf16_len(head) + omp.util.utf16_len(tail))
+        if !head.is_empty() { out.push("$head…") }
+        out.push(": omp-debug-elided chars=$gone")
+        if !tail.is_empty() { out.push("…$tail") }
+    } else if gone > 0 { out.push(": omp-debug-elided chars=$gone") }
+    for k in end..lines.len() { out.push(lines[k].clone()) }
+    out
+}
+
+/// An event of up to 64,000 units stays as it is. A longer one loses the schemas of tools first and its middle then.
+priv fn cut_event(lines: Vec<str>) -> (Vec<str>, bool, u64) {
+    let original = chars_of(lines)
+    if original <= EVENT_CHARS { return (lines.clone(), false, original) }
+    let budget = EVENT_CHARS - MARKER_ROOM
+    let out = [with_short_tools(l) for l in lines]
+    let now = chars_of(out)
+    if now > budget { out = without_middle(out, budget, now) }
+    out.push(": omp-debug-truncated originalChars=$original")
+    (out, true, original)
+}
+
+fn Capture.keep(mut c: Capture, at: i64, lines: Vec<str>, is_event: bool, truncated: bool, original: u64) {
+    let chars = chars_of(lines) + if is_event { 1 } else { 0 }
+    c.records.push(Record { number: c.next, at, lines: lines.clone(), is_event, truncated, original, chars })
+    c.next += 1
+    c.chars += chars
+    c.updated = at
+    let gone: u64 = 0
+    while c.records.len() - gone > MOST_RECORDS || c.chars > MOST_CHARS {
+        let n = c.records[gone].chars
+        c.chars -= n
+        c.dropped += 1
+        c.dropped_chars += n
+        gone += 1
+    }
+    if gone > 0 { c.records = c.records.slice(gone, c.records.len()) }
+}
+
+fn Capture.event(mut c: Capture, at: i64, lines: Vec<str>) {
+    let (kept, truncated, original) = cut_event(lines)
+    c.events += 1
+    c.keep(at, kept, true, truncated, original)
+}
+
+fn Capture.behind(c: Capture, known: u64) -> StreamTail {
+    StreamTail {
+        first: if c.records.is_empty() { 0 } else { c.records[0].number }, records: c.records.len(), events: c.events, dropped: c.dropped, dropped_chars: c.dropped_chars, updated: c.updated
+        fresh: c.records.filter({ r => r.number > known })
+    }
+}
+
+/// Everything as text of the wire.
+pub fn Capture.text(c: Capture) -> str {
+    let parts = ["${std.text.join(r.lines, "\n")}\n" for r in c.records]
+    "${if c.dropped > 0 { ": omp-debug-dropped records=${c.dropped} chars=${c.dropped_chars}\n\n" } else { "" }}${std.text.join(parts, "\n")}"
+}
+
+/// Cuts a body into its lines and those into events.
+struct Frames { line: Vec<u8> = [], after_cr: bool = false, raw: Vec<str> = [], event: str = "", chars: u64 = 0, has_field: bool = false, data_lines: u64 = 0 }
+
+/// A whole event, or a comment that keeps the line open.
+struct Frame { event: str, lines: Vec<str>, chars: u64, is_comment: bool = false }
+
+fn Frames.take(mut f: Frames, data: [u8]) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    let at: u64 = 0
+    while at < data.len() {
+        if f.after_cr {
+            f.after_cr = false
+            if data[at] == '\n' {
+                at += 1
+                continue
+            }
+        }
+        let end = std.bytes.find_byte2(data, at, data.len(), '\r', '\n')
+        f.line.push_bytes(data[at..end])
+        if end == data.len() { break }
+        f.after_cr = data[end] == '\r'
+        at = end + 1
+        f.end_line(mut out)
+    }
+    out
+}
+
+/// What a server left open when it closed.
+fn Frames.rest(mut f: Frames) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    if !f.line.is_empty() { f.end_line(mut out) }
+    f.end_line(mut out)
+    out
+}
+
+fn Frames.end_line(mut f: Frames, mut out: Vec<Frame>) {
+    let line = std.text.from_utf8_lossy(std.mem.replace(mut f.line, []).view_of())
+    if line.is_empty() {
+        let raw = std.mem.replace(mut f.raw, [])
+        if f.has_field { out.push(Frame { event: f.event.clone(), lines: raw, chars: f.chars + f.data_lines.saturating_sub(1) }) }
+        f.event = ""
+        f.chars = 0
+        f.data_lines = 0
+        f.has_field = false
+        return
+    }
+    f.raw.push(line.clone())
+    if line.starts_with(":") {
+        out.push(Frame { event: "", lines: [line], chars: 0, is_comment: true })
+        return
+    }
+    let colon = std.text.find(line, ":") ?? line.len()
+    let rest = if colon < line.len() { line[colon + 1..line.len()].clone() } else { "" }
+    let (name, value) = (line[0..colon].clone(), if rest.starts_with(" ") { rest[1..rest.len()].clone() } else { rest })
+    match name {
+        "event" => {
+            f.event = value
+            f.has_field = true
+        },
+        "data" => {
+            f.chars += omp.util.utf16_len(value)
+            f.data_lines += 1
+            f.has_field = true
+        },
+        "id" | "retry" => f.has_field = true,
+        _ => {},
+    }
+}
