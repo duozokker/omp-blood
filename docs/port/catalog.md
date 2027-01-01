@@ -302,7 +302,7 @@ Paths are below upstream `packages/catalog/src`.
 - [x] CAT-201 (P1) Pricing status is "fixed" when any rate is non-zero, else the row's free, included, variable or unknown; a missing price is never shown as free. packages/catalog/src/models.ts:140
 - [x] CAT-202 (P2) With a TTL breakdown, 5-minute cache writes bill at the cacheWrite rate, 1-hour writes at twice the input rate and any unattributed remainder at the cacheWrite rate. packages/catalog/src/models.ts:276
 - [x] CAT-203 (P2) A time-based schedule bills off-peak (outside the UTC weekday/minute windows) at offPeakMultiplier; dated effectiveRates select the latest card at the request time. packages/catalog/src/models.ts:180
-- [x] CAT-204 (P2) Whether a row is peak or off-peak and the next transition within a week can be queried for display. packages/catalog/src/models.ts:203
+- [ ] CAT-204 (P2) Whether a row is peak or off-peak and the next transition within a week can be queried for display. packages/catalog/src/models.ts:203 — built and tested in catalog, nothing calls it yet.
 - [x] CAT-205 (P2) Rule corrections apply to every upstream row: cost-patch overwrites, cost-fallback only fills an all-zero price, long-context tiers may be multipliers of the corrected base, cache-read-at-input-rate and cache-write-rate derive rates. packages/catalog/src/build.ts:178
 - [x] CAT-206 (P2) Rule limits apply likewise: limits-patch, max-tokens fallback and ceiling, context-window floor, input modalities. packages/catalog/src/build.ts:323
 - [ ] CAT-207 (P3) Invalid schedules are rejected with `Invalid time-based-cost …` errors (duplicate effective-from, bad weekdays, negative rates). packages/catalog/src/pricing.ts:55
