@@ -1,0 +1,91 @@
+/// Where findings about unknown models are kept between runs.
+namespace omp.llm.probe
+
+/// Who a finding is about: what answers may differ with the provider, the API, the address and the id on the wire.
+pub struct ModelKey { pub provider: str, pub api: str, pub endpoint: str, pub wire_id: str }
+
+/// `None` for an address that is none yet: what is learned there belongs to nobody. Sign-in data in an address is left out.
+pub fn ModelKey.of(m: omp.core.Model) -> Option<ModelKey> {
+    let .Ok(halves) = try m.base_url.split_once("://") else { return .None }
+    let scheme = halves.before.clone()
+    let rest = halves.after.clone()
+    let host = rest.split("/")[0]
+    let bare = match (try host.rfind("@")) { .Ok(at) => "$scheme://${rest[at + 1..rest.len()]}", .Err(_) => m.base_url.clone() }
+    let .Ok(url) = try http.parse_url(bare) else { return .None }
+    let port = if url.port == http.default_port(url.scheme) { "" } else { ":${url.port}" }
+    let path = url.target.split("?")[0].split("#")[0].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    .Some(ModelKey {
+        provider: m.provider.clone(), api: m.api.clone(), wire_id: m.request_id.clone() ?? m.id.clone()
+        endpoint: "${if url.scheme is .Https { "https" } else { "http" }}://${std.text.ascii_lower_str(url.host)}$port$path"
+    })
+}
+
+/// Keeping findings is a help, never a condition: trouble with the store is no trouble of a request.
+pub shareable service Book {
+    fn read(key: ModelKey, now: i64) -> Capability
+    /// Adds what was found and answers what holds now.
+    fn add(key: ModelKey, found: Capability, now: i64) -> Capability
+}
+
+pub layer Book.Memory: Book {
+    let all: std.sync.Shared<std.sync.Mutex<std.Map<str, Capability>>> = std.sync.Shared.new_mutex<std.Map<str, Capability>>(std.Map.new())
+
+    fn read(key: ModelKey, now: i64) -> Capability {
+        std.sync.Shared.with_mutex(all) { mut m => match m.lookup(flat(key)) { .Some(c) => Capability.read(c.to_json().encode(), now), .None => Capability {} } }
+    }
+    fn add(key: ModelKey, found: Capability, now: i64) -> Capability {
+        std.sync.Shared.with_mutex(all) { mut m =>
+            let next = (m.lookup(flat(key)) ?? Capability {}).with(found)
+            let _ = m.put(flat(key), next.clone())
+            next
+        }
+    }
+}
+
+fn flat(k: ModelKey) -> str { std.text.join([k.provider.clone(), k.api.clone(), k.endpoint.clone(), k.wire_id.clone()], "\n") }
+
+priv fn t(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn open_book(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".") catch { _ => fail bsqlite.Error.Io }
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 420)) {
+        .Ok(fd) => std.sys.Fs.close(move fd) catch { _ => fail bsqlite.Error.Io },
+        .Err(e) => if !(e.kind is .Exists) { fail bsqlite.Error.Io },
+    }
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS thinking_capability (provider_id TEXT NOT NULL, api TEXT NOT NULL, endpoint TEXT NOT NULL, wire_model_id TEXT NOT NULL, capability TEXT NOT NULL, PRIMARY KEY (provider_id, api, endpoint, wire_model_id))")?
+    db
+}
+
+priv fn stored(mut db: bsqlite.Database, key: ModelKey, now: i64) -> Capability needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT capability FROM thinking_capability WHERE provider_id = ? AND api = ? AND endpoint = ? AND wire_model_id = ?", [t(key.provider), t(key.api), t(key.endpoint), t(key.wire_id)])?
+    if rows.is_empty() { return Capability {} }
+    Capability.read(rows.rows[0].vals[0].as_str() ?? "", now)
+}
+
+/// The table of `path`, which is upstream's `models.db`. The file is opened for each call: a run asks it once or twice.
+pub layer Book.File(path: str): Book needs { std.sys.Fs, std.sys.Clock } {
+    fn read(key: ModelKey, now: i64) -> Capability {
+        let .Ok(db) = move (try open_book(path)) else { return Capability {} }
+        defer bsqlite.Database.close(move db)
+        stored(mut db, key, now) ?? Capability {}
+    }
+    fn add(key: ModelKey, found: Capability, now: i64) -> Capability {
+        let .Ok(db) = move (try open_book(path)) else { return found.clone() }
+        defer bsqlite.Database.close(move db)
+        merged(mut db, key, found, now) ?? found.clone()
+    }
+}
+
+priv fn merged(mut db: bsqlite.Database, key: ModelKey, found: Capability, now: i64) -> Capability needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Capability {
+        let next = stored(mut tx, key, now)?.with(found)
+        let _ = tx.exec_params("INSERT OR REPLACE INTO thinking_capability (provider_id, api, endpoint, wire_model_id, capability) VALUES (?, ?, ?, ?, ?)", [t(key.provider), t(key.api), t(key.endpoint), t(key.wire_id), t(next.to_json().encode())])?
+        next
+    })?
+}

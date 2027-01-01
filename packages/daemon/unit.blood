@@ -1,0 +1,268 @@
+/// The daemon: one background program per user that runs the services of every omp session.
+///
+///     run_daemon(build)                                  // the program `omp __omp_worker_daemon`
+///
+///     let caller = Caller { build, program }             // `program` starts the daemon when none answers
+///     let c = Client.reach(place, caller)?               // a session
+///     let made = c.open(order)?                          // finds the service, or starts it
+///     c.close()
+///
+///     ps(PsOrder { action: "list" }, place, caller, say)  // `omp ps`
+///
+/// Each service is a unit. A unit belongs to everybody, to a project or to a session, and its kind, scope and key name it:
+/// whoever opens the same one gets the same process. It lives while a connection holds a lease on it, until it is stopped,
+/// or (`detached`) even longer than the daemon. Lines, files and the database are upstream's, so both programs can share a
+/// running daemon.
+///
+/// One loop owns everything ([[omp.daemon.Daemon]]); nothing in it blocks. What takes time, such as a stop or a wait, is a
+/// deadline that the loop looks at.
+namespace omp.daemon
+
+@derive(Copy, Eq, Show)
+pub enum UnitState { Starting, Running, Ready, Restarting, Stopping, Exited, Failed }
+
+pub fn UnitState.name(s: UnitState) -> str {
+    match s { .Starting => "starting", .Running => "running", .Ready => "ready", .Restarting => "restarting", .Stopping => "stopping", .Exited => "exited", .Failed => "failed" }
+}
+
+priv fn UnitState.read(name: str) -> UnitState {
+    match name { "starting" => .Starting, "running" => .Running, "ready" => .Ready, "restarting" => .Restarting, "stopping" => .Stopping, "failed" => .Failed, _ => .Exited }
+}
+
+pub fn UnitState.is_over(s: UnitState) -> bool { s == .Exited || s == .Failed }
+
+/// Whom a unit belongs to.
+@derive(Eq, Show)
+pub enum Scope { Global, Project { dir: str }, Session { id: str } }
+
+pub fn Scope.key(s: Scope) -> str { match s { .Global => "global", .Project { dir } => "project:$dir", .Session { id } => "session:$id" } }
+
+pub fn Scope.to_json(s: Scope) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    match s {
+        .Global => o.text("kind", "global"),
+        .Project { dir } => { o.text("kind", "project"); o.text("dir", dir) },
+        .Session { id } => { o.text("kind", "session"); o.text("id", id) },
+    }
+    omp.core.Obj.done(move o)
+}
+
+pub fn Scope.from_json(v: std.json.Value) -> Option<Scope> {
+    match omp.core.text_or(v, "kind", "") {
+        "global" => .Some(.Global),
+        "project" => .Some(.Project { dir: omp.core.text_at(v, "dir")? }),
+        "session" => .Some(.Session { id: omp.core.text_at(v, "id")? }),
+        _ => .None,
+    }
+}
+
+/// What keeps a unit alive, and what becomes of it.
+pub struct Policy {
+    /// `leases`: while a connection holds it; `persist`: until it is stopped; `detached`: the same, in a session of its own.
+    pub hold: str = "leases"
+    /// How long it stays after the last lease.
+    pub idle_ms: u64 = 0
+    /// `stop` or `flush-stop`.
+    pub on_idle: str = "stop"
+    /// So many units of a kind live in one scope; the one that was used least recently has to go.
+    pub cap: Option<u64> = .None
+    /// `no`, `on-failure` or `always`.
+    pub restart: str = "no"
+    /// What happens to it when the daemon goes: `exec`, `detached` or `none`.
+    pub survive: str = "exec"
+}
+
+/// `p` with what `v` says otherwise.
+pub fn Policy.with(p: Policy, v: std.json.Value) -> Policy {
+    Policy {
+        hold: omp.core.text_or(v, "hold", p.hold), idle_ms: omp.core.uint_at(v, "idleMs") ?? p.idle_ms, on_idle: omp.core.text_or(v, "onIdle", p.on_idle)
+        cap: if omp.core.uint_at(v, "cap") is .Some(n) { .Some(n) } else { p.cap }
+        restart: omp.core.text_or(v, "restart", p.restart), survive: omp.core.text_or(v, "survive", p.survive)
+    }
+}
+
+pub fn Policy.to_json(p: Policy) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("hold", p.hold)
+    o.uint("idleMs", p.idle_ms)
+    o.text("onIdle", p.on_idle)
+    if p.cap is .Some(n) { o.uint("cap", n) }
+    o.text("restart", p.restart)
+    o.text("survive", p.survive)
+    omp.core.Obj.done(move o)
+}
+
+/// What tells that a service can be used; all that is given must hold.
+pub struct Ready {
+    pub log: str = ""
+    pub port: u64 = 0
+    /// Empty: this machine.
+    pub host: str = ""
+    pub timeout_ms: u64 = 30_000
+}
+
+/// The program of a service.
+pub struct Program {
+    pub application: str
+    pub args: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+    pub cwd: str
+    pub pty: bool = false
+    pub ready: Option<Ready> = .None
+    /// Lines its owner wants to hear about.
+    pub notify: str = ""
+    pub window: bool = false
+}
+
+pub fn Program.to_json(p: Program) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("application", p.application)
+    o.list("args", [std.json.Value.Str(a.clone()) for a in p.args])
+    let env = omp.core.Obj.new()
+    for (k, v) in p.env { env.text(k, v) }
+    o.put("env", omp.core.Obj.done(move env))
+    o.text("cwd", p.cwd)
+    o.flag("pty", p.pty)
+    if p.ready is .Some(r) {
+        let w = omp.core.Obj.new()
+        if !r.log.is_empty() { w.text("log", r.log) }
+        if r.port > 0 { w.uint("port", r.port) }
+        if !r.host.is_empty() { w.text("host", r.host) }
+        w.uint("timeoutMs", r.timeout_ms)
+        o.put("ready", omp.core.Obj.done(move w))
+    }
+    if !p.notify.is_empty() { o.text("notify", p.notify) }
+    if p.window { o.flag("window", true) }
+    omp.core.Obj.done(move o)
+}
+
+pub fn Program.from_json(v: std.json.Value) -> Option<Program> {
+    let p = Program {
+        application: omp.core.text_at(v, "application")?, cwd: omp.core.text_at(v, "cwd")?, pty: omp.core.flag_at(v, "pty") ?? false
+        notify: omp.core.text_or(v, "notify", ""), window: omp.core.flag_at(v, "window") ?? false
+    }
+    for a in omp.core.items_at(v, "args") { p.args.push(a.as_str()?) }
+    if omp.core.at(v, "env") is .Some(env) { omp.core.each_field(env, { k, t => if t.as_str() is .Some(text) { p.env.push((k.clone(), text.clone())) } }) }
+    if omp.core.at(v, "ready") is .Some(r) {
+        if !r.is_null() {
+            p.ready = .Some(Ready { log: omp.core.text_or(r, "log", ""), port: omp.core.uint_at(r, "port") ?? 0, host: omp.core.text_or(r, "host", ""), timeout_ms: omp.core.uint_at(r, "timeoutMs") ?? 30_000 })
+        }
+    }
+    .Some(p)
+}
+
+/// A unit as the board shows it. Times are unix milliseconds.
+pub struct Card {
+    pub id: str
+    /// `proc` for a service, `external` and others for processes that a session only lists.
+    pub kind: str
+    pub scope: Scope
+    pub key: str
+    pub label: str
+    /// Another one with every start.
+    pub generation: str
+    pub state: UnitState = .Starting
+    /// The main process first.
+    pub pids: Vec<u64> = []
+    pub created_ms: u64
+    pub started_ms: u64
+    pub ready_ms: Option<u64> = .None
+    pub exited_ms: Option<u64> = .None
+    pub exit_code: Option<i64> = .None
+    pub exit_reason: str = ""
+    pub restarts: u64 = 0
+    pub output_bytes: u64 = 0
+    pub owner: str = ""
+    /// What in the output said that it is ready.
+    pub ready_match: str = ""
+    /// `log`, `port`: what a start still waits for.
+    pub pending: Vec<str> = []
+    pub leases: u64 = 0
+    /// When it ends because nobody holds it.
+    pub idle_ms: Option<u64> = .None
+    pub policy: Policy
+    pub command: str = ""
+    pub cwd: str = ""
+    /// False for processes that the daemon did not start itself.
+    pub supervised: bool = true
+    /// A process that ran already and was taken in.
+    pub adopted: bool = false
+}
+
+pub fn Card.to_json(c: Card) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("id", c.id)
+    o.text("kind", c.kind)
+    o.put("scope", c.scope.to_json())
+    o.text("key", c.key)
+    o.text("label", c.label)
+    o.text("generation", c.generation)
+    o.text("state", c.state.name())
+    o.list("pids", [std.json.Value.from_u64(p) for p in c.pids])
+    o.uint("createdAt", c.created_ms)
+    o.uint("startedAt", c.started_ms)
+    if c.ready_ms is .Some(t) { o.uint("readyAt", t) }
+    if c.exited_ms is .Some(t) { o.uint("exitedAt", t) }
+    if c.exit_code is .Some(n) { o.int("exitCode", n) }
+    if !c.exit_reason.is_empty() { o.text("exitReason", c.exit_reason) }
+    o.uint("restartCount", c.restarts)
+    o.uint("outputBytes", c.output_bytes)
+    if !c.owner.is_empty() { o.text("owner", c.owner) }
+    if !c.ready_match.is_empty() { o.text("readyMatch", c.ready_match) }
+    if !c.pending.is_empty() { o.list("readyPending", [std.json.Value.Str(p.clone()) for p in c.pending]) }
+    o.uint("leases", c.leases)
+    if c.idle_ms is .Some(t) { o.uint("idleAt", t) }
+    o.put("policy", c.policy.to_json())
+    if !c.command.is_empty() { o.text("command", c.command) }
+    if !c.cwd.is_empty() { o.text("cwd", c.cwd) }
+    o.flag("supervised", c.supervised)
+    if c.adopted { o.flag("adopted", true) }
+    omp.core.Obj.done(move o)
+}
+
+pub fn Card.from_json(v: std.json.Value) -> Option<Card> {
+    let c = Card {
+        id: omp.core.text_at(v, "id")?, kind: omp.core.text_at(v, "kind")?, scope: Scope.from_json(omp.core.at(v, "scope")?)?, key: omp.core.text_at(v, "key")?
+        label: omp.core.text_or(v, "label", ""), generation: omp.core.text_or(v, "generation", ""), state: UnitState.read(omp.core.text_at(v, "state")?)
+        created_ms: omp.core.uint_at(v, "createdAt") ?? 0, started_ms: omp.core.uint_at(v, "startedAt") ?? 0, ready_ms: omp.core.uint_at(v, "readyAt")
+        exited_ms: omp.core.uint_at(v, "exitedAt"), exit_reason: omp.core.text_or(v, "exitReason", ""), restarts: omp.core.uint_at(v, "restartCount") ?? 0
+        output_bytes: omp.core.uint_at(v, "outputBytes") ?? 0, owner: omp.core.text_or(v, "owner", ""), ready_match: omp.core.text_or(v, "readyMatch", "")
+        leases: omp.core.uint_at(v, "leases") ?? 0, idle_ms: omp.core.uint_at(v, "idleAt"), policy: Policy {}.with(omp.core.at(v, "policy") ?? .Null)
+        command: omp.core.text_or(v, "command", ""), cwd: omp.core.text_or(v, "cwd", ""), supervised: omp.core.flag_at(v, "supervised") ?? true, adopted: omp.core.flag_at(v, "adopted") ?? false
+    }
+    if omp.core.at(v, "exitCode") is .Some(n) { c.exit_code = n.as_i64() }
+    for p in omp.core.items_at(v, "pids") { if p.as_u64() is .Some(n) { c.pids.push(n) } }
+    for p in omp.core.items_at(v, "readyPending") { if p.as_str() is .Some(t) { c.pending.push(t.clone()) } }
+    .Some(c)
+}
+
+/// The name of a unit for people.
+pub fn Card.name(c: Card) -> str { if c.label.is_empty() { c.key.clone() } else { c.label.clone() } }
+
+/// What makes two requests mean the same unit.
+priv fn identity(kind: str, scope: Scope, key: str) -> str { "$kind\u{0}${scope.key()}\u{0}$key" }
+
+pub fn Card.identity(c: Card) -> str { identity(c.kind, c.scope, c.key) }
+
+/// A random id of the usual form, `xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`.
+pub fn new_id() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) ?? []
+    while bytes.len() < 16 { bytes.push(0) }
+    bytes[6] = bytes[6] & 0x0F | 0x40
+    bytes[8] = bytes[8] & 0x3F | 0x80
+    let hex = std.enc.hex_str(bytes.view_of())
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+priv fn unix_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Names a service may have.
+pub fn is_unit_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !plain && (i == 0 || !(b == '.' || b == '_' || b == '-')) { return false }
+    }
+    true
+}

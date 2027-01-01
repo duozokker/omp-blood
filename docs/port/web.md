@@ -61,7 +61,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-017 (P1) A grounded (chat-model) response with no sources and no citations is rejected: "<Label> returned no sources; <provider>/<model> may not support hosted web search." packages/coding-agent/src/web/search/index.ts:491
 - [x] WEB-018 (P1) A grounded response with answer text gets the note "synthesized answer by <provider>/<model> hosted search, not a result list; check claims against the cited sources". packages/coding-agent/src/web/search/index.ts:528
 - [x] WEB-019 (P1) When the result shortened any snippet, the full excerpts are saved once as a session artifact and the text ends `\n\nFull excerpts, no fetch needed:\n[i] <spill-url>:<from>-<to>:raw` per shortened source; nothing is added if saving fails or `local://` cannot resolve that directory; secrets are redacted before counting lines. packages/coding-agent/src/web/search/excerpts.ts:45
-- [ ] WEB-020 (P2) An engine that answered HTTP 429 is skipped by the chain for 5 minutes with the failure "skipped: rate-limited (429) within the last 5 minutes"; a CLI `--model` selector retries it anyway. packages/coding-agent/src/web/search/index.ts:446
+- [x] WEB-020 (P2) An engine that answered HTTP 429 is skipped by the chain for 5 minutes with the failure "skipped: rate-limited (429) within the last 5 minutes"; a CLI `--model` selector retries it anyway. packages/coding-agent/src/web/search/index.ts:446
 - [x] WEB-021 (P2) `providers.webSearchProviderChoice` (default false) adds an optional `provider` argument: enum `auto` plus the search families of the configured `web` chain (engine id, `hosted`, or grounding id), schema fixed after first build; a named family only narrows the chain, and a family not in it errors "<Label> is not in the configured web search chain (modelRoles.web / retry.fallbackChains.web). Omit the provider argument to use the configured chain." packages/coding-agent/src/web/search/index.ts:694
 - [x] WEB-022 (P2) `--offline` allows only hosted search of chat models on the session model's provider. packages/coding-agent/src/web/search/index.ts:108
 - [ ] WEB-023 (P2) Token usage a provider reports is journaled to the session as `web-search` usage at catalog price (also for responses later rejected); total tokens larger than input+output are kept. packages/coding-agent/src/web/search/index.ts:261
@@ -183,44 +183,44 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [x] WEB-118 (P1) Wikipedia: REST summary then sections from mobile-html. crates/web/src/sites/wikipedia.rs:1
 - [x] WEB-119 (P1) MDN: page rendered from `index.json`. crates/web/src/sites/mdn.rs:1
 - [x] WEB-120 (P1) Hacker News: item with comment tree (Algolia); front/newest/best listings (Firebase ids plus one Algolia batch). crates/web/src/sites/hackernews.rs:1
-- [ ] WEB-121 (P1) Reddit: threads and listings with Redlib and Arctic Shift fallbacks. crates/web/src/sites/reddit.rs:1
+- [x] WEB-121 (P1) Reddit: threads and listings with Redlib and Arctic Shift fallbacks. crates/web/src/sites/reddit.rs:1
 - [x] WEB-122 (P1) arXiv `/abs/<id>`: Atom API metadata; `/pdf/` is left to the PDF path. crates/web/src/sites/arxiv.rs:1
 - [x] WEB-123 (P1) npm: latest manifest plus last-week downloads. crates/web/src/sites/npm.rs:1
 - [x] WEB-124 (P1) PyPI: JSON metadata plus weekly downloads. crates/web/src/sites/pypi.rs:1
 - [x] WEB-125 (P1) crates.io: metadata, versions, README from docs.rs. crates/web/src/sites/crates_io.rs:1
-- [ ] WEB-126 (P1) docs.rs: rustdoc pages rendered from the crate's compressed rustdoc JSON archive. crates/web/src/sites/docs_rs.rs:1
-- [ ] WEB-127 (P1) YouTube: Parallel excerpts when `providers.fetch=parallel`, else player metadata and English captions. crates/web/src/sites/youtube.rs:1
-- [ ] WEB-128 (P2) GitHub Gists: metadata and every file. crates/web/src/sites/github_gist.rs:1
-- [ ] WEB-129 (P2) GitLab: project pages, files, directories, issues, merge requests; gitlab.com uses the resolved GitLab token. crates/web/src/sites/gitlab.rs:1
+- [x] WEB-126 (P1) docs.rs: rustdoc pages rendered from the crate's compressed rustdoc JSON archive. crates/web/src/sites/docs_rs.rs:1
+- [x] WEB-127 (P1) YouTube: Parallel excerpts when `providers.fetch=parallel`, else player metadata and English captions. crates/web/src/sites/youtube.rs:1
+- [x] WEB-128 (P2) GitHub Gists: metadata and every file. crates/web/src/sites/github_gist.rs:1
+- [x] WEB-129 (P2) GitLab: project pages, files, directories, issues, merge requests; gitlab.com uses the resolved GitLab token. crates/web/src/sites/gitlab.rs:1
 - [ ] WEB-130 (P2) X/Twitter (post, profile `posts|replies|media`, search, hashtag, user search) read through Grok `x_search` with the xAI chain's credential (never official OAuth to a custom endpoint; `--offline` only the session provider); app routes are not handles; prompt `x-read.md`. packages/coding-agent/src/web/x.ts:80
-- [ ] WEB-131 (P2) Bluesky: profile stats, or post with parent and replies. crates/web/src/sites/bluesky.rs:1
-- [ ] WEB-132 (P2) Mastodon statuses and profiles after probing the instance. crates/web/src/sites/mastodon.rs:1
-- [ ] WEB-133 (P2) Lemmy post/comment with full tree; non-Lemmy hosts decline. crates/web/src/sites/lemmy.rs:1
-- [ ] WEB-134 (P2) Lobsters: story with comments, and listings. crates/web/src/sites/lobsters.rs:1
-- [ ] WEB-135 (P2) Discourse topics and posts, raw Markdown where exposed. crates/web/src/sites/discourse.rs:1
-- [ ] WEB-136 (P2) dev.to tag listings, profiles, article Markdown. crates/web/src/sites/devto.rs:1
-- [ ] WEB-137 (P2) Read the Docs: main content, preferring the source behind the Edit link. crates/web/src/sites/readthedocs.rs:1
-- [ ] WEB-138 (P2) pkg.go.dev: module version from proxy, then synopsis, docs, index, imports. crates/web/src/sites/go_pkg.rs:1
-- [ ] WEB-139 (P2) Hugging Face repo cards and user profiles. crates/web/src/sites/huggingface.rs:1
-- [ ] WEB-140 (P2) Ollama library models: tags index plus model-page metadata. crates/web/src/sites/ollama.rs:1
-- [ ] WEB-141 (P2) Docker Hub: repo stats and recent tags. crates/web/src/sites/dockerhub.rs:1
-- [ ] WEB-142 (P2) Homebrew formula and cask: version, installs, dependencies, caveats. crates/web/src/sites/brew.rs:1
-- [ ] WEB-143 (P2) AUR: metadata, dependencies, install instructions. crates/web/src/sites/aur.rs:1
-- [ ] WEB-144 (P2) Hex.pm: metadata, downloads, latest requirements. crates/web/src/sites/hex.rs:1
-- [ ] WEB-145 (P2) RubyGems: metadata, downloads, dependencies. crates/web/src/sites/rubygems.rs:1
-- [ ] WEB-146 (P2) NuGet: registration entry (requested or latest) and total downloads. crates/web/src/sites/nuget.rs:1
-- [ ] WEB-147 (P2) Packagist: metadata and latest stable version. crates/web/src/sites/packagist.rs:1
-- [ ] WEB-148 (P2) Maven Central / mvnrepository: artifact metadata and dependency snippets. crates/web/src/sites/maven.rs:1
-- [ ] WEB-149 (P2) Terraform Registry modules, provider overviews and doc pages. crates/web/src/sites/terraform.rs:1
-- [ ] WEB-150 (P2) VS Code Marketplace `items?itemName=` metadata. crates/web/src/sites/vscode_marketplace.rs:1
-- [ ] WEB-151 (P2) Semantic Scholar paper pages via Graph API. crates/web/src/sites/semantic_scholar.rs:1
-- [ ] WEB-152 (P2) doi.org: CrossRef metadata with JATS abstract as Markdown. crates/web/src/sites/crossref.rs:1
-- [ ] WEB-153 (P2) PubMed: metadata, abstract, MeSH terms. crates/web/src/sites/pubmed.rs:1
-- [ ] WEB-154 (P2) NVD CVE pages: scores, weaknesses, CPEs, references. crates/web/src/sites/nvd.rs:1
-- [ ] WEB-155 (P2) OSV vulnerability pages: full record. crates/web/src/sites/osv.rs:1
-- [ ] WEB-156 (P2) RFC Editor / datatracker / tools.ietf: RFC metadata and text. crates/web/src/sites/rfc.rs:1
-- [ ] WEB-157 (P2) cheat.sh and cht.sh topic as a fenced block. crates/web/src/sites/cheatsh.rs:1
-- [ ] WEB-158 (P2) tldr pages, trying common, linux, osx. crates/web/src/sites/tldr.rs:1
+- [x] WEB-131 (P2) Bluesky: profile stats, or post with parent and replies. crates/web/src/sites/bluesky.rs:1
+- [x] WEB-132 (P2) Mastodon statuses and profiles after probing the instance. crates/web/src/sites/mastodon.rs:1
+- [x] WEB-133 (P2) Lemmy post/comment with full tree; non-Lemmy hosts decline. crates/web/src/sites/lemmy.rs:1
+- [x] WEB-134 (P2) Lobsters: story with comments, and listings. crates/web/src/sites/lobsters.rs:1
+- [x] WEB-135 (P2) Discourse topics and posts, raw Markdown where exposed. crates/web/src/sites/discourse.rs:1
+- [x] WEB-136 (P2) dev.to tag listings, profiles, article Markdown. crates/web/src/sites/devto.rs:1
+- [x] WEB-137 (P2) Read the Docs: main content, preferring the source behind the Edit link. crates/web/src/sites/readthedocs.rs:1
+- [x] WEB-138 (P2) pkg.go.dev: module version from proxy, then synopsis, docs, index, imports. crates/web/src/sites/go_pkg.rs:1
+- [x] WEB-139 (P2) Hugging Face repo cards and user profiles. crates/web/src/sites/huggingface.rs:1
+- [x] WEB-140 (P2) Ollama library models: tags index plus model-page metadata. crates/web/src/sites/ollama.rs:1
+- [x] WEB-141 (P2) Docker Hub: repo stats and recent tags. crates/web/src/sites/dockerhub.rs:1
+- [x] WEB-142 (P2) Homebrew formula and cask: version, installs, dependencies, caveats. crates/web/src/sites/brew.rs:1
+- [x] WEB-143 (P2) AUR: metadata, dependencies, install instructions. crates/web/src/sites/aur.rs:1
+- [x] WEB-144 (P2) Hex.pm: metadata, downloads, latest requirements. crates/web/src/sites/hex.rs:1
+- [x] WEB-145 (P2) RubyGems: metadata, downloads, dependencies. crates/web/src/sites/rubygems.rs:1
+- [x] WEB-146 (P2) NuGet: registration entry (requested or latest) and total downloads. crates/web/src/sites/nuget.rs:1
+- [x] WEB-147 (P2) Packagist: metadata and latest stable version. crates/web/src/sites/packagist.rs:1
+- [x] WEB-148 (P2) Maven Central / mvnrepository: artifact metadata and dependency snippets. crates/web/src/sites/maven.rs:1
+- [x] WEB-149 (P2) Terraform Registry modules, provider overviews and doc pages. crates/web/src/sites/terraform.rs:1
+- [x] WEB-150 (P2) VS Code Marketplace `items?itemName=` metadata. crates/web/src/sites/vscode_marketplace.rs:1
+- [x] WEB-151 (P2) Semantic Scholar paper pages via Graph API. crates/web/src/sites/semantic_scholar.rs:1
+- [x] WEB-152 (P2) doi.org: CrossRef metadata with JATS abstract as Markdown. crates/web/src/sites/crossref.rs:1
+- [x] WEB-153 (P2) PubMed: metadata, abstract, MeSH terms. crates/web/src/sites/pubmed.rs:1
+- [x] WEB-154 (P2) NVD CVE pages: scores, weaknesses, CPEs, references. crates/web/src/sites/nvd.rs:1
+- [x] WEB-155 (P2) OSV vulnerability pages: full record. crates/web/src/sites/osv.rs:1
+- [x] WEB-156 (P2) RFC Editor / datatracker / tools.ietf: RFC metadata and text. crates/web/src/sites/rfc.rs:1
+- [x] WEB-157 (P2) cheat.sh and cht.sh topic as a fenced block. crates/web/src/sites/cheatsh.rs:1
+- [x] WEB-158 (P2) tldr pages, trying common, linux, osx. crates/web/src/sites/tldr.rs:1
 - [ ] WEB-159 (P3) Artifact Hub package metadata. crates/web/src/sites/artifacthub.rs:1
 - [ ] WEB-160 (P3) bioRxiv/medRxiv preprint metadata and abstract. crates/web/src/sites/biorxiv.rs:1
 - [ ] WEB-161 (P3) IACR ePrint metadata and abstract; `.pdf` left to the PDF path. crates/web/src/sites/iacr.rs:1
@@ -237,7 +237,7 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 - [ ] WEB-172 (P3) JetBrains Marketplace plugin and newest update. crates/web/src/sites/jetbrains_marketplace.rs:1
 - [ ] WEB-173 (P3) MetaCPAN module and release metadata. crates/web/src/sites/metacpan.rs:1
 - [ ] WEB-174 (P3) MusicBrainz artists, releases, recordings. crates/web/src/sites/musicbrainz.rs:1
-- [ ] WEB-175 (P3) Open VSX metadata and README. crates/web/src/sites/open_vsx.rs:1
+- [x] WEB-175 (P3) Open VSX metadata and README. crates/web/src/sites/open_vsx.rs:1
 - [ ] WEB-176 (P3) OpenCorporates company record. crates/web/src/sites/opencorporates.rs:1
 - [ ] WEB-177 (P3) Open Library work, edition, ISBN with up to 5 authors. crates/web/src/sites/openlibrary.rs:1
 - [ ] WEB-178 (P3) ORCID person record with up to 50 works. crates/web/src/sites/orcid.rs:1
@@ -472,41 +472,41 @@ Below `packages/coding-agent/src/` unless a path starts with `packages/` or `cra
 ### github tool
 
 - [ ] WEB-376 (P1) `gh` runs non-interactively (`GH_PROMPT_DISABLED=1`); errors "GitHub CLI (gh) is not installed. Install it from https://cli.github.com/.", "GitHub CLI is not authenticated. Run `gh auth login`.", "GitHub repository context is unavailable. Pass `repo` explicitly or run the tool inside a GitHub checkout.". packages/coding-agent/src/utils/github.ts:25
-- [ ] WEB-377 (P1) `read issue://<n>` / `pr://<n>` (also `owner/repo/n`, `host/…`) renders title, state, author, labels, body, comments, and for PRs files, reviews, review comments; `?comments=0` suppresses; hidden/minimized comments are counted. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:1
+- [x] WEB-377 (P1) `read issue://<n>` / `pr://<n>` (also `owner/repo/n`, `host/…`) renders title, state, author, labels, body, comments, and for PRs files, reviews, review comments; `?comments=0` suppresses; hidden/minimized comments are counted. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:1
 - [ ] WEB-378 (P2) Tool `github` (discoverable) exists when `github.enabled` (default false) and `gh` is installed; ops repo_view, file_read, pr_create, pr_update, pr_checkout, pr_push, search_issues/prs/code/commits/repos, run_watch; read ops need `read`, mutations `exec`. packages/coding-agent/src/tools/gh.ts:64
-- [ ] WEB-379 (P2) `repo` is `[host/]owner/repo` (GHE hosts); a full PR/issue URL wins over `repo` (a conflicting one errors). packages/coding-agent/src/tools/gh-common.ts:15
-- [ ] WEB-380 (P2) `repo_view`: description, default branch, visibility, viewer permission, language, stars, forks, topics, state. packages/coding-agent/src/tools/gh-view.ts:235
-- [ ] WEB-381 (P2) `file_read`: numbered `N|line`, path suffix `:a-b`, `:a-`, `:-N` ("Invalid line range …", "[Line N is beyond end of file (T lines total).]", "[Showing lines a-b of T]", "[File is empty.]"); images returned as images; binaries/oversize point to the web URL. packages/coding-agent/src/tools/gh.ts:61
-- [ ] WEB-382 (P2) `file_read` of a directory lists `[dir|file] name` (≤1000, "may be truncated"); line ranges on directories and absolute paths are refused. packages/coding-agent/src/tools/gh.ts:95
-- [ ] WEB-383 (P2) `pr_create`: `title` required unless `fill` (exclusive with title/body), `head` defaults to the current branch, error adds a fork hint ("retry with head=\"owner:branch\""). packages/coding-agent/src/tools/gh-pr-checkout.ts:455
-- [ ] WEB-384 (P2) `pr_update`: title, body, base, reviewer, assignee, label, draft toggle, state; "pr_update requires at least one field to update"; partial failure lists what was already applied. packages/coding-agent/src/tools/gh-pr-checkout.ts:575
-- [ ] WEB-385 (P2) `pr_checkout`: one or many PRs into dedicated git worktrees (never the working tree), reuses an existing one, fork remotes `fork-<owner>`, push metadata in branch config; an existing branch elsewhere needs `force=true`; all failing → one combined error; fetch timeout 30 min. packages/coding-agent/src/tools/gh-pr-checkout.ts:196
-- [ ] WEB-386 (P2) `pr_push` needs a prior checkout ("branch <b> has no PR push metadata; check it out via op: pr_checkout first"), supports `forceWithLease`. packages/coding-agent/src/tools/gh-pr-checkout.ts:128
-- [ ] WEB-387 (P2) `search_*`: limit default 10, max 50; `repo` defaults to the checkout unless the query has repo:/org:/user:; `search_repos` ignores `repo`. packages/coding-agent/src/tools/gh-search.ts:26
-- [ ] WEB-388 (P2) `since`/`until` (`3d`, `12h`, `2w`, `mo`, `y`, ISO date/datetime) with `dateField` created|updated become qualifiers; query optional then; `search_code` rejects them and notes that OR is literal. packages/coding-agent/src/tools/gh-search.ts:35
-- [ ] WEB-389 (P2) `run_watch`: a `run` id/URL or all runs for the HEAD commit; polls 3 s then 15 s after 60 s; no runs after 90 s → explanation; 5 poll failures; rate limits tolerated; progress streams to the UI. packages/coding-agent/src/tools/gh-run-watch.ts:31
-- [ ] WEB-390 (P2) First job failure: wait 5 s for concurrent ones, show the last 15 lines (`tail` ≤200) per failed job, save full logs as a session artifact; success waits once more for late runs. packages/coding-agent/src/tools/gh-run-watch.ts:36
-- [ ] WEB-391 (P2) `issue://` / `pr://` (and `…/owner/repo`) list: `?state=&limit=&author=&label=`, default 30, max 100, errors for unknown parameter, state or limit. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:42
-- [ ] WEB-392 (P2) `pr://<n>/diff` lists files, `/diff/<i>` one file (1-indexed), `/diff/all` everything; >3000 files refused; "Diff revision changed while fetching; try again.". packages/coding-agent/src/tools/gh-pr-diff.ts:6
-- [ ] WEB-393 (P2) SQLite view cache keyed by auth identity, repo, kind, number, comments; `github.cache.enabled` true, `softTtlSec` 300 (15 s for open items), `hardTtlSec` 604800; refresh failure serves "WARNING: showing cached content from …; live refresh failed", else "Cached: …"; DB failures mean no cache. packages/coding-agent/src/tools/github-cache.ts:1
-- [ ] WEB-394 (P2) `gh`/`glab` issue/PR mutations in a bash command invalidate the rows before running; a successful `git push` drops that repo's PR rows. packages/coding-agent/src/tools/gh-cache-invalidation.ts:1
+- [x] WEB-379 (P2) `repo` is `[host/]owner/repo` (GHE hosts); a full PR/issue URL wins over `repo` (a conflicting one errors). packages/coding-agent/src/tools/gh-common.ts:15
+- [x] WEB-380 (P2) `repo_view`: description, default branch, visibility, viewer permission, language, stars, forks, topics, state. packages/coding-agent/src/tools/gh-view.ts:235
+- [x] WEB-381 (P2) `file_read`: numbered `N|line`, path suffix `:a-b`, `:a-`, `:-N` ("Invalid line range …", "[Line N is beyond end of file (T lines total).]", "[Showing lines a-b of T]", "[File is empty.]"); images returned as images; binaries/oversize point to the web URL. packages/coding-agent/src/tools/gh.ts:61
+- [x] WEB-382 (P2) `file_read` of a directory lists `[dir|file] name` (≤1000, "may be truncated"); line ranges on directories and absolute paths are refused. packages/coding-agent/src/tools/gh.ts:95
+- [x] WEB-383 (P2) `pr_create`: `title` required unless `fill` (exclusive with title/body), `head` defaults to the current branch, error adds a fork hint ("retry with head=\"owner:branch\""). packages/coding-agent/src/tools/gh-pr-checkout.ts:455
+- [x] WEB-384 (P2) `pr_update`: title, body, base, reviewer, assignee, label, draft toggle, state; "pr_update requires at least one field to update"; partial failure lists what was already applied. packages/coding-agent/src/tools/gh-pr-checkout.ts:575
+- [x] WEB-385 (P2) `pr_checkout`: one or many PRs into dedicated git worktrees (never the working tree), reuses an existing one, fork remotes `fork-<owner>`, push metadata in branch config; an existing branch elsewhere needs `force=true`; all failing → one combined error; fetch timeout 30 min. packages/coding-agent/src/tools/gh-pr-checkout.ts:196
+- [x] WEB-386 (P2) `pr_push` needs a prior checkout ("branch <b> has no PR push metadata; check it out via op: pr_checkout first"), supports `forceWithLease`. packages/coding-agent/src/tools/gh-pr-checkout.ts:128
+- [x] WEB-387 (P2) `search_*`: limit default 10, max 50; `repo` defaults to the checkout unless the query has repo:/org:/user:; `search_repos` ignores `repo`. packages/coding-agent/src/tools/gh-search.ts:26
+- [x] WEB-388 (P2) `since`/`until` (`3d`, `12h`, `2w`, `mo`, `y`, ISO date/datetime) with `dateField` created|updated become qualifiers; query optional then; `search_code` rejects them and notes that OR is literal. packages/coding-agent/src/tools/gh-search.ts:35
+- [x] WEB-389 (P2) `run_watch`: a `run` id/URL or all runs for the HEAD commit; polls 3 s then 15 s after 60 s; no runs after 90 s → explanation; 5 poll failures; rate limits tolerated; progress streams to the UI. packages/coding-agent/src/tools/gh-run-watch.ts:31
+- [x] WEB-390 (P2) First job failure: wait 5 s for concurrent ones, show the last 15 lines (`tail` ≤200) per failed job, save full logs as a session artifact; success waits once more for late runs. packages/coding-agent/src/tools/gh-run-watch.ts:36
+- [x] WEB-391 (P2) `issue://` / `pr://` (and `…/owner/repo`) list: `?state=&limit=&author=&label=`, default 30, max 100, errors for unknown parameter, state or limit. packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:42
+- [x] WEB-392 (P2) `pr://<n>/diff` lists files, `/diff/<i>` one file (1-indexed), `/diff/all` everything; >3000 files refused; "Diff revision changed while fetching; try again.". packages/coding-agent/src/tools/gh-pr-diff.ts:6
+- [x] WEB-393 (P2) SQLite view cache keyed by auth identity, repo, kind, number, comments; `github.cache.enabled` true, `softTtlSec` 300 (15 s for open items), `hardTtlSec` 604800; refresh failure serves "WARNING: showing cached content from …; live refresh failed", else "Cached: …"; DB failures mean no cache. packages/coding-agent/src/tools/github-cache.ts:1
+- [x] WEB-394 (P2) `gh`/`glab` issue/PR mutations in a bash command invalidate the rows before running; a successful `git push` drops that repo's PR rows. packages/coding-agent/src/tools/gh-cache-invalidation.ts:1
 - [ ] WEB-395 (P3) `?at=<generation>` reads a pinned diff snapshot (used by `/review`); expired or other-account → "… is not available: the pinned snapshot expired, …". packages/coding-agent/src/internal-urls/issue-pr-protocol.ts:275
 - [ ] WEB-396 (P3) Listed and viewed items feed an index used for `#123` autocomplete (200 newest per repo). packages/coding-agent/src/tools/github-cache.ts:322
 
 ### gitlab
 
 - [ ] WEB-397 (P2) Tool `gitlab` (discoverable) when `gitlab.enabled` (default false) and `glab` is installed (`GLAB_NO_PROMPT=1`, no update check); install and `glab auth login [--hostname h]` errors. packages/coding-agent/src/utils/gitlab.ts:15
-- [ ] WEB-398 (P2) Ops repo_view, file_read, issue_view, search_mrs/issues/code/commits/projects, mr_discussions, pipeline_list/view/watch, job_log are `read`; mr_create/update/checkout/push/note/discussion_resolve, job_retry, ci_lint are `exec`. packages/coding-agent/src/tools/gl.ts:61
-- [ ] WEB-399 (P2) `repo` `[host/]group…/project` with nested groups; `group` for search scoping ("repo and group are mutually exclusive."); identifiers accept IID, `!IID`, `#IID`, URL or branch. packages/coding-agent/src/tools/gl-common.ts:45
-- [ ] WEB-400 (P2) `repo_view` (README cut at 4000 chars), `file_read` (directory listing ≤1000), `issue_view`. packages/coding-agent/src/tools/gl-view.ts:22
-- [ ] WEB-401 (P2) `mr_create` never pushes, `fill` exclusive with title/body; `mr_update` needs a field. packages/coding-agent/src/tools/gl-mr.ts:47
-- [ ] WEB-402 (P2) `mr_discussions` (state unresolved|resolved|all, noteType diff|general|system|all, system hidden by default, path filter). packages/coding-agent/src/tools/gl-mr.ts:185
-- [ ] WEB-403 (P2) `mr_note`: reply by `discussionId` (≥8-char prefix), diff comment (`path` with `line`/`oldLine`, not internal), or general note; `mr_discussion_resolve`. packages/coding-agent/src/tools/gl-mr.ts:245
-- [ ] WEB-404 (P2) `mr_checkout`/`mr_push` with worktrees and push metadata, refusing a remote without push URL. packages/coding-agent/src/tools/gl-mr-checkout.ts:318
-- [ ] WEB-405 (P2) Searches with state sets (MR opened|closed|merged|all), dates validated, code search rejects dates. packages/coding-agent/src/tools/gl-search.ts:20
-- [ ] WEB-406 (P2) `pipeline_list/view/watch`: defaults to the branch's open MR head pipeline; watch ignores `allow_failure`, fails fast, saves up to 20 failed traces (4 at a time). packages/coding-agent/src/tools/gl-ci.ts:38
-- [ ] WEB-407 (P2) `job_log` tail default 200, max 2000, section markers stripped; `job_retry`; `ci_lint` (`dryRun`, `includeJobs`, config path not starting with `-`). packages/coding-agent/src/tools/gl-ci.ts:38
-- [ ] WEB-408 (P2) `mr://` list, `mr://<iid>` (`?comments=0&unresolved=1`), `/diff`, `/diff/<i>`, `/diff/all`, same cache; invalid forms list the accepted ones; old glab → "upgrade glab". packages/coding-agent/src/internal-urls/mr-protocol.ts:16
+- [x] WEB-398 (P2) Ops repo_view, file_read, issue_view, search_mrs/issues/code/commits/projects, mr_discussions, pipeline_list/view/watch, job_log are `read`; mr_create/update/checkout/push/note/discussion_resolve, job_retry, ci_lint are `exec`. packages/coding-agent/src/tools/gl.ts:61
+- [x] WEB-399 (P2) `repo` `[host/]group…/project` with nested groups; `group` for search scoping ("repo and group are mutually exclusive."); identifiers accept IID, `!IID`, `#IID`, URL or branch. packages/coding-agent/src/tools/gl-common.ts:45
+- [x] WEB-400 (P2) `repo_view` (README cut at 4000 chars), `file_read` (directory listing ≤1000), `issue_view`. packages/coding-agent/src/tools/gl-view.ts:22
+- [x] WEB-401 (P2) `mr_create` never pushes, `fill` exclusive with title/body; `mr_update` needs a field. packages/coding-agent/src/tools/gl-mr.ts:47
+- [x] WEB-402 (P2) `mr_discussions` (state unresolved|resolved|all, noteType diff|general|system|all, system hidden by default, path filter). packages/coding-agent/src/tools/gl-mr.ts:185
+- [x] WEB-403 (P2) `mr_note`: reply by `discussionId` (≥8-char prefix), diff comment (`path` with `line`/`oldLine`, not internal), or general note; `mr_discussion_resolve`. packages/coding-agent/src/tools/gl-mr.ts:245
+- [x] WEB-404 (P2) `mr_checkout`/`mr_push` with worktrees and push metadata, refusing a remote without push URL. packages/coding-agent/src/tools/gl-mr-checkout.ts:318
+- [x] WEB-405 (P2) Searches with state sets (MR opened|closed|merged|all), dates validated, code search rejects dates. packages/coding-agent/src/tools/gl-search.ts:20
+- [x] WEB-406 (P2) `pipeline_list/view/watch`: defaults to the branch's open MR head pipeline; watch ignores `allow_failure`, fails fast, saves up to 20 failed traces (4 at a time). packages/coding-agent/src/tools/gl-ci.ts:38
+- [x] WEB-407 (P2) `job_log` tail default 200, max 2000, section markers stripped; `job_retry`; `ci_lint` (`dryRun`, `includeJobs`, config path not starting with `-`). packages/coding-agent/src/tools/gl-ci.ts:38
+- [x] WEB-408 (P2) `mr://` list, `mr://<iid>` (`?comments=0&unresolved=1`), `/diff`, `/diff/<i>`, `/diff/all`, same cache; invalid forms list the accepted ones; old glab → "upgrade glab". packages/coding-agent/src/internal-urls/mr-protocol.ts:16
 
 ## Gaps
 

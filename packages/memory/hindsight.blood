@@ -1,0 +1,299 @@
+/// The `hindsight` backend: a memory server behind HTTP. This file knows which server and bank a session uses and how to ask it;
+/// what goes there is kept on disk first, see `outbox.blood`.
+namespace omp.memory
+
+/// The server, the bank and the tags of one project.
+priv struct Server {
+    /// Without a slash at the end.
+    url: str
+    token: str
+    bank: str
+    /// On everything kept for the project and asked for with every recall. Empty when the bank is not shared by tags.
+    tags: Vec<str> = []
+}
+
+/// Why the server did not do it. `status` is 0 when no answer came.
+@derive(Show)
+priv struct Refusal { message: str, status: u64 = 0 }
+
+/// None when `hindsight.apiUrl` is empty: then the backend does nothing.
+priv fn server_of(cwd: str) -> Option<Server> needs { omp.core.Settings, std.sys.Fs } {
+    let url = omp.core.setting_text("hindsight.apiUrl", "http://localhost:8888")
+    if url.is_empty() { return .None }
+    let named = omp.core.setting_text("hindsight.bankId", "").trim().clone()
+    let prefix = omp.core.setting_text("hindsight.bankIdPrefix", "").trim().clone()
+    let base = "${if prefix.is_empty() { "" } else { "$prefix-" }}${if named.is_empty() { "omp" } else { named }}"
+    let bare = swap(url, "/+$$", "")
+    let token = omp.core.setting_text("hindsight.apiToken", "")
+    .Some(match omp.core.setting_text("hindsight.scoping", "per-project-tagged") {
+        "global" => Server { url: bare, token, bank: base },
+        "per-project" => Server { url: bare, token, bank: "$base-${project_label(cwd)}" },
+        _ => Server { url: bare, token, bank: base, tags: ["project:${project_label(cwd)}"] },
+    })
+}
+
+/// The name of the main checkout, so that all worktrees of a repository share one label; outside of one that of the folder.
+priv fn project_label(cwd: str) -> str needs { std.sys.Fs } {
+    let name = std.text.lower(std.path.file_name(main_checkout(cwd) ?? cwd) ?? "")
+    if name.is_empty() { "unknown" } else { name }
+}
+
+priv fn main_checkout(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.normalize(cwd)
+    loop {
+        let entry = std.path.join(dir, ".git")
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(entry))) is .Ok(s) {
+            if s.kind == .Dir { return .Some(dir) }
+            // A worktree: its `.git` is a file that names the folder, and that one names what all of them share.
+            let text = text_in(entry) ?? return .Some(dir)
+            if !text.starts_with("gitdir:") { return .Some(dir) }
+            let own = std.path.normalize(std.path.join(dir, text[7..text.len()].trim()))
+            let shared = text_in(std.path.join(own, "commondir")) ?? return .Some(dir)
+            let common = std.path.normalize(std.path.join(own, shared.trim()))
+            return .Some(if common.ends_with("/.git") { folder_of(common) } else { common })
+        }
+        let up = folder_of(dir)
+        if up == dir || up == "." { return .None }
+        dir = up
+    }
+}
+
+priv fn in_url(part: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, part)
+    out
+}
+
+/// One request below the bank. `name` is what an error calls it; the answer is an empty object when the server says nothing.
+priv fn ask_server(s: Server, method: http.Method, path: str, name: str, body: Option<std.json.Value>, wait_ms: u64) -> std.json.Value needs { http.Client } fails { Refusal } {
+    let r = http.ClientRequest.new(method, "${s.url}/v1/default/banks/${in_url(s.bank)}$path").with_timeout(http.ClientTimeout { headers_ms: wait_ms, total_ms: wait_ms, idle_ms: wait_ms })
+    let bad = Refusal { message: "$name request failed: the API token has characters HTTP does not allow" }
+    r = r.with_header("User-Agent", "oh-my-pi") ?? return fail bad
+    r = r.with_header("Content-Type", "application/json") ?? return fail bad
+    if !s.token.is_empty() { r = r.with_header("Authorization", "Bearer ${s.token}") ?? return fail bad }
+    if body is .Some(b) { r = r.with_text_body(b.encode()) }
+    match move (try http.Client.execute(r)) {
+        .Err(e) => {
+            if e is .Request { kind: .Timeout { .. }, .. } { fail Refusal { message: "$name request timed out after ${(wait_ms + 500) / 1000}s" } }
+            fail Refusal { message: "$name request failed: ${e.describe()}" }
+        },
+        .Ok(a) => {
+            let (status, text) = (a.status.to_u64(), a.text() ?? "")
+            let v = std.json.Value.parse(text) ?? .Null
+            if status / 100 != 2 { fail Refusal { message: "$name failed: ${prefix(reason_in(v, text), 2000)}", status } }
+            if v is .Null { omp.core.Obj.new().done() } else { v }
+        },
+    }
+}
+
+/// The `detail` or `message` of an error answer, else all of it.
+priv fn reason_in(v: std.json.Value, text: str) -> str {
+    for key in ["detail", "message"] { if omp.core.at(v, key) is .Some(d) { if !(d is .Null) { return match d { .Str(s) => s.clone(), _ => d.encode() } } } }
+    match v { .Null => text.clone(), .Str(s) => s.clone(), _ => v.encode() }
+}
+
+priv fn short_wait() -> u64 needs { omp.core.Settings } { omp.core.setting_uint("hindsight.requestTimeoutMs", 30000) }
+
+/// Creates the bank or sets what it is for. Whether that worked does not matter: the next request says so more clearly.
+priv fn ensure_bank(s: Server) needs { omp.core.Settings, Desk, http.Client } {
+    if Desk.held().bank == s.key() { return }
+    let b = omp.core.Obj.new()
+    for (key, setting) in [("reflect_mission", "hindsight.bankMission"), ("retain_mission", "hindsight.retainMission")] {
+        let text = omp.core.setting_text(setting, "").trim().clone()
+        if !text.is_empty() { b.text(key, text) }
+    }
+    if (try ask_server(s, .Put, "", "createBank", .Some(b.done()), short_wait())) is .Ok(_) {
+        let key = s.key()
+        change({ mut h => h.bank = key.clone() })
+    }
+}
+
+/// Names server, account, bank and tags: a recall that a session wrote down counts only for the same ones.
+priv fn Server.key(s: Server) -> str {
+    let tags: Vec<std.json.Value> = s.tags.map({ t => std.json.Value.Str(t.clone()) })
+    omp.core.list([.Str("hindsight"), .Str(s.url.clone()), .Str(std.text.fmt_hex_u64(omp.session.bun_hash(s.token), 1)), .Str(s.bank.clone()), omp.core.list(tags), if s.tags.is_empty() { .Null } else { .Str("any") }]).encode()
+}
+
+priv fn Server.limit_to_tags(s: Server, mut o: omp.core.Obj) {
+    if s.tags.is_empty() { return }
+    o.list("tags", s.tags.map({ t => std.json.Value.Str(t.clone()) }))
+    o.text("tags_match", "any")
+}
+
+/// What the bank finds, each `- text [type] (time)`, and how many. An empty text when there is nothing.
+priv fn recall_from(s: Server, query: str) -> (str, u64) needs { omp.core.Settings, http.Client } fails { Refusal } {
+    let b = omp.core.Obj.new()
+    b.text("query", query)
+    let types: Vec<std.json.Value> = [.Str("world"), .Str("experience")]
+    if omp.core.Settings.value("hindsight.recallTypes") is .Some(.List { items }) {
+        types = []
+        for i in 0..items.len() { types.push(items[i].clone()) }
+    }
+    if !types.is_empty() { b.list("types", types) }
+    b.uint("max_tokens", omp.core.setting_uint("hindsight.recallMaxTokens", 1024))
+    b.text("budget", omp.core.setting_text("hindsight.recallBudget", "mid"))
+    s.limit_to_tags(mut b)
+    let found = omp.core.items_at(ask_server(s, .Post, "/memories/recall", "recall", .Some(b.done()), omp.core.setting_uint("hindsight.recallTimeoutMs", 30000))?, "results")
+    let lines: Vec<str> = []
+    for r in found {
+        let (kind, time) = (omp.core.text_or(r, "type", ""), omp.core.text_or(r, "mentioned_at", ""))
+        lines.push("- ${omp.core.text_or(r, "text", "")}${if kind.is_empty() { "" } else { " [$kind]" }}${if time.is_empty() { "" } else { " ($time)" }}")
+    }
+    (std.text.join(lines, "\n\n"), found.len())
+}
+
+/// The server's own answer to a question, trimmed.
+priv fn reflect_at(s: Server, query: str, context: str) -> str needs { omp.core.Settings, Desk, http.Client } fails { Refusal } {
+    ensure_bank(s)
+    let b = omp.core.Obj.new()
+    b.text("query", query)
+    if !context.is_empty() { b.text("context", context) }
+    b.text("budget", omp.core.setting_text("hindsight.recallBudget", "mid"))
+    s.limit_to_tags(mut b)
+    omp.core.text_or(ask_server(s, .Post, "/reflect", "reflect", .Some(b.done()), omp.core.setting_uint("hindsight.reflectTimeoutMs", 120000))?, "text", "").trim().clone()
+}
+
+/// An error for a warning: one line of at most 200 characters without control characters.
+priv fn in_notice(text: str) -> str { prefix(swap(omp.util.sanitize_text(text), r"\s+", " ").trim(), 200) }
+
+/// The first turn's memories from the server. What a resumed conversation started with is used again; the server cannot say by id
+/// what has changed since.
+priv fn hindsight_opening(prompt: str, ctx: omp.core.ToolContext) -> Opening needs { omp.core.Settings, omp.core.Session, Desk, http.Client, std.sys.Fs, std.sys.Clock } {
+    if !omp.core.setting_flag("hindsight.autoRecall", true) { return Opening {} }
+    let held = Desk.held()
+    if held.recalled && held.session == ctx.session_id { return Opening { block: held.block.clone() } }
+    let .Some(s) = server_of(ctx.cwd) else { return Opening {} }
+    if prompt.trim().is_empty() { return Opening {} }
+    let (key, session) = (s.key(), ctx.session_id.clone())
+    let (block, problem) = match earlier_recall(key) {
+        .Some((text, _, _)) => (text, ""),
+        .None => match (try recall_from(s, recall_query(prompt, talk_with(prompt)))) {
+            .Ok((lines, _)) => {
+                let text = if lines.is_empty() { "" } else { memories_block(lines) }
+                let data = omp.core.Obj.new()
+                data.uint("version", 1)
+                data.text("scope", key)
+                data.text("text", text)
+                data.list("memories", [])
+                let _ = omp.core.Session.append("custom", [("customType", .Str(RECALL_ENTRY.clone())), ("data", data.done())])
+                (text, "")
+            },
+            // The turn goes on without, and so does the conversation: memories that came later would change the cached prompt.
+            .Err(e) => ("", "Memory recall failed: ${in_notice(e.message)}"),
+        },
+    }
+    change({ mut h =>
+        h.session = session.clone()
+        h.recalled = true
+        h.block = block.clone()
+    })
+    Opening { block, warning: problem }
+}
+
+priv fn memories_block(lines: str) -> str { "<memories>\n$RECALL_INTRO\n\n$lines\n</memories>" }
+
+priv const RECALL_INTRO: str = "Relevant memories from past conversations (prioritize recent when conflicting). Only use memories that are directly useful to continue this conversation; ignore the rest:"
+
+/// The server refuses a question of more than 500 tokens.
+priv const QUERY_TOKENS: u64 = 500
+
+priv fn recall_query(prompt: str, talk: Vec<Said>) -> str needs { omp.core.Settings } {
+    let set = omp.core.setting_uint("hindsight.recallMaxQueryChars", 800)
+    let turns = omp.core.setting_uint("hindsight.recallContextTurns", 1)
+    let limit: u64 = if set == 0 { 1_000_000 } else { set }
+    let query = recall_question(prompt, talk, turns, limit)
+    while omp.core.token_estimate(query) > QUERY_TOKENS {
+        limit = omp.util.utf16_len(query) * 9 / 10
+        query = recall_question(prompt, talk, turns, limit)
+    }
+    query
+}
+
+/// Whether a memory may go to the part of the bank that every project recalls. Fails with the reason.
+priv fn check_global() needs { omp.core.Settings } fails { Trouble } {
+    if !omp.core.setting_flag("hindsight.globalScope", false) { fail trouble("Hindsight global scope is off; set hindsight.globalScope to true to enable it.") }
+    if omp.core.setting_text("hindsight.scoping", "per-project-tagged") == "per-project" { fail trouble("Hindsight global scope requires global or per-project-tagged scoping.") }
+}
+
+priv fn hindsight_ready() -> bool needs { omp.core.Settings } { backend() == "hindsight" && !omp.core.setting_text("hindsight.apiUrl", "http://localhost:8888").is_empty() }
+
+priv fn hindsight_or_fail(ctx: omp.core.ToolContext) -> Server needs { omp.core.Settings, std.sys.Fs } fails { Trouble } {
+    server_of(ctx.cwd) ?? fail trouble("Hindsight backend is not initialised for this session.")
+}
+
+/// Keeps the conversation on disk for the server once it has `least` new prompts. In `full-session` mode all of it replaces what
+/// the server has of this session; in `last-turn` mode only `window` turns go, as a document of their own.
+priv fn queue_talk(ctx: omp.core.ToolContext, least: u64, after: u64, window: u64, suffix: str) needs { omp.core.Settings, omp.core.Session, Desk, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    let .Some(s) = server_of(ctx.cwd) else { return }
+    let branch = omp.core.Session.branch()
+    let talk = said_in(branch)
+    let turns = user_turns(talk)
+    if turns < after + least { return }
+    let whole = omp.core.setting_text("hindsight.retainMode", "full-session") == "full-session"
+    let content = transcript_of(if whole { talk.clone() } else { since(talk, if turns > window { turns - window } else { 0 }) }, true)
+    if !content.is_empty() {
+        let tags = s.tags.clone()
+        if omp.core.Settings.value("hindsight.conversationTags") is .Some(.List { items }) {
+            for i in 0..items.len() { if items[i] is .Str(t) { if !t.trim().is_empty() { push_new(mut tags, t.trim().clone()) } } }
+        }
+        queue_transcript(s, ctx.session_id, if whole { ctx.session_id.clone() } else { "${ctx.session_id}-$suffix" }, content, tags, if branch.is_empty() { "" } else { branch[0].time.clone() })?
+    }
+    change({ mut h => h.turns = turns })
+}
+
+/// After a turn, every `hindsight.retainEveryNTurns` prompts.
+priv fn queue_turn(ctx: omp.core.ToolContext) needs { omp.core.Settings, omp.core.Session, Desk, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    if !omp.core.setting_flag("hindsight.autoRetain", true) { return }
+    let every = omp.core.setting_uint("hindsight.retainEveryNTurns", 3)
+    queue_talk(ctx, if every == 0 { 1 } else { every }, Desk.held().turns, every + omp.core.setting_uint("hindsight.retainOverlapTurns", 2), "${std.sys.Clock.wall().ns / 1000000}")?
+}
+
+/// At the end of a session, every prompt this process added since.
+priv fn queue_rest(ctx: omp.core.ToolContext) needs { omp.core.Settings, omp.core.Session, Desk, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    if !omp.core.setting_flag("hindsight.autoRetain", true) { return }
+    let held = Desk.held()
+    let kept = if held.turns > held.found { held.turns } else { held.found }
+    let turns = user_turns(said_in(omp.core.Session.branch()))
+    if turns <= kept { return }
+    queue_talk(ctx, 1, kept, turns - kept + omp.core.setting_uint("hindsight.retainOverlapTurns", 2), "${kept + 1}-$turns")?
+}
+
+/// Sends what waits and asks what became of what was sent. Answers warnings.
+priv fn deliver_now(ctx: omp.core.ToolContext) -> Vec<str> needs { omp.core.Settings, Desk, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(s) = server_of(ctx.cwd) else { return [] }
+    let out: Vec<str> = []
+    match (try deliver(s)) {
+        .Err(e) => out.push("Hindsight outbox unavailable: ${in_notice("$e")}. Undelivered memories stay on disk."),
+        .Ok(d) => {
+            if d.quarantined > 0 { out.push("${d.quarantined} Hindsight ${omp.util.pluralize("memory", d.quarantined)} moved to ${short_path(std.path.join(outbox_root(), "quarantine"))} (refused by the server, malformed, or undelivered for 7 days); review within 30 days.") }
+            // Once for every time the server goes away.
+            let gone = !d.problem.is_empty()
+            if gone && !Desk.held().outage { out.push("Memory retention failed; ${d.kept} ${omp.util.pluralize("memory", d.kept)} kept in the Hindsight outbox for retry: ${in_notice(d.problem)}") }
+            change({ mut h => h.outage = gone })
+        },
+    }
+    let failures = check_operations(s)
+    if !failures.is_empty() { out.push(failures) }
+    if ctx.depth == 0 && !Desk.held().seeded && omp.core.setting_flag("hindsight.mentalModelsEnabled", true) && omp.core.setting_flag("hindsight.mentalModelAutoSeed", true) {
+        ensure_bank(s)
+        // Their text takes the server a while, so this session does not get it any more.
+        if (try seed_models(s)) is .Ok(_) { change({ mut h => h.seeded = true }) }
+    }
+    out
+}
+
+/// The start of a session: remembers how long the conversation already is and reads the mental models for its prompt.
+priv fn hindsight_start(ctx: omp.core.ToolContext) -> Vec<str> needs { omp.core.Settings, omp.core.Session, Desk, http.Client, std.sys.Fs } {
+    let turns = user_turns(said_in(omp.core.Session.branch()))
+    change({ mut h => h.found = turns })
+    if !omp.core.setting_flag("hindsight.mentalModelsEnabled", true) { return [] }
+    let warning = (try load_models(ctx.cwd, MODELS_MS)).ok() ?? ""
+    if warning.is_empty() { [] } else { [warning] }
+}
+
+priv fn hindsight_instructions() -> str needs { omp.core.Settings, Desk } {
+    if !hindsight_ready() { return "" }
+    let models = Desk.held().models
+    let text = omp.prompt.asset("system/hindsight-instructions.md").trim().clone()
+    if models.is_empty() { text } else { "$text\n\n$models" }
+}
