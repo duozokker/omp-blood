@@ -289,7 +289,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-194 (P1) The exit chord also bound to delete-forward deletes forward while the draft has text. packages/coding-agent/src/ui/composer/composer.tsx:2851
 - [x] TUI-195 (P1) While dictating, submit is swallowed. packages/coding-agent/src/ui/composer/composer.tsx:2613
 - [x] TUI-196 (P2) Tab with no list accepts a predicted prompt, else lists predictions, else completes the ghost word with a space, else forces completion; Right accepts without the space. packages/coding-agent/src/ui/composer/composer.tsx:2812
-- [ ] TUI-197 (P2) With an `@` mention open and nothing picked, Tab/Shift+Tab cycle its scopes; on a model row Shift+Left/Right changes the thinking effort. packages/coding-agent/src/ui/composer/composer.tsx:2760
+- [x] TUI-197 (P2) With an `@` mention open and nothing picked, Tab/Shift+Tab cycle its scopes; on a model row Shift+Left/Right changes the thinking effort. packages/coding-agent/src/ui/composer/composer.tsx:2760
 - [ ] TUI-198 (P2) Undo and redo step through draft snapshots including chips and attachments. packages/coding-agent/src/ui/composer/composer.tsx:763
 - [x] TUI-199 (P2) ctrl+] / ctrl+alt+] jump to the next or previous occurrence of the next typed character; a control key cancels. packages/coding-agent/src/ui/composer/composer.tsx:2572
 - [ ] TUI-200 (P2) Backspace or backward kill at offset 0 cancels a pending compaction marker. packages/coding-agent/src/ui/composer/composer.tsx:2835
@@ -341,8 +341,8 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-234 (P1) Loading spinner is `⣾⣽⣻⢿⡿⣟⣯⣷` (ascii `[|] [/] [-] [\]`, nerd circle frames) at about 80 ms; activity spinner `⠙⠸⢰⣠⣄⡆⠇⠋` at about 33 ms. packages/tui/src/theme/data/symbols.json:1
 - [x] TUI-235 (P1) Box chrome uses rounded corners `╭╮╰╯` with sharp tees/cross; markdown tables use sharp corners; overrides of `boxRound.*` restyle borders. packages/tui/src/theme/symbols.ts:70
 - [x] TUI-236 (P1) Key labels: modifiers in order ctrl, alt, shift, super, using preset glyphs (mac variants on darwin) joined with `+` after letter labels; named keys (esc, enter, space, tab, arrows…) use glyphs, Home/End/PgUp/PgDn/Ins words; bare single letters stay as written, else uppercased; several keys join with `/`. packages/tui/src/theme/keys.ts:95
-- [ ] TUI-237 (P2) Emoji-like glyphs get text presentation: fallback glyph when the terminal draws bare forms wrong, VS16 for wide icon groups; `status.done` equals `status.success` unless overridden. packages/tui/src/theme/symbols.ts:40
-- [ ] TUI-238 (P2) A double-press hint repeats the label (`label label`, or joined by the key joiner for glyphs). packages/tui/src/theme/keys.ts:152
+- [x] TUI-237 (P2) Emoji-like glyphs get text presentation: fallback glyph when the terminal draws bare forms wrong, VS16 for wide icon groups; `status.done` equals `status.success` unless overridden. packages/tui/src/theme/symbols.ts:40
+- [x] TUI-238 (P2) A double-press hint repeats the label (`label label`, or joined by the key joiner for glyphs). packages/tui/src/theme/keys.ts:152
 - [ ] TUI-239 (P2) Shimmer setting `display.shimmer` `classic` (band moving 20 cells/s) | `kitt` (bouncing) | `disabled`, per grapheme in three brightness tiers. packages/tui/src/text/shimmer.ts:53
 - [ ] TUI-240 (P3) A successful Glyph Protocol handshake upgrades a default (not explicitly set) unicode preset to nerd glyphs without saving it. packages/coding-agent/src/ui/theme/service.ts:218
 
