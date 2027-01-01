@@ -1,0 +1,125 @@
+/// What omp remembers about servers between sessions: which revision each one speaks. The file is upstream's, so both programs
+/// profit from each other. Keys are hashes: no configuration, header or environment value is written down.
+namespace omp.mcp
+
+/// A server of the handshake era is asked again after this long, since it may have been updated.
+priv const RECHECK_MS: i64 = 7 * 24 * 60 * 60 * 1_000
+priv const VERSION: i64 = 2
+priv const TABLES: str = "CREATE TABLE IF NOT EXISTS eras (
+			key TEXT PRIMARY KEY,
+			era TEXT NOT NULL,
+			probed_at INTEGER NOT NULL
+		);
+CREATE TABLE IF NOT EXISTS results (
+			key TEXT NOT NULL,
+			method TEXT NOT NULL,
+			params TEXT NOT NULL,
+			result TEXT NOT NULL,
+			received_at INTEGER NOT NULL,
+			ttl_ms INTEGER NOT NULL,
+			used_at INTEGER NOT NULL,
+			PRIMARY KEY (key, method, params)
+		);"
+
+/// Inherited variables that choose an account or carry a secret: with another value it is another server.
+priv const SECRETS: [str; 15] = [
+    "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "APIKEY", "API_KEY", "ACCESSKEY", "ACCESS_KEY", "PRIVATEKEY", "PRIVATE_KEY", "PROFILE", "ACCOUNT", "TENANT", "CONFIG"
+]
+
+/// The file all sessions of the user share.
+pub fn store_file() -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var("OMP_DAEMON_DIR") ?? ""
+    std.path.join(if given.is_empty() { std.path.join(omp.core.base_root(), "run/daemon") } else { given }, "modules/mcp/cache.db")
+}
+
+priv fn hashed(parts: Vec<std.json.Value>) -> str {
+    "sha256:${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(omp.util.stable_json(omp.core.list(parts.clone())))))}"
+}
+
+/// The key of a server with resolved values. A remote one is its address alone, a local one everything it is started with.
+pub fn era_key(s: Server, around: Around) -> str {
+    if s.is_remote() { return hashed([.Str(s.transport.clone()), .Str(s.url.clone())]) }
+    let inherited: Vec<(str, str)> = []
+    for (name, value) in child_env(around, s.env) {
+        let upper = std.text.upper(name)
+        let is_secret = upper.contains("CCNAME") || upper.contains("AUTH") || SECRETS.any({ w => upper.contains(w) })
+        if is_secret && !s.env.any({ e => e.0 == name }) { inherited.push((name.clone(), value.clone())) }
+    }
+    hashed([
+        .Str("stdio".clone()), .Str(s.command.clone()), omp.core.list(omp.core.texts(s.args)), .Str(folder_of(s, around)), object_of(s.env), object_of(inherited)
+        .Str(if s.text_ids { "string".clone() } else { "".clone() })
+    ])
+}
+
+/// Runs `job` on the file. Whoever calls it goes on without a file that cannot be read or written: then nothing is remembered.
+priv fn on_store<T>(path: str, job: |mut bsqlite.Database| -> T from { job } fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    let folder = std.path.parent(path) ?? "."
+    if (try std.sys.Fs.make_dir_all(std.path.parent(folder) ?? ".")) is .Err(_) { fail bsqlite.Error.Io }
+    let _ = try std.sys.Fs.create_dir_mode(folder, 0o700)
+    clear_rubbish(path)
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(2))
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    if version_of(mut db)? < VERSION {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        defer { if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") } }
+        // Another program may have done it while this one waited.
+        let now = version_of(mut db)?
+        if now < VERSION {
+            let _ = db.exec(TABLES)?
+            if now == 1 { let _ = db.exec("DELETE FROM eras")? }
+            let _ = db.exec("PRAGMA user_version = $VERSION")?
+        }
+        let _ = db.exec("COMMIT")?
+    }
+    job(mut db)?
+}
+
+/// A file that is no database at all makes room for one. Anything else stays: another program may have it open.
+priv fn clear_rubbish(path: str) needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return }
+    if bytes.is_empty() || std.text.from_utf8_lossy(bytes.view_of()).starts_with("SQLite format 3") { return }
+    for end in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.remove("$path$end") }
+}
+
+priv fn version_of(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA user_version")?.rows
+    if rows.is_empty() { 0 } else { rows[0].vals[0].as_i64() ?? 0 }
+}
+
+/// Whether the server speaks the stateless revision, as far as somebody found out and the answer is not too old.
+pub fn known_era(path: str, key: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+    // Looking does not create the file.
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let now = wall_ms()
+    on_store(path, { mut db =>
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+        let rows = db.query_params("SELECT era, probed_at FROM eras WHERE key = ?", args.view_of())?.rows
+        if rows.is_empty() { return Option<bool>.None }
+        let era = match rows[0].vals[0] { .Text(b) => std.text.from_utf8_lossy(b.view_of()), _ => "" }
+        match era {
+            "modern" => Option<bool>.Some(true),
+            "legacy" if now - (rows[0].vals[1].as_i64() ?? 0) < RECHECK_MS => Option<bool>.Some(false),
+            _ => Option<bool>.None,
+        }
+    }) ?? .None
+}
+
+pub fn remember_era(path: str, key: str, is_modern: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let now = wall_ms()
+    if path.is_empty() { return }
+    let _ = try on_store(path, { mut db =>
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(if is_modern { "modern" } else { "legacy" }), .Int(now)]
+        let _ = db.exec_params("INSERT OR REPLACE INTO eras (key, era, probed_at) VALUES (?, ?, ?)", args.view_of())?
+    })
+}
+
+/// The server no longer speaks the stateless revision.
+pub fn forget_modern(path: str, key: str) needs { std.sys.Fs, std.sys.Clock } {
+    if path.is_empty() { return }
+    let _ = try on_store(path, { mut db =>
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+        let _ = db.exec_params("DELETE FROM eras WHERE key = ? AND era = 'modern'", args.view_of())?
+    })
+}
