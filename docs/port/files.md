@@ -289,7 +289,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-125 (P2) The archive format can be found from the content alone (magic bytes, and a ZIP end record behind a self-extracting stub). packages/utils/src/ar/registry.ts:205, packages/utils/src/ar/registry.ts:241
 - [x] FILE-126 (P2) Members that are PDF, office documents, images or JSON are handled like the same file on disk; JSON queries on a folder fail with `JSON selectors require a text archive member, not a directory.` packages/coding-agent/src/tools/read-archive.ts:130, packages/coding-agent/src/tools/read-archive.ts:208
 - [ ] FILE-127 (P2) Archive limits: 1,000,000 entries, 256 MiB in memory, 4 GiB unpacked stream, 64 MiB index, 64 MiB per member, 4096 bytes per path, 40 link steps; each has its own error text, e.g. `Archive is too large to read in memory (<a> > <b> limit)`. packages/utils/src/ar/limits.ts:28, packages/utils/src/ar/limits.ts:44
-- [ ] FILE-128 (P2) Links inside archives are followed; `..` in a path fails with `Archive path cannot contain '..'`, and a link that leaves the archive with `Archive symlink '<m>' cannot be materialized from target '<t>'`. packages/utils/src/ar/reader.ts:14, packages/utils/src/ar/reader.ts:76
+- [x] FILE-128 (P2) Links inside archives are followed; `..` in a path fails with `Archive path cannot contain '..'`, and a link that leaves the archive with `Archive symlink '<m>' cannot be materialized from target '<t>'`. packages/utils/src/ar/reader.ts:14, packages/utils/src/ar/reader.ts:76
 - [ ] FILE-129 (P2) Encrypted and multi-volume archives fail by name, e.g. `Encrypted ZIP member '<m>' is not supported`, `Multi-volume ZIP archives are not supported`, `Encrypted RAR5 headers are not supported`; damaged members fail on CRC or SHA256. packages/utils/src/ar/zip.ts:142, packages/utils/src/ar/zip.ts:399, packages/utils/src/ar/rar.ts:339, packages/utils/src/ar/asar.ts:94
 - [ ] FILE-130 (P3) Unsupported variants keep their texts: unknown ZIP method, LZH `-lh1-`, UDF-only ISO, High Sierra, RPM payload compressor or format, 7z property ids, GNU multi-volume tar. packages/utils/src/ar/zip.ts:361, packages/utils/src/ar/lzh.ts:420, packages/utils/src/ar/iso.ts:300, packages/utils/src/ar/rpm.ts:241, packages/utils/src/ar/tar.ts:673
 - [x] FILE-131 (P3) ASAR archives with unpacked files read them from the `.unpacked` folder next to the archive and check their size and hash. packages/utils/src/ar/asar.ts:150, packages/utils/src/ar/asar.ts:154
@@ -767,7 +767,7 @@ Copy verbatim. Sizes in bytes.
 - [ ] FILE-483 (P2) Where an address is loaded as one text, a binary or non-UTF-8 file gives "[Cannot read binary local:// file '<url>' (<size>): <reason>. …]" and a text over 1 MiB "[Cannot materialize local:// file '<url>' as an internal text resource (<size> exceeds …)…". packages/coding-agent/src/internal-urls/local-protocol.ts:66, packages/coding-agent/src/internal-urls/local-protocol.ts:124
 - [ ] FILE-484 (P2) Without a session the answer is "No session - local:// unavailable". packages/coding-agent/src/internal-urls/local-protocol.ts:508
 - [x] FILE-485 (P2) A bad percent escape is reported as invalid URL encoding. packages/coding-agent/src/internal-urls/local-protocol.ts:216
-- [ ] FILE-486 (P2) Forking or resuming into another session copies the artifacts along. packages/coding-agent/src/internal-urls/local-protocol.ts:271
+- [x] FILE-486 (P2) Forking or resuming into another session copies the artifacts along. packages/coding-agent/src/internal-urls/local-protocol.ts:271
 
 ### agent:// messages and outputs
 
