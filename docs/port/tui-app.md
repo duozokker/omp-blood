@@ -182,7 +182,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 - [x] APP-117 (P1) The command name ends at the first whitespace or `:`, so `/foo bar` and `/foo:bar` both give name `foo`, arguments `bar`. packages/coding-agent/src/slash-commands/helpers/parse.ts:23
 - [x] APP-118 (P1) After a command only the text of that submission is cleared; text typed meanwhile stays, and a returned draft is put in front of newer text with a blank line, its images numbered after the newer ones. packages/coding-agent/src/slash-commands/helpers/draft.ts:8, packages/coding-agent/src/slash-commands/helpers/draft.ts:17
-- [ ] APP-119 (P1) Text-only commands refuse a draft with images: `/<name> takes text only; remove the images to run it`. packages/coding-agent/src/slash-commands/helpers/draft.ts:34
+- [x] APP-119 (P1) Text-only commands refuse a draft with images: `/<name> takes text only; remove the images to run it`. packages/coding-agent/src/slash-commands/helpers/draft.ts:34
 - [x] APP-120 (P1) `/effort` errors: `Unknown thinking level: <x>. Available: <list>` and `<provider>/<model> has no adjustable thinking level.` packages/coding-agent/src/slash-commands/helpers/effort.ts:18, packages/coding-agent/src/slash-commands/helpers/effort.ts:8
 - [x] APP-121 (P2) `/goal` texts: `Goal mode is already active. Use /goal to manage it, or /goal drop to start over.`, `Resume the current goal first, or drop it before setting a new objective.`, `Goal budget must be a positive integer or \`off\`.` (`12k` and `1e6` are refused). packages/coding-agent/src/slash-commands/helpers/goal.ts:11, packages/coding-agent/src/slash-commands/helpers/goal.ts:39
 - [x] APP-122 (P2) `/goal show` prints Objective, Status (with `(paused)`), Tokens (`<used> / <budget> (<n> left)` or `(no budget)`) and Time spent. packages/coding-agent/src/slash-commands/helpers/goal.ts:54
@@ -342,7 +342,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Notifications, title, program status
 
 - [x] APP-254 (P1) When a turn ends a desktop notification says `Complete`, or `Stopped with error`, titled with the session name or `omp`; an interrupted turn, a pending retry and the setting `off` send none. packages/coding-agent/src/modes/controllers/event-controller.ts:3945, packages/coding-agent/src/modes/controllers/event-controller.ts:3983
-- [ ] APP-255 (P1) The program status follows the main run: working, done, error or idle, also while a subagent is viewed; a restarted run never reports the older end. packages/coding-agent/src/modes/controllers/event-controller.ts:1309, packages/coding-agent/src/modes/controllers/event-controller.ts:3511
+- [x] APP-255 (P1) The program status follows the main run: working, done, error or idle, also while a subagent is viewed; a restarted run never reports the older end. packages/coding-agent/src/modes/controllers/event-controller.ts:1309, packages/coding-agent/src/modes/controllers/event-controller.ts:3511
 - [x] APP-256 (P2) Terminal progress (OSC 9;4) is on while a run or automatic compaction works; the Tern terminal gets it regardless of the setting. packages/coding-agent/src/modes/controllers/event-controller.ts:1586, packages/coding-agent/src/modes/controllers/event-controller.ts:1895
 - [ ] APP-257 (P2) In Warp with its own structured messages the ordinary notification is left out. packages/coding-agent/src/modes/controllers/event-controller.ts:3958
 
