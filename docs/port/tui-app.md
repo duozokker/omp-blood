@@ -252,10 +252,10 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [x] APP-177 (P1) In a session without messages the bare words `exit`, `quit` and `q` quit (`input.bareExitOnEmptySession`, default on). packages/coding-agent/src/modes/controllers/input-controller.ts:135, packages/coding-agent/src/modes/controllers/input-controller.ts:2190
 - [x] APP-178 (P1) Messages typed while the context is being compacted are queued and delivered afterwards, commands included. packages/coding-agent/src/modes/controllers/input-controller.ts:2062, packages/coding-agent/src/modes/controllers/input-controller.ts:3100
 - [x] APP-179 (P1) Up recalls earlier prompts; `/login`, `/join` and `/secrets` with arguments and `/mcp add … --token` are never saved in history. packages/coding-agent/src/modes/controllers/input-controller.ts:149, packages/coding-agent/src/modes/controllers/input-controller.ts:160
-- [ ] APP-180 (P2) `? <question>` is a shortcut for `/btw <question>`; `??` is not. packages/coding-agent/src/modes/controllers/input-controller.ts:267, packages/coding-agent/src/modes/controllers/input-controller.ts:1744
+- [x] APP-180 (P2) `? <question>` is a shortcut for `/btw <question>`; `??` is not. packages/coding-agent/src/modes/controllers/input-controller.ts:267, packages/coding-agent/src/modes/controllers/input-controller.ts:1744
 - [ ] APP-181 (P2) Continue shortcuts (`.`, `c`) resume the agent without a visible user message. packages/coding-agent/src/modes/controllers/input-controller.ts:1842
 - [x] APP-182 (P2) With `input.bareSlashCommands` a bare command name runs without `/`; once the session has messages the first Enter only shows `Press Enter again to run /<x>; add a leading space to send "<x>" as a message`. packages/coding-agent/src/modes/controllers/input-controller.ts:1918, packages/coding-agent/src/modes/controllers/input-controller.ts:2201
-- [ ] APP-183 (P2) With `steeringTarget: aside` a plain message during a turn goes to a side answer after 400 ms; a second Enter within that time steers the agent instead. packages/coding-agent/src/modes/controllers/input-controller.ts:338, packages/coding-agent/src/modes/controllers/input-controller.ts:2095
+- [x] APP-183 (P2) With `steeringTarget: aside` a plain message during a turn goes to a side answer after 400 ms; a second Enter within that time steers the agent instead. packages/coding-agent/src/modes/controllers/input-controller.ts:338, packages/coding-agent/src/modes/controllers/input-controller.ts:2095
 - [x] APP-184 (P2) `/queue` texts: `Usage: /queue <message> (or start a prompt with -> / =>)`, `Queued message for when the agent yields`, `Sent first message; queued <n> for later yields`, `Queued message for after compaction`. packages/coding-agent/src/modes/controllers/input-controller.ts:2862, packages/coding-agent/src/modes/controllers/input-controller.ts:3012
 - [x] APP-185 (P2) A draft starting with `->` or `=>` queues its items as follow-ups; a queued message brought back returns in that form. packages/coding-agent/src/modes/controllers/input-controller.ts:2924, packages/coding-agent/src/modes/controllers/input-controller.ts:2724
 - [ ] APP-186 (P2) A file command marked `side: true` answers as a side question, also during a turn; builtins, extension, custom and skill commands of the same name win. packages/coding-agent/src/modes/controllers/input-controller.ts:1981, packages/coding-agent/src/modes/controllers/input-controller.ts:2252
@@ -611,7 +611,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 - [ ] APP-468 (P1) A tool call that needs approval shows the tool, the full command or details (8 rows, scrollable, expandable) and why; choices are Approve, session and remembered scopes, and Deny. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:2, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:147, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:186
 - [ ] APP-469 (P1) The parts of a compound command are marked allowed `✓` or needing approval `?`. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:110, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:140
-- [ ] APP-470 (P1) Typing starts a message: Enter then denies and sends it to the agent; arrow keys first lift that so Enter picks the highlighted choice. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:171, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:485
+- [x] APP-470 (P1) Typing starts a message: Enter then denies and sends it to the agent; arrow keys first lift that so Enter picks the highlighted choice. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:171, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:485
 - [ ] APP-471 (P2) With `tools.approvalKeys: strict` Enter does nothing; only the approve key, click and cancel answer. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:78, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:328
 - [ ] APP-472 (P2) A timeout denies after its time without input; every key restarts it. packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:83, packages/coding-agent/src/ui/overlays/panels/approval-dialog.tsx:253
 
@@ -624,9 +624,9 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Side questions
 
-- [ ] APP-477 (P2) `/btw` answers above the editor without touching the conversation; when done `c` copies, `b` branches it into the chat, a key sends the drafted steering text, Esc closes or cancels. packages/coding-agent/src/ui/overlays/panels/btw-panel.tsx:2, packages/coding-agent/src/ui/overlays/panels/btw-panel.tsx:95
-- [ ] APP-478 (P2) The history sheet lists all side questions with their follow-ups, newest first; a follow-up draft survives a refused start. packages/coding-agent/src/ui/overlays/panels/btw-history-panel-model.ts:1, packages/coding-agent/src/ui/overlays/panels/btw-history-panel-model.ts:497
-- [ ] APP-479 (P2) Status words are Running, Complete, Cancelled, Error, Interrupted; empty: `No side questions yet`. packages/coding-agent/src/ui/overlays/panels/btw-history-panel-model.ts:104, packages/coding-agent/src/ui/overlays/panels/btw-history-panel.tsx:352
+- [x] APP-477 (P2) `/btw` answers above the editor without touching the conversation; when done `c` copies, `b` branches it into the chat, a key sends the drafted steering text, Esc closes or cancels. packages/coding-agent/src/ui/overlays/panels/btw-panel.tsx:2, packages/coding-agent/src/ui/overlays/panels/btw-panel.tsx:95
+- [x] APP-478 (P2) The history sheet lists all side questions with their follow-ups, newest first; a follow-up draft survives a refused start. packages/coding-agent/src/ui/overlays/panels/btw-history-panel-model.ts:1, packages/coding-agent/src/ui/overlays/panels/btw-history-panel-model.ts:497
+- [x] APP-479 (P2) Status words are Running, Complete, Cancelled, Error, Interrupted; empty: `No side questions yet`. packages/coding-agent/src/ui/overlays/panels/btw-history-panel-model.ts:104, packages/coding-agent/src/ui/overlays/panels/btw-history-panel.tsx:352
 
 ### Plan review and code annotations
 
@@ -738,7 +738,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Status bar data
 
-- [ ] APP-564 (P1) Git facts are read again after runs and commands, at most every 5 s; a skipped read is made up later. packages/coding-agent/src/modes/interactive/status-line.ts:52, packages/coding-agent/src/modes/interactive/status-line.ts:880
+- [x] APP-564 (P1) Git facts are read again after runs and commands, at most every 5 s; a skipped read is made up later. packages/coding-agent/src/modes/interactive/status-line.ts:52, packages/coding-agent/src/modes/interactive/status-line.ts:880
 - [ ] APP-565 (P1) While a reply streams, tokens and speed refresh at most every 100 ms. packages/coding-agent/src/modes/interactive/status-line.ts:59
 - [ ] APP-566 (P1) Active time counts only time a run worked, per viewed session. packages/coding-agent/src/modes/interactive/status-line.ts:94, packages/coding-agent/src/modes/interactive/status-line.ts:156
 - [ ] APP-567 (P2) A branch's pull request is looked up at most once a minute and never for the default branch. packages/coding-agent/src/modes/interactive/status-line.ts:61, packages/coding-agent/src/modes/interactive/status-line.ts:927
@@ -822,8 +822,8 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Side answers while the agent works
 
-- [ ] APP-624 (P2) With `steeringTarget: aside` (default `steer`) a message sent during a run is answered at once in its own card; a second Enter within 400 ms sends it to the agent instead. packages/coding-agent/src/modes/settings.ts:1280, packages/coding-agent/src/modes/controllers/btw-controller.ts:783
-- [ ] APP-625 (P2) If the side answer finds the message matters for the work, it steers the agent with it; if the run ends first, the agent gets the message as the user's own. packages/coding-agent/src/modes/controllers/btw-controller.ts:854, packages/coding-agent/src/modes/controllers/btw-controller.ts:1390
+- [x] APP-624 (P2) With `steeringTarget: aside` (default `steer`) a message sent during a run is answered at once in its own card; a second Enter within 400 ms sends it to the agent instead. packages/coding-agent/src/modes/settings.ts:1280, packages/coding-agent/src/modes/controllers/btw-controller.ts:783
+- [x] APP-625 (P2) If the side answer finds the message matters for the work, it steers the agent with it; if the run ends first, the agent gets the message as the user's own. packages/coding-agent/src/modes/controllers/btw-controller.ts:854, packages/coding-agent/src/modes/controllers/btw-controller.ts:1390
 - [ ] APP-626 (P2) Aside cards fold when the final reply arrives or a question opens, and in long runs after 4 more turns and 2 minutes; one the user opened stays open. packages/coding-agent/src/modes/controllers/btw-controller.ts:116, packages/coding-agent/src/modes/controllers/btw-controller.ts:873, packages/coding-agent/src/modes/controllers/btw-controller.ts:880
 - [ ] APP-627 (P2) `/btw` may offer a drafted message for the main session (`btw.inject`, default on); it is sent once per answer, and a failed send stays ready for another try. packages/coding-agent/src/modes/controllers/btw-controller.ts:584, packages/coding-agent/src/modes/controllers/btw-controller.ts:1376
 - [ ] APP-628 (P2) Branching a side answer into the chat is refused with the reason, for example `a turn is still running` or `only main-session answers can be branched`. packages/coding-agent/src/modes/controllers/btw-controller.ts:460
@@ -833,7 +833,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Dialogs of extensions and questions
 
 - [ ] APP-631 (P1) One dialog at a time takes the composer's place; the next waits, and an aborted one never appears. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:213, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:2015
-- [ ] APP-632 (P1) While a question stands above the composer, sending a plain message skips it, after the notice `Sending your message skips these questions`. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:130, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:905
+- [x] APP-632 (P1) While a question stands above the composer, sending a plain message skips it, after the notice `Sending your message skips these questions`. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:130, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:905
 - [x] APP-633 (P2) A dialog is mirrored to collab guests; the first answer wins and closes the other. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:804
 - [ ] APP-634 (P2) Before a pay-per-use or reserved account is used it asks `Coding-plan reserve reached`; No keeps the current plan. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:379
 - [ ] APP-635 (P2) Extensions can set widgets above or below the composer, status texts, titles, own views and raw key listeners; all are taken down when the session changes. packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:520, packages/coding-agent/src/modes/controllers/extension-ui-controller.ts:1846
