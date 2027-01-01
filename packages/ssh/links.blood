@@ -1,0 +1,417 @@
+/// The shared connection to each host: one master process of `ssh` that later calls go through, and what the host can do.
+namespace omp.ssh
+
+/// How long a connection is taken for granted once it was checked.
+priv const TRUST_MS: i64 = 30_000
+/// What one `ssh` may take.
+priv const STEP_NS: u64 = 30_000_000_000
+priv const INFO_VERSION: u64 = 4
+
+/// What a host is, as its first connection found out.
+@derive(Eq, Show)
+pub struct HostInfo {
+    pub version: u64 = INFO_VERSION
+    pub os: str = "unknown"
+    pub shell: str = "unknown"
+    /// The shell that was seen to run POSIX commands there; empty when there is none.
+    pub transfer: str = ""
+    pub compat_shell: str = ""
+    pub compat: bool = false
+}
+
+/// Whose socket a host's connection uses.
+@derive(Copy, Eq, Show)
+pub enum Owner {
+    /// The one in omp's own folder.
+    Ours,
+    /// The one of the user's `ssh_config`, which is never stopped.
+    Configured,
+    /// None: every call connects for itself.
+    Nobody,
+}
+
+/// What a process knows about its connections.
+pub shareable service Links {
+    fn owner_of(key: str) -> Option<Owner>;
+    fn learn_owner(key: str, owner: Owner);
+    fn info_of(name: str) -> Option<HostInfo>;
+    fn learn_info(name: str, info: HostInfo);
+    fn home_of(key: str) -> Option<str>;
+    fn learn_home(key: str, home: str);
+    /// Whether the caller is the one to connect now. Everybody else waits until `settle`.
+    fn claim(name: str) -> bool;
+    fn settle(name: str);
+    /// The target a host was last connected for, and when.
+    fn verified(name: str) -> Option<(Target, i64)>;
+    fn verify(target: Target, at: i64);
+    /// All targets connected for. They are forgotten.
+    fn take_all() -> Vec<Target>;
+}
+
+priv struct Known { owners: Map<str, Owner>, infos: Map<str, HostInfo>, homes: Map<str, str>, busy: Set<str>, verified: Map<str, (Target, i64)> }
+
+pub layer Links.Live: Links {
+    let state: std.sync.Mutex<Known> = std.sync.Mutex.new(Known { owners: Map.new(), infos: Map.new(), homes: Map.new(), busy: Set.new(), verified: Map.new() })
+
+    fn owner_of(key: str) -> Option<Owner> { std.sync.Mutex.with(state) { mut s => s.owners.get_cloned(key) } }
+    fn learn_owner(key: str, owner: Owner) { std.sync.Mutex.with(state) { mut s => s.owners.insert(key.clone(), owner); () } }
+    fn info_of(name: str) -> Option<HostInfo> { std.sync.Mutex.with(state) { mut s => s.infos.get_cloned(name) } }
+    fn learn_info(name: str, info: HostInfo) { std.sync.Mutex.with(state) { mut s => s.infos.insert(name.clone(), info.clone()); () } }
+    fn home_of(key: str) -> Option<str> { std.sync.Mutex.with(state) { mut s => s.homes.get_cloned(key) } }
+    fn learn_home(key: str, home: str) { std.sync.Mutex.with(state) { mut s => s.homes.insert(key.clone(), home.clone()); () } }
+    fn claim(name: str) -> bool { std.sync.Mutex.with(state) { mut s => s.busy.insert(name.clone()) } }
+    fn settle(name: str) { std.sync.Mutex.with(state) { mut s => s.busy.remove(name); () } }
+    fn verified(name: str) -> Option<(Target, i64)> { std.sync.Mutex.with(state) { mut s => s.verified.get_cloned(name) } }
+    fn verify(target: Target, at: i64) { std.sync.Mutex.with(state) { mut s => s.verified.insert(target.name.clone(), (target.clone(), at)); () } }
+    fn take_all() -> Vec<Target> {
+        std.sync.Mutex.with(state) { mut s =>
+            let out: Vec<Target> = []
+            for (_, v) in s.verified { out.push(v.0.clone()) }
+            s.verified.clear()
+            out
+        }
+    }
+}
+
+priv fn clock_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+/// How a call of `ssh` ended.
+struct Ran { code: i64, out: Vec<u8>, err: str, late: bool, full: bool }
+
+priv fn Ran.text(r: Ran) -> str { std.text.from_utf8_lossy(r.out.view_of()).trim().clone() }
+
+/// Runs `ssh`. `input` is all it reads; output beyond `limit` bytes ends it.
+fn run_ssh(words: Vec<str>, input: Option<Vec<u8>> = .None, limit: u64 = 1_048_576) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let cmd = std.sys.command(std.sys.which("ssh", .BinaryOnly) ?? return fail fault("ssh binary not found on PATH"))
+    cmd.args = words.clone()
+    cmd.timeout_ns = STEP_NS
+    let how = std.sys.SpawnOptions { stdin: if input is .Some(_) { .Pipe } else { .Null }, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let io = match move (try std.sys.spawn_io(cmd, how)) { .Ok(x) => move x, .Err(e) => return fail fault("ssh: ${e.kind.message()}") }
+    let until = std.sys.Clock.now() + STEP_NS
+    let result = Ran { code: -1, out: [], err: "", late: false, full: false }
+    if input is .Some(bytes) {
+        // A program that ends early has said why; its exit code tells.
+        if (try io.write_all(bytes)) is .Err(e) { if e.kind is .TimedOut { result.late = true } }
+        io.close_stdin()
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    while !result.late {
+        let has_ended = match (try io.try_wait()) { .Ok(.None) => false, _ => true }
+        let is_open = match (try io.read_stdout_within(mut out, if has_ended { 0 } else { 20_000_000 })) { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut && !has_ended }
+        let more = ((try io.read_stderr_within(mut err, 0)).ok() ?? 0) > 0
+        if out.len() > limit { result.full = true; break }
+        if has_ended && !is_open && !more { break }
+        if std.tasks.scope_cancelled() || std.sys.Clock.now() >= until { result.late = true; break }
+        if !is_open && !more { let _ = try io.wait_within(20_000_000) }
+    }
+    if !result.late && !result.full { if (try io.wait_within(1_000_000_000)) is .Ok(.Some(.Code(n))) { result.code = n.to_i64() } }
+    std.sys.IoChild.abort(move io)
+    result.out = out.view().to_vec()
+    result.err = err.into_str_lossy()
+    result
+}
+
+/// Runs `ssh` and fails unless it exits with 0.
+fn run_ssh_ok(words: Vec<str>, input: Option<Vec<u8>> = .None, limit: u64 = 1_048_576) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let r = run_ssh(words, input, limit)?
+    if r.late { fail fault("Operation cancelled: Timed out after ${STEP_NS / 1_000_000_000}s") }
+    if r.full || r.code == 0 { return r }
+    fail fault("Process exited with code ${r.code}:\n${r.err}")
+}
+
+/// `user@host`. What `ssh` would take for an option is refused: it could start any program here.
+pub fn destination(t: Target) -> str fails { omp.files.ToolFault } {
+    if t.host.starts_with("-") { fail fault("Invalid SSH host \"${t.host}\": an SSH destination must not begin with \"-\" (argument-injection guard)") }
+    if t.username.starts_with("-") { fail fault("Invalid SSH username \"${t.username}\": an SSH username must not begin with \"-\" (argument-injection guard)") }
+    if t.username.is_empty() { t.host.clone() } else { "${t.username}@${t.host}" }
+}
+
+priv fn socket_home() -> str needs { std.sys.Env } { std.path.join(omp.core.config_root(), "ssh-control") }
+
+/// The folder of the sockets. A path too long for a socket (40 letters, `.sock` and what `ssh` adds while binding) moves below `/tmp`.
+priv fn socket_folder(home: str, uid: str) -> (str, bool) {
+    let most: u64 = if std.os.target() is .Macos { 104 } else { 108 }
+    if home.len() + 1 + 45 + 17 < most { return (home.clone(), false) }
+    ("/tmp/omp-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$uid\0$home")))[0..20]}", true)
+}
+
+/// Makes the folder, for its owner alone. Below `/tmp` another user may have been first: a link, and what belongs to somebody else, is refused.
+priv const PRIVATE_FOLDER: str = r#"umask 077; [ -e "$1" ] || [ -L "$1" ] || mkdir "$1" 2>/dev/null
+if [ -L "$1" ]; then echo "is a symlink"; exit 1; fi
+if [ ! -d "$1" ]; then echo "is not a directory"; exit 1; fi
+if [ ! -O "$1" ]; then echo "is owned by another user"; exit 1; fi
+chmod 700 "$1""#
+
+priv fn small_answer(words: Vec<str>) -> (str, bool) needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(words)
+    cmd.timeout_ns = STEP_NS
+    match (try std.sys.run_bytes(cmd, 4096)) {
+        .Ok(r) => (std.text.from_utf8_lossy(r.stdout.view_of()).trim().clone(), r.status == .Code { code: 0 }),
+        .Err(_) => ("", false),
+    }
+}
+
+/// Where the sockets are, made ready.
+fn ready_folder() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { omp.files.ToolFault } {
+    let home = socket_home()
+    let (_, is_long) = socket_folder(home, "")
+    if !is_long {
+        match (try std.sys.Fs.make_dir_all(home)) { .Ok(_) => {}, .Err(e) => return fail fault("SSH control directory $home: ${e.kind.message()}") }
+        let mode: u16 = match (try std.sys.Fs.stat(home)) { .Ok(s) => s.mode, .Err(_) => 0 }
+        if (mode & 0o777) != 0o700 { let _ = small_answer(["chmod", "700", home]) }
+        return home
+    }
+    let (dir, _) = socket_folder(home, small_answer(["id", "-u"]).0)
+    let (why, fine) = small_answer(["sh", "-c", PRIVATE_FOLDER, "sh", dir])
+    if !fine { fail fault("SSH control directory $dir $why") }
+    dir
+}
+
+priv fn check_key(path: str) needs { std.sys.Fs } fails { omp.files.ToolFault } {
+    if path.is_empty() { return }
+    let s = match (try omp.files.info_at(path)) { .Ok(s) => s, .Err(e) => return fail fault(if omp.files.is_missing(e) { "SSH key not found: $path" } else { "SSH key $path: ${e.kind.message()}" }) }
+    if s.kind != .File { fail fault("SSH key is not a file: $path") }
+    if (s.mode & 0o077) != 0 { fail fault("SSH key permissions must be 600 or stricter: $path") }
+}
+
+/// A `ControlPath` in the user's configuration is respected: a master that was logged in by hand then serves here too.
+fn owner_of(t: Target) -> Owner needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    if !t.shared { return .Nobody }
+    let to = destination(t)?
+    let port: Vec<str> = match t.port { .Some(n) => ["-p", "$n"], .None => [] }
+    let key = "$to:${std.text.join(port, "")}"
+    if Links.owner_of(key) is .Some(o) { return o }
+    let words: Vec<str> = ["-G"]
+    words.append_cloned(port)
+    words.push(to.clone())
+    let owner: Owner = .Ours
+    if (try run_ssh(words)) is .Ok(r) && r.code == 0 {
+        for line in r.text().split("\n") {
+            if !line.starts_with("controlpath ") { continue }
+            let value = line[12..line.len()].trim()
+            if !value.is_empty() && value != "none" { owner = .Configured }
+            break
+        }
+    }
+    Links.learn_owner(key, owner)
+    owner
+}
+
+/// The options of every call, and the destination. Without `-n` the command there reads our input.
+fn common_words(t: Target, owner: Owner, folder: str, reads: bool) -> Vec<str> fails { omp.files.ToolFault } {
+    let out: Vec<str> = []
+    if !reads { out.push("-n") }
+    let options: Vec<str> = []
+    if owner != .Nobody { options.push("ControlMaster=auto") }
+    if owner == .Ours { options.push("ControlPath=$folder/%C.sock"); options.push("ControlPersist=3600") }
+    options.push("BatchMode=yes")
+    options.push("StrictHostKeyChecking=accept-new")
+    for o in options { out.push("-o"); out.push(o.clone()) }
+    if t.port is .Some(n) && n > 0 { out.push("-p"); out.push("$n") }
+    if !t.key_path.is_empty() { out.push("-i"); out.push(t.key_path.clone()) }
+    out.push(destination(t)?)
+    out
+}
+
+/// The words that run `command` on the host.
+fn remote_words(t: Target, command: str, reads: bool = false) -> Vec<str> needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    check_key(t.key_path)?
+    let owner = owner_of(t)?
+    let out = common_words(t, owner, if owner == .Ours { ready_folder()? } else { "" }, reads)?
+    out.push(command.clone())
+    out
+}
+
+/// Makes sure that the host is connected and known, and answers what it is.
+pub fn connect(t: Target) -> HostInfo needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    while !Links.claim(t.name) {
+        if std.tasks.scope_cancelled() { fail fault("Operation cancelled: aborted") }
+        std.sys.Clock.sleep(20_000_000)
+    }
+    defer Links.settle(t.name)
+    let now = clock_ms()
+    if Links.verified(t.name) is .Some((last, at)) && last == t && now - at < TRUST_MS && now >= at && Links.info_of(t.name) is .Some(info) { return info }
+    if std.sys.which("ssh", .BinaryOnly) is .None { fail fault("ssh binary not found on PATH") }
+    check_key(t.key_path)?
+    let owner = owner_of(t)?
+    if owner == .Nobody && Links.verified(t.name) is .Some((last, _)) && last.shared { stop_master(last) }
+    if owner == .Ours {
+        let folder = ready_folder()?
+        let words = common_words(t, owner, folder, false)?
+        let check: Vec<str> = ["-O", "check"]
+        check.append_cloned(words)
+        if run_ssh(check)?.code != 0 {
+            let start: Vec<str> = ["-M", "-N", "-f"]
+            start.append_cloned(words)
+            let r = run_ssh(start)?
+            if r.code != 0 {
+                let why = r.err.trim()
+                fail fault("Failed to start SSH master for ${destination(t)?}${if why.is_empty() { "" } else { ": $why" }}")
+            }
+        }
+    }
+    Links.verify(t, clock_ms())
+    let known = Links.info_of(t.name) ?? saved_info(t.name) ?? HostInfo { version: 0 }
+    let info = with_wish(t, known)
+    if is_stale(t, info) { info = probe(t)? }
+    Links.learn_info(t.name, info)
+    info
+}
+
+/// Stops the master of a target. Calls of another omp that go through it right now are finished first.
+priv fn stop_master(t: Target) needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let done: Result<(), omp.files.ToolFault> = try {
+        if owner_of(t)? == .Ours {
+            let words: Vec<str> = ["-O", "stop"]
+            words.append_cloned(common_words(t, .Ours, ready_folder()?, false)?)
+            run_ssh(words)?
+        }
+    }
+    let _ = done
+}
+
+/// Stops every master this process used. Called once at its end.
+pub fn close_links() needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } { for t in Links.take_all() { stop_master(t) } }
+
+// What a host is
+
+priv fn info_path(name: str) -> str needs { std.sys.Env } {
+    let plain = ""
+    for c in name.chars() {
+        if std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-' { plain.push_char(c) } else if !plain.ends_with("\0") { plain.push("\0") }
+    }
+    std.path.join(omp.core.config_root(), "remote-host/${if plain.is_empty() { "remote" } else { plain.replace("\0", "_") }}.json")
+}
+
+priv fn word_at(v: std.json.Value, key: str) -> str { match omp.core.at(v, key) { .Some(.Str(s)) => s.clone(), _ => "" } }
+
+priv fn saved_info(name: str) -> Option<HostInfo> needs { std.sys.Fs, std.sys.Env } {
+    let text = (try std.sys.Fs.read_text(info_path(name))).ok()?
+    let v = std.json.Value.parse(text) ?? return .None
+    let .Object = v else { return .None }
+    let os = word_at(v, "os").trim().lower()
+    let transfer = word_at(v, "transferShell")
+    let compat = word_at(v, "compatShell")
+    .Some(HostInfo {
+        version: match omp.core.at(v, "version") { .Some(n) => n.as_u64() ?? 0, .None => 0 }
+        os: if os == "darwin" { "macos" } else if os == "windows" || os == "linux" || os == "macos" { os } else { "unknown" }
+        shell: shell_kind(word_at(v, "shell"))
+        transfer: if transfer == "sh" || transfer == "bash" || transfer == "zsh" { transfer } else { "" }
+        compat_shell: if compat == "bash" || compat == "sh" { compat } else { "" }
+        compat: omp.core.at(v, "compatEnabled") == .Some(.Bool(true))
+    })
+}
+
+/// A host whose facts cannot be kept is asked again next time.
+priv fn save_info(name: str, i: HostInfo) needs { std.sys.Fs, std.sys.Env } {
+    let o = omp.core.Obj.new()
+    o.put("version", .Int(i.version.to_i64()))
+    o.text("os", i.os)
+    o.text("shell", i.shell)
+    if !i.transfer.is_empty() { o.text("transferShell", i.transfer) }
+    if !i.compat_shell.is_empty() { o.text("compatShell", i.compat_shell) }
+    o.put("compatEnabled", .Bool(i.compat))
+    let path = info_path(name)
+    let _: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write(path, std.bytes.of_str(std.json.encode_pretty(o.done())).to_vec())?
+    }
+}
+
+/// The family of a login shell. Only real relatives of `sh` count as one: fish and csh end in the same letters.
+priv fn shell_kind(text: str) -> str {
+    let t = text.trim().lower()
+    for (part, kind) in [("bash", "bash"), ("zsh", "zsh"), ("pwsh", "powershell"), ("powershell", "powershell"), ("cmd.exe", "cmd")] { if t.contains(part) { return kind.clone() } }
+    if t == "cmd" { return "cmd" }
+    let base = std.path.file_name(t) ?? ""
+    if ["sh", "dash", "ash", "ksh", "mksh"].any({ s => s == base }) { "sh" } else { "unknown" }
+}
+
+priv fn with_wish(t: Target, i: HostInfo) -> HostInfo {
+    let compat = if !i.compat_shell.is_empty() { i.compat_shell.clone() } else if i.os == "windows" && (i.shell == "bash" || i.shell == "sh") { i.shell.clone() } else { "" }
+    HostInfo { compat: t.compat != .Some(false) && i.os == "windows" && !compat.is_empty(), compat_shell: compat, ..i }
+}
+
+priv fn is_stale(t: Target, i: HostInfo) -> bool {
+    if i.version != INFO_VERSION || i.os == "unknown" { return true }
+    if i.os != "windows" { return i.transfer.is_empty() }
+    (i.compat_shell == "bash" && i.shell == "unknown") || (t.compat == .Some(true) && i.compat_shell.is_empty())
+}
+
+priv fn os_of(uname: str) -> str {
+    let u = uname.lower()
+    for (part, os) in [("darwin", "macos"), ("linux", "linux"), ("gnu", "linux"), ("mingw", "windows"), ("msys", "windows"), ("cygwin", "windows"), ("windows", "windows")] { if u.contains(part) { return os.clone() } }
+    "unknown"
+}
+
+/// What stands behind `mark` in the output or the messages. Greetings of a login may come before it, and some logins swap the two.
+priv fn behind_mark(r: Ran, mark: str, starts_line: bool) -> Option<str> {
+    for text in [r.text(), r.err.trim().clone()] {
+        if starts_line {
+            for line in text.split("\n") { if line.trim().starts_with(mark) { return .Some(line.trim()[mark.len()..line.trim().len()].clone()) } }
+        } else if (try text.find(mark)) is .Ok(at) { return .Some(text[at + mark.len()..text.len()].clone()) }
+    }
+    .None
+}
+
+/// Asks the host what it is, and keeps the answer.
+priv fn probe(t: Target) -> HostInfo needs { Links, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { omp.files.ToolFault } {
+    let r = run_ssh(remote_words(t, "echo \"PI_HOST_PROBE=$$OSTYPE|$$SHELL|$$BASH_VERSION\" 2>/dev/null || echo \"PI_HOST_PROBE=%OS%|%COMSPEC%|\"")?)?
+    let said = behind_mark(r, "PI_HOST_PROBE=", true)
+    let info = HostInfo {}
+    let has_bash = false
+    if said is .Some(payload) {
+        let parts = payload.split("|")
+        let os = parts[0].trim().lower()
+        let shell = if parts.len() > 1 { parts[1].trim().lower() } else { "" }
+        let raw = payload.contains("$$OSTYPE") || payload.contains("$$SHELL") || payload.contains("$$BASH_VERSION")
+        let low = payload.lower()
+        let is_windows = ["windows", "msys", "cygwin", "mingw"].any({ p => os.contains(p) }) || low.contains("windows_nt") || low.contains("comspec") || shell.contains("cmd") || shell.contains("powershell") || raw || payload.contains("%OS%")
+        info.os = if is_windows { "windows" } else if os.contains("darwin") { "macos" } else if os.contains("linux") || os.contains("gnu") { "linux" } else { "unknown" }
+        info.shell = shell_kind(shell)
+        if info.shell == "unknown" && is_windows && shell.is_empty() { info.shell = "cmd" }
+        has_bash = !raw && (info.shell == "bash" || (parts.len() > 2 && !parts[2].trim().is_empty()))
+    }
+    if info.os != "windows" {
+        for shell in ["sh", "bash", "zsh"] {
+            let r = run_ssh(remote_words(t, "$shell -lc 'printf \"PI_TRANSFER_OK|\"; uname -s 2>/dev/null || true'")?)?
+            if r.code != 0 { continue }
+            if behind_mark(r, "PI_TRANSFER_OK|", false) is .Some(uname) {
+                info.transfer = shell.clone()
+                if info.os == "unknown" { info.os = os_of(uname) }
+                break
+            }
+        }
+    } else if t.compat != .Some(false) {
+        for (shell, mark) in [("bash", "PI_BASH_OK"), ("sh", "PI_SH_OK")] {
+            let r = run_ssh(remote_words(t, "$shell -lc \"echo $mark\"")?)?
+            if r.code == 0 && r.text().contains(mark) { info.compat_shell = shell.clone(); break }
+        }
+    } else if has_bash { info.compat_shell = "bash" }
+    let out = with_wish(t, info)
+    if said is .Some(_) { save_info(t.name, out) }
+    out
+}
+
+test "what a login answers tells the system and its shell" {
+    assert shell_kind("/bin/bash") == "bash" && shell_kind("/usr/bin/fish") == "unknown" && shell_kind("/bin/dash") == "sh" && shell_kind("") == "unknown"
+    assert os_of("Darwin") == "macos" && os_of("Linux") == "linux" && os_of("MINGW64_NT") == "windows" && os_of("SunOS") == "unknown"
+    let noisy = Ran { code: 0, out: std.bytes.of_str("Welcome!\n  PI_HOST_PROBE=linux-gnu|/bin/bash|5\n").to_vec(), err: "", late: false, full: false }
+    assert behind_mark(noisy, "PI_HOST_PROBE=", true) == .Some("linux-gnu|/bin/bash|5")
+    let swapped = Ran { code: 0, out: [], err: "motd PI_TRANSFER_OK|Linux", late: false, full: false }
+    assert behind_mark(swapped, "PI_TRANSFER_OK|", false) == .Some("Linux") && behind_mark(swapped, "PI_HOST_PROBE=", true) is .None
+}
+
+test "what ssh would take for an option is no destination" {
+    assert (try destination(Target { name: "x", host: "-oProxyCommand=touch x" })) is .Err(e) && e.message.contains("argument-injection guard")
+    assert (try destination(Target { name: "x", host: "h", username: "-l" })) is .Err(_)
+    assert destination(Target { name: "x", host: "h", username: "me" })? == "me@h"
+}
+
+test "a long path to the sockets moves below /tmp, apart for each user" {
+    assert socket_folder("/home/me/.omp/ssh-control", "1") == ("/home/me/.omp/ssh-control", false)
+    let long = "/home/${"x".repeat(60)}/ssh-control"
+    let (a, moved) = socket_folder(long, "1")
+    assert moved && a.len() == 29 && a.starts_with("/tmp/omp-") && a != socket_folder(long, "2").0
+}
