@@ -1,0 +1,334 @@
+/// The command: find the checkers, let agents repair what they report while they still run, and check again.
+namespace omp.extras.cleanse
+
+/// `omp cleanse [request]`.
+pub struct CleanseCall {
+    /// At most so many workers at once.
+    pub agents: i64 = 32
+    pub model: str = "@smol"
+    /// The project's test suites count as checkers.
+    pub with_tests: bool = false
+    /// Words for an agent that finds out what to run.
+    pub request: str = ""
+    /// Every checker, without asking which.
+    pub all: bool = false
+}
+
+/// What to clean.
+pub enum Choice { All, One(str), Request(str), Cancel }
+
+/// What happens, for whoever draws it.
+pub enum Notice {
+    /// A line of the result.
+    Line(str),
+    /// One that tells of a failure.
+    Trouble(str),
+    /// A line of the progress that stays.
+    Log(str),
+    /// What goes on now; empty when it is over.
+    Phase(str),
+    CheckerStarted(omp.code.cleanse.Checker),
+    /// With the milliseconds it took.
+    CheckerEnded(omp.code.cleanse.Check, u64),
+    AgentStarted(Assignment),
+    AgentEnded(Assignment, Outcome),
+    /// No agent is at work any more.
+    RepairEnded,
+}
+
+/// Who watches the run and answers its questions.
+pub service Screen {
+    fn show(n: Notice);
+    /// What to clean, of these checkers ([[omp.extras.cleanse.pick_entries]]). Asked only in an interactive run, like the next one.
+    fn pick(checkers: Vec<omp.code.cleanse.Checker>) -> Choice;
+    /// The answer to `ASK_TITLE`, nothing for "never mind".
+    fn ask() -> Option<str>;
+    /// Asked many times a second; false after SIGINT or SIGTERM.
+    fn goes_on() -> bool;
+}
+
+priv const LINES_OF_FILES: u64 = 50
+priv const TURN_MS: u64 = 20
+
+/// The questions of a terminal before anything runs: heading, and the label and explanation of each choice.
+pub const PICK_TITLE: str = "Select what to cleanse:"
+pub const ASK_TITLE: str = "Describe what to detect and fix (e.g. \"ts errors\"):"
+pub fn pick_entries(checkers: Vec<omp.code.cleanse.Checker>) -> Vec<(Choice, str, str)> {
+    let out: Vec<(Choice, str, str)> = [(.All, "Run all ${checkers.len()} discovered checker${if checkers.len() == 1 { "" } else { "s" }}", "")]
+    for c in checkers { out.push((.One(c.id.clone()), c.label.clone(), "${c.language} — ${c.command}")) }
+    out.push((.Request(""), "Describe what to fix…", "A discovery agent figures out the command to run"))
+    out
+}
+
+/// The lines of a run that nobody watches live: for stdout, and for stderr.
+pub fn plain_notice(n: Notice, color: bool) -> (str, str) {
+    match n {
+        .Line(text) | .Log(text) => ("$text\n", ""),
+        .Trouble(text) => ("", "$text\n"),
+        .Phase(text) => (if text.is_empty() { "" } else { "$text\n" }, ""),
+        .CheckerEnded(c, ms) => {
+            let found = c.problems.len()
+            let mark = if found > 0 { omp.extras.painted("●", "93", color) } else { omp.extras.painted("✓", "92", color) }
+            let verdict = if found > 0 { omp.extras.painted(counted(found, "issue"), "93", color) } else { omp.extras.painted("clean", "92", color) }
+            ("$mark ${c.checker.label} $verdict ${omp.extras.painted("· ${short_time(ms)}", "37", color)}\n", "")
+        },
+        .AgentStarted(a) => ("[start] ${a.name()}: ${std.text.join(a.files("<project>"), ", ")} (weight ${a.weight})\n", ""),
+        .AgentEnded(a, o) => {
+            if o.success { return ("[done] ${a.name()}${if o.model.is_empty() { "" } else { " (${o.model})" }}\n", "") }
+            let why = std.text.join(omp.util.sanitize_text(if o.error.is_empty() { "subagent failed" } else { o.error.clone() }).split_whitespace(), " ")
+            let short = omp.util.utf16_prefix(why, 300)
+            if short.len() < why.len() { short = "${omp.util.utf16_prefix(why, 299)}…" }
+            ("", "[fail] ${a.name()}: $short\n")
+        },
+        _ => ("", ""),
+    }
+}
+
+/// `850ms`, `1.2s`, `1m 5s`.
+priv fn short_time(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    if ms < 60_000 { let tenths = (ms + 50) / 100; return "${tenths / 10}.${tenths % 10}s" }
+    "${ms / 60_000}m ${ms % 60_000 / 1000}s"
+}
+
+priv fn note(kind: str, move o: omp.core.Obj) needs { Workers } { Workers.note(kind, omp.core.Obj.done(move o)) }
+
+priv fn open_session(c: CleanseCall) needs { Workers, Screen, std.sys.Env } fails { omp.extras.Trouble } {
+    let model = if c.model.trim().is_empty() { "@smol" } else { c.model.trim() }
+    Screen.show(.Phase("Resolving model $model..."))
+    let opened = match (try Workers.open(model)) { .Ok(o) => o.clone(), .Err(e) => { Screen.show(.Phase("")); fail e.clone() } }
+    Screen.show(.Phase(""))
+    let o = omp.core.Obj.new()
+    o.text("status", "running")
+    o.text("model", opened.model)
+    o.text("selector", model)
+    note("cleanse", move o)
+    Screen.show(.Log("Model: ${opened.model}"))
+    Screen.show(.Log("Session: ${omp.util.shorten_home(opened.session, omp.core.user_home())}"))
+}
+
+priv struct End {
+    /// `clean`, `stalled` or `cancelled`.
+    status: str
+    workers: u64
+    checks: u64 = 0
+    found: Vec<omp.code.cleanse.Problem> = []
+}
+
+/// What a task that runs the checkers and the loop that hands out work tell each other.
+priv struct Board {
+    news: Vec<omp.code.cleanse.News> = []
+    report: Option<omp.code.cleanse.Report> = .None
+    is_stopped: bool = false
+}
+
+priv fn work_checkers(suite: omp.code.cleanse.Suite, vars: Vec<(str, str)>, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, vars) ?? std.sys.EnvMap.empty()) } {
+        let report = suite.run({ => !std.sync.Shared.with_mutex(board) { mut b => b.is_stopped } }, { n => std.sync.Shared.with_mutex(board) { mut b => b.news.push(n.clone()) } })
+        std.sync.Shared.with_mutex(board) { mut b => b.report = .Some(report.clone()) }
+    }
+}
+
+/// Runs the checkers while `r` works on what they say.
+priv fn run_checkers(suite: omp.code.cleanse.Suite, mut r: Repair) -> omp.code.cleanse.Report needs { Workers, Screen, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let board = std.sync.Shared.new_mutex(Board {})
+    defer board.release_mutex()
+    let vars = std.sys.Env.vars()
+    let out = omp.code.cleanse.Report { checks: [], problems: [], skipped: [], is_cancelled: true }
+    scope {
+        let work = fork { work_checkers(suite, vars, board) }
+        out = r.follow(board) ?? out
+        work.join_ok()
+    }
+    out
+}
+
+/// The report of the checkers, or nothing when the run was called off.
+priv fn Repair.follow(mut r: Repair, board: std.sync.Shared<std.sync.Mutex<Board>>) -> Option<omp.code.cleanse.Report> needs { Workers, Screen, std.sys.Clock, std.sys.Env } {
+    loop {
+        let (news, report) = std.sync.Shared.with_mutex(board) { mut b => (std.mem.take(mut b.news), b.report.clone()) }
+        r.turn(news)
+        if !Screen.goes_on() { std.sync.Shared.with_mutex(board) { mut b => b.is_stopped = true }; return .None }
+        if report is .Some(_) { return report.clone() }
+        std.sys.Clock.sleep(std.time.millis(TURN_MS.to_i64()))
+    }
+}
+
+priv struct Repair {
+    call: CleanseCall
+    checkers: Vec<omp.code.cleanse.Checker>
+    schedule: Schedule
+    has_session: bool
+    trouble: Option<omp.extras.Trouble> = .None
+    /// Checkers that are done, and all they said.
+    ended: u64 = 0
+    found: Vec<omp.code.cleanse.Problem> = []
+    /// The second look only looks.
+    is_over: bool = false
+}
+
+priv fn Repair.is_busy(r: Repair) -> bool { if r.trouble is .Some(_) { r.schedule.is_flying() } else { !r.schedule.is_idle() } }
+
+priv fn Repair.tell_sum(r: Repair) needs { Screen } {
+    let all = omp.code.cleanse.unique(r.found)
+    let named: u64 = 0
+    for f in by_file(all) { if !f.file.is_empty() { named += 1 } }
+    if !all.is_empty() { Screen.show(.Log("Checkers done: ${counted(all.len(), "diagnostic")} across ${counted(named, "file")}.")) }
+}
+
+/// Hears the checkers, sees who is done, tells workers what turned up in their files and starts new ones.
+priv fn Repair.turn(mut r: Repair, news: Vec<omp.code.cleanse.News>) needs { Workers, Screen, std.sys.Env } {
+    for n in news { match n {
+        .Started(c) => Screen.show(.CheckerStarted(c.clone())),
+        .Ended(c, ms) => {
+            Screen.show(.CheckerEnded(c.clone(), ms))
+            r.ended += 1
+            for p in c.problems { r.found.push(p.clone()) }
+            if !r.is_over && r.ended == r.checkers.len() { r.tell_sum() }
+        },
+        .Found(_, found) => if !r.is_over { r.schedule.take(found) },
+    } }
+    if r.is_over { return }
+    for o in if r.has_session { Workers.finished() } else { [] } { if r.schedule.ended(o.worker) is .Some(a) { Screen.show(.AgentEnded(a, o.clone())) } }
+    for (worker, batch) in r.schedule.messages() {
+        if !Workers.tell(worker, follow_up_prompt(batch)) { r.schedule.undelivered(worker, batch); continue }
+        let o = omp.core.Obj.new()
+        o.uint("worker", worker)
+        o.uint("count", batch.len())
+        note("cleanse_follow_up", move o)
+        Screen.show(.Log("CleanseA$worker ← ${counted(batch.len(), "follow-up diagnostic")}"))
+    }
+    while r.trouble is .None {
+        let (a, peers) = r.schedule.next() ?? break
+        if !r.has_session {
+            match (try open_session(r.call)) { .Ok(_) => { r.has_session = true }, .Err(e) => { r.trouble = .Some(e.clone()); let _ = r.schedule.ended(a.worker); break } }
+        }
+        let o = omp.core.Obj.new()
+        o.uint("worker", a.worker)
+        o.uint("weight", a.weight)
+        o.list("files", [std.json.Value.Str(f.clone()) for f in a.files("<project>")])
+        note("cleanse_dispatch", move o)
+        Screen.show(.AgentStarted(a.clone()))
+        Workers.start(a.worker, a.name(), assignment_prompt(a, peers, r.checkers))
+    }
+}
+
+/// Checks and repairs at the same time, then checks again.
+priv fn repair(c: CleanseCall, suite: omp.code.cleanse.Suite, is_open: bool) -> End
+    needs { Workers, Screen, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { omp.extras.Trouble }
+{
+    let r = Repair { call: c.clone(), checkers: suite.checkers.clone(), schedule: Schedule.new(c.agents.to_u64()), has_session: is_open }
+    let first = run_checkers(suite, mut r)
+    let cancelled = End { status: "cancelled", workers: r.schedule.started, found: first.problems.clone() }
+    if first.is_cancelled { return cancelled }
+    while r.is_busy() {
+        if !Screen.goes_on() { return End { workers: r.schedule.started, ..cancelled } }
+        std.sys.Clock.sleep(std.time.millis(TURN_MS.to_i64()))
+        r.turn([])
+    }
+    if r.trouble is .Some(e) { fail e.clone() }
+    if r.schedule.started == 0 { return End { status: "clean", workers: 0, checks: first.checks.len() } }
+    Screen.show(.RepairEnded)
+    r.is_over = true
+    let again = run_checkers(suite, mut r)
+    if again.is_cancelled { return End { workers: r.schedule.started, ..cancelled } }
+    Screen.show(.Log("Verification: ${counted(again.problems.len(), "diagnostic")} remaining."))
+    End { status: if again.problems.is_empty() { "clean" } else { "stalled" }, workers: r.schedule.started, checks: again.checks.len(), found: again.problems.clone() }
+}
+
+priv fn show_skipped(suite: omp.code.cleanse.Suite) needs { Screen } { for k in suite.skipped { Screen.show(.Line("- ${k.label}: skipped (${k.reason})")) } }
+
+/// What to run, or the exit code when nothing will be. `is_open` tells whether the session was needed for it.
+priv fn choose(c: CleanseCall, cwd: str, interactive: bool, mut is_open: bool) -> Result<omp.code.cleanse.Suite, u8>
+    needs { Workers, Screen, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { omp.extras.Trouble }
+{
+    let request = c.request.trim()
+    let suite = omp.code.cleanse.proposed_checkers(cwd, [])
+    if request.is_empty() {
+        Screen.show(.Phase("Detecting configured project checkers..."))
+        suite = omp.code.cleanse.find_checkers(cwd, c.with_tests)
+        Screen.show(.Phase(""))
+        if interactive && !c.all {
+            if suite.checkers.is_empty() {
+                show_skipped(suite)
+                Screen.show(.Line("No supported checker with an available executable was found."))
+                request = Screen.ask() ?? return .Err(1)
+            } else {
+                match Screen.pick(suite.checkers) {
+                    .All => {},
+                    .One(id) => { suite = suite.only([id.clone()]) },
+                    .Request(words) => { request = words.clone() },
+                    .Cancel => { Screen.show(.Trouble("Cleanse cancelled.")); return .Err(130) },
+                }
+            }
+        }
+    }
+    if !request.is_empty() {
+        open_session(c)?
+        is_open = true
+        Screen.show(.Phase("Discovering checkers for \"$request\"..."))
+        let o = omp.core.Obj.new()
+        o.text("request", request)
+        note("cleanse_discovery", move o)
+        let answer = match (try Workers.discover(discovery_prompt(request))) { .Ok(v) => v.clone(), .Err(e) => { Screen.show(.Phase("")); fail omp.extras.Trouble { message: "Checker discovery failed: ${e.message}" } } }
+        suite = omp.code.cleanse.proposed_checkers(cwd, proposals(answer))
+        Screen.show(.Phase(""))
+        for k in suite.checkers { Screen.show(.Log("[checker] ${k.label}: ${k.command}")) }
+    }
+    show_skipped(suite)
+    if suite.checkers.is_empty() {
+        Screen.show(.Trouble(if request.is_empty() { "No supported checker with an available executable was found." } else { "Checker discovery produced no runnable command." }))
+        return .Err(1)
+    }
+    .Ok(suite)
+}
+
+/// Does it all and answers the exit code: 0 clean, 1 something is left or nothing could run, 130 cancelled.
+pub fn run_cleanse(c: CleanseCall, cwd: str, interactive: bool) -> u8
+    needs { Workers, Screen, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { omp.extras.Trouble }
+{
+    if c.agents <= 0 { fail omp.extras.Trouble { message: "--agents must be a positive integer" } }
+    let is_open = false
+    let chosen = try choose(c, cwd, interactive, mut is_open)
+    let suite = match chosen {
+        .Ok(.Ok(s)) => s.clone(),
+        .Ok(.Err(code)) => { finish(.None); return code },
+        .Err(e) => {
+            finish(.None)
+            if !Screen.goes_on() { Screen.show(.Trouble("Cleanse cancelled.")); return 130 }
+            fail e.clone()
+        },
+    }
+    let end = match (try repair(c, suite, is_open)) { .Ok(e) => e.clone(), .Err(e) => { finish(.None); fail e.clone() } }
+    finish(.Some(end.clone()))
+    match end.status {
+        "cancelled" => { Screen.show(.Trouble("Cleanse cancelled.")); 130 },
+        "clean" => {
+            Screen.show(.Line(if end.workers == 0 { "Clean: ${counted(end.checks, "checker")} passed." } else { "Clean: all detected diagnostics are resolved." }))
+            0
+        },
+        _ => {
+            for line in left_lines(end.found) { Screen.show(.Trouble(line.clone())) }
+            1
+        },
+    }
+}
+
+priv fn left_lines(found: Vec<omp.code.cleanse.Problem>) -> Vec<str> {
+    let out: Vec<str> = ["Unresolved: ${counted(found.len(), "diagnostic")}."]
+    let files = by_file(found)
+    for i in 0..std.num.min(files.len(), LINES_OF_FILES) { out.push("- ${if files[i].file.is_empty() { "<project>" } else { files[i].file.clone() }}: ${files[i].diagnostics.len()}") }
+    if files.len() > LINES_OF_FILES { out.push("- ... ${files.len() - LINES_OF_FILES} more files") }
+    out
+}
+
+/// The last entry of the session.
+priv fn finish(end: Option<End>) needs { Workers } {
+    let o = omp.core.Obj.new()
+    match end {
+        .Some(e) => { o.text("status", e.status); o.uint("workers", e.workers); o.uint("remaining", e.found.len()) },
+        .None => { o.text("status", "interrupted"); o.uint("workers", 0) },
+    }
+    note("cleanse", move o)
+    Workers.close()
+}
