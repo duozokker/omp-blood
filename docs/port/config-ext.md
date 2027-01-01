@@ -907,10 +907,10 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-743 (P3) `spotlight.experiment.holdout` (number; default 0.05; env PI_SPOTLIGHT_HOLDOUT (overrides all layers)): Share of would-be cuts held out at random: the model gets the unshaped (plain) result instead, and the trace records the cut it would have made, as the counterfactual for the cuts applied. packages/coding-agent/src/spotlight/settings.ts:39
 - [x] EXT-744 (P3) `spotlight.experiment.scoreFree` (number; default 0.15; env PI_SPOTLIGHT_SCORE_FREE (overrides all layers)): Share of the results not held out that are shaped without Spotlight: the no-score fallback rules decide the cut, so score-free cuts against scored ones measure what Spotlight's ranking adds. packages/coding-agent/src/spotlight/settings.ts:51
 - [x] EXT-745 (P3) `spotlight.experiment.tools` (array; default [ALL_TOOLS] as readonly string[]; env PI_SPOTLIGHT_TOOLS (overrides all layers)): The tools whose results the experiment shapes and journals, by name (`*`: every tool). A tool left out returns its plain result and is not journaled. packages/coding-agent/src/spotlight/settings.ts:63
-- [ ] EXT-746 (P3) `spotlight.url` (string; default Stencil cloud URL + /v1/spotlight; env STENCIL_SPOTLIGHT_URL_ENV (overrides all layers)): Spotlight service endpoint. packages/coding-agent/src/spotlight/settings.ts:92
-- [ ] EXT-747 (P3) `spotlight.model` (string; default "whiskers-latest"): Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model. packages/coding-agent/src/spotlight/settings.ts:100
-- [ ] EXT-748 (P3) `spotlight.thinking` (enum {"low", "med", "high", "max"}; default "med"): thinking option of Spotlight requests. packages/coding-agent/src/spotlight/settings.ts:114
-- [ ] EXT-749 (P3) `spotlight.timeoutMs` (number; default 5000): Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. packages/coding-agent/src/spotlight/settings.ts:122
+- [x] EXT-746 (P3) `spotlight.url` (string; default Stencil cloud URL + /v1/spotlight; env STENCIL_SPOTLIGHT_URL_ENV (overrides all layers)): Spotlight service endpoint. packages/coding-agent/src/spotlight/settings.ts:92
+- [x] EXT-747 (P3) `spotlight.model` (string; default "whiskers-latest"): Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model. packages/coding-agent/src/spotlight/settings.ts:100
+- [x] EXT-748 (P3) `spotlight.thinking` (enum {"low", "med", "high", "max"}; default "med"): thinking option of Spotlight requests. packages/coding-agent/src/spotlight/settings.ts:114
+- [x] EXT-749 (P3) `spotlight.timeoutMs` (number; default 5000): Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. packages/coding-agent/src/spotlight/settings.ts:122
 
 ### Settings keys: perf
 
@@ -921,7 +921,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 ### Settings keys: auxiliary models
 
 - [x] EXT-753 (P2) `models.noJudge` (boolean; default false): Restrict judge calls to the active session's provider. packages/coding-agent/src/config/auxiliary-model-policy.ts:4
-- [ ] EXT-754 (P2) `models.noSpotlight` (boolean; default false): Restrict Spotlight calls to the active session's provider. packages/coding-agent/src/config/auxiliary-model-policy.ts:7
+- [x] EXT-754 (P2) `models.noSpotlight` (boolean; default false): Restrict Spotlight calls to the active session's provider. packages/coding-agent/src/config/auxiliary-model-policy.ts:7
 - [x] EXT-755 (P2) `models.offline` (boolean; default false): Apply both auxiliary-model provider restrictions. packages/coding-agent/src/config/auxiliary-model-policy.ts:10
 
 ### Settings keys: live
