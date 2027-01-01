@@ -66,3 +66,6 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 
 - Files named `*_tests.blood` and `*_spec.blood` are left out of builds, and a `test` block in a product file must not use helpers from them (the build loads it). Product code must never carry such a name; `bl check` and `bl test` stay green and only the build fails.
 - Building the whole program (and testing `app/`) takes more than 12 GB of memory since the extensions are in. A build that ends with exit 137 and no message was stopped by a memory limit.
+- Two test files of one package must not give a layer the same name: `bl check` refuses the second one (`duplicate_definition`), also for `priv` layers.
+- A layer that provides a service and needs the same one must pass on every function it does not change. One that is left out is answered
+  by the service's own default, for everything inside, and neither `check` nor a package test says so. A function new in a service means a look at every such layer.
