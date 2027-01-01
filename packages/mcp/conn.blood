@@ -7,11 +7,16 @@ priv const REST_MAX_MS: i64 = 10
 priv const STEP_MS: u64 = 1_000
 /// How often an answer that was cut may be fetched again with `Last-Event-ID`.
 priv const RESUMES_MAX: u64 = 20
+/// How many messages are taken in one go.
+priv const TAKE_MAX: u64 = 100
+/// How often a stream that says nothing is opened again.
+priv const LISTENS_MAX: u64 = 3
 
 /// A handle; `share` gives another one to the same connection.
 pub linear struct Conn {
     priv wire: std.sync.Shared<std.sync.Mutex<Wire>>
-    /// The long stream of the older transport. Whoever waits for an answer looks at it, one at a time.
+    /// The long stream of the older transport; whoever waits for an answer looks at it, one at a time. Of a server with a
+    /// session the one on which it speaks by itself; whoever keeps the connection looks at it.
     priv events: std.sync.Shared<std.sync.Mutex<Option<Stream>>>
 }
 
@@ -79,7 +84,7 @@ pub fn Conn.close(c: Conn) needs { std.sys.Process, http.Client } {
 /// Why the connection is over, or nothing while it works. Reads what the server sent by itself meanwhile, unless it can only
 /// speak in an answer.
 pub fn Conn.ended(c: Conn) -> Option<Fault> needs { std.sys.Clock, std.sys.Process, http.Client } {
-    c.look_at_events()
+    if !c.look_at_events() { c.look_at_listener() }
     std.sync.Shared.with_mutex(c.wire) { mut w =>
         w.pump()
         w.ended.clone()
@@ -295,6 +300,79 @@ priv fn Conn.await_events(c: Conn, to: Remote, url: str, begun: Begun, mut p: Pa
 
 priv fn Conn.has_answer(c: Conn, id: str) -> bool { std.sync.Shared.with_mutex(c.wire) { mut w => w.has_answer(id) || w.ended is .Some(_) } }
 
+/// Opens the stream on which the server may speak by itself. Many have none, and that is no fault.
+pub fn Conn.listen(c: Conn, go_on: || -> bool) needs { std.sys.Clock, http.Client, std.tasks.Tasks } {
+    let remote = std.sync.Shared.with_mutex(c.wire) { mut w => if w.is_modern || !w.post_url.is_empty() { Option<Remote>.None } else { w.remote.clone() } }
+    let .Some(to) = remote else { return }
+    let _ = omp.core.beside({ => try c.open_listener(to, "") }, { => rest(0, 0, go_on) })
+}
+
+/// The stream goes where the next look finds it. Without one there is no listener any more.
+priv fn Conn.open_listener(c: Conn, to: Remote, last_id: str) needs { http.Client } fails { Fault } {
+    match move to.open_listener(last_id)? {
+        .Some(s) => {
+            std.sync.Shared.with_mutex(c.events) { mut slot => put_stream(mut slot, move s) }
+            std.sync.Shared.with_mutex(c.wire) { mut w => if w.listener is .None { w.listener = .Some(Listener {}) } }
+        },
+        .None => std.sync.Shared.with_mutex(c.wire) { mut w => w.listener = .None },
+    }
+}
+
+/// Hands out what such a server said, and opens a stream again that broke off: at most three times while nothing comes.
+priv fn Conn.look_at_listener(c: Conn) needs { std.sys.Clock, http.Client } {
+    let (mine, remote) = std.sync.Shared.with_mutex(c.wire) { mut w =>
+        let free = !w.is_read && w.ended is .None
+        let found = if free { w.listener.clone() } else { Option<Listener>.None }
+        if found is .Some(_) { w.is_read = true }
+        (found, w.remote.clone())
+    }
+    let .Some(l) = mine else { return }
+    let next = l.clone()
+    let messages: Vec<std.json.Value> = []
+    let is_open = std.sync.Shared.with_mutex(c.events) { mut slot =>
+        match move std.mem.replace<Option<Stream>>(mut slot, .None) {
+            .None => false,
+            .Some(s) => {
+                let stream = move s
+                let lost = stream.take_messages(mut messages, mut next.place, true)
+                if next.place.is_alive { next.tries = 0 }
+                next.place.is_alive = false
+                if lost is .None { put_stream(mut slot, move stream) } else {
+                    Stream.close(move stream)
+                    next.again_at = now_ms() + std.num.max(25, std.num.min(30_000, next.place.wait_ms))
+                }
+                true
+            },
+        }
+    }
+    std.sync.Shared.with_mutex(c.wire) { mut w => w.listener = .Some(next.clone()) }
+    if !is_open && next.tries >= LISTENS_MAX {
+        std.sync.Shared.with_mutex(c.wire) { mut w => w.listener = .None }
+    } else if !is_open && now_ms() >= next.again_at && remote is .Some(to) {
+        next.tries += 1
+        c.open_listener(to, next.place.last_id) ?? ()
+        next.again_at = now_ms() + std.num.max(25, std.num.min(30_000, next.place.wait_ms))
+        std.sync.Shared.with_mutex(c.wire) { mut w =>
+            // `open_listener` has taken it away when the server has no such stream any more.
+            if w.listener is .Some(_) { w.listener = .Some(next.clone()) }
+        }
+    }
+    c.hand_out(messages, remote)
+}
+
+/// Hands messages to who waits for them, lets others look again, and posts what the server wants to know.
+priv fn Conn.hand_out(c: Conn, messages: Vec<std.json.Value>, remote: Option<Remote>) needs { http.Client } {
+    let replies = std.sync.Shared.with_mutex(c.wire) { mut w =>
+        w.is_read = false
+        let out: Vec<str> = []
+        for m in messages { for f in w.receive(m, .None) { out.push(f.clone()) } }
+        out
+    }
+    let .Some(to) = remote else { return }
+    let bounds = Bounds { total_ms: to.goodbye_ms }
+    for frame in replies { if move (try to.open(.Post, c.post_address(to), to.session_headers(), .Some(frame.clone()), bounds)) is .Ok(o) { http.OpenedResponse.close_quiet(move o) } }
+}
+
 /// Hands out what has come on the long stream; waits a moment when there is nothing. False when somebody else is looking, or
 /// when there is no stream.
 priv fn Conn.look_at_events(c: Conn) -> bool needs { http.Client } {
@@ -310,38 +388,34 @@ priv fn Conn.look_at_events(c: Conn) -> bool needs { http.Client } {
             .Some(s) => {
                 let stream = move s
                 let messages: Vec<std.json.Value> = []
-                let lost = stream.take_messages(mut messages)
+                let place = Place {}
+                let lost = stream.take_messages(mut messages, mut place, false)
                 if lost is .None { put_stream(mut slot, move stream) } else { Stream.close(move stream) }
                 (messages, lost)
             },
         }
     }
-    let replies = std.sync.Shared.with_mutex(c.wire) { mut w =>
-        w.is_read = false
-        let out: Vec<str> = []
-        for m in messages { for f in w.receive(m, .None) { out.push(f.clone()) } }
-        out
-    }
-    if remote is .Some(to) {
-        let bounds = Bounds { total_ms: to.goodbye_ms }
-        for frame in replies { if move (try to.open(.Post, c.post_address(to), to.session_headers(), .Some(frame.clone()), bounds)) is .Ok(o) { http.OpenedResponse.close_quiet(move o) } }
-    }
+    c.hand_out(messages, remote)
     if lost is .Some(f) { c.lose(f) }
     true
 }
 
 priv fn stream_closed() -> Fault { Fault { transport: "http", stage: .Receive, failure: .Closed, message: "Transport closed: legacy SSE stream closed" } }
 
-/// Everything that is there already; the first look may wait a moment. Answers why the stream is over, if it is.
-priv fn Stream.take_messages(mut s: Stream, mut into: Vec<std.json.Value>) -> Option<Fault> needs { http.Client } {
+/// What is there already, `all` of it or what came in one piece; the first look may wait a moment. Answers why the stream is
+/// over, if it is.
+priv fn Stream.take_messages(mut s: Stream, mut into: Vec<std.json.Value>, mut place: Place, all: bool) -> Option<Fault> needs { http.Client } {
     loop {
         match (try s.look()) {
             .Ok(.Event(event)) => {
+                place.is_alive = true
+                if !event.id.is_empty() { place.last_id = event.id.clone() }
+                if event.retry is .Some(ms) { place.wait_ms = ms }
                 if event.data.is_empty() || event.data == "[DONE]" || event.event == "endpoint" { continue }
                 let .Ok(message) = try std.json.Value.parse(event.data) else { return .Some(malformed("http", "Legacy SSE message event contained non-JSON data: ${event.data}")) }
                 into.push(message)
                 // Who waits for it should not wait for the end of a talkative server.
-                if s.at >= s.chunk.len() { return .None }
+                if (!all && s.at >= s.chunk.len()) || into.len() >= TAKE_MAX { return .None }
             },
             .Ok(.Quiet) => return .None,
             .Ok(.Over) => return .Some(stream_closed()),
@@ -406,7 +480,7 @@ priv fn Conn.exchange(c: Conn, to: Remote, r: Request, begun: Begun) needs { htt
 }
 
 /// How far an event stream was read, and how long the server wants a reader to wait before it comes back.
-priv struct Place { last_id: str = "", wait_ms: u64 = 3_000 }
+pub struct Place { pub last_id: str = "", pub wait_ms: u64 = 3_000, pub is_alive: bool = false }
 
 priv fn Conn.read_stream(c: Conn, to: Remote, move from: Stream, id: str, trace: Option<str>, mut place: Place) -> Result<bool, Fault> needs { http.Client } {
     let stream = move from
