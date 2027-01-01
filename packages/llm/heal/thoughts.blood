@@ -1,0 +1,407 @@
+/// Takes reasoning out of visible text, in whichever spelling a model family puts it there. Tags that the text only quotes, in code
+/// or behind a backslash, stay what they are.
+namespace omp.llm.heal
+
+priv const OPENS: [str; 7] = ["<think>", "<thinking>", "<scratchpad>", "```thinking\n", "<|channel>thought\n", "<|start|>assistant<|channel|>analysis<|message|>", "<|channel|>analysis<|message|>"]
+priv const CLOSES: [str; 7] = ["</think>", "</thinking>", "</scratchpad>", "```", "<channel|>", "<|end|>", "<|end|>"]
+/// Chat templates write this opener into the prompt, so the model may send its end alone.
+priv const LONE_END: str = "</think>"
+
+priv enum Waiting { Nothing, LineEnd, Ticks }
+
+/// The next place in prose where something begins.
+priv enum Mark {
+    Close { at: u64 },
+    Open { at: u64, tag: u64 },
+    LoneEnd { at: u64 },
+    Code { at: u64, ticks: u64 },
+    Hold { at: u64 },
+    Nothing,
+}
+
+struct Thoughts {
+    priv out: Vec<Piece> = []
+    priv buffer: str = ""
+    /// What ends the reasoning at hand, empty in visible text.
+    priv close: str = ""
+    priv is_fenced: bool = false
+    priv fence: Fence = Fence {}
+    /// Backticks that opened the code at hand, 0 outside of code.
+    priv ticks: u64 = 0
+    /// That code is a block, not a span in a line.
+    priv is_block: bool = false
+    /// What came behind a closing tag inside code: reasoning still if the code ends, else the reply.
+    priv pending: Option<str> = .None
+    priv is_own_line: bool = false
+    priv has_bare_fence: bool = false
+    priv waiting: Waiting = .Nothing
+    /// An odd number of backslashes ends the prose given out so far.
+    priv is_escaped: bool = false
+    /// Blanks at the start of the current line, -1 behind its first letter.
+    priv indent: i64 = 0
+}
+
+priv fn all_ticks(text: str) -> bool { !text.is_empty() && run_of(text, 0, '`') == text.len() }
+
+priv fn escaped_at(text: str, at: u64, prior: bool) -> bool {
+    let start = at
+    while start > 0 && text.byte(start - 1) == '\\' { start -= 1 }
+    ((at - start) % 2 == 1) != (start == 0 && prior)
+}
+
+priv fn indent_after(text: str, prior: i64) -> i64 {
+    let from: u64 = 0
+    let indent = prior
+    if last_place(text, "\n") is .Some(nl) {
+        from = nl + 1
+        indent = 0
+    }
+    while from < text.len() && indent >= 0 {
+        let c = text.byte(from)
+        indent = if c == ' ' { indent + 1 } else if c == '\t' { indent + 4 } else { -1 }
+        from += 1
+    }
+    indent
+}
+
+priv fn begins(word: str, rest: str) -> bool { rest.len() < word.len() && word.starts_with(rest) }
+
+priv fn next_mark(text: str, is_last: bool, close: str, escaped: bool) -> Mark {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != '<' && c != '`' || c == '`' && escaped_at(text, i, escaped) { continue }
+        if !close.is_empty() {
+            if stands(text, i, close) { return .Close { at: i } }
+            if !is_last && text.len() - i < close.len() && begins(close, text[i..text.len()]) { return .Hold { at: i } }
+        } else {
+            for n in 0..OPENS.len() { if stands(text, i, OPENS[n]) { return .Open { at: i, tag: n } } }
+            if stands(text, i, LONE_END) { return .LoneEnd { at: i } }
+            if !is_last && text.len() - i < 64 {
+                let rest = text[i..text.len()]
+                if begins(LONE_END, rest) || OPENS.to_vec().any({ w => begins(w, rest) }) { return .Hold { at: i } }
+            }
+        }
+        if c == '`' {
+            let ticks = run_of(text, i, '`')
+            return if !is_last && i + ticks == text.len() { .Hold { at: i } } else { .Code { at: i, ticks } }
+        }
+    }
+    .Nothing
+}
+
+priv fn is_gap(text: str, at: u64) -> bool { at_or_end(text, at) == ' ' || at_or_end(text, at) == '\t' }
+
+/// Something that ends a paragraph: a list, a quote, a heading, a fence.
+priv fn block_begins(text: str, at: u64) -> bool {
+    let c = at_or_end(text, at)
+    if c == '-' || c == '+' || c == '*' { return is_gap(text, at + 1) }
+    if c == '>' || stands(text, at, "```") || stands(text, at, "~~~") { return true }
+    if c == '#' {
+        let n = run_of(text, at, '#')
+        return n <= 6 && is_gap(text, at + n)
+    }
+    let zeros = run_of(text, at, '0')
+    let dot = at_or_end(text, at + zeros + 1)
+    zeros <= 8 && at_or_end(text, at + zeros) == '1' && (dot == '.' || dot == ')') && is_gap(text, at + zeros + 2)
+}
+
+/// The text ends where such a thing may have begun.
+priv fn block_may_begin(text: str, at: u64) -> bool {
+    let left = text.len() - at
+    let c = text.byte(at)
+    if c == '\r' || c == '-' || c == '+' || c == '*' { return left == 1 }
+    if c == '#' { return left <= 6 && run_of(text, at, '#') == left }
+    if c == '`' || c == '~' { return left <= 2 && run_of(text, at, c) == left }
+    let zeros = run_of(text, at, '0')
+    if zeros == left { return zeros >= 1 && zeros <= 8 }
+    let dot = at_or_end(text, at + zeros + 1)
+    zeros <= 8 && text.byte(at + zeros) == '1' && (left == zeros + 1 || left == zeros + 2 && (dot == '.' || dot == ')'))
+}
+
+/// What a line is to a block opened with `ticks` backticks: 1 opens another one, 2 closes, 0 neither.
+priv fn fence_kind(line: str, ticks: u64) -> u64 {
+    let at = std.num.min(run_of(line, 0, ' '), 3)
+    let run = run_of(line, at, '`')
+    if run < 3 || run < ticks { return 0 }
+    let end = place(line, "\n", at + run) ?? line.len()
+    let rest = line[at + run..end].trim()
+    if rest.is_empty() { 2 } else if rest.contains("`") { 0 } else { 1 }
+}
+
+priv fn Thoughts.give(mut t: Thoughts, text: str) {
+    if text.is_empty() { return }
+    t.out.push(if t.close.is_empty() { .Text { text: text.clone() } } else { .Thought { text: text.clone() } })
+    t.indent = indent_after(text, t.indent)
+}
+
+priv fn Thoughts.taken(mut t: Thoughts) -> Vec<Piece> {
+    let out = t.out.clone()
+    t.out = []
+    out
+}
+
+fn Thoughts.feed(mut t: Thoughts, text: str) -> Vec<Piece> {
+    if text.is_empty() { return [] }
+    t.buffer.push(text)
+    match t.waiting { .LineEnd if !text.contains("\n") => return [], .Ticks if all_ticks(text) => return [], _ => {} }
+    t.waiting = .Nothing
+    t.read(false)
+    t.taken()
+}
+
+fn Thoughts.flush(mut t: Thoughts) -> Vec<Piece> {
+    t.read(true)
+    let rest = t.buffer.clone()
+    t.buffer = ""
+    if !rest.is_empty() {
+        t.give(rest)
+        if !t.close.is_empty() { t.end_thought() }
+    }
+    t.taken()
+}
+
+priv fn Thoughts.read(mut t: Thoughts, is_last: bool) {
+    loop {
+        if t.is_fenced {
+            let text = t.buffer.clone()
+            let (thought, reply) = t.fence.feed(text, is_last)
+            t.buffer = reply.clone() ?? ""
+            t.give(thought)
+            if reply is .None && !is_last { return }
+            t.is_fenced = false
+            t.fence = Fence {}
+            t.end_thought()
+            continue
+        }
+        if t.buffer.is_empty() {
+            if !is_last || t.pending is .None { return }
+            if t.has_bare_fence { t.end_code() } else { t.reply_pending() }
+            continue
+        }
+        if t.ticks > 0 {
+            if if t.is_block { t.read_block_line(is_last) } else { t.read_span(is_last) } { continue }
+            return
+        }
+        match next_mark(t.buffer, is_last, t.close, t.is_escaped) {
+            .Close { at } => t.close_thought(at),
+            .LoneEnd { at } => {
+                let text = before(t.buffer, at)
+                t.give(text)
+                t.buffer = after(t.buffer, at + LONE_END.len())
+                t.indent = 0
+                t.is_escaped = false
+                t.out.push(.ImpliedEnd)
+            },
+            .Open { at, tag } => {
+                let text = before(t.buffer, at)
+                t.give(text)
+                t.buffer = after(t.buffer, at + OPENS[tag].len())
+                t.close = CLOSES[tag].clone()
+                t.indent = 0
+                t.is_escaped = false
+                t.is_fenced = tag == 3
+            },
+            .Code { at, ticks } => {
+                let text = before(t.buffer, at)
+                t.is_escaped = false
+                t.give(text)
+                t.buffer = after(t.buffer, at)
+                t.is_block = ticks >= 3 && t.indent >= 0 && t.indent <= 3
+                t.ticks = ticks
+                t.take_code(ticks)
+            },
+            .Hold { at } => {
+                t.pass_prose(at)
+                if all_ticks(t.buffer) { t.waiting = .Ticks }
+                return
+            },
+            .Nothing => {
+                let end = t.buffer.len()
+                t.pass_prose(end)
+                return
+            },
+        }
+    }
+}
+
+priv fn Thoughts.pass_prose(mut t: Thoughts, at: u64) {
+    t.is_escaped = escaped_at(t.buffer, at, t.is_escaped)
+    let text = before(t.buffer, at)
+    t.give(text)
+    t.buffer = after(t.buffer, at)
+}
+
+priv fn Thoughts.take_code(mut t: Thoughts, end: u64) {
+    let text = before(t.buffer, end)
+    if t.pending is .Some(p) { t.pending = .Some("$p$text") } else { t.give(text) }
+    t.buffer = after(t.buffer, end)
+}
+
+/// The code closed around the tag, so the tag was only quoted.
+priv fn Thoughts.end_code(mut t: Thoughts) {
+    if t.pending.clone() is .Some(p) {
+        t.pending = .None
+        t.give("${t.close}$p")
+    }
+    t.ticks = 0
+    t.is_block = false
+    t.is_own_line = false
+    t.has_bare_fence = false
+}
+
+/// The code did not close, so the tag was real and what follows it is the reply.
+priv fn Thoughts.reply_pending(mut t: Thoughts) {
+    t.buffer = "${t.pending ?? ""}${t.buffer}"
+    t.pending = .None
+    t.is_own_line = false
+    t.has_bare_fence = false
+    t.end_thought()
+}
+
+priv fn Thoughts.close_thought(mut t: Thoughts, at: u64) {
+    let text = before(t.buffer, at)
+    t.give(text)
+    t.buffer = after(t.buffer, at + t.close.len())
+    t.end_thought()
+}
+
+priv fn Thoughts.end_thought(mut t: Thoughts) {
+    t.close = ""
+    t.ticks = 0
+    t.is_block = false
+    t.indent = 0
+    t.is_escaped = false
+}
+
+/// Reads a code span up to its next boundary; `false` waits for more text.
+priv fn Thoughts.read_span(mut t: Thoughts, is_last: bool) -> bool {
+    let text = t.buffer.clone()
+    let indent = t.indent
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if indent >= 0 {
+            if c == ' ' || c == '\t' {
+                indent += if c == ' ' { 1 } else { 4 }
+                i += 1
+                continue
+            }
+            if c == '\n' || stands(text, i, "\r\n") || indent <= 3 && block_begins(text, i) {
+                t.take_code(i)
+                t.ticks = 0
+                return true
+            }
+            if indent <= 3 && c == '|' {
+                let first = place(text, "\n", i)
+                let second: Option<u64> = match first { .Some(n) => place(text, "\n", n + 1), .None => .None }
+                if second is .None && !is_last {
+                    t.take_code(i)
+                    t.waiting = .LineEnd
+                    return false
+                }
+                if first is .Some(n) && omp.llm.says(text[n + 1..second ?? text.len()], r"^[ \t]*\|?[ \t]*:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)+[ \t]*\|?\s*$") {
+                    t.take_code(i)
+                    t.ticks = 0
+                    return true
+                }
+            }
+            if !is_last && block_may_begin(text, i) {
+                t.take_code(i)
+                return false
+            }
+        }
+        if c == '`' {
+            let run = run_of(text, i, '`')
+            if !is_last && i + run == text.len() {
+                t.take_code(i)
+                t.waiting = .Ticks
+                return false
+            }
+            if run == t.ticks {
+                t.take_code(i + run)
+                t.end_code()
+                return true
+            }
+            i += run - 1
+        } else if c == '\n' && t.pending is .Some(_) {
+            t.take_code(i)
+            t.reply_pending()
+            return true
+        } else if t.pending is .None && !t.close.is_empty() && c == t.close.byte(0) {
+            if stands(text, i, t.close) {
+                if indent >= 0 { t.close_thought(i) } else {
+                    t.take_code(i)
+                    t.buffer = after(t.buffer, t.close.len())
+                    t.pending = .Some("")
+                }
+                return true
+            }
+            if !is_last && begins(t.close, text[i..text.len()]) {
+                t.take_code(i)
+                return false
+            }
+        }
+        indent = if c == '\n' { 0 } else { -1 }
+        i += 1
+    }
+    t.take_code(text.len())
+    is_last
+}
+
+/// Reasoning that opens its tag once more, right before a fence.
+priv fn reopens(line: str) -> bool {
+    let at = past_blank(line, 0)
+    if !stands(line, at, "<think>") { return false }
+    let from = at + 7
+    run_of(line, from + run_of(line, from, ' '), '`') >= 3
+}
+
+/// Reads one line of a code block; `false` waits for its end.
+priv fn Thoughts.read_block_line(mut t: Thoughts, is_last: bool) -> bool {
+    let nl = place(t.buffer, "\n", 0)
+    if nl is .None && !is_last {
+        t.waiting = .LineEnd
+        return false
+    }
+    let end = match nl { .Some(n) => n + 1, .None => t.buffer.len() }
+    let line = before(t.buffer, end)
+    // Behind the opening backticks comes the name of the language, which is no fence.
+    if t.indent == 0 || t.pending is .Some(_) {
+        let kind = fence_kind(line, t.ticks)
+        if kind == 2 {
+            if !t.is_own_line {
+                t.take_code(end)
+                t.end_code()
+            } else if t.has_bare_fence { t.reply_pending() } else {
+                t.has_bare_fence = true
+                t.take_code(end)
+            }
+            return true
+        }
+        if kind == 1 && t.is_own_line && !t.has_bare_fence {
+            t.reply_pending()
+            return true
+        }
+    }
+    if t.has_bare_fence && line.contains(t.close) {
+        t.end_code()
+        return true
+    }
+    if t.is_own_line && !t.has_bare_fence && reopens(line) {
+        t.reply_pending()
+        return true
+    }
+    let tag: Option<u64> = if t.close.is_empty() || t.pending is .Some(_) { .None } else { place(line, t.close, 0) }
+    let .Some(at) = tag else {
+        t.take_code(end)
+        return true
+    }
+    let text = before(line, at)
+    t.give(text)
+    let reply = after(line, at + t.close.len())
+    t.is_own_line = t.indent == 0 && text.trim().is_empty()
+    t.pending = .Some(reply.clone())
+    t.buffer = after(t.buffer, end)
+    if fence_kind(reply, t.ticks) == 1 { t.reply_pending() }
+    true
+}
