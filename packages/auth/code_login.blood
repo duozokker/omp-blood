@@ -1,0 +1,132 @@
+/// The declared browser sign-in: authorization code, mostly with PKCE.
+namespace omp.auth
+
+/// The proof that the one who trades the code is the one who asked for it.
+priv struct Proof { verifier: str, challenge: str }
+
+priv fn new_proof() -> Proof needs { std.sys.Random } fails { AuthError } {
+    let verifier = std.enc.base64_str(random_bytes(96)?.view_of(), .UrlNoPad)
+    Proof { challenge: std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad), verifier }
+}
+
+priv fn random_uuid() -> str needs { std.sys.Random } fails { AuthError } { (std.Uuid.v4() ?? fail AuthError.of("This machine gives no random numbers")).text() }
+
+priv fn put_field(mut fields: Vec<(str, str)>, key: str, value: str) {
+    for i in 0..fields.len() { if fields[i].0 == key { fields[i] = (key.clone(), value.clone()); return } }
+    fields.push((key.clone(), value.clone()))
+}
+
+/// The number in a variable that names a port.
+priv fn port_in(name: str, provider_min: i64) -> Option<u16> needs { std.sys.Env } fails { AuthError } {
+    if name.is_empty() { return .None }
+    let raw = (env(name) ?? "").trim()
+    if raw.is_empty() { return .None }
+    let port = if std.bytes.of_str(raw).all({ b => b >= 48 && b <= 57 }) { std.num.parse_i64(raw) ?? -1 } else { -1 }
+    if port < provider_min || port > 65_535 { fail AuthError.of("$name must be a port number between $provider_min and 65535, got: $raw") }
+    .Some(port.to_u16())
+}
+
+/// The way back a rule declares, after the environment had its say.
+priv fn back_of(rule: std.json.Value) -> Back needs { std.sys.Env, http.Client } fails { AuthError } {
+    let own_port = omp.core.text_or(rule, "portEnv", "")
+    let port = (omp.core.uint_at(rule, "port") ?? 0).to_u16()
+    // `auth-broker login --via` tunnels exactly one port, so no login may move to another.
+    let tunnel = port_in("OMP_AUTH_BROKER_CALLBACK_PORT", 1)?
+    let is_forwarded = tunnel is .Some(_)
+    if port_in(own_port, 0)? is .Some(p) { port = p }
+    if !own_port.is_empty() && tunnel is .Some(p) { port = p }
+    let back = Back {
+        port, path: omp.core.text_or(rule, "path", "/callback"), hostname: omp.core.text_or(rule, "hostname", "localhost")
+        any_port: !is_forwarded && (omp.core.flag_at(rule, "portFallback") ?? true)
+        spare_port: if is_forwarded { 0 } else { (omp.core.uint_at(rule, "fallbackPort") ?? 0).to_u16() }
+        paste_only: omp.core.flag_at(rule, "manualOnly") ?? false
+    }
+    let to = rule_value_at(rule, "redirectUri")?
+    if to.is_empty() { return back }
+    back.redirect = to.clone()
+    if omp.core.text_or(omp.core.at(rule, "redirectUri") ?? .Null, "value", "") == to { return back }
+    // An address of the user's own registration.
+    let .Ok(parts) = try to.split_once("://") else { fail AuthError.of("Invalid redirect URI override: $to") }
+    if parts.before != "http" && parts.before != "https" { fail AuthError.of("Redirect URI override must use http:// or https://, got: $to") }
+    let host = parts.after.split("/")[0].split("?")[0].clone()
+    let port_text = ""
+    if host.starts_with("[") {
+        let end = host.find("]") ?? fail AuthError.of("Invalid redirect URI override: $to")
+        if end + 2 < host.len() { port_text = host[end + 2..host.len()].clone() }
+        host = host[0..end + 1].clone()
+    } else if (try host.split_once(":")) is .Ok(p) { port_text = p.after.clone(); host = p.before.clone() }
+    if host.is_empty() { fail AuthError.of("Invalid redirect URI override: $to") }
+    let is_here = host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+    if is_here && parts.before != "http" { fail AuthError.of("Loopback redirect URI overrides must use http://, got: $to") }
+    let default_port: i64 = if parts.before == "https" { 443 } else { 80 }
+    let own = if port_text.is_empty() { default_port } else { std.num.parse_i64(port_text) ?? -1 }
+    if own < 0 || own > 65_535 { fail AuthError.of("Invalid redirect URI override: $to") }
+    back.port = if is_here { own.to_u16() } else { 0 }
+    back.path = arrival_path(to)
+    if is_here { back.hostname = host }
+    back.any_port = false
+    back.spare_port = 0
+    back
+}
+
+/// The page to sign in at.
+priv fn authorize_url(rule: std.json.Value, page: str, vars: Vars) -> str {
+    let fields: Vec<(str, str)> = []
+    if omp.core.flag_at(rule, "standardAuthorizeParams") ?? false {
+        let has_proof = !var_of(vars, "code_challenge").is_empty()
+        for (key, value) in [("client_id", var_of(vars, "client_id")), ("response_type", "code"), ("redirect_uri", var_of(vars, "redirect_uri")), ("scope", var_of(vars, "scope")),
+            ("code_challenge", var_of(vars, "code_challenge")), ("code_challenge_method", if has_proof { "S256" } else { "" }), ("state", var_of(vars, "state"))] {
+            if !value.is_empty() { fields.push((key.clone(), value.clone())) }
+        }
+    }
+    if omp.core.at(rule, "authorizeParams") is .Some(own) { omp.core.each_field(own) { k, v => put_field(mut fields, k, filled(vars, scalar(v))) } }
+    "${filled(vars, page)}?${form(fields)}"
+}
+
+priv fn code_login(p: Policy, rule: std.json.Value) -> std.json.Value
+    needs { SignIn, http.Client, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { AuthError }
+{
+    let callback = omp.core.at(rule, "callback") ?? .Null
+    let back = back_of(callback)?
+    if omp.core.flag_at(callback, "nativeScheme") ?? false { SignIn.progress("Native OAuth callback setup failed; paste the authorization code instead: not ported yet") }
+    let state = match omp.core.text_or(rule, "state", "hex") { "none" => "", "uuid" => random_uuid()?, _ => random_hex(16)? }
+    let uses_proof = omp.core.flag_at(rule, "pkce") ?? false
+    let proof = if uses_proof { new_proof()? } else { Proof { verifier: "", challenge: "" } }
+    let known = client_vars(p)?
+    let page = rule_value_at(rule, "authorizeUrl")?
+    let scope = scope_of(rule)
+    let landed = sign_in_at(back, state, omp.core.text_or(rule, "instructions", ""), { to => authorize_url(rule, page, code_vars(known, proof, scope, "", state, to)) })?
+    go_on()?
+    if omp.core.at(rule, "pasteKey") is .Some(own) && landed.code.starts_with(omp.core.text_or(own, "prefix", "")) {
+        try_models(p.name, landed.code, omp.core.text_or(own, "validateUrl", ""))?
+        return key_as_login(landed.code)
+    }
+    // Some providers show `code#state` to copy.
+    let parts = landed.code.split("#")
+    let code = parts[0].clone()
+    let own_state = if parts.len() > 1 && !parts[1].is_empty() { parts[1].clone() } else { state.clone() }
+    let vars = code_vars(known, proof, scope, code, own_state, landed.redirect)
+    let grant: Vec<(str, str)> = [("grant_type", "authorization_code"), ("client_id", var_of(vars, "client_id")), ("client_secret", var_of(vars, "client_secret")),
+        ("code", code), ("redirect_uri", landed.redirect.clone()), ("code_verifier", proof.verifier.clone())]
+    let a = token_call(p.id, omp.core.at(rule, "token") ?? .Null, grant, vars, [], .Null, .Exchange)?
+    go_on()?
+    let body: std.json.Value = if a.body is .Null { .Str(a.text.clone()) } else { a.body.clone() }
+    let login = with_userinfo(rule, login_of(p.id, omp.core.at(rule, "credential") ?? .Null, body, .Null)?, vars, [])
+    after_grant(omp.core.text_or(rule, "afterExchange", ""), login, body, true, .Null)?
+}
+
+priv fn code_vars(known: Vars, proof: Proof, scope: str, code: str, state: str, to: str) -> Vars {
+    Vars { of: [
+        ("redirect_uri", to.clone()), ("state", state.clone()), ("code", code.clone()), ("scope", scope.clone()), ("code_challenge", proof.challenge.clone()), ("code_verifier", proof.verifier.clone()),
+        ("client_id", var_of(known, "client_id")), ("client_secret", var_of(known, "client_secret")), ("base", var_of(known, "base")), ("auth", var_of(known, "auth")),
+    ] }
+}
+
+/// A key in the shape of a login that never runs out.
+priv fn key_as_login(key: str, refresh: str = "", expires: i64 = NEVER) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    o.text("access", key)
+    o.text("refresh", refresh)
+    o.int("expires", expires)
+    omp.core.Obj.done(move o)
+}

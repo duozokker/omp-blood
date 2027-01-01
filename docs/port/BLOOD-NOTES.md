@@ -61,3 +61,5 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   beyond that a full build says "[solve] unsupported generics" while `check` is green. So: few layers, each with few `needs`, and
   toolsets are plain functions (see DECISIONS D3), not layers around layers.
 - `std.sys.Host` and an Env or Stdio test layer go into separate `provide`s.
+
+- A file whose name ends in `_tests.blood` is left out of builds. Product code must never carry such a name; `bl check` and `bl test` stay green and only the build fails.

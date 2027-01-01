@@ -1,0 +1,209 @@
+/// Stream rules: patterns that watch what the model writes while it writes. A match stops the answer and asks again with
+/// the rule beside the conversation, or, for a rule that must not interrupt, reminds the model afterwards.
+namespace omp.agent
+
+/// Up to here a text is searched whole at every step; beyond, only after it grew by a quarter.
+const SEARCH_WHOLE: u64 = 4_096
+const EXCERPT_AROUND: u64 = 60
+const EXCERPT_MATCH: u64 = 120
+
+/// Which rules spoke in a session, and when. Kept by `Memo` between runs.
+pub struct RuleMemory {
+    pub turns: u64 = 0
+    /// Rule names with the turn their text reached the model.
+    pub told: Vec<(str, u64)> = []
+}
+
+/// Where a rule listens: a tool by name, any of them when it is empty, for paths that fit the glob if there is one.
+priv struct Listening { tool: str = "", glob: str = "" }
+
+priv struct Watched {
+    rule: omp.prompt.Rule
+    patterns: Vec<regex.PcreMatcher>
+    text: bool = false
+    thinking: bool = false
+    any_tool: bool = false
+    tools: Vec<Listening> = []
+}
+
+@derive(Copy, Eq)
+priv enum Stream { Text, Thinking, Tool }
+
+/// What is being written: prose, thoughts, or a call with the files it touches.
+priv struct Output { source: Stream, tool: str = "", call: str = "", paths: Vec<str> = [] }
+
+/// How far a pattern has read one text.
+priv struct Progress { rule: u64, pattern: u64, read: u64, whole: u64 }
+
+priv struct Buffer { key: str, text: str = "", progress: Vec<Progress> = [] }
+
+/// A rule that matched, with the words it matched on.
+priv struct Match { rule: omp.prompt.Rule, excerpt: str }
+
+/// Compiles a rule. `.None` when it has no usable pattern or no stream to listen to.
+priv fn watched(r: omp.prompt.Rule) -> Option<Watched> {
+    // The judge and the syntax tree search are not ported; such a rule must not fire on its prefilter alone.
+    if !r.question.trim().is_empty() { return .None }
+    let w = Watched { rule: r.clone(), patterns: [] }
+    for p in r.condition { if compiled(p, false) is .Some(m) { w.patterns.push(m.clone()) } }
+    if w.patterns.is_empty() { return .None }
+    if r.scope.is_empty() {
+        w.text = true
+        w.any_tool = true
+        return .Some(w)
+    }
+    for raw in r.scope {
+        let token = raw.trim().clone()
+        match std.text.ascii_lower_str(token) {
+            "" => {},
+            "text" => w.text = true,
+            "thinking" => w.thinking = true,
+            "tool" | "toolcall" => w.any_tool = true,
+            _ => if listening(token) is .Some(l) { if l.tool.is_empty() && l.glob.is_empty() { w.any_tool = true } else { w.tools.push(l.clone()) } },
+        }
+    }
+    if w.text || w.thinking || w.any_tool || !w.tools.is_empty() { .Some(w) } else { .None }
+}
+
+/// `tool`, `tool:name`, `name`, each with an optional `(glob)`.
+priv fn listening(token: str) -> Option<Listening> {
+    let head = token.clone()
+    let glob = ""
+    if (try token.find("(")) is .Ok(at) {
+        if !token.ends_with(")") || token.len() < at + 3 { return .None }
+        glob = token[at + 1..token.len() - 1].clone()
+        head = token[0..at].clone()
+        if glob.contains(")") { return .None }
+    }
+    head = std.text.ascii_lower_str(head)
+    let name = if head == "tool" { "" } else if head.starts_with("tool:") { head[5..head.len()].clone() } else { head.clone() }
+    if name.is_empty() && head != "tool" { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '_' && b != '-' { return .None }
+    }
+    .Some(Listening { tool: name, glob })
+}
+
+/// The names of stream rules this loop cannot use. `omp.prompt.load_rules` takes them as `refused` and treats them as plain rules.
+pub fn refused_rules(rules: Vec<omp.prompt.Rule>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rules { if watched(r) is .None { out.push(r.name.clone()) } }
+    out
+}
+
+priv fn path_fits(glob: str, paths: Vec<str>) -> bool {
+    paths.any({ p =>
+        let name = match (try p.rfind("/")) { .Ok(at) => p[at + 1..p.len()].clone(), .Err(_) => p.clone() }
+        omp.util.glob_matches(glob, p) || omp.util.glob_matches(glob, name)
+    })
+}
+
+priv fn hears(w: Watched, x: Output) -> bool {
+    let globs: Vec<str> = []
+    for g in w.rule.globs { if !g.trim().is_empty() { globs.push(g.trim().clone()) } }
+    if !globs.is_empty() && !globs.any({ g => path_fits(g, x.paths) }) { return false }
+    match x.source {
+        .Text => w.text,
+        .Thinking => w.thinking,
+        .Tool => {
+            let tool = std.text.ascii_lower_str(x.tool.trim())
+            w.any_tool || w.tools.any({ l => (l.tool.is_empty() || l.tool == tool) && (l.glob.is_empty() || path_fits(l.glob, x.paths)) })
+        },
+    }
+}
+
+/// How the settings and the memory stand for this answer.
+priv struct RulePolicy { interrupt: str, repeat: str, gap: u64, memory: RuleMemory }
+
+priv fn rule_policy(memory: RuleMemory) -> RulePolicy needs { omp.core.Settings } {
+    RulePolicy {
+        interrupt: omp.core.setting_text("ttsr.interruptMode", "always"), repeat: omp.core.setting_text("ttsr.repeatMode", "once")
+        gap: omp.core.setting_uint("ttsr.repeatGap", 10), memory: memory.clone()
+    }
+}
+
+priv fn may_speak(p: RulePolicy, r: omp.prompt.Rule) -> bool {
+    let told: Option<u64> = .None
+    for (name, turn) in p.memory.told { if name == r.name { told = .Some(turn) } }
+    let .Some(at) = told else { return true }
+    match (if r.repeat.is_empty() { p.repeat.clone() } else { r.repeat.clone() }) {
+        "once" => false,
+        // Not in the very turn its own text brought about.
+        "always" => p.memory.turns >= at + 1,
+        _ => p.memory.turns >= at + p.gap,
+    }
+}
+
+priv fn interrupts(p: RulePolicy, r: omp.prompt.Rule, source: Stream) -> bool {
+    match (if r.interrupt.is_empty() { p.interrupt.clone() } else { r.interrupt.clone() }) {
+        "always" => true,
+        "prose-only" => source != .Tool,
+        "tool-only" => source == .Tool,
+        _ => false,
+    }
+}
+
+priv fn note_told(mut m: RuleMemory, name: str, turn: u64) {
+    let latest = turn
+    for (n, t) in m.told { if n == name { latest = std.num.max(latest, t) } }
+    m.told.retain({ x =>
+        let (n, _) = x
+        n != name
+    })
+    m.told.push((name.clone(), latest))
+}
+
+/// The rules at work on one answer.
+priv struct Watch { rules: Vec<Watched>, policy: RulePolicy, buffers: Vec<Buffer> = [] }
+
+/// Looks for a pattern in a text that grows. While it grows, a long text is searched from its last line only, and whole after a
+/// quarter more; a finished one always whole.
+priv fn found_in(mut b: Buffer, w: Watched, rule: u64, done: bool) -> Option<str> {
+    for k in 0..w.patterns.len() {
+        let at = b.progress.len()
+        for i in 0..b.progress.len() { if b.progress[i].rule == rule && b.progress[i].pattern == k { at = i } }
+        if at == b.progress.len() { b.progress.push(Progress { rule, pattern: k, read: 0, whole: 0 }) }
+        let size = b.text.len()
+        let whole = done || size <= SEARCH_WHOLE || size - b.progress[at].whole >= b.progress[at].whole / 4
+        let line = if whole { 0 } else { match (try b.text[0..b.progress[at].read].rfind("\n")) { .Ok(i) => i + 1, .Err(_) => 0 } }
+        // One endless line, such as the JSON of a call, waits for the quarter as well.
+        if !whole && size - line > SEARCH_WHOLE { continue }
+        b.progress[at].read = size
+        if whole { b.progress[at].whole = size }
+        if w.patterns[k].find_at(b.text, line) is .Some(s) { return .Some(excerpt(b.text, s.lo, s.hi)) }
+    }
+    .None
+}
+
+/// One line around the match.
+priv fn excerpt(text: str, lo: u64, hi: u64) -> str {
+    if hi == lo { return "" }
+    let from = std.text.floor_char_boundary(text, lo.saturating_sub(EXCERPT_AROUND))
+    let to = std.text.floor_char_boundary(text, std.num.min(text.len(), std.num.min(hi, lo + EXCERPT_MATCH) + EXCERPT_AROUND))
+    "${if from > 0 { "…" } else { "" }}${std.text.join(std.text.split_whitespace(text[from..to]), " ")}${if to < text.len() { "…" } else { "" }}"
+}
+
+/// Reads on in one stream. `more` is appended, or replaces what is there when `anew`. Unfinished text wakes only rules that
+/// interrupt; with the first of them all others that matched speak too, as the answer is thrown away.
+priv fn read_on(mut w: Watch, x: Output, key: str, more: str, anew: bool, done: bool) -> Vec<Match> {
+    let at = w.buffers.len()
+    for i in 0..w.buffers.len() { if w.buffers[i].key == key { at = i } }
+    if at == w.buffers.len() { w.buffers.push(Buffer { key: key.clone() }) }
+    if anew {
+        if !more.starts_with(w.buffers[at].text) { w.buffers[at].progress = [] }
+        w.buffers[at].text = more.clone()
+    } else { w.buffers[at].text.push(more) }
+    let out: Vec<Match> = []
+    let later: Vec<u64> = []
+    for i in 0..w.rules.len() {
+        if !may_speak(w.policy, w.rules[i].rule) || !hears(w.rules[i], x) { continue }
+        if !done && !interrupts(w.policy, w.rules[i].rule, x.source) {
+            later.push(i)
+            continue
+        }
+        if found_in(mut w.buffers[at], w.rules[i], i, done) is .Some(words) { out.push(Match { rule: w.rules[i].rule.clone(), excerpt: words.clone() }) }
+    }
+    if !out.is_empty() { for i in later { if found_in(mut w.buffers[at], w.rules[i], i, true) is .Some(words) { out.push(Match { rule: w.rules[i].rule.clone(), excerpt: words.clone() }) } } }
+    out
+}
