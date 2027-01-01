@@ -1,0 +1,299 @@
+/// A summary written beside the conversation shortly before it is needed, so that nobody waits for it.
+namespace omp.agent
+
+/// A summary that is being written, or lies ready. It changes nothing until a compaction takes it over.
+pub struct Ahead {
+    /// Set when it is kept.
+    pub id: u64 = 0
+    pub method: str
+    pub session: str
+    /// What it covers ends with this entry.
+    pub leaf: str
+    /// Takes the place of the history whatever its size, as soon as the running tool has answered.
+    pub bridge: bool = false
+    /// The provider took a request for it.
+    pub accepted: bool = false
+    pub taken: bool = false
+    /// Tokens of the context, and of the stored conversation, when the work began.
+    size: u64
+    before: u64
+    options: Options
+    lim: Limits
+    cut: Cut
+    /// The conversation as the model knows it, for a handoff.
+    request: Option<omp.core.ModelRequest> = .None
+    summary: Option<Summary> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Bridge { Running, Armed, FailedAccepted, FailedUnaccepted }
+
+/// What a compaction would cost that takes the place of a prompt held in the provider's cache.
+pub struct BridgeCost { pub summary: u64, pub kept: u64 }
+
+const BRIDGE_SUMMARY: u64 = 8_192
+
+priv fn lead_of(trigger: u64) -> u64 { std.num.clamp(trigger / 8, LEAD_MIN, LEAD_MAX) }
+
+priv fn ahead_failure(o: Options, method: str) -> str { "ahead failed ${o.context.session_id} ${o.model.key()} $method" }
+
+/// The background gave up on this method for this model, and the order has another one.
+priv fn passed_over(l: Loop, lim: Limits, at: u64, cause: Cause) -> bool needs { omp.core.Settings, Memo } {
+    if !Memo.said(ahead_failure(l.o, lim.order[at])) { return false }
+    for i in at + 1..lim.order.len() { if usable(lim.order[i], cause, l.o.model) { return true } }
+    false
+}
+
+/// Nobody prepares anything when an extension wants to look at each compaction.
+priv fn may_prepare(lim: Limits) -> bool needs { omp.core.Settings, Memo, Routes } {
+    lim.on && Memo.prepares() && omp.core.setting_flag("compaction.asyncEnabled", true) && !Routes.listens("session_before_compact")
+}
+
+/// The method to prepare: the first that can run, when it asks a model.
+priv fn method_ahead(o: Options, lim: Limits, bridge: bool) -> Option<str> needs { omp.core.Settings, Memo } {
+    for method in lim.order {
+        if (bridge && method == "soft") || Memo.said(ahead_failure(o, method)) { continue }
+        if method == "handoff" && omp.core.text_or(o.model.raw, "sideTurnCache", "always") == "turn-end" { return .None }
+        if !usable(method, .Threshold, o.model) { continue }
+        return if method == "remote" || method == "handoff" || method == "soft" { .Some(method.clone()) } else { .None }
+    }
+    .None
+}
+
+/// Hands the work to [[omp.agent.attend_compactions]]. `.None` when there is nothing to summarize.
+priv fn begin_ahead(l: Loop, lim: Limits, method: str, size: u64, bridge: bool) -> Option<u64> needs { omp.util.tokens.TokenCount, omp.core.Settings, omp.core.Session, Memo } {
+    let branch = omp.core.model_branch(omp.core.Session.branch())
+    let view = l.clone()
+    if bridge {
+        // The call that is running and its result stay. What stood before it is what the cache holds.
+        if open_entry(branch) is .Some(at) { branch = branch[0..at].to_vec() }
+        if open_answer(view.rows) is .Some(at) { view.rows = span(view.rows, 0, at) }
+    }
+    if branch.is_empty() { return .None }
+    let c = cut(branch, lim, l.o.model) ?? return .None
+    let request: Option<omp.core.ModelRequest> = if method == "handoff" { .Some(request_of(view)) } else { .None }
+    .Some(Memo.keep_ahead(Ahead {
+        method: method.clone(), session: omp.core.Session.id(), leaf: branch[branch.len() - 1].id.clone(), bridge, size, before: used(l)
+        options: l.o.clone(), lim: lim.clone(), cut: c, request
+    }))
+}
+
+/// The last answer with a call that has no result yet.
+priv fn open_answer(rows: Vec<omp.core.Message>) -> Option<u64> {
+    let answered: Vec<str> = []
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if rows[i].role == .ToolResult { answered.push(rows[i].call_id.clone()) }
+        if rows[i].role == .Assistant { return if rows[i].calls().any({ c => !answered.contains(c.id) }) { .Some(i) } else { .None } }
+    }
+    .None
+}
+
+priv fn open_entry(branch: Vec<omp.core.Entry>) -> Option<u64> {
+    let rows: Vec<omp.core.Message> = []
+    let places: Vec<u64> = []
+    for i in 0..branch.len() {
+        if branch[i].kind != "message" { continue }
+        if entry_row(branch[i]) is .Some(m) {
+            rows.push(m.clone())
+            places.push(i)
+        }
+    }
+    match open_answer(rows) { .Some(at) => .Some(places[at]), .None => .None }
+}
+
+/// Starts to prepare once the context comes near its limit, and again when what lies ready has become too old.
+priv fn prepare(l: Loop, lim: Limits, size: u64) needs { omp.util.tokens.TokenCount, omp.core.Settings, omp.core.Session, Memo, Routes } {
+    let trigger = trigger_of(lim, l.o.model.context_window)
+    let lead = lead_of(trigger)
+    if size >= trigger || trigger - size > lead || !may_prepare(lim) { return }
+    if Memo.ahead() is .Some(a) {
+        if a.summary is .None || a.bridge { return }
+        if size.saturating_sub(a.size) <= std.num.max(lim.keep, lead) && still_good(l, a, size, 0) { return }
+        Memo.drop_ahead()
+    }
+    if method_ahead(l.o, lim, false) is .Some(method) { let _ = begin_ahead(l, lim, method, size, false) }
+}
+
+/// A little over the limit the run goes on while the summary is being written.
+priv fn defers(l: Loop, lim: Limits, size: u64, starts: bool) -> bool needs { omp.util.tokens.TokenCount, omp.core.Settings, omp.core.Session, Memo, Routes } {
+    if !may_prepare(lim) { return false }
+    let method = method_ahead(l.o, lim, false) ?? return false
+    let window = l.o.model.context_window
+    let trigger = trigger_of(lim, window)
+    if size >= std.num.min(trigger + lead_of(trigger), window.saturating_sub(LEAD_MIN)) { return false }
+    if Memo.ahead() is .Some(a) { return a.summary is .None }
+    if starts { let _ = begin_ahead(l, lim, method, size, false) }
+    true
+}
+
+/// The rows from an entry on.
+priv fn rows_since(branch: Vec<omp.core.Entry>, id: str) -> Option<Vec<omp.core.Message>> {
+    let out: Option<Vec<omp.core.Message>> = .None
+    for e in branch {
+        if e.id == id { out = .Some([]) }
+        if out is .Some(rows) {
+            if entry_row(e) is .Some(m) {
+                rows.push(m.clone())
+                out = .Some(rows)
+            }
+        }
+    }
+    out
+}
+
+/// Whether what was prepared fits the conversation as it is now: the entry it ends with is still on the branch with no later cut, and
+/// the result is smaller than what it replaces. For work under way this asks what the shortest summary would give.
+priv fn still_good(l: Loop, a: Ahead, size: u64, pending: u64) -> bool needs { omp.util.tokens.TokenCount, omp.core.Session } {
+    let branch = omp.core.model_branch(omp.core.Session.branch())
+    let at: Option<u64> = .None
+    for i in 0..branch.len() {
+        if branch[i].id == a.leaf { at = .Some(i) } else if at is .Some(_) && (branch[i].kind == "compaction" || branch[i].kind == "reset_boundary") { return false }
+    }
+    let .Some(end) = at else { return false }
+    let grown = end + 1 < branch.len()
+    let recent = rows_since(branch, a.cut.kept) ?? return false
+    if a.summary is .None && !grown { return true }
+    let text = match a.summary { .Some(s) => s.text.clone(), .None => "" }
+    let after = projected(l, Cut { recent, ..a.cut.clone() }, Summary { text })
+    let now = used(l)
+    if after >= now { return false }
+    if !grown { return true }
+    after + pending <= band_of(a.lim, l.o.model.context_window) && (size == 0 || after + pending < size)
+}
+
+/// Takes the summary that lies ready, if it still fits. One that is still being written for another purpose ends here.
+priv fn claim(l: Loop, lim: Limits, size: u64, pending: u64) -> Option<Ahead> needs { std.Log, omp.util.tokens.TokenCount, omp.core.Settings, omp.core.Session, Memo, Routes } {
+    let a = Memo.ahead() ?? return .None
+    Memo.drop_ahead()
+    if a.summary is .None || !may_prepare(lim) { return .None }
+    if still_good(l, a, size, pending) {
+        let rows = rows_since(omp.core.model_branch(omp.core.Session.branch()), a.cut.kept) ?? []
+        a.cut.recent = rows
+        return .Some(a)
+    }
+    std.Log.log(.Debug, "", "Armed speculative compaction invalidated by branch growth or headroom check", [.Str("method", a.method), .Str("snapshotLeafId", a.leaf)])
+    .None
+}
+
+/// Whether a compaction by this method should rather wait for the work under way than begin anew.
+priv fn worth_waiting(l: Loop, lim: Limits, method: str, size: u64, pending: u64) -> bool needs { omp.util.tokens.TokenCount, omp.core.Settings, omp.core.Session, Memo, Routes } {
+    let a = Memo.ahead() ?? return false
+    a.summary is .None && a.method == method && a.options.model.key() == l.o.model.key() && may_prepare(lim) && still_good(l, a, size, pending)
+}
+
+/// Waits until the work under way has ended. `false` when the person stopped it.
+priv fn awaited(l: Loop) -> bool needs { omp.core.Front, Memo, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let a = Memo.ahead() ?? return true
+        if a.summary is .Some(_) { return true }
+        if !waited(10, l.o) {
+            Memo.drop_ahead()
+            return false
+        }
+    }
+}
+
+/// A run of `-p` that has its answer starts nothing that it would not live to see.
+priv fn is_last_word(l: Loop) -> bool needs { omp.core.Front, omp.core.Session } {
+    if !l.o.single || l.rows.is_empty() { return false }
+    let m = l.rows[l.rows.len() - 1]
+    let w = omp.core.Front.waiting()
+    m.role == .Assistant && m.stop == .Stop && m.calls().is_empty() && !m.text().trim().is_empty() && w.steering.is_empty() && !w.aside && !w.background && !(goal_now() is .Some(g) && g.status == "active")
+}
+
+/// Starts to compact what stands before the running tool call, so that a long wait need not keep the provider's cache warm. The result is
+/// taken over when the tool has answered. `.None` when no compaction can do that now; else the number to ask [[omp.agent.bridge_state]] with.
+pub fn start_bridge(o: Options) -> Option<u64> needs { omp.util.tokens.TokenCount, omp.core.Tools, omp.core.Settings, omp.core.Session, Memo, Routes } {
+    let lim = limits()
+    let method = bridge_method(o, lim) ?? return .None
+    let l = opened(o)
+    if Memo.said(failure_note(l, lim)) { return .None }
+    if Memo.ahead() is .Some(a) {
+        if a.method != "soft" {
+            Memo.make_bridge(a.id)
+            return .Some(a.id)
+        }
+    }
+    begin_ahead(l, lim, method, used(l), true)
+}
+
+pub fn bridge_state(id: u64) -> Bridge needs { Memo } {
+    if Memo.ahead() is .Some(a) { if a.id == id { return if a.summary is .Some(_) { .Armed } else { .Running } } }
+    if Memo.accepted_ahead(id) { .FailedAccepted } else { .FailedUnaccepted }
+}
+
+/// What [[omp.agent.start_bridge]] would write and keep of a prompt of this size. `.None` when it cannot run now.
+pub fn bridge_cost(o: Options, prompt: u64) -> Option<BridgeCost> needs { omp.core.Settings, omp.core.Session, Memo, Routes } {
+    let lim = limits()
+    let _ = bridge_method(o, lim) ?? return .None
+    let kept = lim.keep + BRIDGE_SUMMARY
+    for e in omp.core.Session.branch() { if e.kind == "compaction" { kept = omp.core.uint_at(e.body, "tokensAfter") ?? (lim.keep + BRIDGE_SUMMARY) } }
+    .Some(BridgeCost { summary: BRIDGE_SUMMARY, kept: std.num.min(kept, prompt) })
+}
+
+priv fn bridge_method(o: Options, lim: Limits) -> Option<str> needs { omp.core.Settings, Memo, Routes } {
+    if o.model.context_window == 0 || !may_prepare(lim) || !omp.core.setting_flag("compaction.midTurnEnabled", true) { return .None }
+    method_ahead(o, lim, true)
+}
+
+/// Writes the summaries that runs ask for ahead of time, until it is cancelled. Needs a `Memo.Live` whose `Kept` has `prepares`.
+pub fn attend_compactions()
+    needs { std.Log, omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    loop {
+        if Memo.next_ahead() is .Some(a) { write_ahead(a) }
+        if std.tasks.sleep(std.time.millis(25)) is .Err(_) { return }
+    }
+}
+
+/// Runs a conversation with [[omp.agent.attend_compactions]] at its side.
+pub fn with_preparer<R>(conversation: || -> R) -> R
+    needs { std.Log, omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let writer = fork { attend_compactions() }
+        let out = conversation()
+        Memo.drop_ahead()
+        writer.cancel()
+        out
+    }
+}
+
+priv fn write_ahead(a: Ahead)
+    needs { std.Log, omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Front, omp.core.Session, omp.core.Settings, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let written = provide { Unwatched(a.id, a.session), Counted(a.id) } {
+        match a.request { .Some(req) => hand_off(req, a.cut, HANDOFF_FOCUS), .None => summarize_with(a.options, a.lim, a.cut, "", a.method) }
+    }
+    match written {
+        .Done { summary } => {
+            Memo.arm_ahead(a.id, summary)
+            std.Log.log(.Debug, "", "Speculative compaction armed", [.Str("method", a.method), .Str("snapshotLeafId", a.leaf), .Uint("tokensBefore", a.before)])
+        },
+        .Stopped => Memo.end_ahead(a.id),
+        .Failed { why, failure } => {
+            let error = if why.is_empty() { "Speculative handoff returned no usable document" } else { why }
+            std.Log.log(.Debug, "", "Speculative compaction failed", [.Str("method", a.method), .Str("error", error)])
+            if a.method != "soft" && (failure.final || failure.kind == .Timeout || !is_transient(failure.kind)) { let _ = Memo.first(ahead_failure(a.options, a.method)) }
+            Memo.end_ahead(a.id)
+        },
+    }
+}
+
+/// Nobody sees the work, and it ends when it is dropped or the session is another one.
+priv layer Unwatched(id: u64, session: str): omp.core.Front needs { omp.core.Front, omp.core.Session, Memo } {
+    fn emit(event: omp.core.Event) { omp.core.Front.emit(event) }
+    fn approve(_prompt: omp.core.ApprovalPrompt) -> omp.core.ApprovalAnswer { omp.core.ApprovalAnswer { approval: .Deny } }
+    fn stopped() -> bool { !Memo.holds_ahead(id) || omp.core.Session.id() != session }
+}
+
+priv layer Counted(id: u64): omp.core.Llm needs { omp.core.Llm, Memo } {
+    fn prepare(messages: Vec<omp.core.Message>) -> Vec<omp.core.Message> { omp.core.Llm.prepare(messages) }
+    fn stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply {
+        let reply = omp.core.Llm.stream(req, on)
+        if reply.message.usage.total > 0 { Memo.accept_ahead(id) }
+        reply
+    }
+}
