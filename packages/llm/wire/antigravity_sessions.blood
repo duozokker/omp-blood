@@ -1,0 +1,130 @@
+namespace omp.llm.wire
+
+priv linear struct AgyBook { idle: Vec<Agy> }
+
+priv fn AgyBook.release(move book: std.sync.Mutex<AgyBook>) needs { AgyPorts, std.sys.Process } {
+    let AgyBook { idle } = std.sync.Mutex.into_inner(move book)
+    Vec.drain_with(move idle) { move a => Agy.stop(move a) }
+}
+
+priv fn agy_take(mut book: AgyBook, route: str, messages: Vec<omp.core.Message>) -> Option<Agy> needs { AgyPorts, std.sys.Clock, std.sys.Process } {
+    let i: u64 = 0
+    while i < book.idle.len() {
+        let age = agy_clock() - book.idle[i].held
+        if age < 600000 && book.idle[i].route != route { i += 1; continue }
+        let .Ok(a) = move (try book.idle.swap_remove(i)) else { break }
+        if age < 600000 && agy_matches(a,messages) && (try a.io.try_wait()) is .Ok(.None) { return .Some(move a) }
+        Agy.stop(move a)
+    }
+    .None
+}
+
+priv fn agy_clock() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1000000).to_i64() }
+
+priv fn agy_version(req: omp.core.ModelRequest) -> str {
+    let v = std.json.Value.parse(secret_of(req)) ?? .Null
+    let refresh = omp.core.text_or(v,"refreshToken","")
+    if refresh == "__remote__" { return aws_sha_hex(secret_of(req)) }
+    aws_sha_hex(refresh)
+}
+
+priv fn agy_route(req: omp.core.ModelRequest, cwd: str, dir: str, tools: Vec<omp.core.ToolSpec>) -> str {
+    let parts: Vec<str> = [req.session_id.clone(),dir.clone(),cwd.clone(),req.model.id.clone(),agy_version(req)]
+    for s in req.system { parts.push(s.clone()) }
+    for t in tools { parts.push(t.name.clone()); parts.push(t.description.clone()); parts.push(t.parameters.encode()) }
+    aws_sha_hex(std.json.encode(parts))
+}
+
+priv fn agy_digest(messages: Vec<omp.core.Message>, count: u64) -> str {
+    let transcript = ""
+    for i in 0..count {
+        let m = messages[i]
+        let parts: Vec<std.json.Value> = []
+        for b in m.content {
+            let item = omp.core.Obj.new()
+            match b {
+                .Text { text,.. } => { item.text("type","text"); item.text("text",text) },
+                .Thinking { text,.. } => { item.text("type","thinking"); item.text("thinking",text) },
+                .Image { data,mime,.. } => { item.text("type","image"); item.text("data",data); item.text("mimeType",mime) },
+                .Call(c) => { item.text("type","toolCall"); item.text("id",c.id); item.text("name",c.name); item.put("arguments",c.arguments.clone()) },
+                _ => continue,
+            }
+            parts.push(omp.core.Obj.done(move item))
+        }
+        let o = omp.core.Obj.new()
+        o.text("role",m.role.name())
+        o.list("content",move parts)
+        if m.role is .ToolResult {
+            o.text("toolCallId",m.call_id)
+            o.text("toolName",m.tool)
+            o.flag("isError",m.is_error)
+        }
+        transcript.push(omp.util.stable_json(omp.core.Obj.done(move o)))
+        transcript.push("\n")
+    }
+    aws_sha_hex(transcript)
+}
+
+priv fn agy_matches(a: Agy, messages: Vec<omp.core.Message>) -> bool {
+    if messages.len() <= a.count || a.digest != agy_digest(messages,a.count) { return false }
+    let start = a.count
+    if a.call is .Some(call) {
+        if !(messages[start].role is .ToolResult) || messages[start].call_id != call.id { return false }
+        start += 1
+    }
+    for i in start..messages.len() {
+        if !(messages[i].role is .User || messages[i].role is .Developer) { return false }
+    }
+    true
+}
+
+priv fn agy_delivery(m: omp.core.Message, late: bool) -> (std.json.Value,Vec<std.json.Value>) {
+    let bytes: u64 = 0
+    let has_image = false
+    for part in m.content {
+        match part { .Text { text,.. } => bytes += text.len(), .Image { .. } => has_image = true, _ => {} }
+    }
+    let whole = bytes > 8192 || late
+    let content: Vec<std.json.Value> = []
+    let prompt: Vec<std.json.Value> = []
+    let error = if m.is_error { " error=\"true\"" } else { "" }
+    let tag = "<tool_result id=${std.json.encode(m.call_id)} name=${std.json.encode(m.tool)}$error>"
+    if whole || has_image {
+        if late { prompt.push(agy_text("The previous turn stopped while the host was still running `${m.tool}`. That execution has now finished. This is its actual result; do not repeat the completed call.\n$tag")) }
+        else { prompt.push(agy_text(tag)) }
+    }
+    for part in m.content {
+        match part {
+            .Text { text,.. } => if whole { prompt.push(agy_text(text)) } else { content.push(agy_text(text)) },
+            .Image { data,mime,.. } => {
+                let image = omp.core.Obj.new()
+                image.text("type","image")
+                image.text("data",data)
+                image.text("mimeType",mime)
+                prompt.push(omp.core.Obj.done(move image))
+            },
+            _ => {},
+        }
+    }
+    if whole || has_image {
+        prompt.push(agy_text("</tool_result>"))
+        let what = if whole { "Full output" } else { "Images" }
+        content.push(agy_text("[$what delivered in the matching $tag prompt block]"))
+    }
+    let out = omp.core.Obj.new()
+    out.list("content",move content)
+    out.flag("isError",m.is_error)
+    (omp.core.Obj.done(move out),prompt)
+}
+
+priv fn agy_single(arch: str,req: omp.core.ModelRequest,on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { AgyPorts, http.Client, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env }
+{
+    let book: std.sync.Mutex<AgyBook> = std.sync.Mutex.new(AgyBook { idle: [] })
+    defer AgyBook.release(move book)
+    agy_stream(arch,book,req,on)
+}
+
+priv fn agy_release(move book: std.sync.Mutex<AgyBook>) needs { std.sys.Process, std.sys.Net, std.sys.Random } {
+    provide { LocalAgyPorts } { AgyBook.release(move book) }
+}

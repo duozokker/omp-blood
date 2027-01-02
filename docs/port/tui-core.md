@@ -89,7 +89,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-042 (P1) Legacy CSI/SS3 decode arrows, home/end, F1–F12 (`~` numbers 1–34), `CSI Z` = shift+tab, xterm modifier parameter (mask = n−1), lock bits ignored, hyper/meta rejected. packages/tui/src/driver/input/keys.ts:337
 - [x] TUI-043 (P1) Kitty `CSI code[:shifted[:base]];mods[:event];text u`: event 1 press, 2 repeat, 3 release; associated text wins; Caps Lock uppercases a letter's text; non-ASCII keys with modifiers take the base-layout key; keypad codes type their digit unmodified and navigate when modified; other private-use codes are ignored. packages/tui/src/driver/input/keys.ts:277
 - [x] TUI-044 (P1) xterm modifyOtherKeys `CSI 27;mods;code~` decodes like CSI-u. packages/tui/src/driver/input/keys.ts:354
-- [ ] TUI-045 (P1) Terminal replies never reach the editor: DA1, DA2, kitty flags, DECRPM, color scheme 997, DSR, CPR (only while one is pending), XTWINOPS 4/6/8/48, OSC 4/10/11/12 colors, OSC 99, iTerm cell size, XTVERSION, kitty graphics replies; unrecognized sequences are dropped with a debug log. packages/tui/src/driver/input/replies.ts:166
+- [x] TUI-045 (P1) Terminal replies never reach the editor: DA1, DA2, kitty flags, DECRPM, color scheme 997, DSR, CPR (only while one is pending), XTWINOPS 4/6/8/48, OSC 4/10/11/12 colors, OSC 99, iTerm cell size, XTVERSION, kitty graphics replies; unrecognized sequences are dropped with a debug log. packages/tui/src/driver/input/replies.ts:166
 - [x] TUI-046 (P1) Mouse: SGR `CSI <b;x;y M/m` (and legacy X10) gives 0-based row/col, left/middle/right/none, press/release/drag/move, wheel up/down/left/right, shift/alt/ctrl. packages/tui/src/driver/input/mouse.ts:23
 - [x] TUI-047 (P2) Byte 0x08 is `backspace`, or `ctrl+backspace` where the terminal sends it for that chord (Windows Terminal family). packages/tui/src/driver/input/keys.ts:72
 - [x] TUI-048 (P2) rxvt forms: `CSI a-e` = shift+arrows, `SS3 a-e` = ctrl+arrows, `CSI n$` shift and `CSI n^` ctrl variants; Linux console `ESC[[A-E` = F1–F5; application keypad `SS3 j-y`, `X`, `M` type digits, operators and Enter. packages/tui/src/driver/input/keys.ts:371
@@ -107,20 +107,20 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-057 (P1) Modes are queried with DECRQM 2026, 2048, 2031, 2004, 1010, 1011, 1007 and 2027 (not inside a multiplexer), plus XTVERSION and `CSI 16t`; iTerm2 cell size, Sixel geometry, OSC 99 support and the Glyph Protocol are asked where relevant. packages/tui/src/driver/process/terminal-input.ts:1032
 - [x] TUI-058 (P1) DECRPM answers switch features: 2026 synchronized output (env override wins), 2048 in-band resize, 2031 color-scheme reports, 2004 paste re-arm, 2027 grapheme clusters; 1010/1011 scroll-on-output are turned off and restored on exit; 1007 alternate scroll on the alternate screen. packages/tui/src/driver/process/terminal-input.ts:1453
 - [x] TUI-059 (P1) Terminal size comes from the OS (fallback 80×24) and follows resize events, SIGWINCH and in-band `CSI 48` reports, which also set the cell pixel size. packages/tui/src/driver/process/terminal-input.ts:887
-- [ ] TUI-060 (P1) Stop restores, in order: progress, focus and mouse reporting, modifyOtherKeys, win32 mode, in-band resize, color reports, restored modes, paste 2004/5522 off, cursor shape, normal keys, grapheme mode, then kitty pop `CSI <u`, title pop, WezTerm unicode pop; the previous raw state returns. packages/tui/src/driver/process/terminal-input.ts:836
+- [ ] TUI-060 (P1) Stop restores, in order: progress, focus and mouse reporting, modifyOtherKeys, win32 mode, in-band resize, color reports, restored modes, paste 2004/5522 off, cursor shape, normal keys, grapheme mode, then kitty pop `CSI <u`, title pop, WezTerm unicode pop; the previous raw state returns. packages/tui/src/driver/process/terminal-input.ts:836 — Blood’s terminal.Host registers the inverse writes in reverse order. The exact upstream restore order needs a change there.
 - [x] TUI-061 (P1) Restore also runs on process exit; a revoked tty (EIO, EBADF, ENXIO, ENOTTY) on leaving raw mode is ignored. packages/tui/src/driver/process/terminal-input.ts:864
 - [x] TUI-062 (P1) Before handing the terminal back, pending input is drained: writes flushed, then 50 ms idle (at most 1 s), so late replies do not land in the shell. packages/tui/src/driver/process/terminal-input.ts:547
 - [x] TUI-063 (P1) stdin end, close or error is reported once as a disconnect (`stdin ended`, `stdin closed`, `stdin failed`). packages/tui/src/driver/process/terminal-input.ts:872
 - [x] TUI-064 (P2) Inside tmux bracketed paste is re-enabled (`CSI ?2004h`) on the next key, mouse or focus-in after input, never during a paste. packages/tui/src/driver/process/terminal-input.ts:990
-- [ ] TUI-065 (P2) On a Herdr desktop pane an in-band size differing from the pty is replaced by the pty size after 500 ms. packages/tui/src/driver/process/terminal-input.ts:919
+- [x] TUI-065 (P2) On a Herdr desktop pane an in-band size differing from the pty is replaced by the pty size after 500 ms. packages/tui/src/driver/process/terminal-input.ts:919
 - [x] TUI-066 (P2) The window title is set with OSC 0 with control characters removed; the previous title is saved (`CSI 22;0t`) on first set and restored on stop. packages/tui/src/driver/process/terminal-input.ts:694
 - [x] TUI-067 (P2) Mouse tracking: click 1000, drag 1002, any 1003 with SGR 1006; focus reporting 1004 on request. packages/tui/src/driver/process/terminal-input.ts:706
 - [x] TUI-068 (P2) Taskbar progress: OSC `9;4;3` while busy, `9;4;0` when done, repeated every 1 s on terminals that need a keepalive. packages/tui/src/driver/process/terminal-input.ts:741
 - [x] TUI-069 (P2) The alternate screen re-pushes kitty flags (or modifyOtherKeys) on entry and pops and re-asserts them on return. packages/tui/src/driver/process/terminal-input.ts:797
-- [ ] TUI-070 (P2) Dark or light is taken from OSC 11 background luminance, or from color-scheme reports (`CSI ?997;1/2 n`), which trigger a debounced (100 ms) background re-query; under tmux the query is passed through and re-read after 100 ms; Zellij on macOS is not trusted. packages/tui/src/driver/process/terminal-input.ts:1367
-- [ ] TUI-071 (P2) WezTerm gets Unicode version 14 pushed for the session; terminals that need it have emoji presentation width measured with a CPR probe (advance 1 or 2 cells). packages/tui/src/driver/process/terminal-input.ts:1169
-- [ ] TUI-072 (P2) Sixel is enabled when DA1 lists attribute 4 and the geometry query succeeds (or local Windows Terminal), under tmux only if the client renders it; never when an image protocol is forced or already chosen. packages/tui/src/driver/process/terminal-input.ts:1324
-- [ ] TUI-073 (P2) The Windows Console is read through its own reader thread with VT input enabled and the previous console mode restored. packages/tui/src/driver/process/terminal-input.ts:154
+- [x] TUI-070 (P2) Dark or light is taken from OSC 11 background luminance, or from color-scheme reports (`CSI ?997;1/2 n`), which trigger a debounced (100 ms) background re-query; under tmux the query is passed through and re-read after 100 ms; Zellij on macOS is not trusted. packages/tui/src/driver/process/terminal-input.ts:1367
+- [x] TUI-071 (P2) WezTerm gets Unicode version 14 pushed for the session; terminals that need it have emoji presentation width measured with a CPR probe (advance 1 or 2 cells). packages/tui/src/driver/process/terminal-input.ts:1169
+- [x] TUI-072 (P2) Sixel is enabled when DA1 lists attribute 4 and the geometry query succeeds (or local Windows Terminal), under tmux only if the client renders it; never when an image protocol is forced or already chosen. packages/tui/src/driver/process/terminal-input.ts:1324
+- [ ] TUI-073 (P2) The Windows Console is read through its own reader thread with VT input enabled and the previous console mode restored. packages/tui/src/driver/process/terminal-input.ts:154 — The pinned Blood terminal.Host.wait returns ENOSYS on Windows. The separate Windows input reader is missing.
 - [ ] TUI-074 (P3) On native Windows console or WSL without kitty, win32-input-mode `CSI ?9001h` is enabled; kitty replaces it. packages/tui/src/driver/process/terminal-input.ts:1307
 - [ ] TUI-075 (P3) Cursor shape default/block/underline/bar is set with `CSI 0/2/4/6 SP q`. packages/tui/src/driver/process/terminal-input.ts:731
 - [ ] TUI-076 (P3) Without mode 2031, macOS watches the system appearance and re-queries at 25/50/100/250/500/1000 ms; Windows Terminal polls every 30 s. packages/tui/src/driver/process/terminal-input.ts:1129
@@ -151,11 +151,11 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 ### Driver lifecycle, disconnect, backpressure
 
 - [x] TUI-094 (P1) stdout error, stdin loss or stalled output marks the terminal dead: the screen is restored, a warning `pi-tui: terminal disconnected; stopping` is logged and the process ends with SIGHUP / exit code 129 (1000 ms grace). The port draws nothing while the terminal takes nothing, so no backlog grows: it waits, a signal ends it, and at the end it waits one second. packages/tui/src/driver/index.ts:223
-- [ ] TUI-095 (P1) A crash, signal or fatal error hands the terminal back (screen, cursor, input modes, raw mode, stdout/stderr) before the report is printed; a hard exit does it synchronously. packages/tui/src/driver/session.ts:27
-- [ ] TUI-096 (P2) While the output backlog exceeds 64 KiB (any backlog when the host owns the grid) frames are held and one repaint follows the drain; no progress for the stall limit disconnects. packages/tui/src/driver/index.ts:286
-- [ ] TUI-097 (P2) On hand-back, queued output is awaited while it makes progress (give up after 3 s without), then unsent frames are dropped and restore sequences re-emitted. packages/tui/src/driver/index.ts:415
-- [ ] TUI-098 (P2) On Ghostty with kitty images the first image output waits 100 ms after start. packages/tui/src/driver/index.ts:533
-- [ ] TUI-099 (P2) Resize scrollback policy: `PI_TUI_RESIZE_SCROLLBACK` = rebuild|append|preserve (driver default preserve; the `tui.resizeScrollback` setting default is rebuild); `PI_TUI_RESIZE_IN_PLACE` = 1/0 forces in-place repaint, else Warp, Herdr. packages/tui/src/driver/index.ts:182
+- [ ] TUI-095 (P1) A crash, signal or fatal error hands the terminal back (screen, cursor, input modes, raw mode, stdout/stderr) before the report is printed; a hard exit does it synchronously. packages/tui/src/driver/session.ts:27 — Blood prints the crash header before terminal cleanup. The stack trace follows cleanup.
+- [ ] TUI-096 (P2) While the output backlog exceeds 64 KiB (any backlog when the host owns the grid) frames are held and one repaint follows the drain; no progress for the stall limit disconnects. packages/tui/src/driver/index.ts:286 — The synchronous writer holds one frame in flight. Its stall watchdog does not provide upstream’s 64 KiB backlog threshold and single repaint after draining.
+- [x] TUI-097 (P2) On hand-back, queued output is awaited while it makes progress (give up after 3 s without), then unsent frames are dropped and restore sequences re-emitted. packages/tui/src/driver/index.ts:415
+- [x] TUI-098 (P2) On Ghostty with kitty images the first image output waits 100 ms after start. packages/tui/src/driver/index.ts:533
+- [x] TUI-099 (P2) Resize scrollback policy: `PI_TUI_RESIZE_SCROLLBACK` = rebuild|append|preserve (driver default preserve; the `tui.resizeScrollback` setting default is rebuild); `PI_TUI_RESIZE_IN_PLACE` = 1/0 forces in-place repaint, else Warp, Herdr. packages/tui/src/driver/index.ts:182
 - [ ] TUI-100 (P3) `PI_TUI_WRITE_LOG=<path>` logs every written byte. packages/tui/src/driver/index.ts:154
 
 ### Output writer: inline screen and scrollback
@@ -217,7 +217,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-141 (P1) Code is coloured with 11 theme colours (comment, keyword, function, variable, string, number, type, operator, punctuation, inserted, deleted); an unknown language is shown uncoloured. crates/natives/src/highlight.rs:409
 - [x] TUI-142 (P1) Language names resolve by the alias table first (ts, js, py, rs, sh, yml, dockerfile, just, …), then grammar name or extension, case-insensitive. crates/natives/src/highlight.rs:244
-- [ ] TUI-143 (P2) Streaming code is highlighted incrementally by whole lines with the parser state carried; the result equals highlighting at once, the unfinished last line is previewed without committing. crates/natives/src/highlight.rs:646
+- [x] TUI-143 (P2) Streaming code is highlighted incrementally by whole lines with the parser state carried; the result equals highlighting at once, the unfinished last line is previewed without committing. crates/natives/src/highlight.rs:646
 - [x] TUI-144 (P2) File paths map to a language by extension or special name. packages/tui/src/text/lang.ts:7
 
 ### Markdown: blocks
@@ -230,6 +230,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-150 (P1) `diff`/`patch` fences colour headers, hunks, added, removed and note lines, take the file path from the headers or info string, and separate files. packages/tui/src/text/markdown/diff-fence.ts:30
 - [x] TUI-151 (P1) Tables are box-drawn with alignment; columns take natural width, else shrink toward their longest word (cap 30) and wrap; narrower than one cell per column shows the raw source. packages/tui/src/text/markdown/table.ts:80
 - [ ] TUI-152 (P2) `mermaid` fences draw as box art in theme colours, choosing among authored, TD and LR layouts the one that fits the width with fewest rows; a failed render shows the code. packages/tui/src/text/markdown/mermaid.ts:60
+  Flowchart chains and branches (TD, TB, LR) agree with ten upstream renders. Other diagram types, cycles and reverse layouts still fall back to code.
 - [x] TUI-153 (P2) A thematic break is at most 80 cells and uses `═`, `━`, `─` or `—` by the source character. packages/tui/src/text/markdown/render.ts:840
 - [x] TUI-154 (P2) HTML made only of formatting tags (lists, p, br, code, hr, blockquote) draws as that structure; other HTML shows as written. packages/tui/src/text/markdown/render.ts:252
 - [ ] TUI-155 (P2) `:::note|tip|important|warning|caution|insight [title]` (aliases info, hint, warn, danger, error), GitHub `> [!KIND]` and `<details>` render as callouts with a `┃` bar, icon and tone, or folds with `▾`. packages/tui/src/text/markdown/directives.ts:60
@@ -246,16 +247,16 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-163 (P1) The unterminated last table row is held or its open cell kept from resizing columns; rows above keep their layout. packages/tui/src/text/markdown/table.ts:80
 - [x] TUI-164 (P1) Only blocks that can no longer change are committed to scrollback: blocks before the last one separated by a blank line, not a continuable list, open math or unclosed fence; open code fence lines already followed by another line are final. packages/tui/src/text/markdown/render.ts:1270
 - [x] TUI-165 (P2) Hex colours (6 digits, or 3 with a letter) get a swatch; 7–40 hex commit hashes (with a digit and a letter) become a commit chip link. packages/tui/src/text/markdown/inline.ts:90
-- [ ] TUI-166 (P2) `path:line[:col]` or `path:line-end` references (a slash or a file extension required) are recognised, also in code spans, and linked. packages/tui/src/text/markdown/location.ts:40
+- [x] TUI-166 (P2) `path:line[:col]` or `path:line-end` references (a slash or a file extension required) are recognised, also in code spans, and linked. packages/tui/src/text/markdown/location.ts:40
 - [x] TUI-167 (P2) A lone bare closing fence after prose, followed by a heading and table (Gemini), is dropped in finished documents. packages/tui/src/text/markdown/stream.ts:330
 - [ ] TUI-168 (P3) Links whose scheme an extension registered draw the label only, underlined, and are clickable inside the host without being sent to the terminal. packages/tui/src/text/markdown/links.ts:20
 
 ### LaTeX
 
-- [ ] TUI-169 (P2) Inline math in prose (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`, bare math environments, color commands) is converted to Unicode symbols and scripts, `a/b` fractions, SGR styles; scripts without glyphs become `^(…)`/`_(…)`. packages/tui/src/text/latex.ts:1
-- [ ] TUI-170 (P2) Display math draws 2-D: stacked fractions, roofed radicals, limits on big operators, matrices and cases in stretched delimiters, aligned rows; anything fitting one row equals the inline form. packages/tui/src/text/latex-block.ts:1
-- [ ] TUI-171 (P2) xcolor expressions and HTML/RGB/rgb/gray/cmyk/cmy models colour math (truecolor or nearest 256). packages/tui/src/text/latex/inline.ts:40
-- [ ] TUI-172 (P2) Symbol, operator and font tables (`\mathbb`, `\mathcal`, …) match upstream exactly. packages/tui/src/text/latex/symbols.ts:1
+- [x] TUI-169 (P2) Inline math in prose (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`, bare math environments, color commands) is converted to Unicode symbols and scripts, `a/b` fractions, SGR styles; scripts without glyphs become `^(…)`/`_(…)`. packages/tui/src/text/latex.ts:1
+- [x] TUI-170 (P2) Display math draws 2-D: stacked fractions, roofed radicals, limits on big operators, matrices and cases in stretched delimiters, aligned rows; anything fitting one row equals the inline form. packages/tui/src/text/latex-block.ts:1
+- [x] TUI-171 (P2) xcolor expressions and HTML/RGB/rgb/gray/cmyk/cmy models colour math (truecolor or nearest 256). packages/tui/src/text/latex/inline.ts:40
+- [x] TUI-172 (P2) Symbol, operator and font tables (`\mathbb`, `\mathcal`, …) match upstream exactly. packages/tui/src/text/latex/symbols.ts:1
 
 ### Diffs
 

@@ -1,0 +1,245 @@
+/// Cursor's run over HTTP/2: one stream that stays open in both directions.
+namespace omp.llm.wire
+
+/// The code of a trouble that says the way there speaks no HTTP/2. Nothing was sent yet, so HTTP/1.1 may take the run over.
+pub const CURSOR_NO_HTTP2: str = "NO_HTTP2"
+priv const CURSOR_CONNECT_MS: u64 = 30_000
+/// A blob may be a whole history with its pictures.
+priv const CURSOR_SEND_MOST: u64 = 268_435_456
+priv const CURSOR_FLUSH_MS: u64 = 60_000
+
+/// How long a run waits for its tools.
+priv const CURSOR_OPEN_MS: u64 = 1_800_000
+/// Cursor sends beats too. A connection that waited and now says nothing at all for this long is dead.
+priv const CURSOR_DEAD_MS: u64 = 30_000
+
+priv linear struct CursorPipe { socket: http.H2Socket, stream: u32, key: str, since: u64, rest: Vec<u8> }
+
+/// The runs that wait for tools, one for a session.
+pub linear struct CursorRuns { priv open: Vec<CursorPipe> }
+
+pub fn CursorRuns.book() -> std.sync.Mutex<CursorRuns> { std.sync.Mutex.new(CursorRuns { open: [] }) }
+
+pub fn CursorRuns.release(move runs: std.sync.Mutex<CursorRuns>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let CursorRuns { open } = std.sync.Mutex.into_inner(move runs)
+    Vec.drain_with(move open) { move p => CursorPipe.close(move p) }
+}
+
+/// The session's run; those that waited for too long are closed on the way.
+priv fn CursorRuns.take(mut runs: CursorRuns, key: str) -> Option<CursorPipe> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < runs.open.len() {
+        if now < runs.open[i].since + CURSOR_OPEN_MS * 1_000_000 {
+            i += 1
+            continue
+        }
+        let .Ok(old) = move (try runs.open.swap_remove(i)) else { break }
+        CursorPipe.close(move old)
+    }
+    for at in 0..runs.open.len() {
+        if runs.open[at].key == key { return match move (try runs.open.swap_remove(at)) { .Ok(p) => .Some(move p), .Err(_) => .None } }
+    }
+    .None
+}
+
+pub fn cursor_no_http2(why: str) -> omp.llm.Trouble {
+    let t = omp.llm.Trouble.of(.Network, why)
+    t.failure.code = CURSOR_NO_HTTP2.clone()
+    t
+}
+
+/// A server that answered without HTTP/2 will do so again; a connection that broke may have had another reason.
+priv fn cursor_connect_trouble(e: http.FetchError, base: str) -> omp.llm.Trouble {
+    match e {
+        .Cancelled {} => omp.llm.aborted(),
+        .Tls { err: .Cert { .. } } | .BadUrl { .. } => {
+            let t = omp.llm.Trouble.of(.Network, "Connection error: $e.")
+            t.failure.final = true
+            t
+        },
+        .Tls { err: .Protocol { rule: .NoApplicationProtocol, .. } } | .Tls { err: .Alert { code: 120, .. } } => cursor_no_http2("Cursor run transport could not negotiate HTTP/2 with $base: \"h2 is not supported\". The TLS handshake did not negotiate h2 via ALPN, typically because a TLS-intercepting proxy stripped ALPN. Use Cursor transport mode auto or http1 so the official RunSSE/BidiAppend path can run."),
+        _ => cursor_no_http2("Connection error: $e."),
+    }
+}
+
+priv fn cursor_wire_trouble(e: http.FetchError) -> omp.llm.Trouble {
+    match e {
+        .Cancelled {} => omp.llm.aborted(),
+        _ => {
+            let t = omp.llm.Trouble.of(.Network, "Connection error: $e.")
+            t.is_transient = true
+            t
+        },
+    }
+}
+
+priv fn cursor_frame_trouble(e: http.H2Error) -> omp.llm.Trouble {
+    let t = omp.llm.Trouble.of(.Network, "Connection error: $e.")
+    t.is_transient = true
+    t
+}
+
+priv fn cursor_open_pipe(call: CursorCall) -> CursorPipe
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { omp.llm.Trouble }
+{
+    let url = match (try http.parse_url("${call.base}/agent.v1.AgentService/Run")) { .Ok(u) => u, .Err(_) => fail bad_request("Cursor's address cannot be read") }
+    let is_secure = url.scheme is .Https
+    let roots = if is_secure { match move (try tls.TrustStore.system()) { .Ok(r) => r, .Err(e) => fail cursor_connect_trouble(.Tls { err: e }, call.base) } } else { tls.TrustStore.new() }
+    let config = http.H2Config.streaming()
+    config.max_send_body = CURSOR_SEND_MOST
+    config.max_send_buffered = CURSOR_SEND_MOST
+    // The address is the one the user configured, like that of every other request.
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let socket = match move (try http.H2Socket.connect(url, policy, roots, config, http.read_deadline(std.sys.Clock.now(), CURSOR_CONNECT_MS))) { .Ok(s) => s, .Err(e) => fail cursor_connect_trouble(e, call.base) }
+    let authority = if url.port != 0u16 && url.port != http.default_port(url.scheme) { "${url.host}:${url.port}" } else { url.host.clone() }
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"), http.H2Field.new(":scheme", if is_secure { "https" } else { "http" }), http.H2Field.new(":authority", authority)
+        http.H2Field.new(":path", "/agent.v1.AgentService/Run"),
+    ]
+    for (k, v) in call.headers { fields.push(http.H2Field.new(std.text.ascii_lower_str(k), v)) }
+    fields.push(http.H2Field.new("te", "trailers"))
+    match (try socket.open_stream(move fields, false)) {
+        .Ok(stream) => CursorPipe { socket: move socket, stream, key: call.key.clone(), since: 0, rest: [] },
+        .Err(e) => {
+            http.H2Socket.close(move socket)
+            fail cursor_frame_trouble(e)
+        },
+    }
+}
+
+priv fn CursorPipe.close(move p: CursorPipe) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let CursorPipe { socket, stream, .. } = move p
+    if socket.has_stream(stream) {
+        socket.cancel(stream)
+        let _ = try socket.flush(http.read_deadline(std.sys.Clock.now(), 200))
+    }
+    http.H2Socket.close(move socket)
+}
+
+priv fn CursorPipe.send(mut p: CursorPipe, messages: Vec<Vec<u8>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { omp.llm.Trouble } {
+    for m in messages {
+        // The server may have ended its side already; then nobody reads this.
+        if !p.socket.has_stream(p.stream) { return }
+        if (try p.socket.send_data(p.stream, connect_frame(m.view_of(), 0u8).view_of(), false)) is .Err(e) { fail cursor_frame_trouble(e) }
+    }
+    if (try p.socket.flush(http.read_deadline(std.sys.Clock.now(), CURSOR_FLUSH_MS))) is .Err(e) { fail cursor_wire_trouble(e) }
+}
+
+/// What one look at the connection brought.
+priv enum CursorSeen { Nothing, Data { data: Vec<u8>, is_last: bool }, Silence, End }
+
+priv fn cursor_grpc_trouble(fields: Vec<http.H2Field>) -> Option<omp.llm.Trouble> {
+    let status = http.h2_text(fields, "grpc-status") ?? ""
+    if status.is_empty() || status == "0" { return .None }
+    let said = http.h2_text(fields, "grpc-message") ?? ""
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, said)
+    .Some(omp.llm.text_trouble("gRPC error $status: $plain", ""))
+}
+
+priv fn CursorPipe.look(mut p: CursorPipe, until: u64) -> CursorSeen needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { omp.llm.Trouble } {
+    let polled: http.H2Poll = try { p.socket.poll_stream(until)? } catch {
+        http.H2Error { stream, code } => fail cursor_frame_trouble(http.H2Error { stream, code }),
+        http.FetchError.Cancelled {} => fail omp.llm.aborted(),
+        _ => fail cursor_wire_trouble(.Short {}),
+    }
+    match polled {
+        .Timeout => .Silence,
+        .Progress => .Nothing,
+        .Eof => .End,
+        .Event(.Headers { headers, end_stream, .. }) => {
+            let status = (http.h2_text(headers, ":status") ?? "200").parse_u64() ?? 200
+            if status < 200 || status > 299 { fail cursor_http_trouble("Cursor Run", status) }
+            if !end_stream { return .Nothing }
+            if cursor_grpc_trouble(headers) is .Some(t) { fail t }
+            .End
+        },
+        .Event(.Data { stream, bytes, end_stream }) => {
+            if !end_stream && !bytes.is_empty() { let _ = try p.socket.release_stream_capacity(stream, bytes.len()) }
+            .Data { data: bytes.clone(), is_last: end_stream }
+        },
+        .Event(.Trailers { trailers, .. }) => {
+            if cursor_grpc_trouble(trailers) is .Some(t) { fail t }
+            .End
+        },
+        .Event(.Reset { code, .. }) => if code == 0u32 { .End } else { fail cursor_frame_trouble(http.H2Error { stream: p.stream, code: .Cancel }) },
+        .Event(_) => .Nothing,
+    }
+}
+
+priv fn CursorPipe.talk(mut p: CursorPipe, call: CursorCall, hear: CursorNews -> CursorSay) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { omp.llm.Trouble } {
+    let goes_on = call.answers is .Some(_)
+    p.send(match call.answers { .Some(answers) => answers.clone(), .None => [call.first.clone()] })?
+    if !p.rest.is_empty() {
+        let early = hear(.Bytes { data: p.rest.clone() })
+        p.rest = early.rest.clone()
+        if early.ends { return early.parks }
+        p.send(early.send)?
+    }
+    let heard = std.time.Timer.start()
+    let bytes_at = std.time.Timer.start()
+    let beat = std.time.Timer.start()
+    let has_progress = false
+    let was_quiet = false
+    loop {
+        let is_last = false
+        let say = match p.look(http.read_deadline(std.sys.Clock.now(), CURSOR_LOOK_MS))? {
+            .End => return false,
+            .Nothing => CursorSay {},
+            .Silence => if !was_quiet && bytes_at.elapsed_ms() >= CURSOR_QUIET_MS {
+                was_quiet = true
+                hear(.Quiet)
+            } else { CursorSay {} },
+            .Data { data, is_last: last } => {
+                is_last = last
+                was_quiet = false
+                goes_on = false
+                bytes_at = std.time.Timer.start()
+                hear(.Bytes { data: data.clone() })
+            },
+        }
+        if say.ends || is_last {
+            // What the turn still had to say goes out before the connection rests.
+            if say.parks && !is_last && !say.send.is_empty() { p.send(say.send)? }
+            p.rest = say.rest.clone()
+            return say.parks && !is_last
+        }
+        if goes_on && bytes_at.elapsed_ms() >= CURSOR_DEAD_MS { fail cursor_no_run() }
+        if beat.elapsed_ms() >= CURSOR_BEAT_MS {
+            beat = std.time.Timer.start()
+            say.send.push(cursor_beat())
+        }
+        if !say.send.is_empty() { p.send(say.send)? }
+        if say.is_progress {
+            has_progress = true
+            heard = std.time.Timer.start()
+        }
+        if cursor_silence(call.patience, heard, has_progress) is .Some(t) { fail t }
+    }
+}
+
+/// Carries one run until it ends or waits for tools. A run that waits stays in `runs`, and a call with `answers` goes on with it.
+pub fn cursor_over_http2(runs: std.sync.Mutex<CursorRuns>, call: CursorCall, hear: CursorNews -> CursorSay)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { omp.llm.Trouble }
+{
+    // A new run of the session ends the one that waited.
+    let p = match move runs.with({ mut r => r.take(call.key) }) {
+        .Some(old) => if call.answers is .Some(_) { move old } else {
+            CursorPipe.close(move old)
+            cursor_open_pipe(call)?
+        },
+        .None => if call.answers is .Some(_) { fail cursor_no_run() } else { cursor_open_pipe(call)? },
+    }
+    match (try p.talk(call, hear)) {
+        .Ok(stays) if stays && !call.key.is_empty() => {
+            p.since = std.sys.Clock.now()
+            runs.with { mut r => r.open.push_linear(move p) }
+        },
+        .Ok(_) => CursorPipe.close(move p),
+        .Err(e) => {
+            CursorPipe.close(move p)
+            fail e.clone()
+        },
+    }
+}

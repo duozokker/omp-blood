@@ -1,0 +1,394 @@
+/// Whole runs over both ways to Cursor, against servers of their own on this machine. What they say was encoded by upstream.
+namespace omp.llm.wire
+
+/// One run as the server plays it: everything it says at once, then, when `waits` messages came back, what it says `later` and its last words. Empty ones cut the line.
+priv struct RoadVisit { says: Vec<Vec<u8>>, waits: u64 = 0, last: str = "{}", later: Vec<Vec<u8>> = [] }
+
+/// What the server heard in a run, beats left out: the first message and the answers, in order.
+priv struct RoadHeard { runs: Vec<Vec<Vec<u8>>> = [], headers: Vec<str> = [] }
+
+priv fn road_is_beat(m: [u8]) -> bool { m == cursor_beat().view_of() }
+
+priv fn road_until() -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), 8_000) }
+
+priv fn road_frames(says: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in says { out.push_bytes(connect_frame(s.view_of(), 0u8).view_of()) }
+    out
+}
+
+priv fn road_last(v: RoadVisit) -> Vec<u8> { if v.last.is_empty() { [] } else { connect_frame(std.bytes.of_str(v.last), 2u8) } }
+
+// HTTP/2
+
+priv fn road_h2_visit(move fd: std.os.Fd, v: RoadVisit, mut heard: RoadHeard) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Ok(sock) = move (try http.H2Socket.accept(move fd, http.H2Config.streaming())) else { return }
+    let _: Option<()> = try road_h2_talk(mut sock, v, mut heard)
+    http.H2Socket.close(move sock)
+}
+
+priv fn road_h2_talk(mut sock: http.H2Socket, v: RoadVisit, mut heard: RoadHeard) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError, http.H2Error } {
+    let until = road_until()
+    let frames = ConnectFrames {}
+    let got: Vec<Vec<u8>> = []
+    let is_done = false
+    while sock.next_stream(until)? is .Some(event) {
+        match event {
+            .Headers { stream, headers, .. } => {
+                for h in headers { heard.headers.push("${std.text.from_utf8_lossy(h.name.view_of())}: ${std.text.from_utf8_lossy(h.value.view_of())}") }
+                sock.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "application/connect+proto")], false)?
+            },
+            .Data { stream, bytes, .. } => {
+                sock.release_stream_capacity(stream, bytes.len())?
+                let had = got.len()
+                frames.push(bytes)
+                while (try frames.next()) is .Ok(.Some(f)) { if !road_is_beat(f.payload.view_of()) { got.push(f.payload.clone()) } }
+                if had == 0 && !got.is_empty() { sock.send_data(stream, road_frames(v.says).view_of(), false)? }
+                if !is_done && got.len() > v.waits {
+                    is_done = true
+                    sock.send_data(stream, road_frames(v.later).view_of(), false)?
+                    sock.send_data(stream, road_last(v).view_of(), true)?
+                    sock.flush(until)?
+                    heard.runs.push(got.clone())
+                }
+            },
+            .Reset { .. } | .GoAway { .. } => break,
+            _ => {},
+        }
+    }
+    if !is_done { heard.runs.push(got) }
+}
+
+// HTTP/1.1
+
+/// A request: its path and its body.
+priv fn road_request(mut sock: http.Socket, mut heard: RoadHeard) -> (str, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let until = road_until()
+    let path = ""
+    let size: u64 = 0
+    loop {
+        let .Some(line) = sock.read_line_str(8_192, until)? else { return ("", []) }
+        if line.is_empty() { break }
+        if path.is_empty() { path = line.split(" ")[1].clone() } else { heard.headers.push(std.text.ascii_lower_str(line)) }
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("content-length: ") { size = low[16..low.len()].parse_u64() ?? 0 }
+    }
+    let body = std.bytes.Bytes.new()
+    while body.len() < size { if sock.read(mut body, size - body.len(), until)? == 0 { break } }
+    (path, body.view_of().to_vec())
+}
+
+priv fn road_accept(listener: std.os.Fd) -> http.Socket needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } { http.Socket.from_fd(std.sys.Net.accept(listener)?)? }
+
+priv fn road_h1_visit(listener: std.os.Fd, v: RoadVisit, mut heard: RoadHeard) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let got: Vec<(u64, Vec<u8>)> = []
+    road_h1_append(listener, mut heard, mut got)?
+    let sse = road_accept(listener)?
+    defer sse.close()
+    let (path, _) = road_request(mut sse, mut heard)?
+    assert path == "/agent.v1.AgentService/RunSSE"
+    sse.write_all("HTTP/1.1 200 OK\r\nContent-Type: application/connect+proto\r\nConnection: close\r\n\r\n", road_until())?
+    sse.write_all(road_frames(v.says).view_of(), road_until())?
+    while got.len() <= v.waits { road_h1_append(listener, mut heard, mut got)? }
+    sse.write_all(road_last(v).view_of(), road_until())?
+    // Appends travel side by side, so they may come in any order.
+    let run: Vec<Vec<u8>> = []
+    for n in 0..got.len() { for (number, data) in got { if number == n { run.push(data.clone()) } } }
+    heard.runs.push(run)
+}
+
+priv fn road_h1_append(listener: std.os.Fd, mut heard: RoadHeard, mut got: Vec<(u64, Vec<u8>)>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let sock = road_accept(listener)?
+    defer sock.close()
+    let (path, body) = road_request(mut sock, mut heard)?
+    assert path == "/aiserver.v1.BidiService/BidiAppend"
+    let m = CursorMessage.open(body.view_of()) ?? CursorMessage {}
+    got.push((m.uint(3), m.data(4)))
+    sock.write_all("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", road_until())?
+}
+
+// Both
+
+/// `Wired` is the way the program takes, over `Lines`.
+priv enum RoadWay { Fast, Slow, Fallback, Wired }
+
+priv struct RoadPlay { heard: RoadHeard, replies: Vec<omp.core.Reply>, fast: u64 }
+
+/// Plays `turns` requests of one session against these visits.
+priv fn road_play(way: RoadWay, visits: Vec<RoadVisit>, turns: u64, tools: Vec<omp.core.ToolSpec>) -> RoadPlay
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, omp.llm.Learned, omp.llm.Lines } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let replies: Vec<omp.core.Reply> = []
+    let fast: u64 = 0
+    let is_fast = way is .Fast | .Wired
+    let heard = scope {
+        let server = fork {
+            let all = RoadHeard {}
+            for v in visits {
+                if is_fast { if move (try std.sys.Net.accept(listener)) is .Ok(fd) { road_h2_visit(move fd, v, mut all) } } else { road_h1_visit(listener, v, mut all) ?? () }
+            }
+            all
+        }
+        let runs = CursorRuns.book()
+        defer CursorRuns.release(move runs)
+        let req = ask(caught_model(omp.core.at(omp.core.at(cursor_recorded(), "models") ?? .Null, "composer") ?? .Null))
+        req.model.base_url = "http://127.0.0.1:$port"
+        req.session_id = "s-road"
+        req.system = ["Be brief."]
+        req.messages = [omp.core.Message.user("Go.", 1)]
+        req.tools = tools.clone()
+        for i in 0..turns {
+            let r = road_turn(way, runs, req, mut fast)
+            req.messages.push(r.message.clone())
+            let calls = r.message.calls()
+            for call in calls { req.messages.push(omp.core.Message { role: .ToolResult, call_id: call.id.clone(), tool: call.name.clone(), content: [omp.core.Block.text("noted")] }) }
+            if calls.is_empty() { req.messages.push(omp.core.Message.user("Turn $i", 2)) }
+            replies.push(r)
+        }
+        std.tasks.Task.join_ok(move server)
+    }
+    RoadPlay { heard, replies, fast }
+}
+
+priv fn road_turn(way: RoadWay, runs: std.sync.Mutex<CursorRuns>, req: omp.core.ModelRequest, mut fast: u64) -> omp.core.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, omp.llm.Learned, omp.llm.Lines }
+{
+    let config = omp.llm.LlmConfig { first_event_ms: 5_000, idle_ms: 5_000, max_retry_delay_ms: 1 }
+    if way is .Slow | .Wired { return cursor_stream(config, req, { _ => true }) }
+    let t = CursorTurn.new(req, "")
+    let end = try cursor_drive(config, req, mut t, { call, hear =>
+        if way is .Fast { (try cursor_over_http2(runs, call, hear)).err() } else {
+            cursor_on_a_road("", call, { _, _ =>
+                fast += 1
+                .Some(cursor_no_http2("\"h2 is not supported\""))
+            }, hear)
+        }
+    }, { _ => true })
+    match end { .Ok(_) => whole_reply(t.draft.clone(), req.model, { _ => true }), .Err(trouble) => broken_reply(t.draft.clone(), trouble, req.model, { _ => true }) }
+}
+
+priv fn road_case(name: str) -> std.json.Value needs { std.sys.Fs } {
+    for c in omp.core.items_at(cursor_plays(), "cases") { if omp.core.text_or(c, "name", "") == name { return c.clone() } }
+    .Null
+}
+
+priv fn road_bytes(list: Vec<std.json.Value>) -> Vec<Vec<u8>> { list.map({ v => cursor_plain(if v is .Str(s) { s } else { "" }) }) }
+
+priv fn road_sent(c: std.json.Value) -> Vec<std.json.Value> { omp.core.items_at(omp.core.at(c, "want") ?? .Null, "sent") }
+
+priv fn road_visit(c: std.json.Value) -> RoadVisit { RoadVisit { says: road_bytes(omp.core.items_at(c, "play")), waits: road_sent(c).len() } }
+
+priv fn road_same(way: RoadWay, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, omp.llm.Learned, omp.llm.Lines } fails { std.sys.IoError } {
+    let c = road_case(name)
+    let p = road_play(way, [road_visit(c)], 1, [])?
+    assert p.replies[0].failure is .None && p.heard.runs.len() == 1
+    let answers = p.heard.runs[0].clone()
+    let first = CursorMessage.open(answers[0].view_of()) ?? CursorMessage {}
+    assert first.has(1)
+    assert cursor_same_list(name, answers.view_of()[1..answers.len()].to_vec(), road_sent(c))
+    let got = cursor_shown(omp.core.items_at(p.replies[0].message.to_json(), "content"), false)
+    assert got == cursor_shown(omp.core.items_at(omp.core.at(c, "want") ?? .Null, "content"), false)
+}
+
+test "cursor: a run over HTTP/2 answers the server as upstream does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, http.Client.Stub(.empty()), omp.llm.Learned.Memory, omp.llm.Lines.None } {
+        for name in ["text, thoughts and usage", "blobs", "query search", "frame unknown"] { road_same(.Fast, name)? }
+        let p = road_play(.Fast, [road_visit(road_case("blobs"))], 1, [])?
+        for h in [":path: /agent.v1.AgentService/Run", "content-type: application/connect+proto", "te: trailers", "authorization: Bearer k"] { assert p.heard.headers.contains(h) }
+    }
+}
+
+test "cursor: a run over HTTP/1.1 sends its messages as numbered requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, omp.llm.Learned.Memory, omp.llm.Lines.None, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        for name in ["text, thoughts and usage", "blobs", "query search", "frame unknown"] { road_same(.Slow, name)? }
+    }
+}
+
+test "cursor: where HTTP/2 does not get through, HTTP/1.1 is taken and remembered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, omp.llm.Learned.Memory, omp.llm.Lines.None, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let v = road_visit(road_case("text, thoughts and usage"))
+        let p = road_play(.Fallback, [v.clone(), v], 2, [])?
+        assert p.replies.all({ r => r.failure is .None }) && p.heard.runs.len() == 2 && p.fast == 1
+    }
+}
+
+test "cursor: a broken run goes on from the state the server told last" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, http.Client.Stub(.empty()), omp.llm.Learned.Memory, omp.llm.Lines.None } {
+        let state = cursor_texts([(2, "a state"), (1, "")])
+        let end = road_visit(road_case("no usage at the end"))
+        let p = road_play(.Fast, [RoadVisit { says: [cursor_wrap(3, state)], last: "" }, end], 1, [])?
+        assert p.replies[0].failure is .None && p.heard.runs.len() == 2
+        let second = (CursorMessage.open(p.heard.runs[1][0].view_of()) ?? CursorMessage {}).inner(1)
+        // The state goes back as it came, and nothing is asked a second time.
+        assert second.data(1) == state && second.inner(2).has(2) && p.heard.headers.any({ h => h.starts_with("x-original-request-id: ") })
+    }
+}
+
+test "cursor: a run that waits for a tool goes on with its result on the same connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, http.Client.Stub(.empty()), omp.llm.Learned.Memory, omp.llm.Lines.None } {
+        let plays = road_bytes(omp.core.items_at(road_case("tool mcp 0"), "play"))
+        let tools = cursor_specs(omp.core.items_at(cursor_plays(), "tools"))
+        let later = road_bytes(omp.core.items_at(road_case("no usage at the end"), "play"))
+        let p = road_play(.Fast, [RoadVisit { says: [plays[0].clone()], waits: 1, later: later.clone() }], 2, tools)?
+        let calls = p.replies[0].message.calls()
+        assert p.replies[0].message.stop == .ToolUse && calls.len() == 1 && calls[0].name == "note"
+        assert p.replies[1].failure is .None && p.replies[1].message.stop == .Stop && p.heard.runs.len() == 1
+        assert cursor_same_list("the result", [p.heard.runs[0][1].clone()], [road_sent(road_case("tool mcp 0"))[0].clone()])
+        // The connection is gone: the history with the result goes into a new run.
+        let q = road_play(.Fast, [RoadVisit { says: [plays[0].clone()], last: "" }, RoadVisit { says: later }], 2, tools)?
+        assert q.replies[0].message.stop == .ToolUse && q.replies[1].failure is .None && q.heard.runs.len() == 2
+        assert (CursorMessage.open(q.heard.runs[1][0].view_of()) ?? CursorMessage {}).has(1)
+    }
+}
+
+priv fn road_tell(says: Vec<Vec<u8>>, hear: CursorNews -> CursorSay) {
+    let _ = hear(.Bytes { data: road_frames(says) })
+    let _ = hear(.Quiet)
+}
+
+/// Plays one request without a connection: `way` says what the n-th connection brings, or how it breaks.
+priv fn road_scripted(req: omp.core.ModelRequest, mut calls: Vec<CursorCall>, way: (u64, CursorCall) -> Result<Vec<Vec<u8>>, omp.llm.Trouble>) -> omp.core.Message
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, omp.llm.Learned } fails { omp.llm.Trouble }
+{
+    let t = CursorTurn.new(req, "")
+    let end = try cursor_drive(omp.llm.LlmConfig { max_retry_delay_ms: 1 }, req, mut t, { call, hear =>
+        calls.push(call.clone())
+        match way(calls.len(), call) {
+            .Ok(says) => {
+                road_tell(says, hear)
+                .None
+            },
+            .Err(e) => .Some(e.clone()),
+        }
+    }, { _ => true })
+    end?
+    t.draft.message.clone()
+}
+
+priv fn road_ask() -> omp.core.ModelRequest needs { std.sys.Fs } {
+    let req = ask(caught_model(omp.core.at(omp.core.at(cursor_recorded(), "models") ?? .Null, "composer") ?? .Null))
+    req.session_id = "s-script"
+    req.tools = cursor_specs(omp.core.items_at(cursor_plays(), "tools"))
+    req
+}
+
+priv fn road_conversation(call: CursorCall) -> str { (CursorMessage.open(call.first.view_of()) ?? CursorMessage {}).inner(1).text(5) }
+
+test "cursor: results go to the open run only when nothing else changed" {
+    provide { std.sys.Host, omp.llm.Learned.Memory } {
+        let asks = [road_bytes(omp.core.items_at(road_case("tool mcp 0"), "play"))[0].clone()]
+        let ends = road_bytes(omp.core.items_at(road_case("no usage at the end"), "play"))
+        for change in ["", "prompt", "gone"] {
+            let req = road_ask()
+            let calls: Vec<CursorCall> = []
+            let first = road_scripted(req, mut calls, { _, _ => .Ok(asks.to_vec()) }) ?? omp.core.Message.user("", 0)
+            assert first.stop == .ToolUse && calls[0].answers is .None
+            req.messages.push(first.clone())
+            req.messages.push(omp.core.Message { role: .ToolResult, call_id: first.calls()[0].id.clone(), tool: "note", content: [omp.core.Block.text("noted")] })
+            if change == "prompt" { req.system.push("Another one.") }
+            let more: Vec<CursorCall> = []
+            let second = try road_scripted(req, mut more, { _, call => if change == "gone" && call.answers is .Some(_) { .Err(cursor_no_run()) } else { .Ok(ends.clone()) } })
+            assert second is .Ok(m) && m.stop == .Stop
+            assert more.len() == (if change == "gone" { 2u64 } else { 1u64 })
+            assert (more[0].answers is .Some(_)) == (change != "prompt") && more[more.len() - 1].answers is .None == (change != "")
+        }
+    }
+}
+
+test "cursor: a conversation that the server rejects gets a new id and keeps it" {
+    provide { std.sys.Host, omp.llm.Learned.Memory } {
+        let ends = road_bytes(omp.core.items_at(road_case("no usage at the end"), "play"))
+        let req = road_ask()
+        req.messages.push(omp.core.Message { role: .Assistant, content: [omp.core.Block.text("Yes?")] })
+        req.messages.push(omp.core.Message.user("Go on.", 3))
+        let calls: Vec<CursorCall> = []
+        let refusal = cursor_ending(r#"{"error":{"code":"resource_exhausted","message":"Error"}}"#) ?? cursor_no_run()
+        assert (try road_scripted(req, mut calls, { n, _ => if n == 1 { .Err(refusal.clone()) } else { .Ok(ends.clone()) } })) is .Ok(_)
+        assert calls.len() == 2 && road_conversation(calls[0]) == "s-script" && road_conversation(calls[1]) != "s-script"
+        let later: Vec<CursorCall> = []
+        assert (try road_scripted(req, mut later, { _, _ => .Ok(ends.clone()) })) is .Ok(_)
+        assert later.len() == 1 && road_conversation(later[0]) == road_conversation(calls[1])
+        // Always refused: the second id is not replaced again in the same request.
+        let refused: Vec<CursorCall> = []
+        assert (try road_scripted(req, mut refused, { _, _ => .Err(refusal.clone()) })) is .Err(_)
+        assert refused.len() == 2
+    }
+}
+
+test "cursor: a run that fails in passing is tried five times more, and an unknown model once under its listed name" {
+    provide { std.sys.Host, omp.llm.Learned.Memory } {
+        let passing = cursor_ending(r#"{"error":{"code":"internal","message":"internal error"}}"#) ?? cursor_no_run()
+        let calls: Vec<CursorCall> = []
+        assert (try road_scripted(road_ask(), mut calls, { _, _ => .Err(passing.clone()) })) is .Err(_)
+        assert calls.len() == 6
+        let unknown = cursor_ending(r#"{"error":{"code":"not_found","message":"no such model"}}"#) ?? cursor_no_run()
+        let (renamed, once): (u64, u64) = (0, 0)
+        for c in omp.core.items_at(cursor_recorded(), "requests") {
+            let req = caught_request(omp.core.at(cursor_recorded(), "models") ?? .Null, c)
+            if req.messages.is_empty() || omp.core.at(c, "want") is .Some(w) && omp.core.text_at(w, "error") is .Some(_) { continue }
+            let has_two = omp.core.text_at(omp.core.at(c, "want") ?? .Null, "fallback") is .Some(_)
+            if (has_two && renamed > 0) || (!has_two && once > 0) { continue }
+            req.session_id = "s-$renamed-$once"
+            let tried: Vec<CursorCall> = []
+            assert (try road_scripted(req, mut tried, { _, _ => .Err(unknown.clone()) })) is .Err(_)
+            if has_two { renamed = tried.len() } else { once = tried.len() }
+        }
+        assert renamed == 2 && once == 1
+    }
+}
+
+test "cursor: headers of the caller do not replace those that say who asks and how" {
+    let kept = cursor_caller_headers([("X-Team", "a"), ("x-team", "b"), (":path", "/x"), ("Authorization", "Bearer other"), ("Content-Type", "text/plain"), ("TE", "gzip"), ("X-Ghost-Mode", "false"), ("x-cursor-client-version", "0"), ("X-Request-Id", "1"), ("Connection", "close"), ("Host", "h")])
+    assert kept == [("x-team", "b")]
+}
+
+test "cursor: the effort chooses the model's wire id, its parameters and max mode" {
+    provide { std.sys.Host } {
+        let m = caught_model(omp.core.at(omp.core.at(cursor_recorded(), "models") ?? .Null, "gpt") ?? .Null)
+        let n = omp.llm.Node.of(m.raw) ?? omp.llm.Node {}
+        n.drop("requestModelId")
+        n.set("thinking", std.json.Value.parse(r#"{"mode":"effort","efforts":["high","xhigh"],"effortRouting":{"high":"gpt-5.6-sol-high","xhigh":"gpt-5.6-sol-xhigh"}}"#) ?? .Null)
+        m.raw = n.done()
+        let high = cursor_route(m, .Some(.High), false)
+        assert high.model_id == "gpt-5.6-sol" && high.parameters == [("reasoning", "high")] && !high.max_mode
+        let most = cursor_route(m, .Some(.XHigh), false)
+        assert most.listed_id == "gpt-5.6-sol-xhigh" && most.parameters == [("reasoning", "xhigh")] && most.max_mode
+    }
+}
+
+test "cursor: the program's way is HTTP/2, and a run that waits for a tool goes on there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, http.Client.Stub(.empty()), omp.llm.Learned.Memory, omp.llm.Lines.Live } {
+        road_same(.Wired, "blobs")?
+        let plays = road_bytes(omp.core.items_at(road_case("tool mcp 0"), "play"))
+        let later = road_bytes(omp.core.items_at(road_case("no usage at the end"), "play"))
+        let p = road_play(.Wired, [RoadVisit { says: [plays[0].clone()], waits: 1, later }], 2, cursor_specs(omp.core.items_at(cursor_plays(), "tools")))?
+        assert p.replies[0].message.stop == .ToolUse && p.replies[1].failure is .None && p.heard.runs.len() == 1
+    }
+}
+
+test "cursor: a proxy that is configured is never left out" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), omp.llm.Learned.Memory } {
+        let req = road_ask()
+        req.model.base_url = "https://cursor.test"
+        for (vars, want) in [([("HTTPS_PROXY", "http://p:1")].to_vec(), "http://p:1"), ([("PI_PROXY_CURSOR", "http://q:1"), ("NO_PROXY", "other.test")].to_vec(), "http://q:1"), ([("HTTPS_PROXY", "http://p:1"), ("NO_PROXY", "cursor.test")].to_vec(), "")] {
+            let proxies = omp.llm.Proxies.of(vars)
+            let config = omp.llm.LlmConfig { own_proxies: proxies.own(), proxies, max_retry_delay_ms: 1 }
+            let calls: Vec<CursorCall> = []
+            let t = CursorTurn.new(req, "")
+            let _ = try cursor_drive(config, req, mut t, { call, _ =>
+                calls.push(call.clone())
+                .Some(omp.llm.aborted())
+            }, { _ => true })
+            assert calls.len() == 1 && (calls[0].proxy ?? "") == want
+            let fast: u64 = 0
+            let _ = cursor_on_a_road("", calls[0], { _, _ =>
+                fast += 1
+                .None
+            }, { _ => CursorSay {} })
+            assert fast == (if want.is_empty() { 1u64 } else { 0u64 })
+        }
+    }
+}
