@@ -217,7 +217,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 
 - [x] TUI-141 (P1) Code is coloured with 11 theme colours (comment, keyword, function, variable, string, number, type, operator, punctuation, inserted, deleted); an unknown language is shown uncoloured. crates/natives/src/highlight.rs:409
 - [x] TUI-142 (P1) Language names resolve by the alias table first (ts, js, py, rs, sh, yml, dockerfile, just, …), then grammar name or extension, case-insensitive. crates/natives/src/highlight.rs:244
-- [ ] TUI-143 (P2) Streaming code is highlighted incrementally by whole lines with the parser state carried; the result equals highlighting at once, the unfinished last line is previewed without committing. crates/natives/src/highlight.rs:646
+- [x] TUI-143 (P2) Streaming code is highlighted incrementally by whole lines with the parser state carried; the result equals highlighting at once, the unfinished last line is previewed without committing. crates/natives/src/highlight.rs:646
 - [x] TUI-144 (P2) File paths map to a language by extension or special name. packages/tui/src/text/lang.ts:7
 
 ### Markdown: blocks
@@ -230,6 +230,7 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-150 (P1) `diff`/`patch` fences colour headers, hunks, added, removed and note lines, take the file path from the headers or info string, and separate files. packages/tui/src/text/markdown/diff-fence.ts:30
 - [x] TUI-151 (P1) Tables are box-drawn with alignment; columns take natural width, else shrink toward their longest word (cap 30) and wrap; narrower than one cell per column shows the raw source. packages/tui/src/text/markdown/table.ts:80
 - [ ] TUI-152 (P2) `mermaid` fences draw as box art in theme colours, choosing among authored, TD and LR layouts the one that fits the width with fewest rows; a failed render shows the code. packages/tui/src/text/markdown/mermaid.ts:60
+  Flowchart chains and branches (TD, TB, LR) agree with ten upstream renders. Other diagram types, cycles and reverse layouts still fall back to code.
 - [x] TUI-153 (P2) A thematic break is at most 80 cells and uses `═`, `━`, `─` or `—` by the source character. packages/tui/src/text/markdown/render.ts:840
 - [x] TUI-154 (P2) HTML made only of formatting tags (lists, p, br, code, hr, blockquote) draws as that structure; other HTML shows as written. packages/tui/src/text/markdown/render.ts:252
 - [ ] TUI-155 (P2) `:::note|tip|important|warning|caution|insight [title]` (aliases info, hint, warn, danger, error), GitHub `> [!KIND]` and `<details>` render as callouts with a `┃` bar, icon and tone, or folds with `▾`. packages/tui/src/text/markdown/directives.ts:60
@@ -246,16 +247,16 @@ Sister port (`packages/tui`): composer.blood, editor.blood, burst.blood (paste d
 - [x] TUI-163 (P1) The unterminated last table row is held or its open cell kept from resizing columns; rows above keep their layout. packages/tui/src/text/markdown/table.ts:80
 - [x] TUI-164 (P1) Only blocks that can no longer change are committed to scrollback: blocks before the last one separated by a blank line, not a continuable list, open math or unclosed fence; open code fence lines already followed by another line are final. packages/tui/src/text/markdown/render.ts:1270
 - [x] TUI-165 (P2) Hex colours (6 digits, or 3 with a letter) get a swatch; 7–40 hex commit hashes (with a digit and a letter) become a commit chip link. packages/tui/src/text/markdown/inline.ts:90
-- [ ] TUI-166 (P2) `path:line[:col]` or `path:line-end` references (a slash or a file extension required) are recognised, also in code spans, and linked. packages/tui/src/text/markdown/location.ts:40
+- [x] TUI-166 (P2) `path:line[:col]` or `path:line-end` references (a slash or a file extension required) are recognised, also in code spans, and linked. packages/tui/src/text/markdown/location.ts:40
 - [x] TUI-167 (P2) A lone bare closing fence after prose, followed by a heading and table (Gemini), is dropped in finished documents. packages/tui/src/text/markdown/stream.ts:330
 - [ ] TUI-168 (P3) Links whose scheme an extension registered draw the label only, underlined, and are clickable inside the host without being sent to the terminal. packages/tui/src/text/markdown/links.ts:20
 
 ### LaTeX
 
-- [ ] TUI-169 (P2) Inline math in prose (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`, bare math environments, color commands) is converted to Unicode symbols and scripts, `a/b` fractions, SGR styles; scripts without glyphs become `^(…)`/`_(…)`. packages/tui/src/text/latex.ts:1
-- [ ] TUI-170 (P2) Display math draws 2-D: stacked fractions, roofed radicals, limits on big operators, matrices and cases in stretched delimiters, aligned rows; anything fitting one row equals the inline form. packages/tui/src/text/latex-block.ts:1
-- [ ] TUI-171 (P2) xcolor expressions and HTML/RGB/rgb/gray/cmyk/cmy models colour math (truecolor or nearest 256). packages/tui/src/text/latex/inline.ts:40
-- [ ] TUI-172 (P2) Symbol, operator and font tables (`\mathbb`, `\mathcal`, …) match upstream exactly. packages/tui/src/text/latex/symbols.ts:1
+- [x] TUI-169 (P2) Inline math in prose (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`, bare math environments, color commands) is converted to Unicode symbols and scripts, `a/b` fractions, SGR styles; scripts without glyphs become `^(…)`/`_(…)`. packages/tui/src/text/latex.ts:1
+- [x] TUI-170 (P2) Display math draws 2-D: stacked fractions, roofed radicals, limits on big operators, matrices and cases in stretched delimiters, aligned rows; anything fitting one row equals the inline form. packages/tui/src/text/latex-block.ts:1
+- [x] TUI-171 (P2) xcolor expressions and HTML/RGB/rgb/gray/cmyk/cmy models colour math (truecolor or nearest 256). packages/tui/src/text/latex/inline.ts:40
+- [x] TUI-172 (P2) Symbol, operator and font tables (`\mathbb`, `\mathcal`, …) match upstream exactly. packages/tui/src/text/latex/symbols.ts:1
 
 ### Diffs
 
