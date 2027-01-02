@@ -43,9 +43,9 @@ def ask(method, params):
     return json.loads(f.readline())["result"]
 assert ask("initialize",{})["protocolVersion"]=="2025-06-18"
 assert ask("tools/list",{})["tools"][0]["name"]=="read"
-ask("tools/call",{"name":"read","arguments":{"path":"demo"}})
+reply=ask("tools/call",{"name":"read","arguments":{"path":"demo"}})
+assert reply=={"content":[{"type":"text","text":"book"}],"isError":False},reply
 PY
-exit 1
 fi
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"11111111-2222-4333-8444-555555555555","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"API error (attempt 1): retry"}}}}'
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"11111111-2222-4333-8444-555555555555","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}}'
@@ -70,10 +70,22 @@ done
             assert pics.images.len() == 1 && pics.images[0].mime == "image/png"
             assert (try c.draw_local(ImageAsk { prompt: "nothing" })) is .Err(e) && e.failure.status == 502 && e.message.ends_with(" returned no image: hello")
             req.tools = [omp.core.ToolSpec { name: "read", description: "Read a file", parameters: .Null }]
-            let step = antigravity_stream(req, { _ => true }).message
-            assert step.calls().len() == 1
-            assert step.calls()[0].name == "read"
-            assert omp.core.text_or(step.calls()[0].arguments, "path", "") == "demo"
+            let script = omp.core.Script.of([])
+            defer std.sync.Shared.release_mutex(move script)
+            provide { omp.core.Settings.Of([("providers.antigravity-cli.conversationSweep",.Bool(false))]), omp.core.Llm.Scripted(script), omp.llm.Lines.None, omp.llm.Learned.Memory, AgyHosts.Live("x64") } {
+                provide { AgentWires(std.sys.Env.vars(),dir.path()) } {
+                    let step = omp.core.Llm.stream(req,{ _ => true }).message
+                    assert step.calls().len() == 1
+                    assert step.calls()[0].name == "read"
+                    assert omp.core.text_or(step.calls()[0].arguments, "path", "") == "demo"
+                    let result = omp.core.Message.tool_result(step.calls()[0],"book",false,2)
+                    req.messages.push(step.clone())
+                    req.messages.push(result)
+                    AgyHosts.tend()
+                    let resumed = omp.core.Llm.stream(req,{ _ => true }).message
+                    assert resumed.text() == "hello" && resumed.calls().is_empty()
+                }
+            }
             req.tools.push(omp.core.ToolSpec { name: "read", description: "Duplicate", parameters: .Null })
             assert antigravity_stream(req, { _ => true }).message.error == .Some("Duplicate Antigravity CLI tool name")
         }
@@ -93,5 +105,200 @@ test "Antigravity account and replay blocks agree with upstream" {
         assistant.role = .Assistant
         let replay = agy_replay([omp.core.Message.user("first", 1), assistant, omp.core.Message.user("next", 2)])?
         assert omp.core.list(move replay).encode() == (omp.core.at(data, "replay") ?? .Null).encode()
+    }
+}
+
+priv layer AgyLoopback(port: u16): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let path = if req.url.starts_with("$AGY_MANIFESTS/") { "manifest" } else { "agy" }
+        if path == "agy" {
+            assert req.url == "https://storage.googleapis.com/r/agy"
+            assert req.timeout.idle_ms == 60000
+        }
+        http.Client.open(http.ClientRequest.get("http://127.0.0.1:$port/$path").with_timeout(req.timeout))?
+    }
+    fn read_body(mut handle: http.BodyHandle,max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle,max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest],max_in_flight: u64) -> Vec<Result<http.ClientResponse,http.ClientError>> { http.Client.execute_all(reqs,max_in_flight) }
+}
+
+priv fn agy_serve(listener: std.os.Fd,body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError,tls.Error,std.io.TooLong,std.Malformed } {
+    let until = http.read_deadline(std.sys.Clock.now(),5000)
+    let sock = http.Socket.from_fd(std.sys.Net.accept(listener)?)?
+    defer sock.close_before(until)
+    loop {
+        let .Some(line) = sock.read_line_str(8192,until)? else { return }
+        if line.is_empty() { break }
+    }
+    sock.write_all("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body",until)?
+}
+
+test "Antigravity installer checks a loopback release and reuses the installation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.LiteralLookup } {
+        let dir = std.r#test.TempDir.with_prefix("agy-bin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let file = "#!/bin/sh\nexit 0\n"
+        let sum = std.enc.hex_str(std.crypto.sha512(std.bytes.of_str(file).view_of()))
+        let manifest = r#"{"version":"1.0","url":"https://storage.googleapis.com/r/agy","sha512":"SUM"}"#.replace("SUM",sum)
+        scope {
+            let server = fork {
+                agy_serve(listener,manifest) ?? ()
+                agy_serve(listener,file) ?? ()
+            }
+            provide { std.sys.Env.Empty, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), AgyLoopback(port) } {
+                let first = (agy_binary(dir.path(),"x64") ?? "")
+                assert (std.sys.Fs.read_text(first) ?? "") == file
+                assert (agy_binary(dir.path(),"x64") ?? "") == first
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "Antigravity transcript digest and MCP byte threshold match upstream" {
+    provide { std.sys.Host } {
+        let data = std.json.Value.parse(std.sys.Fs.read_text("packages/llm/wire/testdata/duo-agy.json")?)?
+        assert agy_digest([omp.core.Message.user("hi",99)],1) == omp.core.text_or(data,"digest","")
+        let call = omp.core.ToolCall { name: "read",id: "demo",arguments: .Null }
+        let text = std.text.join(Vec.filled(4096,"ä"),"")
+        let (_,small) = agy_delivery(omp.core.Message.tool_result(call,text,true,1),false)
+        assert small.is_empty()
+        let (reply,big) = agy_delivery(omp.core.Message.tool_result(call,"${text}ä",true,1),false)
+        assert reply.encode() == (omp.core.at(data,"delivery") ?? .Null).encode()
+        assert big.len() == 3 && omp.core.text_or(big[1],"text","").len() == 8194
+    }
+}
+
+test "Antigravity checkpoints include WAL rows and rewind only the fork" {
+    provide { std.sys.Host } {
+        let data = std.json.Value.parse(std.sys.Fs.read_text("packages/llm/wire/testdata/agy-store.json")?)?
+        let id = omp.core.text_or(data,"id","")
+        let record = omp.core.at(data,"record") ?? .Null
+        let digest = omp.core.text_or(record,"digest","")
+        let dir = std.r#test.TempDir.with_prefix("agy-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let folder = "$root/antigravity-cli/conversations"
+        std.sys.Fs.make_dir_all(folder)?
+        let db = bsqlite.Database.open_rw("$folder/$id.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        for sql in omp.core.items_at(data,"sql") { let _ = db.exec(sql.as_str() ?? "")? }
+        let marks = agy_record(root,id,digest,"owner") ?? .Null
+        assert marks.encode() == (omp.core.at(record,"checkpoint") ?? .Null).encode()
+        let saved = std.json.Value.parse(std.sys.Fs.read_text("$folder/$id.db.checkpoints")?)?
+        assert omp.core.text_or(saved,"fingerprint","") == omp.core.text_or(record,"fingerprint","")
+        assert agy_restore_store(root,root,id,"owner",digest,marks) == id
+        let _ = db.exec("INSERT INTO steps VALUES (4,x'12')")?
+        let other = agy_restore_store(root,root,id,"owner",digest,marks)
+        assert !other.is_empty() && other != id
+        let copy = bsqlite.Database.open("$folder/$other.db")?
+        defer bsqlite.Database.close(move copy)
+        assert agy_marks(mut copy,other)?.encode() == marks.encode()
+        assert omp.core.uint_at(agy_marks(mut db,id)?,"steps") == .Some(5)
+        let _ = db.exec("UPDATE steps SET payload=x'99' WHERE idx=3")?
+        assert agy_restore_store(root,root,id,"owner",digest,marks).is_empty()
+    }
+}
+
+test "Antigravity daily conversation sweep respects the switch, age and live WAL" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Env.Empty, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("agy-sweep")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let account = aws_sha_hex("fake")
+        let folder = "$root/$account/antigravity-cli/conversations"
+        std.sys.Fs.make_dir_all(folder)?
+        let path = "$folder/11111111-2222-4333-8444-555555555555.db"
+        omp.util.write_file_atomically(path,"test")?
+        let now = agy_modified(path)
+        std.sys.Clock.sleep(std.time.millis(now+1209600000))
+        let req = gitlab_ask("fake","")
+        req.options = [("conversationSweep",.Bool(false))]
+        agy_sweep_for(req,root)
+        assert std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$root/conversations-swept")?
+        req.options = []
+        agy_sweep_for(req,root)
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.exists("$root/conversations-swept")?
+    }
+}
+
+test "Antigravity holds tools outside provider time, steers large answers, cancels and delivers late results" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), LocalAgyPorts } {
+        let dir = std.r#test.TempDir.with_prefix("agy-hold")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(),"agy")
+        let script = r##"#!/usr/bin/python3 -I
+import json,socket,sys
+def recv():
+    return json.loads(sys.stdin.readline())
+def emit(**v):
+    print(json.dumps(dict(jsonrpc="2.0",**v)),flush=True)
+session="11111111-2222-4333-8444-555555555555"
+for method in ("initialize","session/new","session/set_config_option"):
+    req=recv()
+    assert req["method"]==method
+    emit(id=req["id"],result={"sessionId":session})
+turn=recv()
+assert turn["method"]=="session/prompt"
+late=turn["params"]["prompt"][0]["text"]=="late"
+s=socket.create_connection(("127.0.0.1",int(sys.argv[7])),5)
+f=s.makefile('rb')
+s.sendall((json.dumps(dict(jsonrpc="2.0",id="real-id",method="tools/call",params={"name":"read","arguments":{}}))+"\n").encode())
+next_turn=recv()
+if late:
+    assert next_turn["method"]=="session/cancel"
+    emit(id=turn["id"],result={"stopReason":"cancelled"})
+    response=json.loads(f.readline())
+    assert response["id"]=="real-id" and response["result"]["isError"]
+    next_turn=recv()
+else:
+    assert next_turn["method"]=="session/prompt"
+    emit(id=turn["id"],result={"stopReason":"end_turn"})
+    response=json.loads(f.readline())
+    assert response["id"]=="real-id" and response["result"]["content"][0]["text"].startswith("[Full output")
+assert next_turn["params"]["prompt"][1]["text"]=="x"*8193
+emit(method="session/update",params={"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"continued"}}})
+emit(id=next_turn["id"],result={"stopReason":"end_turn"})
+sys.stdin.readline()
+"##
+        omp.util.write_file_atomically(path,script,0o755)?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact,[("HOME",dir.path().clone()),("PI_AGY_PATH",path.clone()),("PWD",dir.path().clone())])?) } {
+            for mode in ["steer","late"] {
+                let book: std.sync.Mutex<AgyBook> = std.sync.Mutex.new(AgyBook { idle: [] })
+                defer agy_release(move book)
+                let req = gitlab_ask("fake",AGY_FAKE_KEY)
+                req.messages = [omp.core.Message.user(mode,1)]
+                req.tools = [omp.core.ToolSpec { name: "read", description: "Read a file", parameters: .Null }]
+                let step = agy_stream("x64",book,req,{ _ => true }).message
+                assert step.calls().len() == 1
+                book.with { mut b =>
+                    b.idle[0].held -= if mode == "late" { 165000 } else { 120000 }
+                    agy_tend(mut b)
+                    assert b.idle.len() == 1 && b.idle[0].detached == (mode == "late")
+                }
+                req.messages.push(step.clone())
+                req.messages.push(omp.core.Message.tool_result(step.calls()[0],std.text.join(Vec.filled(8193,"x"),""),false,2))
+                assert agy_stream("x64",book,req,{ _ => true }).message.text() == "continued"
+                book.with { mut b =>
+                    b.idle[0].held -= 600000
+                    agy_tend(mut b)
+                    assert b.idle.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "Antigravity names unsupported release targets and rejects oversized replay" {
+    provide { std.sys.Host } {
+        assert agy_platform_key("win32","x64")? == "windows_amd64"
+        assert agy_platform_key("android","arm64")? == "android_arm64"
+        assert (try agy_platform_key("linux","ppc")) is .Err(e) && e.message == "Antigravity CLI has no release for linux/ppc"
+        let text = std.text.join(Vec.filled(75000,"ä"),"")
+        assert (try agy_replay([omp.core.Message.user(text,1)])) is .Err(e) && e.failure.kind == .ContextOverflow
     }
 }
