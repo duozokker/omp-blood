@@ -99,8 +99,8 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-042 (P1) `/compact [mode] [focus]` compacts; the dropdown lists the modes and shows `Compact: context <n>% used`. Text result `<label>. Tokens: <before> -> <after> (saved <n>).`, errors `<label> failed: …`, `<label> cancelled`. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:634, packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:74
 - [x] APP-043 (P1) `/resume` opens the session picker; `/resume <id>` resumes that session, also from other projects, or shows `Session "<id>" not found`. packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:706
 - [x] APP-044 (P1) `/quit` (alias `/q`) and `/exit` clear the editor and shut the program down. packages/coding-agent/src/slash-commands/builtin-control.ts:182, packages/coding-agent/src/slash-commands/builtin-lifecycle.ts:997
-- [ ] APP-045 (P1) `/login [provider|redirect URL]` opens the provider picker or starts that provider; other text counts as the pasted redirect URL of a pending login: `OAuth callback received; completing login…`, else `No OAuth login is waiting for a manual callback.` packages/coding-agent/src/slash-commands/builtin-session.ts:829
-- [ ] APP-046 (P1) `/logout [provider]` opens the logout picker or logs out of one provider; unknown id shows `Unknown OAuth provider: <id>`. packages/coding-agent/src/slash-commands/builtin-session.ts:858
+- [x] APP-045 (P1) `/login [provider|redirect URL]` opens the provider picker or starts that provider; other text counts as the pasted redirect URL of a pending login: `OAuth callback received; completing login…`, else `No OAuth login is waiting for a manual callback.` packages/coding-agent/src/slash-commands/builtin-session.ts:829
+- [x] APP-046 (P1) `/logout [provider]` opens the logout picker or logs out of one provider; unknown id shows `Unknown OAuth provider: <id>`. packages/coding-agent/src/slash-commands/builtin-session.ts:858
 - [x] APP-047 (P1) `/session` (or `info`) shows session info; `/session delete` deletes the session; other text shows `Usage: /session [info|delete|pin [account]|unpin]`. packages/coding-agent/src/slash-commands/builtin-session.ts:476
 - [x] APP-048 (P1) `/usage` shows provider usage and limits. packages/coding-agent/src/slash-commands/builtin-session.ts:588
 - [x] APP-049 (P1) `/context` opens the context viewer; dropdown text `Context: <n>% (<tokens>/<window>)`. packages/coding-agent/src/slash-commands/builtin-session.ts:742
@@ -413,7 +413,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 
 ### Approvals asked by the app
 
-- [ ] APP-311 (P1) A `cfg://` write by the agent asks with old and new value: Allow once (default), Always for this session, Deny; dismissal and an aborted turn deny. packages/coding-agent/src/modes/interactive-mode.ts:696, packages/coding-agent/src/modes/interactive-mode.ts:6751 Open: what FILE-509 names.
+- [ ] APP-311 (P1) A `cfg://` write by the agent asks with old and new value: Allow once (default), Always for this session, Deny; dismissal and an aborted turn deny. packages/coding-agent/src/modes/interactive-mode.ts:696, packages/coding-agent/src/modes/interactive-mode.ts:6751 Open: only screen-cfg-level and screen-cfg-preset on a program that has them.
 - [ ] APP-312 (P2) The first tool complaint by the agent asks for consent and shows tool, report, model and version (preview 8 lines, 600 characters); Yes also covers later reports. packages/coding-agent/src/modes/interactive-mode.ts:699, packages/coding-agent/src/modes/interactive-mode.ts:6726
 
 ### Reports and session actions
