@@ -388,7 +388,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-277 (P2) Incomplete turns still execute tool calls only when every call's arguments are complete JSON (custom and computer calls need their done event). packages/ai/src/providers/openai-shared.ts:4861
 - [x] WIRE-278 (P2) Hosted `web_search_call` and `image_generation_call` results in the output are recorded on the message (images appended as image content). packages/ai/src/providers/openai-shared.ts:4101
 - [x] WIRE-279 (P2) The served service_tier from the response adjusts cost and premium request count on OpenAI. packages/ai/src/providers/openai-shared.ts:470
-- [ ] WIRE-280 (P3) The WebSocket transport to the Responses API chains on the connection, rejects an injected previous_response_id or `background: true`, and falls back to SSE when nothing was sent yet. packages/ai/src/providers/openai-responses.ts:737
+- [x] WIRE-280 (P3) The WebSocket transport to the Responses API chains on the connection, rejects an injected previous_response_id or `background: true`, and falls back to SSE when nothing was sent yet. packages/ai/src/providers/openai-responses.ts:737
 - [ ] WIRE-281 (P3) OpenRouter responses without error detail are looked up in the generation API to recover the upstream error text. packages/ai/src/providers/openai-responses.ts:1445
 - [ ] WIRE-282 (P3) Computer-use calls keep their actions and pending safety checks as provider metadata and are replayed as computer_call items. packages/ai/src/providers/openai-shared.ts:4090
 
@@ -404,7 +404,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-291 (P2) The `x-codex-turn-state` response header is stored and sent back only within the same turn; `x-models-etag` is remembered and sent on later requests. packages/ai/src/providers/openai-codex-responses.ts:1115
 - [x] WIRE-292 (P2) Client metadata and a turn metadata blob (installation, thread, window, turn ids) accompany each request; caller clientMetadata is merged in. packages/ai/src/providers/openai-codex-responses.ts:658
 - [x] WIRE-293 (P2) Responses-lite mode is chosen by the option or PI_CODEX_RESPONSES_LITE and marked by a header (client metadata on WebSocket). packages/ai/src/providers/openai-codex/request-transformer.ts:112
-- [ ] WIRE-294 (P2) Accounts whose model entry grants it send `access_programs: {cyber: "daybreak_blue"}` (setting can turn this off); a rejection drops it, warns and retries, and it stays off for that account and model. packages/ai/src/providers/openai-codex/access-programs.ts:48
+- [x] WIRE-294 (P2) Accounts whose model entry grants it send `access_programs: {cyber: "daybreak_blue"}` (setting can turn this off); a rejection drops it, warns and retries, and it stays off for that account and model. packages/ai/src/providers/openai-codex/access-programs.ts:48
 - [ ] WIRE-295 (P2) A connection can be prewarmed before the first prompt so the first turn skips the handshake. packages/ai/src/providers/openai-codex-responses.ts:3562
 - [ ] WIRE-296 (P3) Computer and video tool items are rewritten into the message forms Codex accepts on replay. packages/ai/src/providers/openai-codex-responses.ts:1173
 
