@@ -847,13 +847,13 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 ### Background jobs: widgets and captions
 
 - [x] APP-639 (P2) A background command older than 15 s with at least 3 lines gets a widget described once by the `widget` model role; from then on the numbers come from its output without the model (`async.widgets`, default on). packages/coding-agent/src/job-widgets/registry.ts:42, packages/coding-agent/src/job-widgets/registry.ts:52
-- [ ] APP-640 (P2) Until then, and when the model declines, the job shows its newest output line. packages/coding-agent/src/job-widgets/registry.ts:71, packages/coding-agent/src/job-widgets/runtime.ts:639
+- [x] APP-640 (P2) Until then, and when the model declines, the job shows its newest output line. packages/coding-agent/src/job-widgets/registry.ts:71, packages/coding-agent/src/job-widgets/runtime.ts:639
 - [x] APP-641 (P2) A widget has a title (48 characters), at most 12 rules and 4 blocks of the kinds spark, bars, meter, stat, grid and text. packages/coding-agent/src/job-widgets/spec.ts:157, packages/coding-agent/src/job-widgets/spec.ts:777
 - [x] APP-642 (P2) A description is checked against sample lines and refused when no rule matches, a field is unknown, or a total or target appears nowhere in the job; one retry with the reason, at most 3 requests per job. packages/coding-agent/src/job-widgets/spec.ts:315, packages/coding-agent/src/job-widgets/registry.ts:34
 - [x] APP-643 (P2) After 200 lines without a match and 90 s without new data the widget is described anew. packages/coding-agent/src/job-widgets/registry.ts:36, packages/coding-agent/src/job-widgets/registry.ts:294
 - [x] APP-644 (P2) Secrets are removed from output samples before they are sent to the model. packages/coding-agent/src/job-widgets/author.ts:49
 - [x] APP-645 (P2) Numbers print with at most 2 decimals and `12.3k` from 10000 on, trends as `▲ 15%` or `▼ 3.2%`. packages/coding-agent/src/job-widgets/format.ts:8, packages/coding-agent/src/job-widgets/format.ts:44
-- [ ] APP-646 (P2) A long or combined shell command gets one plain sentence saying what it does (at most 200 characters); a simple one up to 60 characters gets none. packages/coding-agent/src/job-widgets/caption.ts:26, packages/coding-agent/src/job-widgets/caption.ts:33
+- [x] APP-646 (P2) A long or combined shell command gets one plain sentence saying what it does (at most 200 characters); a simple one up to 60 characters gets none. packages/coding-agent/src/job-widgets/caption.ts:26, packages/coding-agent/src/job-widgets/caption.ts:33
 
 ### Agent activity feed
 
