@@ -1,0 +1,363 @@
+namespace omp.llm.wire
+
+priv fn duo_rest(base: str, key: str, method: http.Method, path: str, body: str) -> std.json.Value
+    needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble }
+{
+    let (result, _) = duo_page(base,key,method,path,body)?
+    result
+}
+
+priv fn duo_page(base: str, key: str, method: http.Method, path: str, body: str) -> (std.json.Value,str)
+    needs { http.Client, std.sys.Clock } fails { omp.llm.Trouble }
+{
+    let url = if path == "graphql" { "$base/api/graphql" } else { "$base/api/v4/$path" }
+    let request = omp.llm.json_post(url, [("Authorization", "Bearer $key")], body)?
+    request.method = method
+    let s = match (try ByteStream.ask(request, omp.llm.Patience { first_ms: 30000, idle_ms: 30000 })) {
+        .Ok(s) => s,
+        .Err(r) => fail r.trouble,
+    }
+    let bytes: Vec<u8> = []
+    let result = try s.read_all(mut bytes)
+    let next = s.header("x-next-page") ?? ""
+    s.close()
+    result?
+    (std.json.Value.parse(std.bytes.to_str(bytes.view_of()) ?? "") ?? .Null, next)
+}
+
+priv fn duo_id(v: std.json.Value, key: str) -> str {
+    if omp.core.uint_at(v, key) is .Some(n) { return "$n" }
+    omp.core.text_or(v, key, "")
+}
+
+priv fn duo_space(req: omp.core.ModelRequest,base: str,key: str) -> str {
+    "duo $base ${aws_sha_hex(key)} ${omp.llm.option_text(req,"cwd")}"
+}
+
+priv fn duo_namespace(req: omp.core.ModelRequest, base: str, key: str) -> (str,str,str)
+    needs { std.sys.Env, std.sys.Fs, omp.llm.Learned, http.Client, std.sys.Clock } fails { omp.llm.Trouble }
+{
+    let pin = first_of(omp.llm.option_text(req, "rootNamespaceId"), first_of(omp.llm.option_text(req, "namespaceId"), std.sys.Env.var("GITLAB_DUO_NAMESPACE_ID") ?? "")).trim()
+    let project = first_of(omp.llm.option_text(req,"projectId"),first_of(omp.llm.option_text(req,"projectPath"),first_of(std.sys.Env.var("GITLAB_DUO_PROJECT_ID") ?? "",std.sys.Env.var("GITLAB_DUO_PROJECT_PATH") ?? ""))).trim()
+    let cwd = omp.llm.option_text(req,"cwd")
+    let place = duo_space(req,base,key)
+    let cached = omp.llm.Learned.kept(place)
+    let automatic = pin.is_empty() && project.is_empty()
+    if automatic && cached.is_object() { return (duo_id(cached,"id"),duo_id(cached,"path"),duo_id(cached,"remote")) }
+    let ns = pin.replace("gid://gitlab/Group/", "").replace("gid://gitlab/Namespace/", "")
+    let path = ""
+    let remote = ""
+    if omp.llm.says(ns,r"^[0-9]+$") {
+        let group = duo_rest(base,key,.Get,"groups/$ns","") ?? .Null
+        ns = first_of(duo_root(group,true),ns)
+        path = duo_group_path(group)
+    }
+    if ns.is_empty() && !project.is_empty() { ns = duo_project_root(base,key,project) }
+    if ns.is_empty() {
+        let repo = duo_remote(duo_git_config(cwd),base)
+        if !repo.is_empty() {
+            ns = duo_project_root(base,key,repo)
+            if !ns.is_empty() { remote = repo.clone() }
+        }
+    }
+    if ns.is_empty() {
+        let (id,group) = duo_groups(base,key)
+        ns = id.clone()
+        path = group.clone()
+    }
+    ns = ns.replace("gid://gitlab/Group/", "").replace("gid://gitlab/Namespace/", "")
+    if ns.is_empty() { fail bad_request("Unable to find a GitLab Duo Workflow namespace. Set GITLAB_DUO_NAMESPACE_ID to a root namespace or GITLAB_DUO_PROJECT_ID to a GitLab project.") }
+    let flags = r#"{"experiment_features_enabled":true,"ai_settings_attributes":{"duo_agent_platform_enabled":true,"duo_workflow_mcp_enabled":true}}"#
+    let ensured = "$place settings $ns"
+    if !(omp.llm.Learned.kept(ensured) is .Bool(true)) {
+        let done = match (try duo_rest(base,key,.Put,"groups/${media_path_piece(ns)}",flags)) { .Ok(_) => true, .Err(e) => e.failure.status / 100 == 4 }
+        if done { omp.llm.Learned.keep(ensured,.Bool(true)) }
+    }
+    if automatic && omp.llm.Learned.kept(ensured) is .Bool(true) {
+        let detail = omp.core.Obj.new()
+        detail.text("id",ns)
+        detail.text("path",path)
+        detail.text("remote",remote)
+        omp.llm.Learned.keep(place,omp.core.Obj.done(move detail))
+    }
+    (ns,path,remote)
+}
+
+priv fn duo_token(v: std.json.Value) -> str {
+    for k in ["gitlab_rails", "duo_workflow_service"] {
+        if omp.core.text_at(omp.core.at(v, k) ?? .Null, "token") is .Some(t) { return t.clone() }
+    }
+    for k in ["duo_workflow_access_token", "workflow_token", "token", "access_token", "jwt"] {
+        if omp.core.text_at(v, k) is .Some(t) { return t.clone() }
+    }
+    ""
+}
+
+priv fn duo_trace(event: str, status: str, bytes: u64) needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if std.sys.Env.var("GITLAB_DUO_WORKFLOW_TRACE") != .Some("1") { return }
+    let file = first_of((std.sys.Env.var("GITLAB_DUO_WORKFLOW_TRACE_FILE") ?? "").trim(), ".tmp/gitlab-duo-workflow-trace.log")
+    let o = omp.core.Obj.new()
+    o.text("time", omp.core.iso_time(std.sys.Clock.wall()))
+    o.text("event", event)
+    o.text("status", status)
+    o.uint("checkpointLength", bytes)
+    let line = "${omp.core.Obj.encode(move o)}\n"
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".") ?? ()
+    let fd = std.sys.Fs.open(file, .Append) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of()) ?? ()
+}
+
+priv const DUO_STALLED: str = "GitLab Duo Agent stopped making progress (the workflow's visible history did not advance after multiple restarts)."
+
+priv struct DuoRun {
+    draft: omp.llm.Draft
+    seen: Map<str, str> = Map.new()
+    error: str = ""
+    checkpoint: u64 = 0
+    previous: u64 = 0
+    pending: str = ""
+    cached: str = ""
+}
+
+priv fn DuoRun.entry(mut run: DuoRun, id: str, content: str, thinking: bool, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    let old = run.seen.lookup(id) ?? ""
+    if content.is_empty() || content == old { return }
+    let _ = run.seen.put(id.clone(), content.clone())
+    if !content.starts_with(old) { return }
+    let at = if thinking { run.draft.open_thinking(on) } else { run.draft.open_text(on) }
+    run.draft.add(on, at, content[old.len()..].clone())
+    run.draft.close(on, at)
+}
+
+priv fn DuoRun.receive(mut run: DuoRun, v: std.json.Value, on: omp.core.StreamEvent -> bool) -> omp.llm.LineStep
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    let action = omp.core.at(v, "action") ?? v.clone()
+    let cp = omp.core.at(action, "newCheckpoint") ?? omp.core.at(v, "newCheckpoint") ?? omp.core.at(v, "checkpoint") ?? .Null
+    let status = omp.core.text_at(v, "status") ?? omp.core.text_at(omp.core.at(v, "workflowStatus") ?? .Null, "status") ?? omp.core.text_or(cp, "status", "")
+    let direct = omp.core.text_at(cp, "message") ?? omp.core.text_at(cp, "text") ?? omp.core.text_or(cp, "content", "")
+    let raw = omp.core.text_or(cp, "checkpoint", "")
+    duo_trace("websocket.message", status, raw.len())
+    if !direct.is_empty() { run.entry("direct", direct, false, on); run.checkpoint = direct.len() }
+    if !raw.is_empty() {
+        run.checkpoint = raw.len()
+        let channels = omp.core.at(std.json.Value.parse(raw) ?? .Null, "channel_values") ?? .Null
+        let log = omp.core.items_at(channels, "ui_chat_log")
+        for i in 0..log.len() {
+            let item = log[i]
+            if omp.core.text_or(item, "message_type", "") != "agent" { continue }
+            let thinking = omp.core.text_or(item, "message_sub_type", "") == "reasoning"
+            run.entry(omp.core.text_or(item, "message_id", "index:$i"), omp.core.text_or(item, "content", ""), thinking, on)
+        }
+    }
+    if run.draft.is_stopped || status == "FINISHED" || status == "INPUT_REQUIRED" { return .Drop }
+    if status == "FAILED" || status == "STOPPED" {
+        run.error = omp.core.text_at(v, "error") ?? omp.core.text_or(v, "message", status)
+        return .Drop
+    }
+    if status == "PLAN_APPROVAL_REQUIRED" || status == "TOOL_CALL_APPROVAL_REQUIRED" { run.pending = "approval"; return .Done }
+    let tool = omp.core.at(action, "runMCPTool") ?? omp.core.at(action, "run_mcp_tool") ?? .Null
+    if tool.is_object() {
+        if run.previous > 0 && run.checkpoint == run.previous { run.error = DUO_STALLED; return .Drop }
+        let id = omp.core.text_at(action, "requestID") ?? omp.core.text_at(action, "requestId") ?? omp.core.text_or(v, "requestID", "")
+        if id.is_empty() { run.error = "GitLab Duo Workflow action missing requestID"; return .Drop }
+        let name = omp.core.text_at(tool, "toolName") ?? omp.core.text_at(tool, "tool_name") ?? omp.core.text_or(tool, "name", "")
+        let args = omp.core.at(tool, "args") ?? omp.core.at(tool, "arguments") ?? empty_object()
+        let parsed = match args { .Str(s) => std.json.Value.parse(s) ?? empty_object(), _ => args.clone() }
+        let at = run.draft.open_call(on, id, if name.starts_with("mcp__omp__") { name[10..].clone() } else { name })
+        run.draft.end_call(on, at, parsed)
+        run.draft.message.stop = .ToolUse
+        run.pending = id.clone()
+        return .Done
+    }
+    .More
+}
+
+priv fn duo_project(req: omp.core.ModelRequest, base: str, key: str, ns: str, remote: str) -> (str, str)
+    needs { std.sys.Env, http.Client, std.sys.Clock } {
+    let path = first_of(omp.llm.option_text(req, "projectPath"), std.sys.Env.var("GITLAB_DUO_PROJECT_PATH") ?? remote.clone())
+    let id = first_of(omp.llm.option_text(req, "projectId"), std.sys.Env.var("GITLAB_DUO_PROJECT_ID") ?? "")
+    if path.is_empty() && id.is_empty() {
+        let query = "per_page=1&min_access_level=30&order_by=last_activity_at&sort=desc"
+        for url in ["groups/${media_path_piece(ns)}/projects?include_subgroups=true&$query", "projects?membership=true&$query"] {
+            let projects = omp.llm.list_of(duo_rest(base, key, .Get, url, "") ?? .Null) ?? []
+            if projects.is_empty() { continue }
+            id = duo_id(projects[0], "id")
+            path = omp.core.text_or(projects[0], "path_with_namespace", "")
+            if !id.is_empty() && !path.is_empty() { return (path, id) }
+        }
+        return ("", "")
+    }
+    if id.contains("/") { path = first_of(path, id); id = "" }
+    if id.is_empty() {
+        let project = duo_rest(base, key, .Get, "projects/${media_path_piece(path)}", "") ?? .Null
+        id = duo_id(project, "id")
+    }
+    (first_of(path, id), id)
+}
+
+priv fn duo_line(req: omp.core.ModelRequest, base: str, ns: str, token: str, place: str, project: str, service: std.json.Value) -> omp.llm.LineAsk {
+    let n = media_path_piece(ns)
+    let origin = base.split("/")
+    let host = if origin.len() >= 3 { "${origin[0]}//${origin[2]}" } else { base.clone() }
+    let url = "${line_url(base)}/api/v4/ai/duo_workflows/ws?"
+    let remote = omp.core.text_or(service, "base_url", "").trim()
+    if !remote.is_empty() {
+        let address = if remote.starts_with("https://") || remote.starts_with("http://") { remote.clone() } else { "https://$remote" }
+        let pieces = address.split("/")
+        if pieces.len() >= 3 { url = "${line_url(pieces[0])}//${pieces[2]}/?" }
+    }
+    if !project.is_empty() { url.push("project_id=${media_path_piece(project)}&") }
+    if remote.is_empty() { url.push("namespace_id=$n&") }
+    url.push("root_namespace_id=$n&user_selected_model_identifier=${media_path_piece(req.model.id)}&workflow_definition=ambient")
+    let ask = omp.llm.LineAsk {
+        key: place.clone(), route: aws_sha_hex(token), builds: true
+        url
+        headers: [("authorization", "Bearer $token"), ("x-gitlab-client-type", "node-websocket"), ("x-gitlab-language-server-version", "8.104.0"), ("user-agent", "unknown/unknown unknown/unknown gitlab-language-server/8.104.0"), ("origin", host), ("x-gitlab-namespace-id", ns.clone()), ("x-gitlab-root-namespace-id", ns.clone())]
+        limits: omp.llm.LineLimits { first_ms: 90000, idle_ms: 90000, reuse_ms: 0 }
+    }
+    if !project.is_empty() { ask.headers.push(("x-gitlab-project-id", project.clone())) }
+    let headers = omp.llm.Node.of(omp.core.at(service, "headers") ?? .Null) ?? omp.llm.Node {}
+    for (k,v) in headers.fields {
+        if v is .Str(s) && !ask.headers.any({ h => std.text.eq_ignore_ascii_case(h.0, k) }) { ask.headers.push((k.clone(), s.clone())) }
+    }
+    ask
+}
+
+priv fn duo_response(req: omp.core.ModelRequest, pending: str) -> str {
+    if pending.is_empty() { return "" }
+    for m in req.messages {
+        if m.role is .ToolResult && m.call_id == pending {
+            let item = omp.core.Obj.new()
+            item.text("requestID", pending)
+            item.put("plainTextResponse", only(if m.is_error { "error" } else { "response" }, .Str(m.text())))
+            return only("actionResponse", omp.core.Obj.done(move item)).encode()
+        }
+    }
+    ""
+}
+
+priv fn duo_run(req: omp.core.ModelRequest, mut run: DuoRun, goal: str, system: str, on: omp.core.StreamEvent -> bool)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, omp.llm.Lines, omp.llm.Learned } fails { omp.llm.Trouble }
+{
+    let key = secret_of(req)
+    let base = media_without_slashes(first_of(req.model.base_url, "https://gitlab.com"))
+    let space = duo_space(req,base,key)
+    let cached = omp.llm.Learned.kept(space).is_object()
+    let (ns,group,remote) = duo_namespace(req, base, key)?
+    if cached && duo_automatic(req) { run.cached = space.clone() }
+    let place = "duo ${omp.llm.learning_place(req)} $ns ${aws_sha_hex(key)}"
+    let kept = omp.llm.Learned.kept(place)
+    omp.llm.Learned.keep(place, .Null)
+    let response = duo_response(req, omp.core.text_or(kept, "pending", ""))
+    if !response.is_empty() {
+        run.cached = ""
+        run.previous = omp.core.uint_at(kept, "checkpoint") ?? 0
+        let seen = omp.llm.Node.of(omp.core.at(kept, "seen") ?? .Null) ?? omp.llm.Node {}
+        for (k,v) in seen.fields { if v is .Str(s) { let _ = run.seen.put(k.clone(), s.clone()) } }
+    }
+    let id = omp.core.text_or(kept, "id", "")
+    let token = omp.core.text_or(kept, "token", "")
+    let (path, project) = if response.is_empty() { duo_project(req, base, key, ns, remote) } else { (omp.core.text_or(kept, "path", ""), omp.core.text_or(kept, "project", "")) }
+    let service = omp.core.at(kept, "service") ?? .Null
+    let root = "ai/duo_workflows"
+    let steps: u64 = 0
+    let generic: u64 = 0
+    let stalls = omp.core.uint_at(kept, "stalls") ?? 0
+    let reconnect = true
+    if response.is_empty() { id = ""; token = omp.llm.option_text(req, "workflowToken") }
+    if token.is_empty() {
+        let access = omp.core.Obj.new()
+        access.text("workflow_definition", "ambient")
+        access.text("root_namespace_id", if omp.llm.says(ns, r"^[0-9]+$") { "gid://gitlab/Group/$ns" } else { ns.clone() })
+        if !path.is_empty() { access.text("project_id", path) }
+        let grant = duo_rest(base, key, .Post, "$root/direct_access", omp.core.Obj.encode(move access))?
+        token = duo_token(grant)
+        if omp.core.text_at(omp.core.at(grant, "gitlab_rails") ?? .Null, "token").is_none() {
+            service = omp.core.at(grant, "duo_workflow_service") ?? .Null
+        }
+        if token.is_empty() { fail bad_answer("GitLab Duo Workflow direct_access did not return credentials") }
+    }
+    let ask = duo_line(req, base, ns, token, place, project, service)
+    for _ in 0..12 {
+        if id.is_empty() {
+            let create = r#"{"workflow_definition":"ambient","environment":"ide","allow_agent_to_request_user":false,"agent_privileges":[6],"pre_approved_agent_privileges":[6],"requires_duo_cli_enabled":false,"namespace_id":@,"goal":"#
+            let scope_field = if path.is_empty() { create.replace("@", std.json.encode(first_of(group,ns))) } else { create.replace("namespace_id", "project_id").replace("@", std.json.encode(path)) }
+            let body = "$scope_field${std.json.encode(goal)}}"
+            let made = duo_rest(base, key, .Post, "$root/workflows", body)?
+            id = first_of(duo_id(made, "id"), first_of(duo_id(made, "workflow_id"), duo_id(made, "workflowId")))
+            if id.is_empty() { fail bad_answer("GitLab Duo Workflow create response missing workflow id (HTTP 200)") }
+        }
+        run.cached = ""
+        let start = duo_start(req, id, ns, goal, system, project)
+        let frame = only("startRequest", start.clone()).encode()
+        let next = response.clone()
+        response = ""
+        run.error = ""
+        run.pending = ""
+        let result = try omp.llm.Lines.ask(ask, { kept_line => if kept_line && !next.is_empty() { next.clone() } else { frame.clone() } }, { v => run.receive(v, on) })
+        if result is .Err(err) {
+            if err is .Cancelled { run.draft.is_stopped = true }
+            else if reconnect { reconnect = false; continue }
+            else { run.error = match err { .Refused { fault } | .Broken { fault } => fault.clone(), _ => "GitLab Duo Workflow websocket failed" } }
+        }
+        if run.pending == "approval" {
+            let approved = omp.llm.Node.of(start) ?? omp.llm.Node {}
+            approved.set("goal", .Str(""))
+            approved.set("approval", only("approval", empty_object()))
+            response = only("startRequest", approved.done()).encode()
+            continue
+        }
+        if !run.pending.is_empty() && !run.draft.is_stopped {
+            let state = omp.core.Obj.new()
+            state.text("pending", run.pending)
+            state.text("token", token)
+            state.text("path", path)
+            state.text("project", project)
+            state.put("service", service.clone())
+            state.text("id", id)
+            state.uint("checkpoint", run.checkpoint)
+            state.uint("stalls", stalls)
+            let seen = omp.core.Obj.new()
+            for k in run.seen.keys_view() { if k != "direct" { seen.text(k, run.seen.lookup(k) ?? "") } }
+            state.put("seen", omp.core.Obj.done(move seen))
+            omp.llm.Learned.keep(place, omp.core.Obj.done(move state))
+            return
+        }
+        omp.llm.Lines.close(place)
+        let _ = try duo_rest(base, key, .Patch, "$root/workflows/${media_path_piece(id)}", r#"{"status_event":"stop"}"#)
+        if run.error.is_empty() || run.draft.is_stopped { return }
+        let lower = std.text.ascii_lower_str(run.error)
+        if lower.contains("reached its maximum step limit") && steps < 4 { steps += 1 }
+        else if run.error == DUO_STALLED && stalls < 2 { stalls += 1 }
+        else if lower.contains("error processing your request in the duo agent platform") && generic < 1 { generic += 1 }
+        else { fail bad_answer(run.error) }
+        id = ""
+        run.previous = 0
+        run.checkpoint = 0
+        run.seen = Map.new()
+    }
+    fail bad_answer("GitLab Duo Workflow restart limit reached")
+}
+
+pub fn duo_stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, omp.llm.Lines, omp.llm.Learned }
+{
+    let run = DuoRun { draft: omp.llm.Draft.new(req.model) }
+    begin(mut run.draft, on)
+    if secret_of(req).is_empty() { return refuse(req.model, .Auth, "Missing API key for gitlab-duo-agent") }
+    let (goal, system) = duo_prompt(req)
+    duo_trace("run.start", "", goal.len())
+    if goal.len() >= 2000000 { return duo_overflow(goal.len()).reply(req.model, omp.llm.now_ms()) }
+    let result = try duo_run(req, mut run, goal, system, on)
+    if result is .Err(_) && !run.cached.is_empty() {
+        omp.llm.Learned.keep(run.cached,.Null)
+        run.cached = ""
+        result = try duo_run(req,mut run,goal,system,on)
+    }
+    if result is .Err(t) {
+        return broken_reply(move run.draft, if goal.len() >= 1048576 { duo_overflow(goal.len()) } else { t.clone() }, req.model, on)
+    }
+    whole_reply(move run.draft, req.model, on)
+}

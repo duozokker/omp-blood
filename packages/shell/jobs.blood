@@ -44,6 +44,14 @@ pub struct Job {
     priv plan: Plan
     priv ctx: omp.core.ToolContext
     priv forked: bool = false
+    /// The call it began in, for as long as that hears of it.
+    priv call: Option<omp.core.ToolCall> = .None
+    /// How much of the output the call was shown.
+    priv sent: u64 = 0
+    /// The end of what it printed, for that call, once it is over.
+    priv last: Option<(u64, str)> = .None
+    /// Its call waited as long as one waits before it went on without it, and no `wait` has counted that yet: see `take_spent_window`.
+    pub window_spent: bool = false
 }
 
 pub fn owner_of(ctx: omp.core.ToolContext) -> str { "${ctx.session_id}/${ctx.agent}" }
@@ -95,14 +103,75 @@ priv fn add_job(move job: Job, beside: str = "") -> str needs { Shells, std.sys.
 }
 
 /// Lets the command of a call go on by itself.
-priv fn promote(plan: Plan, ctx: omp.core.ToolContext, started: Started) -> str needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn promote(plan: Plan, call: omp.core.ToolCall, ctx: omp.core.ToolContext, started: Started, window_spent: bool) -> str needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let deadline_ms: Option<u64> = if plan.timeout_s is .Some(s) { .Some(s * 1000) } else { .None }
     let _ = with_run(started.number, { mut r => for i in 0..r.watches.len() { r.watches[i].wake() } })
     add_job(Job {
         id: "", owner: owner_of(ctx), label: job_label(plan.command), command: plan.command.clone(), number: started.number
         started_ms: with_run(started.number, { mut r => r.started_ms }) ?? 0, deadline_ms, plan: plan.clone(), ctx: ctx.clone(), intent: plan.intent.clone()
-        forked: started.forked
+        forked: started.forked, call: .Some(call.clone()), sent: with_run(started.number, { mut r => r.output.bytes }) ?? 0, window_spent
     })
+}
+
+/// Whether the call of this job has waited its whole time already. Counts once.
+pub fn take_spent_window(owner: str, id: str) -> bool needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    at_desk { mut d =>
+        for i in 0..d.jobs.len() {
+            if d.jobs[i].owner == owner && d.jobs[i].id == id { return std.mem.replace(mut d.jobs[i].window_spent, false) }
+        }
+        false
+    }
+}
+
+priv fn take_afterwards(owner: str, now_ms: u64) -> Vec<(omp.core.ToolCall, omp.core.ToolResult)> needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    at_desk { mut d =>
+        let out: Vec<(omp.core.ToolCall, omp.core.ToolResult)> = []
+        let later: Vec<Afterwards> = []
+        for a in d.afterwards { if a.owner == owner && a.from_ms <= now_ms { out.push((a.call.clone(), a.said.clone())) } else { later.push(a.clone()) } }
+        d.afterwards = later
+        out
+    }
+}
+
+/// What a command that goes on says to the call it began in: new output, and once, when it is over, its end and its result.
+pub fn late_updates(owner: str) -> Vec<(omp.core.ToolCall, omp.core.ToolResult)> needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out = take_afterwards(owner, wall_ms())
+    for job in jobs_of(owner) {
+        let j = job.clone()
+        let .Some(call) = j.call.clone() else { continue }
+        let over = j.state != .Running
+        // The record of the run is gone once its last job is over.
+        let (bytes, shown) = if over { j.last.clone() ?? (j.sent, "") } else { with_run(j.number, { mut r => (r.output.bytes, r.output.end(LIVE_BYTES)) }) ?? (j.sent, "") }
+        if bytes != j.sent { out.push((call.clone(), frame_of(j, shown, "running"))) }
+        at_desk { mut d => for i in 0..d.jobs.len() { if d.jobs[i].id == j.id {
+            d.jobs[i].sent = bytes
+            if over { d.jobs[i].call = .None; d.jobs[i].last = .None }
+        } } }
+        if !over { continue }
+        if omp.core.setting_flag("display.shellVisualization", true) { out.push((call.clone(), frame_of(j, shown, "running"))) }
+        let (state, text) = match j.state { .Cancelled => ("cancelled", "[cancelled]\n$shown"), .Failed => ("failed", j.text.clone()), _ => ("completed", j.text.clone()) }
+        out.push((call, frame_of(j, text, state)))
+    }
+    out
+}
+
+priv fn frame_of(j: Job, text: str, state: str) -> omp.core.ToolResult {
+    omp.core.ToolResult { content: [omp.core.Block.text(text)], details: .Some(job_details(state, j, .None)) }
+}
+
+/// The details of an update about a job. One that runs says nothing of its deadline, as upstream's; a finished one has the details of its
+/// result. `trace`: how far its commands are, in the form of upstream's shell trace.
+pub fn job_details(state: str, j: Job, trace: Option<std.json.Value>) -> std.json.Value {
+    let now = omp.core.Obj.new()
+    now.text("state", state)
+    now.text("jobId", j.id)
+    now.text("type", "bash")
+    let o = omp.core.Obj.new()
+    o.put("async", omp.core.Obj.done(move now))
+    if j.plan.cwd != j.ctx.cwd { o.text("cwd", j.plan.cwd) }
+    if !j.plan.separator.is_empty() { o.text("cdSeparator", j.plan.separator) }
+    if trace is .Some(t) { o.put("trace", t.clone()) }
+    joined(if state == "completed" || state == "failed" { j.details ?? .Null } else { .Null }, omp.core.Obj.done(move o))
 }
 
 /// Lists what a command left running and answers the notice about it, with upstream's `backgroundJobs`.
@@ -114,7 +183,7 @@ priv fn publish_leftovers(run: Run, plan: Plan, ctx: omp.core.ToolContext) -> Op
     let now = wall_ms()
     let _ = with_run(run.number, { mut r => for i in 0..r.watches.len() { r.watches[i].wake() } })
     for l in run.leftovers {
-        if l.ended { continue }
+        if l.ended || run.handed.contains(l.pid) { continue }
         let deadline_ms: Option<u64> = if plan.explicit_timeout && plan.timeout_s is .Some(_) { .Some((plan.timeout_s ?? 0) * 1000) } else { .None }
         let label = job_label(l.label)
         let id = add_job(Job {
@@ -125,13 +194,13 @@ priv fn publish_leftovers(run: Run, plan: Plan, ctx: omp.core.ToolContext) -> Op
             .None => "no deadline",
             .Some(ms) => "deadline in ${duration_text((run.started_ms + ms).saturating_sub(now))}",
         }
-        // A group of commands is no program of its own.
-        let is_group = l.label.starts_with("( ") || l.label.starts_with("{ ")
-        lines.push("- `proc://$id` — $label${if is_group { "" } else { " (pid ${l.pid})" }}; $until; output: `proc://$id/streams`")
+        // What runs inside the shell is no program of its own.
+        let inside = l.is_shell || is_inside(l.label)
+        lines.push("- `proc://$id` — $label${if inside { "" } else { " (pid ${l.pid})" }}; $until; output: `proc://$id/streams`")
         let row = omp.core.Obj.new()
         row.text("id", id)
         row.uint("token", l.pid)
-        if !is_group { row.uint("pid", l.pid) }
+        if !inside { row.uint("pid", l.pid) }
         row.text("label", label)
         if deadline_ms is .Some(ms) { row.uint("deadlineAt", run.started_ms + ms) }
         row.flag("observeOnly", !ctx.interactive || deadline_ms is .None)
@@ -190,16 +259,17 @@ priv fn keep_notices(owner: str, fresh: Vec<Notice>) needs { Shells, std.sys.Fs,
     if !fresh.is_empty() { at_desk { mut d => for n in fresh { d.notices.push((owner.clone(), n.clone())) } } }
 }
 
-/// Lines that matched a `notify`, each report once.
-pub fn take_notices(owner: str) -> Vec<Notice> needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// Takes over what the watches and the daemon have for `owner` since the last time.
+priv fn gather_news(owner: str) needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     refresh_jobs(owner)
     let now = wall_ms()
-    let told: Vec<str> = []
     if has_daemon() {
         let (fresh, ended) = unit_news(owner)
         keep_notices(owner, fresh)
-        for s in ended { told.push(s.name.clone()) }
-        at_desk { mut d => for s in ended { d.ended.push((owner.clone(), s.clone())) } }
+        at_desk { mut d => for s in ended {
+            d.awaited.retain({ a => a.0 != owner || a.1 != s.name })
+            d.ended.push((owner.clone(), s.clone()))
+        } }
     }
     for s in all_services() {
         if s.owner != owner || s.watches.is_empty() { continue }
@@ -208,6 +278,25 @@ pub fn take_notices(owner: str) -> Vec<Notice> needs { Shells, omp.core.Settings
         for report in reports { fresh.push(Notice { id: s.name.clone(), is_service: true, pattern: s.watches[0].pattern.clone(), report: report.clone(), running: true }) }
         keep_notices(owner, fresh)
     }
+}
+
+/// Whether [[follow_ups]] has lines somebody asked for, or a service that ended. Takes nothing away.
+pub fn has_follow_ups(owner: str) -> bool needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    gather_news(owner)
+    at_desk({ mut d => d.notices.any({ n => n.0 == owner }) || d.ended.any({ e => e.0 == owner }) }) || all_services().any({ s => s.owner == owner && s.state.is_over() && !s.told })
+}
+
+/// Names of the services of `owner` that run and whose end it will be told. Does not start a daemon.
+pub fn live_services(owner: str) -> Vec<str> needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    gather_news(owner)
+    if !has_daemon() { return all_services().filter({ s => s.owner == owner && !s.told && !s.state.is_over() }).map({ s => s.name.clone() }) }
+    at_desk { mut d => d.awaited.filter({ a => a.0 == owner }).map({ a => a.1.clone() }) }
+}
+
+/// Lines that matched a `notify`, each report once.
+pub fn take_notices(owner: str) -> Vec<Notice> needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    gather_news(owner)
+    let told = at_desk { mut d => d.ended.filter({ e => e.0 == owner }).map({ e => e.1.name.clone() }) }
     let mine = at_desk { mut d =>
         let out: Vec<Notice> = []
         let others: Vec<(str, Notice)> = []
@@ -235,7 +324,7 @@ pub fn follow_ups(owner: str) -> Vec<omp.core.Message> needs { Shells, omp.core.
     if !notices.is_empty() { out.push(notices_message(notices, now)) }
     let ended = take_ended_services(owner)
     if !ended.is_empty() { out.push(services_message(ended, now)) }
-    let finished = take_finished(owner)
+    let finished = take_finished(owner).filter({ j => !j.quiet })
     if !finished.is_empty() { out.push(finished_message(finished, now)) }
     out
 }
@@ -259,6 +348,7 @@ priv fn finish_command(job: Job, run: Run) -> Option<Job> needs { Shells, omp.co
     let out = job.clone()
     out.exit_code = run.code
     out.details = result.details.clone()
+    if job.call is .Some(_) { out.last = .Some((run.output.bytes, run.output.end(LIVE_BYTES))) }
     out.close(if result.is_error { .Failed } else { .Completed }, text, run.ended_ms)
     .Some(out)
 }

@@ -345,6 +345,7 @@ const RULES = {
 /** Folds a handler's answer into what earlier ones said; `done` ends the round. */
 function fold(type, prior, answer) {
 	if (type.startsWith("session_before_")) return { result: answer, done: Boolean(answer.cancel) };
+	if (type === "cache_warming_decision") return { result: answer.action === undefined ? prior : { action: answer.action } };
 	if (type === "session.compacting") {
 		const context = prior?.context || answer.context ? [...(prior?.context ?? []), ...(answer.context ?? [])] : undefined;
 		const preserveData = prior?.preserveData || answer.preserveData ? { ...prior?.preserveData, ...answer.preserveData } : undefined;
@@ -432,7 +433,23 @@ export async function startThem(list) {
 export const endThem = (list, reason) => shutdown({ type: "session_shutdown", reason }, list);
 
 /** Delivers one event; the answer is what its handlers decided together. */
+// The native batch announces every start up front. Extensions see a start
+// after the final gate, even on veto. A preflight refusal skips that gate.
+const starts = new Map();
+async function releaseStart(id) {
+	const pending = starts.get(id);
+	if (!pending) return;
+	starts.delete(id);
+	await plain(pending.event, pending.scope);
+}
+
 export async function emit(event, scope = {}) {
+	if (event.type === "tool_execution_start" && extensions.some(ext => ext.handlers.get("tool_call_final")?.length)) {
+		starts.set(event.toolCallId, { event, scope });
+		return;
+	}
+	if (event.type === "tool_execution_end" || event.type === "tool_execution_update") await releaseStart(event.toolCallId);
+	if (event.type === "session_shutdown") starts.clear();
 	approvalEvent(event, scope.signal);
 	// An abort signal cannot travel, so events that have one get it here.
 	if (scope.signal && (event.type === "session_stop" || event.type.startsWith("session_before_"))) event.signal = scope.signal;
@@ -441,6 +458,7 @@ export async function emit(event, scope = {}) {
 	if (event.type === "agent_end") event.messages.forEach(showReferences);
 	const rule = event.type === "session_shutdown" ? ended => shutdown(ended) : (RULES[event.type] ?? plain);
 	const result = await rule(event, scope);
+	if (event.type === "tool_call_final") await releaseStart(event.toolCallId);
 	flushRegistry();
 	return result;
 }

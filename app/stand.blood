@@ -1,0 +1,133 @@
+/// The chat stands still while `omp mv` of another program moves its project: between two turns it writes nothing, then works with
+/// the new paths and goes on. What the person types meanwhile waits.
+namespace omp
+
+/// A turn may still come to its end in this time.
+priv const SAFE_POINT_NS: u64 = 20_000_000_000
+
+priv fn phase_of(told: Option<std.json.Value>) -> str { match told { .Some(v) => omp.core.text_or(v, "phase", ""), .None => "" } }
+
+priv fn is_busy_behind() -> str needs { omp.core.Session } { "Cannot freeze session ${omp.core.Session.id()}: background work or a session transition is active" }
+
+/// Hears of a move and has the turn's task stand still for it.
+fn Chat.stand_by(c: Chat, link: omp.ui.Link) needs { omp.core.Session, std.sys.Fs, std.sys.Clock } {
+    let stand = omp.session.Stand.open(c.stage.place.agent_dir, c.stage.launch.owner) ?? return
+    let since: Option<u64> = .None
+    loop {
+        let (over, stands) = c.edit({ mut h => (h.is_over, h.stands) })
+        if over { return }
+        let phase = phase_of(stand.told())
+        if phase.is_empty() || stands { since = .None } else if phase == "freeze" {
+            let now = std.sys.Clock.now()
+            if since is .Some(then) { if now - then > SAFE_POINT_NS { stand.answer(is_busy_behind()) } } else {
+                since = .Some(now)
+                link.stand()
+            }
+        } else {
+            since = .None
+            stand.answer(if phase == "moved" { "This writer does not stand still" } else { "" })
+        }
+        std.sys.Clock.sleep(std.time.millis(TELL_MS))
+    }
+}
+
+/// The order of [[Link.stand]]: lasts until the move is over, or the person leaves.
+fn Chat.stand_still(c: Chat, link: omp.ui.Link, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>) needs {
+    omp.code.eval.Kernels, omp.tasks.Crew, omp.judge.Desk, omp.shell.Shells, omp.config.Config, omp.config.Secrets, omp.core.Front, omp.core.Session, omp.core.Settings,
+    std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let stand = omp.session.Stand.of(c.stage.place.agent_dir, c.stage.launch.owner)
+    // It took too long until this order came up.
+    if phase_of(stand.told()) != "freeze" { return }
+    if c.works_behind() {
+        stand.answer(is_busy_behind())
+        return
+    }
+    std.sync.Shared.with_mutex(log) { mut l => l.stand_still() }
+    c.edit({ mut h => h.stands = true })
+    let (lost, warned, by) = (false, false, omp.core.text_or(stand.told() ?? .Null, "by", ""))
+    stand.holds(true)
+    stand.answer()
+    // Whoever leaves now writes nothing more.
+    while !link.is_left() {
+        let told = stand.told()
+        let phase = phase_of(told)
+        if !phase.is_empty() { lost = phase == "lost" } else if stand.is_deserted(by) { lost = true }
+        if phase == "moved" { stand.answer(c.go_along(log, omp.core.at(told ?? .Null, "paths") ?? .Null)) } else if !phase.is_empty() { stand.answer() }
+        // When whoever moves is gone only the file itself tells whether the move took place.
+        let is_home = lost && !stand.is_unclear() && std.sync.Shared.with_mutex(log, { mut l => l.is_at_home() })
+        if phase == "thaw" || is_home {
+            std.sync.Shared.with_mutex(log) { mut l => l.go_on() }
+            stand.holds(false)
+            c.edit({ mut h => h.stands = false })
+            return
+        }
+        if lost && !warned {
+            warned = true
+            omp.core.Front.emit(.Notice { level: .Error, text: "Writer's location is indeterminate; refusing filesystem work", source: "" })
+        }
+        std.sys.Clock.sleep(std.time.millis(TELL_MS))
+    }
+}
+
+/// Whether something runs beside the turns that may write into the project.
+priv fn Chat.works_behind(c: Chat) -> bool needs { omp.code.eval.Kernels, omp.tasks.Crew, omp.judge.Desk, omp.shell.Shells, omp.core.Settings, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (ready, compacts) = c.edit({ mut h => (h.ready.clone(), h.is_compacting) })
+    if compacts || !omp.tasks.running_agents().is_empty() || !omp.code.eval.cell_holders().is_empty() { return true }
+    let .Some(r) = ready else { return false }
+    let owner = omp.shell.owner_of(r.options.context)
+    omp.judge.has_open_batches(owner) || omp.shell.jobs_of(owner).any({ j => j.state is .Running })
+}
+
+/// Session, settings, secrets and subagents have the new paths. Answers what went wrong, or nothing.
+priv fn Chat.go_along(c: Chat, log: std.sync.Shared<std.sync.Mutex<omp.session.Log>>, paths: std.json.Value) -> str needs { omp.tasks.Crew, omp.config.Config, omp.config.Secrets, omp.core.Settings, std.sys.Fs } {
+    let place = c.room.place.clone()
+    let went: Result<str, str> = std.sync.Shared.with_mutex(log) { mut l => match (try l.follow({ p => omp.daemon.moved_path(p, paths) })) {
+        .Ok(_) => {
+            l.leave_note(place, false)
+            .Ok(l.cwd.clone())
+        },
+        .Err(e) => .Err(e.message.clone()),
+    } }
+    let cwd = match went { .Ok(to) => to.clone(), .Err(why) => return why.clone() }
+    if (try omp.config.Config.move_to(cwd)) is .Err(e) { return e.message.clone() }
+    omp.config.Secrets.move_to(cwd)
+    omp.tasks.follow_move({ p => omp.daemon.moved_path(p, paths) })
+    c.edit({ mut h => h.is_stale = true })
+    ""
+}
+
+// The task that talks to the daemon.
+
+/// A step of a move the daemon waits for.
+priv struct Step { id: str, phase: str, paths: std.json.Value }
+
+/// The second connection, over which the daemon tells of moves. Nothing when it has none to give.
+priv fn open_ears(mut c: omp.daemon.Client, place: omp.daemon.Place, who: omp.daemon.Caller) -> Option<omp.collab.LocalPeer> from {} needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock, std.sys.Process } {
+    let word = c.asks_to_listen()
+    if word.is_empty() { return .None }
+    match move (omp.daemon.Client.probe(place, who)) {
+        .Some(second) => match move (second.into_ears(word)) {
+            .Some(line) => .Some(move line),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Hands a word of the daemon on to the chat.
+priv fn hear_step(roll: omp.session.RollCall, text: str) -> Option<Step> needs { std.sys.Fs } {
+    let v = std.json.Value.parse(text) ?? .Null
+    let control = omp.core.at(v, "control") ?? .Null
+    let (id, phase) = (omp.core.text_or(v, "id", ""), omp.core.text_or(control, "phase", ""))
+    if id.is_empty() || phase.is_empty() { return .None }
+    roll.pass_on(control)
+    .Some(Step { id, phase, paths: omp.core.at(control, "paths") ?? .Null })
+}
+
+/// Tells the daemon what the chat said to a step. Answers whether the chat stands still now.
+priv fn confirm_step(mut c: omp.daemon.Client, mut roll: omp.session.RollCall, profile: str, step: Step, trouble: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if step.phase == "moved" && trouble.is_empty() { for (from, to) in roll.follow({ p => omp.daemon.moved_path(p, step.paths) }) { c.renames_file(profile, from, to) } }
+    c.confirms(step.id, trouble)
+    if step.phase == "freeze" { trouble.is_empty() } else { step.phase != "thaw" }
+}

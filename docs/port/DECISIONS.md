@@ -63,6 +63,10 @@ For everything that is not an unreaped child, the start time kept in omp's own s
 No record, no start time or a different one means no signal and a clear message. Ids 0, 1, the own process and its ancestors are refused, and a group is
 signalled only when its id is that proven process itself. Everywhere else the rule stays: signal only a process this code started and has not reaped.
 
+`o2ctl services` only asks the daemon, so the same holds there: `add` hands a process over, and `stop` ends it after that comparison. `add` also refuses 0, 1, omp itself and
+those above it. At the end of a session its services end, and so does what its own shell had started; a process that was only handed over is let go and runs on
+(`onIdle: detach`, a word that only this daemon knows).
+
 ## Units of the daemon, for other packages
 
 One daemon per user hosts what several sessions share. `packages/daemon` knows nothing of its guests; there are two ways in.
@@ -126,3 +130,14 @@ have omp-blood, so their routes are left out. Upstream's patches between builds 
 When a module given with `--trusted-extension` is missing or fails to load, upstream ends with exit code 1 and the runtime's own dump of the error:
 source lines, a stack and the version of the runtime. omp-blood ends with the same exit code and says the same reason in one line. The dump describes
 upstream's own bundle and helps nobody who wrote the extension.
+
+## `gc.compressAfterDays` has nothing to count for
+
+Upstream compresses old sessions only where the file system does it by itself, on APFS and NTFS. Everywhere else `gc --compress` says
+"unsupported on this filesystem (APFS or NTFS only)" and never reads the setting. The port runs on Linux and says the same. `gc.autoCompress` writes that line
+once a day to `gc-auto-compress.log`, as upstream does there.
+
+## No digest of processor samples
+
+`dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of `perf.db` every 12 hours. Upstream's daemon fills that database with the sampler of its
+JavaScript runtime. The port has no sampler and only shows a database that is there, so it has nothing of its own to send and never uses the address or the token.

@@ -60,7 +60,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-003 (P1) An unknown `model.api` fails with `Unhandled API: <api>` (`Unhandled API in mapOptionsForApi: <api>` from the option mapper). packages/ai/src/stream.ts:750
 - [x] WIRE-004 (P1) A provider disabled by its auth rules is never called, even with an explicit key. packages/ai/src/stream.ts:596
 - [x] WIRE-005 (P1) Without a `sessionId`, `streamSimple` generates a random UUID for the request. packages/ai/src/stream.ts:840
-- [ ] WIRE-006 (P1) The default `maxTokens` is `options.maxTokens ?? model.maxTokens`; with `cacheReplay` on a Responses surface it is 16. packages/ai/src/stream.ts:1664
+- [x] WIRE-006 (P1) The default `maxTokens` is `options.maxTokens ?? model.maxTokens`; with `cacheReplay` on a Responses surface it is 16. packages/ai/src/stream.ts:1664 Tests — `WIRE-006 Responses defaults to the model limit and replay overrides both limits`.
 - [x] WIRE-007 (P1) Sampling options are dropped when `compat.supportsSamplingParams === false` (all seven), and `temperature`/`top_p`/`top_k` individually when the route's allowed list omits them. packages/ai/src/stream.ts:854
 - [x] WIRE-008 (P1) Tool choice mapping: Anthropic/Bedrock `required`→`any`, named → `{type:"tool",name}`; OpenAI `any`→`required`, named → `{type:"function",function:{name}}`; Google `required`→`any`, named → `{mode:"ANY",allowedFunctionNames:[name]}`; `computer` maps to nothing. packages/ai/src/stream.ts:1378
 - [x] WIRE-009 (P1) A requested effort is clamped/mapped to the model: listed efforts pass, `compat.reasoningEffortMap`/`thinking.effortMap` entries pass, an unsupported one raises the catalog's unsupported-effort error; a model with `reasoning` but no `thinking` metadata sends no effort. packages/ai/src/stream.ts:1472
@@ -100,9 +100,9 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-037 (P1) First-event timeout default 900000 ms: `streamFirstEventTimeoutMs`, else `PI_STREAM_FIRST_EVENT_TIMEOUT_MS`; 0 disables; error `Provider stream timed out while waiting for the first event`. packages/ai/src/providers/register-builtins.ts:44
 - [x] WIRE-038 (P1) Idle timeout default 900000 ms: `streamIdleTimeoutMs`, else `compat.streamIdleTimeoutMs`, else `PI_STREAM_IDLE_TIMEOUT_MS`/`PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`; 0 disables; error `Provider stream stalled while waiting for the next event`; `start` events do not count as progress. packages/ai/src/providers/register-builtins.ts:43
 - [x] WIRE-039 (P1) OpenAI-family timeouts: `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` wins, and the first-event budget is never below the idle budget. packages/ai/src/utils/idle-iterator.ts:80
-- [ ] WIRE-040 (P1) Time the consumer spends on local work the provider waits for (tool bridges) does not count as provider silence. packages/ai/src/utils/event-stream.ts:207
+- [x] WIRE-040 (P1) Time the consumer spends on local work the provider waits for (tool bridges) does not count as provider silence. packages/ai/src/utils/event-stream.ts:207
 - [x] WIRE-041 (P1) A caller abort yields an `error` event with `stopReason: "aborted"`, message = the abort reason text or `Request was aborted`, zero usage and the Abort flag. packages/ai/src/providers/register-builtins.ts:175
-- [ ] WIRE-042 (P1) Aborting `stallSignal` ends the request as a retryable stream-timeout error, not a caller abort. packages/ai/src/providers/register-builtins.ts:106
+- [x] WIRE-042 (P1) Aborting `stallSignal` ends the request as a retryable stream-timeout error, not a caller abort. packages/ai/src/providers/register-builtins.ts:106 Tests — `events: without a limit before the first one, the one between events still counts`, `raw bytes: the limit before the first event counts until the answer begins, then the one between events`.
 - [x] WIRE-043 (P2) Google Interactions uses 300000 ms for both timeouts. packages/ai/src/providers/register-builtins.ts:81
 - [x] WIRE-044 (P2) `onProviderRetry` receives `{at, attempt, maxAttempts?, status?, reason (first line, 200 chars), delayMs}`; observer errors are ignored. packages/ai/src/utils/retry-wait.ts:15
 - [ ] WIRE-045 (P3) Extensions can register custom API streams and replace the Bedrock/Cursor implementation; `createAssistantMessageEventStream()` is public. packages/ai/src/providers/register-builtins.ts:30
@@ -180,7 +180,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-102 (P1) OpenAI Responses schemas: `oneOf`, unsupported regex lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`) and `unevaluatedItems` are rewritten or removed; unsupported `patternProperties` patterns fall back to `.*`; bare open objects are kept valid. packages/ai/src/utils/schema/normalize.ts:1188
 - [x] WIRE-103 (P1) Google schemas drop the unsupported keyword set, turn `type:["T","null"]` into `nullable`, multi-types into `anyOf`, `const` into `enum`, add `properties:{}` to bare objects, and append dropped constraints to the description as `{key: value}`. packages/ai/src/utils/schema/normalize.ts:858
 - [x] WIRE-104 (P1) `$ref`/`$defs` are inlined locally (cycles kept safe) where a provider needs it. packages/ai/src/utils/schema/dereference.ts:123
-- [ ] WIRE-105 (P1) Tool schemas that fail the strict meta-check report the first violation instead of being sent broken. packages/ai/src/utils/schema/strict-tool-validation.ts:85
+- [x] WIRE-105 (P1) Tool schemas that fail the strict meta-check report the first violation instead of being sent broken. packages/ai/src/utils/schema/strict-tool-validation.ts:85 Tests — `WIRE-105 invalid enum and const report the first upstream schema path`, `WIRE-105 a reply reports the offending tool once across retries`.
 - [x] WIRE-106 (P2) MCP, Moonshot/Kimi (MFJS), Ollama, Cursor and grammar-constrained hosts each have their own sanitizer (keyword sets in `fields.ts`). packages/ai/src/utils/schema/normalize.ts:923
 - [x] WIRE-107 (P2) Ollama schemas are reduced to the keywords its template understands, open subschemas widened. packages/ai/src/utils/schema/normalize.ts:1012
 - [x] WIRE-108 (P2) Grammar-based hosts get a schema without the keywords their grammar compiler rejects. packages/ai/src/utils/schema/normalize.ts:1102
@@ -212,8 +212,8 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 
 ### HTTP transport, proxy and diagnostics
 
-- [ ] WIRE-128 (P1) Proxy per provider from `PI_PROXY_<PROVIDER>` (uppercased, non-alphanumerics `_`) or `PI_PROXY`, else `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lowercase). packages/ai/src/utils/proxy.ts:134
-- [ ] WIRE-129 (P1) Loopback, private, link-local, `*.localhost` and metadata hosts never use a proxy; `NO_PROXY` supports `*`, `.suffix`, `host:port`. packages/ai/src/utils/proxy.ts:63
+- [x] WIRE-128 (P1) Proxy per provider from `PI_PROXY_<PROVIDER>` (uppercased, non-alphanumerics `_`) or `PI_PROXY`, else `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lowercase). packages/ai/src/utils/proxy.ts:134 Tests — `requests take the proxy that upstream takes`.
+- [x] WIRE-129 (P1) Loopback, private, link-local, `*.localhost` and metadata hosts never use a proxy; `NO_PROXY` supports `*`, `.suffix`, `host:port`. packages/ai/src/utils/proxy.ts:63 Tests — `requests take the proxy that upstream takes`.
 - [x] WIRE-130 (P1) OpenAI-style streaming POST makes up to 6 attempts, honoring `x-should-retry:false`, zero-allowance 429, `max_parallel_requests` admission rejections and policy refusals as final. packages/ai/src/utils/openai-http.ts:40
 - [x] WIRE-131 (P1) Non-2xx becomes `<status> <detail>` (detail <=4096 chars) or `<status> status code (no body)`; non-JSON non-HTML frames in the stream are checked for in-band errors. packages/ai/src/utils/openai-http.ts:238
 - [ ] WIRE-132 (P2) Request bodies >=1024 bytes are zstd/gzip compressed for hosts whose catalog rule allows it; a 400/403/415 refusal retries plain and remembers the rejected encoding per origin. packages/ai/src/utils/request-compression.ts:143
@@ -388,7 +388,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-277 (P2) Incomplete turns still execute tool calls only when every call's arguments are complete JSON (custom and computer calls need their done event). packages/ai/src/providers/openai-shared.ts:4861
 - [x] WIRE-278 (P2) Hosted `web_search_call` and `image_generation_call` results in the output are recorded on the message (images appended as image content). packages/ai/src/providers/openai-shared.ts:4101
 - [x] WIRE-279 (P2) The served service_tier from the response adjusts cost and premium request count on OpenAI. packages/ai/src/providers/openai-shared.ts:470
-- [ ] WIRE-280 (P3) The WebSocket transport to the Responses API chains on the connection, rejects an injected previous_response_id or `background: true`, and falls back to SSE when nothing was sent yet. packages/ai/src/providers/openai-responses.ts:737
+- [x] WIRE-280 (P3) The WebSocket transport to the Responses API chains on the connection, rejects an injected previous_response_id or `background: true`, and falls back to SSE when nothing was sent yet. packages/ai/src/providers/openai-responses.ts:737
 - [ ] WIRE-281 (P3) OpenRouter responses without error detail are looked up in the generation API to recover the upstream error text. packages/ai/src/providers/openai-responses.ts:1445
 - [ ] WIRE-282 (P3) Computer-use calls keep their actions and pending safety checks as provider metadata and are replayed as computer_call items. packages/ai/src/providers/openai-shared.ts:4090
 
@@ -404,7 +404,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-291 (P2) The `x-codex-turn-state` response header is stored and sent back only within the same turn; `x-models-etag` is remembered and sent on later requests. packages/ai/src/providers/openai-codex-responses.ts:1115
 - [x] WIRE-292 (P2) Client metadata and a turn metadata blob (installation, thread, window, turn ids) accompany each request; caller clientMetadata is merged in. packages/ai/src/providers/openai-codex-responses.ts:658
 - [x] WIRE-293 (P2) Responses-lite mode is chosen by the option or PI_CODEX_RESPONSES_LITE and marked by a header (client metadata on WebSocket). packages/ai/src/providers/openai-codex/request-transformer.ts:112
-- [ ] WIRE-294 (P2) Accounts whose model entry grants it send `access_programs: {cyber: "daybreak_blue"}` (setting can turn this off); a rejection drops it, warns and retries, and it stays off for that account and model. packages/ai/src/providers/openai-codex/access-programs.ts:48
+- [x] WIRE-294 (P2) Accounts whose model entry grants it send `access_programs: {cyber: "daybreak_blue"}` (setting can turn this off); a rejection drops it, warns and retries, and it stays off for that account and model. packages/ai/src/providers/openai-codex/access-programs.ts:48
 - [ ] WIRE-295 (P2) A connection can be prewarmed before the first prompt so the first turn skips the handshake. packages/ai/src/providers/openai-codex-responses.ts:3562
 - [ ] WIRE-296 (P3) Computer and video tool items are rewritten into the message forms Codex accepts on replay. packages/ai/src/providers/openai-codex-responses.ts:1173
 
@@ -489,8 +489,8 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-361 (P2) Context tokens come from the context usage percentage and credits are recorded; without token usage the counts stay unknown. packages/ai/src/providers/kiro/stream.ts:350
 
 ### Cursor agent
-- [ ] WIRE-362 (P2) One run is a bidirectional Connect/protobuf (`agent.v1`) stream to the Cursor API over HTTP/2, carrying history as content-addressed blobs the server asks for by id. packages/ai/src/providers/cursor.ts:2016
-- [ ] WIRE-363 (P2) Without HTTP/2 (`h2 is not supported`, e.g. a TLS-intercepting proxy) it uses the HTTP/1.1 RunSSE plus BidiAppend transport, remembered for 10 minutes; a transport option can force either. packages/ai/src/providers/cursor.ts:613
+- [x] WIRE-362 (P2) One run is a bidirectional Connect/protobuf (`agent.v1`) stream to the Cursor API over HTTP/2, carrying history as content-addressed blobs the server asks for by id. packages/ai/src/providers/cursor.ts:2016
+- [x] WIRE-363 (P2) Without HTTP/2 (`h2 is not supported`, e.g. a TLS-intercepting proxy) it uses the HTTP/1.1 RunSSE plus BidiAppend transport, remembered for 10 minutes; a transport option can force either. packages/ai/src/providers/cursor.ts:613
 - [ ] WIRE-364 (P2) The server drives tools: read, ls, grep, write, delete, shell (also streaming), diagnostics, MCP calls and resources, and the pi* variants are executed by the host's handlers and answered with typed results, rejections or errors. packages/ai/src/providers/cursor.ts:2241
 - [x] WIRE-365 (P2) Requests the client does not support are answered `Not implemented by this client`, so the run never hangs. packages/ai/src/providers/cursor.ts:296
 - [ ] WIRE-366 (P2) Server-executed tools show in the transcript as tool calls paired with their results. packages/ai/src/providers/cursor.ts:4082
@@ -498,7 +498,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-368 (P2) Caller headers that would override protocol or identity headers are dropped. packages/ai/src/providers/cursor.ts:140
 - [x] WIRE-369 (P2) Structured errors read `Cursor <NAME>: title: detail` with a status from the code table (401/403/404/413/429, else 503 if retryable or 400); others read `Connect error <code>: <message>`. packages/ai/src/providers/cursor.ts:474
 - [x] WIRE-370 (P2) Retryable failures retry up to 5 times from 500 ms; unknown model and rejected conversation are told apart. packages/ai/src/providers/cursor.ts:294
-- [ ] WIRE-371 (P2) A run waiting on host tools is parked and resumed with the results on the next step (idle limit 30 minutes). packages/ai/src/providers/cursor.ts:1868
+- [x] WIRE-371 (P2) A run waiting on host tools is parked and resumed with the results on the next step (idle limit 30 minutes). packages/ai/src/providers/cursor.ts:1868
 - [ ] WIRE-372 (P2) Todo updates, turn-ended usage and conversation checkpoints from the server update the todo list, token usage and stored state. packages/ai/src/providers/cursor.ts:4438
 - [x] WIRE-373 (P2) Max mode and the wire model id are derived from the chosen model and effort. packages/ai/src/providers/cursor.ts:5281
 - [x] WIRE-374 (P3) pi* tool arguments are mapped onto local tools (path with line ranges, grep skip and limits, shell timeouts) and results report truncation. packages/ai/src/providers/cursor-pi-args.ts:37
@@ -506,12 +506,14 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 ### GitLab Duo
 - [x] WIRE-375 (P2) GitLab Duo exchanges the GitLab token for a direct-access token (cached 25 minutes) and routes the model through cloud.gitlab.com's Anthropic or OpenAI proxy. packages/ai/src/providers/gitlab-duo.ts:18
 - [x] WIRE-376 (P2) Errors: `Missing GitLab access token. Run /login gitlab-duo or set GITLAB_TOKEN.`, `Unsupported GitLab Duo model: <id>`, missing token or headers in the direct-access response. packages/ai/src/providers/gitlab-duo.ts:104
-- [ ] WIRE-377 (P3) Duo Agent Platform workflows run over a WebSocket: create the workflow, send the goal, answer tool actions with host MCP tools, and map checkpoints to stream events. packages/ai/src/providers/gitlab-duo-workflow.ts:42
-- [ ] WIRE-378 (P3) The root namespace is discovered per account and workspace (or pinned by option/env) and the Duo settings it needs are enabled. packages/ai/src/providers/gitlab-duo-workflow.ts:137
-- [ ] WIRE-379 (P3) Idle 90 s; step-limit restarts up to 4, stall restarts up to 2 then `GitLab Duo Agent stopped making progress (…)`, generic errors retried once. packages/ai/src/providers/gitlab-duo-workflow.ts:72
-- [ ] WIRE-380 (P3) A goal over 1 MiB (soft) or 2000000 bytes (hard) is reported as `prompt is too long: …` so compaction runs. packages/ai/src/providers/gitlab-duo-workflow.ts:125
-- [ ] WIRE-381 (P3) Prompt text is sanitised of the reserved goal/system/truncation tags before it is put into the flow. packages/ai/src/providers/gitlab-duo-workflow.ts:600
-- [ ] WIRE-382 (P3) GITLAB_DUO_WORKFLOW_TRACE writes a protocol trace file. packages/ai/src/providers/gitlab-duo-workflow.ts:36
+- [x] WIRE-377 (P3) Duo Agent Platform workflows run over a WebSocket: create the workflow, send the goal, answer tool actions with host MCP tools, and map checkpoints to stream events. packages/ai/src/providers/gitlab-duo-workflow.ts:42
+- [x] WIRE-378 (P3) The root namespace is discovered per account and workspace (or pinned by option/env) and the Duo settings it needs are enabled. packages/ai/src/providers/gitlab-duo-workflow.ts:137
+- [x] WIRE-379 (P3) Idle 90 s; step-limit restarts up to 4, stall restarts up to 2 then `GitLab Duo Agent stopped making progress (…)`, generic errors retried once. packages/ai/src/providers/gitlab-duo-workflow.ts:72
+- [x] WIRE-380 (P3) A goal over 1 MiB (soft) or 2000000 bytes (hard) is reported as `prompt is too long: …` so compaction runs. packages/ai/src/providers/gitlab-duo-workflow.ts:125
+- [x] WIRE-381 (P3) Prompt text is sanitised of the reserved goal/system/truncation tags before it is put into the flow. packages/ai/src/providers/gitlab-duo-workflow.ts:600
+- [x] WIRE-382 (P3) GITLAB_DUO_WORKFLOW_TRACE writes a protocol trace file. packages/ai/src/providers/gitlab-duo-workflow.ts:36
+
+The tests in `packages/llm/wire/duo_tests.blood` compare the inline flow, settings and REST bodies with upstream. The scripted socket checks checkpoint deltas, the tool reply, tracing and both goal limits (377, 380–382). The failure cases count fresh workflows for each restart limit (379). The namespace cases cover a linked worktree, GraphQL root ancestry, paginated groups, overrides and account isolation (378).
 
 ### Devin
 - [x] WIRE-383 (P2) Devin chat posts gzip-able Connect protobuf to `/exa.api_server_pb.ApiServerService/GetChatMessage` after GetUserJwt and AssignModel. packages/ai/src/providers/devin.ts:91
@@ -520,14 +522,16 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-386 (P3) Connect frames are 5-byte prefixed with gzip and end-of-stream flags; error details decode Cursor/Devin error info. packages/ai/src/providers/connect-frame.ts:11
 
 ### Antigravity CLI and Apple on-device
-- [ ] WIRE-387 (P2) Antigravity CLI runs Google's `agy` binary as an agent-protocol child; without sign-in it says `Antigravity CLI requires sign-in. Run /login antigravity-cli.`. packages/ai/src/providers/antigravity-cli.ts:81
-- [ ] WIRE-388 (P2) The binary is downloaded from Google's release manifest (checked daily, stall limit 60 s, only Google's HTTPS storage); unsupported platforms are named. packages/ai/src/providers/antigravity-cli/binary.ts:7
-- [ ] WIRE-389 (P2) Credentials are staged into a per-account directory and refreshed with 60 s skew. packages/ai/src/providers/antigravity-cli/credentials.ts:168
-- [ ] WIRE-390 (P2) Host tools are served to the child through a local MCP bridge (protocol 2025-06-18, frames up to 32 MiB, duplicate names rejected); results over 8 KiB are delivered as prompt blocks. packages/ai/src/providers/antigravity-cli/mcp-bridge.ts:40
-- [ ] WIRE-391 (P2) Conversations are resumed from the child's store when the transcript digest matches, else forked or replayed (text capped at 150000); stores older than 14 days are swept. packages/ai/src/providers/antigravity-cli/reconcile.ts:69
-- [ ] WIRE-392 (P2) Timeouts: startup 60 s, tool hold 165 s with late results delivered next turn, cancel 5 s, steer 120 s, idle process stopped after 10 minutes. packages/ai/src/providers/antigravity-cli/host.ts:63
-- [ ] WIRE-393 (P2) Quota and auth notices become 429 `Antigravity CLI rate limited: …` and 401 `Antigravity CLI is not signed in. …`; retry notices printed by the child are not shown as answer text. packages/ai/src/providers/antigravity-cli/acp.ts:30
+- [x] WIRE-387 (P2) Antigravity CLI runs Google's `agy` binary as an agent-protocol child; without sign-in it says `Antigravity CLI requires sign-in. Run /login antigravity-cli.`. packages/ai/src/providers/antigravity-cli.ts:81
+- [x] WIRE-388 (P2) The binary is downloaded from Google's release manifest (checked daily, stall limit 60 s, only Google's HTTPS storage); unsupported platforms are named. packages/ai/src/providers/antigravity-cli/binary.ts:7
+- [x] WIRE-389 (P2) Credentials are staged into a per-account directory and refreshed with 60 s skew. packages/ai/src/providers/antigravity-cli/credentials.ts:168
+- [x] WIRE-390 (P2) Host tools are served to the child through a local MCP bridge (protocol 2025-06-18, frames up to 32 MiB, duplicate names rejected); results over 8 KiB are delivered as prompt blocks. packages/ai/src/providers/antigravity-cli/mcp-bridge.ts:40
+- [x] WIRE-391 (P2) Conversations are resumed from the child's store when the transcript digest matches, else forked or replayed (text capped at 150000); stores older than 14 days are swept. packages/ai/src/providers/antigravity-cli/reconcile.ts:69
+- [x] WIRE-392 (P2) Timeouts: startup 60 s, tool hold 165 s with late results delivered next turn, cancel 5 s, steer 120 s, idle process stopped after 10 minutes. packages/ai/src/providers/antigravity-cli/host.ts:63
+- [x] WIRE-393 (P2) Quota and auth notices become 429 `Antigravity CLI rate limited: …` and 401 `Antigravity CLI is not signed in. …`; retry notices printed by the child are not shown as answer text. packages/ai/src/providers/antigravity-cli/acp.ts:30
 - [ ] WIRE-394 (P3) Apple Foundation Models run on device (availability is queried first), label images `image-N`, and report blocked content as content-blocked errors. packages/ai/src/providers/apple-foundation-models.ts:115
+
+The fake ACP child in `packages/llm/wire/antigravity_tests.blood` checks chat, image dispatch, sign-in, retry notices and MCP replies (387, 390, 393, 429, 437). Tool continuations cover steering, cancellation, late results and idle expiry (040, 392). The checkpoint test compares the upstream SQLite fingerprint, rewinds a copy and rejects changed history (391). The loopback installer test and `packages/auth/agy_tests.blood` cover manifest checks, daily reuse and the refresh skew (388, 389).
 
 ### Dialects (text-encoded tool calling)
 - [ ] WIRE-395 (P2) For models used without native tool calling, a dialect renders the tool catalog and calling instructions into the system prompt from its embedded markdown and template. packages/ai/src/dialect/catalog.ts:24
@@ -570,7 +574,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [ ] WIRE-428 (P3) Codex attestation header and Stencil speed/served-tier headers are applied when their providers are active. packages/ai/src/providers/openai-codex-attestation.ts:12
 
 ### Images, embeddings and rerank
-- [ ] WIRE-429 (P2) Image generation dispatches by model API (openai-images, openrouter-images, google-generative-ai, Responses/Codex hosted, antigravity); others say `Image generation does not support model API <api>`. packages/ai/src/images/index.ts:49
+- [x] WIRE-429 (P2) Image generation dispatches by model API (openai-images, openrouter-images, google-generative-ai, Responses/Codex hosted, antigravity); others say `Image generation does not support model API <api>`. packages/ai/src/images/index.ts:49
 - [x] WIRE-430 (P2) OpenAI-style images post to `/images/generations` or `/images/edits` with b64 replies, size/aspect handling per backend, edit image limits (xAI 3, Stencil 5), falling back on 404. packages/ai/src/images/openai-images.ts:29
 - [x] WIRE-431 (P2) Hosted image generation needs a carrier model (`Hosted image generation requires an explicit carrier model`) and streams the image tool result. packages/ai/src/images/openai-hosted.ts:170
 - [x] WIRE-432 (P2) OpenRouter images post to `<base>/images`; a model without base URL is an error. packages/ai/src/images/openrouter-images.ts:5
@@ -578,7 +582,7 @@ Paths are below `packages/ai/src`; sizes in bytes. Copy verbatim.
 - [x] WIRE-434 (P2) Downloaded image URLs must succeed and be an image type, else `Image download failed (<status>)` or `Image URL returned unsupported content type`. packages/ai/src/images/shared.ts:145
 - [x] WIRE-435 (P2) Embeddings post model, input, encoding_format, dimensions, user to `<base>/embeddings`, decode float or base64 vectors and usage; bad shape is `… embeddings response is malformed`. packages/ai/src/embeddings/openai-embeddings.ts:87
 - [x] WIRE-436 (P2) Rerank posts model, query, documents, top_n, return_documents to `<base>/rerank`. packages/ai/src/rerank/openrouter-rerank.ts:87
-- [ ] WIRE-437 (P3) Antigravity images run the CLI agent with its image prompts; no image is `<provider>/<model> returned no image`. packages/ai/src/images/antigravity-cli.ts:41
+- [x] WIRE-437 (P3) Antigravity images run the CLI agent with its image prompts; no image is `<provider>/<model> returned no image`. packages/ai/src/images/antigravity-cli.ts:41
 
 ### Speech, transcription and video
 - [ ] WIRE-438 (P2) Speech APIs are xai-tts, openai-speech and xiaomi-tts; requests time out after 60 s (150 s Stencil) and error bodies without status count as 502. packages/ai/src/speech/transport.ts:10

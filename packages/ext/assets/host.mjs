@@ -4,11 +4,12 @@ import * as api from "./api.mjs";
 import { OmpErrors } from "./arktype.mjs";
 import { emit } from "./dispatch.mjs";
 import { arrange, isNative, load, reload, unload } from "./loading.mjs";
+import { lent, runProvider, startSource, stopSource } from "./provider.mjs";
 import { hookImports } from "./resolve.mjs";
-import { stopJob } from "./running.mjs";
+import { agentLetter, stopJob } from "./running.mjs";
 import { logger } from "./sdk.mjs";
 import { todoApply, todoList } from "./todo.mjs";
-import { captureConsole, exitThroughOmp, listen, send, tell } from "./wire.mjs";
+import { ask, captureConsole, exitThroughOmp, listen, send, tell } from "./wire.mjs";
 
 const { codeCommands, customTools, extensions, facts, flagValues, textOf } = api;
 const running = new Map();
@@ -106,7 +107,12 @@ function composerSide(shape) {
 	}
 }
 
+let sources = new Set();
 function describe() {
+	const next = new Set(extensions.flatMap(extension => [...extension.providers.values()].filter(config => config.credentials)));
+	for (const source of sources) if (!next.has(source)) stopSource(source);
+	for (const source of next) startSource(source);
+	sources = next;
 	const of = (name, make) => extensions.flatMap(extension => [...extension[name]].map(([key, value]) => make(key, value, extension)));
 	return {
 		extensions: extensions.map(extension => ({
@@ -146,6 +152,7 @@ function describe() {
 			name,
 			path: extension.path,
 			config: JSON.parse(JSON.stringify(config)),
+			oauthMethods: Object.keys(config.oauth ?? {}).filter(key => typeof config.oauth[key] === "function"),
 			functions: Object.keys(config).filter(key => typeof config[key] === "function"),
 		})),
 	};
@@ -383,12 +390,51 @@ async function providerModels({ name, path }) {
 	}
 }
 
+async function providerAuth({ name, path, operation, input }, { signal }) {
+	const config = extensions.find(extension => extension.path === path)?.providers.get(name);
+	if (!config) throw new Error(`Unknown provider: ${name}`);
+	if (["list", "revalidate", "fetch"].includes(operation)) return lent(config, operation, input);
+	if (operation === "usage") {
+		const params = { ...input, signal };
+		if (config.usage.supports && !config.usage.supports(params)) return null;
+		return config.usage.fetchUsage(params, { fetch: globalThis.fetch, logger });
+	}
+	const auth = config.oauth;
+	if (operation === "login") {
+		const pending = [];
+		const note = (kind, data) => pending.push(ask("providerLogin", { kind, data }, signal));
+		const result = await auth.login({
+			onAuth: data => { note("auth", data); },
+			onProgress: data => { note("progress", data); },
+			onPrompt: async data => {
+				await Promise.all(pending);
+				const reply = await ask("providerLogin", { kind: "prompt", data }, signal);
+				if (typeof reply !== "string") throw new Error("Login cancelled");
+				return reply;
+			},
+			signal,
+		});
+		await Promise.all(pending);
+		return result;
+	}
+	if (operation === "refreshToken") return auth.refreshToken(input);
+	if (operation === "getApiKey") return auth.getApiKey(input);
+	if (operation === "modifyModels") return auth.modifyModels(input.models, input.credentials);
+	throw new Error("Unknown provider operation");
+}
+
 const JOBS = {
+	providerAuth,
+	providerStream(request, { id, signal }) {
+		const provider = extensions.find(extension => extension.path === request.path)?.providers.get(request.name);
+		if (!provider) throw new Error(`Unknown provider: ${request.name}`);
+		return runProvider(provider, request, signal, partial => tell("update", { id, partial }));
+	},
 	providerModels,
 	load: async request => ({ ...(await load(request)), registry: describe() }),
 	arrange: async request => ({ ...(await arrange(request)), registry: describe() }),
 	reload: async request => ({ ...(await reload(request)), registry: describe() }),
-	unload,
+	unload() { unload(); describe(); },
 	approve,
 	judge,
 	complete,
@@ -409,6 +455,7 @@ const JOBS = {
 	present,
 	composerChrome,
 	fileFallback,
+	agentLetter,
 	stopJob,
 	flags: ({ values }) => Object.entries(values).forEach(([name, value]) => flagValues.set(name, value)),
 	live: () => void api.goLive(),

@@ -1,0 +1,110 @@
+/// The Responses API over a websocket, for who asks for it (`preferWebsockets: true`) where the catalogue says that the host takes it.
+///
+/// A connection remembers its last answer itself, so a request builds on it without the server storing anything. An endpoint without
+/// websockets is asked over HTTP for the rest of the session, and so is one whose connection broke under a request.
+namespace omp.llm.wire
+
+priv const LINE_FAILURES: u64 = 2
+priv const LINE_CONNECT_MS: u64 = 30_000
+
+priv fn line_place(req: omp.core.ModelRequest) -> str { "responses line ${omp.llm.learning_place(req)}" }
+
+/// How often no connection came about, in a row.
+priv fn line_failures(req: omp.core.ModelRequest) -> u64 needs { omp.llm.Learned } { omp.llm.Learned.kept("${line_place(req)} failures").as_u64() ?? 0 }
+priv fn count_failures(req: omp.core.ModelRequest, n: u64) needs { omp.llm.Learned } { omp.llm.Learned.keep("${line_place(req)} failures", std.json.Value.from_u64(n)) }
+
+pub fn responses_prefers_line(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, url: str) -> bool needs { omp.llm.Learned } {
+    let m = req.model
+    if m.api != "openai-responses" || !omp.llm.option_on(req, "preferWebsockets") || omp.core.flag_at(m.raw, "preferWebsockets") == .Some(false) { return false }
+    config.proxies.to(url, if config.own_proxies.contains(omp.llm.proxy_name(m.provider)) { m.provider.clone() } else { "" }) is .None && line_failures(req) < LINE_FAILURES
+}
+
+/// What the next request on the connection can build on. Nothing is stored for it, so it is on unless somebody said no.
+pub fn responses_line_chain(config: omp.llm.LlmConfig, req: omp.core.ModelRequest) -> Chain needs { omp.llm.Learned } {
+    let c = Chain.kept_at(line_place(req))
+    let may = match omp.llm.option(req, "statefulResponses") {
+        .Some(.Bool(wish)) => wish,
+        _ => config.stateful ?? match omp.llm.quirk_value(req.model, "statefulResponses") { .Some(.Bool(b)) => b, _ => true },
+    }
+    c.is_on = c.is_on && may
+    c
+}
+
+priv fn responses_frame(body: std.json.Value) -> str {
+    let n = omp.llm.Node.of(body) ?? return ""
+    for key in ["stream", "stream_options", "background"] { n.drop(key) }
+    n.set("type", .Str("response.create"))
+    n.done().encode()
+}
+
+/// An endpoint that answers so has no websockets; any other status is its answer to the request.
+priv fn has_no_lines(status: u64) -> bool { status == 404 || status == 405 || status == 426 || status == 501 }
+
+priv struct LineHearing { reading: ResponsesReading, end: Result<(), omp.llm.LineError>, fault: Option<omp.llm.Trouble>, began_anew: bool }
+
+/// What comes in on the connection, read on from `before`. A new connection knows no answer: it gets `whole` unless that is empty.
+priv fn line_hearing(ask: omp.llm.LineAsk, kept: str, whole: str, before: ResponsesReading, on: omp.core.StreamEvent -> bool) -> LineHearing needs { std.sys.Clock, omp.llm.Lines } {
+    let r = before.clone()
+    let fault: Option<omp.llm.Trouble> = .None
+    let began_anew = false
+    let end: Result<(), omp.llm.LineError> = try omp.llm.Lines.ask(ask, { is_kept =>
+        began_anew = !is_kept && !whole.is_empty()
+        if began_anew { whole.clone() } else { kept.clone() }
+    }, { v =>
+        match (try r.take(v, on)) {
+            .Ok(is_over) => {
+                r.is_open = true
+                if is_over { omp.llm.LineStep.Done } else if r.draft.is_stopped { omp.llm.LineStep.Drop } else { omp.llm.LineStep.More }
+            },
+            // Refused before it began, the request may go again in other words on the same connection.
+            .Err(t) => {
+                fault = .Some(t.clone())
+                if r.is_open { omp.llm.LineStep.Drop } else { omp.llm.LineStep.Done }
+            },
+        }
+    })
+    LineHearing { reading: r, end, fault, began_anew }
+}
+
+/// One request and its answer. `.Some(true)`: the answer is there. `.Some(false)`: it has to go over HTTP.
+pub fn responses_by_line(req: omp.core.ModelRequest, url: str, headers: Vec<(str, str)>, patience: omp.llm.Patience, body: std.json.Value, mut chain: Chain, mut r: ResponsesReading, on: omp.core.StreamEvent -> bool) -> bool
+    needs { std.sys.Clock, omp.llm.Learned, omp.llm.Lines } fails { omp.llm.Trouble }
+{
+    let given = omp.llm.Node.of(body) ?? omp.llm.Node {}
+    if given.text("previous_response_id") is .Some(_) { fail omp.llm.Trouble.of(.BadRequest, "OpenAI responses WebSocket previous_response_id is connection-owned and cannot be injected") }
+    if given.get("background") == .Some(.Bool(true)) { fail omp.llm.Trouble.of(.BadRequest, "OpenAI responses WebSocket requests do not support background: true") }
+    let (key, place) = (line_place(req), omp.llm.hash36(secret_of(req)))
+    let ask = omp.llm.LineAsk {
+        key, route: "$place $url", url: line_url(url), headers: headers.clone()
+        limits: omp.llm.LineLimits { connect_ms: if patience.first_ms == 0 { LINE_CONNECT_MS } else { std.num.min(LINE_CONNECT_MS, patience.first_ms) }, first_ms: patience.first_ms, idle_ms: patience.idle_ms }
+    }
+    let (kept, builds) = (responses_frame(chain.request(body)), chain.is_used)
+    let heard = line_hearing(ask, kept, if builds { responses_frame(body) } else { "" }, r, on)
+    r = heard.reading.clone()
+    if heard.began_anew { chain.is_used = false }
+    match heard.end {
+        .Ok(_) => {
+            count_failures(req, 0)
+            if r.draft.is_stopped { fail omp.llm.aborted() }
+            if heard.fault is .Some(t) {
+                r.close_items(on)
+                fail t.clone()
+            }
+            true
+        },
+        .Err(.Busy) => false,
+        .Err(.Cancelled) => fail omp.llm.aborted(),
+        .Err(.Refused { status, fault: why }) => {
+            if status > 0 && !has_no_lines(status) { fail omp.llm.http_trouble(status, why, .None, .None) }
+            count_failures(req, if status > 0 { LINE_FAILURES } else { line_failures(req) + 1 })
+            false
+        },
+        // The server may have begun to work on it. Whether it goes again is for the caller to say, and then over HTTP.
+        .Err(.Broken { .. }) => {
+            count_failures(req, LINE_FAILURES)
+            r.is_open = true
+            r.close_items(on)
+            fail omp.llm.cut_off("OpenAI responses stream closed before a terminal response event was received")
+        },
+    }
+}

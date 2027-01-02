@@ -15,11 +15,16 @@ namespace omp.llm
 
 /// What the environment sets for every request. Read once, before the shared layers are built.
 pub struct LlmConfig {
+    /// The host probes its CPU before entering a provider layer.
+    pub agy_arch: str = ""
     /// `0` waits for ever.
     pub first_event_ms: u64 = 900_000
     pub idle_ms: u64 = 900_000
     pub openai_first_event_ms: Option<u64> = .None
     pub openai_idle_ms: Option<u64> = .None
+    /// What one request says of its own, before all of these.
+    pub asked_first_ms: Option<u64> = .None
+    pub asked_idle_ms: Option<u64> = .None
     /// A server that asks for a longer pause than this gets no second request from the wire; `0` is no limit.
     pub max_retry_delay_ms: u64 = 60_000
     /// `PI_OPENROUTER_RESPONSES=0` sends `openrouter` models over chat completions.
@@ -47,6 +52,7 @@ pub struct LlmConfig {
     pub rejected_dir: str = ""
     /// The providers with a proxy of their own, see `Proxies.own`.
     pub own_proxies: Vec<str> = []
+    pub proxies: Proxies = Proxies {}
 }
 
 fn env_ms(name: str) -> Option<u64> needs { std.sys.Env } {
@@ -64,6 +70,7 @@ fn means_yes(value: str) -> bool { is_one(std.text.ascii_lower_str(value.trim())
 
 pub fn LlmConfig.read() -> LlmConfig needs { std.sys.Env } {
     LlmConfig {
+        agy_arch: omp.llm.wire.this_arch()
         first_event_ms: env_ms("PI_STREAM_FIRST_EVENT_TIMEOUT_MS") ?? 900_000
         idle_ms: env_ms("PI_STREAM_IDLE_TIMEOUT_MS") ?? 900_000
         openai_first_event_ms: env_ms("PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS")
@@ -82,9 +89,20 @@ pub fn LlmConfig.read() -> LlmConfig needs { std.sys.Env } {
         copilot_client: if (std.sys.Env.var("COPILOT_INTEGRATION_ID") ?? "").trim().split("\n").len() == 1 { (std.sys.Env.var("COPILOT_INTEGRATION_ID") ?? "").trim() } else { "" }
         homes: omp.llm.wire.HomesEnv.read()
         rejected_dir: std.path.join(omp.core.config_root(), "logs/http-400-requests")
-        own_proxies: Proxies.read().own()
+        own_proxies: Proxies.read().own(), proxies: Proxies.read()
     }
 }
+
+/// The same with the silence that `req` allows.
+priv fn LlmConfig.within(c: LlmConfig, req: omp.core.ModelRequest) -> LlmConfig {
+    let (first, idle) = (number_option(req, "streamFirstEventTimeoutMs"), number_option(req, "streamIdleTimeoutMs"))
+    let out = LlmConfig { asked_first_ms: first, asked_idle_ms: idle, ..c.clone() }
+    if first is .Some(ms) { out.codex.line.first_ms = ms }
+    if idle is .Some(ms) { out.codex.line.idle_ms = ms }
+    out
+}
+
+priv fn number_option(req: omp.core.ModelRequest, key: str) -> Option<u64> { match option(req, key) { .Some(v) => v.as_u64(), .None => .None } }
 
 /// Keys and tokens that wires fetch for themselves, kept until they run out.
 pub struct FetchedKeys {
@@ -130,9 +148,12 @@ fn answer(config: LlmConfig, keys: FetchedKeys, req: omp.core.ModelRequest, on: 
         if option(req, "statefulResponses") is .None { alone.options.push(("statefulResponses", .Bool(false))) }
         return answer(config, keys, alone, on)
     }
-    provide { OnWay(if config.own_proxies.contains(proxy_name(req.model.provider)) { req.model.provider.clone() } else { "" }) } {
-        if option_on(req, "sentOnce") { ask_once(config, keys, req) } else if option_on(req, "keepFrames") { answer_taped(config, keys, req, on) } else if config.rejected_dir.is_empty() { dispatch(config, keys, req, on) } else { answer_noting(config, keys, req, on) }
-    }
+    let within = config.within(req)
+    in_lanes(req) { =>
+        provide { OnWay(if config.own_proxies.contains(proxy_name(req.model.provider)) { req.model.provider.clone() } else { "" }) } {
+            if option_on(req, "sentOnce") { ask_once(within, keys, req) } else if option_on(req, "keepFrames") { answer_taped(within, keys, req, on) } else if config.rejected_dir.is_empty() { dispatch(within, keys, req, on) } else { answer_noting(within, keys, req, on) }
+        }
+    } ?? aborted().reply(req.model, now_ms())
 }
 
 /// Sends the request without markup its reply would be read for, and gives the reply back as the model meant it.
@@ -161,9 +182,9 @@ fn shielded(config: LlmConfig, keys: FetchedKeys, req: omp.core.ModelRequest, on
     needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, Learned, Lines }
 {
     let .Some(shield) = Shield.of(req) else { return healed(config, keys, req, on) }
-    let .Some(shown) = shield.hide(req) else { return shield.restore(healed(config, keys, req, on), false) }
+    let .Some(shown) = shield.hide(req) else { return shield.restore(healed(config, keys, req, on), false, runs_text_calls(req)) }
     let reply = healed(config, keys, shown) { e => on(match e { .CallEnd { index, call } => .CallEnd { index, call: shield.restored_call(call) }, _ => e.clone() }) }
-    shield.restore(reply, true)
+    shield.restore(reply, true, runs_text_calls(req))
 }
 
 /// The answer with reasoning and calls that the model wrote into its text put where they belong.
@@ -207,8 +228,10 @@ fn by_api(config: LlmConfig, keys: FetchedKeys, req: omp.core.ModelRequest, on: 
         "kiro-api" => omp.llm.wire.kiro_stream(config, config.kiro_region, req, on),
         "devin-agent" => omp.llm.wire.devin_stream(config, req, on),
         "cursor-agent" => omp.llm.wire.cursor_stream(config, req, on),
+        "gitlab-duo-agent" => provide { std.sys.Env.Empty } { omp.llm.wire.duo_stream(req, on) },
+        "antigravity-acp" => omp.llm.wire.agy_one_off(config, req, on),
         api => {
-            let known = is_one(api, ["antigravity-acp", "gitlab-duo-agent", "apple-foundation-models"])
+            let known = api == "apple-foundation-models"
             let trouble = Trouble.of(.BadRequest, if known { "not ported yet: $api" } else { "Unhandled API: $api" })
             trouble.failure.final = true
             trouble.reply(req.model, now_ms())
