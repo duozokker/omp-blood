@@ -1,0 +1,273 @@
+/// The environment a project's `.envrc` gives to the commands that run in its folder, after upstream's `exec/direnv.ts`.
+///
+/// It is loaded with the `direnv` of omp's own shell, in a process of its own, and only under direnv's lists of allowed files.
+/// What was loaded is used again as long as nothing it was made from has changed.
+namespace omp.shell
+
+/// How long a folder without such a file is not looked at again.
+priv const MISS_MS: u64 = 5_000
+priv const REMEMBERED: u64 = 512
+priv const LOAD_MS: u64 = 30_000
+/// What direnv's hooks in a person's shell leave behind.
+priv const HOOK_VARS: [str; 7] = ["DIRENV_DIFF", "DIRENV_DIR", "DIRENV_FILE", "DIRENV_WATCHES", "DIRENV_DUMP_FILE_PATH", "DIRENV_REQUIRED", "DIRENV_EXE_PATH"]
+/// They say where the lists of allowed files are.
+priv const TRUST_ROOTS: [str; 5] = ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "DIRENV_CONFIG"]
+
+/// What a project changes: lines `NAME=value`, and names that go.
+pub struct ProjectEnv { pub set: Vec<str>, pub unset: Vec<str> }
+
+/// A file the environment was made from, and how it was then.
+priv struct Source { path: str, stamp: str, modified: Option<i64> = .None, changed_ns: i64 = 0 }
+
+priv struct Loaded { candidate: str, base: Vec<str>, envrc: str, env: ProjectEnv, sources: Vec<Source> }
+
+/// Part of the [[omp.shell.Desk]].
+priv struct Projects { misses: Vec<(str, u64)> = [], loaded: Vec<Loaded> = [] }
+
+/// The nearest `.envrc` from `start` upwards; with `dotenv` a `.env` counts too.
+priv fn project_file(start: str, dotenv: bool) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = start.clone()
+    loop {
+        for name in [".envrc", ".env"] {
+            if name == ".env" && !dotenv { continue }
+            let path = std.path.join(dir, name)
+            if stat_there(path, true)? is .Some(st) && st.kind == .File { return .Some(path) }
+        }
+        if dir == "/" { return .None }
+        dir = parent_folder(dir)
+    }
+}
+
+priv fn parent_folder(path: str) -> str {
+    let at = path.rfind("/") ?? 0
+    if at == 0 { "/" } else { path[0..at].clone() }
+}
+
+/// How a file is now, finer than direnv's own whole seconds. Of a link, it and what it leads to.
+priv fn source_of(path: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(link) = stat_there(path, false)? else { return Source { path: path.clone(), stamp: "missing" } }
+    let real = link
+    if link.kind == .Symlink { real = stat_there(path, true)? ?? { return Source { path: path.clone(), stamp: "missing" } } }
+    let (modified, changed) = (std.num.max(link.modified.ns, real.modified.ns), std.num.max(link.changed.ns, real.changed.ns))
+    Source {
+        path: path.clone()
+        stamp: "${link.dev}:${link.inode}:${link.changed.ns}:${link.modified.ns}:${real.dev}:${real.inode}:${real.changed.ns}:${real.modified.ns}:${real.len}"
+        modified: .Some(modified / 1_000_000_000), changed_ns: changed
+    }
+}
+
+/// `.None` when there is none.
+priv fn stat_there(path: str, follow: bool) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = if follow { try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) } else { try std.sys.Fs.stat(path) }
+    match found { .Ok(st) => .Some(st), .Err(e) => if e.kind == .NotFound { .None } else { fail e } }
+}
+
+priv fn all_as_before(sources: Vec<Source>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for s in sources { if source_of(s.path)?.stamp != s.stamp { return false } }
+    true
+}
+
+/// direnv's own settings and libraries.
+priv fn config_sources(base: Vec<str>) -> Vec<Source> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = env_value(base, "HOME") ?? ""
+    let conf = env_value(base, "DIRENV_CONFIG") ?? ""
+    if conf.is_empty() {
+        let top = env_value(base, "XDG_CONFIG_HOME") ?? ""
+        conf = std.path.join(if top.is_empty() { std.path.join(home, ".config") } else { top }, "direnv")
+    }
+    let lib = std.path.join(conf, "lib")
+    // The folder before its list: what is added in between then counts as a change.
+    let out: Vec<Source> = [source_of(lib)?]
+    for name in ["direnv.toml", "config.toml", "direnvrc"] { out.push(source_of(std.path.join(conf, name))?) }
+    out.push(source_of(std.path.join(if home.is_empty() { "/" } else { home }, ".direnvrc"))?)
+    match (try std.sys.Fs.list(lib)) {
+        .Ok(entries) => for e in entries { if e.name.ends_with(".sh") { out.push(source_of(std.path.join(lib, e.name))?) } },
+        .Err(e) => if e.kind != .NotFound && e.kind != .NotDir { fail e },
+    }
+    out
+}
+
+/// The files direnv itself watched, as they are now. `.None` when one of them may not be what the environment was made from.
+priv fn watched_sources(listed: str, envrc: str, started_ns: i64) -> Option<Vec<Source>> needs { std.sys.Fs } {
+    let watched = (try bash.direnv_watches(listed)).ok()?
+    if watched.is_empty() { return .None }
+    let out: Vec<Source> = []
+    let pinned = false
+    for w in watched {
+        if !w.path.starts_with("/") { return .None }
+        let now = (try source_of(w.path)).ok()?
+        if now.modified is .Some != w.exists { return .None }
+        if now.modified is .Some(at) && at != w.modified { return .None }
+        if w.hash is .Some(hash) {
+            // Allowed by its content, and not by its time.
+            if !w.exists { return .None }
+            let bytes = (try std.sys.Fs.read(w.path)).ok()?
+            if bash.allowed_hash(w.path, bytes.view_of()) != hash { return .None }
+            if w.path == envrc { pinned = true }
+        } else if now.modified is .Some && now.changed_ns >= started_ns { return .None }
+        if w.path != envrc { out.push(now) }
+    }
+    if pinned { .Some(out) } else { .None }
+}
+
+/// Runs a line in a new shell of omp's own. `.None` when it did not end well or in time.
+priv fn ask_shell(program: str, line: str, cwd: str, env: Vec<str>, end_ms: u64, is_stopped: || -> bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    cmd.args = [ENGINE.clone(), "-c", line.clone()]
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    let child = (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()?
+    let out = std.bytes.Bytes.new()
+    let open = true
+    let code: Option<std.sys.Exit> = .None
+    loop {
+        if open { open = match heard_from(try child.read_stdout_within(mut out, 15_000_000)) { .Some(more) => more, .None => true } } else { let _ = child.wait_within(5_000_000) ?? .None }
+        code = child.try_wait() ?? .Some(.Unknown)
+        if code is .Some {
+            while heard_from(try child.read_stdout_within(mut out, 0)) is .Some(true) {}
+            break
+        }
+        if wall_ms() >= end_ms || is_stopped() {
+            end_family(child.pid().to_u64(), 0)
+            break
+        }
+    }
+    child.abort()
+    if code is .Some(.Code { code: 0 }) { .Some(std.text.from_utf8_lossy(out.view_of())) } else { .None }
+}
+
+/// The file direnv would load in `dir`, when the person has allowed it.
+priv fn allowed_file(program: str, dir: str, env: Vec<str>, end_ms: u64, is_stopped: || -> bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let said = ask_shell(program, "direnv status --json 2>/dev/null", dir, env, end_ms, is_stopped)?
+    let status = (try std.json.Value.parse(said)).ok()?
+    let found = omp.core.at(omp.core.at(status, "state")?, "foundRC")?
+    let path = omp.core.text_at(found, "path")?
+    if omp.core.uint_at(found, "allowed") == .Some(0) && path.starts_with("/") { .Some(path) } else { .None }
+}
+
+/// Reads what `direnv export json` printed.
+priv fn project_env(said: str) -> Option<ProjectEnv> {
+    let v = (try std.json.Value.parse(said)).ok()?
+    if !v.is_object() { return .None }
+    let out = ProjectEnv { set: [], unset: [] }
+    let wrong = false
+    omp.core.each_field(v) { name, value => match value {
+        .Str(text) => out.set.push("$name=$text"),
+        .Null => out.unset.push(name.clone()),
+        _ => wrong = true,
+    } }
+    if wrong { return .None }
+    .Some(out)
+}
+
+priv fn same_lines(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    let (x, y) = (a.clone(), b.clone())
+    x.sort()
+    y.sort()
+    x == y
+}
+
+/// The environment of the project `cwd` lies in, when it has one and the person has allowed it.
+pub fn load_project(cwd: str, limit_ms: u64, is_stopped: || -> bool) -> Option<ProjectEnv> needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let end_ms = wall_ms() + limit_ms
+    let (program, env) = at_desk { mut d => (d.program.clone(), d.env.clone()) }
+    // Only omp's own shell has the command.
+    if program.is_empty() || is_stopped() { return .None }
+    let missed = at_desk { mut d =>
+        for (dir, at) in d.projects.misses { if dir == cwd { return wall_ms() - at < MISS_MS } }
+        false
+    }
+    if missed { return .None }
+    let start = (try std.sys.Fs.resolve(cwd)).ok()?
+    let found = (try project_file(start, true)).ok()?
+    let .Some(candidate) = found else {
+        at_desk { mut d =>
+            if d.projects.misses.len() >= REMEMBERED { d.projects.misses = [] }
+            d.projects.misses.retain({ m => m.0 != cwd })
+            d.projects.misses.push((cwd.clone(), wall_ms()))
+        }
+        return .None
+    }
+    let base = env.clone()
+    base.retain({ line => !HOOK_VARS.to_vec().contains(env_name(line)) })
+    if !has_trust_roots(base) { return .None }
+    let known = at_desk { mut d =>
+        for l in d.projects.loaded { if l.candidate == candidate { return Option<Loaded>.Some(l.clone()) } }
+        Option<Loaded>.None
+    }
+    if known is .Some(l) && same_lines(l.base, base) {
+        let same = l.envrc == candidate || ((try project_file(parent_folder(candidate), false)).ok() ?? .None) == .Some(l.envrc)
+        if same && ((try all_as_before(l.sources)).ok() ?? false) { return .Some(l.env.clone()) }
+    }
+    at_desk { mut d => d.projects.loaded.retain({ l => l.candidate != candidate }) }
+    let sources = (try config_sources(base)).ok()?
+    // Only direnv knows whether a `.env` counts. One that does not must not hide the `.envrc` of a folder above.
+    let envrc = if candidate.ends_with("/.env") { allowed_file(program, parent_folder(candidate), base, end_ms, is_stopped)? } else { candidate.clone() }
+    let dir = parent_folder(envrc)
+    sources.push((try source_of(envrc)).ok()?)
+    let started_ns = std.time.wall_ns()
+    let said = ask_shell(program, "direnv export json 2>/dev/null", dir, base, end_ms, is_stopped)?
+    if said.trim().is_empty() { return .None }
+    let env = project_env(said)?
+    if !(env_value(env.set, "DIRENV_REQUIRED") ?? "").is_empty() || env_value(env.set, "DIRENV_FILE") != .Some(envrc.clone()) { return .None }
+    let own = env.set.clone()
+    own.retain({ line => !line.starts_with("DIRENV_") })
+    // For a file that is not allowed direnv answers with nothing but its own notes.
+    if env.unset.is_empty() && own.is_empty() && allowed_file(program, dir, base, end_ms, is_stopped) != .Some(envrc.clone()) { return .None }
+    if env_value(env.set, "DIRENV_WATCHES") is .Some(listed) && watched_sources(listed, envrc, started_ns) is .Some(more) && ((try all_as_before(sources)).ok() ?? false) {
+        for s in more { sources.push(s.clone()) }
+        at_desk { mut d =>
+            if d.projects.loaded.len() >= REMEMBERED { d.projects.loaded = [] }
+            d.projects.loaded.push(Loaded { candidate: candidate.clone(), base: base.clone(), envrc: envrc.clone(), env: env.clone(), sources: sources.clone() })
+        }
+    }
+    if is_stopped() { .None } else { .Some(env) }
+}
+
+priv fn has_value(env: Vec<str>, name: str) -> bool { !(env_value(env, name) ?? "").is_empty() }
+
+/// Whether the lists of allowed files have a place, and none that the project itself could fill.
+priv fn has_trust_roots(base: Vec<str>) -> bool {
+    if !has_value(base, "HOME") && (!has_value(base, "XDG_DATA_HOME") || !has_value(base, "XDG_CACHE_HOME") || !(has_value(base, "XDG_CONFIG_HOME") || has_value(base, "DIRENV_CONFIG"))) { return false }
+    for name in TRUST_ROOTS { if has_value(base, name) && !(env_value(base, name) ?? "").starts_with("/") { return false } }
+    true
+}
+
+priv fn is_plain_name(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    name.find_byte_from(0, { b => !is_letter_or_digit(b) && b != '_' }) is .None
+}
+
+/// Puts the environment of its project under a command (settings `bash.direnv` and `bash.direnvLoadTimeoutMs`). What the order
+/// sets itself wins. Ask before [[omp.shell.start_run]]; loading takes as long as the `.envrc` does, but no longer than the
+/// command may, and ends when `is_stopped` says so.
+pub fn with_project(mut order: Order, is_stopped: || -> bool) needs { Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if omp.core.setting_text("bash.direnv", "auto") == "off" { return }
+    let limit = omp.core.setting_uint("bash.direnvLoadTimeoutMs", LOAD_MS)
+    if order.timeout_ms is .Some(ms) && ms > 0 { limit = std.num.min(limit, ms) }
+    if load_project(order.cwd, limit, is_stopped) is .Some(project) { order.take_project(project) }
+}
+
+pub fn Order.take_project(mut o: Order, project: ProjectEnv) {
+    for line in project.set { if env_value(o.env, env_name(line)) is .None { o.project.push(line.clone()) } }
+    let gone: Vec<str> = []
+    for name in project.unset { if env_value(o.env, name) is .None && is_plain_name(name) { gone.push(name.clone()) } }
+    if !gone.is_empty() { o.prefix = "unset -v ${std.text.join(gone, " ")}; " }
+}
+
+/// The script that sets a project's variables for one command, over what the session has. The session's own are written down
+/// first; [[SAVE]] puts them back.
+priv fn project_script(lines: Vec<str>) -> str {
+    let names: Vec<str> = []
+    let sets = ""
+    for line in lines {
+        let name = env_name(line)
+        if !is_plain_name(name) { continue }
+        names.push(name.clone())
+        let value = line[name.len() + 1..line.len()].clone()
+        sets.push("builtin export $name='${value.replace("'", "'\\''")}'\n")
+    }
+    let all = std.text.join(names, " ")
+    "__omp_own=' $all '\n__omp_old=$$(for __omp_i in $all; do builtin declare -p \"$$__omp_i\"; done 2>/dev/null)\n$sets"
+}

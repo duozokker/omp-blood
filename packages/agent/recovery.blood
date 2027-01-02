@@ -9,6 +9,7 @@ const SCHEMA_MISSED: str = "schema_enforcement"
 const BACKOFF_CAP_MS: u64 = 8_000
 
 priv struct Recovery {
+    tried_body_reduction: bool = false
     /// Requests repeated since the last answer that worked.
     attempt: u64 = 0
     empty: u64 = 0
@@ -115,7 +116,7 @@ priv fn discard(mut l: Loop) needs { omp.core.Session } {
 
 /// Whether the conversation goes on although the turns ended. Prepares `rows` and the model for it.
 priv fn recover(mut l: Loop, mut r: Recovery, end: End) -> bool
-    needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.Log, omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     if end == .OutOfTurns || end == .Deadline || l.rows.len() <= l.answer_at || l.rows[l.answer_at].role != .Assistant { return false }
     let m = l.rows[l.answer_at].clone()
@@ -148,12 +149,30 @@ priv fn recover(mut l: Loop, mut r: Recovery, end: End) -> bool
             discard(mut l)
             return true
         }
-        let lim = limits()
+        let lim = limits(l.o.model)
         return lim.on && shrink(mut l, lim, .Overflow, 0)
     }
     if f.kind == .EmptyAnswer { return !l.o.silence && after_empty(mut l, mut r, m, true) }
     let has_calls = !m.calls().is_empty()
     let retries = omp.core.setting_flag("retry.enabled", true)
+    if m.api == "openai-responses" && f.status == 408 && m.extra("requestBodyReadTimeoutFullReplay") == .Some(.Bool(true)) && omp.llm.says(m.error ?? "", r"\btimed out reading request body\b") {
+        if seen_by_others(m, .Committed) { return false }
+        l.unsaved = .None
+        if !l.answer_id.is_empty() { discard(mut l) } else { l.rows.truncate(l.answer_at) }
+        let lim = limits(l.o.model)
+        if !retries || r.tried_body_reduction || r.attempt >= omp.core.setting_uint("retry.maxRetries", 10) || !lim.on || !lim.order.contains("shake") { return false }
+        r.tried_body_reduction = true
+        let grip = ShakeGrip { results_only: true, ..AUTO_GRIP }
+        let reduced = shake_by(mut l, grip)
+        if omp.core.Front.stopped() { return false }
+        if reduced.count() == 0 {
+            // An empty plan is normal. A nonempty one could not be saved safely.
+            let entries = omp.core.model_branch(omp.core.Session.branch())
+            if !plan_shake(entries, l.o.model, grip, "0").steps.is_empty() { warn("Could not safely reduce this request before retrying it.") }
+            return false
+        }
+        return again(mut l, mut r, m, f, true, true)
+    }
     if f.kind == .TooLarge {
         // Another model may take more bytes; the same one takes less history.
         return (retries && again(mut l, mut r, m, omp.core.Failure { final: true, ..f.clone() }, has_calls)) || after_too_large(mut l, m)
@@ -180,6 +199,10 @@ priv fn recover(mut l: Loop, mut r: Recovery, end: End) -> bool
     // Every call has its result: nothing can run twice.
     if is_cut(f) && has_calls { return again(mut l, mut r, m, f, true) }
     let safe = !seen_by_others(m, l.o.sink) || only_unrun_calls(m, l.o.sink)
+    if safe && stale_replay(m) {
+        // The wire has cut its previous-response chain on failure.
+        return again(mut l, mut r, m, omp.core.Failure { final: false, ..f.clone() }, false, true)
+    }
     if safe && (is_transient(f.kind) || f.kind == .Refused) { return again(mut l, mut r, m, f, has_calls && f.code != SCHEMA_MISSED) }
     if f.kind == .Malformed {
         r.malformed += 1
@@ -197,7 +220,7 @@ priv fn recover(mut l: Loop, mut r: Recovery, end: End) -> bool
 
 /// The model ended the run itself. Too little to show for it means it is asked again.
 priv fn after_stop(mut l: Loop, mut r: Recovery, m: omp.core.Message) -> bool
-    needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.Log, omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     if m.stop == .Length { return after_length(mut l, mut r, m) }
     if is_empty_stop(m) { return after_empty(mut l, mut r, m, false) }
@@ -243,9 +266,9 @@ priv fn after_empty(mut l: Loop, mut r: Recovery, m: omp.core.Message, from_prov
 /// The answer hit the output limit. Something said is kept as it is; nothing said is asked again, on less history when the window
 /// is what ran out.
 priv fn after_length(mut l: Loop, mut r: Recovery, m: omp.core.Message) -> bool
-    needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.Log, omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
-    let lim = limits()
+    let lim = limits(l.o.model)
     let window = l.o.model.context_window
     let whole = answer_tokens(m)
     let out = m.usage.output
@@ -284,10 +307,12 @@ priv fn names_media(error: str) -> bool {
 
 /// The provider refused the bytes, not the tokens. Older history may still be what weighs; pictures in the last message are not.
 priv fn after_too_large(mut l: Loop, m: omp.core.Message) -> bool
-    needs { omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.Log, omp.util.tokens.TokenCount, omp.core.Llm, omp.core.Settings, omp.core.Front, omp.core.Session, Memo, Routes, Purse, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     l.rows.truncate(l.answer_at)
-    let lim = limits()
+    let lim = limits(l.o.model)
+    // A picture archive can increase the byte count of a rejected request.
+    lim.order = lim.order.filter({ method => method != "snapcompact" })
     let window = l.o.model.context_window
     let size = used(l)
     let read = m.usage.input + m.usage.cache_read + m.usage.cache_write
@@ -343,24 +368,40 @@ priv fn random_below(n: u64) -> u64 needs { std.sys.Random } {
     v % n
 }
 
+priv fn stale_replay(m: omp.core.Message) -> bool {
+    if m.api != "openai-responses" && m.api != "openai-codex-responses" { return false }
+    let text = m.error ?? ""
+    omp.llm.says(text, r#"\bItem with id ['"][^'"]+['"] not found\.?"#) ||
+        (omp.llm.says(text, "previous[ _]?response") && omp.llm.says(text, "not[ _]?found|invalid|expired|stale|zero[ _-]?data[ _-]?retention"))
+}
+
+priv fn limited_replay(m: omp.core.Message, f: omp.core.Failure) -> bool {
+    if m.provider == "stencil" && f.status != 429 && f.kind != .RateLimit && f.kind != .Billing && is_transient(f.kind) { return true }
+    if !m.content.any({ b => b is .Thinking { text, .. } && !text.trim().is_empty() }) { return false }
+    let text = m.error ?? ""
+    if m.provider == "openrouter" { return omp.llm.says(text, r"server_error:\s*stream closed with reason:\s*error") }
+    m.provider == "github-copilot" && m.model == "grok-4.6" && m.api == "openai-responses" && omp.llm.says(text, "OpenAI responses stream closed before a terminal response event was received")
+}
+
 /// Asks the failed request again: with another credential, another model, or after a wait.
 /// `keep` leaves the answer and the results of its calls in the conversation.
-priv fn again(mut l: Loop, mut r: Recovery, m: omp.core.Message, f: omp.core.Failure, keep: bool) -> bool
+priv fn again(mut l: Loop, mut r: Recovery, m: omp.core.Message, f: omp.core.Failure, keep: bool, same_model: bool = false) -> bool
     needs { omp.util.tokens.TokenCount, omp.core.Settings, omp.core.Front, omp.core.Session, Memo, Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let error = m.error ?? "Unknown error"
     let most = omp.core.setting_uint("retry.maxRetries", 10)
+    if limited_replay(m, f) { most = std.num.min(most, 1) }
     if f.code == SCHEMA_MISSED { most = std.num.min(most, MAX_SCHEMA_RETRIES) }
     let bare = m.stop == .Aborted
     r.attempt += 1
     r.bare_aborts = if bare { r.bare_aborts + 1 } else { 0 }
     let spent = f.final || r.attempt > most || r.bare_aborts > MAX_BARE_ABORTS
     let limit = f.kind == .Billing
-    let delay = wait_ms(f, error, r.attempt)
+    let delay = if stale_replay(m) { 0 } else { wait_ms(f, error, r.attempt) }
     let rotated = (limit || f.kind == .RateLimit || f.kind == .Auth) && r.attempt <= most && Routes.rotate(l.o.model, f)
     let first_drop = f.kind == .Network && r.attempt == 1 && !spent
     let switched = false
-    if !rotated && !bare && !first_drop && f.code != LOOPED && admits(limit) {
+    if !same_model && !rotated && !bare && !first_drop && f.code != LOOPED && admits(limit) {
         if f.kind != .Refused { Memo.rest(l.o.model.key(), now_ms() + rest_ms(f, error).to_i64()) }
         switched = fall_back(mut l, mut r, error, f.kind == .Refused, "request-error")
     }

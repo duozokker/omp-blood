@@ -268,7 +268,7 @@ priv fn Desk.put(mut d: Desk, ears: Ears, text: str, last: bool) -> bool needs {
 priv fn Desk.lost_it(d: Desk) -> End { match d.cut { .Some(code) => .Signal { code }, .None => .Gone { why: "stdout failed" } } }
 
 fn stream_with(esc: u64) -> terminal.InputStream {
-    terminal.InputStream.with_options(terminal.Decoder.Options { esc_timeout_ns: esc, max_string_bytes: 4096, keep_lock_mods: true })
+    terminal.InputStream.with_options(terminal.Decoder.Options { esc_timeout_ns: esc, max_string_bytes: 16_777_216, streaming_paste: true, keep_lock_mods: true })
 }
 
 /// Runs until a step or the terminal ends it.
@@ -291,9 +291,10 @@ pub fn run<S: std.Storable, Msg: std.Portable + std.Storable>(
     }
     // VS Code keeps the marks of an emptied scrollback, and behind ssh nobody knows the terminal.
     desk.paint.marks_again = term.id != "vscode" && !term.ssh
+    desk.gate.frames.ctrl_bs = term.ctrl_backspace
     desk.first = desk.host.now() + FIRST_NS
     desk.silent = desk.host.now() + SILENT_NS
-    if !desk.turns([start_switch()]) || !desk.host.write(std.bytes.of_str(questions(term))) {
+    if !desk.turns(start_switches(term)) || !desk.host.write(std.bytes.of_str(questions(term))) {
         let Desk { host, .. } = move desk
         let _ = terminal.Host.close(move host)
         return .Gone { why: "stdout failed" }
@@ -383,7 +384,7 @@ priv fn turn<S: std.Storable, Msg: std.Portable + std.Storable>(
         let own = earliest([if waits { 0 } else if stale { drawn + gap } else { wake_at }, desk.settles, desk.asks, desk.first, desk.silent])
         let gate = desk.gate.due()
         let until = desk.stream.wait_deadline(if gate != 0 && (own == 0 || gate < own) { gate } else { own })
-        desk.host.sync_input_deadline(desk.stream.deadline)
+        desk.host.sync_input_deadline(earliest([desk.stream.deadline, desk.gate.frames.due]))
         let left: i64 = if more { 0 } else if until == 0 { -1 } else if until <= now { 0 } else { (until - now).to_i64() }
         let stalled = desk.woke != 0 && desk.host.now() > desk.woke + STALL_NS
         let ready = ears.wake.wait_host(mut desk.host, signal_fd, left)
@@ -403,7 +404,12 @@ priv fn turn<S: std.Storable, Msg: std.Portable + std.Storable>(
             if n < 0 { return .Gone { why: "stdin ended" } }
             report = desk.host.last_read_was_report()
             let read = scratch[0..n.to_u64()].to_vec()
-            if desk.gate.paste_until == 0 && !report {
+            let inside = desk.gate.paste_until != 0
+            if !report {
+                desk.probe.reading(inside)
+                read = desk.gate.pass(read.view_of(), desk.host.now(), stalled)
+            }
+            if !inside && !report && !std.text.from_utf8_lossy(read.view_of()).contains(PASTE_ON) {
                 if desk.cells.hear(std.text.from_utf8_lossy(read.view_of())) is .Some((width, height)) { said.push(.Cell { width, height }) }
                 if desk.wants_place { if place_in(std.text.from_utf8_lossy(read.view_of())) is .Some((at, rest)) {
                     desk.stands(at.row)
@@ -412,7 +418,7 @@ priv fn turn<S: std.Storable, Msg: std.Portable + std.Storable>(
                     read = std.bytes.of_str(rest)
                 } }
             }
-            desk.bytes.push_bytes(if report { read } else { desk.gate.pass(read.view_of(), desk.host.now(), stalled) })
+            desk.bytes.push_bytes(read)
         } else if desk.gate.due() != 0 {
             desk.bytes.push_bytes(desk.gate.pass([], desk.host.now()))
             // The host follows the bytes itself and holds a new size back while it believes in an open paste.
@@ -424,6 +430,7 @@ priv fn turn<S: std.Storable, Msg: std.Portable + std.Storable>(
             for input in desk.told(e) { if !(input is .Cell { .. } && desk.cells.scaled) { said.push(input.clone()) } }
         }
         for input in said {
+            if desk.probe.again(input) && !desk.put(ears, "\x1b[?2004h", false) { return desk.lost_it() }
             match hear(mut state, input) {
                 .Same => {}, .Leave => return .Left, .Quit { code } => return .Quit { code }
                 .Draw => {
@@ -495,7 +502,7 @@ priv fn Desk.told_keys(mut d: Desk) {
     d.paint.kitty = d.probe.kitty
     d.paint.other_keys = d.probe.other_keys
     d.paint.wheel = d.probe.wheel
-    if d.probe.kitty != 0 { d.stream.cursor.options.esc_timeout_ns = KITTY_ESC_NS }
+    if d.probe.kitty != 0 { d.gate.frames.kitty = true; d.stream.cursor.options.esc_timeout_ns = KITTY_ESC_NS }
 }
 
 /// What the bytes read so far say, with the text of pastes taken out while the bytes are still there.
@@ -507,7 +514,7 @@ fn events_of(mut stream: terminal.InputStream, bytes: [u8], report: bool, now: u
         let e = if report { terminal.decode_host_report(mut stream, bytes, now) } else { terminal.decode(mut stream, bytes, now) }
         match e {
             .None => break
-            .Paste { span } => out.push(Heard { event: e, text: std.text.from_utf8_lossy(bytes[span.off.to_u64()..(span.off + span.len).to_u64()]).replace(PASTE_ON, "") })
+            .Paste { span } => out.push(Heard { event: e, text: pasted_text(bytes[span.off.to_u64()..(span.off + span.len).to_u64()]) })
             _ => out.push(Heard { event: e })
         }
     }
@@ -517,7 +524,7 @@ fn events_of(mut stream: terminal.InputStream, bytes: [u8], report: bool, now: u
 /// Follows what an answer of the terminal allows. `false` when it is gone.
 priv fn Desk.answered(mut d: Desk, ears: Ears, h: Heard) -> bool needs { std.sys.Signals, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     match h.event {
-        .Mode { mode, value } => if mode == 2026 && !d.sync_fixed { d.paint.can.sync = value == 1 || value == 2 }
+        .Mode { mode, value } => if mode == 2026 { d.paint.can.sync = sync_answer(d.paint.can.sync, d.sync_fixed, d.paint.mux, value) }
         .Resize { cols, rows, .. } => d.fit(cols.to_u64(), rows.to_u64())
         // Only light or dark was said: the colour itself is asked for.
         .Background { rgb: .None, .. } => if !d.put(ears, "\x1b]11;?\x1b\\", false) { return false }
@@ -531,7 +538,12 @@ priv fn Desk.answered(mut d: Desk, ears: Ears, h: Heard) -> bool needs { std.sys
 priv fn Desk.told(mut d: Desk, h: Heard) -> Vec<Input> {
     let after = d.pasted
     d.pasted = h.event is .Paste { .. }
-    input_of(h.event, h.text, after, d.stream.cursor.options.esc_timeout_ns != ESC_NS)
+    let inputs = input_of(h.event, h.text, after, d.stream.cursor.options.esc_timeout_ns != ESC_NS)
+    if !d.full && inputs.len() == 1 && inputs[0] is .Mouse { mouse } {
+        let row = d.paint.page_row(mouse.row) ?? return []
+        return [Input.Mouse { mouse: Mouse { row, ..mouse } }]
+    }
+    inputs
 }
 
 /// What an event means to the program; answers to the loop's own questions mean nothing to it.
