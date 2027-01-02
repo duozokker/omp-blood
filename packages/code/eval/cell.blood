@@ -228,22 +228,40 @@ pub fn begin_cell(mut k: Kernel, order: Order, mut c: Cell) needs { std.sys.Cloc
     c.window_ms = omp.code.now_ms()
 }
 
-/// Looks after the cell for a moment; `true` once it is over. `serve` answers calls from it; its third argument is how long the cell may
-/// still take. `show` gets the cell when there is news, `is_stopped` says that nobody wants it any more.
-pub fn attend_cell(mut k: Kernel, order: Order, session: str, mut c: Cell, serve: (str, std.json.Value, Option<u64>, mut Cell, () -> bool) -> Served, show: (Cell) -> (), is_stopped: () -> bool) -> bool
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
-{
-    let is_open = k.runner.pump(3)
-    for line in k.runner.lines() { c.take(line) }
-    if c.is_done { return true }
-    if !is_open {
-        c.lose(mut k)
-        return true
+/// Frames and tool calls carry a run id. A later cell can read globals already set by an
+/// earlier one, but neither receives the other's output or answers to its tool calls.
+priv fn collect_frames(mut r: Running) {
+    for line in r.kernel.runner.lines() {
+        r.here.cell.take(line)
+        for i in 0..r.kernel.others.len() { r.kernel.others[i].cell.take(line) }
     }
-    answer_calls(mut k, order, session, mut c, serve, is_stopped)
+}
+
+priv fn serve_run(mut run: Invocation, tool: str, args: std.json.Value, bridge: (str, Vec<str>, omp.core.ToolCall) -> Option<omp.core.ToolResult>, stopped: () -> bool) -> Result<std.json.Value, str>
+    needs { Kernels, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Net }
+{
+    if run.cell.is_done || run.cell.stop != .No || stopped() {
+        let name = std.json.Value.Str(tool.clone()).encode()
+        return .Err("bridge call $name aborted: eval cell was interrupted")
+    }
+    let left = run.order.timeout_ms.map({ move ms => (run.cell.window_ms + ms).saturating_sub(omp.code.now_ms()) })
+    let id = run.id.clone()
+    let tools = run.tools.clone()
+    set_waiting(run.key, true)
+    let served = serve(tool, args, left, run.call, run.ctx, tools, mut run.cell, { c => bridge(id, tools, c) }, stopped, run.preludes)
+    set_waiting(run.key, false)
+    if served.is_own_time { run.cell.window_ms = omp.code.now_ms() }
+    served.value
+}
+
+priv fn advance(mut k: Kernel, mut c: Cell, order: Order, is_open: bool, stopped: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    if c.is_done { return true }
+    if !is_open || k.is_dead { c.lose(mut k); return true }
     let now = omp.code.now_ms()
     if c.stop == .No {
-        if is_stopped() { c.ask_to_stop(mut k, .Cancelled) } else if order.timeout_ms is .Some(ms) {
+        if stopped { c.ask_to_stop(mut k, .Cancelled) } else if order.timeout_ms is .Some(ms) {
             if now >= c.window_ms + ms { c.ask_to_stop(mut k, .TimedOut) }
         }
     } else if now > c.stopped_ms + (if k.language == .Python { PYTHON_PATIENCE_MS } else { JS_PATIENCE_MS }) {
@@ -252,36 +270,63 @@ pub fn attend_cell(mut k: Kernel, order: Order, session: str, mut c: Cell, serve
         if k.language == .Python { c.print("[kernel] Python kernel shutdown\n") }
         return true
     }
-    if c.is_news && now >= c.shown_ms + UPDATE_MS {
-        c.is_news = false
-        c.shown_ms = now
-        show(c)
-    }
     false
 }
 
-priv fn answer_calls(mut k: Kernel, order: Order, session: str, mut c: Cell, serve: (str, std.json.Value, Option<u64>, mut Cell, () -> bool) -> Served, is_stopped: () -> bool)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+priv fn service_pending(mut r: Running, bridge: (str, Vec<str>, omp.core.ToolCall) -> Option<omp.core.ToolResult>, is_stopped: () -> bool)
+    needs { Kernels, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Net, std.sys.Env }
 {
-    while move k.door.knock() is .Some(ask) {
-        if ask.session != session || ask.run != c.run {
+    // Serve one pending request per tick, then check every deadline before accepting another.
+    if move r.kernel.door.knock() is .Some(ask) {
+        let session = ask.session.clone()
+        let run = ask.run.clone()
+        let answer: Result<std.json.Value, str> = if session == r.here.key && run == r.here.cell.run {
+            serve_run(mut r.here, ask.name, ask.args, bridge, is_stopped)
+        } else if r.kernel.others.find_index({ a => a.key == session && a.cell.run == run }) is .Some(i) {
+            let id = r.kernel.others[i].id.clone()
+            serve_run(mut r.kernel.others[i], ask.name, ask.args, bridge, { => is_cancelled(id) })
+        } else {
             let who = "${ask.session}:${ask.run}"
-            ask.answer(.Err("No active ${name_of(k.language)} tool bridge session: $who"))
-            continue
+            .Err("No active ${name_of(r.kernel.language)} tool bridge session: $who")
         }
-        if c.stop != .No || is_stopped() {
-            let name = std.json.Value.Str(ask.name.clone()).encode()
-            ask.answer(.Err("bridge call $name aborted: eval cell was interrupted"))
-            continue
-        }
-        let left: Option<u64> = match order.timeout_ms { .Some(ms) => .Some((c.window_ms + ms).saturating_sub(omp.code.now_ms())), .None => .None }
-        let served = serve(ask.name, ask.args, left, mut c, is_stopped)
-        if served.is_own_time { c.window_ms = omp.code.now_ms() }
-        ask.answer(served.value)
-        // What it printed before and after the call, in between.
-        let _ = k.runner.pump(0)
-        for line in k.runner.lines() { c.take(line) }
+        ask.answer(answer)
+        let _ = r.kernel.runner.pump(0)
+        collect_frames(mut r)
     }
+}
+
+priv fn tick_runs(mut r: Running, open: bool, stopped: bool) -> bool
+    needs { Kernels, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Net, std.sys.Env }
+{
+    let over = advance(mut r.kernel, mut r.here.cell, r.here.order, open, stopped)
+    let others = std.mem.take(mut r.kernel.others)
+    let i: u64 = 0
+    while i < others.len() {
+        let id = others[i].id.clone()
+        let order = others[i].order.clone()
+        if advance(mut r.kernel, mut others[i].cell, order, open, is_cancelled(id)) {
+            complete_job(id, invocation_result(others[i], !r.kernel.is_dead), others[i].cell.stop == .Cancelled)
+            let _ = try others.remove(i)
+        } else { i += 1 }
+    }
+    r.kernel.others = others
+    over
+}
+
+pub fn Running.attend(mut r: Running, bridge: (str, Vec<str>, omp.core.ToolCall) -> Option<omp.core.ToolResult>, show: (Cell) -> (), is_stopped: () -> bool) -> bool
+    needs { Kernels, omp.shell.Shells, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Net, std.sys.Env }
+{
+    let stopped = is_stopped()
+    let open = r.kernel.runner.pump(3)
+    collect_frames(mut r)
+    let now = omp.code.now_ms()
+    if r.here.cell.is_news && now >= r.here.cell.shown_ms + UPDATE_MS {
+        r.here.cell.is_news = false
+        r.here.cell.shown_ms = now
+        show(r.here.cell)
+    }
+    service_pending(mut r, bridge, is_stopped)
+    tick_runs(mut r, open, stopped)
 }
 
 test "the newest events stay, progress replaces itself and plans are kept" {
