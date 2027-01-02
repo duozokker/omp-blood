@@ -394,6 +394,11 @@ async function providerAuth({ name, path, operation, input }, { signal }) {
 	const config = extensions.find(extension => extension.path === path)?.providers.get(name);
 	if (!config) throw new Error(`Unknown provider: ${name}`);
 	if (["list", "revalidate", "fetch"].includes(operation)) return lent(config, operation, input);
+	if (operation === "usage") {
+		const params = { ...input, signal };
+		if (config.usage.supports && !config.usage.supports(params)) return null;
+		return config.usage.fetchUsage(params, { fetch: globalThis.fetch, logger });
+	}
 	const auth = config.oauth;
 	if (operation === "login") {
 		const pending = [];
