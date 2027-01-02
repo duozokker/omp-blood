@@ -47,7 +47,7 @@ priv fn describe(ctx: omp.core.ToolContext, manages: bool, mcp: bool) -> str nee
     vars.uint("defaultTimeoutSec", if cap > 0 { std.num.min(cap, DEFAULT_TIMEOUT_S) } else { DEFAULT_TIMEOUT_S })
     vars.uint("autoBackgroundSeconds", FOREGROUND_MS / 1000)
     vars.list("builtins", builtin_names())
-    vars.flag("timedPromotion", true)
+    vars.flag("timedPromotion", !ctx.stays)
     vars.flag("hasLaunch", services)
     vars.flag("canManageServices", manages)
     vars.flag("hasMcpMount", mcp)
@@ -132,15 +132,23 @@ pub fn risk(call: omp.core.ToolCall, _ctx: omp.core.ToolContext, tools: Vec<str>
     risk_of(command, Rules.of_settings(), Rules.of_operator())
 }
 
-pub fn call(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+/// `room`: how many jobs more there may be.
+pub fn call(call: omp.core.ToolCall, ctx: omp.core.ToolContext, room: u64 = 100) -> omp.core.ToolResult
     needs {
         Shells, Links, omp.core.Settings, omp.core.Front, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock
         std.sys.Random, std.sys.Threads, std.sys.Env
     }
 {
+    let turn = take_turn(owner_of(ctx))
+    defer drop_turn(turn)
     match checked_plan(call, ctx) {
         .Err(refusal) => refusal,
         .Ok(plan) => {
+            plan.turn = turn
+            if detached_commands(plan.command) > room {
+                let .Some(script) = limited(plan.command, room) else { return omp.core.ToolResult.error("${no_room(room)}\n\n\n[exit code 1]") }
+                plan.script = script
+            }
             if !plan.name.is_empty() { return run_service(call, ctx, plan) }
             let own = plan.clone()
             if asks_for(call.arguments, "pty") { own.notices.push("[pty unavailable; ran without]") }
@@ -206,6 +214,10 @@ priv struct Plan {
     separator: str = ""
     /// The internal addresses it names.
     links: Vec<tools.Link> = []
+    /// Runs in the place of `command`, when not all of that may.
+    script: str = ""
+    /// Its place among the calls that were begun together.
+    turn: u64 = 0
 }
 
 priv fn plan_call(call: omp.core.ToolCall, ctx: omp.core.ToolContext) -> Option<Plan> needs { omp.core.Settings, std.sys.Fs, std.sys.Env } {
@@ -272,32 +284,42 @@ priv fn run_plan(call: omp.core.ToolCall, ctx: omp.core.ToolContext, mut plan: P
 {
     let env = call_env(call, ctx)
     let timeout_ms = deadline_of(plan)
-    let order = Order { command: plan.command.clone(), cwd: plan.cwd.clone(), owner: owner_of(ctx), env, guard: guard_env(), timeout_ms, whole_timeout: plan.explicit_timeout, watches: plan.watches.clone(), addresses: addresses_of(plan.command, ctx) }
+    let order = Order { command: plan.command.clone(), script: plan.script.clone(), turn: plan.turn, cwd: plan.cwd.clone(), owner: owner_of(ctx), env, guard: guard_env(), timeout_ms, whole_timeout: plan.explicit_timeout, watches: plan.watches.clone(), addresses: addresses_of(plan.command, ctx) }
     with_project(mut order, { => omp.core.Front.stopped() })
     let started = start_run(order)?
     plan.links = started.links.clone()
     // Before the deadline, so the model hears of it while the command may still finish.
-    let window = std.num.min(FOREGROUND_MS, (timeout_ms ?? FOREGROUND_MS + 1000).saturating_sub(1000))
-    match wait_for(call, started.number, window) {
+    let window: Option<u64> = if ctx.stays { .None } else { .Some(std.num.min(FOREGROUND_MS, (timeout_ms ?? FOREGROUND_MS + 1000).saturating_sub(1000))) }
+    let card = card_of(plan, ctx)
+    match wait_for(call, card, started.number, window) {
         .Over => {},
-        .Long => return backgrounded(started, plan, "", ctx),
-        .Called => return backgrounded(started, plan, " (incoming message)", ctx),
+        .Long => return backgrounded(started, plan, "", call, ctx, (window ?? 0) > 0),
+        .Called => return backgrounded(started, plan, " (incoming message)", call, ctx, false),
     }
     let done = with_run(started.number, { mut r => r.clone() })
     let .Some(run) = done else { return omp.core.ToolResult.error("[missing exit status]") }
     plan.notices.append_move(deliver(plan.links, ctx))
     let result = finish(run, plan, started.forked, ctx)
-    // The last frame is the result itself.
-    omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial: result.clone() })
+    // The last frame is the result itself; a command that was stopped has none.
+    if run.ending != .Cancelled {
+        let last = result.clone()
+        last.details = .Some(joined(last.details ?? .Null, card))
+        omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial: last })
+    } else {
+        // Upstream's word about its end comes behind the result.
+        let said = omp.core.ToolResult { content: [omp.core.Block.text("[cancelled]\n${run.output.end(LIVE_BYTES)}")], details: .Some(card.clone()) }
+        let after = Afterwards { owner: owner_of(ctx), from_ms: wall_ms() + 50, call: call.clone(), said }
+        at_desk { mut d => d.afterwards.push(after.clone()) }
+    }
     if !run.has_leftovers() { forget_when_over(started.number) }
     result
 }
 
 /// The answer for a command that goes on without its call. `why` stands behind its name.
-priv fn backgrounded(started: Started, plan: Plan, why: str, ctx: omp.core.ToolContext) -> omp.core.ToolResult
+priv fn backgrounded(started: Started, plan: Plan, why: str, call: omp.core.ToolCall, ctx: omp.core.ToolContext, window_spent: bool) -> omp.core.ToolResult
     needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
-    let id = promote(plan, ctx, started)
+    let id = promote(plan, call, ctx, started, window_spent)
     let lines: Vec<str> = []
     let so_far = with_run(started.number, { mut r => r.output.end(LIVE_BYTES) }) ?? ""
     if !so_far.trim_end().is_empty() {
@@ -327,34 +349,57 @@ priv fn Plan.put_timeout(p: Plan, mut details: omp.core.Obj) {
     if p.requested is .Some(n) { details.put("requestedTimeoutSeconds", std.json.Value.parse(n) ?? .Null) }
 }
 
+/// What every live update says about its command: the name it has should it go on in the background, and where it runs.
+priv fn card_of(plan: Plan, ctx: omp.core.ToolContext) -> std.json.Value needs { Shells, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let o = omp.core.Obj.new()
+    o.text("job", at_desk { mut d => free_name(job_slug(plan.command), d.names) })
+    if plan.cwd != ctx.cwd { o.text("cwd", plan.cwd) }
+    if !plan.separator.is_empty() { o.text("cdSeparator", plan.separator) }
+    omp.core.Obj.done(move o)
+}
+
+/// Both objects in one.
+priv fn joined(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let o = omp.core.Obj.new()
+    for v in [a.clone(), b.clone()] { if v is .Object { keys, values } { for i in 0..keys.len() { o.put(keys[i], values[i].clone()) } } }
+    omp.core.Obj.done(move o)
+}
+
+priv fn show_live(call: omp.core.ToolCall, card: std.json.Value, text: str) needs { omp.core.Front } {
+    omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial: omp.core.ToolResult { content: [omp.core.Block.text(text)], details: .Some(card.clone()) } })
+}
+
 /// How the wait for a command ended: it is over, it takes longer than a call waits, or a message waits for the end of the batch.
 priv enum Waited { Over, Long, Called }
 
-/// Waits until the command itself is over and shows its output meanwhile, for `window_ms` at most.
-priv fn wait_for(call: omp.core.ToolCall, number: u64, window_ms: u64) -> Waited needs { Shells, omp.core.Front, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// Waits until the command itself is over and shows its output meanwhile, for `window_ms` at most if there is one.
+priv fn wait_for(call: omp.core.ToolCall, card: std.json.Value, number: u64, window_ms: Option<u64>) -> Waited needs { Shells, omp.core.Front, omp.core.Settings, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let timer = std.time.Timer.start()
     let shown = 0u64
     let shown_at = 0u64
-    omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial: omp.core.ToolResult.text("") })
-    // A message that is there already sends even the shortest command away.
+    // Upstream's picture of a command shows its start and its end; without it only output is news.
+    let pictured = omp.core.setting_flag("display.shellVisualization", true)
+    // A message that is there already sends even the shortest command away, before anything of it is shown.
     if !omp.core.Front.stopped() && omp.core.detach_asked() { return .Called }
+    if pictured { show_live(call, card, "") }
     loop {
         if with_run(number, { mut r => r.settled }) ?? true {
             // What it wrote last.
             let rest = with_run<Option<str>>(number, { mut r => if r.output.bytes == shown { .None } else { .Some(r.output.end(LIVE_BYTES)) } }) ?? .None
-            if rest is .Some(text) { omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial: omp.core.ToolResult.text(text) }) }
+            if rest is .Some(text) { show_live(call, card, text) }
+            if pictured { show_live(call, card, with_run(number, { mut r => r.output.end(LIVE_BYTES) }) ?? "") }
             return .Over
         }
         let now = timer.elapsed_ms()
         let stopped = omp.core.Front.stopped()
-        if stopped { let _ = with_run(number, { mut r => r.cancel() }) } else if now >= window_ms { return .Long } else if omp.core.detach_asked() { return .Called }
+        if stopped { let _ = with_run(number, { mut r => r.cancel() }) } else if window_ms is .Some(ms) && now >= ms { return .Long } else if omp.core.detach_asked() { return .Called }
         std.sys.Clock.sleep(std.time.millis(if now < 100 { 2 } else { 15 }))
         if now - shown_at < UPDATE_MS { continue }
         let news = with_run<Option<str>>(number, { mut r => if r.output.bytes == shown { .None } else { .Some(r.output.end(LIVE_BYTES)) } }) ?? .None
         if news is .Some(text) {
             shown = with_run(number, { mut r => r.output.bytes }) ?? 0
             shown_at = now
-            omp.core.Front.emit(.ToolUpdate { call: call.clone(), partial: omp.core.ToolResult.text(text) })
+            show_live(call, card, text)
         }
     }
 }
@@ -409,7 +454,8 @@ priv fn finish(run: Run, plan: Plan, forked: bool, ctx: omp.core.ToolContext) ->
     match run.ending {
         .Cancelled => {
             if text.is_empty() { text = "[aborted]" }
-            return omp.core.ToolResult { content: [omp.core.Block.text(text)], details: .Some(omp.core.Obj.done(move details)), is_error: true }
+            // Upstream throws here, so nothing is told of the command but its output.
+            return omp.core.ToolResult { content: [omp.core.Block.text(text)], details: .Some(omp.core.Obj.done(omp.core.Obj.new())), is_error: true }
         },
         .TimedOut => {
             details.flag("timedOut", true)
