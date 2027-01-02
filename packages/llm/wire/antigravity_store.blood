@@ -1,0 +1,142 @@
+namespace omp.llm.wire
+
+/// The agy tables are indexed from zero. Gaps are legal.
+priv fn agy_marks(mut db: bsqlite.Database,id: str) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let identity = db.query("SELECT cascade_id FROM trajectory_meta")?
+    if identity.len() != 1 || identity.rows[0].vals[0].as_str() != .Some(id.clone()) { fail bsqlite.Error.Corrupt }
+    let marks = omp.core.Obj.new()
+    for (name,table) in [("steps","steps"),("generations","gen_metadata"),("executions","executor_metadata")] {
+        let rows = db.query("SELECT max(idx) FROM $table")?
+        let last = rows.rows[0].vals[0].as_i64() ?? fail bsqlite.Error.Corrupt
+        if last < 0 || last >= 9007199254740991 { fail bsqlite.Error.Corrupt }
+        marks.int(name,last + 1)
+    }
+    omp.core.Obj.done(move marks)
+}
+
+priv fn agy_value(mut out: Vec<u8>,v: bsqlite.OwnedVal) {
+    match v {
+        .Blob(b) => { out.push_str("blob:${b.len()}:"); out.push_bytes(b.view_of()) },
+        .Null => out.push_str("object:4:null"),
+        .Text(b) => {
+            let text = std.text.from_utf8_lossy(b.view_of())
+            out.push_str("string:${omp.util.utf16_len(text)}:$text")
+        },
+        .Int(n) => out.push_str("number:${("$n").len()}:$n"),
+        .Real(n) => out.push_str("number:${("$n").len()}:$n"),
+    }
+}
+
+priv fn agy_tables() -> Vec<(str,str)> {
+    [("steps","steps"),("parent_references","steps"),("gen_metadata","generations"),("executor_metadata","executions")]
+}
+
+priv fn agy_fingerprint(mut db: bsqlite.Database,marks: std.json.Value) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let bytes: Vec<u8> = []
+    for (table,name) in agy_tables() {
+        let end = omp.core.uint_at(marks,name) ?? fail bsqlite.Error.Corrupt
+        if end == 0 || end > 9007199254740991 { fail bsqlite.Error.Corrupt }
+        let fields = if table == "gen_metadata" { "idx" } else { "*" }
+        let rows = db.query("SELECT $fields FROM $table WHERE idx < $end ORDER BY idx")?
+        bytes.push_str(table)
+        let order: Vec<(str,u64)> = []
+        for i in 0..rows.columns.len() { order.push((rows.columns[i].name.clone(),i)) }
+        order.sort_by({ a,b => a.0.cmp(b.0) })
+        for row in rows.rows {
+            for (key,index) in order {
+                bytes.push_str(std.json.encode(key))
+                agy_value(mut bytes,row.vals[index])
+            }
+            bytes.push_str("\n")
+        }
+    }
+    "v2:${std.enc.hex_str(std.crypto.sha256(bytes.view_of()))}"
+}
+
+priv fn agy_snapshot(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(omp.util.database_file(path))?
+    defer bsqlite.Database.close(move db)
+    db.export_bytes()?
+}
+
+priv fn agy_record(dir: str,id: str,digest: str,owner: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if !omp.llm.says(id,AGY_UUID) { return .None }
+    let path = "$dir/antigravity-cli/conversations/$id.db"
+    let bytes = agy_snapshot(path) ?? return .None
+    let db = bsqlite.Database.open_memory(bytes.view_of(),.Reader) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let marks = agy_marks(mut db,id) ?? return .None
+    let fingerprint = agy_fingerprint(mut db,marks) ?? return .None
+    let o = omp.core.Obj.new()
+    o.text("digest",digest)
+    o.put("checkpoint",marks.clone())
+    o.text("fingerprint",fingerprint)
+    o.text("sessionId",owner)
+    let file = "$path.checkpoints"
+    let prior = std.sys.Fs.read_text(file) ?? ""
+    omp.util.write_file_atomically(file,"$prior${omp.core.Obj.encode(move o)}\n") ?? return .None
+    .Some(marks)
+}
+
+priv fn agy_restore_store(dir: str,source: str,id: str,owner: str,digest: str,marks: std.json.Value) -> str needs { std.sys.Fs,std.sys.Random } {
+    if !omp.llm.says(id,AGY_UUID) || !omp.llm.says(digest,r"^[0-9a-f]{64}$") { return "" }
+    let path = "$source/antigravity-cli/conversations/$id.db"
+    let records = std.sys.Fs.read_text("$path.checkpoints") ?? return ""
+    let record = std.json.Value.Null
+    for line in records.split("\n") {
+        let v = std.json.Value.parse(line) ?? continue
+        if omp.core.text_or(v,"digest","") != digest { continue }
+        if omp.util.stable_json(omp.core.at(v,"checkpoint") ?? .Null) != omp.util.stable_json(marks) { continue }
+        record = v.clone()
+    }
+    let expected = omp.core.text_or(record,"fingerprint","")
+    if !expected.starts_with("v2:") { return "" }
+    // export_bytes sees committed WAL pages. Rewind only the private snapshot.
+    let bytes = agy_snapshot(path) ?? return ""
+    let db = bsqlite.Database.open_memory(bytes.view_of(),.Exclusive) ?? return ""
+    defer bsqlite.Database.close(move db)
+    let current = agy_marks(mut db,id) ?? return ""
+    if (agy_fingerprint(mut db,marks) ?? "") != expected { return "" }
+    let same = omp.util.stable_json(current) == omp.util.stable_json(marks)
+    if same && source == dir && !owner.is_empty() && omp.core.text_or(record,"sessionId","") == owner { return id.clone() }
+    for (table,name) in agy_tables() {
+        let end = omp.core.uint_at(marks,name) ?? return ""
+        if end > (omp.core.uint_at(current,name) ?? 0) { return "" }
+        let _ = db.exec("DELETE FROM $table WHERE idx >= $end") ?? return ""
+    }
+    let forked = fresh_uuid()
+    let _ = db.exec_params("UPDATE trajectory_meta SET cascade_id = ?, trajectory_id = ?",[bsqlite.OwnedVal.text(forked),bsqlite.OwnedVal.text(fresh_uuid())]) ?? return ""
+    let image = db.export_bytes() ?? return ""
+    let folder = "$dir/antigravity-cli/conversations"
+    std.sys.Fs.make_dir_all(folder) ?? return ""
+    let target = "$folder/$forked.db"
+    std.sys.Fs.write_atomic(target,image.view_of()) ?? return ""
+    omp.util.write_file_atomically("$target.checkpoints","${record.encode()}\n") ?? ()
+    forked
+}
+
+priv fn agy_restore(dir: str,req: omp.core.ModelRequest) -> (str,u64) needs { std.sys.Fs,std.sys.Random } {
+    let count = req.messages.len()
+    while count > 0 {
+        count -= 1
+        let m = req.messages[count]
+        if !(m.role is .Assistant) { continue }
+        let payload = m.extra("providerPayload") ?? continue
+        if omp.core.text_or(payload,"type","") != "antigravityCli" { continue }
+        let marks = omp.core.at(payload,"checkpoint") ?? continue
+        let id = omp.core.text_or(payload,"conversationId","")
+        if !omp.llm.says(id,AGY_UUID) { continue }
+        let digest = agy_digest(req.messages,count+1)
+        if omp.core.text_or(payload,"digest","") != digest { continue }
+        let root = std.path.parent(dir) ?? continue
+        let sources = [dir.clone()].to_vec()
+        for account in std.sys.Fs.list(root) ?? [] {
+            if account.kind is .Dir && omp.llm.says(account.name,r"^[0-9a-f]{64}$") && "$root/${account.name}" != dir { sources.push("$root/${account.name}") }
+        }
+        for source in sources {
+            let loaded = agy_restore_store(dir,source,id,req.session_id,digest,marks)
+            if !loaded.is_empty() { return (loaded,count+1) }
+        }
+    }
+    ("",0)
+}
