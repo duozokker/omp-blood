@@ -1,0 +1,339 @@
+/// One turn with Cursor, without its connection: takes the server's messages, builds the answer and says what goes back.
+///
+/// A tool that the server asks for becomes a call of the answer. Its frame stays open in `held`; whoever keeps the connection can answer
+/// it with the result later. Calls that the server runs itself do not enter the answer, where the agent would run them once more.
+namespace omp.llm.wire
+
+/// Larger files do not go out whole for an edit.
+priv const CURSOR_EDIT_MOST: u64 = 4_194_304
+
+/// A frame whose tool runs in omp.
+pub struct CursorHeld { pub exec: CursorExec, pub call_id: str, pub raw: Vec<u8> = [] }
+
+/// An MCP call that was announced. It enters the answer with its frame, when its arguments are whole.
+priv struct CursorKept { envelope: str, id: str, name: str, raw: str = "", arguments: std.json.Value }
+
+pub struct CursorTurn {
+    pub draft: omp.llm.Draft
+    pub blobs: CursorBlobs = CursorBlobs {}
+    /// Those of them that the server stored.
+    pub given: CursorBlobs = CursorBlobs {}
+    priv req: omp.core.ModelRequest
+    /// Where the program runs, for frames that name no folder.
+    priv cwd: str
+    priv text: Option<u64> = .None
+    priv thinking: Option<u64> = .None
+    priv kept: Vec<CursorKept> = []
+    /// Ids of the edits that the server makes itself, by reading and writing through this side.
+    priv edits: Vec<str> = []
+    /// Calls begun and not completed.
+    priv open: Vec<str> = []
+    pub held: Vec<CursorHeld> = []
+    /// How many calls the step has, once the server told.
+    priv listed: Option<u64> = .None
+    priv settled: u64 = 0
+    pub is_ended: bool = false
+    /// Only usage and a repeated state are still to come.
+    priv is_step_done: bool = false
+    /// Something arrived that a second attempt from the start would repeat.
+    pub is_begun: bool = false
+    /// Counts what moves the turn on, to tell whether a state the server sent is the newest.
+    priv moves: u64 = 0
+    pub state: Option<Vec<u8>> = .None
+    priv state_at: u64 = 0
+    priv is_state_final: bool = false
+    pub has_tokens: bool = false
+}
+
+pub fn CursorTurn.new(req: omp.core.ModelRequest, cwd: str) -> CursorTurn needs { std.sys.Clock } {
+    CursorTurn { draft: omp.llm.Draft.new(req.model), req: req.clone(), cwd: cwd.clone() }
+}
+
+/// Before another connection goes on with the same turn.
+pub fn CursorTurn.again(mut t: CursorTurn) {
+    t.state = .None
+    t.moves = 0
+    t.is_begun = false
+    t.is_ended = false
+    t.is_step_done = false
+    t.is_state_final = false
+    t.listed = .None
+    t.settled = 0
+}
+
+/// The state that a new connection can go on from without repeating anything.
+pub fn CursorTurn.fresh_state(t: CursorTurn) -> Option<Vec<u8>> { if t.state is .Some(_) && t.state_at == t.moves && !t.is_state_final { t.state.clone() } else { .None } }
+
+pub fn CursorTurn.moves_so_far(t: CursorTurn) -> u64 { t.moves }
+
+/// The server has stored the finished turn, so nothing that follows can spoil it.
+pub fn CursorTurn.has_final_state(t: CursorTurn) -> bool { t.is_state_final }
+
+/// The step waits for nothing but the tools in `held`.
+pub fn CursorTurn.waits(t: CursorTurn) -> bool { match t.listed { .Some(n) => !t.held.is_empty() && t.held.len() + t.settled >= n, .None => false } }
+
+/// Whether the connection may end now.
+pub fn CursorTurn.is_whole(t: CursorTurn) -> bool {
+    let n = t.draft.message.content.len()
+    t.is_ended || (t.is_step_done && t.open.is_empty() && n > 0 && t.draft.message.content[n - 1] is .Text { .. })
+}
+
+/// Takes one message and answers what goes back, each to be framed. A message that cannot be read says nothing.
+pub fn CursorTurn.hear(mut t: CursorTurn, data: [u8], on: omp.core.StreamEvent -> bool) -> Vec<Vec<u8>> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let m = CursorMessage.open(data) ?? return []
+    let kind = m.choice([]) ?? 0u32
+    let update = if kind == 1u32 { m.inner(1) } else { CursorMessage {} }
+    let what = update.choice([]) ?? 0u32
+    if kind == 1u32 && what == 13u32 { return [] }
+    t.is_begun = true
+    t.moves += 1
+    if what == 17u32 { t.is_step_done = true } else if kind != 4u32 && kind != 3u32 { t.is_step_done = false }
+    match kind {
+        1u32 => t.update(what, update.inner(what), on),
+        2u32 => {
+            let out = t.exec(CursorExec.open(m.inner(2)), m.data(2), on)
+            if !out.is_empty() { t.moves += 1 }
+            return out
+        },
+        3u32 => {
+            t.state = .Some(m.data(3))
+            t.state_at = t.moves
+            t.is_state_final = t.is_ended
+            let used = m.inner(3).inner(5).uint(1)
+            if used > 0 { t.draft.message.usage_carry = [("contextTokens", std.json.Value.from_u64(used))] }
+        },
+        4u32 => return t.blob(m.inner(4)),
+        7u32 => if cursor_query_answer(m.inner(7)) is .Some(answer) {
+            t.moves += 1
+            return [answer]
+        },
+        _ => {},
+    }
+    []
+}
+
+priv fn CursorTurn.blob(mut t: CursorTurn, m: CursorMessage) -> Vec<Vec<u8>> {
+    let w = proto.Writer.new()
+    w.uint64(1, m.uint(1))
+    if m.has(2) {
+        let inner = proto.Writer.new()
+        if t.blobs.get(m.inner(2).data(1).view_of()) is .Some(data) { inner.present_bytes(1, data.view_of()) }
+        w.message(2, inner.finish().view_of())
+    } else if m.has(3) {
+        let given = m.inner(3)
+        t.blobs.keep(given.data(1).view_of(), given.data(2).view_of())
+        t.given.keep(given.data(1).view_of(), given.data(2).view_of())
+        w.message(3, b"")
+    } else { return [] }
+    [cursor_wrap(3, w.finish())]
+}
+
+priv fn CursorTurn.end_text(mut t: CursorTurn, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if t.text is .Some(at) { t.draft.close(on, at) }
+    t.text = .None
+    t.end_thinking(on)
+}
+
+priv fn CursorTurn.end_thinking(mut t: CursorTurn, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if t.thinking is .Some(at) { t.draft.close(on, at) }
+    t.thinking = .None
+}
+
+priv fn CursorTurn.update(mut t: CursorTurn, what: u32, u: CursorMessage, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock, std.sys.Random } {
+    match what {
+        1u32 => {
+            let at = match t.text { .Some(at) => at, .None => t.draft.open_text(on) }
+            t.text = .Some(at)
+            t.draft.add(on, at, u.text(1))
+        },
+        2u32 => {
+            t.end_text(on)
+            if u.has(2) { t.started(u.text(1), u.inner(2)) }
+        },
+        3u32 => t.completed(u.text(1), u.inner(2), on),
+        4u32 => {
+            let at = match t.thinking { .Some(at) => at, .None => t.draft.open_thinking(on) }
+            t.thinking = .Some(at)
+            let hides = omp.llm.option_on(t.req, "hideThinkingSummary") && !omp.llm.quirk(t.req.model, "replaysCursorThinkingFromContent")
+            if !hides { t.draft.add(on, at, u.text(1)) }
+        },
+        5u32 => t.end_thinking(on),
+        7u32 => {
+            let call = u.inner(2)
+            if call.has(12) {
+                t.end_text(on)
+                t.note_edit(u.text(1), call)
+            }
+            // All the arguments so far, or only what is new.
+            let i = t.kept_at(u.text(1)) ?? return
+            let said = u.text(3)
+            let k = t.kept[i].clone()
+            k.raw.push(if said.starts_with(k.raw) { said[k.raw.len()..said.len()].clone() } else { said })
+            t.kept[i] = k
+        },
+        8u32 => {
+            t.has_tokens = true
+            let n = u.int_at(1) ?? 0
+            if n > 0 { t.draft.message.usage.output += n.to_u64() }
+        },
+        14u32 => {
+            t.is_ended = true
+            let (input, output, read, write) = (u.uint(1), u.uint(2), u.uint(3), u.uint(4))
+            if input + output + read + write == 0 { return }
+            if input > 0 { t.draft.message.usage.input = if input > read + write { input - read - write } else { 0 } }
+            if output > 0 { t.draft.message.usage.output = output }
+            if read > 0 { t.draft.message.usage.cache_read = read }
+            if write > 0 { t.draft.message.usage.cache_write = write }
+            if u.uint(5) > 0 { t.draft.message.usage.reasoning = .Some(u.uint(5)) }
+        },
+        17u32 => t.new_step(),
+        27u32 => {
+            t.listed = .Some(u.uint(1))
+            t.count_step()
+        },
+        _ => {},
+    }
+}
+
+priv fn CursorTurn.new_step(mut t: CursorTurn) {
+    if !t.held.is_empty() { return }
+    t.listed = .None
+    t.settled = 0
+}
+
+/// A step that the server served whole by itself is over, and the next one counts anew.
+priv fn CursorTurn.count_step(mut t: CursorTurn) { if t.listed is .Some(n) { if t.settled >= n { t.new_step() } } }
+
+/// The frames of an earlier answer whose run is still open, for `results`. None when the request does not go on with just them.
+pub fn CursorTurn.take_up(mut t: CursorTurn, kept: std.json.Value) {
+    for h in omp.core.items_at(kept, "held") {
+        let raw = cursor_loose_bytes(omp.core.text_or(h, "raw", ""))
+        t.held.push(CursorHeld { exec: CursorExec.open(CursorMessage.open(raw.view_of()) ?? CursorMessage {}), call_id: omp.core.text_or(h, "id", ""), raw })
+    }
+    for e in omp.core.items_at(kept, "edits") { if e is .Str(id) { t.edits.push(id.clone()) } }
+}
+
+/// What `take_up` needs. Nothing when a call is half told: its rest would belong to an answer that is over.
+pub fn CursorTurn.put_down(t: CursorTurn) -> Option<std.json.Value> {
+    if t.held.is_empty() || !t.kept.is_empty() { return .None }
+    let held: Vec<std.json.Value> = []
+    for h in t.held {
+        let one = omp.core.Obj.new()
+        one.text("id", h.call_id)
+        one.text("raw", std.enc.base64_str(h.raw.view_of(), .Standard))
+        held.push(omp.core.Obj.done(move one))
+    }
+    let o = omp.core.Obj.new()
+    o.put("held", omp.core.list(move held))
+    o.put("edits", omp.core.list(t.edits.map({ e => std.json.Value.Str(e.clone()) })))
+    .Some(omp.core.Obj.done(move o))
+}
+
+priv fn CursorTurn.note_edit(mut t: CursorTurn, envelope: str, call: CursorMessage) { for id in [envelope.clone(), call.text(57)] { if !id.is_empty() && !t.edits.contains(id) { t.edits.push(id.clone()) } } }
+
+priv fn CursorTurn.kept_at(t: CursorTurn, envelope: str) -> Option<u64> {
+    for i in 0..t.kept.len() { if t.kept[i].envelope == envelope { return .Some(i) } }
+    if envelope.is_empty() && !t.kept.is_empty() { .Some(t.kept.len() - 1) } else { .None }
+}
+
+priv fn CursorTurn.knows_call(t: CursorTurn, id: str) -> bool { t.kept.any({ k => k.id == id }) || t.draft.message.calls().any({ c => c.id == id }) }
+
+priv fn CursorTurn.started(mut t: CursorTurn, envelope: str, call: CursorMessage) needs { std.sys.Random } {
+    if !t.open.contains(envelope) { t.open.push(envelope.clone()) }
+    if call.has(12) { t.note_edit(envelope, call) }
+    if !call.has(15) { return }
+    let a = call.inner(15).inner(1)
+    let id = first_of(a.text(3), fresh_uuid())
+    if t.knows_call(id) { return }
+    t.kept.push(CursorKept { envelope: envelope.clone(), id, name: first_of(a.text(5), a.text(1)), arguments: cursor_mcp_arguments(a) })
+}
+
+/// The server is through with a call: it ran it itself, or has our answer.
+priv fn CursorTurn.completed(mut t: CursorTurn, envelope: str, call: CursorMessage, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    t.open = t.open.filter({ o => o != envelope })
+    t.settled += 1
+    t.count_step()
+    let i = t.kept_at(envelope) ?? return
+    let k = t.kept.remove(i) ?? return
+    // Nobody asked for the result, so it is still owed.
+    t.show(k.id, k.name, k.raw, cursor_whole_arguments(k, cursor_mcp_arguments(call.inner(15).inner(1)), false), on)
+}
+
+/// Puts a call into the answer: its name, its arguments in one piece, its end.
+priv fn CursorTurn.show(mut t: CursorTurn, id: str, name: str, raw: str, arguments: std.json.Value, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    if t.draft.message.calls().any({ c => c.id == id }) { return }
+    t.end_text(on)
+    t.draft.release(on)
+    let at = t.draft.open_call(on, id, name)
+    t.draft.add(on, at, if raw.is_empty() { arguments.encode() } else { raw.clone() })
+    t.draft.end_call(on, at, arguments)
+}
+
+/// The arguments that were streamed with those of a later message over them. That one may lack some, and may have packed an object into a text.
+priv fn cursor_whole_arguments(k: CursorKept, later: std.json.Value, is_frame: bool) -> std.json.Value {
+    let streamed = if k.raw.is_empty() { k.arguments.clone() } else { omp.util.parse_tool_json(k.raw) }
+    if omp.core.at(streamed, "__parseError") is .Some(_) {
+        let has_some = later.encode() != "{}"
+        return if is_frame || (has_some && omp.util.json_prefix(k.raw) is .Invalid) { later.clone() } else { streamed }
+    }
+    let out = omp.core.Obj.new()
+    omp.core.each_field(streamed) { key, v => out.put(key, v.clone()) }
+    omp.core.each_field(later) { key, v =>
+        let was = omp.core.at(streamed, key) ?? .Null
+        if !(v is .Str(_) && (was.is_object() || was is .List(_))) { out.put(key, v.clone()) }
+    }
+    omp.core.Obj.done(move out)
+}
+
+priv fn CursorTurn.exec(mut t: CursorTurn, e: CursorExec, raw_frame: Vec<u8>, on: omp.core.StreamEvent -> bool) -> Vec<Vec<u8>> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let is_edit = (e.kind == 3u32 || e.kind == 7u32) && t.edits.contains(e.call_id())
+    match e.work(t.req, is_edit, t.cwd) {
+        .Answer { messages } => messages,
+        .EditRead { path } => [e.answer(cursor_edit_read(path))],
+        .Call { call, messages } => {
+            let whole = call.clone()
+            let raw = ""
+            for i in 0..t.kept.len() {
+                if t.kept[i].id == call.id {
+                    raw = t.kept[i].raw.clone()
+                    whole.arguments = cursor_whole_arguments(t.kept[i], call.arguments, true)
+                    let _ = try t.kept.remove(i)
+                    break
+                }
+            }
+            t.show(whole.id, whole.name, raw, whole.arguments, on)
+            t.held.push(CursorHeld { exec: e.clone(), call_id: whole.id.clone(), raw: raw_frame.clone() })
+            messages
+        },
+    }
+}
+
+/// The server replaces a part of a file by writing it whole, so it gets all of it and nothing else.
+priv fn cursor_edit_read(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let size = match (try std.sys.Fs.stat(path)) { .Ok(s) => s.len, .Err(_) => return cursor_wrap(4, cursor_texts([(1, path.clone())])) }
+    if size > CURSOR_EDIT_MOST { return cursor_read_error(path, "File exceeds $CURSOR_EDIT_MOST bytes; StrReplace cannot load it whole. Use a line-range read and a targeted edit instead.") }
+    let whole: Option<str> = try std.sys.Fs.read_text(path)
+    match whole {
+        .Some(text) => cursor_read_success(path, text, false, omp.core.Message { role: .ToolResult }),
+        .None => cursor_read_error(path, "Unable to read the complete file for StrReplace"),
+    }
+}
+
+/// The answers to the held frames, or none when a result is missing.
+pub fn CursorTurn.results(t: CursorTurn, messages: Vec<omp.core.Message>) -> Option<Vec<Vec<u8>>> {
+    let out: Vec<Vec<u8>> = []
+    for h in t.held {
+        let found: Option<omp.core.Message> = .None
+        for m in messages { if m.role == .ToolResult && m.call_id == h.call_id { found = .Some(m.clone()) } }
+        let .Some(m) = found else { return .None }
+        for one in h.exec.result(m, t.cwd) { out.push(one.clone()) }
+    }
+    .Some(out)
+}
+
+/// Ends the answer. What the server announced and never asked for is no call.
+pub fn CursorTurn.finish(mut t: CursorTurn, on: omp.core.StreamEvent -> bool) needs { std.sys.Clock } {
+    t.end_text(on)
+    t.draft.close_all(on)
+    t.draft.message.stop = if t.draft.message.calls().is_empty() { .Stop } else { .ToolUse }
+}
