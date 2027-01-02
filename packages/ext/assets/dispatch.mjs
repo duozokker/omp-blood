@@ -159,9 +159,10 @@ const hasContent = message => {
 // Inline secret references are atoms in the editor. Only the surrounding text
 // belongs in the user text block. Keep the provider copy for context round trips.
 function showReferences(message) {
-	if (message?.role !== "user" || message.richText || !Array.isArray(message.content)) return;
+	if (message?.role !== "user" || !Array.isArray(message.content)) return;
 	const block = message.content.find(part => part.type === "text");
 	if (!block?.text?.includes("$$")) return;
+	if (message.richText && !(message.richText.length === 1 && message.richText[0] === block.text)) return;
 	const original = block.text;
 	const richText = [];
 	let from = 0;
@@ -177,7 +178,16 @@ function showReferences(message) {
 	return { original, shown: block.text, richText: structuredClone(richText) };
 }
 
+// Upstream classifies the completed answer after message_end. Earlier
+// tool calls and unclassified entries read from an old session stay as-is.
+function classified(message) {
+	if (message?.role === "assistant" && message.stopReason === "stop" && message.completedAt != null) {
+		message.errorId ??= 0;
+	}
+}
+
 async function context(event, scope) {
+	event.messages.forEach(classified);
 	const references = event.messages.map(showReferences).filter(Boolean);
 	let messages = event.messages;
 	let changed = false;
@@ -455,7 +465,13 @@ export async function emit(event, scope = {}) {
 	if (scope.signal && (event.type === "session_stop" || event.type.startsWith("session_before_"))) event.signal = scope.signal;
 	if (event.type === "session_start") start = event;
 	if (event.type === "message_start" || event.type === "message_end") showReferences(event.message);
-	if (event.type === "agent_end") event.messages.forEach(showReferences);
+	if (event.type === "agent_end" || event.type === "session_stop") {
+		for (const message of event.messages ?? []) {
+			showReferences(message);
+			classified(message);
+		}
+		classified(event.last_assistant_message);
+	}
 	const rule = event.type === "session_shutdown" ? ended => shutdown(ended) : (RULES[event.type] ?? plain);
 	const result = await rule(event, scope);
 	if (event.type === "tool_call_final") await releaseStart(event.toolCallId);
