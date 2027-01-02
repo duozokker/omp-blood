@@ -1,0 +1,131 @@
+/// Linux exposes cumulative CPU time and run-queue delay per native thread, even without perf.
+/// Keep the measured intervals as a timeline. These are scheduling samples, not function stacks.
+namespace omp.extras.debug
+
+priv struct Reading { cpu: u64, waited: u64 }
+
+priv fn reading(tid: str) -> Option<Reading> needs { std.sys.Fs } {
+    let line = std.sys.Fs.read_text("/proc/self/task/$tid/schedstat") ?? return .None
+    let fields = line.trim().split(" ")
+    if fields.len() < 3 { return .None }
+    .Some(Reading { cpu: std.num.parse_u64(fields[0]) ?? return .None, waited: std.num.parse_u64(fields[1]) ?? return .None })
+}
+
+priv struct ThreadCapture {
+    tid: str
+    name: str
+    first: Reading
+    last: Reading
+    times: Vec<u64> = []
+    ids: Vec<u64> = []
+    hits: Vec<u64> = [0, 0, 0]
+    elapsed: u64 = 0
+    ended: bool = false
+}
+
+priv fn ThreadCapture.record(mut t: ThreadCapture, r: Reading, micros: u64) {
+    // Classify each interval by the counter that advanced. An interval can include sleep too.
+    let kind: u64 = if r.cpu > t.last.cpu { 0 } else if r.waited > t.last.waited { 1 } else { 2 }
+    t.hits[kind] += 1
+    t.ids.push(kind + 2)
+    t.times.push(micros.saturating_sub(t.elapsed))
+    t.elapsed = micros
+    t.last = r.clone()
+}
+
+priv const CATEGORIES: [str; 3] = ["CPU time advanced", "Run queue delay advanced", "No CPU time recorded"]
+
+priv fn ThreadCapture.render(t: ThreadCapture) -> (str, str) {
+    let nodes: Vec<std.json.Value> = []
+    let folded = ""
+    for i in 0..4 {
+        let frame = omp.core.Obj.new()
+        frame.text("functionName", if i == 0 { "(root)" } else { CATEGORIES[i - 1].clone() })
+        frame.text("scriptId", "0")
+        frame.text("url", "")
+        frame.int("lineNumber", -1)
+        frame.int("columnNumber", -1)
+        let node = omp.core.Obj.new()
+        node.uint("id", i + 1)
+        node.put("callFrame", omp.core.Obj.done(move frame))
+        if i == 0 { node.list("children", [std.json.Value.from_u64(n) for n in 2..5]) }
+        else {
+            let hits = t.hits[i - 1]
+            node.uint("hitCount", hits)
+            if hits > 0 { folded.push("${t.name};${CATEGORIES[i - 1]} $hits\n") }
+        }
+        nodes.push(omp.core.Obj.done(move node))
+    }
+    let out = omp.core.Obj.new()
+    out.uint("startTime", 0)
+    out.uint("endTime", t.elapsed)
+    out.list("nodes", move nodes)
+    out.list("samples", [std.json.Value.from_u64(n) for n in t.ids])
+    out.list("timeDeltas", [std.json.Value.from_u64(n) for n in t.times])
+    (omp.core.Obj.encode(move out), folded)
+}
+
+/// Take the same window for every thread present at the start. Bound the sample count on long captures.
+pub fn linux_profile(folder: str, seconds: f64) -> Saved needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { omp.extras.Trouble } {
+    if !(seconds > 0.0 && seconds <= 600.0) { fail trouble("Profile duration must be in (0, 600]") }
+    let pid = std.sys.Process.pid()
+    let threads: Vec<ThreadCapture> = []
+    for entry in std.sys.Fs.list("/proc/self/task") ?? [] {
+        let tid = entry.name.clone()
+        let .Some(first) = reading(tid) else { continue }
+        threads.push(ThreadCapture { tid: tid.clone(), name: if tid == "$pid" { "main" } else { "worker-$tid" }, first: first.clone(), last: first.clone() })
+    }
+    if threads.is_empty() { fail trouble("Linux thread scheduling counters unavailable") }
+    let timer = std.time.Timer.start()
+    let duration = std.num.max(1u64, (seconds * 1000.0).to_u64())
+    let interval = std.num.max(20u64, duration / 2000)
+    loop {
+        let left = duration.saturating_sub(timer.elapsed_ns() / 1_000_000)
+        if left > 0 && (try std.tasks.sleep(std.time.millis(std.num.min(left, interval).to_i64()))) is .Err(_) { fail trouble("Profile cancelled") }
+        for i in 0..threads.len() {
+            if threads[i].ended { continue }
+            let .Some(r) = reading(threads[i].tid) else { threads[i].ended = true; continue }
+            threads[i].record(r, timer.elapsed_ns() / 1000)
+        }
+        if timer.elapsed_ns() / 1_000_000 >= duration { break }
+    }
+    let path = std.path.join(folder, "omp-profile-$pid-${omp.session.file_stamp(omp.session.now_iso())}")
+    let summary = "# omp debug profile\n\nLinux scheduling counters over $duration ms. Samples show intervals with CPU activity, queue delay or neither. No function stacks were collected.\n"
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        for t in threads {
+            let (json, folded) = t.render()
+            omp.session.write_private("$path/${t.name}.cpuprofile", json)?
+            omp.session.write_private("$path/${t.name}.folded", folded)?
+            summary.push("\n## ${t.name}\n\nCPU ${t.last.cpu.saturating_sub(t.first.cpu) / 1000} µs, queued ${t.last.waited.saturating_sub(t.first.waited) / 1000} µs, ${t.ids.len()} intervals.\n")
+            if t.ended { summary.push("Thread exited before the capture ended.\n") }
+        }
+        omp.session.write_private("$path/summary.md", summary)?
+    } catch { e => fail trouble("$e") }
+    Saved { path: path.clone(), summary: "Linux scheduling profile for ${threads.len()} threads over $duration ms (no function stacks), see $path/summary.md" }
+}
+
+/// Sample on both sides of an interactive reproduction. The kernel accumulates the totals while we wait.
+pub fn performance_window() -> str needs { std.sys.Fs, std.sys.Clock, omp.core.Front } fails { omp.extras.Trouble } {
+    let before: Vec<(str, Reading)> = []
+    for e in std.sys.Fs.list("/proc/self/task") ?? [] {
+        if reading(e.name) is .Some(r) { before.push((e.name.clone(), r.clone())) }
+    }
+    if before.is_empty() { fail trouble("Linux thread scheduling counters unavailable") }
+    let timer = std.time.Timer.start()
+    if !omp.core.Front.confirm("CPU profiling started", "Reproduce the performance issue, then press Enter to save Linux thread CPU times (no function stacks).") { return "" }
+    let out = omp.core.Obj.new()
+    out.uint("elapsedNs", timer.elapsed_ns())
+    let rows: Vec<std.json.Value> = []
+    for (tid, earlier) in before {
+        let row = omp.core.Obj.new()
+        row.text("tid", tid)
+        if reading(tid) is .Some(r) {
+            row.uint("cpuNs", r.cpu.saturating_sub(earlier.cpu))
+            row.uint("queueNs", r.waited.saturating_sub(earlier.waited))
+        } else { row.flag("exited", true) }
+        rows.push(omp.core.Obj.done(move row))
+    }
+    out.list("threads", move rows)
+    omp.core.Obj.encode(move out)
+}
