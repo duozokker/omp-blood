@@ -340,7 +340,7 @@ Paths below `packages/coding-agent/src/`; copy verbatim.
 - [ ] CLI-238 (P2) `omp skill` (alias `skills`) runs the skill registry actions with `-g/--global`, `-y/--yes`, `--json`, `--sort relevance|downloads|recent`, `--scope`, `--tag`, `--dry-run`, `--allow-secrets`, `--registry`, `--undo`, repeatable `--package`, `--expires`; no action prints the skill usage text. packages/coding-agent/src/commands/skill.ts:1
 - [ ] CLI-239 (P2) `omp agents unpack` writes the bundled task agents to `~/.omp/agent/agents` (`--user`, default), `./.omp/agents` (`--project`) or `--dir <path>`; `-f/--force` overwrites, `--json` reports; no action prints help. packages/coding-agent/src/commands/agents.ts:1
 - [ ] CLI-240 (P3) `omp ssh add|remove|list` (default `list`) manages SSH targets with `--json --host --user --port --key --desc --compat --scope project|user`. packages/coding-agent/src/commands/ssh.ts:1
-- [ ] CLI-241 (P3) `omp mv <source> <destination>` moves a folder together with its sessions, prompt history and recaps (`--virtual`), prints the moved path; missing arguments print `Usage: omp mv <source> <destination>`. packages/coding-agent/src/commands/mv.ts:1
+- [x] CLI-241 (P3) `omp mv <source> <destination>` moves a folder together with its sessions, prompt history and recaps (`--virtual`), prints the moved path; missing arguments print `Usage: omp mv <source> <destination>`. packages/coding-agent/src/commands/mv.ts:1 — duels mv-words, mv-sub, mv-project
 
 ### Subcommands: update, completions, help
 
