@@ -796,10 +796,10 @@ Copy verbatim. Sizes in bytes.
 
 ### cfg:// settings
 
-- [ ] FILE-506 (P1) Bare `cfg://` prints the settings tree with choices, default and the first sentence of each description as comments; secrets are redacted. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
-- [ ] FILE-507 (P2) `cfg://<key>` shows type, default, source, current values and the description. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
-- [ ] FILE-508 (P2) An unknown key answers "Unknown setting: X…" with close names and "Read cfg:// for the full tree." packages/coding-agent/src/internal-urls/cfg-protocol.ts:219
-- [ ] FILE-509 (P2) Writing `cfg://<key>` changes the setting for this session, `cfg://<key>/save` for good. packages/coding-agent/src/internal-urls/cfg-protocol.ts:379 Open: `defaultThinkingLevel` does not switch the running session (upstream selector-controller.ts:923); saving a role that the session's model preset decides does not edit the preset (cfg-protocol.ts:190, 568).
+- [x] FILE-506 (P1) Bare `cfg://` prints the settings tree with choices, default and the first sentence of each description as comments; secrets are redacted. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
+- [x] FILE-507 (P2) `cfg://<key>` shows type, default, source, current values and the description. packages/coding-agent/src/internal-urls/cfg-protocol.ts:267
+- [x] FILE-508 (P2) An unknown key answers "Unknown setting: X…" with close names and "Read cfg:// for the full tree." packages/coding-agent/src/internal-urls/cfg-protocol.ts:219
+- [ ] FILE-509 (P2) Writing `cfg://<key>` changes the setting for this session, `cfg://<key>/save` for good. packages/coding-agent/src/internal-urls/cfg-protocol.ts:379 Open: only screen-cfg-level and screen-cfg-preset on a program that has them.
 - [ ] FILE-510 (P2) Every write needs the user's approval: subagents get "Subagents cannot change settings. …", sessions without a screen "Changing settings requires user approval, but this session has no interactive UI. …"; no answer in time has its own text. packages/coding-agent/src/internal-urls/cfg-protocol.ts:385, packages/coding-agent/src/internal-urls/cfg-protocol.ts:543
 - [ ] FILE-511 (P2) Writing a whole namespace is refused; a record setting takes a JSON patch in which null removes a key. packages/coding-agent/src/internal-urls/cfg-protocol.ts:436, packages/coding-agent/src/internal-urls/cfg-protocol.ts:165
 - [ ] FILE-512 (P2) The result says unchanged, declined or applied, and warns when an environment variable hides the new value. packages/coding-agent/src/internal-urls/cfg-protocol.ts:501
@@ -1016,7 +1016,7 @@ Copy verbatim. Sizes in bytes.
 - [x] FILE-666 (P2) The compact form shows the first line of each detail joined by ` · `, payloads up to 160 characters, and at most 6 segments of a compound command with `… (N more segments)`. packages/coding-agent/src/tools/approval.ts:789, packages/coding-agent/src/tools/approval.ts:815
 - [x] FILE-667 (P2) "For this session" covers the tool and tier and is only offered when the mode caused the question. packages/coding-agent/src/tools/approval.ts:646
 - [ ] FILE-668 (P2) Extensions get `tool_approval_requested` and `tool_approval_resolved`, may answer an open question by id, and the dialog closes with `Approval for <tool> answered by extension`. packages/coding-agent/src/tools/approval.ts:1060, packages/coding-agent/src/tools/approval.ts:1181
-- [x] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `approval aborted`. packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
+- [x] FILE-669 (P2) Requests and answers are recorded in the session with tool, mode, reason and who answered; an abort records `Aborted: Cancelled` (recorded with 19.9.1). packages/coding-agent/src/tools/approval.ts:1086, packages/coding-agent/src/tools/approval.ts:1096, packages/coding-agent/src/tools/approval.ts:1139
 
 ## Gaps
 

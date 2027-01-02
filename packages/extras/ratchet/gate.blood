@@ -1,0 +1,361 @@
+/// The gate of a round: are the results whole and honest, and does the change win on cases it was not tuned on.
+namespace omp.extras.ratchet
+
+priv fn is_variant(v: str) -> bool {
+    if v == "baseline" { return true }
+    v.len() > 1 && v.starts_with("v") && v.byte(1) != '0' && are_digits(v[1..v.len()])
+}
+
+priv fn are_digits(s: str) -> bool { for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }; !s.is_empty() }
+
+/// The documents of a `.jsonl` file up to the first that is none, as `Bun.JSONL.parse` reads them: only a file whose first line is bad fails.
+priv fn jsonl(text: str) -> Option<Vec<std.json.Value>> {
+    let out: Vec<std.json.Value> = []
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    loop {
+        match (try c.next_doc()) {
+            .Ok(.None) => return .Some(out)
+            .Ok(.Some(doc)) => match (try doc.raw()) {
+                .Ok(raw) => match (try std.json.Value.parse_bytes(raw)) { .Ok(v) => out.push(v.clone()), .Err(_) => break }
+                .Err(_) => break
+            }
+            .Err(_) => break
+        }
+    }
+    // A last line without an end may still be being written.
+    if out.is_empty() && text.trim_start().contains("\n") { .None } else { .Some(out) }
+}
+
+priv fn rows_in(file: str) -> Vec<Row> needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    let text = match (try std.sys.Fs.read(file)) { .Ok(b) => std.text.from_utf8_lossy(b.view_of()), .Err(e) => if e.kind == .NotFound { return [] } else { fail refused("Cannot read $file: ${e.kind}") } }
+    let out: Vec<Row> = []
+    for v in jsonl(text) ?? fail refused("Malformed JSONL in $file: Failed to parse JSONL") {
+        let id = omp.core.text_at(v, "prompt_id") ?? fail refused("Every row in $file needs a string prompt_id")
+        let said = match omp.core.at(v, "rep") { .None | .Some(.Null) => 0.0, .Some(.Number(n)) => std.json.Value.Number(n).as_f64() ?? -1.0, .Some(_) => -1.0 }
+        if said < 0.0 || said != std.f64.floor(said) { fail refused("Row $id in $file has an invalid rep") }
+        let rep = tokens(said)
+        out.push(Row { id, rep, raw: with_field(v, "rep", std.json.Value.from_u64(rep)) })
+    }
+    out
+}
+
+priv struct Results { rows: Vec<Row>, errors: Vec<Row>, traces: Vec<str> }
+
+priv fn results_of(cwd: str, flow: str, variant: str) -> Results needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    let dir = std.path.join(cwd, "${flow_dir(flow)?}/$variant")
+    let file = "$dir/results.jsonl"
+    if !(std.sys.Fs.exists(file) ?? false) { fail refused("No results for $variant: $file is missing") }
+    let traces = (std.sys.Fs.list("$dir/traces") ?? []).map({ e => e.name.clone() })
+    traces.sort_by({ a, b => std.text.cmp(a, b) })
+    Results { rows: rows_in(file)?, errors: rows_in("$dir/errors.jsonl")?, traces }
+}
+
+/// The case of a trace, `<case>_rep<n>.json`.
+priv fn case_of_trace(name: str) -> Option<str> {
+    if !name.ends_with(".json") { return .None }
+    let stem = name[0..name.len() - 5].clone()
+    let at = stem.len()
+    while at > 0 && stem.byte(at - 1) >= '0' && stem.byte(at - 1) <= '9' { at -= 1 }
+    if at == stem.len() || !stem[0..at].ends_with("_rep") { return .None }
+    .Some(stem[0..at - 4].clone())
+}
+
+priv fn split_of(state: std.json.Value) -> (Vec<str>, Vec<str>) { (texts_at(state, "train_ids"), texts_at(state, "test_ids")) }
+
+/// Whether this variant was gated last and is to be gated again.
+priv fn is_again(state: std.json.Value, variant: str) -> bool {
+    match last_round(state) { .Some(r) => omp.core.text_at(r, "variant") == .Some(variant.clone()) && omp.core.text_at(r, "decision") == .Some("rerun"), .None => false }
+}
+
+/// Before a round: every approval stands, the variant is the next one, and the command is ready to run.
+priv fn check(cwd: str, state: std.json.Value, variant: str) -> std.json.Value needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    if !is_variant(variant) { fail refused("Variant must be \"baseline\" or v<N>, got $variant") }
+    need_approvals(cwd, state)?
+    if omp.core.text_at(state, "baseline_inputs_sha") is .Some(sha) { if stage_digest(cwd, state, "inputs")? != sha {
+        fail refused("The cases changed after the baseline was gated; the frozen split and baseline no longer cover them. Start a new flow with init() under a new name.")
+    } }
+    let next = match last_round(state) { .Some(r) => "v${(omp.core.uint_at(r, "round") ?? 0) + 1}", .None => "baseline" }
+    if !is_again(state, variant) && variant != next { fail refused("Next variant is $next; got $variant") }
+    let dir = flow_dir(omp.core.text_or(state, "flow", ""))?
+    let (train, held) = split_of(state)
+    let (cases, reps) = (train.len() + held.len(), reps_of(state) ?? 1)
+    record([
+        ("variant", .Str(variant.clone())), ("command", .Str(omp.core.text_or(state, "command", "").replace("{variant}", variant).replace("{flow_dir}", dir)))
+        ("cases", std.json.Value.from_u64(cases)), ("reps", std.json.Value.from_u64(reps)), ("expected_rows", std.json.Value.from_u64(cases * reps)), ("out_dir", .Str("$dir/$variant"))
+    ])
+}
+
+/// The rounds as a table. Cost always stands at the end.
+priv fn table_of(state: std.json.Value) -> str {
+    let goal = omp.core.at(state, "goal") ?? return "(no rounds gated yet)"
+    let rounds = rounds_of(state)
+    if rounds.is_empty() { return "(no rounds gated yet)" }
+    let metrics = [omp.core.text_or(goal, "target", "")].to_vec()
+    for m in texts_at(goal, "hold") { if m != "cost_usd" { metrics.push(m.clone()) } }
+    metrics.push("cost_usd")
+    let head: Vec<str> = ["round", "variant", "change", "decision"]
+    for m in metrics { head.push("train $m"); head.push("test $m") }
+    let lines = ["| ${std.text.join(head, " | ")} |", "|${std.text.join(head.map({ _ => "---" }), "|")}|"].to_vec()
+    let best = omp.core.text_at(omp.core.at(state, "best") ?? .Null, "variant")
+    for r in rounds {
+        let variant = omp.core.text_or(r, "variant", "")
+        let cells: Vec<str> = ["${omp.core.uint_at(r, "round") ?? 0}", "$variant${if best == .Some(variant.clone()) { " ★" } else { "" }}", omp.core.text_or(r, "change", "").replace("|", "\\|"), omp.core.text_or(r, "decision", "")]
+        for m in metrics { for side in ["train", "test"] { cells.push(shown(omp.core.at(omp.core.at(r, side) ?? .Null, m) ?? .Null, m)) } }
+        lines.push("| ${std.text.join(cells, " | ")} |")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// What must be measured besides the cost, which has a check of its own. `reference` says which slots have it at all: a key that
+/// only some cases define stays possible.
+priv fn missing_metrics(needed: Vec<str>, rows: Vec<Row>, costs: Vec<Option<f64>>, reference: Vec<Row>) -> Vec<str> {
+    let known: Map<str, u64> = Map.new()
+    for i in 0..reference.len() { known.insert(reference[i].slot(), i) }
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let at = known.lookup(rows[i].slot()) ?? continue
+        let expected = metrics_of(reference[at], .None, !rows[i].is_cut())
+        let has = metrics_of(rows[i], costs[i], true)
+        let absent = needed.filter({ m => m != "cost_usd" && expected.contains(m) && !has.contains(m) })
+        if !absent.is_empty() { out.push("${rows[i].slot()}: missing ${std.text.join(absent, ", ")}") }
+    }
+    out.sort_by({ a, b => std.text.cmp(a, b) })
+    out
+}
+
+/// The first `n` and how the list goes on.
+priv fn some_of(list: Vec<str>, n: u64, between: str = ", ") -> str { std.text.join(list.slice(0, std.num.min(n, list.len())), between) }
+
+/// Refuses results that are not whole, and answers with the slots that only failed.
+priv fn errored_only(r: Results, variant: str, ids: Vec<str>, reps: u64, held: Vec<str>) -> Vec<str> fails { omp.extras.Trouble } {
+    let scored: Set<str> = Set.new()
+    let twice: Vec<str> = []
+    for row in r.rows { let slot = row.slot(); if !scored.insert(slot.clone()) && !twice.contains(slot) { twice.push(slot) } }
+    if !twice.is_empty() { fail refused("$variant/results.jsonl has duplicate (case, rep) rows (${some_of(twice, 10)}); keep one row per slot and re-gate") }
+    let failed: Set<str> = Set.new()
+    for row in r.errors { let _ = failed.insert(row.slot()) }
+    let missing: Vec<str> = []
+    let out: Vec<str> = []
+    for id in ids { for rep in 0..reps {
+        let slot = "$id#$rep"
+        if scored.contains(slot) { continue }
+        if failed.contains(slot) { out.push(slot) } else { missing.push(slot) }
+    } }
+    if !missing.is_empty() { fail refused("$variant is incomplete: ${missing.len()} (case, rep) slots have no result or error row (${some_of(missing, 10)}${if missing.len() > 10 { ", …" } else { "" }})") }
+    if variant == "baseline" && !out.is_empty() { fail refused("baseline has ${out.len()} slots that only errored (${some_of(out, 10)}); fix the harness and resume the run until every slot is scored") }
+    let leaked = r.traces.filter({ t => match case_of_trace(t) { .Some(id) => held.contains(id), .None => false } })
+    if !leaked.is_empty() { fail refused("$variant/traces holds transcripts for test cases (${some_of(leaked, 5)}). The runner must write traces for train cases only; delete them, fix the runner, and re-run.") }
+    out
+}
+
+/// What one round measured.
+priv struct Measured { variant: str, scores: Scores, metrics: Vec<str>, train: Vec<str>, held: Vec<str>, target: str, hold: Vec<str>, has_unpriced: bool }
+
+priv fn Measured.sides(m: Measured, metric: str) -> (Summary, Summary) { (m.scores.summary(m.train, metric), m.scores.summary(m.held, metric)) }
+
+/// A guardrail without a measurement would look as if it held.
+priv fn Measured.require(m: Measured) fails { omp.extras.Trouble } {
+    let (train, held) = m.sides(m.target)
+    if train.n == 0 && held.n == 0 { fail refused("No row carries the target metric \"${m.target}\". Targets are grade-dict keys, \"score\" for a bool/number grade, \"cost_usd\", or a numeric row field.") }
+    let open = m.hold.filter({ h => let (a, b) = m.sides(h); a.n < 2 || b.n < 2 })
+    if !open.is_empty() {
+        fail refused("Guardrail ${std.text.join(open, ", ")} has fewer than 2 measured cases on train or test in ${m.variant}${if m.has_unpriced { " (unpriced models; add plan(prices=…))" } else { "" }}; the gate cannot hold a guardrail it cannot measure")
+    }
+}
+
+priv struct Judgement { decision: str, reasons: Vec<str>, deltas: std.json.Value = .Null, still_missing: Option<u64> = .None }
+
+priv fn judged(decision: str, reason: str, deltas: std.json.Value = .Null) -> Judgement { Judgement { decision: decision.clone(), reasons: [reason.clone()], deltas: deltas.clone() } }
+
+/// The change against the best variant so far.
+priv fn Measured.compare(m: Measured, old: Scores, best: str, goal: std.json.Value) -> Judgement fails { omp.extras.Trouble } {
+    let deltas = omp.core.Obj.new()
+    let found: Vec<(str, Delta, Delta)> = []
+    for metric in m.metrics {
+        let way = if metric == m.target { omp.core.text_or(goal, "direction", "higher") } else { omp.core.text_or(omp.core.at(goal, "directions") ?? .Null, metric, if is_lower_by_default(metric) { "lower" } else { "higher" }) }
+        let train = m.scores.against(old, m.train, metric, way == "higher")
+        let held = m.scores.against(old, m.held, metric, way == "higher")
+        deltas.put(metric, record([("train", train.to_json()), ("test", held.to_json())]))
+        found.push((metric.clone(), train, held))
+    }
+    let held = found.filter({ f => m.hold.contains(f.0) })
+    let unpaired = held.filter({ f => f.1.summary.n < 2 || f.2.summary.n < 2 }).map({ f => f.0.clone() })
+    if !unpaired.is_empty() { fail refused("Guardrail ${std.text.join(unpaired, ", ")} has fewer than 2 cases measured in both ${m.variant} and $best on train or test; the gate cannot compare it") }
+    let all = omp.core.Obj.done(move deltas)
+    let worse = held.filter({ f => f.1.verdict == .Down || f.2.verdict == .Down }).map({ f => f.0.clone() })
+    if !worse.is_empty() { return judged("revert", "guardrail regressed vs $best: ${std.text.join(worse, ", ")}", all) }
+    let (train, held) = (found[0].1.verdict, found[0].2.verdict)
+    if train == .Down || held == .Down { return judged("revert", "${m.target} regressed vs $best", all) }
+    match (train == .Up, held == .Up) {
+        (true, true) => judged("keep", "${m.target} improved on train and test vs $best", all)
+        (true, false) => judged("revert", "overfit suspect: train improved but test is flat vs $best", all)
+        (false, true) => judged("rerun", "test improved but train did not; append reps to ${m.variant} and $best, then gate ${m.variant} again", all)
+        _ => judged("revert", "no change outside noise vs $best", all)
+    }
+}
+
+/// The first round, which the others are measured against.
+priv fn Measured.as_baseline(m: Measured, rows: u64, higher: bool, mut warnings: Vec<str>) -> Judgement fails { omp.extras.Trouble } {
+    m.require()?
+    let (train, held) = m.sides(m.target)
+    let out = Judgement { decision: "baseline", reasons: [] }
+    if held.half is .Some(half) { out.reasons.push("test noise floor on ${m.target}: ±${std.text.fmt_f64_fixed(half, 3)}") }
+    let ids = m.train.clone()
+    ids.append_cloned(m.held)
+    let in_unit = true
+    for i in 0..rows { if m.scores.rows[i].lookup(m.target) is .Some(v) { if !(v >= 0.0 && v <= 1.0) { in_unit = false } } }
+    if m.scores.summary(ids, m.target).mean is .Some(mean) { if higher && in_unit && mean >= 0.95 {
+        warnings.push("Baseline ${m.target} is ${std.text.fmt_f64_fixed(mean, 3)}: near ceiling; aim the goal at cost or latency, or add harder cases")
+    } }
+    if train.half is .Some(a) { if held.half is .Some(b) {
+        let gap = std.f64.abs((train.mean ?? 0.0) - (held.mean ?? 0.0))
+        if gap > std.f64.hypot(a, b) { warnings.push("Train and test ${m.target} means differ beyond noise; the split may be unrepresentative") }
+    } }
+    out
+}
+
+/// A key that is missing is mostly a fault of the grader: the slots are graded again, and the round is given up once that fills none.
+priv fn incomplete(missing: Vec<str>, rows: u64, before: Option<u64>, variant: str) -> Judgement {
+    let n = missing.len()
+    let stuck = match before { .Some(b) => n >= b, .None => false }
+    let next = if stuck { "re-grading did not supply them, so the change cannot be shown to hold" } else { "re-grade those slots, then gate $variant again" }
+    let why = "missing required metrics on $n/$rows rows: ${some_of(missing, 10, "; ")}${if n > 10 { "; …" } else { "" }}; $next"
+    Judgement { still_missing: if stuck { .None } else { .Some(n) }, ..judged(if stuck { "revert" } else { "rerun" }, why) }
+}
+
+priv fn gate(cwd: str, mut state: std.json.Value, variant: str, change: str, price: (str, omp.core.Usage) -> Option<f64>) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { omp.extras.Trouble } {
+    let _ = check(cwd, state, variant)?
+    let flow = omp.core.text_or(state, "flow", "")
+    let goal = omp.core.at(state, "goal") ?? .Null
+    let data = results_of(cwd, flow, variant)?
+    let (train, held) = split_of(state)
+    let ids = train.clone()
+    ids.append_cloned(held)
+    let failed = errored_only(data, variant, ids, reps_of(state) ?? 1, held)?
+    let known: Set<str> = Set.new()
+    for id in ids { let _ = known.insert(id.clone()) }
+    let warnings: Vec<str> = []
+    let strays: Set<str> = Set.new()
+    for r in data.rows { if !known.contains(r.id) { let _ = strays.insert(r.id.clone()) } }
+    if strays.len() > 0 { warnings.push("${strays.len()} result ids are outside the split and were ignored") }
+    let rows = data.rows.filter({ r => known.contains(r.id) })
+    let unpriced: Vec<str> = []
+    let costs = costs_of(state, rows, mut unpriced, price)
+    if !unpriced.is_empty() { warnings.push("No catalog price for ${std.text.join(unpriced, ", ")}; add prices via plan(prices={model: {in, out}}) to report cost") }
+    let (target, hold) = (omp.core.text_or(goal, "target", ""), texts_at(goal, "hold"))
+    let metrics: Vec<str> = [target.clone()]
+    for h in hold { if !metrics.contains(h) { metrics.push(h.clone()) } }
+    if !metrics.contains("cost_usd") { metrics.push("cost_usd") }
+    let m = Measured { variant: variant.clone(), scores: scores_of(rows, costs), metrics, train, held, target, hold, has_unpriced: !unpriced.is_empty() }
+    let cut = rows.filter({ r => r.is_cut() }).len()
+    if cut > 0 { warnings.push("$cut truncated rows excluded from quality means") }
+    if !data.errors.is_empty() { warnings.push("${data.errors.len()} infra error rows recorded in errors.jsonl") }
+    let last = last_round(state)
+    let again = is_again(state, variant)
+    let judgement = if variant == "baseline" { m.as_baseline(rows.len(), omp.core.text_or(goal, "direction", "higher") == "higher", mut warnings)? }
+        else if !failed.is_empty() { judged("rerun", "${failed.len()} slots only errored (${some_of(failed, 5)}); resume $variant until every slot is scored, then gate it again") }
+        else {
+            let best = omp.core.text_or(omp.core.at(state, "best") ?? .Null, "variant", "baseline")
+            let old = results_of(cwd, flow, best)?.rows.filter({ r => known.contains(r.id) })
+            let missing = missing_metrics(m.metrics, rows, costs, old)
+            if missing.is_empty() {
+                m.require()?
+                let nobody: Vec<str> = []
+                m.compare(scores_of(old, costs_of(state, old, mut nobody, price)), best, goal)?
+            } else { incomplete(missing, rows.len(), if again { omp.core.uint_at(last ?? .Null, "missing_metric_rows") } else { .None }, variant) }
+        }
+    let number = match last { .Some(r) => (omp.core.uint_at(r, "round") ?? 0) + (if again { 0 } else { 1 }), .None => 0 }
+    note_round(cwd, mut state, m, judgement, number, change, data.errors.len(), cut, again)?
+    answer(cwd, state, variant, judgement, warnings)?
+}
+
+priv fn costs_of(state: std.json.Value, rows: Vec<Row>, mut unpriced: Vec<str>, price: (str, omp.core.Usage) -> Option<f64>) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for r in rows { out.push(row_cost(state, r, mut unpriced, price)) }
+    out
+}
+
+/// Writes the round into the state.
+priv fn note_round(cwd: str, mut state: std.json.Value, m: Measured, j: Judgement, number: u64, change: str, errors: u64, cut: u64, again: bool) needs { std.sys.Fs, std.sys.Clock } fails { omp.extras.Trouble } {
+    let train = omp.core.Obj.new()
+    let held = omp.core.Obj.new()
+    for metric in m.metrics {
+        let (a, b) = m.sides(metric)
+        train.put(metric, a.to_json())
+        held.put(metric, b.to_json())
+    }
+    let is_first = m.variant == "baseline"
+    let round = record([
+        ("round", std.json.Value.from_u64(number)), ("variant", .Str(m.variant.clone())), ("change", .Str(if is_first { "baseline" } else { change.clone() })), ("decision", .Str(j.decision.clone()))
+        ("reasons", omp.core.list(omp.core.texts(j.reasons))), ("train", omp.core.Obj.done(move train)), ("test", omp.core.Obj.done(move held))
+        ("errors", std.json.Value.from_u64(errors)), ("truncated", std.json.Value.from_u64(cut))
+    ])
+    if j.still_missing is .Some(n) { set(mut round, "missing_metric_rows", std.json.Value.from_u64(n)) }
+    set(mut round, "at", .Str(omp.core.iso_time(std.sys.Clock.wall())))
+    let rounds = rounds_of(state)
+    if again { let _ = rounds.pop() ?? .Null }
+    rounds.push(round)
+    set(mut state, "rounds", omp.core.list(rounds))
+    set(mut state, "current_round", std.json.Value.from_u64(number))
+    if is_first { set(mut state, "baseline_inputs_sha", .Str(stage_digest(cwd, state, "inputs")?)) }
+    if is_first || j.decision == "keep" {
+        set(mut state, "best", record([("round", std.json.Value.from_u64(number)), ("variant", .Str(m.variant.clone())), ("test_score", js_option(m.sides(m.target).1.mean))]))
+        set(mut state, "flat_rounds", std.json.Value.from_u64(0))
+    } else if j.decision == "revert" { set(mut state, "flat_rounds", std.json.Value.from_u64((omp.core.uint_at(state, "flat_rounds") ?? 0) + 1)) }
+}
+
+priv fn answer(cwd: str, state: std.json.Value, variant: str, j: Judgement, warnings: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    let stop = omp.core.at(state, "stop") ?? .Null
+    let plateau = (omp.core.uint_at(state, "flat_rounds") ?? 0) >= (omp.core.uint_at(stop, "plateau") ?? 3)
+    let climbed = rounds_of(state).filter({ r => omp.core.text_at(r, "variant") != .Some("baseline") }).len()
+    let done = plateau || (match omp.core.uint_at(stop, "rounds") { .Some(n) => climbed >= n, .None => false })
+    save(cwd, state)?
+    let flow = omp.core.text_or(state, "flow", "")
+    let table = table_of(state)
+    store(std.path.join(cwd, "${flow_dir(flow)?}/status.md"), "# $flow\n\n$table\n")?
+    let out = record([
+        ("variant", .Str(variant.clone())), ("decision", .Str(j.decision.clone())), ("reasons", omp.core.list(omp.core.texts(j.reasons))), ("warnings", omp.core.list(omp.core.texts(warnings)))
+        ("deltas", if j.deltas.is_object() { j.deltas.clone() } else { record([]) })
+    ])
+    if omp.core.at(state, "best") is .Some(b) { set(mut out, "best", b) }
+    for (key, value) in [("plateau", std.json.Value.Bool(plateau)), ("done", .Bool(done)), ("table", .Str(table))] { set(mut out, key, value) }
+    out
+}
+
+/// Names in the order a JavaScript object keeps them as keys: whole numbers first, by size, and the others as they came.
+priv fn as_keys(names: Vec<str>) -> Vec<str> {
+    let numbers: Vec<(u64, str)> = []
+    let words: Vec<str> = []
+    for name in names {
+        let n: Option<u64> = if are_digits(name) && name.len() <= 10 && (name == "0" || name.byte(0) != '0') { try std.num.parse_u64(name) } else { .None }
+        match n { .Some(x) if x < 4_294_967_295 => numbers.push((x, name.clone())), _ => words.push(name.clone()) }
+    }
+    numbers.sort_by({ a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } })
+    let out = [n.1.clone() for n in numbers]
+    out.append_cloned(words)
+    out
+}
+
+/// What whoever looks for the reasons may read: rows, traces and the history of the train cases, never of a test case.
+priv fn train_view(cwd: str, state: std.json.Value, variant: str, price: (str, omp.core.Usage) -> Option<f64>) -> std.json.Value needs { std.sys.Fs } fails { omp.extras.Trouble } {
+    let target = match omp.core.at(state, "goal") { .Some(g) => omp.core.text_or(g, "target", ""), .None => fail refused("Set a goal with plan() before reading the train view") }
+    let flow = omp.core.text_or(state, "flow", "")
+    let (train, _) = split_of(state)
+    let data = results_of(cwd, flow, variant)?
+    let dir = flow_dir(flow)?
+    let traces = data.traces.filter({ t => match case_of_trace(t) { .Some(id) => train.contains(id), .None => false } }).map({ t => "$dir/$variant/traces/$t" })
+    let past: Vec<(str, Scores)> = []
+    for r in rounds_of(state) {
+        let name = omp.core.text_or(r, "variant", "")
+        let rows = results_of(cwd, flow, name)?.rows.filter({ x => train.contains(x.id) })
+        let nobody: Vec<str> = []
+        past.push((name, scores_of(rows, costs_of(state, rows, mut nobody, price))))
+    }
+    let history = omp.core.Obj.new()
+    for id in as_keys(train) { history.put(id, record(past.map({ p => (p.0.clone(), js_option(p.1.mean(id, target))) }))) }
+    record([
+        ("variant", .Str(variant.clone())), ("rows", omp.core.list(data.rows.filter({ r => train.contains(r.id) }).map({ r => r.raw.clone() })))
+        ("traces", omp.core.list(omp.core.texts(traces))), ("history", omp.core.Obj.done(move history))
+    ])
+}

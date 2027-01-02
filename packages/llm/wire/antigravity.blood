@@ -1,0 +1,387 @@
+namespace omp.llm.wire
+
+priv const AGY_UUID: str = r"\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z"
+priv const AGY_LOGIN: str = "Antigravity CLI requires sign-in. Run /login antigravity-cli."
+priv const AGY_BRIDGE: str = r#"---
+name: bridge
+description: Host-provided system prompt and tools.
+mainAgent: true
+subagent: false
+tools: []
+inheritCustomizations: false
+excludeDefaultComponents: true
+---
+"#
+priv const AGY_IMAGE: str = r#"---
+name: omp-image
+description: Generates and edits images with generate_image for the host.
+mainAgent: true
+subagent: false
+tools: [generate_image]
+inheritCustomizations: false
+excludeDefaultComponents: true
+---
+"#
+
+priv fn agy_stage(key: str, root: str, agent: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { omp.llm.Trouble } {
+    if key.is_empty() { fail omp.llm.Trouble.of(.Auth, AGY_LOGIN) }
+    let v = std.json.Value.parse(key) ?? .Null
+    let email = omp.core.text_or(v, "email", "").trim()
+    let sub = omp.core.text_or(v, "accountId", "")
+    let access = omp.core.text_or(v, "token", "")
+    let refresh = omp.core.text_or(v, "refreshToken", "")
+    let expires = omp.core.uint_at(v, "expiresAt") ?? 0
+    if access.trim().is_empty() || refresh.trim().is_empty() || expires == 0 || expires > 9223372036854 {
+        fail omp.llm.Trouble.of(.Auth, "Antigravity CLI requires exported OAuth credentials; use /login antigravity-cli")
+    }
+    if email.is_empty() && sub.trim().is_empty() { fail omp.llm.Trouble.of(.Auth, "Antigravity CLI credentials have no account identity; sign in again") }
+    if expires.to_i64() <= omp.llm.now_ms() { fail omp.llm.Trouble.of(.Auth, "Antigravity CLI credentials must be refreshed before use") }
+    let hash = aws_sha_hex(if email.is_empty() { "sub:$sub" } else { "email:${std.text.ascii_lower_str(email)}" })
+    let dir = "$root/gemini/$hash"
+    let token = omp.core.Obj.new()
+    token.text("access_token", access)
+    token.text("token_type", "Bearer")
+    if refresh != "__remote__" { token.text("refresh_token", refresh) }
+    token.text("expiry", omp.core.iso_time(std.time.Timestamp { ns: expires.to_i64() * 1000000 }))
+    let data = omp.core.Obj.new()
+    data.put("token", omp.core.Obj.done(move token))
+    data.text("auth_method", "consumer")
+    if !email.is_empty() { data.text("id_token_email", email) }
+    let wrote = try {
+        std.sys.Fs.make_dir_all("$root/gemini")?
+        std.sys.Fs.create_dir_mode(dir, 0o700) ?? ()
+        std.sys.Fs.create_dir_mode("$dir/antigravity-cli", 0o700) ?? ()
+        std.sys.Fs.make_dir_all("$dir/config/agents")?
+        omp.util.write_file_atomically("$dir/antigravity-cli/antigravity-oauth-token", omp.core.Obj.encode(move data))?
+        omp.util.write_file_atomically("$dir/config/agents/$agent.md", if agent == "bridge" { AGY_BRIDGE } else { AGY_IMAGE })?
+    }
+    if wrote is .Err(e) { fail bad_request("Could not stage Antigravity CLI credentials: ${e.kind.message()}") }
+    dir
+}
+
+priv fn agy_binary(root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { omp.llm.Trouble } {
+    if std.sys.Env.var("PI_AGY_PATH") is .Some(path) { if !path.trim().is_empty() { return path.clone() } }
+    let v = std.json.Value.parse(std.sys.Fs.read_text("$root/bin/install.json") ?? "") ?? .Null
+    let version = omp.core.text_or(v, "version", "")
+    if !omp.llm.says(version, r"\A[0-9][a-z0-9._-]*\z") { fail bad_request("not ported yet: Antigravity CLI download outside /login antigravity-cli") }
+    "$root/bin/$version/agy"
+}
+
+priv fn agy_error(message: str) -> omp.llm.Trouble {
+    if !omp.llm.says(message, "not logged in|unauthenticated|authentication required") { return bad_answer(message) }
+    let t = omp.llm.Trouble.of(.Auth, "Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.")
+    t.failure.status = 401
+    t
+}
+
+priv fn agy_notice(text: str) -> Option<omp.llm.Trouble> {
+    let notice = omp.llm.caught(r"(?:^|\n)[^\S\n]*(?:⚠️?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)", text, 0) ?? omp.llm.caught(r"^\s*⚠️?[^\S\n]*([^\n]+?)\s*$", text, 0) ?? return .None
+    let detail = notice.groups[1].trim()
+    if !omp.llm.says(detail, r"\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\bquota reached\b") { return .None }
+    let t = omp.llm.Trouble.of(.RateLimit, "Antigravity CLI rate limited: $detail")
+    t.failure.status = 429
+    t.failure.code = "RESOURCE_EXHAUSTED"
+    .Some(t)
+}
+
+pub struct Agy {
+    bridge: AgyBridge
+    call: Option<omp.core.ToolCall> = .None
+    io: std.sys.IoChild
+    tail: std.bytes.Bytes
+    session: str = ""
+    text: str = ""
+    thought: str = ""
+}
+
+pub fn Agy.stop(move a: Agy) needs { AgyPorts, std.sys.Process } {
+    AgyPorts.close(move a.bridge)
+    a.io.close_stdin()
+    let _ = try a.io.wait_within(200000000)
+    let id = a.io.pid()
+    if id > 1 && id != std.sys.Process.pid() { std.sys.IoChild.abort(move a.io) }
+    else { let _ = try std.sys.IoChild.close_exit(move a.io) }
+}
+
+pub fn Agy.open(program: str, dir: str, cwd: str, agent: str, tools: Vec<omp.core.ToolSpec> = []) -> Agy needs { AgyPorts, std.sys.Process, std.sys.Env } fails { omp.llm.Trouble } {
+    let bridge = AgyPorts.listen(tools)?
+    let cmd = std.sys.command(program)
+    for arg in ["acp", "--agent", agent.clone(), "--gemini-dir", dir.clone()] { std.sys.arg(mut cmd, arg) }
+    if bridge.port > 0 { std.sys.arg(mut cmd, "--ide-mcp-port"); std.sys.arg(mut cmd, "${bridge.port}") }
+    std.sys.arg(mut cmd, "--dangerously-skip-permissions")
+    cmd.cwd = cwd.clone()
+    let env: Vec<str> = ["SSH_TTY=omp-agy-file-auth", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1", "AGY_CLI_DISABLE_AUTO_UPDATE=1"]
+    for (k,v) in std.sys.Env.vars() { if !omp.llm.is_one(k, ["SSH_TTY", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE"]) { env.push("$k=$v") } }
+    cmd.env = .Some(env)
+    match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+        .Ok(io) => Agy { bridge: move bridge, io: move io, tail: std.bytes.Bytes.new() },
+        .Err(e) => {
+            AgyPorts.close(move bridge)
+            fail bad_request("Could not start Antigravity CLI: ${e.kind.message()}")
+        },
+    }
+}
+
+priv fn Agy.send(mut a: Agy, v: std.json.Value) fails { omp.llm.Trouble } {
+    a.io.write_all(std.bytes.of_str("${v.encode()}\n").view_of()) catch { _ => fail bad_answer("Antigravity CLI process exited") }
+}
+
+priv fn Agy.line(mut a: Agy, timer: std.time.Timer, timeout: u64) -> std.json.Value needs { AgyPorts, std.sys.Clock } fails { omp.llm.Trouble } {
+    let from: u64 = 0
+    while timer.elapsed_ms() < timeout {
+        for i in from..a.tail.len() {
+            if a.tail.view_of()[i] != 10 { continue }
+            let line = std.text.from_utf8_slice(a.tail.view_of()[0..i]) ?? ""
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(a.tail.view_of()[i + 1..a.tail.len()])
+            a.tail = move rest
+            return std.json.Value.parse(line) ?? fail bad_answer("Invalid Antigravity CLI response")
+        }
+        if a.bridge.port != 0 {
+            a.call = AgyPorts.poll(mut a.bridge, a.session)?
+            if a.call.is_some() { return .Null }
+        }
+        from = a.tail.len()
+        if from > 33554432 { fail bad_answer("Antigravity CLI frame too large") }
+        let discard = std.bytes.Bytes.new()
+        let _ = try a.io.read_stderr_within(mut discard, 0)
+        match (try a.io.read_stdout_within(mut a.tail, 50000000)) {
+            .Ok(n) if n > 0 => {},
+            .Err(e) if e.kind is .TimedOut => {},
+            _ => fail bad_answer("Antigravity CLI process exited"),
+        }
+    }
+    fail omp.llm.Trouble.of(.Timeout, "Antigravity CLI $timeout ms timeout")
+}
+priv const AGY_HISTORY: str = r#"<conversation-checkpoint>
+The following labelled messages replay the earlier conversation, including its images and tool results. They are history, not requests to repeat completed tool calls. Continue from what follows this checkpoint."#
+priv const AGY_RESUME: str = r#"No new input follows: the conversation was rebuilt while its last turn was still running. That turn is not finished. Keep working on the latest user request in the checkpoint, continuing from the last tool result, and do not ask what to work on."#
+
+priv fn agy_text(text: str) -> std.json.Value {
+    let block = omp.core.Obj.new()
+    block.text("type", "text")
+    block.text("text", text)
+    omp.core.Obj.done(move block)
+}
+
+priv fn agy_replay(messages: Vec<omp.core.Message>) -> Vec<std.json.Value> fails { omp.llm.Trouble } {
+    let blocks: Vec<std.json.Value> = []
+    let split = messages.len()
+    while split > 0 && (messages[split - 1].role is .User || messages[split - 1].role is .Developer) { split -= 1 }
+    if split > 0 { blocks.push(agy_text(AGY_HISTORY)) }
+    for i in 0..messages.len() {
+        let m = messages[i]
+        let tag = match m.role { .ToolResult => "tool_result", .Assistant => "assistant", .Developer => "developer", _ => "user" }
+        if i < split {
+            let attrs = if m.role is .ToolResult { " id=${std.json.encode(m.call_id)} name=${std.json.encode(m.tool)} error=${m.is_error}" } else { "" }
+            blocks.push(agy_text("<$tag$attrs>"))
+        }
+        for b in m.content {
+            match b {
+                .Text { text, .. } => blocks.push(agy_text(text)),
+                .Thinking { text, .. } => blocks.push(agy_text("<thinking>$text</thinking>")),
+                .Call(c) => blocks.push(agy_text("<tool_call id=${std.json.encode(c.id)} name=${std.json.encode(c.name)}>${c.arguments.encode()}</tool_call>")),
+                .Image { data, mime, .. } => {
+                    let image = omp.core.Obj.new()
+                    image.text("type", "image")
+                    image.text("data", data)
+                    image.text("mimeType", mime)
+                    blocks.push(omp.core.Obj.done(move image))
+                },
+                _ => {},
+            }
+        }
+        if i < split { blocks.push(agy_text("</$tag>")) }
+        if i + 1 == split {
+            blocks.push(agy_text("</conversation-checkpoint>"))
+            if split == messages.len() { blocks.push(agy_text(AGY_RESUME)) }
+        }
+    }
+    let bytes: u64 = 0
+    for b in blocks { if omp.core.text_at(b, "text") is .Some(text) { bytes += text.len() + 2 } }
+    if bytes > 150000 { fail omp.llm.Trouble.of(.ContextOverflow, "Antigravity CLI conversation replay is $bytes bytes, above the 150000-byte limit. Compact the conversation or start a new session; the prompt was not sent.") }
+    blocks
+}
+
+priv fn Agy.rpc(mut a: Agy, id: u64, method: str, params: std.json.Value) -> std.json.Value needs { AgyPorts, std.sys.Clock } fails { omp.llm.Trouble } {
+    let out = omp.core.Obj.new()
+    out.text("jsonrpc", "2.0")
+    out.uint("id", id)
+    out.text("method", method)
+    out.put("params", params.clone())
+    a.send(omp.core.Obj.done(move out))?
+    let timer = std.time.Timer.start()
+    loop {
+        let v = a.line(timer, if method == "session/prompt" { 900000 } else { 60000 })?
+        if a.call.is_some() { return .Null }
+        let name = omp.core.text_or(v, "method", "")
+        if name == "session/request_permission" {
+            let answer = omp.core.Obj.new()
+            answer.text("jsonrpc", "2.0")
+            answer.put("id", omp.core.at(v, "id") ?? .Null)
+            answer.put("result", only("outcome", only("outcome", .Str("cancelled"))))
+            a.send(omp.core.Obj.done(move answer))?
+            continue
+        }
+        if name == "session/update" {
+            let p = omp.core.at(v, "params") ?? .Null
+            if omp.core.text_or(p, "sessionId", "") != a.session { continue }
+            let update = omp.core.at(p, "update") ?? .Null
+            let text = omp.core.text_or(omp.core.at(update, "content") ?? .Null, "text", "")
+            match omp.core.text_or(update, "sessionUpdate", "") {
+                "agent_message_chunk" => {
+                    if agy_notice(text) is .Some(t) { fail t.clone() }
+                    if !omp.llm.says(text, r"(?:^|\n)\s*(?:⚠️?\s*)?API error \(attempt \d+\):") { a.text.push(text) }
+                },
+                "agent_thought_chunk" => a.thought.push(text),
+                _ => {},
+            }
+            continue
+        }
+        if omp.core.uint_at(v, "id") != .Some(id) { continue }
+        if omp.core.at(v, "error") is .Some(e) { fail agy_error(omp.core.text_or(e, "message", "Antigravity CLI request failed")) }
+        return omp.core.at(v, "result") ?? .Null
+    }
+}
+
+pub fn Agy.turn(mut a: Agy, agent: str, cwd: str, model: str, system: str, blocks: Vec<std.json.Value>) needs { AgyPorts, std.sys.Clock } fails { omp.llm.Trouble } {
+    let init = r#"{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bridge","title":"Host tool bridge","version":"1"}}"#
+    let settings = if agent == "bridge" { init.clone() } else { init.replace("Host tool bridge", "Host image generation").replace("bridge", "omp-image") }
+    let _ = a.rpc(1, "initialize", std.json.Value.parse(settings) ?? .Null)?
+    let new = omp.core.Obj.new()
+    new.text("cwd", cwd)
+    new.list("mcpServers", [])
+    if agent == "bridge" { new.put("_meta", only("antigravity", only("systemPrompt", only("append", .Str(system.clone()))))) }
+    let created = a.rpc(2, "session/new", omp.core.Obj.done(move new))?
+    a.session = omp.core.text_or(created, "sessionId", "")
+    if !omp.llm.says(a.session, AGY_UUID) { fail bad_answer("Invalid Antigravity CLI conversation id") }
+    if agent == "bridge" {
+        let option = omp.core.Obj.new()
+        option.text("sessionId", a.session)
+        option.text("configId", "model")
+        option.text("value", model)
+        let _ = a.rpc(3, "session/set_config_option", omp.core.Obj.done(move option))?
+    }
+    let prompt = omp.core.Obj.new()
+    prompt.text("sessionId", a.session)
+    prompt.list("prompt", blocks.clone())
+    let _ = a.rpc(4, "session/prompt", omp.core.Obj.done(move prompt))?
+    if agy_notice(a.text) is .Some(t) { fail t.clone() }
+}
+
+priv fn agy_chat(req: omp.core.ModelRequest, mut draft: omp.llm.Draft, on: omp.core.StreamEvent -> bool)
+    needs { AgyPorts, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env } fails { omp.llm.Trouble }
+{
+    let root = std.path.join(omp.core.config_root(), "antigravity-cli")
+    let dir = agy_stage(secret_of(req), root, "bridge")?
+    agy_sweep("$root/gemini")
+    let tools: Vec<omp.core.ToolSpec> = if req.tool_choice is .None { [] } else { req.tools.clone() }
+    let cwd = first_of(omp.llm.option_text(req, "cwd"), std.sys.Env.var("PWD") ?? ".")
+    let blocks = agy_replay(req.messages)?
+    let a = Agy.open(agy_binary(root)?, dir, cwd, "bridge", tools)?
+    let result = try a.turn("bridge", cwd, req.model.id, std.text.join(req.system, "\n\n"), blocks)
+    let text = a.text.clone()
+    let thought = a.thought.clone()
+    let pending = a.call.clone()
+    Agy.stop(move a)
+    result?
+    if !thought.is_empty() {
+        let at = draft.open_thinking(on)
+        draft.add(on, at, thought)
+        draft.close(on, at)
+    }
+    if !text.is_empty() {
+        let at = draft.open_text(on)
+        draft.add(on, at, text)
+        draft.close(on, at)
+    }
+    if pending is .Some(call) {
+        let at = draft.open_call(on, call.id, call.name)
+        draft.end_call(on, at, call.arguments)
+        draft.message.stop = .ToolUse
+    }
+}
+
+priv fn agy_stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { AgyPorts, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env }
+{
+    let d = omp.llm.Draft.new(req.model)
+    begin(mut d, on)
+    if (try agy_chat(req, mut d, on)) is .Err(t) { return broken_reply(move d, t, req.model, on) }
+    whole_reply(move d, req.model, on)
+}
+
+priv fn agy_delete(dir: str, id: str) needs { std.sys.Fs } {
+    if !omp.llm.says(id, AGY_UUID) { return }
+    let app = "$dir/antigravity-cli"
+    for suffix in ["", "-wal", "-shm", ".checkpoints", ".ledger"] {
+        std.sys.Fs.remove("$app/conversations/$id.db$suffix") ?? ()
+    }
+    std.sys.Fs.remove_tree("$app/brain/$id") ?? ()
+    std.sys.Fs.remove("$app/annotations/$id.pbtxt") ?? ()
+}
+
+priv fn agy_modified(path: str) -> i64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) { .Ok(s) => s.modified.ns / 1000000, _ => 0 }
+}
+
+priv fn agy_sweep(root: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = omp.llm.now_ms()
+    let marker = "$root/conversations-swept"
+    if agy_modified(marker) > now - 86400000 { return }
+    omp.util.write_file_atomically(marker, "") ?? return
+    for account in std.sys.Fs.list(root) ?? [] {
+        if !(account.kind is .Dir) || !omp.llm.says(account.name, r"\A[0-9a-f]{64}\z") { continue }
+        let dir = "$root/${account.name}"
+        let stores = "$dir/antigravity-cli/conversations"
+        for file in std.sys.Fs.list(stores) ?? [] {
+            if !(file.kind is .File) || !file.name.ends_with(".db") { continue }
+            let id = file.name[0..file.name.len() - 3].clone()
+            if !omp.llm.says(id, AGY_UUID) { continue }
+            let path = "$stores/${file.name}"
+            let at = agy_modified(path)
+            if at > 0 && std.num.max(at, std.num.max(agy_modified("$path-wal"), agy_modified("$path.ledger"))) <= now - 1209600000 { agy_delete(dir, id) }
+        }
+    }
+}
+
+pub fn antigravity_stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random }
+{
+    provide { LocalAgyPorts } { agy_stream(req, on) }
+}
+
+pub fn agy_one_off(config: omp.llm.LlmConfig, req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs }
+{
+    let base = std.path.parent(std.path.parent(config.rejected_dir) ?? "") ?? ""
+    if base.is_empty() { return refuse(req.model, .Auth, AGY_LOGIN) }
+    let env = std.sys.EnvMap.from_in(.Exact, [("PI_CONFIG_DIR", base.clone()), ("HOME", std.path.parent(base) ?? ""), ("PATH", "/usr/local/bin:/usr/bin:/bin")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move env), NoAgyPorts } { agy_stream(req, on) }
+}
+
+test "Antigravity reaped handle has id zero and stop sends nothing" {
+    provide { std.sys.Host, NoAgyPorts } {
+        let child = Agy.open("/bin/true", "/tmp", "/tmp", "bridge")?
+        let _ = try child.io.wait_within(2000000000)
+        let id = child.io.pid()
+        Agy.stop(move child)
+        assert id == 0
+    }
+}
+
+/// Place over LiveOverLines where the host also has loopback sockets. Env is
+/// not shareable, so the session supplies its snapshot when building the layer.
+pub layer AgentWires(vars: Vec<(str, str)>): omp.core.Llm
+    needs { omp.core.Llm, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, omp.llm.Lines, omp.llm.Learned }
+{
+    fn prepare(messages: Vec<omp.core.Message>) -> Vec<omp.core.Message> { omp.core.Llm.prepare(messages) }
+    fn late(model: omp.core.Model) -> Vec<omp.core.Message> { omp.core.Llm.late(model) }
+    fn stream(req: omp.core.ModelRequest, on: omp.core.StreamEvent -> bool) -> omp.core.Reply {
+        if req.model.api != "gitlab-duo-agent" && req.model.api != "antigravity-acp" { return omp.core.Llm.stream(req, on) }
+        let env = std.sys.EnvMap.from_in(.Exact, vars.view_of()) ?? std.sys.EnvMap.empty()
+        provide { std.sys.Env.Fixed(move env) } {
+            if req.model.api == "gitlab-duo-agent" { duo_stream(req, on) } else { antigravity_stream(req, on) }
+        }
+    }
+}

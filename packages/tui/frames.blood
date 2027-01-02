@@ -1,0 +1,376 @@
+/// Frame a read before terminal.decode. Partial CSI, reply and Alt-key heads have different clocks.
+namespace omp.tui
+
+priv const SEQUENCE_NS: u64 = 100_000_000
+priv const REPORT_NS: u64 = 1_000_000_000
+
+struct Frames {
+    head: Vec<u8> = []
+    due: u64 = 0
+    kitty: bool = false
+    ctrl_bs: bool = false
+    /// The rest of the read after a submit.
+    later: Vec<u8> = []
+    /// A kitty printable and a repaired resize can both have a redundant tail.
+    echo: str = ""
+    echo_until: u64 = 0
+    paste: PasteFrame = PasteFrame {}
+    reply: ReplyFrame = ReplyFrame {}
+}
+
+priv fn resize_fields(head: str) -> u64 {
+    if !head.starts_with("\x1b[48;") { return 0 }
+    let parts = head.split(";")
+    if parts.len() < 4 { return 0 }
+    for i in 1..parts.len() {
+        if i + 1 == parts.len() && parts[i] == "" { return 4 }
+        if (try std.num.parse_u64(parts[i])).ok() is .None { return 0 }
+    }
+    parts.len()
+}
+
+priv fn sequence_wait(head: str, kitty: bool) -> u64 {
+    if head.len() == 1 && kitty { return REPORT_NS }
+    if head.len() <= 2 { return ESC_NS }
+    if head.starts_with("\x1b[") && ("<?>=".contains(part(head, 2, 3)) || resize_fields(head) >= 4) { return REPORT_NS }
+    SEQUENCE_NS
+}
+
+/// End of a CSI or SS3, or zero when it still needs a final byte.
+priv fn end_key(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    let k = at + 2
+    if n <= k { return 0 }
+    if b[at + 1] == 'O' { return k + 1 }
+    if b[k] == 'M' { return if n >= k + 4 { k + 4 } else { 0 } }
+    if b[k] == '[' { k += 1 }
+    let multi = false
+    while k < n {
+        let c = b[k]
+        if c >= 64 && c <= 126 { return k + 1 }
+        if c == 36 && !multi { return k + 1 }
+        if c < 32 || c > 63 || k - at >= 4096 { return k }
+        if c == ';' { multi = true }
+        k += 1
+    }
+    0
+}
+
+priv fn doubled(seq: str) -> str {
+    if !seq.starts_with("\x1b[") || !seq.ends_with("u") { return "" }
+    let parts = part(seq, 2, seq.len() - 1).split(";")
+    if parts.len() > 2 || (parts.len() == 2 && parts[1] != "1" && parts[1] != "2") { return "" }
+    let codes = parts[0].split(":")
+    if codes.len() > 2 { return "" }
+    let shift = parts.len() == 2 && parts[1] == "2" && codes.len() == 2
+    let cp = std.num.parse_u64(codes[if shift { 1 } else { 0 }]) ?? return ""
+    if cp >= 32 && cp < 57344 && cp != 127 && std.text.Char.check(cp.to_u32()) is .Some(c) { std.text.from_scalar(c) } else { "" }
+}
+
+/// Commit an Alt chord without giving the decoder another timeout for its introducer.
+priv fn alt_intro(mut out: Vec<u8>, c: u8) { add_bytes(mut out, std.bytes.of_str("\x1b[$c;3u")) }
+
+priv fn Frames.expire(mut f: Frames, now: u64, mut out: Vec<u8>) {
+    if f.due == 0 || f.due > now || f.head.is_empty() { return }
+    let head = std.text.from_utf8_lossy(f.head.view_of())
+    if head.starts_with("\x1b\x1b") || head.len() == 1 {
+        add_bytes(mut out, b"\x1b[27u")
+        if head.len() == 2 { add_bytes(mut out, b"\x1b[27u") }
+    } else if head.len() == 2 {
+        alt_intro(mut out, f.head[1])
+    } else if f.head[1] == ']' || f.head[1] == '_' || f.head[1] == 'P' {
+        alt_intro(mut out, f.head[1])
+        add_bytes(mut out, f.head[2..f.head.len()])
+    } else if resize_fields(head) == 5 {
+        add_bytes(mut out, f.head)
+        out.push('t')
+        f.echo = "t"
+        f.echo_until = now + 150_000_000
+    }
+    f.head.clear()
+    f.due = 0
+}
+
+fn Frames.take(mut f: Frames, read: [u8], now: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if f.reply.last != 0 && f.reply.dormant == 0 && !f.reply.discard && now >= f.reply.last + STRING_NS {
+        f.reply.abandon(mut out, now + DORMANT_NS)
+        f.due = 0
+    }
+    f.expire(now, mut out)
+    if read.len() == 0 && f.later.is_empty() { return out }
+    let bytes = f.head.clone()
+    f.head.clear()
+    add_bytes(mut bytes, f.later)
+    f.later.clear()
+    add_bytes(mut bytes, read)
+    f.due = 0
+    let n = bytes.len()
+    let i: u64 = 0
+    let enter = false
+    if f.reply.last != 0 { f.reply.resume(bytes.view_of(), now, mut out) }
+    while i < n {
+        if f.reply.last != 0 {
+            i = f.reply.read(bytes.view_of(), i, mut out)
+            f.due = if f.reply.last != 0 && !f.reply.discard { now + STRING_NS } else { 0 }
+            continue
+        }
+        let c = bytes[i]
+        if f.paste.open {
+            f.paste.byte(c, mut out)
+            i += 1
+            continue
+        }
+        if enter {
+            f.later = bytes[i..n].to_vec()
+            f.due = now
+            break
+        }
+        if f.echo != "" {
+            let count = f.echo.len()
+            let skip = now <= f.echo_until && i + count <= n && std.text.from_utf8_lossy(bytes[i..i + count]) == f.echo
+            f.echo = ""
+            if skip { i += count; continue }
+        }
+        if c != 27 {
+            if c == 8 && f.ctrl_bs { add_bytes(mut out, b"\x1b[127;5u") } else { out.push(c) }
+            enter = c == 10 || c == 13
+            i += 1
+            continue
+        }
+        let at = if i + 1 < n && bytes[i + 1] == 27 { i + 1 } else { i }
+        let end: u64 = 0
+        if at + 1 < n {
+            let intro = bytes[at + 1]
+            if intro == '[' || intro == 'O' {
+                end = end_key(bytes.view_of(), at)
+            } else if at > i {
+                add_bytes(mut out, b"\x1b[27u")
+                i += 1
+                continue
+            } else if intro == ']' || intro == 'P' || intro == '_' {
+                let k = at + 2
+                while k < n && k - at < 4096 {
+                    k += 1
+                    match reply_head(std.text.from_utf8_lossy(bytes[at..k])) {
+                        .Maybe => continue
+                        .Yes => {
+                            f.reply.bytes = bytes[at..k].to_vec()
+                            f.reply.last = now
+                            f.due = now + STRING_NS
+                            i = k
+                        }
+                        .No => { alt_intro(mut out, intro); i = at + 2 }
+                    }
+                    break
+                }
+                if i != at { continue }
+                if k - at >= 4096 { i = k; continue }
+            } else { end = at + 2 }
+        }
+        if end == 0 {
+            f.head = bytes[i..n].to_vec()
+            f.due = now + sequence_wait(std.text.from_utf8_lossy(f.head.view_of()), f.kitty)
+            break
+        }
+        let seq = std.text.from_utf8_lossy(bytes[i..end])
+        if seq == PASTE_ON { f.paste.open = true; i = end; continue }
+        if at > i || seq.starts_with("\x1b[13;") { add_bytes(mut out, one_spelling(bytes[i..end])) }
+        else { add_bytes(mut out, bytes[i..end]) }
+        enter = seq == "\x1b[13u" || seq == "\x1b[13;1u" || seq == "\x1b[13;1:1u" || seq == FEED
+        f.echo = doubled(seq)
+        f.echo_until = now + BREAK_NS
+        i = end
+    }
+    out
+}
+
+/// tmux popups can spell control bytes as keys, even inside a marked paste.
+fn pasted_text(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes).replace(PASTE_ON, "")
+    if !text.contains("\x1b[") { return text }
+    let out = ""
+    let i: u64 = 0
+    while seek(text, "\x1b[", i) is .Some(at) {
+        out.push(part(text, i, at))
+        i = at + 2
+        let xterm = from(text, i).starts_with("27;5;")
+        let begin = if xterm { i + 5 } else { i }
+        let end = std.text.skip_bytes(text, begin, { c: u8 => std.text.is_ascii_digit(c) })
+        let suffix = if xterm { "~" } else { ";5u" }
+        if end > begin && from(text, end).starts_with(suffix) && (try std.num.parse_u64(part(text, begin, end))).ok() is .Some(n) {
+            if (n >= 97 && n <= 122) || (n >= 65 && n <= 90) {
+                out.push(std.text.from_scalar((n & 31).to_u32()))
+                i = end + suffix.len()
+                continue
+            }
+        }
+        out.push("\x1b[")
+    }
+    out.push(from(text, i))
+    out
+}
+
+/// Supply one entire paste to the streaming decoder. Its bounded mode would stop at 4 MiB
+/// or Ctrl+C. Keep matching the end marker after delivering the bytes at the 64 MiB limit.
+struct PasteFrame {
+    open: bool = false
+    limit: u64 = 67_108_864
+    body: Vec<u8> = []
+    marker: u64 = 0
+    dropped: bool = false
+}
+
+priv fn PasteFrame.send(mut p: PasteFrame, mut out: Vec<u8>) {
+    add_bytes(mut out, std.bytes.of_str(PASTE_ON))
+    add_bytes(mut out, p.body)
+    add_bytes(mut out, std.bytes.of_str(PASTE_OFF))
+    p.body = []
+}
+
+priv fn PasteFrame.byte(mut p: PasteFrame, c: u8, mut out: Vec<u8>) {
+    let end = b"\x1b[201~"
+    if c == end[p.marker] {
+        p.marker += 1
+        if p.marker == end.len() {
+            if !p.dropped { p.send(mut out) }
+            p.marker = 0
+            p.open = false
+            p.dropped = false
+        }
+        return
+    }
+    if !p.dropped {
+        add_bytes(mut p.body, end[0..p.marker])
+        if c != 27 { p.body.push(c) }
+        if p.body.len() > p.limit { p.send(mut out); p.dropped = true }
+    }
+    p.marker = if c == 27 { 1 } else { 0 }
+}
+
+/// Only these heads can grow into a terminal answer. The other introducers are ordinary Alt keys.
+priv enum ReplyHead { Yes, Maybe, No }
+
+priv fn reply_head(head: str) -> ReplyHead {
+    for s in ["\x1b_tsp;", "\x1b_25a1;", "\x1bP>|"] {
+        if head.starts_with(s) { return .Yes }
+        if s.starts_with(head) { return .Maybe }
+    }
+    let body = from(head, 2)
+    if head.starts_with("\x1b_") {
+        if body == "G" { return .Maybe }
+        if body.starts_with("G") && body.len() > 1 && body.byte(1) >= 'a' && body.byte(1) <= 'z' {
+            if body.len() == 2 { return .Maybe }
+            if body.byte(2) == '=' { return .Yes }
+        }
+        return .No
+    }
+    let digits = std.text.skip_bytes(body, 0, { b: u8 => std.text.is_ascii_digit(b) })
+    if digits == body.len() { return .Maybe }
+    if digits == 0 { return .No }
+    if head.starts_with("\x1b]") { return if body.byte(digits) == ';' { .Yes } else { .No } }
+    if body.byte(digits) == 36 || body.byte(digits) == '+' {
+        if digits + 1 == body.len() { return .Maybe }
+        if body.byte(digits + 1) == 'r' { return .Yes }
+    }
+    .No
+}
+
+priv const STRING_NS: u64 = 5_000_000_000
+priv const DORMANT_NS: u64 = 10_000_000_000
+
+/// Only a recognized answer is held for seconds. A stalled single key may belong to a slow
+/// reply. Remember where it landed, to give it back when the answer never finishes.
+struct ReplyFrame {
+    bytes: Vec<u8> = []
+    limit: u64 = 16_777_216
+    suspects: Vec<(u64, u64)> = []
+    last: u64 = 0
+    dormant: u64 = 0
+    resumed: bool = false
+    discard: bool = false
+    esc: bool = false
+}
+
+priv fn ReplyFrame.clear(mut r: ReplyFrame) {
+    r.bytes = []
+    r.suspects = []
+    r.last = 0
+    r.dormant = 0
+    r.resumed = false
+    r.discard = false
+    r.esc = false
+}
+
+priv fn ReplyFrame.abandon(mut r: ReplyFrame, mut out: Vec<u8>, until: u64) {
+    let save: Vec<u8> = []
+    let i: u64 = 0
+    for (a, b) in r.suspects {
+        add_bytes(mut save, r.bytes[i..a])
+        add_bytes(mut out, r.bytes[a..b])
+        i = b
+    }
+    if until != 0 && !r.resumed {
+        add_bytes(mut save, r.bytes[i..r.bytes.len()])
+        r.bytes = move save
+        r.suspects = []
+        r.dormant = until
+    } else { r.clear() }
+}
+
+priv fn ReplyFrame.continues(r: ReplyFrame, data: [u8]) -> bool {
+    let head = std.text.from_utf8_lossy(r.bytes[0..std.num.min(12u64, r.bytes.len())])
+    let tsp = head.starts_with("\x1b_tsp;") || head.starts_with("\x1b]877;tsp;")
+    if tsp && r.esc { return data.len() > 0 && data[0] == 92 }
+    let spaces = false
+    for i in 0..data.len() {
+        let c = data[i]
+        if c == 7 { return tsp || i + 1 == data.len() }
+        if c == 27 { return i + 1 == data.len() || (data[i + 1] == 92 && (tsp || i + 2 == data.len())) }
+        if c < 32 || c == 127 || (c == 32 && !tsp) { return false }
+        if c == 32 { spaces = true }
+    }
+    !spaces
+}
+
+priv fn ReplyFrame.resume(mut r: ReplyFrame, data: [u8], now: u64, mut out: Vec<u8>) {
+    if r.dormant != 0 {
+        if now > r.dormant || !r.continues(data) { r.clear(); return }
+        r.dormant = 0
+        r.resumed = true
+    } else if !r.discard && now > r.last + ESC_NS {
+        if data[0] == 13 || data[0] == 10 || (data[0] == 32 && !r.continues(data)) {
+            r.abandon(mut out, 0)
+            return
+        }
+        if data[0] >= 32 && data[0] != 127 && !(r.esc && data[0] == 92) && data.len() <= 4 && scalars_of(std.text.from_utf8_lossy(data)) == 1 {
+            r.suspects.push((r.bytes.len(), r.bytes.len() + data.len()))
+        }
+    }
+    r.last = now
+}
+
+/// Consume through ST or BEL, or stop just before an interrupting key.
+priv fn ReplyFrame.read(mut r: ReplyFrame, bytes: [u8], start: u64, mut out: Vec<u8>) -> u64 {
+    for i in start..bytes.len() {
+        let c = bytes[i]
+        if c == 7 || (r.esc && c == 92) {
+            if !r.discard { add_bytes(mut out, r.bytes); out.push(c) }
+            r.clear()
+            return i + 1
+        }
+        if !r.discard {
+            let dcs_break = r.bytes[1] == 'P' && (c == 13 || c == 10)
+            if r.esc || ((c < 32 || c == 127) && c != 27 && !dcs_break) {
+                let again = r.esc
+                r.abandon(mut out, 0)
+                if again { out.push(27) }
+                return i
+            }
+            r.bytes.push(c)
+            if r.bytes.len() > r.limit { r.bytes = []; r.suspects = []; r.discard = true }
+        }
+        r.esc = c == 27
+    }
+    bytes.len()
+}
