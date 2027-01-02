@@ -133,7 +133,7 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-080 (P1) `composer.predictions` (boolean; default true): after a completed turn ask the model for the next user message and show it as ghost text; Tab or Right inserts without sending; one extra billed request per turn. packages/coding-agent/src/modes/settings.ts:1637
 - [x] EXT-081 (P1) `startup.quiet` (boolean; default false): Skip welcome screen and startup status messages. packages/coding-agent/src/modes/settings.ts:1771
 - [x] EXT-082 (P1) `startup.setupWizard` (boolean; default true): Show newly added onboarding steps once per setup version. packages/coding-agent/src/modes/settings.ts:1810
-- [ ] EXT-083 (P1) `startup.checkUpdate` (boolean; default true): Check for omp updates on startup. packages/coding-agent/src/modes/settings.ts:1822
+- [x] EXT-083 (P1) `startup.checkUpdate` (boolean; default true): Check for omp updates on startup. packages/coding-agent/src/modes/settings.ts:1822
 - [x] EXT-084 (P1) `magicKeywords.enabled` (boolean; default true): Enable hidden notices for standalone ${MAGIC_KEYWORDS.map(keyword => keyword.word).join(", ")} keywords. packages/coding-agent/src/modes/settings.ts:1917
 - [ ] EXT-085 (P2) `git.childRepoDiscovery` (boolean; default true): Outside a repository, scan direct child directories and adopt a single child checkout for the status line, git/PR lookup, and prompt context. packages/coding-agent/src/modes/settings.ts:62
 - [x] EXT-086 (P2) `composer.shape` (string; default "band"): Visual layout of the input editor and status line. packages/coding-agent/src/modes/settings.ts:159
@@ -227,10 +227,10 @@ Under `packages/coding-agent/src/` unless said otherwise.
 - [x] EXT-174 (P2) `paste.autoFileThreshold` (number; default 2000): pastes over this many lines preselect "Attach as local file" in the large-paste menu; 0 keeps usual order. packages/coding-agent/src/modes/settings.ts:1751
 - [x] EXT-175 (P2) `startup.modelScopeNotice` (boolean; default false): On startup, list the models Ctrl+P cycles through when --models or enabledModels scopes them. Quiet Startup still suppresses it. packages/coding-agent/src/modes/settings.ts:1784
 - [ ] EXT-176 (P2) `startup.showSplash` (boolean; default false): Show the full animated setup splash on normal interactive startup without rerunning setup. Quiet Startup and reduced or no Motion still suppress it. packages/coding-agent/src/modes/settings.ts:1797
-- [ ] EXT-177 (P2) `update.channel` (enum {"stable", "canary"}; default "stable"): Update channel used by omp update and the startup update check. packages/coding-agent/src/modes/settings.ts:1834
+- [x] EXT-177 (P2) `update.channel` (enum {"stable", "canary"}; default "stable"): Update channel used by omp update and the startup update check. packages/coding-agent/src/modes/settings.ts:1834
 - [ ] EXT-178 (P2) `update.auto` (boolean; default false): Install omp updates in the background on startup; the next launch runs the new version. packages/coding-agent/src/modes/settings.ts:1857
 - [ ] EXT-179 (P2) `marketplace.autoUpdate` (enum {"off", "notify", "auto"}; default "notify"): Check for plugin updates on startup. packages/coding-agent/src/modes/settings.ts:1869
-- [x] EXT-180 (P2) `startup.changelogMode` (enum {"summary", "expanded", "hidden"}; default "summary"): Choose whether update notes start as a summary, full details, or stay hidden. packages/coding-agent/src/modes/settings.ts:1887
+- [ ] EXT-180 (P2) `startup.changelogMode` (enum {"summary", "expanded", "hidden"}; default "summary"): Choose whether update notes start as a summary, full details, or stay hidden. packages/coding-agent/src/modes/settings.ts:1887
 - [x] EXT-181 (P2) `magicKeywords.ultrathink` (boolean; default true): Standalone "ultrathink" requests maximum automatic thinking and appends its hidden notice. packages/coding-agent/src/modes/settings.ts:1933
 - [x] EXT-182 (P2) `magicKeywords.chillax` (boolean; default true): Standalone "chillax" appends its hidden notice (see session/magic-keywords.ts for the word-boundary rule). packages/coding-agent/src/modes/settings.ts:1933
 - [x] EXT-183 (P2) `magicKeywords.orchestrate` (boolean; default true): Standalone "orchestrate" appends the hidden multi-agent orchestration notice. packages/coding-agent/src/modes/settings.ts:1933
