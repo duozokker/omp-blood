@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ask, askNow, tell } from "./wire.mjs";
 
+export { AssistantMessageEventStream } from "./provider.mjs";
 export { type } from "./arktype.mjs";
 export { Type } from "./typebox.mjs";
 export { default as chalk } from "./chalk.mjs";
