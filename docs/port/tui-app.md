@@ -428,7 +428,7 @@ Copy verbatim (paths below `packages/coding-agent/src`, bytes):
 - [ ] APP-320 (P2) Advisor status lists each advisor with `●` running, `○` off or no model, `✕` quota exhausted or error, its model, context, messages and spend. packages/coding-agent/src/modes/controllers/command-controller.ts:815, packages/coding-agent/src/modes/controllers/command-controller.ts:856
 - [x] APP-321 (P2) The jobs report draws running and recent jobs as a tree of agents with id, type, status and duration; `full` adds the whole command. packages/coding-agent/src/modes/controllers/command-controller.ts:963
 - [ ] APP-322 (P2) `/memory mm` texts for a missing backend, disabled models, unknown ids, seeds and bulk refresh, which only touches models that opted in. packages/coding-agent/src/modes/controllers/command-controller.ts:1251, packages/coding-agent/src/modes/controllers/command-controller.ts:1347
-- [ ] APP-323 (P2) A share script of the user replaces the built-in upload, gets an HTML export path and has no fallback: `Custom share failed: <error>`. packages/coding-agent/src/modes/controllers/command-controller.ts:600
+- [x] APP-323 (P2) A share script of the user replaces the built-in upload, gets an HTML export path and has no fallback: `Custom share failed: <error>`. packages/coding-agent/src/modes/controllers/command-controller.ts:600
 
 ### Menus and pickers
 
